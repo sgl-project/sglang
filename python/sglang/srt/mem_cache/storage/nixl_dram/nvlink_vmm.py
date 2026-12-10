@@ -1,11 +1,20 @@
-"""CUDA virtual-memory helpers for the NVLink transport of the DRAM cache tier (``nixl_dram``; PROTOTYPE, stage 2).
+"""CUDA virtual-memory helpers for the NVLink transport of the DRAM cache tier (``nixl_dram``; v2 multi-stream).
 
 Owner side (the pool service): pinned host memory on one NUMA node from ``cuMemCreate`` (location HOST_NUMA), created
 in chunks and exported as 64-byte fabric handles. It needs ``cuInit`` only: no CUDA context, no GPU memory.
 
 Importer side (a prefill stage): import the handles, map the chunks back to back into one reserved address range with
-access for this process's GPU, and copy between the process's own pinned host memory and that range with one
-``cudaMemcpyBatchAsync`` call per transfer (host memory to host memory; the GPU only routes the copy over NVLink).
+access for this process's GPU, and copy between the process's own pinned host memory and that range with
+``cudaMemcpyBatchAsync`` (host memory to host memory; the GPU only routes the copy over NVLink).
+
+v2 Multi-Stream Concurrent NVLink Copy:
+- Replaces the single serialized thread-local CUDA stream with a per-thread pool of ``copy_streams`` non-blocking
+  CUDA streams (default 8 via ``SGLANG_HICACHE_NVL3_COPY_STREAMS=8``), one stream per remote L3 shard
+  (``shard_idx % copy_streams``), with single batch sync via ``wait_many()``.
+- Preserves CUDA primary context binding via ``cuCtxSetCurrent`` + ``cudaSetDevice`` on every worker thread.
+- Performs explicit error checking on every ``cudaMemcpyBatchAsync``, ``cudaStreamSynchronize``, ``cudaStreamQuery``,
+  ``cudaStreamCreateWithFlags``, and ``cudaStreamDestroy``.
+- Safe fallback to single-stream when ``copy_streams <= 1``.
 
 Like nixl_dram_client.py this file imports only the standard library, numpy and cuda.bindings (the last two lazily),
 so that it also runs on its own next to the pool service.
@@ -17,13 +26,26 @@ import os
 import platform
 import threading
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 GIB, MIB = 1 << 30, 1 << 20
 FABRIC_HANDLE_BYTES = 64
 HOST_GRANULARITY = 2 * MIB  # granularity of host-NUMA allocations on this driver (checked at create)
 CUDA_NOT_READY = 600  # cudaErrorNotReady
 CUDA_ALREADY_REGISTERED = 712  # cudaErrorHostMemoryAlreadyRegistered
+DEFAULT_COPY_STREAMS = 8
+
+
+def resolve_copy_streams(copy_streams: Optional[int] = None) -> int:
+    """Resolve effective copy stream count (>= 1). ``SGLANG_HICACHE_NVL3_COPY_STREAMS`` overrides when set."""
+    if copy_streams is None:
+        raw = os.environ.get("SGLANG_HICACHE_NVL3_COPY_STREAMS", "")
+        if raw.strip():
+            copy_streams = int(raw)
+        else:
+            copy_streams = DEFAULT_COPY_STREAMS
+    n = int(copy_streams)
+    return 1 if n <= 1 else n
 
 
 class VmmError(RuntimeError):
@@ -139,7 +161,11 @@ class OwnerPool:
         self.host_addr = None
         prop = _host_numa_prop(d, numa, export)
         try:
-            g = int(d.cuMemGetAllocationGranularity(prop, d.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM)[1])
+            g = int(
+                d.cuMemGetAllocationGranularity(
+                    prop, d.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM
+                )[1]
+            )
         except Exception:
             g = HOST_GRANULARITY
         self.granularity = g or HOST_GRANULARITY
@@ -149,11 +175,17 @@ class OwnerPool:
             while off < nbytes:
                 n = min(chunk_bytes, nbytes - off)
                 err, h = d.cuMemCreate(n, prop, 0)
-                _ok(d, err, f"cuMemCreate of {n} B on host NUMA node {numa} (chunk {len(self.chunks)}, {off} B created)")
+                _ok(
+                    d,
+                    err,
+                    f"cuMemCreate of {n} B on host NUMA node {numa} (chunk {len(self.chunks)}, {off} B created)",
+                )
                 self.handles.append(h)
                 self.chunks.append((off, n))
                 if export:
-                    err, x = d.cuMemExportToShareableHandle(h, d.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0)
+                    err, x = d.cuMemExportToShareableHandle(
+                        h, d.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, 0
+                    )
                     _ok(d, err, "cuMemExportToShareableHandle (fabric)")
                     self.fabric.append(ctypes.string_at(x.getPtr(), FABRIC_HANDLE_BYTES))
                 off += n
@@ -273,7 +305,8 @@ def cudart():
 def _rt_err(rc: int) -> str:
     """The error's text; also clears the runtime's sticky last error, which would fail PyTorch's next CUDA call."""
     lib = cudart()
-    msg = lib.cudaGetErrorString(rc).decode()
+    raw = lib.cudaGetErrorString(rc)
+    msg = raw.decode() if isinstance(raw, (bytes, bytearray)) else str(raw)
     lib.cudaGetLastError()
     return f"rc={rc} {msg}"
 
@@ -314,10 +347,25 @@ class Mapping:
 
 
 class Importer:
-    """One process's view of fabric-exported pools and its copies to and from them. Every thread that copies gets the
-    importer's device as its current CUDA device (and keeps it) and a stream of its own."""
+    """One process's view of fabric-exported pools and its copies to and from them.
 
-    def __init__(self, device: int = 0, create_context: bool = False):
+    v2 multi-stream concurrent NVLink copy:
+      - Each worker thread binds the importer's primary CUDA context (``cuCtxSetCurrent`` + ``cudaSetDevice``)
+        and lazily creates up to ``num_copy_streams`` non-blocking CUDA streams (default 8 via
+        ``SGLANG_HICACHE_NVL3_COPY_STREAMS``), mapping remote shard ``shard_idx`` to
+        ``stream[shard_idx % num_copy_streams]``.
+      - When ``num_copy_streams <= 1``, falls back cleanly to a single thread-local stream (v1 behavior).
+      - ``wait_many()`` synchronizes all posted shard streams in a single batch (polling with deadline or
+        blocking ``cudaStreamSynchronize`` with full error checking on every stream).
+    """
+
+    def __init__(
+        self,
+        device: int = 0,
+        create_context: bool = False,
+        copy_streams: Optional[int] = None,
+        blocking_sync: Optional[bool] = None,
+    ):
         self.device = int(device)
         # A serving process imports with the GPU it already runs on. A context made here on another GPU would take
         # 0.57 GiB of a GPU that another process fills to its edge, so without one the importer refuses to start.
@@ -325,29 +373,65 @@ class Importer:
             raise VmmError(
                 f"this process has no CUDA context on device {self.device}; the NVLink transport does not create one"
             )
+        self.num_copy_streams = resolve_copy_streams(copy_streams)
+        if blocking_sync is None:
+            blocking_sync = os.environ.get("SGLANG_HICACHE_NVL3_BLOCKING_SYNC", "0") == "1"
+        self.blocking_sync = bool(blocking_sync)
         self.lib = cudart()
         self.tls = threading.local()
         self.attr = _Attr(1, _Loc(0, 0), _Loc(0, 0), 0)  # source read in stream order; no location hints
         self.attr_index = (ctypes.c_size_t * 1)(0)
-        self.streams = []
+        self.streams: List[ctypes.c_void_p] = []
         self.lock = threading.Lock()
         self.last_error = ""
+        self._closed = False
+        # Retain a ref to this device's primary CUDA context so worker threads can bind it via cuCtxSetCurrent
+        # without ever creating a new context on another GPU. Released cleanly in close().
+        d = drv()
+        err, cu_dev = d.cuDeviceGet(self.device)
+        _ok(d, err, f"cuDeviceGet({self.device})")
+        self._cu_dev = cu_dev
+        err, ctx = d.cuDevicePrimaryCtxRetain(cu_dev)
+        _ok(d, err, f"cuDevicePrimaryCtxRetain(device {self.device})")
+        self._primary_ctx = ctx
 
-    def _thread(self):
-        """Make the device current on this thread (creates its primary context on first use) and return its stream."""
-        s = getattr(self.tls, "stream", None)
-        if s is None:
+    def _ensure_ctx(self):
+        """Ensure the importer's CUDA primary context and device are current on this thread."""
+        if self._primary_ctx is not None:
+            d = drv()
+            err, cur = d.cuCtxGetCurrent()
+            _ok(d, err, "cuCtxGetCurrent")
+            if cur != self._primary_ctx:
+                _ok(d, d.cuCtxSetCurrent(self._primary_ctx)[0], f"cuCtxSetCurrent(device {self.device})")
+        if not getattr(self.tls, "device_bound", False):
             rc = self.lib.cudaSetDevice(self.device)
             if rc:
                 raise VmmError(f"cudaSetDevice({self.device}): {_rt_err(rc)}")
+            self.tls.device_bound = True
+
+    def _stream_for(self, shard_idx: Optional[int] = None) -> ctypes.c_void_p:
+        """Bind context on this thread and return the CUDA stream for ``shard_idx`` (slot 0 when single-stream)."""
+        self._ensure_ctx()
+        slot = 0 if (self.num_copy_streams <= 1 or shard_idx is None) else (int(shard_idx) % self.num_copy_streams)
+        pool = getattr(self.tls, "stream_pool", None)
+        if pool is None:
+            pool = self.tls.stream_pool = {}
+        s = pool.get(slot)
+        if s is None:
             s = ctypes.c_void_p()
             rc = self.lib.cudaStreamCreateWithFlags(ctypes.byref(s), 1)  # cudaStreamNonBlocking
             if rc:
-                raise VmmError(f"cudaStreamCreateWithFlags: {_rt_err(rc)}")
-            self.tls.stream = s
+                raise VmmError(f"cudaStreamCreateWithFlags(slot={slot}): {_rt_err(rc)}")
+            pool[slot] = s
+            if slot == 0:
+                self.tls.stream = s
             with self.lock:
                 self.streams.append(s)
         return s
+
+    def _thread(self):
+        """Backward-compatible helper: bind device/context on this thread and return slot-0 stream."""
+        return self._stream_for(0)
 
     def map(self, fabric: Sequence[bytes], chunks: Sequence[Tuple[int, int]], nbytes: int, granularity: int) -> Mapping:
         """Import the chunks' fabric handles, map them back to back, give this device access."""
@@ -359,7 +443,9 @@ class Importer:
         handles, addr = [], None
         try:
             for i, blob in enumerate(fabric):
-                err, h = d.cuMemImportFromShareableHandle(bytes(blob), d.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC)
+                err, h = d.cuMemImportFromShareableHandle(
+                    bytes(blob), d.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+                )
                 _ok(d, err, f"cuMemImportFromShareableHandle (chunk {i} of {len(fabric)})")
                 handles.append(h)
             err, a = d.cuMemAddressReserve(nbytes, max(granularity, HOST_GRANULARITY), 0, 0)
@@ -388,9 +474,9 @@ class Importer:
         m.handles = []
         return out
 
-    def post(self, dsts, srcs, sizes) -> ctypes.c_void_p:
-        """One cudaMemcpyBatchAsync of len(sizes) copies (numpy uint64 arrays) on this thread's stream."""
-        s = self._thread()
+    def post(self, dsts, srcs, sizes, shard_idx: Optional[int] = None) -> ctypes.c_void_p:
+        """One cudaMemcpyBatchAsync of len(sizes) copies (numpy uint64 arrays) on the shard's stream."""
+        s = self._stream_for(shard_idx)
         rc = self.lib.cudaMemcpyBatchAsync(
             dsts.ctypes.data,
             srcs.ctypes.data,
@@ -402,12 +488,25 @@ class Importer:
             s,
         )
         if rc:
-            raise VmmError(f"cudaMemcpyBatchAsync of {int(sizes.size)} copies: {_rt_err(rc)}")
+            msg = _rt_err(rc)
+            self.last_error = msg
+            raise VmmError(f"cudaMemcpyBatchAsync of {int(sizes.size)} copies (shard={shard_idx}): {msg}")
         return s
 
-    def wait(self, stream, deadline: float) -> str:
-        """DONE | ERR | TIMEOUT for the copies posted on `stream`. Polled so that the deadline holds; one blocking
-        cudaStreamSynchronize instead was measured in stage 2 and is no faster, also beside a busy Python thread."""
+    def sync_stream(self, stream) -> str:
+        """Blocking cudaStreamSynchronize with explicit error checking; returns DONE or ERR."""
+        self._ensure_ctx()
+        rc = self.lib.cudaStreamSynchronize(stream)
+        if rc == 0:
+            return "DONE"
+        self.last_error = _rt_err(rc)
+        return "ERR"
+
+    def wait(self, stream, deadline: Optional[float] = None) -> str:
+        """DONE | ERR | TIMEOUT for the copies posted on ``stream``."""
+        if deadline is None or self.blocking_sync:
+            return self.sync_stream(stream)
+        self._ensure_ctx()
         spin_until = time.monotonic() + 0.002
         while True:
             rc = self.lib.cudaStreamQuery(stream)
@@ -422,8 +521,99 @@ class Importer:
             if now >= spin_until:
                 time.sleep(0.0001)
 
+    def wait_many(self, streams_by_key: Dict[Any, Any], deadline: Optional[float] = None) -> Dict[Any, str]:
+        """Single batch synchronization over multiple concurrent shard streams.
+
+        All shard copies are already in flight on their dedicated streams before this call.
+        - In blocking mode (``blocking_sync=True`` or ``deadline is None``): calls ``cudaStreamSynchronize``
+          on each active unique stream with full error checking (never leaves a stream unsynchronized).
+        - In deadline mode: polls all pending unique streams together in one unified loop via ``cudaStreamQuery``
+          and confirms completion, respecting ``deadline`` without serializing per-shard spins.
+        """
+        if not streams_by_key:
+            return {}
+        self._ensure_ctx()
+        # Deduplicate streams in case multiple shards share a stream (e.g. copy_streams < num_shards or fallback 1)
+        by_handle: Dict[int, Tuple[Any, List[Any]]] = {}
+        for key, stream in streams_by_key.items():
+            hid = stream.value if isinstance(stream, ctypes.c_void_p) else id(stream)
+            entry = by_handle.get(hid)
+            if entry is None:
+                by_handle[hid] = (stream, [key])
+            else:
+                entry[1].append(key)
+
+        results: Dict[Any, str] = {}
+        if deadline is None or self.blocking_sync:
+            for stream, keys in by_handle.values():
+                rc = self.lib.cudaStreamSynchronize(stream)
+                if rc == 0:
+                    st = "DONE"
+                else:
+                    self.last_error = _rt_err(rc)
+                    st = "ERR"
+                for k in keys:
+                    results[k] = st
+            return results
+
+        pending = list(by_handle.values())
+        spin_until = time.monotonic() + 0.002
+        while pending:
+            still = []
+            for stream, keys in pending:
+                rc = self.lib.cudaStreamQuery(stream)
+                if rc == 0:
+                    # Finalize stream state cleanly via cudaStreamSynchronize (already complete -> immediate return)
+                    sync_rc = self.lib.cudaStreamSynchronize(stream)
+                    if sync_rc == 0:
+                        st = "DONE"
+                    else:
+                        self.last_error = _rt_err(sync_rc)
+                        st = "ERR"
+                    for k in keys:
+                        results[k] = st
+                elif rc != CUDA_NOT_READY:
+                    self.last_error = _rt_err(rc)
+                    for k in keys:
+                        results[k] = "ERR"
+                else:
+                    still.append((stream, keys))
+            if not still:
+                break
+            pending = still
+            now = time.monotonic()
+            if now >= deadline:
+                for _, keys in pending:
+                    for k in keys:
+                        results[k] = "TIMEOUT"
+                break
+            if now >= spin_until:
+                time.sleep(0.0001)
+        return results
+
     def close(self):
         with self.lock:
+            if self._closed:
+                return
+            self._closed = True
             streams, self.streams = self.streams, []
-        for s in streams:
-            self.lib.cudaStreamDestroy(s)
+        if streams:
+            try:
+                self._ensure_ctx()
+            except Exception:
+                pass
+            for s in streams:
+                rc = self.lib.cudaStreamDestroy(s)
+                if rc:
+                    self.last_error = _rt_err(rc)
+        pool = getattr(self.tls, "stream_pool", None)
+        if pool is not None:
+            pool.clear()
+        self.tls.stream = None
+        self.tls.device_bound = False
+        if self._primary_ctx is not None:
+            ctx, self._primary_ctx = self._primary_ctx, None
+            try:
+                drv().cuDevicePrimaryCtxRelease(self._cu_dev)
+            except Exception:
+                pass

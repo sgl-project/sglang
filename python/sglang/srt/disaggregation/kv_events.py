@@ -428,7 +428,15 @@ class ZmqEventPublisher(EventPublisher):
     ) -> None:
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
-        self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
+        if replay_endpoint is None:
+            effective_buffer_steps = 0
+            logger.info(
+                "ZmqEventPublisher: replay_endpoint is None; disabling 10k-batch replay buffer (was buffer_steps=%d)",
+                buffer_steps,
+            )
+        else:
+            effective_buffer_steps = buffer_steps
+        self._buffer = deque[tuple[int, bytes]](maxlen=effective_buffer_steps)
 
         # ZMQ sockets
         self._ctx = zmq.Context.instance()
@@ -622,7 +630,8 @@ class ZmqEventPublisher(EventPublisher):
                 seq_bytes = seq.to_bytes(8, "big")
                 self._pub.send_multipart((self._topic_bytes, seq_bytes, payload))
 
-                self._buffer.append((seq, payload))
+                if self._buffer.maxlen:
+                    self._buffer.append((seq, payload))
                 self._event_queue.task_done()
 
             except Exception as e:

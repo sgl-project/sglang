@@ -1,20 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Client side of a remote-DRAM HiCache L3: services that each hold one pinned DRAM pool.
+"""Client side of a remote-DRAM HiCache L3 (v2): multi-stream concurrent NVLink copy + fast control plane.
 
-Each service (``nixl_dram_l3.py``, one per decode node or NUMA node) owns a key -> slot index and answers a few
-JSON requests over ZMQ; the bytes never pass through it. This client routes every key to one service by CRC32,
-reserves or looks up slots there, and moves the data itself with one-sided NIXL WRITE/READ (UCX: RDMA on InfiniBand)
-between the caller's registered host memory and the service's pool, then commits or releases.
+Enhancements over v1:
+  1. Multi-stream concurrent NVLink copy (``SGLANG_HICACHE_NVL3_COPY_STREAMS=8``): each remote L3 shard
+     copies on its own non-blocking CUDA stream (``shard_idx % copy_streams``) with single batch sync via
+     ``NvlinkTransport.wait_many()``, eliminating single-stream serialization across 8 decode-node shards.
+  2. Fast control plane:
+     - ``msgspec.msgpack`` binary framing (negotiated via ``hello`` with seamless JSON fallback; per-thread
+       Encoder/Decoder for thread safety).
+     - Compact 16-byte ``blake2b(digest_size=16)`` binary keys (negotiated when server enables ``--compact-keys``
+       and msgpack codec is active; routing stays on original string keys for 100% deterministic 1024-slot LUT).
+     - Lookup-lease reuse (``reuse_lookup_lease`` / ``pin_on_lookup``): pins slots during read ``batch_is_exist``
+       so the immediately following ``batch_get_into`` skips the redundant ``lookup`` RPC round-trip.
+  3. Eviction-gated prefix-head refresh (``touch_prefix``): on tail hits, piggybacks upstream ``prefix_keys``
+     onto ``release`` (or parallel ``touch_prefix``) ONLY for shards actively evicting (``ev=1``; 0% overhead
+     when under-capacity).
 
-The store interface mirrors the subset of Mooncake's ``MooncakeDistributedStore`` that ``MooncakeStore`` uses
-(``register_buffer``, ``batch_is_exist``, ``batch_put_from``, ``batch_get_into`` and their multi-buffer forms,
-``remove_all``), so the HiCache object layout and batching of ``MooncakeStore`` carry over unchanged.
-
-Imports only stdlib, msgspec, pyzmq, numpy and nixl (the last three lazily), so this file also runs on its own.
+Imports only stdlib, msgspec (optional fallback), pyzmq, numpy and nixl (the last three lazily).
 """
 
 import ctypes
+import functools
 import glob
+from hashlib import blake2b as _blake2b
+import inspect
 import itertools
 import json
 import logging
@@ -28,11 +37,23 @@ import uuid
 import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import msgspec
+try:
+    import msgspec
+    _HAS_MSGSPEC_STRUCT = hasattr(msgspec, "Struct") and hasattr(msgspec, "convert")
+    _HAS_MSGSPEC_MSGPACK = (
+        hasattr(msgspec, "msgpack")
+        and hasattr(msgspec.msgpack, "Encoder")
+        and hasattr(msgspec.msgpack, "Decoder")
+    )
+except Exception:
+    msgspec = None  # type: ignore[assignment]
+    _HAS_MSGSPEC_STRUCT = False
+    _HAS_MSGSPEC_MSGPACK = False
 
 logger = logging.getLogger(__name__)
 
 PROTO = 1
+COMPACT_KEY_BYTES = 16
 # Service codes for a slot request (alloc) or lookup.
 EXISTS, BUSY, NO_SPACE, TOO_BIG = -1, -2, -3, -4
 # Per-object results returned to the store: 0 (put) or the byte count (get) on success, else one of these.
@@ -48,41 +69,96 @@ ERR_VERIFY = -9  # get: the bytes read differ from the CRC32 recorded when the o
 EXTRA_PREFIX = "nixl_dram_"
 
 
+@functools.lru_cache(maxsize=65536)
+def _compact_str_key(key: str) -> bytes:
+    return _blake2b(key.encode("utf-8"), digest_size=COMPACT_KEY_BYTES).digest()
+
+
+def compact_key(key) -> bytes:
+    """Canonical 16-byte blake2b digest for an L3 object key (cached for hot repeat prefixes)."""
+    if type(key) is bytes:
+        if len(key) == COMPACT_KEY_BYTES:
+            return key
+        return _blake2b(key, digest_size=COMPACT_KEY_BYTES).digest()
+    return _compact_str_key(key)
+
+
 class NixlDramError(RuntimeError):
     pass
 
 
-class NixlDramConfig(msgspec.Struct, frozen=True, kw_only=True):
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return int(raw.strip())
+
+
+if _HAS_MSGSPEC_STRUCT:
+    _ConfigBase = msgspec.Struct
+    _config_kw = dict(frozen=True, kw_only=True)
+else:
+    from dataclasses import dataclass, fields as _dc_fields
+
+    class _FallbackStruct:
+        pass
+
+    _ConfigBase = _FallbackStruct  # type: ignore[misc]
+    _config_kw = {}
+
+
+class NixlDramConfig(_ConfigBase, **_config_kw):  # type: ignore[misc]
     """Settings, each from ``--hicache-storage-backend-extra-config`` key ``nixl_dram_<name>``."""
 
-    registry_dir: str = ""  # shared directory the services publish themselves in
-    endpoints: str = ""  # or explicit host:port[,host:port...]
-    expected_services: int = (
-        0  # required with registry_dir: every rank must route over the same set
-    )
-    ucx_devices: str = (
-        "mlx5_0,mlx5_1,mlx5_2,mlx5_5"  # IB devices UCX may use; "" lets UCX choose
-    )
-    transport: str = "nixl"  # nixl (UCX) | shm (same-host test transport) | nvlink (fabric-exported pool, stage 2)
-    # nvlink: the CUDA device whose context maps the pools and issues the copies; -1: the process's current device.
+    registry_dir: str = ""
+    endpoints: str = ""
+    expected_services: int = 0
+    ucx_devices: str = "mlx5_0,mlx5_1,mlx5_2,mlx5_5"
+    transport: str = "nixl"  # nixl | shm | nvlink
     nvlink_device: int = -1
-    # nvlink: cudaHostRegister the buffers passed to register_buffer. Off: the host cache pins its pools itself.
     nvlink_pin_local: bool = False
-    # nvlink: let the transport create a CUDA context on nvlink_device. Off: it refuses a device this process does
-    # not already run on (a serving stage must import with its own GPU). On only for tools without a model.
     nvlink_create_context: bool = False
-    num_workers: int = 2  # UCX workers of this process's NIXL agent
-    engine_config: str = ""  # extra UCX settings for NIXL's engine_config, K=V,K=V
-    # Register each host buffer as NIXL descriptors of at most this many MiB, cut on whole pages, instead of one
-    # region: UCX then makes one ibv_reg_mr per piece and NIC, not one thread per 2 GiB of the region. 0: one region.
+    # v2 multi-stream concurrent NVLink copy (overridden by SGLANG_HICACHE_NVL3_COPY_STREAMS when set)
+    nvlink_copy_streams: int = 8
+    # v2 fast control plane
+    rpc_codec: str = "auto"  # auto (negotiate msgpack + JSON fallback) | msgpack | json
+    compact_keys: bool = True  # use 16B blake2b wire keys when server advertises --compact-keys + msgpack
+    reuse_lookup_lease: bool = False  # pin slots on read exists so batch_get_into skips lookup RPC
+    lookup_lease_s: float = 15.0  # short lease for pinned-on-exists keys
+    touch_prefix: bool = True  # participate in eviction-gated prefix-head refresh when server enables --touch-prefix
+    num_workers: int = 2
+    engine_config: str = ""
     reg_chunk_mib: int = 0
     rpc_timeout_s: float = 30.0
     xfer_timeout_s: float = 60.0
-    lease_s: float = 300.0  # how long a service keeps a reservation or read pin without a commit or release
+    lease_s: float = 300.0
     discovery_timeout_s: float = 600.0
-    # Record a CRC32 of every object written and check it after every read; a mismatch is not used (a miss).
-    # A check mode: it costs one CPU pass over the bytes per write and per read.
     verify: bool = False
+
+    if not _HAS_MSGSPEC_STRUCT:
+        def __init__(self, **kwargs):
+            defaults = {
+                k: v for k, v in NixlDramConfig.__dict__.items()
+                if not k.startswith("_") and not callable(v) and not isinstance(v, (classmethod, staticmethod))
+            }
+            for k, v in defaults.items():
+                object.__setattr__(self, k, kwargs.get(k, v))
+
+    @classmethod
+    def _field_names(cls):
+        if _HAS_MSGSPEC_STRUCT:
+            return set(cls.__struct_fields__)
+        return {
+            k for k, v in cls.__dict__.items()
+            if not k.startswith("_") and not callable(v) and not isinstance(v, (classmethod, staticmethod))
+        }
 
     @classmethod
     def load(cls, extra_config: Optional[dict] = None) -> "NixlDramConfig":
@@ -91,14 +167,29 @@ class NixlDramConfig(msgspec.Struct, frozen=True, kw_only=True):
             for k, v in (extra_config or {}).items()
             if k.startswith(EXTRA_PREFIX)
         }
-        unknown = set(values) - set(cls.__struct_fields__)
+        # Environment overrides (applied only when not explicitly set in extra_config)
+        if "nvlink_copy_streams" not in values and "SGLANG_HICACHE_NVL3_COPY_STREAMS" in os.environ:
+            values["nvlink_copy_streams"] = _env_int("SGLANG_HICACHE_NVL3_COPY_STREAMS", 8)
+        if "rpc_codec" not in values and "SGLANG_HICACHE_NVL3_RPC_CODEC" in os.environ:
+            values["rpc_codec"] = os.environ["SGLANG_HICACHE_NVL3_RPC_CODEC"].strip()
+        if "compact_keys" not in values and "SGLANG_HICACHE_NVL3_COMPACT_KEYS" in os.environ:
+            values["compact_keys"] = _env_bool("SGLANG_HICACHE_NVL3_COMPACT_KEYS", True)
+        if "reuse_lookup_lease" not in values and "SGLANG_HICACHE_NVL3_REUSE_LOOKUP_LEASE" in os.environ:
+            values["reuse_lookup_lease"] = _env_bool("SGLANG_HICACHE_NVL3_REUSE_LOOKUP_LEASE", False)
+        if "touch_prefix" not in values and "SGLANG_HICACHE_NVL3_TOUCH_PREFIX" in os.environ:
+            values["touch_prefix"] = _env_bool("SGLANG_HICACHE_NVL3_TOUCH_PREFIX", True)
+
+        unknown = set(values) - cls._field_names()
         if unknown:
             raise ValueError(
                 f"unknown nixl_dram settings: {sorted(EXTRA_PREFIX + k for k in unknown)}"
             )
         if isinstance(values.get("endpoints"), (list, tuple)):
             values["endpoints"] = ",".join(values["endpoints"])
-        cfg = msgspec.convert(values, cls, strict=False)
+        if _HAS_MSGSPEC_STRUCT:
+            cfg = msgspec.convert(values, cls, strict=False)
+        else:
+            cfg = cls(**values)
         cfg.validate()
         return cfg
 
@@ -106,6 +197,10 @@ class NixlDramConfig(msgspec.Struct, frozen=True, kw_only=True):
         if self.transport not in ("nixl", "shm", "nvlink"):
             raise ValueError(
                 f"nixl_dram_transport must be nixl, shm or nvlink, not {self.transport!r}"
+            )
+        if self.rpc_codec not in ("auto", "msgpack", "json"):
+            raise ValueError(
+                f"nixl_dram_rpc_codec must be auto, msgpack or json, not {self.rpc_codec!r}"
             )
         if not self.endpoints and not self.registry_dir:
             raise ValueError(
@@ -120,10 +215,9 @@ class NixlDramConfig(msgspec.Struct, frozen=True, kw_only=True):
             raise ValueError(
                 f"nixl_dram_reg_chunk_mib must be 0 (one region) or positive, not {self.reg_chunk_mib}"
             )
-        if min(self.rpc_timeout_s, self.xfer_timeout_s, self.lease_s) <= 0:
+        if min(self.rpc_timeout_s, self.xfer_timeout_s, self.lease_s, self.lookup_lease_s) <= 0:
             raise ValueError("nixl_dram timeouts and lease must be positive")
         if self.lease_s <= self.xfer_timeout_s:
-            # A slot whose lease ran out can be handed to another key; a write still in flight would then land in it.
             raise ValueError(
                 f"nixl_dram_lease_s ({self.lease_s}) must exceed nixl_dram_xfer_timeout_s ({self.xfer_timeout_s})"
             )
@@ -135,19 +229,14 @@ class NixlDramConfig(msgspec.Struct, frozen=True, kw_only=True):
 def registration_ranges(
     ptr: int, size: int, unit: int, limit: int
 ) -> List[Tuple[int, int]]:
-    """[(address, bytes)] covering [ptr, ptr + size) in pieces of whole units, each at most `limit` bytes (one unit
-    if a unit is larger), so a transfer part inside one unit never spans two registrations. One piece if `limit` or
-    `unit` is 0 or the buffer fits in `limit`."""
     if limit <= 0 or unit <= 0 or size <= limit:
         return [(ptr, size)]
-    # Cuts also on 64 KiB (aarch64's largest base page), so no two pieces share an OS page UCX's rcache could merge.
     unit = math.lcm(unit, 1 << 16)
     step = max(limit // unit, 1) * unit
     return [(ptr + off, min(step, size - off)) for off in range(0, size, step)]
 
 
 def _crc32(ptrs: Sequence[int], sizes: Sequence[int]) -> int:
-    """CRC32 of an object's parts, in order, read in place from host memory."""
     crc = 0
     for p, n in zip(ptrs, sizes):
         crc = zlib.crc32((ctypes.c_char * int(n)).from_address(int(p)), crc)
@@ -157,7 +246,6 @@ def _crc32(ptrs: Sequence[int], sizes: Sequence[int]) -> int:
 def discover_services(
     cfg: NixlDramConfig, clock=time.monotonic, sleep=time.sleep
 ) -> List[dict]:
-    """Every service record, sorted, so that all ranks route keys identically."""
     if cfg.endpoints:
         return [
             {"endpoint": e.strip(), "service": e.strip()}
@@ -172,7 +260,7 @@ def discover_services(
                 with open(path) as f:
                     records.append(json.load(f))
             except (OSError, ValueError):
-                continue  # being replaced; read it on the next pass
+                continue
         if len(records) > cfg.expected_services:
             raise NixlDramError(
                 f"{len(records)} services in {cfg.registry_dir}, more than nixl_dram_expected_services "
@@ -196,18 +284,32 @@ def discover_services(
 
 
 class _Rpc:
-    """One REQ socket per (thread, service); requests to several services are sent first, then all are received."""
+    """One REQ socket per (thread, service); supports per-service negotiated msgspec.msgpack with JSON fallback."""
 
-    def __init__(self, endpoints: Sequence[str], timeout_s: float):
+    def __init__(self, endpoints: Sequence[str], timeout_s: float, allow_msgpack: bool = True):
         import zmq
 
         self.zmq = zmq
         self.endpoints = list(endpoints)
         self.timeout_ms = int(timeout_s * 1000)
+        self.allow_msgpack = bool(allow_msgpack and _HAS_MSGSPEC_MSGPACK)
+        self.codecs: List[str] = ["json"] * len(self.endpoints)
         self.ctx = zmq.Context()
         self.local = threading.local()
         self.lock = threading.Lock()
         self.all_socks = []
+
+    def set_codec(self, i: int, codec: str):
+        self.codecs[i] = "msgpack" if (codec == "msgpack" and self.allow_msgpack) else "json"
+
+    def _mp_pair(self):
+        if not self.allow_msgpack:
+            return None, None
+        pair = getattr(self.local, "mp_pair", None)
+        if pair is None:
+            pair = (msgspec.msgpack.Encoder(), msgspec.msgpack.Decoder())
+            self.local.mp_pair = pair
+        return pair
 
     def _sock(self, i):
         socks = getattr(self.local, "socks", None)
@@ -226,20 +328,24 @@ class _Rpc:
         return s
 
     def _reset(self, i):
-        s = self.local.socks.pop(i, None)
+        socks = getattr(self.local, "socks", None)
+        s = socks.pop(i, None) if socks is not None else None
         if s is not None:
             s.close(0)
 
     def call_many(
-        self, requests: Dict[int, Tuple[dict, Optional[bytes]]]
+        self, requests: Dict[int, Tuple[dict, Optional[bytes]]], force_json: bool = False
     ) -> Tuple[Dict[int, Tuple[dict, Optional[bytes]]], Dict[int, str]]:
         """({service: (reply, payload)}, {service: error}) for {service: (request, payload)}."""
         replies, errors, sent = {}, {}, []
+        enc, dec = self._mp_pair()
         for i, (req, payload) in requests.items():
             try:
-                frames = [json.dumps(req).encode()] + (
-                    [payload] if payload is not None else []
-                )
+                if (not force_json) and self.codecs[i] == "msgpack" and enc is not None:
+                    hdr = enc.encode(req)
+                else:
+                    hdr = json.dumps(req).encode()
+                frames = [hdr] + ([payload] if payload is not None else [])
                 self._sock(i).send_multipart(frames)
                 sent.append(i)
             except self.zmq.ZMQError as e:
@@ -248,15 +354,20 @@ class _Rpc:
         for i in sent:
             try:
                 frames = self._sock(i).recv_multipart()
-            except (
-                self.zmq.ZMQError
-            ) as e:  # timeout: a REQ socket cannot send again until it gets its reply
+            except self.zmq.ZMQError as e:
                 errors[i] = (
                     f"no reply from {self.endpoints[i]} in {self.timeout_ms} ms: {e}"
                 )
                 self._reset(i)
                 continue
-            reply = json.loads(frames[0])
+            raw = frames[0]
+            if raw and raw[0] == 0x7B:  # '{' -> JSON
+                reply = json.loads(raw)
+            elif dec is not None:
+                reply = dec.decode(raw)
+            else:
+                errors[i] = f"{self.endpoints[i]}: non-JSON reply received without msgspec"
+                continue
             if not reply.get("ok"):
                 errors[i] = f"{self.endpoints[i]}: {reply.get('error')}"
                 continue
@@ -275,13 +386,11 @@ class NixlTransport:
     """One-sided READ/WRITE between this process's registered host memory and the services' pools via NIXL's UCX
     backend."""
 
-    mapped_pool = False  # this process holds no mapping of a service's pool
+    mapped_pool = False
 
     def __init__(self, name: str, cfg: NixlDramConfig):
         from nixl._api import nixl_agent, nixl_agent_config, nixl_thread_sync_t
 
-        # Prefetch and backup threads post transfers concurrently.
-        # Rig diagnostics (default on / off): SGLANG_HICACHE_NIXL_DRAM_PROG_THREAD=0 drops NIXL's progress thread.
         conf = nixl_agent_config(
             enable_prog_thread=os.environ.get("SGLANG_HICACHE_NIXL_DRAM_PROG_THREAD", "1") != "0",
             enable_listen_thread=False,
@@ -291,7 +400,6 @@ class NixlTransport:
         self.agent = nixl_agent(name, conf)
         params = {"num_workers": str(cfg.num_workers)}
         if cfg.devices():
-            # NIXL 1.5 splits device_list on ", " and appends ":1" to each (UCX NET_DEVICES).
             params["device_list"] = ", ".join(cfg.devices())
         if cfg.engine_config:
             params["engine_config"] = cfg.engine_config
@@ -319,7 +427,7 @@ class NixlTransport:
             self.remotes.remove(name)
         self.agent.remove_remote_agent(name)
 
-    def post(self, op: str, remote, local, remote_descs):
+    def post(self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None):
         import numpy as np
 
         agent = self.agent
@@ -335,7 +443,6 @@ class NixlTransport:
         return [handle, state, remote]
 
     def wait(self, posted, deadline: float) -> str:
-        """DONE, ERR (finished with an error), or TIMEOUT (may still be moving data)."""
         handle, state, _ = posted
         agent = self.agent
         try:
@@ -346,15 +453,12 @@ class NixlTransport:
                 state = agent.check_xfer_state(handle)
             return "DONE" if state == "DONE" else "ERR"
         except Exception as e:
-            # e.g. nixlRemoteDisconnectError: an error of this service's transfer only, so the other services'
-            # posted transfers are still waited for and released.
             logger.error("HiCache NIXL DRAM L3: transfer status to %s: %r", posted[2], e)
             return "ERR"
         finally:
             try:
                 agent.release_xfer_handle(handle)
             except Exception as e:
-                # NIXL could not cancel it, so the handle stays leaked rather than reused.
                 logger.error(
                     "HiCache NIXL DRAM L3: release of a transfer handle failed: %s", e
                 )
@@ -371,10 +475,9 @@ class NixlTransport:
 
 
 class ShmTransport:
-    """Same-host transport for tests and smoke checks: maps a service's /dev/shm pool and copies with memmove. It
-    enforces what NIXL does: local ranges must be registered, remote ranges must lie in the pool."""
+    """Same-host transport for tests and smoke checks: maps a service's /dev/shm pool and copies with memmove."""
 
-    mapped_pool = False  # a test transport: its stale mappings are left to the reconnect path
+    mapped_pool = False
 
     def __init__(self, name: str, cfg: NixlDramConfig):
         self.local = []
@@ -397,9 +500,7 @@ class ShmTransport:
     def add_remote(self, hello: dict, payload: Optional[bytes]):
         fd = os.open(hello["shm_path"], os.O_RDWR)
         try:
-            addr = self.libc.mmap(
-                None, hello["pool_bytes"], 3, 0x01, fd, 0
-            )  # PROT_READ|WRITE, MAP_SHARED
+            addr = self.libc.mmap(None, hello["pool_bytes"], 3, 0x01, fd, 0)
         finally:
             os.close(fd)
         if addr in (None, ctypes.c_void_p(-1).value):
@@ -415,7 +516,7 @@ class ShmTransport:
             self.maps.remove(remote)
             self.libc.munmap(remote[2], remote[1])
 
-    def post(self, op: str, remote, local, remote_descs):
+    def post(self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None):
         base, size, mapped = remote
         for (la, n, _), (ra, rn, _) in zip(local, remote_descs):
             if n != rn or not any(s <= la and la + n <= e for s, e in self.local):
@@ -438,12 +539,9 @@ class ShmTransport:
 
 
 class NvlinkTransport:
-    """NVLink transport: a service's pool is fabric-exported pinned host memory (cuMemCreate on a host NUMA node). This
-    process imports it, maps it with access for its own GPU, and copies between its registered host memory and the
-    pool with one cudaMemcpyBatchAsync per transfer: host memory to host memory, nothing staged in GPU memory."""
+    """NVLink transport (v2 multi-stream): fabric-exported pinned host memory with per-shard CUDA copy streams and
+    single batch synchronization via ``wait_many()``."""
 
-    # While any client maps a pool its memory stays allocated on the service's node, also after the service died:
-    # the client drops the mapping when it cannot re-add the service (NixlDramClient._drop_mapping).
     mapped_pool = True
 
     def __init__(self, name: str, cfg: NixlDramConfig):
@@ -451,7 +549,7 @@ class NvlinkTransport:
 
         try:
             from . import nvlink_vmm
-        except ImportError:  # this file loaded on its own (the tier's harness)
+        except ImportError:
             import nvlink_vmm
 
         self.np, self.vmm = np, nvlink_vmm
@@ -460,13 +558,20 @@ class NvlinkTransport:
             import torch
 
             device = torch.cuda.current_device()
-        self.importer = nvlink_vmm.Importer(device=device, create_context=cfg.nvlink_create_context)
+        copy_streams = nvlink_vmm.resolve_copy_streams(getattr(cfg, "nvlink_copy_streams", None))
+        self.importer = nvlink_vmm.Importer(
+            device=device,
+            create_context=cfg.nvlink_create_context,
+            copy_streams=copy_streams,
+        )
+        self.copy_streams = self.importer.num_copy_streams
         self.device_numa = dict(nvlink_vmm.gpus_by_numa()).get(device)
-        self.misplaced = []  # (address, bytes, share of sampled pages on the device's NUMA node) of buffers warned about
+        self.misplaced = []
         self.pin_local = cfg.nvlink_pin_local
         self.local_start = np.empty(0, dtype=np.uint64)
         self.local_end = np.empty(0, dtype=np.uint64)
         self.pinned, self.maps = [], []
+        self._next_remote_idx = 0
         self.lock = threading.Lock()
 
     def register_local(self, ranges: Sequence[Tuple[int, int]]):
@@ -500,7 +605,6 @@ class NvlinkTransport:
         )
         if share < 0.9:
             self.misplaced.append((ptr, size, share))
-            # Measured in the stage 2 harness on VR200: 28-36 GiB/s against 210-340 GiB/s on the GPU's own node.
             logger.warning(
                 "HiCache NIXL DRAM L3 (nvlink): host buffer 0x%x (%.1f GiB) has %.0f%% of its sampled pages on NUMA "
                 "node %d of GPU %d (found nodes %s); copies between the pool and memory on another NUMA node than "
@@ -527,10 +631,12 @@ class NvlinkTransport:
             nbytes=hello["pool_bytes"],
             granularity=int(hello.get("nvl_granularity") or 0),
         )
-        # A copy must stay inside one chunk (one allocation of the service); the service cuts chunks on slabs.
         chunk_start = np.array([o for o, _ in chunks], dtype=np.uint64)
         chunk_end = np.array([o + n for o, n in chunks], dtype=np.uint64)
-        remote = (hello["pool_base"], hello["pool_bytes"], mapping, chunk_start, chunk_end)
+        with self.lock:
+            r_idx = self._next_remote_idx
+            self._next_remote_idx += 1
+        remote = (hello["pool_base"], hello["pool_bytes"], mapping, chunk_start, chunk_end, r_idx)
         self.maps.append(remote)
         return remote
 
@@ -539,9 +645,11 @@ class NvlinkTransport:
             self.maps.remove(remote)
             self.importer.unmap(remote[2])
 
-    def post(self, op: str, remote, local, remote_descs):
+    def post(self, op: str, remote, local, remote_descs, shard_idx: Optional[int] = None):
         np = self.np
-        base, size, mapping, chunk_start, chunk_end = remote
+        base, size, mapping, chunk_start, chunk_end = remote[:5]
+        r_idx = remote[5] if len(remote) > 5 else 0
+        s_idx = r_idx if shard_idx is None else int(shard_idx)
         la = np.asarray(local, dtype=np.uint64).reshape(-1, 3)
         ra = np.asarray(remote_descs, dtype=np.uint64).reshape(-1, 3)
         addr, n = la[:, 0], np.ascontiguousarray(la[:, 1])
@@ -559,11 +667,16 @@ class NvlinkTransport:
         mapped = np.ascontiguousarray(off + np.uint64(mapping.addr))
         local_addr = np.ascontiguousarray(addr)
         dsts, srcs = (mapped, local_addr) if op == "WRITE" else (local_addr, mapped)
-        stream = self.importer.post(dsts=dsts, srcs=srcs, sizes=n)
-        return stream, dsts, srcs, n  # the arrays stay alive until wait()
+        stream = self.importer.post(dsts=dsts, srcs=srcs, sizes=n, shard_idx=s_idx)
+        return stream, dsts, srcs, n  # keep arrays alive until wait() / wait_many()
 
     def wait(self, posted, deadline: float) -> str:
         return self.importer.wait(stream=posted[0], deadline=deadline)
+
+    def wait_many(self, posted_by_svc: Dict[int, Any], deadline: float) -> Dict[int, str]:
+        """Single batch sync across all posted shard streams (keeps posted numpy arrays alive until completion)."""
+        streams = {s: p[0] for s, p in posted_by_svc.items()}
+        return self.importer.wait_many(streams, deadline=deadline)
 
     def close(self):
         for remote in self.maps:
@@ -575,7 +688,7 @@ class NvlinkTransport:
 
 
 RECONNECT_MIN_S, RECONNECT_MAX_S = 1.0, 30.0
-RECONNECT_DRAIN_S = 5.0  # longest a reconnect waits for other threads' transfers on the old agent
+RECONNECT_DRAIN_S = 5.0
 
 
 class _Conn:
@@ -585,20 +698,56 @@ class _Conn:
         self.cv = threading.Condition()
         self.inflight = 0
         self.reconnecting = False
-        self.next_try = 0.0  # the first reconnect is immediate
+        self.next_try = 0.0
         self.backoff = RECONNECT_MIN_S
         self.pid = pid
-        # The pool this client mapped; a service that restarts answers with another one (services older than the
-        # nvlink transport send none: None).
         self.epoch = epoch
-        self.past_epochs = set()  # pools this client mapped before: a reply for one of them is a late reply
-        # Its control plane stopped answering: it may come back as a new process, which transfers to the old agent
-        # do not report (they hang until the transfer timeout), so the next transfer re-adds the agent first.
+        self.past_epochs = set()
         self.suspect = False
 
 
+ROUTE_TABLE_SIZE = 1024
+ROUTE_TABLE_MASK = ROUTE_TABLE_SIZE - 1
+_MAX_PENDING_LEASE_BATCHES = 4
+
+
+def _build_weighted_route_lut(
+    pool_bytes: Sequence[int], table_size: int = ROUTE_TABLE_SIZE
+) -> Tuple[Tuple[int, ...], List[int]]:
+    """Build a deterministic `table_size`-entry routing LUT proportional to each shard's `pool_bytes`
+    using largest-remainder (Hamilton) apportionment. Uniform 1/n when all pools have equal size."""
+    n = len(pool_bytes)
+    if n == 0:
+        raise NixlDramError("no NIXL DRAM L3 service configured for weighted route table")
+    if table_size <= 0 or (table_size & (table_size - 1)) != 0:
+        raise ValueError(f"route table size must be a positive power of two, not {table_size}")
+    weights = [int(w) for w in pool_bytes]
+    total = sum(weights)
+    if total <= 0 or all(w == weights[0] for w in weights):
+        weights = [1] * n
+        total = n
+    floors = [(table_size * w) // total for w in weights]
+    remainders = [(table_size * w) % total for w in weights]
+    leftover = table_size - sum(floors)
+    counts = list(floors)
+    for idx in sorted(range(n), key=lambda i: (-remainders[i], i))[:leftover]:
+        counts[idx] += 1
+    lut = tuple(i for i, c in enumerate(counts) for _ in range(c))
+    return lut, counts
+
+
+def _accepts_shard_idx(fn) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if "shard_idx" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
 class NixlDramClient:
-    """A store over every service: keys are routed by CRC32, so all ranks must see the same sorted service list."""
+    """A store over every service: keys are routed by CRC32 over a capacity-weighted 1024-slot LUT."""
 
     def __init__(self, cfg: NixlDramConfig, name: Optional[str] = None, transport=None):
         self.cfg = cfg
@@ -609,24 +758,33 @@ class NixlDramClient:
         self.services = discover_services(cfg)
         if not self.services:
             raise NixlDramError("no NIXL DRAM L3 service configured")
-        self.rpc = _Rpc([s["endpoint"] for s in self.services], cfg.rpc_timeout_s)
+        allow_mp = (cfg.rpc_codec != "json") and _HAS_MSGSPEC_MSGPACK
+        self.rpc = _Rpc([s["endpoint"] for s in self.services], cfg.rpc_timeout_s, allow_msgpack=allow_mp)
         if transport is None:
             transport = {"nixl": NixlTransport, "shm": ShmTransport, "nvlink": NvlinkTransport}[
                 cfg.transport
             ](self.name, cfg)
         self.transport = transport
+        self._post_takes_shard_idx = _accepts_shard_idx(self.transport.post)
+        self._has_wait_many = callable(getattr(self.transport, "wait_many", None))
         self.remotes = []
-        self.page_units: Dict[int, int] = {}  # buffer address -> bytes no transfer part crosses (set_page_units)
+        self.page_units: Dict[int, int] = {}
+        hello_codecs = ["msgpack", "json"] if allow_mp else ["json"]
         replies, errors = self.rpc.call_many(
             {
-                i: ({"op": "hello", "proto": PROTO, "client": self.name}, None)
+                i: ({"op": "hello", "proto": PROTO, "client": self.name, "codecs": hello_codecs}, None)
                 for i in range(len(self.services))
-            }
+            },
+            force_json=True,
         )
         if errors:
             self.rpc.close()
             raise NixlDramError(f"NIXL DRAM L3 services unreachable: {errors}")
         self.service_names = []
+        self._service_compact_keys: List[bool] = []
+        self._service_pin_on_lookup: List[bool] = []
+        self._service_touch_prefix: List[bool] = []
+        self._shard_evicting: List[bool] = []
         for i in range(len(self.services)):
             hello, payload = replies[i]
             if hello.get("transport") != cfg.transport:
@@ -636,11 +794,17 @@ class NixlDramClient:
                 )
             self.remotes.append(self.transport.add_remote(hello, payload))
             self.service_names.append(hello.get("service"))
-        self.pool_bytes = sum(
-            replies[i][0]["pool_bytes"] for i in range(len(self.services))
+            self._apply_hello_caps(i, hello)
+        self._service_pool_bytes = [
+            int(replies[i][0]["pool_bytes"]) for i in range(len(self.services))
+        ]
+        self.pool_bytes = sum(self._service_pool_bytes)
+        self._route_lut, route_counts = _build_weighted_route_lut(
+            self._service_pool_bytes
         )
         self._seq = itertools.count()
         self._lock = threading.Lock()
+        self._lease_tls = threading.local()
         self._conn = [
             _Conn(replies[i][0].get("pid"), replies[i][0].get("epoch"))
             for i in range(len(self.services))
@@ -669,6 +833,12 @@ class NixlDramClient:
             dropped_mappings=0,
             retried_reads=0,
             retried_writes=0,
+            lookup_lease_hits=0,
+            lookup_lease_misses=0,
+            lookup_lease_released=0,
+            lookup_rpcs_saved=0,
+            touch_prefix_sent=0,
+            touch_prefix_skipped_under_cap=0,
         )
         self._first = {"put": False, "get": False, "verify": False}
         self._verify_logged = time.monotonic()
@@ -687,10 +857,54 @@ class NixlDramClient:
             RECONNECT_MIN_S,
             RECONNECT_MAX_S,
         )
-        # SGLANG_HICACHE_NIXL_DRAM_STAGING_MIB=N: register only an N MiB staging region and bounce every transfer
-        # through it, instead of registering the whole host pool (registering ~1 TB per node slowed every step).
+        logger.info(
+            "HiCache NIXL DRAM L3: weighted route table active (table=%d): %s",
+            len(self._route_lut),
+            ", ".join(
+                f"{self.service_names[i]}={route_counts[i]}/{len(self._route_lut)} "
+                f"({self._service_pool_bytes[i] / (1 << 30):.1f} GiB)"
+                for i in range(len(self.services))
+            ),
+        )
+        logger.info(
+            "HiCache NIXL DRAM L3 v2: codecs=%s compact_keys=%s pin_on_lookup=%s reuse_lookup_lease=%s "
+            "touch_prefix=%s copy_streams=%s",
+            sorted(set(self.rpc.codecs)),
+            any(self._service_compact_keys),
+            any(self._service_pin_on_lookup),
+            cfg.reuse_lookup_lease,
+            any(self._service_touch_prefix),
+            getattr(self.transport, "copy_streams", 1),
+        )
         self._staging = None
         self._init_staging(int(os.environ.get("SGLANG_HICACHE_NIXL_DRAM_STAGING_MIB", "0") or 0))
+
+    def _apply_hello_caps(self, i: int, hello: dict):
+        codec = hello.get("codec", "json")
+        self.rpc.set_codec(i, codec)
+        features = set(hello.get("features") or ())
+        use_compact = bool(
+            self.cfg.compact_keys
+            and hello.get("compact_keys", False)
+            and self.rpc.codecs[i] == "msgpack"
+        )
+        pin_ok = "pin_on_lookup" in features
+        tp_ok = bool(self.cfg.touch_prefix and hello.get("touch_prefix", False))
+        ev_now = bool(hello.get("evicting", 0))
+        while len(self._service_compact_keys) <= i:
+            self._service_compact_keys.append(False)
+            self._service_pin_on_lookup.append(False)
+            self._service_touch_prefix.append(False)
+            self._shard_evicting.append(False)
+        self._service_compact_keys[i] = use_compact
+        self._service_pin_on_lookup[i] = pin_ok
+        self._service_touch_prefix[i] = tp_ok
+        self._shard_evicting[i] = ev_now
+
+    def _wire_keys(self, s: int, keys: Sequence[str]) -> List[Any]:
+        if s < len(self._service_compact_keys) and self._service_compact_keys[s]:
+            return [compact_key(k) for k in keys]
+        return list(keys)
 
     def _init_staging(self, staging_mib: int):
         if staging_mib <= 0:
@@ -703,8 +917,8 @@ class NixlDramClient:
         self._staging = (buf, addr, staging_mib << 20)
         self._stage_t = torch.frombuffer(buf, dtype=torch.uint8)
         self._staging_lock = threading.Lock()
-        self._host_views = []  # (base, size, uint8 tensor over the host buffer), from register_buffer
-        self._row_views = {}  # (buffer index, row bytes) -> [rows, row bytes] view of that buffer
+        self._host_views = []
+        self._row_views = {}
         logger.info("HiCache NIXL DRAM L3: staging region %d MiB registered; host pool is not registered", staging_mib)
 
     # -- helpers
@@ -712,9 +926,12 @@ class NixlDramClient:
         return f"{self.name}:{next(self._seq)}"
 
     def _route(self, keys: Sequence[str]) -> Dict[int, List[int]]:
-        n, groups = len(self.services), {}
+        lut = self._route_lut
+        groups: Dict[int, List[int]] = {}
         for i, k in enumerate(keys):
-            groups.setdefault(zlib.crc32(k.encode()) % n, []).append(i)
+            groups.setdefault(
+                lut[zlib.crc32(k.encode()) & ROUTE_TABLE_MASK], []
+            ).append(i)
         return groups
 
     def _count(self, **kw):
@@ -722,19 +939,16 @@ class NixlDramClient:
             for k, v in kw.items():
                 self.counters[k] += v
 
-    def _call(self, requests):
-        """rpc.call_many, plus the checks a mapped pool needs. A reply names the pool it speaks for (`epoch`); the slot
-        addresses in it are only good in that pool, and a mapped transport (shm, nvlink) reports no error when it
-        copies somewhere else. So a reply for another pool than the mapped one first gets the service re-added (it
-        was replaced), and is thrown away if it still is not the mapped pool's: then it is a late reply of the
-        service that was there before (it sat in this thread's socket while an earlier request timed out)."""
+    def _call(self, requests, force_json: bool = False):
         sent = {s: self._conn[s].epoch for s in requests}
-        replies, errors = self.rpc.call_many(requests)
+        replies, errors = self.rpc.call_many(requests, force_json=force_json)
         for s, (reply, _) in list(replies.items()):
+            if "ev" in reply and s < len(self._shard_evicting):
+                self._shard_evicting[s] = bool(reply["ev"])
             epoch, conn = reply.get("epoch"), self._conn[s]
             if epoch is None or conn.epoch is None or epoch == conn.epoch:
                 continue
-            if epoch in conn.past_epochs:  # a pool this client has left already: nothing to learn about the service
+            if epoch in conn.past_epochs:
                 self._count(stale_replies=1)
                 del replies[s]
                 errors[s] = f"stale reply from {self.rpc.endpoints[s]}: for pool {epoch}, its pool is {conn.epoch}"
@@ -753,7 +967,6 @@ class NixlDramClient:
                 del replies[s]
                 errors[s] = f"stale reply from {self.rpc.endpoints[s]}: for pool {epoch}, its pool is {conn.epoch}"
         for s, e in list(errors.items()):
-            # A request that failed after its service was re-added says nothing about the service that is there now.
             if e.startswith(("send to ", "no reply from ")) and self._conn[s].epoch != sent[s]:
                 errors[s] = f"stale failure ({e}): sent before the service was replaced"
         return replies, errors
@@ -780,8 +993,6 @@ class NixlDramClient:
 
     @staticmethod
     def _descs(items, ptr_parts, size_parts):
-        """Local and remote descriptor rows for [(object index, remote address)]: an object's parts are contiguous in
-        its slot."""
         local, remote = [], []
         for i, addr in items:
             off = 0
@@ -796,13 +1007,10 @@ class NixlDramClient:
     ) -> Dict[int, str]:
         if self._staging is None:
             return self._transfer_direct(op, plans, ptr_parts, size_parts, epochs)
-        with self._staging_lock:  # one staged transfer at a time per client bounds in-flight bytes
+        with self._staging_lock:
             return self._transfer_staged(op, plans, ptr_parts, size_parts)
 
     def _transfer_staged(self, op, plans, ptr_parts, size_parts) -> Dict[int, str]:
-        """Bounce through the registered staging region in chunks. Host parts are grouped by (host buffer, size) and
-        moved with one torch index_select / index_copy_ per group, so the copies run without the GIL; parts that do
-        not sit on a row of their buffer fall back to memmove. A service's state is its worst chunk's."""
         import numpy as np
 
         _, base, cap = self._staging
@@ -827,7 +1035,6 @@ class NixlDramClient:
                 k += 1
             if not chunk:
                 continue
-            # flatten parts: service, host pointer, size, remote address
             svc, ptr, size, raddr = [], [], [], []
             for c in chunk:
                 s, i, addr = items[c]
@@ -839,7 +1046,7 @@ class NixlDramClient:
                     raddr.append(addr + off)
                     off += int(n)
             svc, ptr, size, raddr = (np.asarray(x, dtype=np.int64) for x in (svc, ptr, size, raddr))
-            dst = self._stage_layout(ptr, size)  # staging offset per part
+            dst = self._stage_layout(ptr, size)
             if op == "WRITE":
                 self._stage_copy(True, ptr, size, dst)
             descs = {}
@@ -861,15 +1068,13 @@ class NixlDramClient:
         return state
 
     def _stage_layout(self, ptr, size):
-        """Staging offset of each part: parts are laid out group by group ((host buffer, size) groups, in order of
-        first appearance), so each group is one contiguous [rows, size] block of the staging region."""
         import numpy as np
 
         bases = np.asarray([v[0] for v in self._host_views] or [0], dtype=np.int64)
         buf = np.searchsorted(bases, ptr, side="right") - 1
         key = buf * (1 << 40) + size
         _, first, inv = np.unique(key, return_index=True, return_inverse=True)
-        order = np.argsort(first, kind="stable")  # group ids in order of first appearance
+        order = np.argsort(first, kind="stable")
         rank_of = np.empty_like(order)
         rank_of[order] = np.arange(len(order))
         g = rank_of[inv]
@@ -882,8 +1087,6 @@ class NixlDramClient:
         return dst
 
     def _stage_copy(self, to_stage: bool, ptr, size, dst):
-        """Host parts <-> staging. One torch op per (host buffer, size) group whose parts sit on rows of the buffer;
-        the rest (unregistered addresses, unaligned parts) are copied one by one with memmove."""
         import numpy as np
         import torch
 
@@ -901,7 +1104,7 @@ class NixlDramClient:
                     m = m[ok]
                     if len(m) == 0:
                         continue
-                    if not np.all(np.diff(dst[m]) == n):  # staging rows of a group are contiguous by layout
+                    if not np.all(np.diff(dst[m]) == n):
                         continue
                     rows = self._row_views.get((int(b), int(n)))
                     if rows is None:
@@ -919,16 +1122,12 @@ class NixlDramClient:
             ctypes.memmove(a, b, int(size[j]))
 
     def _post_wait(self, op: str, descs: Dict[int, tuple]) -> Dict[int, str]:
-        """descs: {service: (local, remote, object count)}; post one transfer per service, then wait for all.
-        A service whose transfer ends in ERR gets its NIXL agent re-added (_reconnect) and the transfer is retried
-        once (a READ so a broken connection does not cut the caller's hit prefix; a WRITE rewrites the same bytes into
-        the same reserved slots). A TIMEOUT re-adds only if the registry shows the service's process was replaced."""
         state = self._post_wait_once(op, descs)
         broken = [s for s, v in state.items() if v == "ERR"]
         replaced = [s for s, v in state.items() if v == "TIMEOUT" and self._replaced(s)]
         if broken or replaced:
             again = {s: descs[s] for s in broken if self._reconnect(s)}
-            for s in replaced:  # its data may still be moving: no retry; the slots wait for their lease
+            for s in replaced:
                 self._reconnect(s, "a transfer timeout to a replaced process")
             if again:
                 self._count(**{"retried_reads" if op == "READ" else "retried_writes": len(again)})
@@ -937,7 +1136,6 @@ class NixlDramClient:
         return state
 
     def _replaced(self, s: int) -> bool:
-        """Whether the registry's record of service s names another process than the one this client talks to."""
         if not self.cfg.registry_dir:
             return False
         try:
@@ -956,20 +1154,22 @@ class NixlDramClient:
             if conn.suspect and not self._reconnect(s, "its control plane failed"):
                 state[s] = "ERR"
                 continue
-            if self.remotes[s] is None:  # its mapping was dropped and the re-add has not succeeded yet
+            if self.remotes[s] is None:
                 state[s] = "ERR"
                 continue
             with conn.cv:
-                if conn.reconnecting:  # its agent is being re-added: a miss now, never a wait
+                if conn.reconnecting:
                     state[s] = "ERR"
                     continue
                 if epoch is not None and conn.epoch is not None and epoch != conn.epoch:
-                    # the slots were given out in a pool that another thread has replaced since: never copy there
                     state[s] = "ERR"
                     continue
                 conn.inflight += 1
             try:
-                posted[s] = self.transport.post(op, self.remotes[s], local, remote)
+                if self._post_takes_shard_idx:
+                    posted[s] = self.transport.post(op, self.remotes[s], local, remote, shard_idx=s)
+                else:
+                    posted[s] = self.transport.post(op, self.remotes[s], local, remote)
             except Exception as e:
                 self._leave(s)
                 logger.error(
@@ -981,23 +1181,44 @@ class NixlDramClient:
                 )
                 state[s] = "ERR"
         deadline = time.monotonic() + self.cfg.xfer_timeout_s
-        for s, p in posted.items():
-            state[s] = self.transport.wait(p, deadline)
-            self._leave(s, state[s] == "DONE")
-            if state[s] != "DONE":
-                logger.error(
-                    "HiCache NIXL DRAM L3: %s of %d object(s) on %s: %s%s",
-                    op,
-                    descs[s][2],
-                    self.service_names[s],
-                    state[s],
-                    (
-                        f" after {self.cfg.xfer_timeout_s:.0f} s; its slots stay reserved or pinned until the "
-                        "lease ends, as data may still be moving"
-                        if state[s] == "TIMEOUT"
-                        else ""
-                    ),
-                )
+        if posted and self._has_wait_many:
+            batch_states = self.transport.wait_many(posted, deadline)
+            for s in posted:
+                st = batch_states.get(s, "ERR")
+                state[s] = st
+                self._leave(s, st == "DONE")
+                if st != "DONE":
+                    logger.error(
+                        "HiCache NIXL DRAM L3: %s of %d object(s) on %s: %s%s",
+                        op,
+                        descs[s][2],
+                        self.service_names[s],
+                        st,
+                        (
+                            f" after {self.cfg.xfer_timeout_s:.0f} s; its slots stay reserved or pinned until the "
+                            "lease ends, as data may still be moving"
+                            if st == "TIMEOUT"
+                            else ""
+                        ),
+                    )
+        else:
+            for s, p in posted.items():
+                state[s] = self.transport.wait(p, deadline)
+                self._leave(s, state[s] == "DONE")
+                if state[s] != "DONE":
+                    logger.error(
+                        "HiCache NIXL DRAM L3: %s of %d object(s) on %s: %s%s",
+                        op,
+                        descs[s][2],
+                        self.service_names[s],
+                        state[s],
+                        (
+                            f" after {self.cfg.xfer_timeout_s:.0f} s; its slots stay reserved or pinned until the "
+                            "lease ends, as data may still be moving"
+                            if state[s] == "TIMEOUT"
+                            else ""
+                        ),
+                    )
         failed = sum(1 for v in state.values() if v != "DONE")
         if failed:
             self._count(xfer_errors=failed)
@@ -1008,13 +1229,11 @@ class NixlDramClient:
         with conn.cv:
             conn.inflight -= 1
             if done:
-                conn.backoff = RECONNECT_MIN_S  # the connection works again
+                conn.backoff = RECONNECT_MIN_S
             if conn.reconnecting and conn.inflight == 0:
                 conn.cv.notify_all()
 
     def _reconnect(self, s: int, why: str = "a transfer error") -> bool:
-        """Re-add service s's NIXL agent from a fresh hello (the registry's record must still name the same
-        endpoint). At most one reconnect per service at a time and per backoff interval; callers never wait on it."""
         conn = self._conn[s]
         with conn.cv:
             now = time.monotonic()
@@ -1025,7 +1244,6 @@ class NixlDramClient:
                 conn.reconnecting = True
                 conn.next_try = now + conn.backoff
                 conn.backoff = min(2 * conn.backoff, RECONNECT_MAX_S)
-                # Other threads' transfers on the old agent end first (each ends by its own deadline).
                 drained = conn.cv.wait_for(lambda: conn.inflight == 0, timeout=RECONNECT_DRAIN_S)
         if skip:
             self._count(reconnect_skipped=1)
@@ -1077,9 +1295,18 @@ class NixlDramClient:
                     f"registry {path} names endpoint {rec.get('endpoint')}, this client routes to "
                     f"{self.rpc.endpoints[s]}"
                 )
-        replies, errors = self.rpc.call_many(
-            {s: ({"op": "hello", "proto": PROTO, "client": self.name}, None)}
-        )
+        allow_mp = getattr(self.rpc, "allow_msgpack", False)
+        hello_codecs = ["msgpack", "json"] if allow_mp else ["json"]
+        call_many = self.rpc.call_many
+        try:
+            replies, errors = call_many(
+                {s: ({"op": "hello", "proto": PROTO, "client": self.name, "codecs": hello_codecs}, None)},
+                force_json=True,
+            )
+        except TypeError:
+            replies, errors = call_many(
+                {s: ({"op": "hello", "proto": PROTO, "client": self.name, "codecs": hello_codecs}, None)}
+            )
         if errors:
             self._drop_mapping(s)
             raise NixlDramError(errors[s])
@@ -1089,20 +1316,41 @@ class NixlDramClient:
         if self.remotes[s] is not None:
             try:
                 self.transport.remove_remote(self.remotes[s])
-            except Exception as e:  # already gone (a failed earlier re-add): add it anyway
+            except Exception as e:
                 logger.warning("HiCache NIXL DRAM L3: remove of %s's agent: %r", self.service_names[s], e)
             self.remotes[s] = None
         self.remotes[s] = self.transport.add_remote(hello, payload)
+        if hasattr(self.rpc, "set_codec") and hasattr(self, "_service_compact_keys"):
+            self._apply_hello_caps(s, hello)
         conn = self._conn[s]
         if conn.epoch is not None and conn.epoch != hello.get("epoch"):
             conn.past_epochs.add(conn.epoch)
         conn.epoch = hello.get("epoch")
+        new_pool_bytes = int(hello.get("pool_bytes", self._service_pool_bytes[s]))
+        updated_counts = None
+        with self._lock:
+            if new_pool_bytes != self._service_pool_bytes[s]:
+                self._service_pool_bytes[s] = new_pool_bytes
+                self.pool_bytes = sum(self._service_pool_bytes)
+                new_lut, updated_counts = _build_weighted_route_lut(
+                    self._service_pool_bytes
+                )
+                self._route_lut = new_lut
+                pool_snapshot = list(self._service_pool_bytes)
+        if updated_counts is not None:
+            logger.info(
+                "HiCache NIXL DRAM L3: weighted route table updated after reconnect to %s (table=%d): %s",
+                self.service_names[s],
+                len(self._route_lut),
+                ", ".join(
+                    f"{self.service_names[i]}={updated_counts[i]}/{len(self._route_lut)} "
+                    f"({pool_snapshot[i] / (1 << 30):.1f} GiB)"
+                    for i in range(len(self.services))
+                ),
+            )
         return hello.get("pid")
 
     def _drop_mapping(self, s: int):
-        """Let go of service s's pool when the service cannot be re-added (mapped transports only; called with no
-        transfer in flight). Its control plane is gone, so the mapping is of no use, and a restarted service can
-        only get the node's memory back once every client has dropped the old pool."""
         if not self.transport.mapped_pool or self.remotes[s] is None:
             return
         try:
@@ -1119,9 +1367,6 @@ class NixlDramClient:
         )
 
     def _drop_idle_mapping(self, s: int):
-        """_drop_mapping when service s's control plane fails, unless a transfer is in flight on its mapping (that
-        transfer ends by itself; the next failed request drops). A client whose requests all fail posts no transfer
-        and so never reaches _reconnect: without this it would hold a dead service's pool for good."""
         if not self.transport.mapped_pool:
             return
         conn = self._conn[s]
@@ -1157,23 +1402,114 @@ class NixlDramClient:
     def _transfer_direct(
         self, op: str, plans: Dict[int, list], ptr_parts, size_parts, epochs=None
     ) -> Dict[int, str]:
-        """Post one transfer per service, then wait for all; {service: DONE | ERR | TIMEOUT}."""
         descs = {}
         for s, items in plans.items():
             if items:
                 local, remote = self._descs(items, ptr_parts, size_parts)
-                descs[s] = (local, remote, len(items), (epochs or {}).get(s))  # + the pool the slots are in
+                descs[s] = (local, remote, len(items), (epochs or {}).get(s))
         return self._post_wait(op, descs)
+
+    # -- lookup-lease cache (thread-local, bounded, proactively released)
+    def _lease_batches(self) -> List[dict]:
+        batches = getattr(self._lease_tls, "batches", None)
+        if batches is None:
+            batches = self._lease_tls.batches = []
+        return batches
+
+    def _release_tokens_batch(self, token_pairs: Sequence[Tuple[int, str]]):
+        if not token_pairs:
+            return
+        # Group by shard (each shard takes one release per token; if multiple tokens on same shard, send sequentially)
+        pending = list(token_pairs)
+        while pending:
+            reqs = {}
+            rest = []
+            for s, tok in pending:
+                if s not in reqs:
+                    reqs[s] = ({"op": "release", "token": tok}, None)
+                else:
+                    rest.append((s, tok))
+            _, errors = self._call(reqs)
+            if errors:
+                self._rpc_failed("release", errors)
+            self._count(lookup_lease_released=len(reqs))
+            pending = rest
+
+    def release_lookup_leases(self):
+        """Proactively release any unconsumed thread-local pinned lookup leases (zero pin leaks)."""
+        batches = self._lease_batches()
+        if not batches:
+            return
+        now = time.monotonic()
+        to_release: List[Tuple[int, str]] = []
+        for b in batches:
+            if b["deadline"] > now:
+                for s, tok in b["tokens"].items():
+                    to_release.append((s, tok))
+        batches.clear()
+        self._release_tokens_batch(to_release)
+
+    def _store_lookup_lease(self, batch: dict):
+        batches = self._lease_batches()
+        now = time.monotonic()
+        # Prune expired batches first
+        live = [b for b in batches if b["deadline"] > now]
+        overflow: List[Tuple[int, str]] = []
+        while len(live) >= _MAX_PENDING_LEASE_BATCHES:
+            old = live.pop(0)
+            for s, tok in old["tokens"].items():
+                overflow.append((s, tok))
+        live.append(batch)
+        batches[:] = live
+        if overflow:
+            self._release_tokens_batch(overflow)
+
+    def _consume_lookup_leases(self, keys: Sequence[str]):
+        """Check thread-local lookup leases for ``keys``. Returns:
+        - cached: {key_index: (shard, addr, size, crc, epoch)} for valid leased hits
+        - consumed_tokens: list of (shard, token) to release once READ finishes
+        Any batch matched by >=1 key is popped completely so unused keys in that batch are released promptly."""
+        batches = self._lease_batches()
+        if not batches:
+            return {}, []
+        now = time.monotonic()
+        cached: Dict[int, Tuple[int, int, int, Optional[int], Any]] = {}
+        matched_batch_ids = set()
+        remaining = []
+        for idx, b in enumerate(batches):
+            if b["deadline"] <= now:
+                continue
+            b_keys = b["keys"]
+            hit_any = False
+            for i, k in enumerate(keys):
+                if i in cached:
+                    continue
+                rec = b_keys.get(k)
+                if rec is not None:
+                    s, addr, size, crc = rec
+                    ep = b["epochs"].get(s)
+                    # Only reuse if the shard's pool epoch still matches
+                    if ep is None or self._conn[s].epoch is None or ep == self._conn[s].epoch:
+                        cached[i] = (s, addr, size, crc, ep)
+                        hit_any = True
+            if hit_any:
+                matched_batch_ids.add(idx)
+            else:
+                remaining.append(b)
+        consumed_tokens: List[Tuple[int, str]] = []
+        for idx in matched_batch_ids:
+            for s, tok in batches[idx]["tokens"].items():
+                consumed_tokens.append((s, tok))
+        batches[:] = remaining
+        return cached, consumed_tokens
 
     # -- the store interface MooncakeStore uses
     def set_page_units(self, units: Dict[int, int]):
-        """{buffer address: a whole number of pages in bytes} for buffers registered later (reg_chunk_mib)."""
         self.page_units.update(units)
 
     def register_buffer(self, ptr: int, size: int) -> int:
         ptr, size = int(ptr), int(size)
         if self._staging is not None:
-            # Not registered; a uint8 view of it lets staged copies run as torch ops (staging mode).
             view = (ctypes.c_uint8 * size).from_address(ptr)
             import torch
 
@@ -1183,7 +1519,6 @@ class NixlDramClient:
             logger.info("HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) not registered (staging mode)", ptr, size / (1 << 30))
             return 0
         if os.environ.get("SGLANG_HICACHE_NIXL_DRAM_SKIP_HOST_REGISTER") == "1":
-            # Rig diagnostic: no UCX registration of the host pool; any L3 transfer would then fail.
             logger.info("HiCache NIXL DRAM L3: host buffer 0x%x (%.2f GiB) NOT registered (SKIP_HOST_REGISTER)", ptr, size / (1 << 30))
             return 0
         ranges = registration_ranges(
@@ -1204,33 +1539,83 @@ class NixlDramClient:
         )
         return 0
 
-    def batch_is_exist(self, keys: List[str]) -> List[int]:
+    def batch_is_exist(
+        self,
+        keys: List[str],
+        *,
+        for_write: bool = False,
+        pin_for_read: Optional[bool] = None,
+    ) -> List[int]:
         out = [0] * len(keys)
+        if not keys:
+            return out
         groups = self._route(keys)
-        replies, errors = self._call(
-            {
-                s: ({"op": "exists", "keys": [keys[i] for i in idx]}, None)
-                for s, idx in groups.items()
-            }
+        want_pin = (not for_write) and (
+            self.cfg.reuse_lookup_lease if pin_for_read is None else bool(pin_for_read)
         )
+        lease_s = min(self.cfg.lookup_lease_s, self.cfg.lease_s)
+        tokens: Dict[int, str] = {}
+        reqs: Dict[int, Tuple[dict, Optional[bytes]]] = {}
+        for s, idx in groups.items():
+            wkeys = self._wire_keys(s, [keys[i] for i in idx])
+            if want_pin and s < len(self._service_pin_on_lookup) and self._service_pin_on_lookup[s]:
+                tok = self._token()
+                tokens[s] = tok
+                reqs[s] = (
+                    {"op": "exists", "keys": wkeys, "pin": True, "token": tok, "lease_s": lease_s},
+                    None,
+                )
+            else:
+                req: Dict[str, Any] = {"op": "exists", "keys": wkeys}
+                if for_write:
+                    req["for_write"] = True
+                reqs[s] = (req, None)
+        replies, errors = self._call(reqs)
         if errors:
             self._rpc_failed("exists", errors)
+
+        lease_keys: Dict[str, Tuple[int, int, int, Optional[int]]] = {}
+        lease_tokens: Dict[int, str] = {}
+        lease_epochs: Dict[int, Any] = {}
         for s, (reply, _) in replies.items():
-            for i, present in zip(groups[s], reply["present"]):
+            idx = groups[s]
+            present_list = reply["present"]
+            for i, present in zip(idx, present_list):
                 out[i] = 1 if present else 0
+            if s in tokens and "addrs" in reply:
+                addrs = reply["addrs"]
+                sizes = reply["sizes"]
+                crcs = reply.get("crcs") or [None] * len(idx)
+                pinned_any = False
+                for i, a, sz, crc in zip(idx, addrs, sizes, crcs):
+                    if a >= 0:
+                        lease_keys[keys[i]] = (s, a, sz, crc)
+                        pinned_any = True
+                if pinned_any:
+                    lease_tokens[s] = tokens[s]
+                    lease_epochs[s] = reply.get("epoch")
+
+        if lease_tokens:
+            # Leave 0.5s safety margin before server-side expiry
+            self._store_lookup_lease(
+                {
+                    "tokens": lease_tokens,
+                    "epochs": lease_epochs,
+                    "deadline": time.monotonic() + max(0.5, lease_s - 0.5),
+                    "keys": lease_keys,
+                }
+            )
         self._count(exists_queries=len(keys))
         return out
 
     def _request_all(self, op: str, groups, keys, tokens, per_key=None, **fields):
-        """One ``op`` request per service for its keys (and per_key lists, split the same way); failed services are
-        logged and left out of the replies."""
         per_key = per_key or {}
         replies, errors = self._call(
             {
                 s: (
                     {
                         "op": op,
-                        "keys": [keys[i] for i in idx],
+                        "keys": self._wire_keys(s, [keys[i] for i in idx]),
                         "token": tokens[s],
                         **{k: [v[i] for i in idx] for k, v in per_key.items()},
                         **fields,
@@ -1262,7 +1647,7 @@ class NixlDramClient:
         )
         plans, skipped, busy = self._plan_writes(groups, replies, results)
         crcs = None
-        if self.cfg.verify:  # the caller keeps the pages unchanged until this call returns
+        if self.cfg.verify:
             crcs = {
                 i: _crc32(ptr_parts[i], size_parts[i])
                 for items in plans.values()
@@ -1273,10 +1658,8 @@ class NixlDramClient:
         put, put_bytes = self._commit(
             plans, state, keys, tokens, totals, results, crcs
         )
-        if (
-            busy
-        ):  # written by another writer of the same key: stored only once it committed
-            present = self.batch_is_exist([keys[i] for i in busy])
+        if busy:
+            present = self.batch_is_exist([keys[i] for i in busy], for_write=True, pin_for_read=False)
             for i, p in zip(busy, present):
                 results[i] = 0 if p else ERR_BUSY
             skipped += sum(present)
@@ -1297,8 +1680,6 @@ class NixlDramClient:
 
     @staticmethod
     def _plan_writes(groups, replies, results):
-        """({service: [(object, slot address)]} to write, objects already stored, objects another writer of the same
-        key, hence the same bytes, is writing); a stored object succeeds without a write."""
         plans, skipped, busy, no_space = {}, 0, [], 0
         for s, (reply, _) in replies.items():
             plans[s] = []
@@ -1322,14 +1703,12 @@ class NixlDramClient:
         return plans, skipped, busy
 
     def _commit(self, plans, state, keys, tokens, totals, results, crcs=None):
-        """Publish what was written (with each object's CRC32 under verify), free what failed; a timed-out write
-        keeps its slots until the lease ends. Returns (objects, bytes) stored."""
         commits = {
             s: (
                 {
                     "op": "commit",
                     "token": tokens[s],
-                    "keys": [keys[i] for i, _ in items],
+                    "keys": self._wire_keys(s, [keys[i] for i, _ in items]),
                     "ok": [state.get(s) == "DONE"] * len(items),
                     **({"crcs": [crcs[i] for i, _ in items]} if crcs is not None else {}),
                 },
@@ -1339,7 +1718,7 @@ class NixlDramClient:
             if items and state.get(s) != "TIMEOUT"
         }
         replies, errors = self._call(commits) if commits else ({}, {})
-        if errors:  # the reservations expire with their lease
+        if errors:
             self._rpc_failed("commit", errors)
         put = put_bytes = lost = 0
         for s, items in plans.items():
@@ -1359,30 +1738,119 @@ class NixlDramClient:
             )
         return put, put_bytes
 
+    def touch_prefix(self, prefix_keys: Sequence[str]) -> int:
+        """Eviction-gated prefix-head refresh: sends ``touch_prefix`` ONLY to shards actively evicting."""
+        if not prefix_keys or not self.cfg.touch_prefix:
+            return 0
+        evicting_any = any(
+            self._service_touch_prefix[s] and self._shard_evicting[s]
+            for s in range(len(self._shard_evicting))
+        )
+        if not evicting_any:
+            self._count(touch_prefix_skipped_under_cap=len(prefix_keys))
+            return 0
+        groups = self._route(prefix_keys)
+        reqs = {}
+        sent_n = 0
+        skipped_n = 0
+        for s, idx in groups.items():
+            if s < len(self._shard_evicting) and self._service_touch_prefix[s] and self._shard_evicting[s]:
+                reqs[s] = (
+                    {"op": "touch_prefix", "keys": self._wire_keys(s, [prefix_keys[i] for i in idx])},
+                    None,
+                )
+                sent_n += len(idx)
+            else:
+                skipped_n += len(idx)
+        if skipped_n:
+            self._count(touch_prefix_skipped_under_cap=skipped_n)
+        if not reqs:
+            return 0
+        replies, errors = self._call(reqs)
+        if errors:
+            self._rpc_failed("touch_prefix", errors)
+        self._count(touch_prefix_sent=sent_n)
+        return sum(int(r.get("touched", 0)) for r, _ in replies.values())
+
     def batch_get_into(
-        self, keys: List[str], ptrs: List[Any], sizes: List[Any]
+        self,
+        keys: List[str],
+        ptrs: List[Any],
+        sizes: List[Any],
+        *,
+        prefix_keys: Optional[Sequence[str]] = None,
     ) -> List[int]:
         ptr_parts, size_parts = self._parts(ptrs, sizes)
         totals = [sum(s) for s in size_parts]
         results = [ERR_RPC] * len(keys)
-        groups = self._route(keys)
-        tokens = {s: self._token() for s in groups}
-        replies = self._request_all(
-            "lookup", groups, keys, tokens, lease_s=self.cfg.lease_s
-        )
-        plans, missing = self._plan_reads(groups, replies, totals, results)
-        epochs = {s: reply.get("epoch") for s, (reply, _) in replies.items()}
+        if not keys:
+            return results
+
+        # 1. Try to satisfy keys from thread-local lookup leases pinned during batch_is_exist
+        cached_hits, consumed_lease_tokens = self._consume_lookup_leases(keys)
+        if cached_hits:
+            self._count(lookup_lease_hits=len(cached_hits))
+        uncovered_indices = [i for i in range(len(keys)) if i not in cached_hits]
+        if uncovered_indices:
+            if consumed_lease_tokens:
+                self._count(lookup_lease_misses=len(uncovered_indices))
+        else:
+            # Eliminated the entire lookup RPC round-trip!
+            self._count(lookup_rpcs_saved=1)
+
+        plans: Dict[int, list] = {}
+        epochs: Dict[int, Any] = {}
+        key_crcs: Dict[int, Optional[int]] = {}
+        missing = 0
+        mismatched = 0
+
+        for i, (s, addr, size, crc, ep) in cached_hits.items():
+            if ep is not None:
+                epochs.setdefault(s, ep)
+            key_crcs[i] = crc
+            if size != totals[i]:
+                results[i] = ERR_SIZE
+                mismatched += 1
+            else:
+                plans.setdefault(s, []).append((i, addr))
+
+        # 2. Fallback lookup RPC only for keys not covered by a valid lookup lease
+        lookup_replies: Dict[int, Tuple[dict, Optional[bytes]]] = {}
+        lookup_tokens: Dict[int, str] = {}
+        if uncovered_indices:
+            sub_keys = [keys[i] for i in uncovered_indices]
+            sub_groups_rel = self._route(sub_keys)
+            # Map back to original key indices
+            sub_groups = {
+                s: [uncovered_indices[j] for j in rel] for s, rel in sub_groups_rel.items()
+            }
+            lookup_tokens = {s: self._token() for s in sub_groups}
+            lookup_replies = self._request_all(
+                "lookup", sub_groups, keys, lookup_tokens, lease_s=self.cfg.lease_s
+            )
+            for s, (reply, _) in lookup_replies.items():
+                epochs[s] = reply.get("epoch")
+                crcs = reply.get("crcs") or [None] * len(sub_groups[s])
+                for i, addr, size, crc in zip(sub_groups[s], reply["addrs"], reply["sizes"], crcs):
+                    key_crcs[i] = crc
+                    if addr < 0:
+                        results[i] = ERR_MISSING
+                        missing += 1
+                    elif size != totals[i]:
+                        results[i] = ERR_SIZE
+                        mismatched += 1
+                    else:
+                        plans.setdefault(s, []).append((i, addr))
+
+        if mismatched:
+            logger.error(
+                "HiCache NIXL DRAM L3: %d stored object(s) differ in size from the page they would fill; not read",
+                mismatched,
+            )
+
+        # 3. Execute concurrent multi-stream NVLink / NIXL / SHM READ transfer
         state = self._transfer("READ", plans, ptr_parts, size_parts, epochs)
-        pinned = {
-            s
-            for s, (reply, _) in replies.items()
-            if max(reply["addrs"]) >= 0 and state.get(s) != "TIMEOUT"
-        }
-        _, errors = self._call(
-            {s: ({"op": "release", "token": tokens[s]}, None) for s in pinned}
-        )
-        if errors:  # the pins expire with their lease
-            self._rpc_failed("release", errors)
+
         got = got_bytes = 0
         for s, items in plans.items():
             for i, _ in items:
@@ -1392,9 +1860,72 @@ class NixlDramClient:
                     got_bytes += totals[i]
                 else:
                     results[i] = ERR_XFER
+
+        # 4. Release all pinned tokens (both consumed lookup leases and fallback lookups)
+        #    AND piggyback eviction-gated prefix-head refresh onto the exact same call_many batch!
+        release_pairs: List[Tuple[int, str]] = []
+        seen_tok = set()
+        for s, tok in consumed_lease_tokens:
+            if state.get(s) != "TIMEOUT" and (s, tok) not in seen_tok:
+                seen_tok.add((s, tok))
+                release_pairs.append((s, tok))
+        for s, (reply, _) in lookup_replies.items():
+            if reply["addrs"] and max(reply["addrs"]) >= 0 and state.get(s) != "TIMEOUT":
+                tok = lookup_tokens[s]
+                if (s, tok) not in seen_tok:
+                    seen_tok.add((s, tok))
+                    release_pairs.append((s, tok))
+
+        touch_by_shard: Dict[int, List[Any]] = {}
+        if prefix_keys and got > 0 and self.cfg.touch_prefix:
+            evicting_any = any(
+                self._service_touch_prefix[s] and self._shard_evicting[s]
+                for s in range(len(self._shard_evicting))
+            )
+            if not evicting_any:
+                self._count(touch_prefix_skipped_under_cap=len(prefix_keys))
+            else:
+                pgroups = self._route(prefix_keys)
+                sent_n = skipped_n = 0
+                for s, pidx in pgroups.items():
+                    if s < len(self._shard_evicting) and self._service_touch_prefix[s] and self._shard_evicting[s]:
+                        touch_by_shard[s] = self._wire_keys(s, [prefix_keys[i] for i in pidx])
+                        sent_n += len(pidx)
+                    else:
+                        skipped_n += len(pidx)
+                if sent_n:
+                    self._count(touch_prefix_sent=sent_n)
+                if skipped_n:
+                    self._count(touch_prefix_skipped_under_cap=skipped_n)
+
+        # Combine first release per shard + standalone touch_prefix for non-releasing shards into ONE call_many!
+        pending = list(release_pairs)
+        first_round = True
+        while pending or (first_round and touch_by_shard):
+            reqs: Dict[int, Tuple[dict, Optional[bytes]]] = {}
+            rest: List[Tuple[int, str]] = []
+            for s, tok in pending:
+                if s not in reqs:
+                    req: Dict[str, Any] = {"op": "release", "token": tok}
+                    if first_round and s in touch_by_shard:
+                        req["touch_keys"] = touch_by_shard.pop(s)
+                    reqs[s] = (req, None)
+                else:
+                    rest.append((s, tok))
+            if first_round and touch_by_shard:
+                for s, wkeys in list(touch_by_shard.items()):
+                    reqs[s] = ({"op": "touch_prefix", "keys": wkeys}, None)
+                touch_by_shard.clear()
+            if reqs:
+                _, errors = self._call(reqs)
+                if errors:
+                    self._rpc_failed("release", errors)
+            pending = rest
+            first_round = False
+
         if self.cfg.verify:
             got, got_bytes = self._verify_reads(
-                groups, replies, plans, state, keys, ptr_parts, size_parts, totals, results, got, got_bytes
+                plans, state, keys, ptr_parts, size_parts, totals, results, key_crcs, got, got_bytes
             )
         self._count(
             gets=got,
@@ -1412,21 +1943,18 @@ class NixlDramClient:
         return results
 
     def _verify_reads(
-        self, groups, replies, plans, state, keys, ptr_parts, size_parts, totals, results, got, got_bytes
+        self, plans, state, keys, ptr_parts, size_parts, totals, results, key_crcs, got, got_bytes
     ):
-        """Check each object read against the CRC32 its writer committed; a mismatch becomes ERR_VERIFY. A service
-        that keeps no CRC for an object (written without verify) leaves it unchecked."""
         ok = bad = unknown = 0
         first_bad = None
         for s, items in plans.items():
             if state.get(s) != "DONE":
                 continue
-            reply = replies[s][0]
-            want = dict(zip(groups[s], reply.get("crcs") or [None] * len(groups[s])))
             for i, _ in items:
-                if want.get(i) is None:
+                want = key_crcs.get(i)
+                if want is None:
                     unknown += 1
-                elif _crc32(ptr_parts[i], size_parts[i]) == want[i]:
+                elif _crc32(ptr_parts[i], size_parts[i]) == want:
                     ok += 1
                 else:
                     bad += 1
@@ -1459,41 +1987,21 @@ class NixlDramClient:
             )
         return got, got_bytes
 
-    @staticmethod
-    def _plan_reads(groups, replies, totals, results):
-        """{service: [(object, slot address)]} to read; a stored object of another size is never read."""
-        plans, missing, mismatched = {}, 0, 0
-        for s, (reply, _) in replies.items():
-            plans[s] = []
-            for i, addr, size in zip(groups[s], reply["addrs"], reply["sizes"]):
-                if addr < 0:
-                    results[i] = ERR_MISSING
-                    missing += 1
-                elif size != totals[i]:
-                    results[i] = ERR_SIZE
-                    mismatched += 1
-                else:
-                    plans[s].append((i, addr))
-        if mismatched:
-            logger.error(
-                "HiCache NIXL DRAM L3: %d stored object(s) differ in size from the page they would fill; "
-                "not read",
-                mismatched,
-            )
-        return plans, missing
-
     def batch_put_from_multi_buffers(self, keys, ptrs, sizes) -> List[int]:
         return self.batch_put_from(keys, ptrs, sizes)
 
-    def batch_get_into_multi_buffers(self, keys, ptrs, sizes) -> List[int]:
-        return self.batch_get_into(keys, ptrs, sizes)
+    def batch_get_into_multi_buffers(self, keys, ptrs, sizes, *, prefix_keys=None) -> List[int]:
+        return self.batch_get_into(keys, ptrs, sizes, prefix_keys=prefix_keys)
 
     def remove_all(self) -> int:
+        self.release_lookup_leases()
         replies, errors = self.rpc.call_many(
             {s: ({"op": "clear"}, None) for s in range(len(self.services))}
         )
         if errors:
             self._rpc_failed("clear", errors)
+        for s in range(len(self._shard_evicting)):
+            self._shard_evicting[s] = False
         return sum(r["removed"] for r, _ in replies.values())
 
     def service_stats(self) -> Dict[str, dict]:
@@ -1505,6 +2013,10 @@ class NixlDramClient:
         return {self.service_names[s]: r for s, (r, _) in replies.items()}
 
     def close(self):
+        try:
+            self.release_lookup_leases()
+        except Exception:
+            pass
         if self.cfg.verify:
             c = dict(self.counters)
             logger.info(
