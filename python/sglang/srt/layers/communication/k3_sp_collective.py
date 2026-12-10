@@ -43,6 +43,7 @@ class _State:
     def __init__(self, group: GroupCoordinator, lease: WorkspaceLease):
         self.group = group
         self.lease = lease
+        self.buffers: dict[str, k3_ar_fusion.SymmBuffer] = {}
 
     @property
     def push_slot_bytes(self) -> int:
@@ -148,7 +149,10 @@ def _create_sp_symm_buffers(state: _State) -> None:
     if envs.SGLANG_K3_SP_ATTN_RES.get():
         names.append(_ATTN_RES_AG)
     for name in names:
-        _symm_buffer(state, name, 1, _HIDDEN_SIZE, torch.bfloat16)
+        state.buffers[name] = k3_ar_fusion.request_buffer(
+            name, _HIDDEN_SIZE, group_name=state.group.cpu_group.group_name
+        )
+        state.buffers[name].bind()
 
 
 def enabled() -> bool:
@@ -159,9 +163,9 @@ def _symm_buffer(
     state: _State, name: str, rows: int, width: int, dtype: torch.dtype
 ) -> torch.Tensor:
     """Named persistent symmetric buffer over the group this module reduces on."""
-    return k3_ar_fusion.request_buffer(
-        name, width, dtype, group_name=state.group.cpu_group.group_name
-    ).rows(rows)
+    buffer = state.buffers[name]
+    assert (width, dtype) == (buffer.width, torch.bfloat16), (name, width, dtype)
+    return buffer.rows(rows)
 
 
 def requires_symmetric_rs(
@@ -547,7 +551,9 @@ def request_partial(name: str, width: int) -> k3_ar_fusion.SymmBuffer:
 
 def finalize_buffers() -> None:
     """Bind the requested K3 buffers now; the SP ones only when they would be read."""
-    k3_ar_fusion.finalize_buffers(fallback=_sp_multicast())
+    k3_ar_fusion.finalize_buffers()
+    if _sp_multicast():
+        k3_ar_fusion.bind_fallback_buffers()
 
 
 def sp_all_gather(
@@ -558,13 +564,9 @@ def sp_all_gather(
     world_size = get_parallel().tp_group.world_size
     rows = local_rows.shape[0] * world_size
     assert local_rows.shape[1] == buffer.width, (local_rows.shape, buffer.name)
-    output = (
-        buffer.try_rows(rows)
-        if _sp_kernel_takes(local_rows, local_rows.shape[0])
-        else None
-    )
-    if output is None:
+    if not (_sp_kernel_takes(local_rows, local_rows.shape[0]) and buffer.fits(rows)):
         return layernorm_sp.all_gather_token_rows(local_rows, total_rows=total_rows)
+    output = buffer.rows(rows)
     from sglang.kernels.ops.communication import sp_collective
 
     sp_collective.all_gather_direct(
@@ -583,11 +585,9 @@ def sp_partial_rows(
     """``[like.shape[0], buffer.width]`` storage for a TP-partial output that
     sp_reduce_scatter can read in place."""
     rows = like.shape[0]
-    if _sp_multicast():
-        padded = ceil_align(rows, get_parallel().tp_group.world_size)
-        output = buffer.try_rows(padded)
-        if output is not None:
-            return output[:rows]
+    padded = ceil_align(rows, get_parallel().tp_group.world_size)
+    if _sp_multicast() and buffer.fits(padded):
+        return buffer.rows(padded)[:rows]
     return like.new_empty((rows, buffer.width))
 
 

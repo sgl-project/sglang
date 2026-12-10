@@ -259,82 +259,73 @@ class SymmBuffer(msgspec.Struct, frozen=True, kw_only=True):
 
     name: str
     width: int
-    dtype: torch.dtype
     group_name: Optional[str]
+    # Its readers have an NCCL path, so a binding without multicast is not fatal.
     fallback: bool
 
+    def bind(self) -> bool:
+        """Rendezvous on first use (collective); False without multicast."""
+        return self._buffer() is not None
+
+    def fits(self, n: int) -> bool:
+        return n <= _max_buffer_rows() and self.bind()
+
     def rows(self, n: int) -> torch.Tensor:
-        buf = self._bind()
+        buf = self._buffer()
         assert buf is not None and 0 < n <= buf.max_rows, (self.name, n)
         return buf.region[:n]
 
-    def try_rows(self, n: int) -> Optional[torch.Tensor]:
-        """:meth:`rows`, or None for the caller's NCCL path."""
-        if n > _max_buffer_rows():
-            return None
-        buf = self._bind()
-        if buf is None:
-            return None
-        assert n > 0, self.name
-        return buf.region[:n]
-
-    def _bind(self) -> Optional[_Buffer]:
-        group_name = self.group_name
-        if group_name is None:
-            from sglang.srt.runtime_context import get_parallel
-
-            group_name = get_parallel().tp_group.cpu_group.group_name
-        buf = ctx.get_buffer(
-            f"k3_symm:{self.name}",
-            lambda: _create_buffer(self.name, self.width, self.dtype, group_name),
-        )
+    def _buffer(self) -> Optional[_Buffer]:
         # Cached as False without multicast, so the rendezvous runs once per name.
+        buf = ctx.get_buffer(f"k3_symm:{self.name}", self._create)
         if buf is not False:
             return buf
         if not self.fallback:
             raise RuntimeError(f"K3 symm buffer {self.name!r} has no multicast mapping")
         return None
 
-
-def _requests() -> dict[str, SymmBuffer]:
-    return ctx.get_buffer("k3_symm_requests", dict)
+    def _create(self) -> _Buffer | Literal[False]:
+        group_name = self.group_name
+        if group_name is None:
+            group_name = ctx.get_parallel().tp_group.cpu_group.group_name
+        return _create_buffer(self.name, self.width, torch.bfloat16, group_name)
 
 
 def request_buffer(
     name: str,
     width: int,
-    dtype: torch.dtype = torch.bfloat16,
     *,
     group_name: Optional[str] = None,
     fallback: bool = False,
 ) -> SymmBuffer:
-    """The handle for buffer ``name``. ``fallback``: the caller has an NCCL path
-    and reads it with :meth:`SymmBuffer.try_rows`."""
-    requests = _requests()
-    held = requests.get(name)
-    if held is None:
-        held = requests[name] = SymmBuffer(
-            name=name,
-            width=width,
-            dtype=dtype,
-            group_name=group_name,
-            fallback=fallback,
+    """The handle for buffer ``name``, recorded in request order for binding."""
+    requested = ctx.get_resources().k3_symm_buffers
+    buffer = requested.get(name)
+    if buffer is None:
+        buffer = requested[name] = SymmBuffer(
+            name=name, width=width, group_name=group_name, fallback=fallback
         )
-    assert (held.width, held.dtype) == (width, dtype), held
-    return held
+    assert buffer.width == width, (buffer, width)
+    return buffer
 
 
-def finalize_buffers(*, fallback: bool) -> None:
-    """Bind the TP workspace and the requested buffers now, in request order
-    (collective): those without an NCCL path first, then, with ``fallback``, the
-    others."""
+def finalize_buffers() -> None:
+    """Bind the TP workspace, then the requested buffers without an NCCL path
+    (collective), ahead of any binding that can fall back."""
     state = _get_state()
     if state is None:
         return
     state.lease.finalize()
-    for buf in sorted(_requests().values(), key=lambda b: b.fallback):
-        if fallback or not buf.fallback:
-            buf._bind()
+    for buffer in ctx.get_resources().k3_symm_buffers.values():
+        if not buffer.fallback:
+            buffer.bind()
+
+
+def bind_fallback_buffers() -> None:
+    """Bind the requested buffers whose readers have an NCCL path (collective)."""
+    for buffer in ctx.get_resources().k3_symm_buffers.values():
+        if buffer.fallback:
+            buffer.bind()
 
 
 def find_mc_ptr(x: torch.Tensor) -> Optional[int]:

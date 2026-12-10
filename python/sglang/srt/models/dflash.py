@@ -221,11 +221,12 @@ def _fused_candidate_all_gather(
         return None
     # The kernel copies raw 16 B vectors; bf16 is only its host-side dtype check.
     # One buffer per k: a buffer name fixes its width.
-    out = k3_ar_fusion.request_buffer(
+    buffer = k3_ar_fusion.request_buffer(
         f"dflash_candidate_ag_k{k}", tp * 4 * k, fallback=True
-    ).try_rows(rows)
-    if out is None:
+    )
+    if not buffer.fits(rows):
         return None
+    out = buffer.rows(rows)
     payload = torch.empty((rows, 2 * k), dtype=torch.int32, device=vals.device)
     payload[:, :k].view(torch.float32).copy_(vals)
     payload[:, k:].copy_(global_ids)

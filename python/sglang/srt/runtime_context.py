@@ -673,6 +673,9 @@ class Resources(_FlagGroupBase):
     expert_location_metadata: Any = None
     # LPLB: layer_id -> solver.
     lplb_solvers: dict = msgspec.field(default_factory=dict)
+    # Kimi-K3 symmetric buffers in request order: name -> SymmBuffer
+    # (owning accessor in layers.communication.k3_ar_fusion).
+    k3_symm_buffers: dict = msgspec.field(default_factory=dict)
     # Named side streams (see RuntimeContext.get_stream): name -> stream.
     streams: dict = msgspec.field(default_factory=dict)
     # Named persistent buffers (see RuntimeContext.get_buffer): name -> tensor.
