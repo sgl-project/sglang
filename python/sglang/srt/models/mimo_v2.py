@@ -71,6 +71,7 @@ from sglang.srt.layers.moe.topk import (
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     is_deepep_class_backend,
+    is_draft_moe_model,
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -104,7 +105,6 @@ from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_forward,
     get_parallel,
 )
@@ -255,7 +255,6 @@ def _resolve_deferred_qkv_scale_inv(
 
         weight_rows = weight_data.shape[0]
         rows_per_ckpt_shard = weight_rows // shards_per_rank
-        block_k = ckpt_scale.shape[1]
 
         device = weight_data.device
         dequant_shards = []
@@ -499,11 +498,11 @@ class MiMoV2MoE(nn.Module):
             self.experts.quant_method, Mxfp4FlashinferTrtllmMoEMethod
         )
         self._uses_expert_remap = (
-            not get_flags().moe.in_speculative_scope and is_expert_remapping_enabled()
+            not is_draft_moe_model() and is_expert_remapping_enabled()
         )
         use_bypassed_topk = (
             uses_cutedsl_ar_fusion()
-            and not get_flags().moe.in_speculative_scope
+            and not is_draft_moe_model()
             and not self._uses_expert_remap
             and not get_exec().features.enable_return_routed_experts
             and get_exec().moe.expert_distribution_recorder_mode is None
@@ -970,7 +969,7 @@ class MiMoV2DecoderLayer(nn.Module):
         attn, ffn = self.stage_facts(config, layer_id)
         fusions = (
             CuteDSLFusion()
-            if uses_cutedsl_ar_fusion() and not get_flags().moe.in_speculative_scope
+            if uses_cutedsl_ar_fusion() and not is_draft_moe_model()
             else None
         )
         self.attn_boundary, self.ffn_boundary = append_stages(
@@ -1139,12 +1138,6 @@ class MiMoV2Model(nn.Module):
                 label="MiMo",
                 include_shared_expert=False,
             )
-
-    def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        if hasattr(self.config, "scale_emb"):
-            return self.get_input_embeddings()(input_ids) * self.config.scale_emb
-        else:
-            return self.get_input_embeddings()(input_ids)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.embed_tokens
@@ -1349,12 +1342,6 @@ class MiMoV2ForCausalLM(nn.Module, AudioEncoderMixin):
     @property
     def routed_experts_weights_of_layer(self):
         return self._routed_experts_weights_of_layer.value
-
-    def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        assert self.model is not None, (
-            "get_input_embedding() is not available in encoder_only mode"
-        )
-        return self.model.get_input_embedding(input_ids)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)

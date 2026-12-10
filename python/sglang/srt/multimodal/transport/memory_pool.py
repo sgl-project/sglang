@@ -16,6 +16,10 @@ DATA_ALIGNMENT = 256
 DEFAULT_MAX_INFLIGHT_SLICES = 4096
 
 
+class InactivePoolLeaseError(RuntimeError):
+    """The requested pool generation is no longer active."""
+
+
 def get_mm_feature_consumer_count() -> int:
     """Number of scheduler ranks receiving one routed multimodal request."""
     parallel = get_parallel()
@@ -237,10 +241,6 @@ class StreamOrderedMmFeaturePool:
         self._recycle_thread.start()
 
     @property
-    def usable_size(self) -> int:
-        return self.memory_size - self.data_start
-
-    @property
     def active_lease_count(self) -> int:
         with self._lock:
             return len(self._occupied)
@@ -368,6 +368,21 @@ class StreamOrderedMmFeaturePool:
             raise
         return lease, destination
 
+    def copy_lease_to_host(
+        self, *, start: int, nbytes: int, ready_byte_offset: int, generation: int
+    ) -> torch.Tensor:
+        """Copy a lease's bytes to host once its producer copy has landed."""
+        # torch.cuda.device() does not bind a context in a new thread,
+        # and the driver wait below needs one.
+        torch.cuda.set_device(self.device_id)
+        stream_wait_value32(
+            self.device_id,
+            self.base_address + ready_byte_offset,
+            generation,
+            self.transport_name,
+        )
+        return self.byte_tensor[start : start + nbytes].to("cpu", copy=True)
+
     def cancel_lease(
         self,
         *,
@@ -392,7 +407,7 @@ class StreamOrderedMmFeaturePool:
                 or lease.ready_byte_offset != ready_byte_offset
                 or lease.ack_byte_offset != ack_byte_offset
             ):
-                raise RuntimeError(
+                raise InactivePoolLeaseError(
                     f"Cannot cancel inactive {self.transport_name} pool lease "
                     f"(slot={slot}, generation={generation})"
                 )
