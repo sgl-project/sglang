@@ -57,7 +57,7 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype_for_device
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_gfx1250_supported
@@ -86,8 +86,7 @@ _TARGET_WG_PER_CU = 1.5 if _is_hip else 2.0
 # halving from bf16→fp8 = 2× saving — net ~46% read bandwidth reduction).
 _FP8_GROUP_SIZE = 64
 # Match the KV-cache write format: fnuz only on AMD gfx942; Other platform e.g.
-# gfx950 store e4m3fn. See quantization/dsa_quant_k_cache.py / indexer.py FP8_DTYPE.
-_FP8_DTYPE = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
+# gfx950 store e4m3fn. Select the format from the actual cache device.
 
 
 # --- layer-aware split-K (SGLANG_MLA_HCA_KV_SPLITS, 0 = keep the heuristic) --
@@ -714,7 +713,7 @@ def _sparse_attn_v4_paged_decode_triton(
     exp2 softmax, CG-safe heuristic. ``block_h`` and ``kv_splits`` are
     escape hatches for benchmarks; production callers pass neither.
 
-    When ``kv_scales`` is provided, ``unified_kv`` must be e4m3fnuz and
+    When ``kv_scales`` is provided, ``unified_kv`` must use its device's FP8 format and
     ``kv_scales`` must be ``[total_pages, D // GROUP_SIZE]`` fp32 — 1xGROUP_SIZE
     block-scale quantization. Dequant happens in-kernel; the dot still runs
     in q.dtype.
@@ -730,10 +729,11 @@ def _sparse_attn_v4_paged_decode_triton(
 
     quant_kv = kv_scales is not None
     if quant_kv:
-        if unified_kv.dtype != _FP8_DTYPE:
+        expected_fp8_dtype = fp8_dtype_for_device(unified_kv.device.index)
+        if unified_kv.dtype != expected_fp8_dtype:
             raise RuntimeError(
                 f"kv_scales supplied but unified_kv is {unified_kv.dtype}, "
-                f"expected {_FP8_DTYPE}"
+                f"expected {expected_fp8_dtype}"
             )
         if kv_scales.dtype != torch.float32:
             raise RuntimeError(f"kv_scales must be fp32, got {kv_scales.dtype}")

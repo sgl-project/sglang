@@ -8,6 +8,7 @@ contiguous copy on both sides. Main and index share host page indices.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import threading
 
@@ -21,6 +22,7 @@ from sglang.srt.mem_cache.pool_host.base import (
 )
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
+    _hip_runtime,
     get_allocator_from_storage,
 )
 from sglang.srt.utils import is_cuda, is_hip
@@ -174,9 +176,33 @@ class MiniMaxM3Nvfp4IndexKPoolHost(HostKVCache):
         from sglang.kernels.ops.kvcache.nvfp4_hicache import warmup_page_row_transfer
 
         # The kernel IO backend has no fallback; fail at construction, not mid-serving.
+        host_base = self.kv_buffer.data_ptr()
+        mapped_base = host_base
+        if _is_hip:
+            runtime = _hip_runtime()
+            get_device_pointer = runtime.hipHostGetDevicePointer
+            get_device_pointer.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+                ctypes.c_uint,
+            ]
+            get_device_pointer.restype = ctypes.c_int
+            mapped = ctypes.c_void_p()
+            rc = get_device_pointer(ctypes.byref(mapped), host_base, 0)
+            if rc != 0 or not mapped.value:
+                raise RuntimeError(
+                    "MiniMax NVFP4 HiCache needs device-accessible HIP host memory "
+                    f"(hipHostGetDevicePointer rc={rc}). For the default allocator, "
+                    "set HSA_USERPTR_FOR_PAGED_MEM=0 before starting the server "
+                    "to allocate the host pool with hipHostMalloc."
+                )
+            mapped_base = mapped.value
         warmup_page_row_transfer()
         host_table = torch.tensor(
-            [self._host_layer_pages(i).data_ptr() for i in range(self.layer_num)],
+            [
+                mapped_base + self._host_layer_pages(i).data_ptr() - host_base
+                for i in range(self.layer_num)
+            ],
             dtype=torch.uint64,
             device=device,
         )
