@@ -91,6 +91,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
             cache_request_handle=CacheRequestHandle("req_mamba_defer", 0),
             kv=ReqKvInfo(),
             session=session,
+            shares_history=False,
             to_finish=None,
             prefix_len=128,
             host_hit_length=0,
@@ -308,6 +309,24 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         self.assertIs(req.kv, active_slot.kv)
         self.assertEqual(int(active_slot.kv.mamba_pool_idx.item()), 99)
         self.assertEqual(sorted(free_mamba_slots), [10, 11, 12])
+
+    def test_attention_only_skips_mamba_snapshot_and_rollback(self):
+        sched, req, _, _ = self._build_fixture(trigger="should_defer")
+        sched.token_to_kv_pool_allocator.state_slots = None
+
+        class _NoHoldsMambaRead:
+            @property
+            def holds_mamba(self):
+                raise AssertionError("holds_mamba should not be read without state")
+
+        req.kv = _NoHoldsMambaRead()
+        req.init_next_round_input = Mock()
+        sched._drop_unadmitted_match = Mock()
+
+        plan = sched.get_new_batch_prefill(sched.running_batch)
+
+        self.assertIsNone(plan.batch_to_run)
+        sched._drop_unadmitted_match.assert_not_called()
 
 
 if __name__ == "__main__":

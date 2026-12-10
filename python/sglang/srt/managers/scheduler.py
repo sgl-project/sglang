@@ -5420,6 +5420,7 @@ class Scheduler(
                 )
 
         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
+        has_mamba_state = mamba_allocator is not None
         # State-aware admission binds copy-on-write slots with the request row.
         state_aware_admission = (
             getattr(getattr(adder, "memory_budget", None), "has_state_slots", False)
@@ -5528,8 +5529,12 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            kv_before = req.kv
-            had_mamba_before = bool(getattr(kv_before, "holds_mamba", False))
+            if has_mamba_state:
+                kv_before = req.kv
+                had_mamba_before = bool(getattr(kv_before, "holds_mamba", False))
+            else:
+                kv_before = None
+                had_mamba_before = False
             # On a shared memory or state-aware pool, the match takes no state
             # slot: admission prices it, and the slot is bound with the row. A
             # request this pass leaves queued drops the copy (and any state slot
@@ -5539,16 +5544,18 @@ class Scheduler(
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
             if adder.should_defer(req):
-                self._drop_unadmitted_match(
-                    req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                )
+                if has_mamba_state:
+                    self._drop_unadmitted_match(
+                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                    )
                 break
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
-                self._drop_unadmitted_match(
-                    req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                )
+                if has_mamba_state:
+                    self._drop_unadmitted_match(
+                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                    )
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
                 continue
@@ -5556,9 +5563,10 @@ class Scheduler(
                 staging_ready = buffer_pipeline.prepare_staged_prefetch(req)
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
-                    self._drop_unadmitted_match(
-                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                    )
+                    if has_mamba_state:
+                        self._drop_unadmitted_match(
+                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                        )
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
@@ -5588,9 +5596,10 @@ class Scheduler(
                 # lifecycle and freeing them here causes double-free.
                 added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
-                    self._drop_unadmitted_match(
-                        req, had_mamba_before=had_mamba_before, kv_before=kv_before
-                    )
+                    if has_mamba_state:
+                        self._drop_unadmitted_match(
+                            req, had_mamba_before=had_mamba_before, kv_before=kv_before
+                        )
                     if res == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
                 if res == AddReqResult.UNSCHEDULABLE and not added:
