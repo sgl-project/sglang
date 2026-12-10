@@ -290,7 +290,6 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                 )
                 out = SimpleNamespace(
                     next_token_logits=torch.zeros((2, 4)),
-                    draft_topk_index=None,
                     hidden_states=torch.zeros((2, 2)),
                 )
                 runner._replay_graph = lambda key, fb: order.append("replay") or out

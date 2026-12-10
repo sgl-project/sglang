@@ -99,7 +99,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     # Set in __init__; the defaults keep a runner built without it on the stock path.
     keep_hidden_in_place: bool = False
-    mtp_draft_head_tp: bool = False
     in_graph_metadata_prep_done: Optional[torch.cuda.Event] = None
     _runtime_optimization: bool = False
     kv_reuse_guard = None
@@ -111,11 +110,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         *,
         draft_extend_attn_backend=None,
         speculative_num_steps: Optional[int] = None,
-        draft_head_tp: bool = False,
     ):
         # Parse args
         self.eagle_worker = eagle_worker
-        self.mtp_draft_head_tp = draft_head_tp
         self.model_runner = model_runner = eagle_worker.draft_runner
         # An unchanged top-k-1 batch reads these rows before this runner's next
         # replay, so the generic relay lease need not copy them out.
@@ -257,12 +254,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 vocab_size = self.model_runner.model_config.vocab_size
 
             next_token_logits_buffer = (
-                None
-                if self.mtp_draft_head_tp
-                else (
-                    self.model_runner.graph_shared_output.get_logits_buffer(
-                        vocab_size, rows=self.max_bs
-                    )
+                self.model_runner.graph_shared_output.get_logits_buffer(
+                    vocab_size, rows=self.max_bs
                 )
             )
 
@@ -458,11 +451,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         num_correct_drafts = buffers.num_correct_drafts[:bs]
         num_accept_tokens = buffers.num_accept_tokens[:bs]
         select_index = buffers.select_index[:bs]
-        next_token_logits_buffer = (
-            buffers.next_token_logits_buffer[:bs]
-            if buffers.next_token_logits_buffer is not None
-            else None
-        )
+        next_token_logits_buffer = buffers.next_token_logits_buffer[:bs]
 
         # The worker samples only the last accepted row from each request.
         # Keep the full tree width for the draft forward, but run the lm_head
@@ -510,7 +499,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
         forward_batch = ForwardBatch(
             forward_mode=self.forward_mode,
-            mtp_draft_head_tp=self.mtp_draft_head_tp,
             batch_size=bs,
             input_ids=input_ids,
             req_pool_indices=req_pool_indices,
@@ -796,11 +784,6 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 None
                 if out.next_token_logits is None
                 else out.next_token_logits[:raw_bs]
-            ),
-            draft_topk_index=(
-                out.draft_topk_index[:raw_bs].clone()
-                if out.draft_topk_index is not None
-                else None
             ),
             # The unchanged megakernel batch consumes the graph-owned rows before
             # replay; every other path detaches the recurrent state from that buffer.
