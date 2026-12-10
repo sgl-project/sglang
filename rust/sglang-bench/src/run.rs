@@ -739,6 +739,26 @@ mod tests {
     }
 
     #[test]
+    fn fixed_interval_requires_a_finite_request_rate() {
+        // A malformed header keeps the test offline if the rate check regresses.
+        let args = Args::parse_from([
+            "sglang-bench",
+            "--qps-fixed-interval",
+            "--request-rate",
+            "inf",
+            "--worker-threads",
+            "1",
+            "--header",
+            "no-colon",
+        ]);
+        let error = run_blocking(args).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--qps-fixed-interval needs a finite --request-rate"
+        );
+    }
+
+    #[test]
     fn fixed_interval_is_the_mean_gap() {
         let mut rng = StdRng::seed_from_u64(7);
         for _ in 0..100 {
