@@ -152,10 +152,13 @@ class TestTeacherForcing(CustomTestCase):
         self.assertEqual(prepare_teacher_forcing_batch(ext_batch), [11, None])
         self.assertEqual(ext_batch.token_ids_logprobs, [[11, 12], None])
 
-        # Step 1 (MIXED batch with decode row while output_ids=[11]): must NOT resync back!
+        # Step 1 (MIXED batch under overlap scheduler): decode row has
+        # extend_is_final=False (output_ids trails by 1) and is in decoding_reqs.
         req_tf.output_ids.append(11)
+        req_tf.extend_is_final = False
         mixed_batch = SimpleNamespace(
             reqs=[req_tf, req_plain],
+            decoding_reqs=[req_tf],
             forward_mode=_FakeMode(extend=True, mixed=True),
             token_ids_logprobs=[[0], None],
         )
@@ -163,8 +166,10 @@ class TestTeacherForcing(CustomTestCase):
         self.assertEqual(mixed_batch.token_ids_logprobs, [[22, 23], None])
 
         # Pure-extend retraction re-prefill after 1 committed token: resyncs to step 1 (22)
+        req_tf.extend_is_final = True
         retract_batch = SimpleNamespace(
             reqs=[req_tf, req_plain],
+            decoding_reqs=[],
             forward_mode=_FakeMode(extend=True, mixed=False),
             token_ids_logprobs=[[0], None],
         )
@@ -182,6 +187,51 @@ class TestTeacherForcing(CustomTestCase):
         # Step 3 (exhausted): free decoding AND restores req.logprob.token_ids_logprob ([0])
         self.assertIsNone(prepare_teacher_forcing_batch(dec_batch))
         self.assertEqual(dec_batch.token_ids_logprobs, [[0], None])
+
+    def test_overlap_mixed_and_dp_convert_decode_to_extend(self):
+        # Decode row under overlap scheduler: teacher_forcing_step=2 while
+        # output_ids still trails at length 1 and extend_is_final=False.
+        req_dec = _make_req(
+            {
+                TEACHER_FORCE_TOKEN_IDS_KEY: [10, 20, 30, 40],
+                PER_STEP_TOKEN_IDS_LOGPROB_KEY: [[10], [20], [30], [40]],
+            },
+            extend_is_final=False,
+        )
+        req_dec.output_ids = [10]
+
+        # Co-batched intermediate chunked-prefill row: NOT in decoding_reqs.
+        req_prefill = _make_req(
+            {TEACHER_FORCE_TOKEN_IDS_KEY: [50, 60]},
+            extend_is_final=False,
+        )
+        self.assertIsNone(validate_teacher_forcing_params(req_dec, vocab_size=100))
+        self.assertIsNone(validate_teacher_forcing_params(req_prefill, vocab_size=100))
+        req_dec.teacher_forcing_step = 2
+
+        # 1) MIXED batch: decode row forces step 2 (30), intermediate prefill skips.
+        mixed_batch = SimpleNamespace(
+            reqs=[req_dec, req_prefill],
+            decoding_reqs=[req_dec],
+            forward_mode=_FakeMode(extend=True, mixed=True),
+            token_ids_logprobs=[[0], None],
+        )
+        self.assertEqual(prepare_teacher_forcing_batch(mixed_batch), [30, None])
+        self.assertEqual(mixed_batch.token_ids_logprobs, [[30], None])
+        self.assertEqual(req_dec.teacher_forcing_step, 3)
+        self.assertEqual(req_prefill.teacher_forcing_step, 0)
+
+        # 2) DP-attention convert_decode_to_extend (EXTEND, mixed=False, decoding_reqs):
+        # must force step 3 (40) without skipping or resyncing back to len(output_ids)=1.
+        dp_batch = SimpleNamespace(
+            reqs=[req_dec],
+            decoding_reqs=[req_dec],
+            forward_mode=_FakeMode(extend=True, mixed=False),
+            token_ids_logprobs=[[0]],
+        )
+        self.assertEqual(prepare_teacher_forcing_batch(dp_batch), [40])
+        self.assertEqual(dp_batch.token_ids_logprobs, [[40]])
+        self.assertEqual(req_dec.teacher_forcing_step, 4)
 
     def test_apply_teacher_forcing_overwrites_forced_rows_only(self):
         sampled = torch.tensor([90, 91, 92], dtype=torch.int64)

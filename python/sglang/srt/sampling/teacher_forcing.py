@@ -133,6 +133,15 @@ def prepare_teacher_forcing_batch(
     fwd_mode = batch.forward_mode
     is_extend = fwd_mode.is_extend()
     is_mixed = fwd_mode.is_mixed()
+    # Mirror forward_batch_info.py: under overlap scheduler, decode rows in
+    # MIXED or DP-attention convert_decode_to_extend batches have extend_end =
+    # len(full_untruncated_fill_ids) + 1 so req.extend_is_final is False even
+    # though they emit a token; exempt batch.decoding_reqs.
+    decoding_req_ids = (
+        {id(req) for req in (getattr(batch, "decoding_reqs", None) or ())}
+        if is_extend
+        else set()
+    )
     token_ids_logprobs = batch.token_ids_logprobs
     forced_ids: Optional[List[Optional[int]]] = None
 
@@ -141,10 +150,11 @@ def prepare_teacher_forcing_batch(
         lp_seq = req.per_step_token_ids_logprob
         if tf_seq is None and lp_seq is None:
             continue
-        if is_extend and not req.extend_is_final:
+        is_decoding_row = id(req) in decoding_req_ids
+        if is_extend and not is_decoding_row and not req.extend_is_final:
             # Intermediate chunked-prefill step does not emit a decode token.
             continue
-        if is_extend and not is_mixed and req.output_ids:
+        if is_extend and not is_mixed and not is_decoding_row and req.output_ids:
             # Pure-extend retraction re-prefill: resync to completed output length.
             step = len(req.output_ids)
         else:
