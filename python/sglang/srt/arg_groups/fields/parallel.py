@@ -74,6 +74,23 @@ class Parallel(msgspec.Struct):
         int,
         "The async batch depth of pipeline parallelism.",
     ] = 0
+    enable_pp_copy_engine_transport: A[
+        bool,
+        "Send pipeline-parallel tensor messages between stages with copy engines "
+        "through symmetric-memory staging slots, signalled with stream memory "
+        "operations, instead of NCCL send/recv. A receive posted early then holds "
+        "no SM while the stage's forward runs, which makes "
+        "--pp-async-batch-depth 1 pay off. Needs CUDA and every pipeline rank in "
+        "one NVLink domain; inactive with a warning when attention TP size > 1. "
+        "Costs two slots of --pp-copy-engine-slot-mb GPU memory per rank.",
+    ] = False
+    pp_copy_engine_slot_mb: A[
+        int,
+        "Size of each of the two copy-engine staging slots per pipeline rank, in "
+        "MiB (--enable-pp-copy-engine-transport). A message larger than a slot, "
+        "such as a prefill chunk's hidden states and residual at a large "
+        "--chunked-prefill-size, falls back to NCCL.",
+    ] = 512
     dp_size: A[
         int,
         Arg(
