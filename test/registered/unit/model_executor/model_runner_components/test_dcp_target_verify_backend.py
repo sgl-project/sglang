@@ -107,6 +107,7 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
         decode_graph_backend=Backend.DISABLED,
         spec_algorithm=SpeculativeAlgorithm.NONE,
         moe_runner_backend="auto",
+        is_draft_worker=False,
     ):
         graph_config = with_phase(
             default_cuda_graph_config(), Phase.DECODE, backend=decode_graph_backend
@@ -122,7 +123,7 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
             spec_algorithm=spec_algorithm,
             prefill_attention_backend_str="fa4",
             decode_attention_backend_str="fa4",
-            is_draft_worker=False,
+            is_draft_worker=is_draft_worker,
             draft_attention_backend=None,
         )
         disagg = SimpleNamespace(
@@ -155,6 +156,10 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
                 return_value=exec_,
             ),
             patch(f"{autotune}.get_exec", return_value=exec_),
+            patch(
+                "sglang.srt.configs.model_execution.draft_moe_backend_names",
+                return_value=(moe_runner_backend, "none"),
+            ),
             patch(
                 f"{autotune}.get_parallel",
                 return_value=SimpleNamespace(enable_kv_cache_sharding=False),
@@ -210,6 +215,18 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
                     spec_algorithm=spec_algorithm,
                     moe_runner_backend="flashinfer_cutlass",
                 )
+
+    def test_prefill_draft_autotunes_only_inside_its_decode_graph_capture(self):
+        """An MLA draft with flashinfer_cutlass MoE autotunes only while it
+        captures its decode graphs; with those disabled it runs no fa4 decode."""
+        draft = dict(
+            disaggregation_mode="prefill",
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+            moe_runner_backend="flashinfer_cutlass",
+            is_draft_worker=True,
+        )
+        self._assert_allowed(**draft)
+        self._assert_refused(decode_graph_backend=Backend.FULL, **draft)
 
 
 class _BackendBuilt(Exception):

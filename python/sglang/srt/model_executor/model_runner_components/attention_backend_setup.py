@@ -90,8 +90,9 @@ def configure_aux_hidden_state_capture(
 
 def fa4_mla_decode_executes(*, model_runner: ModelRunner, decode_backend: str) -> bool:
     """Whether this worker runs fa4 MLA decode: it serves decode, or, as a PD
-    prefill worker, it captures the decode graph or its kernel warmup runs a
-    decode-shaped dummy forward. Uses the predicates those passes use."""
+    prefill worker, it captures the decode graph (a speculative draft also
+    autotunes there) or its kernel warmup runs a decode-shaped dummy forward.
+    Uses the predicates those passes use."""
     if decode_backend != "fa4" or not model_runner.use_mla_backend:
         return False
     disagg = get_disagg()
