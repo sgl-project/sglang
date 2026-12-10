@@ -12,7 +12,7 @@ from sglang.srt.layers import sampling_renorm
 from sglang.srt.layers.logits_processor import SamplingMaskStatus
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.speculative import dflash_utils
+from sglang.srt.speculative import dflash_utils, spec_sampling_mask
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
@@ -104,6 +104,29 @@ def test_scoring_neighbor_does_not_expand_replay_support(
     assert (output.statuses == SamplingMaskStatus.OK).all()
     assert (output.lengths <= 64).all()
     torch.testing.assert_close(output.support_logprobs.exp().sum(-1), torch.ones(1, 3))
+
+
+def test_unbounded_capture_uses_server_cap(monkeypatch):
+    monkeypatch.setattr(dflash_utils, "_dflash_top_p_renorm_prob", _top_p)
+    monkeypatch.setattr(
+        spec_sampling_mask,
+        "get_exec",
+        lambda: SimpleNamespace(features=SimpleNamespace(sampling_mask_max_tokens=2)),
+    )
+    info = _sampling_info([TOP_K_ALL], top_p=0.8, known_bound=True)
+    logits = torch.zeros(1, 128)
+    capture = SpeculativeSamplingMaskCapture.from_logits(
+        info,
+        next_token_logits=logits,
+        draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+        draft_token_num=1,
+        bs=1,
+    )
+    output = capture.build_output(
+        accept_tokens=torch.tensor([[0]]), accept_lens=torch.tensor([1])
+    )
+    assert output.token_ids.shape[-1] == 2
+    assert output.statuses.item() == SamplingMaskStatus.OVERFLOW
 
 
 @pytest.mark.parametrize("ties", [64, 65, 72])
