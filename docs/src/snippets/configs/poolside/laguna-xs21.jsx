@@ -54,11 +54,12 @@
 export const config = {
   modelName: "Laguna-XS-2.1",
 
-  supportedHardware: ["h200", "b300", "gb300", "xeon"],
+  supportedHardware: ["h200", "b300", "gb300", "xeon", "arc_b"],
   hardware: [
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  runModes: (base) => base.hw === "xeon" ? ["python"] : ["python", "docker"],
+  runModes: (base) => base.hw === "xeon" || base.hw === "arc_b" ? ["python"] : ["python", "docker"],
 
   variants: [
     { id: "default", label: "Default" },
@@ -162,7 +163,7 @@ sgl-eval run aime25 \\
     // Accuracy verified TP-independent on the trtllm_mha backend (tp1 == tp4 on GB300).
     // No DP-Attention / CP knobs: unvalidated on this model family — not exposed.
     attention: {
-      showWhen: (base) => base.hw !== "xeon",
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2, 4, 8] },
       ],
@@ -600,7 +601,6 @@ sgl-eval run aime25 \\
         "--port {{PORT}}",
       ],
     },
-
     {
       match: { hw: "xeon", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
       verified: true,
@@ -610,6 +610,39 @@ sgl-eval run aime25 \\
         "--device cpu",
         "--trust-remote-code",
         "--disable-overlap-schedule",
+        "--reasoning-parser poolside_v1",
+        "--tool-call-parser poolside_v1",
+        "--tp 4",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "bf16", strategy: "high-throughput", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--trust-remote-code",
+        "--reasoning-parser poolside_v1",
+        "--tool-call-parser poolside_v1",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "fp8", strategy: "high-throughput", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--trust-remote-code",
         "--reasoning-parser poolside_v1",
         "--tool-call-parser poolside_v1",
         "--tp 4",
