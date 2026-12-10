@@ -756,6 +756,23 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         self.assertEqual(tuple(tail_embeds.shape), (4, 8))
         torch.testing.assert_close(tail_embeds[:3], live_embeds)
 
+        # EAGLE3 drafts read the static input_embeds slot, so the live
+        # embeddings pass through without a padded copy.
+        runner._use_draft_input_embeds = True
+        tail_embeds = runner._execute_body_capture(
+            SimpleNamespace(mm_input_embeds=live_embeds),
+            SimpleNamespace(
+                input_ids=None,
+                positions=None,
+                mm_input_embeds=None,
+                input_embeds=torch.zeros(4, 8),
+            ),
+            static_num_tokens=4,
+            raw_num_tokens=3,
+            shape_key=ShapeKey(size=4),
+        )
+        self.assertIs(tail_embeds, live_embeds)
+
     def test_bidir_blocks_force_eager_prefill_and_dp_vote(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._capture_req_slots = 4
