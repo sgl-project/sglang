@@ -189,6 +189,8 @@ _STACKED_MLP_WEIGHTS = (
     ("gate_up_proj", "up_proj", 1),
 )
 _HEAD_PREFIXES = ("markov_head.", "confidence_head.")
+# The target's modules, attached after the first load; a reload finds them here.
+_TARGET_PREFIXES = ("embed_tokens.", "lm_head.")
 
 
 class MistralDSparkMLADraftModel(DFlashDraftModel):
@@ -230,7 +232,7 @@ class MistralDSparkMLADraftModel(DFlashDraftModel):
 
         missing = []
         for name in params_dict:
-            if name.startswith(_HEAD_PREFIXES):
+            if name.startswith(_HEAD_PREFIXES + _TARGET_PREFIXES):
                 continue
             shards = loaded_shards.get(name, set())
             if None in shards:
