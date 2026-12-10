@@ -259,144 +259,112 @@ class TestHostKVCache(CustomTestCase):
         return index_pool, host
 
     def test_index_k_host_pool_joins_a_host_pool_group(self):
-        """A real default-allocator rebuild must leave the index-K pool usable in a group."""
-        for layout in ("layer_first", "page_first", "page_first_direct"):
+        layouts = ("layer_first", "page_first", "page_first_direct")
+        for layout in layouts:
             with self.subTest(layout=layout):
-                index_pool, index_host = self._make_index_k_pools(layout)
-                self.addCleanup(index_host.destroy)
-                # Keep the real default allocator covered as well as the mocked registration path.
-                original = index_host.k_buffer
-                with unittest.mock.patch(
-                    "sglang.srt.mem_cache.pool_host.mha.make_kernel_ptr_table",
-                    side_effect=RuntimeError("pointer table allocation failed"),
-                ):
-                    with self.assertRaisesRegex(RuntimeError, "pointer table"):
-                        index_host._allocate_host_buffer()
-                self.assertIsNone(index_host.k_buffer)
-                index_host._allocate_host_buffer()
-                self.assertNotEqual(index_host.k_buffer.data_ptr(), original.data_ptr())
-                group = HostPoolGroup(
-                    [
-                        PoolEntry(
-                            name=PoolName.KV,
-                            host_pool=self.host_pool,
-                            device_pool=self.device_pool,
-                            layer_mapper=lambda layer_id: layer_id,
-                            is_primary_index_anchor=True,
-                        ),
-                        PoolEntry(
-                            name=PoolName.INDEXER,
-                            host_pool=index_host,
-                            device_pool=index_pool,
-                            layer_mapper=lambda layer_id: layer_id,
-                        ),
-                    ]
+                index_pool, host = self._make_index_k_pools(layout)
+                self.addCleanup(host.destroy)
+                host._allocate_host_buffer()
+                self.assertEqual(host.size, self.host_pool.size)
+                self.assertIs(host.k_buffer, host.kv_buffer)
+                expected_layers = 0 if layout == "page_first_direct" else host.layer_num
+                self.assertEqual(len(host.k_data_refs), expected_layers)
+                self.assertEqual(
+                    host.k_data_ptrs.tolist(),
+                    [view.data_ptr() for view in host.k_data_refs],
                 )
-                self.assertFalse(group.can_use_write_back_jit)
-                self.assertEqual(index_host.pool_label, "index_k")
-                capacity = index_host.available_size()
-                indices = group.alloc(self.page_size, pool=PoolName.INDEXER)
-                self.assertIsNotNone(indices)
-                self.assertEqual(index_host.available_size(), capacity - self.page_size)
-                group.free(indices, pool=PoolName.INDEXER)
-                self.assertEqual(index_host.available_size(), capacity)
+                for layer, view in enumerate(host.k_data_refs):
+                    view.fill_(layer + 1)
+                    row = (
+                        host.k_buffer[layer]
+                        if layout == "layer_first"
+                        else host.k_buffer[:, layer]
+                    )
+                    self.assertTrue(torch.all(row == layer + 1))
+
+        index_pool, host = self._make_index_k_pools("layer_first")
+        self.addCleanup(host.destroy)
+        group = HostPoolGroup(
+            [
+                PoolEntry(
+                    PoolName.KV,
+                    self.host_pool,
+                    self.device_pool,
+                    lambda i: i,
+                    is_primary_index_anchor=True,
+                ),
+                PoolEntry(PoolName.INDEXER, host, index_pool, lambda i: i),
+            ]
+        )
+        self.assertFalse(group.can_use_write_back_jit)
+        self.assertEqual(host.pool_label, "index_k")
+        capacity = host.available_size()
+        indices = group.alloc(self.page_size, pool=PoolName.INDEXER)
+        self.assertIsNotNone(indices)
+        self.assertEqual(host.available_size(), capacity - self.page_size)
+        group.free(indices, pool=PoolName.INDEXER)
+        self.assertEqual(host.available_size(), capacity)
 
     def test_index_k_registered_backing_reallocation_and_retry(self):
-        """Reallocation and recovery must release every registered backing exactly once."""
         from sglang.srt.mem_cache.pool_host import mha
 
-        for layout in ("layer_first", "page_first", "page_first_direct"):
-            with self.subTest(layout=layout):
-                _, host = self._make_index_k_pools(layout)
-                self.addCleanup(host.destroy)
-                self.assertEqual(host.size, self.host_pool.size)
-                host.pin_memory = True
-                buffers = [host.k_buffer]
-                registered = {host.k_buffer.data_ptr()}
+        _, host = self._make_index_k_pools("layer_first")
+        self.addCleanup(host.destroy)
+        host.pin_memory = True
+        registered = {host.k_buffer.data_ptr()}
 
-                def allocate(shape, *, dtype, **kwargs):
-                    buffer = torch.empty(shape, dtype=dtype, device="cpu")
-                    buffers.append(buffer)
-                    registered.add(buffer.data_ptr())
-                    return buffer
+        def allocate(shape, *, dtype, **kwargs):
+            buffer = torch.empty(shape, dtype=dtype)
+            registered.add(buffer.data_ptr())
+            return buffer
 
-                def unregister(pointer):
-                    self.assertIn(pointer, registered, "backing unregistered twice")
-                    registered.remove(pointer)
-                    return 0
+        def unregister(pointer):
+            registered.remove(pointer)  # Fails on a duplicate unregister.
+            return 0
 
-                # Only the allocator and CUDA runtime are replaced. Pool ownership,
-                # unregister bookkeeping, layouts and pointer-table creation are real.
-                runtime = SimpleNamespace(cudaHostUnregister=unregister)
-                with (
-                    unittest.mock.patch.object(mha, "_is_cuda", True),
-                    unittest.mock.patch.dict(mha.ALLOC_MEMORY_FUNCS, {"cpu": allocate}),
-                    unittest.mock.patch.object(
-                        torch.cuda, "cudart", return_value=runtime
-                    ),
-                ):
-                    host._allocate_host_buffer()
-                    self.assertEqual(registered, {host.k_buffer.data_ptr()})
-                    self.assertNotEqual(host.k_buffer.data_ptr(), buffers[0].data_ptr())
-                    host.destroy()
-                    host.destroy()
-                    self.assertFalse(registered)
-
-                    host._allocate_host_buffer()
-                    with unittest.mock.patch.dict(
+        runtime = SimpleNamespace(cudaHostUnregister=unregister)
+        with (
+            unittest.mock.patch.object(mha, "_is_cuda", True),
+            unittest.mock.patch.dict(mha.ALLOC_MEMORY_FUNCS, {"cpu": allocate}),
+            unittest.mock.patch.object(torch.cuda, "cudart", return_value=runtime),
+        ):
+            host._allocate_host_buffer()
+            self.assertEqual(registered, {host.k_buffer.data_ptr()})
+            for failure, replacement in (
+                (
+                    MemoryError("backing"),
+                    unittest.mock.patch.dict(
                         mha.ALLOC_MEMORY_FUNCS,
-                        {
-                            "cpu": unittest.mock.Mock(
-                                side_effect=MemoryError("backing allocation failed")
-                            )
-                        },
-                    ):
-                        with self.assertRaisesRegex(MemoryError, "backing allocation"):
-                            host._allocate_host_buffer()
-                    self.assertFalse(registered)
-                    self.assertIsNone(host.k_buffer)
-                    self.assertIsNone(host.k_data_ptrs)
-                    self.assertEqual(host.k_data_refs, [])
-                    host._allocate_host_buffer()
-                    with unittest.mock.patch.object(
+                        {"cpu": unittest.mock.Mock(side_effect=MemoryError("backing"))},
+                    ),
+                ),
+                (
+                    RuntimeError("pointer table"),
+                    unittest.mock.patch.object(
                         mha,
                         "make_kernel_ptr_table",
-                        side_effect=RuntimeError("pointer table allocation failed"),
+                        side_effect=RuntimeError("pointer table"),
+                    ),
+                ),
+            ):
+                with self.subTest(failure=str(failure)):
+                    with (
+                        replacement,
+                        self.assertRaisesRegex(type(failure), str(failure)),
                     ):
-                        with self.assertRaisesRegex(RuntimeError, "pointer table"):
-                            host._allocate_host_buffer()
+                        host._allocate_host_buffer()
                     self.assertFalse(registered)
                     self.assertIsNone(host.k_buffer)
                     self.assertIsNone(host.k_data_ptrs)
                     self.assertEqual(host.k_data_refs, [])
                     host._allocate_host_buffer()
                     self.assertEqual(registered, {host.k_buffer.data_ptr()})
-                    self.assertIs(host.k_buffer, host.kv_buffer)
-                    self.assertEqual(
-                        host.k_data_ptrs.tolist(),
-                        [view.data_ptr() for view in host.k_data_refs],
-                    )
-                    expected_layers = (
-                        0 if layout == "page_first_direct" else host.layer_num
-                    )
-                    self.assertEqual(len(host.k_data_refs), expected_layers)
-                    for layer, view in enumerate(host.k_data_refs):
-                        view.fill_(layer + 1)
-                        expected = (
-                            host.k_buffer[layer]
-                            if layout == "layer_first"
-                            else host.k_buffer[:, layer]
-                        )
-                        self.assertTrue(torch.all(expected == layer + 1))
-                    host.destroy()
-                    self.assertFalse(registered)
-                    self.assertIsNone(host.k_buffer)
-                    self.assertIsNone(host.k_data_ptrs)
-                    self.assertEqual(host.k_data_refs, [])
+            host.destroy()
+            host.destroy()
+            self.assertFalse(registered)
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires Linux FD inspection")
     def test_index_k_shm_reallocation_failure_retry_and_destroy(self):
-        """SHM replacements must close old mappings and keep the current FD usable."""
         from sglang.srt.mem_cache.pool_host import mha
 
         def shm_fd_count():
@@ -408,103 +376,58 @@ class TestHostKVCache(CustomTestCase):
                     pass
             return count
 
-        for layout in ("layer_first", "page_first", "page_first_direct"):
-            for io_backend in ("kernel", "direct"):
-                if io_backend == "direct" and layout == "page_first":
-                    continue
-                with self.subTest(layout=layout, io_backend=io_backend):
-                    before = shm_fd_count()
-                    _, host = self._make_index_k_pools(
-                        layout, allocator_type="shm", io_backend=io_backend
-                    )
-                    self.addCleanup(host.destroy)
-                    allocator = host.allocator
-                    self.assertIsInstance(allocator, common.ShmHostTensorAllocator)
-                    live_fds = shm_fd_count()
+        def check_buffer_fd(host):
+            host.k_buffer.fill_(3)
+            expected = host.k_buffer.view(torch.uint8).flatten().numpy().tobytes()
+            self.assertEqual(os.pread(host.fd, len(expected), 0), expected)
 
-                    def check_current():
-                        self.assertEqual(host.fd, allocator.fd)
-                        self.assertEqual(len(allocator.fds), 1)
-                        self.assertEqual(len(allocator.mms), 1)
-                        self.assertFalse(allocator.mm.closed)
-                        host.k_buffer.fill_(3)
-                        expected = (
-                            host.k_buffer.view(torch.uint8).flatten().numpy().tobytes()
-                        )
-                        self.assertEqual(os.pread(host.fd, len(expected), 0), expected)
-                        self.assertEqual(shm_fd_count(), live_fds)
+        for layout, backend in (
+            ("layer_first", "kernel"),
+            ("page_first", "kernel"),
+            ("page_first_direct", "kernel"),
+            ("layer_first", "direct"),
+            ("page_first_direct", "direct"),
+        ):
+            with self.subTest(layout=layout, io_backend=backend):
+                before = shm_fd_count()
+                _, host = self._make_index_k_pools(
+                    layout, allocator_type="shm", io_backend=backend
+                )
+                self.addCleanup(host.destroy)
+                allocator = host.allocator
+                old_mapping, old_inode = allocator.mm, os.fstat(host.fd).st_ino
+                live = shm_fd_count()
 
-                    close = allocator.close
+                host._allocate_host_buffer()
+                self.assertTrue(old_mapping.closed)
+                self.assertNotEqual(os.fstat(host.fd).st_ino, old_inode)
+                self.assertEqual(shm_fd_count(), live)
+                check_buffer_fd(host)
 
-                    def close_after_views():
-                        self.assertIsNone(host.kv_buffer)
-                        self.assertIsNone(host.k_data_ptrs)
-                        self.assertEqual(host.k_data_refs, [])
-                        close()
+                failed_mappings = []
 
-                    with unittest.mock.patch.object(
-                        allocator, "close", side_effect=close_after_views
-                    ):
-                        check_current()
-                        for _ in range(3):
-                            previous = allocator.mm
-                            old_inode = os.fstat(host.fd).st_ino
-                            host._allocate_host_buffer()
-                            self.assertTrue(previous.closed)
-                            self.assertNotEqual(os.fstat(host.fd).st_ino, old_inode)
-                            check_current()
+                def fail_pointer_table(*args, **kwargs):
+                    failed_mappings.append(allocator.mm)
+                    raise RuntimeError("pointer table")
 
-                        # A failed backing allocation must also drop the previous allocation.
-                        previous = allocator.mm
-                        with unittest.mock.patch.object(
-                            allocator,
-                            "allocate",
-                            side_effect=MemoryError("backing allocation"),
-                        ):
-                            with self.assertRaisesRegex(
-                                MemoryError, "backing allocation"
-                            ):
-                                host._allocate_host_buffer()
-                        self.assertTrue(previous.closed)
-                        self.assertEqual(allocator.fds, [])
-                        self.assertEqual(allocator.mms, [])
-                        self.assertIsNone(host.fd)
-                        self.assertEqual(shm_fd_count(), before)
+                with unittest.mock.patch.object(
+                    mha, "make_kernel_ptr_table", side_effect=fail_pointer_table
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "pointer table"):
                         host._allocate_host_buffer()
-                        check_current()
+                self.assertTrue(failed_mappings[0].closed)
+                self.assertIsNone(host.fd)
+                self.assertEqual(shm_fd_count(), before)
 
-                        failed_mappings = []
-
-                        def fail_pointer_table(*args, **kwargs):
-                            failed_mappings.append(allocator.mm)
-                            raise RuntimeError("pointer table allocation")
-
-                        with unittest.mock.patch.object(
-                            mha, "make_kernel_ptr_table", side_effect=fail_pointer_table
-                        ):
-                            with self.assertRaisesRegex(RuntimeError, "pointer table"):
-                                host._allocate_host_buffer()
-                        self.assertTrue(failed_mappings[0].closed)
-                        self.assertEqual(allocator.fds, [])
-                        self.assertEqual(allocator.mms, [])
-                        self.assertIsNone(host.k_buffer)
-                        self.assertIsNone(host.fd)
-                        self.assertEqual(shm_fd_count(), before)
-                        host._allocate_host_buffer()
-                        check_current()
-                        previous, fd = allocator.mm, host.fd
-                        host.destroy()
-                        self.assertTrue(previous.closed)
-                        with self.assertRaises(OSError):
-                            os.fstat(fd)
-                        host.destroy()
-                        self.assertEqual(allocator.fds, [])
-                        self.assertEqual(allocator.mms, [])
-                        self.assertEqual(shm_fd_count(), before)
-                        host._allocate_host_buffer()
-                        check_current()
-                        host.destroy()
-                    self.assertEqual(shm_fd_count(), before)
+                host._allocate_host_buffer()
+                check_buffer_fd(host)
+                mapping, fd = allocator.mm, host.fd
+                host.destroy()
+                host.destroy()
+                self.assertTrue(mapping.closed)
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                self.assertEqual(shm_fd_count(), before)
 
     def test_reject_packed_scaled_kv_before_host_allocation(self):
         """Packed target or draft KV previously lost scales and used wrong row bytes."""

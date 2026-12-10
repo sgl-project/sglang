@@ -93,10 +93,7 @@ class ShmHostTensorAllocator(HostTensorAllocator):
         return tensor
 
     def close(self) -> None:
-        """Release owned mappings and FDs after their tensors/views are discarded.
-
-        Keep unfinished resources available for retry if a close fails.
-        """
+        """Close owned mappings and FDs after dropping tensor views."""
         for index, mm in enumerate(self.mms):
             if mm is not None:
                 mm.close()

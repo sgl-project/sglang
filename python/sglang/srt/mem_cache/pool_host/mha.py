@@ -1086,9 +1086,10 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             dtype=self.dtype,
             device_capacity_tokens=anchor_host.device_capacity_tokens,
             size_per_token=self.get_size_per_token(),
-            # PoolEntry maps model layers onto this compact host buffer axis.
+            # PoolEntry maps model layers onto the compact host axis.
             start_layer=0,
             end_layer=self.layer_num - 1,
+            # The anchor capacity overrides ratio and size.
             host_to_device_ratio=0,
             host_size=0,
             host_token_capacity=anchor_host.size,
@@ -1099,7 +1100,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
             allocator_type=allocator_type,
             pool_label="index_k",
         )
-        # Direct IO never calls the JIT kernels, so do not build them.
+        # Direct IO skips JIT.
         self.io_backend = io_backend
         self.can_use_jit = (
             io_backend == "kernel"
@@ -1119,7 +1120,7 @@ class MHATokenToKOnlyPoolHost(HostKVCache):
         return self.kv_buffer
 
     def _allocate_host_buffer(self) -> None:
-        """Rebuild backing; failure leaves it empty and requires retry before use."""
+        """Allocate while quiesced. A failed rebuild leaves the pool empty."""
         self._release_host_buffer()
         self._destroyed = False
         try:
