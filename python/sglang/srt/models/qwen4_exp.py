@@ -1,5 +1,6 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
+import inspect
 import math
 import os
 from contextlib import contextmanager, nullcontext
@@ -46,6 +47,8 @@ from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
+    _is_npu_tensors,
+    _npu_norm_supports_general_shapes,
 )
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
@@ -627,6 +630,7 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
         )
         if (
             _is_npu
+            and _is_npu_tensors(x, self.weight)
             and x.dtype == torch.bfloat16
             and self.weight.dtype == torch.bfloat16
             and x.ndim == 2
@@ -635,15 +639,16 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
             and x.shape[1] % effective_group_size == 0
             and x.is_contiguous()
             and self.weight.is_contiguous()
+            and (
+                _npu_norm_supports_general_shapes()
+                or (effective_group_size == 2560 and x.shape[1] == 10240)
+            )
         ):
             try:
                 from sgl_kernel_npu.operators.norm import grouped_gemma_rmsnorm
             except ImportError:
                 grouped_gemma_rmsnorm = None
-            if grouped_gemma_rmsnorm is not None and (
-                getattr(grouped_gemma_rmsnorm, "SUPPORTS_GENERAL_SHAPES", False)
-                or (effective_group_size == 2560 and x.shape[1] == 10240)
-            ):
+            if grouped_gemma_rmsnorm is not None:
                 return grouped_gemma_rmsnorm(
                     x, self.weight, effective_group_size, self.eps
                 )
@@ -2202,6 +2207,25 @@ class Qwen4ExpAttentionDecoderLayer(
             forward_batch=forward_batch,
         )
 
+    def _indexer_supports_skip_scoring(self) -> bool:
+        cached = getattr(self, "_cached_indexer_supports_skip_scoring", None)
+        if cached is not None:
+            return cached
+        fn = getattr(self.indexer, "_forward_method", None)
+        if fn is None:
+            fn = getattr(self.indexer, "forward_npu", None) or getattr(
+                self.indexer, "forward", self.indexer
+            )
+        try:
+            params = inspect.signature(fn).parameters
+            supported = "skip_scoring" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            supported = False
+        self._cached_indexer_supports_skip_scoring = supported
+        return supported
+
     def _compute_qsa_topk_indices_eager(
         self,
         hidden_states: torch.Tensor,
@@ -2238,6 +2262,7 @@ class Qwen4ExpAttentionDecoderLayer(
             is_dense_fia
             and not need_capture
             and not _shards_rows_over_cp(forward_batch)
+            and self._indexer_supports_skip_scoring()
         ):
             indexer_kwargs["skip_scoring"] = True
         if _shards_rows_over_cp(forward_batch):

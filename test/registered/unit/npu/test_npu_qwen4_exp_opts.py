@@ -40,6 +40,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
         torch.testing.assert_close(act, ref, atol=0.0, rtol=0.0)
 
     def test_ple_grouped_norm_general_shapes_dispatch_and_legacy_fallback(self):
+        from sglang.srt.layers import hyperconnection as hc_mod
         from sglang.srt.models import qwen4_exp
 
         norm = qwen4_exp.Qwen4ExpPLEGroupedNorm(
@@ -60,32 +61,51 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
         mod_general = types.ModuleType("sgl_kernel_npu.operators.norm")
         mod_general.grouped_gemma_rmsnorm = fake_norm_general
 
-        with (
-            patch.object(qwen4_exp, "_is_npu", True),
-            patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_general}),
-        ):
-            act = norm(x)
+        try:
+            # Unpatched device guard must keep CPU tensors off sgl_kernel_npu.
+            _clear_hyperconnection_caches(hc_mod)
+            with (
+                patch.object(qwen4_exp, "_is_npu", True),
+                patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_general}),
+            ):
+                act_cpu = norm(x)
+            self.assertEqual(calls, [])
+            torch.testing.assert_close(act_cpu, ref, atol=0.0, rtol=0.0)
 
-        self.assertEqual(calls, [((3, 4096), (4096,), 1024, 1e-6)])
-        torch.testing.assert_close(act, ref, atol=0.0, rtol=0.0)
+            _clear_hyperconnection_caches(hc_mod)
+            with (
+                patch.object(qwen4_exp, "_is_npu", True),
+                patch.object(qwen4_exp, "_is_npu_tensors", return_value=True),
+                patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_general}),
+            ):
+                act = norm(x)
 
-        legacy_calls = []
+            self.assertEqual(calls, [((3, 4096), (4096,), 1024, 1e-6)])
+            torch.testing.assert_close(act, ref, atol=0.0, rtol=0.0)
 
-        def fake_norm_legacy(inp, weight, group_size, eps):
-            legacy_calls.append(group_size)
-            raise AssertionError("legacy operator must not be called on non-2560 shape")
+            legacy_calls = []
 
-        mod_legacy = types.ModuleType("sgl_kernel_npu.operators.norm")
-        mod_legacy.grouped_gemma_rmsnorm = fake_norm_legacy
+            def fake_norm_legacy(inp, weight, group_size, eps):
+                legacy_calls.append(group_size)
+                raise AssertionError(
+                    "legacy operator must not be called on non-2560 shape"
+                )
 
-        with (
-            patch.object(qwen4_exp, "_is_npu", True),
-            patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_legacy}),
-        ):
-            act_legacy = norm(x)
+            mod_legacy = types.ModuleType("sgl_kernel_npu.operators.norm")
+            mod_legacy.grouped_gemma_rmsnorm = fake_norm_legacy
 
-        self.assertEqual(legacy_calls, [])
-        torch.testing.assert_close(act_legacy, ref, atol=0.0, rtol=0.0)
+            _clear_hyperconnection_caches(hc_mod)
+            with (
+                patch.object(qwen4_exp, "_is_npu", True),
+                patch.object(qwen4_exp, "_is_npu_tensors", return_value=True),
+                patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_legacy}),
+            ):
+                act_legacy = norm(x)
+
+            self.assertEqual(legacy_calls, [])
+            torch.testing.assert_close(act_legacy, ref, atol=0.0, rtol=0.0)
+        finally:
+            _clear_hyperconnection_caches(hc_mod)
 
     def test_grouped_gemma_rmsnorm_general_shapes_dispatch_and_fallback(self):
         from sglang.srt.layers import hyperconnection as hc_mod
@@ -114,9 +134,20 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
         mod_general.grouped_gemma_rmsnorm = fake_norm_general
 
         try:
+            # Unpatched device guard must keep CPU tensors off sgl_kernel_npu.
             _clear_hyperconnection_caches(hc_mod)
             with (
                 patch.object(hc_mod, "_is_npu", True),
+                patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_general}),
+            ):
+                act_cpu = norm(x)
+            self.assertEqual(calls, [])
+            torch.testing.assert_close(act_cpu, ref, atol=0.0, rtol=0.0)
+
+            _clear_hyperconnection_caches(hc_mod)
+            with (
+                patch.object(hc_mod, "_is_npu", True),
+                patch.object(hc_mod, "_is_npu_tensors", return_value=True),
                 patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_general}),
             ):
                 act = norm(x)
@@ -136,6 +167,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             _clear_hyperconnection_caches(hc_mod)
             with (
                 patch.object(hc_mod, "_is_npu", True),
+                patch.object(hc_mod, "_is_npu_tensors", return_value=True),
                 patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": mod_legacy}),
             ):
                 act_legacy = norm(x)
@@ -144,6 +176,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             _clear_hyperconnection_caches(hc_mod)
             with (
                 patch.object(hc_mod, "_is_npu", True),
+                patch.object(hc_mod, "_is_npu_tensors", return_value=True),
                 patch.dict(sys.modules, {"sgl_kernel_npu.operators.norm": None}),
             ):
                 act_missing = norm(x)
@@ -209,6 +242,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             _clear_hyperconnection_caches(hc_mod)
             with (
                 patch.object(hc_mod, "_is_npu", True),
+                patch.object(hc_mod, "_is_npu_tensors", return_value=True),
                 patch.dict(
                     sys.modules,
                     {
@@ -222,6 +256,23 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
                 act_comb2, act_normed = gr.combine_and_normalize(
                     block_output, act_res, next_norm
                 )
+                # Empty batch and mismatched next_norm shape must fall back cleanly.
+                empty_hyper = torch.empty((0, 1024), dtype=torch.bfloat16)
+                empty_block = torch.empty((0, 512), dtype=torch.bfloat16)
+                empty_out, empty_normed = gr.combine_and_normalize(
+                    empty_block, (empty_hyper, empty_hyper, None), next_norm
+                )
+                self.assertEqual(tuple(empty_out.shape), (0, 1024))
+                self.assertIsNone(empty_normed)
+
+                bad_next_norm = hc_mod.GroupedGemmaRMSNorm(
+                    hidden_size=1536, eps=1e-6, group_size=512
+                ).to(torch.bfloat16)
+                mismatch_out, mismatch_normed = gr.combine_and_normalize(
+                    block_output, act_res, bad_next_norm
+                )
+                self.assertIsNone(mismatch_normed)
+                torch.testing.assert_close(mismatch_out, ref_comb, atol=0.0, rtol=0.0)
 
             self.assertEqual(
                 calls,
@@ -230,6 +281,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
                     ("mix", 2, 512, 64),
                     ("combine", 2, 512, False),
                     ("combine", 2, 512, True),
+                    ("combine", 2, 512, False),
                 ],
             )
             torch.testing.assert_close(act_mixed, ref_mixed, atol=0.0, rtol=0.0)
@@ -260,6 +312,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             _clear_hyperconnection_caches(hc_mod)
             with (
                 patch.object(hc_mod, "_is_npu", True),
+                patch.object(hc_mod, "_is_npu_tensors", return_value=True),
                 patch.dict(
                     sys.modules,
                     {
@@ -318,17 +371,94 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
 
         torch.testing.assert_close(act, ref, atol=0, rtol=0)
 
-    def test_fp8_embedding_uint8_gather_matches_float8_gather(self):
-        weight_fp8 = torch.randn((64, 32), dtype=torch.float32).to(torch.float8_e4m3fn)
-        idx = torch.tensor([0, 7, 15, 63, 3], dtype=torch.long)
+        # Also exercise the is_cuda_graph=False token_slot_table branch (including non-contiguous).
+        token_slot_table = (
+            torch.arange(num_reqs * max_seq, dtype=torch.int32)
+            .reshape(max_seq, num_reqs)
+            .t()
+        )
+        metadata_eager = SimpleNamespace(
+            token_to_batch_idx=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            sequence_lengths=torch.tensor([25, 12, 8, 32], dtype=torch.int32),
+            is_cuda_graph=False,
+            token_slot_table=token_slot_table,
+        )
+        with patch.object(qsa, "_is_npu", False):
+            ref_eager = qsa.QwenSparseAttnBackend._logical_to_physical(
+                logical_indices, metadata_eager
+            )
+        with patch.object(qsa, "_is_npu", True):
+            act_eager = qsa.QwenSparseAttnBackend._logical_to_physical(
+                logical_indices, metadata_eager
+            )
+        torch.testing.assert_close(act_eager, ref_eager, atol=0, rtol=0)
 
-        ref = torch.nn.functional.embedding(idx, weight_fp8)
-        act = torch.nn.functional.embedding(idx, weight_fp8.view(torch.uint8)).view(
-            weight_fp8.dtype
+    def test_qsa_token_to_kv_pool_npu_index_copy_matches_default(self):
+        from sglang.srt.mem_cache import qsa_kv_pool
+
+        def _make_pool():
+            pool = object.__new__(qsa_kv_pool.QSATokenToKVPool)
+            key_buf = torch.zeros((16, 2, 8), dtype=torch.bfloat16)
+            comp_buf = torch.zeros((16, 2, 8), dtype=torch.bfloat16)
+            pool.get_qsa_key_state_buffer = lambda _lid: key_buf
+            pool.get_qsa_compressed_k_buffer = lambda _lid: comp_buf
+            pool.qsa_rope_position_buffer = torch.zeros((16, 3), dtype=torch.int64)
+            return pool, key_buf, comp_buf
+
+        loc = torch.tensor([1, 4, 9], dtype=torch.int32)
+        token_k = torch.randn((3, 2, 8), dtype=torch.float32)
+        comp_k = torch.randn((3, 2, 8), dtype=torch.float32)
+        positions_1d = torch.tensor([10, 20, 30], dtype=torch.int64)
+        positions_3d = torch.tensor(
+            [[1, 2, 3], [4, 5, 6], [7, 8, 9]], dtype=torch.int64
         )
 
-        self.assertEqual(act.dtype, ref.dtype)
-        torch.testing.assert_close(act.view(torch.uint8), ref.view(torch.uint8))
+        ref_pool, ref_key, ref_comp = _make_pool()
+        act_pool, act_key, act_comp = _make_pool()
+
+        with patch.object(qsa_kv_pool, "_is_npu", False):
+            ref_pool.set_qsa_key_state_buffer(0, loc, token_k)
+            ref_pool.set_qsa_compressed_k_buffer(0, loc, comp_k)
+            ref_pool.set_qsa_rope_position_buffer(loc, positions_1d)
+            ref_pos_1d = ref_pool.qsa_rope_position_buffer.clone()
+            ref_pool.set_qsa_rope_position_buffer(loc, positions_3d)
+
+        with patch.object(qsa_kv_pool, "_is_npu", True):
+            act_pool.set_qsa_key_state_buffer(0, loc, token_k)
+            act_pool.set_qsa_compressed_k_buffer(0, loc, comp_k)
+            act_pool.set_qsa_rope_position_buffer(loc, positions_1d)
+            act_pos_1d = act_pool.qsa_rope_position_buffer.clone()
+            act_pool.set_qsa_rope_position_buffer(loc, positions_3d)
+
+        torch.testing.assert_close(act_key, ref_key, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(act_comp, ref_comp, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(act_pos_1d, ref_pos_1d, atol=0, rtol=0)
+        torch.testing.assert_close(
+            act_pool.qsa_rope_position_buffer,
+            ref_pool.qsa_rope_position_buffer,
+            atol=0,
+            rtol=0,
+        )
+
+    def test_fp8_embedding_uint8_gather_matches_float8_gather(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.quantization import unquant
+
+        idx = torch.tensor([0, 7, 15, 63, 3], dtype=torch.long)
+        method = unquant.UnquantizedEmbeddingMethod()
+
+        for fp8_dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            weight_fp8 = torch.randn((64, 32), dtype=torch.float32).to(fp8_dtype)
+            layer = SimpleNamespace(weight=weight_fp8)
+
+            with patch.object(unquant, "_is_npu", False):
+                ref = method.embedding(layer, idx)
+            with patch.object(unquant, "_is_npu", True):
+                act = method.embedding(layer, idx)
+
+            self.assertEqual(act.dtype, fp8_dtype)
+            torch.testing.assert_close(act.view(torch.uint8), ref.view(torch.uint8))
 
     def test_gated_residual_npu_fused_down_and_precomputed_gates(self):
         from sglang.srt.layers import hyperconnection as hc_mod
@@ -391,6 +521,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             _clear_hyperconnection_caches(hc_mod)
             with (
                 patch.object(hc_mod, "_is_npu", True),
+                patch.object(hc_mod, "_is_npu_tensors", return_value=True),
                 patch(
                     "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
                     return_value=False,
@@ -415,8 +546,32 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
                     fused_w[16:20], gr.block_inject_weight.weight
                 )
                 self.assertEqual(fused_w[20:].abs().max().item(), 0.0)
-                # Cached by (down.data_ptr(), bw.data_ptr())
                 self.assertIs(gr._get_npu_fused_down_weight(), fused_w)
+
+                # Online weight reload via weight_loader must refresh fused_w in-place.
+                old_ptr = fused_w.data_ptr()
+                new_down = torch.randn_like(gr.input_mix_weight_down.weight)
+                new_bw = torch.randn_like(gr.block_inject_weight.weight)
+                gr.input_mix_weight_down.weight.weight_loader(
+                    gr.input_mix_weight_down.weight, new_down
+                )
+                gr.block_inject_weight.weight.weight_loader(
+                    gr.block_inject_weight.weight, new_bw
+                )
+                refreshed = gr._get_npu_fused_down_weight()
+                self.assertIs(refreshed, fused_w)
+                self.assertEqual(refreshed.data_ptr(), old_ptr)
+                torch.testing.assert_close(refreshed[:16], new_down)
+                torch.testing.assert_close(refreshed[16:20], new_bw)
+                self.assertEqual(refreshed[20:].abs().max().item(), 0.0)
+
+                # Mix-only GatedResidual (use_combine=False) must skip fused-down safely.
+                gr_mix_only = hc_mod.GatedResidual(cfg, use_combine=False).to(
+                    torch.bfloat16
+                )
+                self.assertIsNone(gr_mix_only._get_npu_fused_down_weight())
+                _, res_mix_only = gr_mix_only.mix(hyper_8)
+                self.assertIsNone(res_mix_only[2])
 
                 _, res_8 = gr.mix(hyper_8)
                 self.assertIs(res_8[2], fake_gates)
@@ -429,6 +584,7 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             self.assertEqual(
                 calls,
                 [
+                    ("mix", 8, 16, 0),
                     ("mix", 8, 32, 4),
                     ("combine", False, True),
                     ("combine", True, True),
@@ -596,6 +752,30 @@ class TestNPUQwen4ExpOpts(CustomTestCase):
             res = layer._compute_qsa_topk_indices_eager(hidden, pos, fb)
         self.assertEqual(tuple(res.shape), (6, 0))
         self.assertEqual(res.dtype, torch.int32)
+
+        # Case 4: legacy indexer without skip_scoring parameter -> must NOT pass skip_scoring
+        legacy_calls = []
+
+        class _LegacyIndexer:
+            def forward_npu(self, hidden_states, positions, forward_batch, meta):
+                legacy_calls.append(hidden_states.shape[0])
+                return torch.zeros((hidden_states.shape[0], 4), dtype=torch.int32)
+
+            def __call__(self, hidden_states, positions, forward_batch, meta):
+                return self.forward_npu(hidden_states, positions, forward_batch, meta)
+
+        legacy_layer = object.__new__(qwen4_exp.Qwen4ExpAttentionDecoderLayer)
+        legacy_layer.layer_id = 0
+        legacy_layer.indexer = _LegacyIndexer()
+        with (
+            patch.object(qwen4_exp, "get_attn_backend", return_value=sparse_dense),
+            patch.object(
+                qsa_glue, "get_qsa_indexer_metadata", return_value=SimpleNamespace()
+            ),
+            patch.object(qwen4_exp, "_shards_rows_over_cp", return_value=False),
+        ):
+            legacy_layer._compute_qsa_topk_indices_eager(hidden, pos, fb)
+        self.assertEqual(legacy_calls, [6])
 
 
 if __name__ == "__main__":
