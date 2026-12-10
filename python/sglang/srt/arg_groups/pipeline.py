@@ -7,11 +7,13 @@ from typing import Any
 
 from sglang.srt.arg_groups.arg_utils import record_fields
 from sglang.srt.arg_groups.kv_shard_hook import handle_kv_cache_sharding
+from sglang.srt.arg_groups.memory_hook import finalize_prefill_token_budget
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    declare_resolution,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
@@ -48,6 +50,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+    if cfg.max_prefill_tokens is None:
+        declare_resolution(
+            server_args, "prefill_token_default", max_prefill_tokens=16384
+        )
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
@@ -127,6 +133,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
         run_post_process_pass(server_args, resolve_boundary_reduction)
+        finalize_prefill_token_budget(server_args)
         return
 
     from sglang.srt.arg_groups.model_path_hook import (
@@ -158,6 +165,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     run_hook(handle_pd_disaggregation, server_args)
+
+    # LoRA v2 picks its MoE runner before any handler consumes "auto".
+    from sglang.srt.arg_groups.lora_hook import resolve_lora_moe_runner_backend
+
+    run_post_process_pass(server_args, resolve_lora_moe_runner_backend)
 
     # Resolve checkpoint/hardware defaults after explicit quantization opt-outs,
     # but before GPU memory sizing and the generic backend defaults consume them.
@@ -406,6 +418,9 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # disable chunked prefill. Re-run the idempotent sharding gate over the
     # final resolving view.
     run_hook(handle_kv_cache_sharding, server_args)
+
+    # The chunk size is final here, after attention-DP division and alignment.
+    finalize_prefill_token_budget(server_args)
 
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)

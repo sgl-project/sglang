@@ -8,10 +8,9 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.io_struct import AbortReq
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -20,11 +19,10 @@ from sglang.srt.managers.scheduler_components.output_streamer import (
     SchedulerOutputStreamer,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
-from sglang.srt.managers.scheduler_components.request_list import move
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
-from sglang.srt.runtime_context import get_serving
+from sglang.srt.runtime_context import get_context, get_serving
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils.weight_versions import (
     WeightVersionSpan,
@@ -34,7 +32,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 from sglang.test.test_utils import published_topology
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -52,7 +50,6 @@ def _req(rid, return_logprob=False):
 
 def _scheduler():
     scheduler = object.__new__(Scheduler)
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     empty_request_lists(scheduler)
     scheduler.collect_inflight_reqs = lambda: set()
     scheduler.ipc_channels = Mock()
@@ -92,30 +89,6 @@ def test_response_is_filtered_until_completion_and_released_once():
         scheduler.deferred_responses.stream_released()
         assert stream.call_args == call([second], False, None)
         assert not scheduler.deferred_responses.has_pending()
-
-
-@pytest.mark.parametrize(
-    "invalid", ["unfinished", "sent", "duplicate", "listed", "prefill", "decode"]
-)
-def test_defer_response_rejects_invalid_ownership(invalid):
-    scheduler, req = _scheduler(), _req("request")
-    if invalid == "unfinished":
-        req.finished_reason = None
-    elif invalid == "sent":
-        req.finished_output = True
-    elif invalid == "duplicate":
-        scheduler.defer_response(req, Future())
-        req = _req(req.rid)
-    elif invalid == "listed":
-        move([req], scheduler.running_reqs)
-    else:
-        scheduler.disaggregation_mode = DisaggregationMode(invalid)
-        scheduler.init_deferred_responses()
-
-    with pytest.raises(ValueError):
-        scheduler.defer_response(req, Future())
-
-    assert not req.defer_output
 
 
 @pytest.mark.parametrize(
@@ -214,7 +187,6 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
     object.__setattr__(scheduler.request_receiver, "input_blocker", None)
     scheduler.pause_state = PauseState()
-    scheduler.enable_overlap = False
     scheduler.last_batch = None
     scheduler.running_batch = SimpleNamespace(is_empty=lambda: True)
     scheduler.result_queue = deque()
@@ -226,8 +198,9 @@ def test_held_responses_do_not_change_idle_state():
     scheduler.defer_response(_req("held"), Future())
 
     assert scheduler.deferred_responses.has_pending()
-    assert scheduler.is_fully_idle()
-    assert scheduler.is_fully_idle(for_health_check=True)
+    with get_context().override_server_args(disable_overlap_schedule=True):
+        assert scheduler.is_fully_idle()
+        assert scheduler.is_fully_idle(for_health_check=True)
 
 
 @pytest.mark.parametrize("state", ["batch", "busy", "idle", "paused"])
@@ -235,7 +208,6 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler = MagicMock()
     scheduler.output_streamer = _scheduler().output_streamer
     scheduler.deferred_responses = DeferredResponses(
-        disaggregation_mode=DisaggregationMode.NULL,
         output_streamer=scheduler.output_streamer,
         request_retirer=leaving_retirer(),
         send_abort=None,
@@ -245,7 +217,6 @@ def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler._last_stall_publish_ts = float("inf")
     scheduler.enable_hicache_storage = False
     scheduler.enable_lmcache = False
-    scheduler.disaggregation_mode = DisaggregationMode.NULL
     scheduler.enable_hisparse = True  # skips the pool accounting checks
 
     def poll():

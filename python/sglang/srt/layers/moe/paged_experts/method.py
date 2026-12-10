@@ -28,11 +28,12 @@ from sglang.srt.layers.moe.paged_experts.formats import (
 )
 from sglang.srt.layers.moe.paged_experts.residency import DeviceResidency, LRUPolicy
 from sglang.srt.layers.moe.paged_experts.runners import (
+    check_runs_its_runner,
     contract_for,
     runner_config,
     runner_of,
 )
-from sglang.srt.layers.moe.paged_experts.store import ExpertLoads
+from sglang.srt.layers.moe.paged_experts.store import ExpertLoads, accelerator_type
 from sglang.srt.layers.moe.topk import TopKOutputChecker
 from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.quantization.base_config import FusedMoEMethodBase
@@ -187,8 +188,20 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
 
     def create_moe_runner(self, layer, moe_runner_config):
         self.moe_runner_config = moe_runner_config  # rebuilt with the final K
+        # The base method picks the runner backend while building it, and the contract
+        # follows from the backend: built with the shared config, and once more only if the
+        # contract needs its own (e.g. a combining runner that rejects ``no_combine``).
+        self.contract = None
         self._create_runner(layer)
         self.contract = contract_for(self.runner)
+        self.contract.check_layer(layer, self.format)
+        check_runs_its_runner(self.base_method)
+        self.contract.validate(get_exec())
+        if (
+            self.contract.runner_config(moe_runner_config, self.num_resident)
+            is not None
+        ):
+            self._create_runner(layer)
         self.routed_scaling_factor = moe_runner_config.routed_scaling_factor or 1.0
         # Loads wait as views of the mapped checkpoint: the post-load step replays them K
         # experts at a time.
@@ -205,6 +218,12 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             self.num_resident,
             getattr(layer, "layer_id", None),
         )
+        if self.tiered and accelerator_type() != "cuda":
+            raise RuntimeError(
+                "Paged experts: the disk tier registers its host rows with CUDA, not "
+                f"available on {accelerator_type()}; raise --paged-experts-host-memory-gb "
+                "so that every expert fits in host memory"
+            )
         if self.tiered and not self.loads.waiting:
             _cannot_tier("the checkpoint is not loaded as mapped safetensors files")
 
@@ -292,6 +311,7 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         offset = self._place(layer, num_resident, slab, offset)
         self.num_resident = num_resident
         self._set_num_slots(layer, num_resident)
+        self.contract.resize(layer, num_resident)
         self._create_runner(layer)
         self._build(layer)
         return offset
@@ -301,10 +321,15 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
         layer._num_local_routed = layer._num_global_routed = num_slots
 
     def _create_runner(self, layer) -> None:
-        self.base_method.create_moe_runner(
-            layer=layer,
-            moe_runner_config=runner_config(self.moe_runner_config, self.num_resident),
-        )
+        """The base runner for the current K, configured by the contract once it is known."""
+        config = None
+        if self.contract is not None:
+            config = self.contract.runner_config(
+                self.moe_runner_config, self.num_resident
+            )
+        if config is None:
+            config = runner_config(self.moe_runner_config, self.num_resident)
+        self.base_method.create_moe_runner(layer=layer, moe_runner_config=config)
         self.runner = runner_of(self.base_method, layer)
 
     def _place(self, layer, num_resident: int, slab, offset: int) -> int:
@@ -451,8 +476,20 @@ def make_for_layer(layer, base_method) -> PagedExpertsMoEMethod:
     num_resident = min(
         requested if requested is not None else _router_top_k(layer), num_experts
     )
-    if requested is not None:  # auto caps once K is sized
-        _cap_decode_capture_batch_sizes(num_resident // _router_top_k(layer))
+    if requested is not None and check_cuda_graph_backend(Phase.DECODE, Backend.FULL):
+        # NEXTN target verify and draft extend capture a full chain per request.
+        # The decision to use the device executor is based on routed entries,
+        # even when multiple entries would ultimately select the same expert.
+        spec = get_spec()
+        width = spec.speculative_num_draft_tokens if spec.speculative_algorithm else 1
+        entries = _router_top_k(layer) * width
+        if num_resident < entries:
+            raise RuntimeError(
+                f"Paged experts: a full decode graph needs at least {entries} expert "
+                f"slots for one request, but this layer has {num_resident}. Reduce "
+                "the draft width or disable decode CUDA graphs."
+            )
+        _cap_decode_capture_batch_sizes(num_resident // entries)
     return PagedExpertsMoEMethod(
         base_method=base_method,
         expert_format=expert_format,
@@ -485,7 +522,7 @@ def _cap_decode_capture_batch_sizes(max_bs: int) -> None:
     capture_bs = sorted({bs for bs in decode.bs if bs <= cap} | {cap})
     if capture_bs != list(decode.bs):
         logger.info(
-            "Paged experts: decode CUDA graphs captured at batch sizes %s (at most K // top_k)",
+            "Paged experts: decode CUDA graphs captured at batch sizes %s (bounded by resident slots)",
             capture_bs,
         )
     decode.bs = capture_bs
@@ -496,15 +533,42 @@ def check_paged_experts_compat(layer, expert_format) -> None:
     """Raise if the server or layer configuration is outside what paged experts supports;
     ``expert_format`` is None when no format handles the layer's quantization method."""
 
+    from sglang.srt.configs.model_config import is_qwen4_exp
+
     problems = []
+    num_resident = _requested_num_resident()
     parallel = get_parallel()
     for name in ("tp_size", "ep_size", "pp_size", "dp_size"):
         if getattr(parallel, name) > 1:
             problems.append(f"--{name.replace('_', '-')} must be 1 (single GPU only)")
     if get_exec().moe.enable_eplb:
         problems.append("--enable-eplb is not supported")
-    if get_spec().speculative_algorithm:
-        problems.append("speculative decoding is not supported")
+    spec = get_spec()
+    if spec.speculative_algorithm:
+        # NEXTN is normalized to EAGLE before either model is constructed.
+        if not (
+            is_qwen4_exp(process_model_config().hf_config)
+            and spec.speculative_algorithm == "EAGLE"
+            and spec.speculative_eagle_topk == 1
+            and not spec.speculative_adaptive
+            and not spec.enable_multi_layer_eagle
+            and (spec.speculative_num_draft_tokens or 0) > 0
+            and num_resident is not None
+        ):
+            problems.append(
+                "speculative decoding requires built-in Qwen4 NEXTN with top-k 1, "
+                "one draft layer, a fixed draft width and an explicit resident expert count"
+            )
+        model = get_model()
+        # An explicit draft path can resolve to "main" while the target keeps None.
+        draft_revision = spec.speculative_draft_model_revision or "main"
+        if spec.speculative_draft_model_path != model.model_path or draft_revision != (
+            model.revision or "main"
+        ):
+            problems.append(
+                "speculative decoding requires the same checkpoint path and revision "
+                "for the target and draft"
+            )
     # Host-planned waves run as eager breaks in a breakable prefill graph; a full graph only
     # captures steps that fit one wave, which decode can be limited to and prefill cannot.
     if not (
@@ -524,7 +588,6 @@ def check_paged_experts_compat(layer, expert_format) -> None:
         problems.append(
             f"--load-format {load_format} is not supported: {_refusal(load_format)}"
         )
-    num_resident = _requested_num_resident()
     top_k = _router_top_k(layer)
     if num_resident is not None and num_resident < top_k:
         problems.append(
@@ -616,9 +679,12 @@ def _host_rows(rows_like, num_experts: int, num_resident: int, layer_id) -> int:
     --paged-experts-host-memory-gb every expert, as without the disk tier: no budget is
     measured."""
     moe = get_exec().moe
-    if num_experts <= num_resident or not (
+    if not (
         moe.paged_experts_enable_disk or moe.paged_experts_host_memory_gb is not None
     ):
+        return num_experts
+    # NEXTN keeps a host backing copy even when every expert fits in GPU slots.
+    if num_experts <= num_resident and not get_spec().speculative_algorithm:
         return num_experts
     return host_rows(
         rows_like,

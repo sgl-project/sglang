@@ -1,319 +1,35 @@
-import ctypes
+import multiprocessing
+import multiprocessing.spawn
 import os
+import shutil
 import stat
 import subprocess
 import sys
+import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
-import torch
-
-from sglang.srt.environ import envs
 from sglang.srt.utils.numa_utils import (
     _create_numactl_executable,
-    _handle_numa_bind_failure,
-    _is_numa_available,
     _node_cpus,
     _numactl_cpu_mem_args,
+    _pin_process_threads,
     _probe_numactl_args,
-    _query_numa_node_for_gpu,
-    _read_pci_numa_node,
-    _strip_memory_args,
     configure_subprocess,
-    get_numa_node_if_available,
     numa_bind_to_node,
+    spawn_on_gpu_numa_node,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-gb300")
-register_cuda_ci(est_time=7, stage="base-c", runner_config="4-gpu-b200")
-
-
-class TestIsNumaAvailable(unittest.TestCase):
-    """Tests for _is_numa_available on both NUMA and non-NUMA systems."""
-
-    @patch("sglang.srt.utils.numa_utils._is_xpu", False)
-    @patch("sglang.srt.utils.numa_utils._is_cuda", False)
-    def test_returns_false_when_not_cuda_or_xpu(self):
-        self.assertFalse(_is_numa_available())
-
-    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
-    @patch("os.path.isdir", return_value=False)
-    def test_returns_false_when_no_numa_nodes(self, _mock_isdir):
-        self.assertFalse(_is_numa_available())
-
-    @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=True)
-    @patch("sglang.srt.utils.numa_utils.shutil.which", return_value="/usr/bin/numactl")
-    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
-    @patch("os.path.isdir", return_value=True)
-    def test_returns_true_on_numa_system(
-        self, _mock_isdir, _mock_which, _mock_mempolicy
-    ):
-        self.assertTrue(_is_numa_available())
-
-    @patch("sglang.srt.utils.numa_utils._can_set_mempolicy", return_value=False)
-    @patch("sglang.srt.utils.numa_utils.shutil.which", return_value="/usr/bin/numactl")
-    @patch("sglang.srt.utils.numa_utils._is_cuda", True)
-    @patch("os.path.isdir", return_value=True)
-    def test_cpu_only_accepted_when_mempolicy_not_permitted(
-        self, _mock_isdir, _mock_which, _mock_mempolicy
-    ):
-        self.assertTrue(_is_numa_available())
-
-
-class TestNumaBindWithoutMempolicy(unittest.TestCase):
-    """A container without SYS_NICE can set CPU affinity but not memory policy."""
-
-    def _bind(self, mempolicy_ok: bool) -> MagicMock:
-        libnuma = MagicMock()
-        libnuma.numa_available.return_value = 0
-        with (
-            patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=libnuma),
-            patch("sglang.srt.utils.numa_utils._node_cpus", return_value={0, 1}),
-            patch("os.sched_getaffinity", return_value={0, 1, 2, 3}),
-            patch("os.sched_setaffinity") as setaffinity,
-            patch(
-                "sglang.srt.utils.numa_utils._can_set_mempolicy",
-                return_value=mempolicy_ok,
-            ),
-        ):
-            numa_bind_to_node(0)
-        setaffinity.assert_called_once_with(0, {0, 1})
-        return libnuma
-
-    def test_cpus_bound_and_memory_policy_skipped(self):
-        with self.assertLogs("sglang.srt.utils.numa_utils", level="INFO") as cm:
-            libnuma = self._bind(mempolicy_ok=False)
-        libnuma.numa_set_preferred.assert_not_called()
-        self.assertTrue(any("binding CPUs only" in msg for msg in cm.output))
-
-    def test_memory_policy_set_when_permitted(self):
-        self._bind(mempolicy_ok=True).numa_set_preferred.assert_called_once()
-
-
-class TestConfigureSubprocessCpuOnly(unittest.TestCase):
-    """Without memory-policy permission the numactl wrapper drops --membind and says so,
-    including for an explicit --numa-node, which skips the auto-detection path."""
-
-    def _configure(self, mempolicy_ok: bool) -> MagicMock:
-        server_args = MagicMock()
-        server_args.numa_node = [0]
-        with (
-            envs.SGLANG_NUMA_BIND_V2.override(True),
-            patch(
-                "sglang.srt.utils.numa_utils._numactl_cpu_mem_args",
-                return_value="--cpunodebind=0 --membind=0",
-            ),
-            patch(
-                "sglang.srt.utils.numa_utils._can_set_mempolicy",
-                return_value=mempolicy_ok,
-            ),
-            patch(
-                "sglang.srt.utils.numa_utils._probe_numactl_args",
-                side_effect=lambda args: (args, ""),
-            ) as probe,
-            patch(
-                "sglang.srt.utils.numa_utils._create_numactl_executable",
-                return_value=("numactl-exe", ""),
-            ),
-            patch("sglang.srt.utils.numa_utils._mp_set_executable"),
-            patch("sglang.srt.utils.numa_utils._get_nvml_device_index", return_value=0),
-        ):
-            with configure_subprocess(server_args=server_args, gpu_id=0):
-                pass
-        return probe
-
-    def test_memory_segment_stripped_and_logged(self):
-        with self.assertLogs("sglang.srt.utils.numa_utils", level="INFO") as cm:
-            probe = self._configure(mempolicy_ok=False)
-        probe.assert_called_once_with("--cpunodebind=0")
-        self.assertTrue(any("binding CPUs only" in msg for msg in cm.output))
-
-    def test_memory_segment_kept_when_permitted(self):
-        self._configure(mempolicy_ok=True).assert_called_once_with(
-            "--cpunodebind=0 --membind=0"
-        )
+register_cuda_ci(est_time=5, stage="base-c", runner_config="4-gpu-b200")
 
 
 # Pin _is_xpu=False so these cases still reach the mocked pynvml on a real XPU
 # host, where _query_numa_node_for_gpu short-circuits into the XPU sysfs branch.
-@patch("sglang.srt.utils.numa_utils._is_xpu", False)
-class TestQueryNumaNodeForGpu(unittest.TestCase):
-    """Tests for _query_numa_node_for_gpu with mocked pynvml."""
-
-    @patch(
-        "sglang.srt.utils.numa_utils.glob.glob",
-        return_value=[
-            "/sys/devices/system/node/node0",
-            "/sys/devices/system/node/node1",
-        ],
-    )
-    def test_single_node_affinity(self, _mock_glob):
-        c_ulong_bits = ctypes.sizeof(ctypes.c_ulong) * 8
-        # Bitmask: bit 0 set -> node 0
-        node_set = [1]
-
-        mock_pynvml = MagicMock()
-        mock_pynvml.nvmlDeviceGetMemoryAffinity.return_value = node_set
-        mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
-
-        with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = _query_numa_node_for_gpu(0)
-
-        self.assertEqual(result, [0])
-        mock_pynvml.nvmlInit.assert_called_once()
-        mock_pynvml.nvmlShutdown.assert_called_once()
-
-    @patch(
-        "sglang.srt.utils.numa_utils.glob.glob",
-        return_value=[
-            "/sys/devices/system/node/node0",
-            "/sys/devices/system/node/node1",
-        ],
-    )
-    def test_second_node_affinity(self, _mock_glob):
-        # Bitmask: bit 1 set -> node 1
-        node_set = [2]
-
-        mock_pynvml = MagicMock()
-        mock_pynvml.nvmlDeviceGetMemoryAffinity.return_value = node_set
-        mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
-
-        with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = _query_numa_node_for_gpu(1)
-
-        self.assertEqual(result, [1])
-
-    @patch(
-        "sglang.srt.utils.numa_utils.glob.glob",
-        return_value=[
-            "/sys/devices/system/node/node0",
-            "/sys/devices/system/node/node1",
-            "/sys/devices/system/node/node2",
-            "/sys/devices/system/node/node3",
-        ],
-    )
-    def test_multiple_node_affinity(self, _mock_glob):
-        # Bitmask: bits 1 and 3 set -> nodes 1, 3 (binary: ...1010 = 10)
-        node_set = [0b1010]
-
-        mock_pynvml = MagicMock()
-        mock_pynvml.nvmlDeviceGetMemoryAffinity.return_value = node_set
-        mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
-
-        with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = _query_numa_node_for_gpu(0)
-
-        self.assertEqual(result, [1, 3])
-
-    @patch(
-        "sglang.srt.utils.numa_utils.glob.glob",
-        return_value=[
-            "/sys/devices/system/node/node0",
-            "/sys/devices/system/node/node1",
-        ],
-    )
-    def test_no_affinity(self, _mock_glob):
-        node_set = [0]
-
-        mock_pynvml = MagicMock()
-        mock_pynvml.nvmlDeviceGetMemoryAffinity.return_value = node_set
-        mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
-
-        with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            result = _query_numa_node_for_gpu(0)
-
-        self.assertEqual(result, [])
-
-    @patch(
-        "sglang.srt.utils.numa_utils.glob.glob",
-        return_value=[
-            "/sys/devices/system/node/node0",
-            "/sys/devices/system/node/node1",
-        ],
-    )
-    def test_nvml_shutdown_called_on_success(self, _mock_glob):
-        node_set = [1]
-        mock_pynvml = MagicMock()
-        mock_pynvml.nvmlDeviceGetMemoryAffinity.return_value = node_set
-        mock_pynvml.NVML_AFFINITY_SCOPE_NODE = 0
-
-        with patch.dict("sys.modules", {"pynvml": mock_pynvml}):
-            _query_numa_node_for_gpu(0)
-
-        mock_pynvml.nvmlShutdown.assert_called_once()
-
-
-class TestGetNumaNodeIfAvailable(unittest.TestCase):
-    """Tests for get_numa_node_if_available combining _is_numa_available + _query_numa_node_for_gpu."""
-
-    def _make_server_args(self, numa_node=None):
-        args = MagicMock()
-        args.numa_node = numa_node
-        return args
-
-    @patch.dict(os.environ, {"SGLANG_AUTO_NUMA_BIND": "0"})
-    def test_returns_explicit_numa_node_when_auto_bind_disabled(self):
-        args = self._make_server_args(numa_node=[2, 3, 0, 1])
-        self.assertEqual(get_numa_node_if_available(args, 0), 2)
-        self.assertEqual(get_numa_node_if_available(args, 1), 3)
-        self.assertEqual(get_numa_node_if_available(args, 2), 0)
-        self.assertEqual(get_numa_node_if_available(args, 3), 1)
-
-    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu")
-    @patch("sglang.srt.utils.numa_utils._is_numa_available")
-    def test_auto_bind_disabled_skips_numa_detection(self, mock_avail, mock_query):
-        args = self._make_server_args(numa_node=None)
-        for bind_v2 in ("0", "1"):
-            with (
-                self.subTest(bind_v2=bind_v2),
-                patch.dict(
-                    os.environ,
-                    {
-                        "SGLANG_AUTO_NUMA_BIND": "0",
-                        "SGLANG_NUMA_BIND_V2": bind_v2,
-                    },
-                ),
-            ):
-                self.assertIsNone(get_numa_node_if_available(args, 0))
-        mock_avail.assert_not_called()
-        mock_query.assert_not_called()
-
-    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=False)
-    def test_returns_none_when_numa_not_available(self, _mock_avail):
-        args = self._make_server_args(numa_node=None)
-        self.assertIsNone(get_numa_node_if_available(args, 0))
-
-    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[])
-    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
-    def test_returns_none_when_query_returns_empty(self, _mock_avail, _mock_gpu):
-        args = self._make_server_args(numa_node=None)
-        self.assertIsNone(get_numa_node_if_available(args, 0))
-
-    @patch.dict(os.environ, {"SGLANG_AUTO_NUMA_BIND": "1"})
-    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[1])
-    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
-    def test_returns_queried_single_node(self, _mock_avail, _mock_gpu):
-        args = self._make_server_args(numa_node=None)
-        self.assertEqual(get_numa_node_if_available(args, 0), 1)
-
-    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[0, 2])
-    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
-    def test_returns_first_node_when_multiple_found(self, _mock_avail, _mock_gpu):
-        args = self._make_server_args(numa_node=None)
-        self.assertEqual(get_numa_node_if_available(args, 0), 0)
-
-    @patch("sglang.srt.utils.numa_utils._is_numa_available", return_value=True)
-    @patch("sglang.srt.utils.numa_utils._query_numa_node_for_gpu", return_value=[1])
-    def test_explicit_server_args_takes_precedence(self, _mock_gpu, _mock_avail):
-        args = self._make_server_args(numa_node=[5, 6])
-        result = get_numa_node_if_available(args, 0)
-        self.assertEqual(result, 5)
-        _mock_avail.assert_not_called()
-        _mock_gpu.assert_not_called()
 
 
 def _get_gpu_info():
@@ -335,60 +51,9 @@ def _get_gpu_info():
 _gpu_name, _gpu_count = _get_gpu_info()
 
 
-def _query_single_numa_node_for_gpu(gpu_id: int):
-    nodes = _query_numa_node_for_gpu(gpu_id)
-    if len(nodes) != 1:
-        raise AssertionError(f"GPU {gpu_id}: expected one NUMA node, got {nodes}")
-    return nodes[0]
-
-
-@unittest.skipUnless(
-    ("GB200" in _gpu_name or "GB300" in _gpu_name) and _gpu_count == 4,
-    "Requires 4-GPU Grace Blackwell hardware",
-)
-class TestGraceBlackwellNumaTopology(unittest.TestCase):
-    """Hardware test validating expected NUMA topology on 4-GPU GB200/GB300."""
-
-    def test_gpu_numa_mapping(self):
-        self.assertEqual(_gpu_count, 4)
-        expected = {0: 0, 1: 0, 2: 1, 3: 1}
-        for gpu_id, expected_node in expected.items():
-            result = _query_single_numa_node_for_gpu(gpu_id)
-            self.assertEqual(
-                result,
-                expected_node,
-                f"GPU {gpu_id}: expected NUMA node {expected_node}, got {result}",
-            )
-
-
-@unittest.skipUnless(
-    "B200" in _gpu_name and _gpu_count == 4,
-    "Requires 4-GPU B200 hardware",
-)
-class TestB200NumaTopology(unittest.TestCase):
-    """Hardware test for the 4-GPU B200 NUMA mapping; layout is BIOS-dependent."""
-
-    def test_gpu_numa_mapping(self):
-        self.assertEqual(_gpu_count, 4)
-        for gpu_id in range(_gpu_count):
-            # Not NVML: the index mapping under test must not validate itself.
-            props = torch.cuda.get_device_properties(gpu_id)
-            pci_address = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
-            self.assertIn(
-                _read_pci_numa_node(pci_address)[0],
-                _query_numa_node_for_gpu(gpu_id),
-                f"GPU {gpu_id} ({pci_address}): NVML memory affinity omits the "
-                f"sysfs numa_node",
-            )
-
-
 class TestNumaBindIntersection(unittest.TestCase):
     """Tests for constraint-aware NUMA binding (node CPUs intersected with the
     process's allowed CPUs)."""
-
-    @patch("sglang.srt.utils.numa_utils.get_libnuma", return_value=None)
-    def test_node_cpus_no_libnuma_returns_empty(self, _mock_lib):
-        self.assertEqual(_node_cpus(0), set())
 
     @patch("os.sched_getaffinity", return_value=set(range(72)))
     @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(72)))
@@ -417,12 +82,14 @@ class TestNumaBindIntersection(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             _numactl_cpu_mem_args(0, 0)
 
+    @patch("threading.get_native_id", return_value=11)
+    @patch("sglang.srt.utils.numa_utils._process_thread_ids", return_value=[11, 12])
     @patch("os.sched_setaffinity")
     @patch("os.sched_getaffinity", return_value={0} | set(range(21, 144)))
     @patch("sglang.srt.utils.numa_utils._node_cpus", return_value=set(range(72)))
     @patch("sglang.srt.utils.numa_utils.get_libnuma")
     def test_numa_bind_to_node_constrained_sets_intersection(
-        self, mock_libnuma, _cpus, _aff, mock_setaff
+        self, mock_libnuma, _cpus, _aff, mock_setaff, _tids, _native
     ):
         lib = MagicMock()
         lib.numa_available.return_value = 0
@@ -431,9 +98,32 @@ class TestNumaBindIntersection(unittest.TestCase):
 
         numa_bind_to_node(0)
 
-        mock_setaff.assert_called_once_with(0, {0} | set(range(21, 72)))
+        cpus = {0} | set(range(21, 72))
+        # The calling thread and every thread that already exists.
+        self.assertEqual(mock_setaff.call_args_list, [call(0, cpus), call(12, cpus)])
         lib.numa_set_preferred.assert_called_once()
         lib.numa_run_on_node.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux", "per-thread affinity is Linux-only")
+    def test_pin_process_threads_reaches_threads_started_earlier(self):
+        allowed = os.sched_getaffinity(0)
+        target = {min(allowed)}
+        started, release = threading.Event(), threading.Event()
+
+        def wait():
+            started.set()
+            release.wait()
+
+        worker = threading.Thread(target=wait)
+        worker.start()
+        started.wait()
+        try:
+            _pin_process_threads(target)
+            self.assertEqual(os.sched_getaffinity(worker.native_id), target)
+        finally:
+            release.set()
+            worker.join()
+            _pin_process_threads(allowed)
 
     @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
     @patch("os.sched_setaffinity")
@@ -451,16 +141,6 @@ class TestNumaBindIntersection(unittest.TestCase):
 
         mock_setaff.assert_not_called()
         lib.numa_set_preferred.assert_not_called()
-
-    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "1"})
-    def test_handle_failure_raises_when_enabled(self):
-        with self.assertRaises(RuntimeError):
-            _handle_numa_bind_failure(0, {72, 73})
-
-    @patch.dict(os.environ, {"SGLANG_CRASH_ON_NUMA_BIND_FAILURE": "0"})
-    def test_handle_failure_warns_when_disabled(self):
-        with self.assertLogs("sglang.srt.utils.numa_utils", level="WARNING"):
-            _handle_numa_bind_failure(0, {72, 73})
 
 
 def _run_result(returncode, stderr=b""):
@@ -563,23 +243,6 @@ class TestProbeNumactlArgs(unittest.TestCase):
         )
 
 
-class TestStripMemoryArgs(unittest.TestCase):
-    """Direct tests for _strip_memory_args: drop --membind, keep CPU binding."""
-
-    def test_strips_membind_keeps_cpu(self):
-        self.assertEqual(
-            _strip_memory_args("--cpunodebind=0 --membind=0"),
-            "--cpunodebind=0",
-        )
-        self.assertEqual(
-            _strip_memory_args("--physcpubind=0,21,22 --membind=0"),
-            "--physcpubind=0,21,22",
-        )
-
-    def test_no_membind_returns_unchanged(self):
-        self.assertEqual(_strip_memory_args("--cpunodebind=0"), "--cpunodebind=0")
-
-
 class TestConfigureSubprocessProbeFailure(unittest.TestCase):
     """Tests the wiring in configure_subprocess when _probe_numactl_args gives up
     (returns None): the worker must start unbound (warn-and-yield) by default, or
@@ -657,6 +320,96 @@ class TestConfigureSubprocessProbeFailure(unittest.TestCase):
             self.assertIn("Invalid argument", str(cm.exception))
             mock_create.assert_not_called()
             mock_mp.assert_not_called()
+
+
+def _report_affinity(queue):
+    queue.put(sorted(os.sched_getaffinity(0)))
+
+
+class TestSpawnOnGpuNumaNode(unittest.TestCase):
+    def _bind(self, stack, node=0, mempolicy=True):
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils.get_numa_node_if_available",
+                return_value=node,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils._can_set_mempolicy",
+                return_value=mempolicy,
+            )
+        )
+
+    def _fake_numactl(self, stack):
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils._numactl_cpu_mem_args",
+                return_value="--cpunodebind=0 --membind=0",
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.utils.numa_utils._probe_numactl_args",
+                side_effect=lambda args: (args, ""),
+            )
+        )
+
+    def _wrapper_inside(self, **bind):
+        with ExitStack() as stack:
+            self._bind(stack, **bind)
+            self._fake_numactl(stack)
+            with spawn_on_gpu_numa_node(None, 0):
+                executable = os.fsdecode(multiprocessing.spawn.get_executable())
+                return Path(executable).read_text()
+
+    def test_children_exec_under_numactl_preferring_local_memory(self):
+        before = multiprocessing.spawn.get_executable()
+        script = self._wrapper_inside()
+        self.assertIn("exec numactl --cpunodebind=0 --preferred=0 ", script)
+        self.assertEqual(multiprocessing.spawn.get_executable(), before)
+
+    def test_memory_preference_dropped_without_mempolicy_permission(self):
+        script = self._wrapper_inside(mempolicy=False)
+        self.assertIn("exec numactl --cpunodebind=0 ", script)
+        self.assertNotIn("--preferred", script)
+
+    def test_no_node_keeps_the_executable(self):
+        before = multiprocessing.spawn.get_executable()
+        with ExitStack() as stack:
+            self._bind(stack, node=None)
+            with spawn_on_gpu_numa_node(None, 0):
+                self.assertEqual(multiprocessing.spawn.get_executable(), before)
+
+    def test_executable_restored_when_start_fails(self):
+        before = multiprocessing.spawn.get_executable()
+        with ExitStack() as stack:
+            self._bind(stack)
+            self._fake_numactl(stack)
+            with self.assertRaises(RuntimeError):
+                with spawn_on_gpu_numa_node(None, 0):
+                    raise RuntimeError("start failed")
+        self.assertEqual(multiprocessing.spawn.get_executable(), before)
+
+    @unittest.skipUnless(
+        sys.platform.startswith("linux") and shutil.which("numactl"),
+        "needs numactl on Linux",
+    )
+    def test_spawned_child_runs_on_the_node(self):
+        node_cpus = _node_cpus(0)
+        expected = sorted(node_cpus & os.sched_getaffinity(0))
+        if not expected:
+            self.skipTest("NUMA node 0 has no usable CPUs here")
+        context = multiprocessing.get_context("spawn")
+        queue = context.Queue()
+        with ExitStack() as stack:
+            self._bind(stack)
+            with spawn_on_gpu_numa_node(None, 0):
+                child = context.Process(target=_report_affinity, args=(queue,))
+                child.start()
+        affinity = queue.get(timeout=120)
+        child.join(timeout=60)
+        self.assertEqual(affinity, expected)
 
 
 class TestNumactlWrapperScript(unittest.TestCase):

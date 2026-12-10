@@ -48,7 +48,7 @@ from sglang.srt.utils.gauge_histogram import GaugeHistogram
 if TYPE_CHECKING:
     from prometheus_client import Gauge
 
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
 
@@ -614,6 +614,14 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
         self.num_retracted_output_tokens_total = Counter(
             name="sglang:num_retracted_output_tokens_total",
             documentation="Total number of retracted output tokens.",
+            labelnames=labels.keys(),
+        )
+        self.num_retraction_aborted_reqs_total = Counter(
+            name="sglang:num_retraction_aborted_requests_total",
+            documentation=(
+                "Total number of requests that a retraction aborted with HTTP "
+                "503: no KV backup or recompute can resume them."
+            ),
             labelnames=labels.keys(),
         )
         self.num_paused_reqs = Gauge(
@@ -1595,6 +1603,9 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             num_retracted_output_tokens
         )
 
+    def increment_retraction_aborts(self, num_reqs: int) -> None:
+        self.num_retraction_aborted_reqs_total.labels(**self.labels).inc(num_reqs)
+
     def increment_decode_cuda_graph_pass(self, value: bool) -> None:
         mode = "decode_cuda_graph" if value else "decode_none"
         self.cuda_graph_passes_total.labels(**self.labels, mode=mode).inc(1)
@@ -2291,11 +2302,9 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
         labels: Dict[str, str],
     ):
         from prometheus_client import Counter as _PromCounter
-        from prometheus_client import Gauge as _PromGauge
         from prometheus_client import Histogram as _PromHistogram
 
         Counter = self._counter_cls or _PromCounter
-        Gauge = self._gauge_cls or _PromGauge
         Histogram = self._histogram_cls or _PromHistogram
 
         self.labels = labels
@@ -2319,6 +2328,12 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
             "host allocation, transfer, or cache insertion.",
             labelnames=labels.keys(),
         )
+        # Plain copies of the storage-prefetch and backup token counters for the
+        # load report (/v1/loads), which routers difference.
+        self.total_storage_prefetch_hit_tokens = 0
+        self.total_storage_prefetch_unfulfilled_tokens: Dict[str, int] = {}
+        self.total_backuped_tokens = 0
+        self.total_backup_dropped_tokens = 0
 
         self.storage_prefetch_unfulfilled_tokens_total = Counter(
             name="sglang:storage_prefetch_unfulfilled_tokens_total",
@@ -2482,6 +2497,7 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
     def log_backuped_tokens(self, backuped_tokens: int):
         if backuped_tokens > 0:
             self.backuped_tokens_total.labels(**self.labels).inc(backuped_tokens)
+            self.total_backuped_tokens += backuped_tokens
 
     def observe_backup_storage_duration(self, duration_seconds: float) -> None:
         self.backup_storage_duration_seconds.labels(**self.labels).observe(
@@ -2491,6 +2507,7 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
     def log_storage_prefetch_hit_tokens(self, num_tokens: int) -> None:
         if num_tokens > 0:
             self.storage_prefetch_hit_tokens_total.labels(**self.labels).inc(num_tokens)
+            self.total_storage_prefetch_hit_tokens += num_tokens
 
     def log_storage_prefetch_unfulfilled_tokens(
         self, num_tokens: int, reason: str
@@ -2499,6 +2516,8 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
             self.storage_prefetch_unfulfilled_tokens_total.labels(
                 **self.labels, reason=reason
             ).inc(num_tokens)
+            unfulfilled = self.total_storage_prefetch_unfulfilled_tokens
+            unfulfilled[reason] = unfulfilled.get(reason, 0) + num_tokens
 
     def log_storage_prefetch_deferred_tokens(
         self, num_tokens: int, reason: str
@@ -2511,6 +2530,7 @@ class StorageMetricsCollector(_StatLoggerDIMixin):
     def log_backup_dropped_tokens(self, dropped_tokens: int):
         if dropped_tokens > 0:
             self.backup_dropped_tokens_total.labels(**self.labels).inc(dropped_tokens)
+            self.total_backup_dropped_tokens += dropped_tokens
 
     def log_prefetch_aux_alloc_failed_tokens(self, num_tokens: int):
         if num_tokens > 0:
@@ -2789,6 +2809,9 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
 
     def init_linker_metrics(self) -> None:
         """Create the external cache linker series; only caches with a linker call this."""
+        # The cache and its collectors outlive individual linker attachments.
+        if getattr(self, "_linker_metrics_initialized", False):
+            return
         from prometheus_client import Counter as _PromCounter
         from prometheus_client import Gauge as _PromGauge
         from prometheus_client import Histogram as _PromHistogram
@@ -2879,6 +2902,7 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             labelnames=labels.keys(),
             multiprocess_mode="mostrecent",
         )
+        self._linker_metrics_initialized = True
 
     def increment_linker_lookup_tokens(
         self, lookup_tokens: int, hit_tokens: int

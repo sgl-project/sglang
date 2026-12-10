@@ -2,6 +2,7 @@
 title: GLM-4.7
 metatags:
     description: "Deploy GLM-4.7 with SGLang on NVIDIA Blackwell (B200, GB200) and AMD GPUs - state-of-the-art reasoning, robust tool calling, and NVFP4 weights for Blackwell."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

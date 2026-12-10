@@ -323,6 +323,59 @@ fn terminal_output_logs_finish_and_keeps_the_request() {
     assert!(finished["finished_time"].as_f64() >= finished["created_time"].as_f64());
 }
 
+/// The `out` of a request with flat prompt top logprobs reports what its
+/// response does: the flat keys and the selector's weights, in place of the
+/// nested rows.
+#[test]
+fn out_reports_the_flat_top_logprob_keys() {
+    let log = RequestLog::for_test(None, true);
+    let body = serde_json::json!({
+        "rid": "r-flat", "text": "hi", "return_logprob": true,
+        "logprob_start_len": 0, "top_logprobs_num": 2,
+        "return_flat_raw_top_logprobs": true,
+    });
+    let decoded: api::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
+    let (mut requests, batch) = into_requests(decoded, &GenerationPolicy::default()).unwrap();
+    requests[0].flat_top_logprobs.prompt = true;
+    let received = ReceivedAs::Body {
+        snapshot: log.snapshot_body(&body, None, &http::HeaderMap::new()),
+        started_at: None,
+    };
+    let mut record = log.receive(&requests, received, batch, true).remove(0);
+    let rid = Rid::from_client("r-flat");
+    let mut done = chunk(
+        &rid,
+        "a",
+        &[1],
+        Some(FinishReason::from(FinishKind::Stop { matched: None })),
+    );
+    done.extras = Some(Box::new(crate::message::response::ChunkExtras {
+        in_top_val: [-0.5f32, -1.5, -0.25, -2.0][..].into(),
+        in_top_idx: [7, 8, 9, 10][..].into(),
+        in_top_lens: vec![0, 2, 2],
+        in_top_weights: Some([0.5f32, 0.25, 1.0, 0.0][..].into()),
+        ..Default::default()
+    }));
+    record.observe(&ResponseItem::Done(done));
+
+    let snapshot: Value = serde_json::from_slice(&log.crash_dump_snapshot().unwrap()).unwrap();
+    let meta_info = &snapshot["finished"][0]["out"]["meta_info"];
+    assert_eq!(meta_info.get("input_top_logprobs"), None, "{meta_info}");
+    assert_eq!(
+        meta_info["input_top_logprobs_val_flat"],
+        serde_json::json!([-0.5, -1.5, -0.25, -2.0])
+    );
+    assert_eq!(
+        meta_info["input_top_logprobs_shape"],
+        serde_json::json!([2, 2])
+    );
+    assert_eq!(meta_info["input_top_logprobs_null_prefix"], 1);
+    assert_eq!(
+        meta_info["input_top_logprobs_weights_flat"],
+        serde_json::json!([0.5, 0.25, 1.0, 0.0])
+    );
+}
+
 /// With `--incremental-streaming-output`, a stream's `Finish` shows its
 /// terminal frame: the last delta, with the cumulative completion count and
 /// the cached tokens by tier an earlier frame reported.
@@ -404,6 +457,8 @@ fn server_added_custom_params_are_not_logged() {
     assert!(!receive.contains("server_only"), "{receive}");
     assert!(!receive.contains("srv-added"), "{receive}");
     assert!(receive.contains("'client': 1"), "{receive}");
+    // The second item's `custom_params` held only the server's key.
+    assert!(!receive.contains("'custom_params': {}"), "{receive}");
     let rid = Rid::from_client("a");
     records[0].observe(&ResponseItem::Done(chunk(&rid, "z", &[3], None)));
     let finish = log.logged_lines().remove(0);
@@ -707,6 +762,8 @@ fn built_request_keeps_its_media() {
                 url: "file:///v.mp4".into(),
                 hints: MediaHints {
                     fps: Some(2.0),
+                    num_frames: Some(8),
+                    min_frames: Some(4),
                     max_frames: Some(16),
                     max_tokens_per_frame: Some(64),
                     ..Default::default()
@@ -741,7 +798,8 @@ fn built_request_keeps_its_media() {
     assert_eq!(
         body["video_data"],
         serde_json::json!([{
-            "url": "file:///v.mp4", "fps": 2.0, "max_frames": 16, "max_tokens_per_frame": 64,
+            "url": "file:///v.mp4", "fps": 2.0, "num_frames": 8, "min_frames": 4,
+            "max_frames": 16, "max_tokens_per_frame": 64,
         }])
     );
     assert_eq!(body["audio_data"], Value::Null);

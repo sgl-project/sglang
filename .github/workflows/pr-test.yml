@@ -10,12 +10,8 @@ run-name: >-
 on:
   schedule:
     - cron: '0 11,23 * * *'  # Run 2x daily, 12h apart, off PR-push peaks
-  # The workflow file comes from the base branch, so a PR cannot edit the gate (pr-gate.yml,
-  # approval-mode commit). No `labeled` type: a label event would cancel the run in progress
-  # through the concurrency group; the approving slash command reruns the gated run instead.
   pull_request_target:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [main, 'release/**']
   workflow_dispatch:
     inputs:
       force_continue_on_error:
@@ -192,7 +188,9 @@ jobs:
         needs.detect-changes.outputs.jit_kernel == 'true' ||
         needs.detect-changes.outputs.multimodal_gen == 'true' ||
         needs.detect-changes.outputs.processor == 'true' ||
-        needs.detect-changes.outputs.server_args_docs == 'true'
+        needs.detect-changes.outputs.server_args_docs == 'true' ||
+        needs.detect-changes.outputs.vlm == 'true' ||
+        needs.detect-changes.outputs.cookbook_commands == 'true'
       )
     uses: ./.github/workflows/pr-gate.yml
     with:
@@ -256,7 +254,8 @@ jobs:
        needs.check-changes.outputs.multimodal_gen != 'true' ||
        needs.check-changes.outputs.main_package == 'true' ||
        needs.check-changes.outputs.jit_kernel == 'true' ||
-       needs.check-changes.outputs.sgl_kernel == 'true') &&
+       needs.check-changes.outputs.sgl_kernel == 'true' ||
+       needs.check-changes.outputs.vlm == 'true') &&
       (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped')
       && needs.call-gate.outputs.opted-in != 'false'
     uses: ./.github/workflows/_pr-test-rust-ext-build.yml
@@ -331,6 +330,7 @@ jobs:
     with:
       runs_on_map: ${{ needs.check-changes.outputs.runs_on_map }}
       jit_kernel: ${{ needs.check-changes.outputs.jit_kernel }}
+      diffusion_kernel_only: ${{ needs.check-changes.outputs.diffusion_kernel_only == 'true' && !inputs.test_parallel_dispatch && !inputs.run_all_tests }}
       # On scheduled/parallel-dispatch runs sgl-kernel-build-wheels is skipped, so the wheel
       # artifact does not exist. Force sgl_kernel='false' there so the jit-kernel jobs skip the
       # wheel download and run against the released/pinned sgl-kernel instead of a fresh build.
@@ -386,6 +386,28 @@ jobs:
     # No `secrets: inherit`: this stage has no secret consumer, unlike the GPU
     # stages' coredump upload. GITHUB_TOKEN and permissions inherit regardless.
 
+  # A PR that only regenerates python/sglang/cli/_commands/ from the Cookbook runs
+  # the cli group of base-a-test-cpu here, not the whole suite. With main_package,
+  # base-a-test-cpu runs those files and this lane has no partition.
+  cli-test-cpu:
+    needs: [check-changes, call-gate, rust-ext-build]
+    if: |
+      (always() &&
+      needs.check-changes.result == 'success' &&
+      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())))
+      && needs.call-gate.outputs.opted-in != 'false'
+    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    with:
+      self_name: cli-test-cpu
+      gate: cookbook_commands
+      suites: base-a-test-cpu
+      test_group: cli
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: '15'
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+
   base-b-test:
     name: base-b-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build]
@@ -411,6 +433,34 @@ jobs:
       timeout_per_file: ${{ matrix.timeout_per_file }}
       rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
       sgl_router_artifact: ${{ needs.sgl-router-build.outputs.artifact_name }}
+    secrets: inherit
+
+  # The VLM tests of the 1-gpu suites, for a PR touching VLM code (the vlm filter). A PR
+  # that leaves main_package alone runs these and the CPU stage, not the base stages;
+  # otherwise base-b already runs the base-b files, and this runs the extra-a ones.
+  vlm-test:
+    name: vlm-test-${{ matrix.runner_config }}
+    needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build]
+    if: ${{ (!failure() && !cancelled() && needs.wait-for-base-a.result != 'cancelled') && needs.check-changes.result == 'success' && needs.call-gate.outputs.opted-in != 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner_config: 1-gpu-small, run_timeout: '30', timeout_per_file: '' }
+          - { runner_config: 1-gpu-large, run_timeout: '60', timeout_per_file: '1800' }
+    uses: ./.github/workflows/_pr-test-stage.yml
+    with:
+      self_name: vlm-test-${{ matrix.runner_config }}
+      gate: vlm
+      suites: base-b-test-${{ matrix.runner_config }},extra-a-test-${{ matrix.runner_config }}
+      test_group: vlm
+      runner_config: ${{ matrix.runner_config }}
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: ${{ matrix.run_timeout }}
+      timeout_per_file: ${{ matrix.timeout_per_file }}
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
     secrets: inherit
 
   call-multimodal-gen-tests:
@@ -514,9 +564,12 @@ jobs:
 
         base-a-test,
         base-a-test-cpu,
+        cli-test-cpu,
         base-b-test,
         base-c-test,
         base-c-test-aarch64,
+
+        vlm-test,
       ]
     if: always()
     runs-on: ubuntu-latest

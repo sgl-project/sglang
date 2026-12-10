@@ -22,6 +22,7 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
     IDEOGRAM4_CI_sampling_params,
     JOY_ECHO_T2V_CI_sampling_params,
     LINGBOT_VIDEO_T2V_CI_sampling_params,
+    LINGBOT_VIDEO_TI2V_CI_sampling_params,
     LONGLIVE2_I2V_CI_sampling_params,
     LONGLIVE2_T2V_CI_sampling_params,
     MINIMAX_H3_IMAGE_EDIT_sampling_params,
@@ -542,6 +543,25 @@ ONE_GPU_CASES: list[DiffusionTestCase] = [
             text_encoder_cpu_offload=True,
         ),
         LINGBOT_VIDEO_T2V_CI_sampling_params,
+        run_perf_check=False,
+        run_consistency_check=False,
+        run_component_accuracy_check=False,
+        run_models_api_check=False,
+        run_t2v_input_reference_check=False,
+    ),
+    DiffusionTestCase(
+        "lingbot_video_moe_ti2v",
+        DiffusionServerArgs(
+            model_path="robbyant/lingbot-video-moe-30b-a3b",
+            modality="video",
+            num_gpus=1,
+            text_encoder_cpu_offload=True,
+            extras=[
+                f"--warmup-resolutions {LINGBOT_VIDEO_TI2V_CI_sampling_params.output_size}"
+            ],
+        ),
+        LINGBOT_VIDEO_TI2V_CI_sampling_params,
+        min_input_first_frame_psnr=18.0,
         run_perf_check=False,
         run_consistency_check=False,
         run_component_accuracy_check=False,
@@ -1752,6 +1772,7 @@ PARAMETRIZED_CASE_GROUPS = {
 
 STANDALONE_FILES = {
     "1-gpu": [
+        "../single_test_file/test_lingbot_vla_v2.py",
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py",
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py",
         "../single_test_file/test_generate_zimage_turbo_cli.py",
@@ -1838,6 +1859,7 @@ if current_platform.is_hip():
 # scheduling estimates use full-process H100 CI medians, rounded up to 10s
 STANDALONE_FILE_EST_TIMES = {
     "1-gpu": {
+        "../single_test_file/test_lingbot_vla_v2.py": 320.0,  # Base 164s + RoboTwin 148s on SM90
         "../single_test_file/test_diffusion_bcg_zimage_turbo.py": 210.0,
         "../single_test_file/component_accuracy/test_component_accuracy_1_gpu.py": 360.0,
         "../single_test_file/test_generate_zimage_turbo_cli.py": 180.0,

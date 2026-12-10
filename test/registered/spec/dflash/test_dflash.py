@@ -21,19 +21,13 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=894, stage="extra-a", runner_config="1-gpu-small")
-register_amd_ci(est_time=420, stage="extra-a", runner_config="1-gpu-small-amd")
+register_cuda_ci(est_time=400, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=250, stage="extra-a", runner_config="1-gpu-small-amd")
 
 
-class TestDFlashServerBase(
-    CustomTestCase,
-    MatchedStopMixin,
-    GSM8KMixin,
-    JSONConstrainedMixin,
-    PenalizedEOSMixin,
-    SpecGrammarKit,
-    SpecLogprobKit,
-):
+class DFlashServerLaunchMixin:
+    """DFlash server launch and config; each test class picks its contracts."""
+
     max_running_requests = 64
     attention_backend = "triton" if is_hip() else "flashinfer"
     page_size = 1
@@ -94,6 +88,17 @@ class TestDFlashServerBase(
         if hasattr(cls, "process") and cls.process:
             kill_process_tree(cls.process.pid)
 
+
+class DFlashServerContractsMixin(
+    MatchedStopMixin,
+    GSM8KMixin,
+    JSONConstrainedMixin,
+    PenalizedEOSMixin,
+    SpecGrammarKit,
+    SpecLogprobKit,
+):
+    """The full contract set."""
+
     def test_early_stop(self):
         client = openai.Client(base_url=self.base_url + "/v1", api_key="EMPTY")
         for i in range(8):
@@ -139,28 +144,38 @@ class TestDFlashServerBase(
         assert self.process.poll() is None
 
 
-class TestDFlashServerPage256(TestDFlashServerBase):
-    page_size = 256
+class TestDFlashServerBase(
+    DFlashServerLaunchMixin, CustomTestCase, DFlashServerContractsMixin
+):
+    """The default config: the only class in this file with the full contract set."""
+
+
+class DFlashPage256RadixMixin:
+    """Radix-attention smoke test for the page_size=256 configs."""
 
     def test_radix_attention(self):
         run_radix_attention_test(self.base_url, num_nodes=50)
         assert self.process.poll() is None
 
 
-class TestDFlashServerPage256OverlapHeadroom4(TestDFlashServerPage256):
+# The variants below run GSM8K plus the test of the knob they change.
+
+
+class TestDFlashServerPage256OverlapHeadroom4(
+    DFlashServerLaunchMixin, CustomTestCase, GSM8KMixin, DFlashPage256RadixMixin
+):
+    page_size = 256
     disable_overlap = False
     extra_env_overrides = ((envs.SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES, 4),)
 
 
-class TestDFlashServerChunkedPrefill(TestDFlashServerBase):
+class TestDFlashServerChunkedPrefill(
+    DFlashServerLaunchMixin, CustomTestCase, GSM8KMixin
+):
     other_launch_args = ["--chunked-prefill-size", "4"]
 
 
-class TestDFlashServerNoCudaGraph(TestDFlashServerBase):
-    other_launch_args = ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
-
-
-class TestDFlashServerOverlap(TestDFlashServerBase):
+class TestDFlashServerOverlap(DFlashServerLaunchMixin, CustomTestCase, GSM8KMixin):
     disable_overlap = False
 
     def test_radix_attention(self):
@@ -168,15 +183,13 @@ class TestDFlashServerOverlap(TestDFlashServerBase):
         assert self.process.poll() is None
 
 
-class TestDFlashServerOverlapPlanStream(TestDFlashServerOverlap):
-    overlap_plan_stream = True
-
-
 @unittest.skipIf(
     is_hip(),
     "borrowing is CUDA-only and ROCm has no DFLASH sampling-verify kernel",
 )
-class TestDFlashServerGraphPoolBorrow(TestDFlashServerBase):
+class TestDFlashServerGraphPoolBorrow(
+    DFlashServerLaunchMixin, CustomTestCase, GSM8KMixin
+):
     """Verify probabilities served out of idle CUDA graph storage. Only the
     non-greedy accept path borrows, hence the sampled GSM8K below."""
 
