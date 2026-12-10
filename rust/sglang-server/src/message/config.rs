@@ -607,12 +607,27 @@ impl Default for ServerArgs {
     }
 }
 
+/// A route's auth level, Python's `AuthLevel` (`sglang.srt.utils.auth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthLevel {
+    Normal,
+    AdminOptional,
+    AdminForce,
+}
+
 /// The server's API keys. An empty key is no key, as in Python, whose checks
 /// test the keys' truthiness. `Debug` does not print them.
+///
+/// `declared_levels` are an embedding package's own declarations of a route's
+/// auth level (`Server::start_with_extensions`), by the route's path. A
+/// declared level wins over the route's entry in `auth_levels.json`, as a
+/// level that a package writes to Python's `AUTH_LEVELS` at install does.
 #[derive(Clone, Default)]
 pub struct ApiKeys {
     pub api_key: Option<String>,
     pub admin_api_key: Option<String>,
+    pub declared_levels: HashMap<String, AuthLevel>,
 }
 
 impl ApiKeys {
@@ -621,6 +636,7 @@ impl ApiKeys {
         Self {
             api_key: non_empty(api_key),
             admin_api_key: non_empty(admin_api_key),
+            declared_levels: HashMap::new(),
         }
     }
 }
@@ -633,6 +649,7 @@ impl std::fmt::Debug for ApiKeys {
                 "admin_api_key",
                 &self.admin_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("declared_levels", &self.declared_levels)
             .finish()
     }
 }
