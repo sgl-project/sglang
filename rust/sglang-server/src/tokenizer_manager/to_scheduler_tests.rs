@@ -1045,6 +1045,7 @@ fn into_intake(g: GenerateRequest) -> Request {
         state: RequestState::Received,
         sink: ResponseSink::Local(tx),
         kind: RequestKind::Generate(Box::new(g)),
+        pipeline_guard: None,
     }
 }
 
