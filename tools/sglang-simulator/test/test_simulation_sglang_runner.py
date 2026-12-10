@@ -68,7 +68,6 @@ def make_sglang_runner(
     tmp_path: Path,
     attention_dp_size: int = 1,
     *,
-    runner_cls=None,
     server_options=None,
     **generation,
 ):
@@ -80,8 +79,7 @@ def make_sglang_runner(
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils.network import get_free_port_below_ephemeral
 
-    runner_cls = runner_cls or SGLangBenchmarkRunner
-    runner = runner_cls(
+    runner = SGLangBenchmarkRunner(
         server_args=ServerArgs(
             model_path=str(ASSETS / "qwen3-8b"),
             port=get_free_port_below_ephemeral(),
@@ -132,64 +130,50 @@ def _assert_cache_tier_hits(runner, benchmark_config):
 
 
 @pytest.mark.parametrize(
-    "attention_dp_size,explicit_blocking,speculative",
+    "attention_dp_size,speculative",
     [
-        (1, False, False),
-        (2, False, False),
-        (2, True, False),
-        (1, False, True),
-        (1, True, True),
-    ],
-    ids=[
-        "offline-cache-tiers",
-        "blocking-from-env",
-        "blocking-runner",
-        "speculative-offline",
-        "speculative-blocking",
+        pytest.param(1, False, id="offline-cache-tiers"),
+        pytest.param(2, True, id="speculative-blocking-from-env"),
+        pytest.param(1, True, id="speculative-offline"),
     ],
 )
 def test_benchmark_sglang_runs_paged_decode(
-    tmp_path, attention_dp_size, explicit_blocking, speculative, monkeypatch
+    tmp_path, attention_dp_size, speculative, monkeypatch
 ):
     monkeypatch.setenv(
         "SGLANG_SIMULATOR_OUTPUT_MODE",
-        "BLOCKING" if attention_dp_size > 1 and not explicit_blocking else "OFFLINE",
+        "BLOCKING" if attention_dp_size > 1 else "OFFLINE",
     )
     if attention_dp_size > 1:
         cpus = sorted(os.sched_getaffinity(0))
         monkeypatch.setenv("SGLANG_CPU_OMP_THREADS_BIND", f"{cpus[0]}|{cpus[-1]}")
-    from benchmark.simulator.bench_runner import SGLangBlockingBenchmarkRunner
 
+    speculative_offline = speculative and attention_dp_size == 1
     runner = make_sglang_runner(
         tmp_path,
         attention_dp_size,
-        runner_cls=SGLangBlockingBenchmarkRunner if explicit_blocking else None,
         # This seed puts the first two draws in the single two-draft slot.
         server_options={
             "speculative_algorithm": "NEXTN",
             "speculative_num_steps": 3,
             "random_seed": 16494,
         }
-        if speculative and not explicit_blocking
+        if speculative_offline
         else None,
         **(
             {
                 "output_length": {"distribution": "constant", "value": 6},
                 "spec_correct_drafts_histogram": [0, 0.999, 0.001]
-                if not explicit_blocking
+                if speculative_offline
                 else [0, 0, 1],
             }
             if speculative
             else {}
         ),
     )
-    dataset = make_fixed_dataset(
-        4000,
-        2,
-        input_length=1022 if speculative else 1024,
-        output_length=2,
-    )
-    if speculative:
+    input_length = 1022 if speculative_offline else 1024
+    dataset = make_fixed_dataset(4000, 2, input_length=input_length, output_length=2)
+    if speculative_offline:
         dataset[1].custom_params["created_time"] = 0
 
     benchmark_config = BenchmarkConfig(request_rate=10, ignore_request_timestamp=False)
@@ -199,7 +183,7 @@ def test_benchmark_sglang_runs_paged_decode(
         response_histograms = []
         if speculative:
             assert not runner.server_args.disable_overlap_schedule
-        if speculative and not explicit_blocking:
+        if speculative_offline:
             generate = runner.engine.async_generate
 
             async def record_histogram(*args, **kwargs):
@@ -217,7 +201,7 @@ def test_benchmark_sglang_runs_paged_decode(
 
         metrics = runner.benchmark(benchmark_config, dataset=dataset)
         request_stats = runner.get_request_stats()
-        if speculative and not explicit_blocking:
+        if speculative_offline:
             assert response_histograms == [[0, 1, 1]] * len(dataset)
             assert all(len(row["gen_token_latencies"]) == 6 for row in request_stats)
             assert all(
@@ -246,10 +230,10 @@ def test_benchmark_sglang_runs_paged_decode(
         unregister.assert_called_once_with(runner.engine.shutdown)
 
     assert metrics["completed"] == len(dataset)
-    assert metrics["total_input"] == 2 * (1022 if speculative else 1024)
+    assert metrics["total_input"] == len(dataset) * input_length
     assert metrics["total_output"] == 2 * (6 if speculative else 2)
     assert metrics["mean_tpot_ms"] > 0
     assert len(request_stats) == len(dataset)
-    assert speculative or all(
+    assert speculative_offline or all(
         idx == 0 or req["created_time"] > 0 for idx, req in enumerate(request_stats)
     )

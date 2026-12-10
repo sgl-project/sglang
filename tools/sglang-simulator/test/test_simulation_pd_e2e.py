@@ -132,12 +132,11 @@ def _dataset(count: int, output_length: int) -> SimpleDataset:
     [
         # The second request hits the first one's prefix.
         (1, 1, 1, [COLD, WARM], False, None),
-        pytest.param(1, 1, 2, [COLD, WARM], False, 6, id="speculative"),
         # Round robin sends requests 0 and 2 to prefill 0 and 1 and 3 to
         # prefill 1, so only the later request on each instance hits a prefix.
         # Prefill 1 first sees a request at 0.1 s, not at 0.
         (2, 2, 2, [COLD, COLD, WARM, WARM], False, None),
-        (2, 1, 2, [COLD, COLD, WARM, WARM], True, None),
+        pytest.param(2, 1, 2, [COLD, COLD, WARM, WARM], True, 6, id="speculative-2p1d"),
         (1, 2, 2, [COLD, WARM, WARM, WARM], True, None),
         (1, 3, 2, [COLD, WARM, WARM, WARM, WARM, WARM], True, None),
     ],
@@ -213,11 +212,11 @@ def test_pd_disagg_runs_every_instance(
         combined = {stat["rid"]: stat for stat in runner.get_request_stats()}
         assert len(prefill) == len(decode) == len(combined) == count
         if modeled_length is not None:
-            # The two requests retain their profiles across all five decode
-            # tokens. One advances singly, the other in groups of three and two.
+            # The single decode instance assigns both profiles once per pair.
+            # Half advance singly and half in groups of three and two.
             assert sorted(
                 row["gen_token_latencies"].count(0) for row in decode.values()
-            ) == [0, 3]
+            ) == [0, 0, 3, 3]
 
         assert [
             combined[f"pd-{i}"]["kv_xfer_wave_tokens"] for i in range(count)

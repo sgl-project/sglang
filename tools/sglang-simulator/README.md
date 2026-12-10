@@ -111,10 +111,11 @@ The maintained tests define the supported first-version scope:
 - [`test/test_simulation_sglang_serving.py`](test/test_simulation_sglang_serving.py):
   BLOCKING HTTP serving with Replay for independent DP and multi-node attention DP;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
-  request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
+  request pacing and token counts in `OFFLINE` and `BLOCKING` modes, plus
+  timestamped trace replay through the OFFLINE HTTP server;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
-  single-instance HTTP serving with a timestamped trace and prefix-cache reuse
-  across repeated ShareGPT runs;
+  per-request and aggregate prefix-cache hits across repeated ShareGPT runs
+  on the in-process OFFLINE runner;
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
   batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
   in SOL and SILICON modes, including uneven and idle ranks.

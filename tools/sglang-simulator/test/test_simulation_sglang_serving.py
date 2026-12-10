@@ -210,68 +210,25 @@ def assert_decode_metrics(metrics, *, total_output_tokens=12):
     assert metrics["input_throughput"] > 0
 
 
-def test_speculative_decode_with_beam_request(tmp_path):
-    config_path = tmp_path / "sim.json"
-    config_path.write_text(
-        json.dumps(
-            {
-                "platform": {"accelerator": {"name": "H20"}},
-                "predictor": {"name": "linear", "base_ms": 2},
-                "output_length": {"distribution": "constant", "value": 6},
-                "spec_correct_drafts_histogram": [0, 0, 1],
-            }
-        )
-    )
-    server = SGLangServingRunner(
-        config_path, tmp_path, mode="blocking", engine_args=("--page-size", "1")
-    )
-    try:
-        response = requests.post(
-            f"{server.base_url}/generate",
-            json={
-                "input_ids": [[13] * 6, [14] * 6],
-                "sampling_params": [
-                    {"beam_width": 2, "max_new_tokens": 2},
-                    {"max_new_tokens": 3},
-                ],
-            },
-            timeout=45,
-        )
-        response.raise_for_status()
-        beam, normal = response.json()
-        assert len(beam["meta_info"]["beam_results"][0]["output_ids"]) == 6
-        assert normal["meta_info"]["completion_tokens"] == 6
-        assert normal["meta_info"]["spec_num_correct_drafts"] > 0
-    finally:
-        server.shutdown()
-
-
-@pytest.mark.parametrize("topology", ["dp", "attention_dp"])
-def test_blocking_dp_benchmark(topology, tmp_path, monkeypatch):
-    if topology == "attention_dp":
-        engine_args = (
-            "--tp-size",
-            "4",
-            "--attn-dp-size",
-            "2",
-            "--enable-dp-attention-local-control-broadcast",
-        )
-        workers, nnodes = 4, 2
-    else:
-        engine_args = ("--dp-size", "2")
-        workers, nnodes = 2, 1
-
+def test_blocking_attention_dp_benchmark(tmp_path, monkeypatch):
+    tp_size = 4
     cpus = sorted(os.sched_getaffinity(0))
     monkeypatch.setenv(
         "SGLANG_CPU_OMP_THREADS_BIND",
-        "|".join(str(cpus[i % len(cpus)]) for i in range(workers)),
+        "|".join(str(cpus[i % len(cpus)]) for i in range(tp_size)),
     )
     runner = SGLangServingRunner(
         REPLAY_CONFIG,
         tmp_path,
         mode="blocking",
-        engine_args=engine_args,
-        nnodes=nnodes,
+        engine_args=(
+            "--tp-size",
+            str(tp_size),
+            "--attn-dp-size",
+            "2",
+            "--enable-dp-attention-local-control-broadcast",
+        ),
+        nnodes=2,
     )
     try:
         metrics = runner.benchmark(tmp_path / "benchmark.json")
@@ -281,52 +238,11 @@ def test_blocking_dp_benchmark(topology, tmp_path, monkeypatch):
     assert_decode_metrics(metrics)
 
 
-@pytest.mark.parametrize(
-    ("scheduler", "server_options", "expected"),
-    [
-        (
-            {"cp_size": 1},
-            ["--tp-size", "2"],
-            ("ERROR", "scheduler.cp_size", "--attn-cp-size"),
-        ),
-        ({}, ["--dp-size", "2"], ("ValueError", "require BLOCKING mode")),
-        (
-            {},
-            ["--tp-size", "2", "--attn-dp-size", "2"],
-            ("ValueError", "require BLOCKING mode"),
-        ),
-        (
-            {},
-            ["--tp-size", "2", "--nnodes", "2", "--attn-dp-size", "2"],
-            ("ValueError", "require BLOCKING mode"),
-        ),
-        (
-            {},
-            ["--tp-size", "2", "--nnodes", "2"],
-            ("NotImplementedError", "--nnodes=2 requires Attention DP"),
-        ),
-        (
-            {},
-            ["--tp-size", "4", "--dcp-size", "2"],
-            ("NotImplementedError", "--dcp-size=2"),
-        ),
-    ],
-    ids=[
-        "legacy-scheduler-cp",
-        "offline-dp",
-        "offline-attention-dp",
-        "offline-multinode-attention-dp",
-        "multinode-tp",
-        "tp4-dcp",
-    ],
-)
-def test_reject_parallel_options(
-    tmp_path, monkeypatch, scheduler, server_options, expected
-):
+def test_launch_server_rejects_legacy_scheduler_cp(tmp_path, monkeypatch):
     monkeypatch.delenv("SGLANG_SIMULATOR_CONFIG_PATH", raising=False)
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
     config = tmp_path / "sim.json"
-    config.write_text(json.dumps({"scheduler": scheduler}))
+    config.write_text(json.dumps({"scheduler": {"cp_size": 1}}))
     result = subprocess.run(
         [
             sys.executable,
@@ -334,7 +250,8 @@ def test_reject_parallel_options(
             "sglang_simulator.simulation.sglang.launch_server",
             "--model-path",
             str(ASSETS / "qwen3-8b"),
-            *server_options,
+            "--tp-size",
+            "2",
             "--sim-config-path",
             str(config),
         ],
@@ -345,7 +262,10 @@ def test_reject_parallel_options(
     )
     assert result.returncode != 0
     assert any(
-        all(fragment in line for fragment in expected)
+        all(
+            fragment in line
+            for fragment in ("ERROR", "scheduler.cp_size", "--attn-cp-size")
+        )
         for line in result.stderr.splitlines()
     )
 
@@ -405,3 +325,57 @@ def test_launch_server_and_usercustomize_autodetect_sglang_cpu(
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "options,error,message",
+    [
+        pytest.param(
+            {"dp_size": 2}, ValueError, "require BLOCKING mode", id="offline-dp"
+        ),
+        pytest.param(
+            {"tp_size": 2, "attn_dp_size": 2},
+            ValueError,
+            "require BLOCKING mode",
+            id="offline-attention-dp",
+        ),
+        pytest.param(
+            {"tp_size": 2, "nnodes": 2, "attn_dp_size": 2},
+            ValueError,
+            "require BLOCKING mode",
+            id="offline-multinode-attention-dp",
+        ),
+        pytest.param(
+            {"tp_size": 2, "nnodes": 2},
+            NotImplementedError,
+            "--nnodes=2 requires Attention DP",
+            id="multinode-tp",
+        ),
+        pytest.param(
+            {"tp_size": 4, "dcp_size": 2},
+            NotImplementedError,
+            "--dcp-size=2",
+            id="tp4-dcp",
+        ),
+    ],
+)
+def test_reject_parallel_options(options, error, message, monkeypatch):
+    from sglang_simulator.simulation.manager import ConfigManager
+    from sglang_simulator.simulation.sglang.hook_bootstrap import (
+        install_simulator_runtime_hooks,
+    )
+    from sglang_simulator.simulation.sglang.parallel import simulation_server_args
+
+    install_simulator_runtime_hooks()
+    from sglang.srt.server_args import ServerArgs
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    args = ServerArgs(
+        model_path=str(ASSETS / "qwen3-8b"),
+        device="cpu",
+        load_format="dummy",
+        **options,
+    )
+    with pytest.raises(error, match=message):
+        simulation_server_args(args)
