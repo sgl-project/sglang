@@ -36,6 +36,8 @@ on:
         value: ${{ jobs.detect.outputs.server_args_docs }}
       vlm:
         value: ${{ jobs.detect.outputs.vlm }}
+      cookbook_commands:
+        value: ${{ jobs.detect.outputs.cookbook_commands }}
 
 jobs:
   detect:
@@ -57,6 +59,8 @@ jobs:
       server_args_docs: ${{ steps.filter.outputs.server_args_docs || steps.run-mode.outputs.run_all_tests }}
       # Not forced by run_all_tests: the base stages it forces already run every VLM test.
       vlm: ${{ steps.filter.outputs.vlm }}
+      # Nor is this: base-a-test-cpu already runs every cli test.
+      cookbook_commands: ${{ steps.filter.outputs.cookbook_commands }}
     steps:
       - name: Determine run mode
         id: run-mode
@@ -99,7 +103,7 @@ jobs:
               - "python/sglang/kernels/ops/diffusion/{__init__,rope/__init__,rope/qknorm_rope_jit}.py"
               - "python/sglang/kernels/jit/csrc/diffusion/qknorm_rope.cuh"
             # python/sglang/cli/_commands/ is generated from the Cookbook and only read by a CPU
-            # test, so it is listed under server_args_docs instead.
+            # test, so it is listed under cookbook_commands instead.
             cli_source: &cli_source
               - "python/sglang/cli/!(*.md)"
               - "python/sglang/cli/!(_commands|*.md)/**/!(*.md)"
@@ -173,7 +177,9 @@ jobs:
               # test_server_args_docs_coverage.py diffs these against the CLI.
               - "docs/docs/advanced_features/server_arguments.mdx"
               - "docs/docs/advanced_features/server_arguments_undocumented.txt"
-              # test_serve_backends.py parses the generated Cookbook commands.
+            # Gates the cli-test-cpu lane alone: only the cli group's CPU tests read these
+            # files, and server_args_docs would run all of base-a-test-cpu for them.
+            cookbook_commands:
               - "python/sglang/cli/_commands/**"
             simulator:
               - ".github/workflows/pr-test-extra.yml"
