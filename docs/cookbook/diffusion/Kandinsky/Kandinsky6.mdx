@@ -1,6 +1,7 @@
 ---
 title: Kandinsky6
 description: "Deploy Kandinsky 6.0 for joint text- and image-conditioned video and audio generation."
+modalities: [video, audio]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';

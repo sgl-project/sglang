@@ -23,8 +23,8 @@ from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     compute_row_log_normalizer,
 )
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
-    Req,
     ScheduleBatch,
     compute_extend_logprob_start_len,
 )
@@ -52,7 +52,9 @@ class _StridedProcessor(InputLogprobProcessor):
     # leave through pinned host copies.
     pinned_copy = False
 
-    def _can_borrow_logprob_memory(self, chunk_size, borrow_logits):
+    def _can_borrow_logprob_memory(
+        self, chunk_size, borrow_logits, lm_head_scratch_bytes=(0, 0)
+    ):
         return self.pinned_copy
 
     def select_input_candidates(

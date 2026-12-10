@@ -252,7 +252,7 @@ def create_bench_cache(
     _rid = [0]
 
     def make_req():
-        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.managers.req import Req
         from sglang.srt.sampling.sampling_params import SamplingParams
 
         req = Req(

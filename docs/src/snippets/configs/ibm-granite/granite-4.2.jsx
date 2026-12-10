@@ -3,11 +3,12 @@ export const config = {
 
   latencyPercentile: "P50",
 
-  supportedHardware: ["h200", "b200", "xeon"],
+  supportedHardware: ["h200", "b200", "xeon", "arc_b"],
   hardware: [
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  runModes: (base) => base.hw === "xeon" ? ["python"] : ["python", "docker"],
+  runModes: (base) => base.hw === "xeon" || base.hw === "arc_b" ? ["python"] : ["python", "docker"],
 
   variants: [
     { id: "3b", label: "3B", subtitle: "Dense" },
@@ -67,7 +68,6 @@ export const config = {
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     attention: {
       showWhen: (base) => base.hw !== "xeon",
       knobs: [
@@ -112,6 +112,31 @@ export const config = {
   },
 
   cells: [
+    {
+      match: { hw: "arc_b", variant: "3b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "8b", quant: "bf16", strategy: "balanced", nodes: "single" },
+      verified: false,
+      env: [],
+      flags: [
+        "--model {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
     {
       match: { hw: "h200", variant: "3b", quant: "bf16", strategy: "balanced", nodes: "single" },
       verified: true,
