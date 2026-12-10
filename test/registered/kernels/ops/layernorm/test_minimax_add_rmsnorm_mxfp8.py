@@ -16,7 +16,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=300, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 H = 6144
 EPS = 1e-6
