@@ -148,10 +148,10 @@ class _HeldMissProcessor(_Processor):
             raise ValueError("Could not preprocess image: corrupt")
         return super().prepare_artifact_batch(entries)
 
-    async def _compute_cache_misses(self, *args):
+    async def _compute_cache_misses(self, *args, **kwargs):
         self.claimed.set()
         await self.release.wait()
-        await super()._compute_cache_misses(*args)
+        await super()._compute_cache_misses(*args, **kwargs)
 
 
 _HANDSHAKE_TIMEOUT_S = 30
@@ -670,26 +670,48 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertNotIn(b"queued", decoded)
 
     def test_input_still_decoding_after_a_failure_serves_a_later_request(self):
-        """A later request for an input whose decode outlived its request's
-        failure computes the input itself instead of inheriting that failure."""
+        """An input still decoding when another input of its request fails is
+        decoded once: a request already waiting on it and a later request both
+        reuse that decode, neither inherits the failure, and the failed request
+        does not wait for it."""
         processor = _Processor()
+        processor.mm_preprocess_cache = _JoinSignalingCache(1024 * 1024)
         slow_started = threading.Event()
+        waiter_joined = threading.Event()
         release = threading.Event()
+        slow_finished = threading.Event()
         decode = processor.decode_media_snapshot
+        decoded = []
 
         def failing_or_slow_decode(snapshot, modality):
+            decoded.append(snapshot.data)
             if snapshot.data == b"bad":
                 slow_started.wait(timeout=10)
+                waiter_joined.wait(timeout=10)
                 raise ValueError("bad image")
             slow_started.set()
             release.wait(timeout=10)
+            slow_finished.set()
             return decode(snapshot, modality)
 
         processor.decode_media_snapshot = failing_or_slow_decode
 
         async def scenario():
+            failing = asyncio.ensure_future(
+                processor.prepare_media_artifacts([b"bad", b"slow"])
+            )
+            await asyncio.wait_for(asyncio.to_thread(slow_started.wait, 10), 15)
+            waiter = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
+            await _reach(
+                "waiter joins the slow decode",
+                processor.mm_preprocess_cache.joined,
+                waiter,
+            )
+            waiter_joined.set()
             with self.assertRaisesRegex(ValueError, "bad image"):
-                await processor.prepare_media_artifacts([b"bad", b"slow"])
+                await asyncio.wait_for(failing, _HANDSHAKE_TIMEOUT_S)
+            self.assertFalse(slow_finished.is_set())
+
             claim = processor.mm_preprocess_cache.lookup_or_claim_many
             looked_up = asyncio.Event()
 
@@ -700,17 +722,22 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
             processor.mm_preprocess_cache.lookup_or_claim_many = claim_and_report
             later = asyncio.ensure_future(processor.prepare_media_artifacts([b"slow"]))
-            await asyncio.wait_for(looked_up.wait(), timeout=10)
+            await _reach("later request looks up the slow input", looked_up, later)
             release.set()
-            return await later
+            return await asyncio.wait_for(
+                asyncio.gather(waiter, later), _HANDSHAKE_TIMEOUT_S
+            )
 
         try:
-            artifacts = asyncio.run(scenario())
+            results = asyncio.run(scenario())
         finally:
             release.set()
+            waiter_joined.set()
             processor.close()
 
-        self.assertEqual([artifact.feature for artifact in artifacts], [b"slow"])
+        for artifacts in results:
+            self.assertEqual([artifact.feature for artifact in artifacts], [b"slow"])
+        self.assertEqual(sorted(decoded), [b"bad", b"slow"])
 
     def test_repeated_cold_input_is_decoded_once(self):
         """Repeats of one uncached input in a request share a single decode."""
