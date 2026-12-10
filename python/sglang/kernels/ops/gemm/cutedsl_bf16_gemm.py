@@ -1374,6 +1374,11 @@ def _pick_tactic(m: int, n: int, k: int) -> int:
     return best
 
 
+def cutedsl_bf16_gemm_tactic(m: int, n: int, k: int) -> int:
+    """The tactic cutedsl_bf16_gemm runs for [m, k] x [n, k]^T when none is given."""
+    return _pick_tactic(m, n, k)
+
+
 # Kimi-K3 per-rank dense-GEMM shapes (TP8). They sit in this heuristic's
 # unmeasured region (hidden=7168 inputs fail k > 6144; o_proj-style k=1536
 # fails k < 2048), but TGV wins 1.04-2.43x on every one of them on GB300
