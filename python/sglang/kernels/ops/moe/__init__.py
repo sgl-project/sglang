@@ -376,6 +376,16 @@ register_kernel(
         capabilities=_HIP,
     )
 )
+for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.tlx_{_fn}",
+            backend=KernelBackend.TLX,
+            target=f"sglang.kernels.ops.moe.tlx:{_fn}",
+            capabilities=_HIP,
+        )
+    )
+del _fn
 
 
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /

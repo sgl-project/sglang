@@ -1,11 +1,18 @@
-"""gfx950 BF16 routed MoE from upstream ``tlx.ops.moe``, vendored as ``tlx_moe``.
+"""gfx950 MoE kernels from upstream ``tlx.ops``: the BF16 routed MoE (``tlx_moe``), the routing front end
+(``tlx_moe_routing``, ``tlx_moe_router_topk_align``) and the tensor-parallel MXFP4 decode MoE block
+(``tlx_tpmoe_mxfp4`` with ``tlx_moe_mxfp4``, ``tlx_moe_finalize_sharded`` and ``tlx_moe_mxfp4_mids_all_gather``).
 
-Coverage: ``moe`` there aligns tokens to local experts, runs the gate/up GEMM with
+``moe`` aligns tokens to local experts, runs the gate/up GEMM with
 fused SiLU, the down GEMM, the optional per-expert post-norm (a None weight means no
 norm) and the routing-weighted combine, with no host reads of device data
 (HIP-graph capturable). BF16 only; K, I and H multiples of 128; 1..512 local
-experts; ``next_pow2(topk) * next_pow2(H) <= 2**16``; gfx950 only, not checked here.
-Runtime requirements are in ``sglang/kernels/jit/utils/tlx_runtime.py``.
+experts; ``next_pow2(topk) * next_pow2(H) <= 2**16``.
+
+``tpmoe_mxfp4`` and its workspace are collective over a CPU group (HIP IPC peer memory); its kernel uses
+``tlx.local_gather``, ``tlx.local_scatter`` and ``tlx.local_reshape``, which fbtriton has and the uTLX plugin
+(through 3.9.0.post8) does not. The routing kernels run on uTLX 3.9.0.post6 and later.
+
+gfx950 only, not checked here. Runtime requirements are in ``sglang/kernels/jit/utils/tlx_runtime.py``.
 """
 
 import torch
@@ -34,3 +41,164 @@ def moe_supported(
     topk = topk_ids.shape[1]
     tile = (1 << (topk - 1).bit_length()) * (1 << (hidden - 1).bit_length())
     return 1 <= tile <= _MOE_MAX_FINALIZE_TILE
+
+
+# Limits of ``moe_routing`` / ``moe_router_topk_align``, mirrored from their ``tlx.ops`` wrappers.
+_ROUTING_MAX_EXPERTS = 1024
+_ROUTING_MAX_TOPK = 32
+
+
+def _runtime() -> None:
+    from sglang.kernels.jit.utils.tlx_runtime import (
+        add_missing_hip_options,
+        add_missing_triton_knobs,
+    )
+
+    add_missing_triton_knobs()
+    add_missing_hip_options()
+
+
+def moe_routing_supported(num_experts: int, topk: int) -> bool:
+    """Whether ``moe_routing`` takes ``topk`` of ``num_experts`` (at most 1024 experts and top 32)."""
+    return 1 <= num_experts <= _ROUTING_MAX_EXPERTS and 1 <= topk <= min(
+        num_experts, _ROUTING_MAX_TOPK
+    )
+
+
+def moe_routing(
+    router_logits: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    *,
+    router_multiplier: float = 1.0,
+    route_scale: float = 1.0,
+    eps: float = 0.0,
+    splits: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sigmoid top-k with a selection-only correction bias: ``(topk_weights fp32, topk_ids int32)``, ``(T, topk)``.
+
+    With ``s = sigmoid(logits * router_multiplier)``, picks the ``topk`` largest ``s + correction_bias`` (ties to
+    the lower id) and weights them ``s[id] * route_scale / (sum of the picked s + eps)``. With ``splits > 1`` the
+    logits are ``router_gemm_partials``' ``(splits, T, E)`` split-K partials, summed here in split order."""
+    _runtime()
+    from sglang.kernels.ops.moe.tlx_moe_routing import moe_routing as _moe_routing
+
+    return _moe_routing(
+        router_logits,
+        correction_bias,
+        topk,
+        router_multiplier,
+        route_scale,
+        eps,
+        None,
+        None,
+        splits=splits,
+    )
+
+
+def moe_router_topk_align_supported(
+    x: torch.Tensor, weight: torch.Tensor, correction_bias: torch.Tensor, topk: int
+) -> bool:
+    """Host-only check of ``moe_router_topk_align``'s operands."""
+    if x.dim() != 2 or weight.dim() != 2 or x.shape[1] != weight.shape[1]:
+        return False
+    E, K = weight.shape
+    return (
+        x.dtype == torch.bfloat16
+        and x.stride(1) == 1
+        and weight.dtype == torch.float32
+        and weight.is_contiguous()
+        and correction_bias.dtype == torch.float32
+        and correction_bias.shape == (E,)
+        and 0 < E <= _ROUTING_MAX_EXPERTS
+        and E % 16 == 0
+        and K % 1024 == 0
+        and 1 <= topk <= min(E, _ROUTING_MAX_TOPK)
+    )
+
+
+def moe_router_topk_align(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    correction_bias: torch.Tensor,
+    topk: int,
+    *,
+    num_local_experts: int,
+    local_expert_start: int,
+    block_m: int,
+    router_multiplier: float = 1.0,
+    route_scale: float = 1.0,
+    eps: float = 0.0,
+):
+    """FP32 router logits (``router_gemm``), ``moe_routing`` and the slot sort of the local experts into
+    ``block_m``-padded blocks, in three launches, bitwise equal to those ops in sequence. Returns
+    ``(topk_weights, topk_ids, sorted_ids, expert_ids, num_tokens_post_padded)``."""
+    _runtime()
+    from sglang.kernels.ops.moe.tlx_moe_router_topk_align import (
+        moe_router_topk_align as _fused,
+    )
+
+    return _fused(
+        x,
+        weight,
+        correction_bias,
+        topk,
+        num_local_experts,
+        local_expert_start,
+        block_m,
+        router_multiplier,
+        route_scale,
+        eps,
+    )
+
+
+def tpmoe_mxfp4_workspace(H: int, group, boundary_cols: int = 0):
+    """Buffers of ``tpmoe_mxfp4`` for rows of width ``H`` on the current device; ``group`` is a CPU group of 2, 4 or
+    8 ranks. ``boundary_cols`` (the unpooler's output width) enables ``boundary=``. Collective."""
+    import torch.distributed as dist
+
+    _runtime()
+    from sglang.kernels.ops.moe.tlx_tpmoe_mxfp4 import TpExpertsWorkspace
+
+    world = dist.get_world_size(group)
+    return TpExpertsWorkspace(int(H), int(H) // world, group, int(boundary_cols))
+
+
+def tpmoe_mxfp4_prepare_weights(w13, w13_scale, w2, w2_scale):
+    """This rank's slices of every expert in the Quark layout (gate rows ``[r I_R, (r + 1) I_R)`` then the same up
+    rows; down rows of output columns ``[r C, (r + 1) C)``) -> the layout of ``tpmoe_mxfp4``, once at load time."""
+    from sglang.kernels.ops.moe.tlx_tpmoe_mxfp4 import prepare_tp_w2, prepare_tp_w13
+
+    return prepare_tp_w13(w13, w13_scale) + prepare_tp_w2(w2, w2_scale)
+
+
+def tpmoe_mxfp4_supported(
+    x: torch.Tensor, topk_ids: torch.Tensor, num_experts: int, world: int
+) -> bool:
+    """Host-only check of ``tpmoe_mxfp4``'s envelope: 1-64 BF16 rows of 4096, top 1-8 of 32-256 experts, world
+    2, 4 or 8."""
+    from sglang.kernels.jit.utils.tlx_runtime import tpmoe_mxfp4_accepts
+
+    return (
+        x.dim() == 2
+        and x.dtype == torch.bfloat16
+        and topk_ids.dim() == 2
+        and topk_ids.shape[0] == x.shape[0]
+        and tpmoe_mxfp4_accepts(
+            x.shape[0], x.shape[1], topk_ids.shape[1], num_experts, world
+        )
+    )
+
+
+def tpmoe_mxfp4(
+    x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, **kwargs
+):
+    """The decode MoE block of tensor-parallel MXFP4 experts in one launch: MXFP4 quantization of ``x``, both
+    expert GEMMs, the intermediate all-gather and the sharded finalize, returning this rank's ``H / world`` output
+    columns; with ``boundary=`` (``tlx_tpmoe_mxfp4.TpBoundary``) also the unpooler slice, its all-reduce and the
+    FFN boundary, returning ``(next attention input, new stream)``. Keyword arguments are the vendored kernel's."""
+    from sglang.kernels.ops.moe.tlx_tpmoe_mxfp4 import tpmoe_mxfp4 as _tpmoe
+
+    return _tpmoe(
+        x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, **kwargs
+    )

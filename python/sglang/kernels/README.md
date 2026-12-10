@@ -195,17 +195,31 @@ the header and the import edits listed here, and update its commit.
 |---|---|---|---|
 | `gemm/tlx_mm.py` | `kernels/mm/gfx950.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py`; `gemm_fixed_split_k` from `gemm/tlx_mm_invariance.py` |
 | `gemm/tlx_mm_invariance.py` | `_invariance.py` | `2e8256a9b` | `InvalidInput` from `jit/utils/tlx_runtime.py` |
-| `gemm/tlx_router_gemm.py` | `kernels/router_gemm/gfx950.py` | `87abb3f5a` | none |
+| `gemm/tlx_router_gemm.py` | `kernels/router_gemm/gfx950.py` | `6f4f919e0` | none |
 | `layernorm/tlx_rmsnorm.py` | `kernels/norm/gfx950.py` | `87abb3f5a` | `UnsupportedOp` from `jit/utils/tlx_runtime.py` |
 | `layernorm/tlx_norm_residual_norm.py` | `kernels/fused/norm_residual_norm/gfx950.py` | `87abb3f5a` | none |
 | `attention/tlx_qk_norm_rope_kv_cache.py` | `kernels/fused/qk_norm_rope_kv_cache/gfx950.py` | `87abb3f5a` | none |
 | `moe/tlx_moe.py` | `kernels/moe/gfx950.py` | `2e8256a9b` | `_register_matmul_core` from `gemm/tlx_mm.py` |
+| `moe/tlx_moe_routing.py` | `kernels/moe/routing_gfx950.py` | `6f4f919e0` | none |
+| `moe/tlx_moe_router_topk_align.py` | `kernels/fused/moe_router_topk_align/gfx950.py` | `6f4f919e0` | `moe`, `routing`, `router` from `moe/tlx_moe.py`, `moe/tlx_moe_routing.py`, `gemm/tlx_router_gemm.py` |
+| `moe/tlx_moe_mxfp4.py` | `kernels/moe_mxfp/gfx950.py` | `6f4f919e0` | `_align`, `_finalize_kernel` from `moe/tlx_moe.py` |
+| `moe/tlx_moe_finalize_sharded.py` | `kernels/collectives/fused/moe_finalize_sharded/gfx950.py` | `6f4f919e0` | `comm` from `communication/tlx_all_reduce.py` |
+| `moe/tlx_moe_mxfp4_mids_all_gather.py` | `kernels/collectives/fused/moe_mxfp4_mids_all_gather/gfx950.py` | `6f4f919e0` | `comm` from `communication/tlx_all_reduce.py` |
+| `moe/tlx_tpmoe_mxfp4.py` | `kernels/collectives/fused/tpmoe_mxfp4/gfx950.py` | `6f4f919e0` | moe_mxfp helpers from `moe/tlx_moe_mxfp4.py`; `InvalidInput`, `UnsupportedBackward`, `tpmoe_mxfp4_accepts` from `jit/utils/tlx_runtime.py`; `_hip_ipc` from `communication/tlx_hip_ipc.py`; `comm` from `communication/tlx_all_reduce.py`; finalize helpers from `moe/tlx_moe_finalize_sharded.py` |
+| `communication/tlx_hip_ipc.py` | `kernels/collectives/_hip_ipc.py` | `6f4f919e0` | none |
+| `communication/tlx_all_reduce.py` | `kernels/collectives/all_reduce/gfx950.py` | `6f4f919e0` | `_hip_ipc` from `communication/tlx_hip_ipc.py` |
+| `communication/tlx_all_reduce_norm_residual_norm.py` | `kernels/collectives/fused/all_reduce_norm_residual_norm/gfx950.py` | `6f4f919e0` | `comm` from `communication/tlx_all_reduce.py`; `boundary` from `layernorm/tlx_norm_residual_norm.py` |
+| `communication/tlx_mm_all_reduce_norm_residual_norm.py` | `kernels/collectives/fused/mm_all_reduce_norm_residual_norm/gfx950.py` | `6f4f919e0` | `InvalidInput`, `UnsupportedBackward`, `mm_all_reduce_norm_residual_norm_accepts` from `jit/utils/tlx_runtime.py`; `_hip_ipc` from `communication/tlx_hip_ipc.py`; `comm` from `communication/tlx_all_reduce.py` |
 
-`InvalidInput` and `UnsupportedOp` are the two exception classes of upstream's
-`_catalog.py`, whose op table SGLang does not use. Upstream's
-`kernels/moe/routing_gfx950.py` (`tlx.ops.moe_routing`) is not vendored: with
-triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
-tensor and a plain one fails `arith.select` verification on stock Triton.
+`InvalidInput`, `UnsupportedOp` and `UnsupportedBackward` are the exception classes of upstream's
+`_catalog.py`, whose op table SGLang does not use; `tlx_runtime.py` also carries the two envelope checks
+(`tpmoe_mxfp4_accepts`, `mm_all_reduce_norm_residual_norm_accepts`) that the vendored kernels import from it.
+`moe/tlx_moe_routing.py` needs triton-utlx 3.9.0.post6 or later on stock Triton (post4 and post5 fail
+`arith.select` verification on its `tlx.require_layout` operands). The collectives need post8 or later
+(`mm_all_reduce_norm_residual_norm` with a residual gate needs fbtriton: post8 rejects its `tl.fma` on operands of
+different layouts), and
+`moe/tlx_tpmoe_mxfp4.py` uses `tlx.local_gather`, `tlx.local_scatter` and `tlx.local_reshape`, which only fbtriton
+has so far.
 
 ## How it works
 
