@@ -16,6 +16,11 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.attention.qsa_fp4_prefill_sm120 import (
+    QsaFp4PrefillSM120Scratch,
+    can_use_qsa_fp4_prefill_sm120,
+    qsa_fp4_prefill_sm120,
+)
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -422,6 +427,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._graph_seq_lens = None
         self._graph_token_to_batch = None
         self._graph_cu_seqlens_q = None
+        self._sm120_fp4_prefill_scratch: Optional[QsaFp4PrefillSM120Scratch] = None
         self._graph_fa2_valid_counts = None
         self._graph_fa2_cu_seqlens_k = None
         self._graph_write_locs = None
@@ -1850,7 +1856,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         sequence_lens_tensor = torch.tensor(
             sequence_lens, dtype=torch.int32, device=q.device
         )
-        cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         req_to_token = self.req_to_token_pool.req_to_token
         req_indices = forward_batch.req_pool_indices
         if self._kv_shard_pool is not None:
@@ -1865,6 +1870,50 @@ class QwenSparseAttnBackend(AttentionBackend):
             kv_scales = (None, None)
         else:
             k_cache, v_cache, kv_scales = fp4_kv
+            if envs.SGLANG_QSA_FP4_KV_SM120_PREFILL.get():
+                from sglang.srt.batch_invariant_ops import (
+                    is_batch_invariant_mode_enabled,
+                )
+
+                if not is_batch_invariant_mode_enabled():
+                    q_contig = q.contiguous()
+                    if can_use_qsa_fp4_prefill_sm120(
+                        q_contig,
+                        k_cache,
+                        kv_scales[0],
+                        v_cache,
+                        kv_scales[1],
+                        topk_indices,
+                        req_to_token,
+                        extend_lens,
+                        sequence_lens,
+                    ):
+                        if (
+                            self._sm120_fp4_prefill_scratch is None
+                            or self._sm120_fp4_prefill_scratch.device != q.device
+                        ):
+                            self._sm120_fp4_prefill_scratch = QsaFp4PrefillSM120Scratch(
+                                q.device
+                            )
+                        output = qsa_fp4_prefill_sm120(
+                            q=q_contig,
+                            k_codes=k_cache,
+                            k_scales=kv_scales[0],
+                            v_codes=v_cache,
+                            v_scales=kv_scales[1],
+                            topk_indices=topk_indices,
+                            cu_seqlens_q=cu_seqlens_q,
+                            kv_lens=sequence_lens_tensor,
+                            req_to_token=req_to_token,
+                            req_indices=req_indices,
+                            q_lens=extend_lens,
+                            kv_lens_cpu=sequence_lens,
+                            scale=layer.scaling,
+                            scratch=self._sm120_fp4_prefill_scratch,
+                            use_fp8_pv=envs.SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV.get(),
+                        )
+                        return self._pad_extend_output(output, num_output_rows)
+        cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
         packed_k, packed_v = pack_qsa_prefill_kv(
             k=k_cache,
             v=v_cache,
