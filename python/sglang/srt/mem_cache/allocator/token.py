@@ -62,6 +62,18 @@ class TokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.free_pages = self.free_pages[need_size:]
         return select_index
 
+    def alloc_tail(self, need_size: int):
+        if self.need_sort and need_size > len(self.free_pages):
+            self.merge_and_sort_free()
+
+        if need_size > len(self.free_pages):
+            return None
+
+        num_head = len(self.free_pages) - need_size
+        select_index = self.free_pages[num_head:]
+        self.free_pages = self.free_pages[:num_head]
+        return select_index
+
     def free(self, free_index: torch.Tensor):
         if free_index.numel() == 0:
             return

@@ -320,16 +320,26 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if any(num_new_pages > len(a.free_pages) for a in allocators):
             return None
 
+        # Under need_sort (PD), take decode pages from the tail of the free list,
+        # so they do not split the ranges KV transfers are received into.
+        new_pages = [
+            (
+                a.free_pages[len(a.free_pages) - num_new_pages :]
+                if a.need_sort
+                else a.free_pages
+            )
+            for a in allocators
+        ]
         out_indices = torch.empty((bs,), dtype=torch.int64, device=self.device)
         if req_to_token_write is not None:
             req_to_token, req_pool_indices = req_to_token_write
             alloc_decode_kernel[(bs,)](
                 seq_lens,
                 None,
-                self.free_pages,
+                new_pages[0],
                 out_indices,
                 self.page_size,
-                swa_free_page_ptr=None if swa is None else swa[0].free_pages,
+                swa_free_page_ptr=None if swa is None else new_pages[1],
                 full_to_swa_ptr=None if swa is None else swa[1],
                 req_pool_indices_ptr=req_pool_indices,
                 req_to_token_ptr=req_to_token,
@@ -341,7 +351,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             alloc_decode_kernel[(bs,)](
                 seq_lens,
                 last_loc,
-                self.free_pages,
+                new_pages[0],
                 out_indices,
                 self.page_size,
             )
@@ -349,7 +359,7 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             alloc_decode_naive(
                 seq_lens,
                 last_loc,
-                self.free_pages,
+                new_pages[0],
                 out_indices,
                 self.page_size,
                 num_new_pages,
@@ -359,7 +369,11 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             assert len(torch.unique(out_indices)) == len(out_indices)
 
         for a in allocators:
-            a.free_pages = a.free_pages[num_new_pages:]
+            a.free_pages = (
+                a.free_pages[: len(a.free_pages) - num_new_pages]
+                if a.need_sort
+                else a.free_pages[num_new_pages:]
+            )
         return out_indices
 
     def free(self, free_index: torch.Tensor):

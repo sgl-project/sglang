@@ -405,6 +405,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     def clear(self):
         raise NotImplementedError()
 
+    def alloc_tail(self, need_size: int):
+        """`alloc` from the high end of the free list, where the allocator has one."""
+        return self.alloc(need_size)
+
     @abc.abstractmethod
     def alloc(self, need_size: int):
         raise NotImplementedError()
