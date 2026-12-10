@@ -110,7 +110,7 @@ def aiter_paged_mqa_logits(
     """With ``next_n > 1``, rows ``b * next_n + j`` form request ``b``:
     ``seq_lens[b]`` and ``block_tables[b]`` are per request, and row ``j``
     scores columns ``<= seq_lens[b] - next_n + j``. ``chunk_k`` and ``waves_per_eu``
-    must match the persistent schedule's; None keeps AITER's default."""
+    must match the persistent schedule's; each None keeps AITER's default."""
     from aiter.ops.triton.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
 
     q_fp8 = q_fp8.view(-1, next_n, q_fp8.shape[1], q_fp8.shape[2])
@@ -127,7 +127,9 @@ def aiter_paged_mqa_logits(
         else {"PersistentSchedule": persistent_schedule}
     )
     if chunk_k is not None:
-        schedule_kwargs.update(ChunkK=chunk_k, WavePerEU=waves_per_eu)
+        schedule_kwargs["ChunkK"] = chunk_k
+    if waves_per_eu is not None:
+        schedule_kwargs["WavePerEU"] = waves_per_eu
     deepgemm_fp8_paged_mqa_logits(
         q_fp8,
         kv_cache_fp8,
@@ -156,17 +158,13 @@ def aiter_paged_mqa_logits_persistent_schedule(
         deepgemm_fp8_paged_mqa_logits_persistent_schedule,
     )
 
-    if chunk_k is None:
-        return deepgemm_fp8_paged_mqa_logits_persistent_schedule(
-            seq_lens.shape[0], 1, seq_lens, max_seq_len
-        )
+    grid_kwargs = {}
+    if chunk_k is not None:
+        grid_kwargs["ChunkK"] = chunk_k
+    if waves_per_eu is not None:
+        grid_kwargs["WavePerEU"] = waves_per_eu
     return deepgemm_fp8_paged_mqa_logits_persistent_schedule(
-        seq_lens.shape[0],
-        1,
-        seq_lens,
-        max_seq_len,
-        ChunkK=chunk_k,
-        WavePerEU=waves_per_eu,
+        seq_lens.shape[0], 1, seq_lens, max_seq_len, **grid_kwargs
     )
 
 
