@@ -473,6 +473,7 @@ class C_SchedulerHook(BaseHook):
         original_event_loop_normal = target.event_loop_normal
         original_init_request_dispatcher = target.init_request_dispatcher
         original_on_idle = target.on_idle
+        original_release_aborted_request = target._release_aborted_request
         from sglang_simulator.simulation.sglang.coordinated import (
             install_prefill_cadence_hooks,
         )
@@ -604,7 +605,7 @@ class C_SchedulerHook(BaseHook):
                 ):
                     from sglang_simulator.simulation.sglang.dspark_worker import (
                         C_DSparkDraftInputHook,
-                        C_DSparkRequestRetirerHook,
+                        C_DSparkRetractHook,
                         C_DSparkWorkerHook,
                     )
 
@@ -613,7 +614,7 @@ class C_SchedulerHook(BaseHook):
                         for hook in (
                             C_DSparkWorkerHook,
                             C_DSparkDraftInputHook,
-                            C_DSparkRequestRetirerHook,
+                            C_DSparkRetractHook,
                         )
                         if not is_class_hook_matched(hook)
                     ]
@@ -1277,6 +1278,17 @@ class C_SchedulerHook(BaseHook):
                 C_SchedulerHook.COORDINATOR.on_idle()
             return ret
 
+        def wrapped_release_aborted_request(self, req):
+            # Queued, chunked, priority and queue-limit aborts drop their cache
+            # state here; a DSPark run then retires the request's history.
+            ret = original_release_aborted_request(self, req)
+            from sglang_simulator.simulation.sglang.dspark_worker import (
+                note_request_aborted,
+            )
+
+            note_request_aborted(req)
+            return ret
+
         if original_get_next_batch is not None:
             target.get_next_batch_to_run = wrapped_get_next_batch
         if original_overlap_decision is not None:
@@ -1289,6 +1301,7 @@ class C_SchedulerHook(BaseHook):
         target.process_batch_result = wrapped_process_batch_result
         target._prefetch_kvcache = wrapped_prefetch_kvcache
         target.init_request_dispatcher = wrapped_init_request_dispatcher
+        target._release_aborted_request = wrapped_release_aborted_request
 
         if original_recv_requests:
             target.recv_requests = wrapped_recv_requests

@@ -48,32 +48,44 @@ class C_DSparkDraftInputHook(BaseHook):
         target.prepare_for_decode = prepare
 
 
-class C_DSparkRequestRetirerHook(BaseHook):
-    HOOK_CLASS_NAME = "RequestRetirer"
-    HOOK_MODULE_NAME = "sglang.srt.managers.scheduler_components.request_retirer"
+def note_request_aborted(req):
+    """Retire the progress history of a request that ended without a batch result.
+
+    Scheduler._release_aborted_request carries queued, chunked, priority and
+    queue-limit aborts; retract_decode returns the decode requests the scheduler
+    then aborts. The reference driver retires every request that finishes in a
+    processed batch result, aborted or not.
+    """
+    from sglang_simulator.simulation.sglang.scheduler import C_SchedulerHook
+
+    predictor = C_SchedulerHook.INFERENCE_PREDICTOR
+    if getattr(predictor, "supports_dspark", False):
+        runtime = predictor.dspark_runtime
+        try:
+            runtime.note_request_finished(rid=req.rid, natural_stop=False)
+        except Exception as error:
+            runtime.reference_driver.fail("native abort detach", error)
+            raise
+
+
+class C_DSparkRetractHook(BaseHook):
+    HOOK_CLASS_NAME = "ScheduleBatch"
+    HOOK_MODULE_NAME = "sglang.srt.managers.schedule_batch"
     REQUIRED = False
 
     @classmethod
     def hook(cls, target):
-        # Native release() and abort_retracted() share this detach boundary.
-        # Observe both queued/chunked and non-resumable retracted aborts.
-        original = target._detach
+        # The scheduler aborts the requests retract_decode could not keep or
+        # requeue right after it returns, after their KV is released.
+        original = target.retract_decode
 
-        def release(self, req):
-            result = original(self, req)
-            from sglang_simulator.simulation.sglang.scheduler import C_SchedulerHook
+        def retract_decode(self, *args, **kwargs):
+            retracted, ratio, aborted = original(self, *args, **kwargs)
+            for req in aborted:
+                note_request_aborted(req)
+            return retracted, ratio, aborted
 
-            predictor = C_SchedulerHook.INFERENCE_PREDICTOR
-            if getattr(predictor, "supports_dspark", False):
-                runtime = predictor.dspark_runtime
-                try:
-                    runtime.note_request_finished(rid=req.rid, natural_stop=False)
-                except Exception as error:
-                    runtime.reference_driver.fail("native abort detach", error)
-                    raise
-            return result
-
-        target._detach = release
+        target.retract_decode = retract_decode
 
 
 class C_DSparkWorkerHook(BaseHook):

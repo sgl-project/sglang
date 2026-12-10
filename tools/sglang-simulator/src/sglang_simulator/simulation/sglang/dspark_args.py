@@ -160,6 +160,12 @@ def _validate(native, server_args, cfg):
         native.envs.SGLANG_SIMULATE_ACC_LEN.get() <= 0,
         "does not support native simulated acceptance",
     )
+    # This runtime drains a previous result only after it selected the next batch;
+    # an abort during that drain would retire a request the selection still holds.
+    _require(
+        not native.envs.SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP.get(),
+        "does not support SGLANG_DISABLE_CONSECUTIVE_PREFILL_OVERLAP",
+    )
     _require(
         not os.environ.get("SGLANG_SIMULATOR_COORDINATOR") or native_reference,
         "requires native reference regions for the coordinator",

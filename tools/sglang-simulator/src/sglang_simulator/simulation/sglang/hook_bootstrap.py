@@ -44,7 +44,7 @@ def install_simulator_hooks() -> None:
             scheduler.C_SchedulerHook,
             dspark_worker.C_DSparkWorkerHook,
             dspark_worker.C_DSparkDraftInputHook,
-            dspark_worker.C_DSparkRequestRetirerHook,
+            dspark_worker.C_DSparkRetractHook,
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
             model_runner.C_ModelRunnerHook,

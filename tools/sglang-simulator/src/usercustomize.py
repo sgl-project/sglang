@@ -1,6 +1,22 @@
 """Early CPU-simulation compatibility for spawned SGLang workers."""
 
+import importlib.abc
 import os
+import sys
+
+
+class _AbsentAiter(importlib.abc.MetaPathFinder):
+    """AITER as an install without it has it: absent.
+
+    Importing AITER probes the GPU architecture with rocminfo and raises without
+    a device. SGLang imports it optionally, so it takes the fallback of an install
+    without AITER; no simulated forward runs an AITER kernel.
+    """
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] == "aiter":
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+        return None
 
 
 def configure_cpu_simulation_environment() -> bool:
@@ -13,12 +29,22 @@ def configure_cpu_simulation_environment() -> bool:
         # seconds doing CPU work between requests on a pooled HTTP connection.
         # Keep the transport lifetime finite and preserve explicit user values.
         os.environ.setdefault("SGLANG_TIMEOUT_KEEP_ALIVE", "3600")
+        # No model forward runs, so compiled helpers can run eagerly. A CPU
+        # compile blocks the scheduler in TorchInductor's ISA probes, each a new
+        # interpreter that inherits this environment and imports SGLang again.
+        # torch reads it when torch.compile wraps a function, so it has to be
+        # set before SGLang is imported.
+        os.environ.setdefault("TORCHDYNAMO_DISABLE", "1")
     return enabled
 
 
 def apply_cpu_simulation_compat() -> None:
     if not configure_cpu_simulation_environment():
         return
+
+    # Before the first SGLang import: its Quark utilities import AITER on load.
+    if not any(isinstance(finder, _AbsentAiter) for finder in sys.meta_path):
+        sys.meta_path.insert(0, _AbsentAiter())
 
     import torch
 
