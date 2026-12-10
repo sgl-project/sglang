@@ -135,10 +135,10 @@ class StageBoundary:
                 hidden_states, forward_batch, self.plan.qkv_latent_func
             )
         stream.write(residual)
-        transport = self.declaration.row_transport
-        if transport is not None:
+        if self.uses_row_transport(forward_batch):
             if stream.transport is not None:
                 raise RuntimeError("cannot replace an unconsumed compute transport")
+            transport = self.declaration.row_transport
             variant = self.plan.variant_for(forward_batch)
             ordinary = transport.rows[variant]
             overlapped = (
@@ -209,7 +209,7 @@ class StageBoundary:
         actual contribution, or an FFN's or a mixer's output with its sum
         completed or carried on. An FFN whose boundary has fusions (which may
         take a MoE finalize handoff) finishes through exit() instead."""
-        if self.declaration.row_transport is not None:
+        if self.uses_row_transport(forward_batch):
             with self.exit(forward_batch, update_context=update_context) as output:
                 return output.finish(hidden_states)
         if self.kind is StageKind.ATTENTION and self.plan.finishes_directly:
@@ -245,6 +245,15 @@ class StageBoundary:
             self.plan.variant_for(forward_batch)
         )
 
+    def uses_row_transport(self, forward_batch) -> bool:
+        """Whether this batch's compute runs through the declared row
+        transport rather than the stage's own rows."""
+        transport = self.declaration.row_transport
+        return (
+            transport is not None
+            and transport.rows.get(self.plan.variant_for(forward_batch)) is not None
+        )
+
     def transport_context(self, forward_batch):
         """Borrow this prepared compute's operand transport until finish()."""
         stream = stream_of(forward_batch)
@@ -266,7 +275,7 @@ class StageBoundary:
             when compute is skipped for an empty input. It completes or carries work
             using the same decision rather than selecting a second path.
         """
-        if self.declaration.row_transport is not None:
+        if self.uses_row_transport(forward_batch):
             return TransportExit(self, forward_batch, update_context=update_context)
         result = (
             self.plan.output.ffn_exit(

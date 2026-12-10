@@ -87,6 +87,7 @@ from sglang.srt.configs.all_configs import (
     NemotronH_Omni_Reasoning_V3_Config,
     NemotronHConfig,
     NemotronHPuzzleConfig,
+    NemotronLabsDiffusionConfig,
     Olmo3Config,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
@@ -99,6 +100,8 @@ from sglang.srt.configs.all_configs import (
     Step3p5Config,
     Step3p7Config,
     Step3VLConfig,
+    Step5Config,
+    Step5VLConfig,
     Xing4_0Config,
     XllmConfig,
 )
@@ -110,6 +113,7 @@ from sglang.srt.configs.inkling2 import (
     Inkling2ModelConfig,
 )
 from sglang.srt.configs.internvl import InternVLChatConfig
+from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
 from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
@@ -176,6 +180,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         NemotronH_Omni_Reasoning_V3_Config,
         NemotronHConfig,
         NemotronHPuzzleConfig,
+        NemotronLabsDiffusionConfig,
         NanbeigeConfig,
         DeepseekVLV2Config,
         Qwen3_5Config,
@@ -195,6 +200,8 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         Step3p7Config,
         MiniCPM5Config,
         MiniCPMHybridConfig,
+        Step5Config,
+        Step5VLConfig,
         MiniCPMV4_6Config,
         MiniCPMV4_6VisionConfig,
         MiniCPMV4_7Config,
@@ -253,6 +260,12 @@ try:
         model_type = "kimi_k2"
 
     _CONFIG_REGISTRY["kimi_k2"] = _KimiK2ConfigAlias
+
+    # Built from a native params.json by mistral_utils.adapt_config_dict.
+    class _MistralLarge4ConfigAlias(_HFDeepseekV3Config):
+        model_type = "mistral_large_4"
+
+    _CONFIG_REGISTRY["mistral_large_4"] = _MistralLarge4ConfigAlias
 except ImportError:
     pass
 
@@ -308,6 +321,16 @@ for name, cls in _CONFIG_REGISTRY.items():
         err = str(e).lower()
         if "already registered" not in err and "already used" not in err:
             logger.warning("Failed to register config %s: %s", name, e)
+
+for _qwen4_config_cls in (Qwen4MoeConfig, Qwen4Config):
+    try:
+        AutoConfig.register(_qwen4_config_cls.model_type, _qwen4_config_cls)
+    except ValueError as e:
+        err = str(e).lower()
+        if "already registered" not in err and "already used" not in err:
+            logger.warning(
+                "Failed to register config %s: %s", _qwen4_config_cls.model_type, e
+            )
 
 # Cosmos3 (understanding tower) reuses the Qwen3-VL config schema. Register it
 # with AutoConfig only (not `_CONFIG_REGISTRY`), so the nested `text_config` is
@@ -785,4 +808,11 @@ _ADDITIONAL_STOP_TOKEN_TEXTS = (
 def attach_additional_stop_token_ids(tokenizer):
     added = tokenizer.get_added_vocab()
     stop_ids = {added[text] for text in _ADDITIONAL_STOP_TOKEN_TEXTS if text in added}
+    assistant_id = added.get("<|assistant|>")
+    if assistant_id is not None and isinstance(tokenizer.chat_template, str):
+        from sglang.srt.parser.template_detection import is_glm53_template
+
+        if is_glm53_template(tokenizer.chat_template):
+            # The checkpoint can emit another assistant turn after the answer.
+            stop_ids.add(assistant_id)
     tokenizer.additional_stop_token_ids = stop_ids or None

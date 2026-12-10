@@ -429,9 +429,6 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
 
-    def get_hot_token_id(self):
-        return self.hot_token_id
-
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = dict(self.named_parameters())
         stacked_params_mapping = [

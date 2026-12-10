@@ -1,6 +1,6 @@
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import asyncio
 import dataclasses
@@ -16,7 +16,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     PrefillServerInfo,
 )
-from sglang.srt.disaggregation.common.wire import negotiate_versions
+from sglang.srt.disaggregation.common.negotiation import negotiate_versions
 from sglang.srt.disaggregation.utils import get_spec_kv_layout
 from sglang.test.test_utils import CustomTestCase, published_topology
 

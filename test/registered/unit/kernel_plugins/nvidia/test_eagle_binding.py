@@ -44,7 +44,7 @@ from sglang.srt.speculative.eagle_megakernel import EagleMegakernel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
 
 
 def _backend(cls, **fields):
@@ -725,16 +725,7 @@ class TestEagleEntries(CustomTestCase):
         with (
             patch.object(eagle_worker_v2, "draft_tp_context", contextlib.nullcontext),
             patch.object(eagle_worker_v2, "draft_pp_context", contextlib.nullcontext),
-            patch.object(
-                eagle_worker_v2,
-                "speculative_moe_backend_context",
-                contextlib.nullcontext,
-            ),
-            patch.object(
-                eagle_worker_v2,
-                "speculative_moe_a2a_backend_context",
-                contextlib.nullcontext,
-            ),
+            patch.object(eagle_worker_v2, "draft_model_scope", contextlib.nullcontext),
             patch.object(
                 eagle_megakernel, "init_eagle_megakernel", order.init_eagle_megakernel
             ),

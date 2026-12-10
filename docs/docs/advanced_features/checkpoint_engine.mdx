@@ -46,6 +46,7 @@ python -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
     --tp 8 \
     --load-format dummy \
+    --port 19730 \
     --checkpoint-engine-wait-weights-before-ready
 ```
 
@@ -81,6 +82,7 @@ python -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
     --tp 8 \
     --load-format dummy \
+    --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
     --host [IP]
 ```
@@ -91,6 +93,7 @@ Using sglang entrypoint (recommended):
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
 python -m sglang.srt.checkpoint_engine.update \
+    --endpoint http://[IP]:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
@@ -105,6 +108,7 @@ torchrun --nproc-per-node 8 \
     --master-addr [IP] \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
+    --endpoint http://[IP]:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
@@ -119,6 +123,7 @@ python -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
     --tp 8 \
     --load-format dummy \
+    --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
     --host [IP]
 ```
@@ -129,6 +134,7 @@ Using sglang entrypoint (recommended):
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
 python -m sglang.srt.checkpoint_engine.update \
+    --endpoint http://[IP]:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
@@ -143,6 +149,7 @@ torchrun --nproc-per-node 8 \
     --master-addr [IP] \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
+    --endpoint http://[IP]:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 8
@@ -157,8 +164,9 @@ Launch SGLang server:
 export SGLANG_ADMIN_API_KEY=<key>
 python -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
-    --tp 8 \
+    --tp 16 \
     --load-format dummy \
+    --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
     --host [IP] \
     --dist-init-addr [IP]:9120 \
@@ -168,16 +176,6 @@ python -m sglang.launch_server \
 
 Run checkpoint engine:
 
-Using sglang entrypoint (recommended):
-```bash Command
-export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.srt.checkpoint_engine.update \
-    --update-method broadcast \
-    --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
-    --inference-parallel-size 16
-```
-
-Using torchrun directly:
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
 torchrun --nproc-per-node 8 \
@@ -186,6 +184,7 @@ torchrun --nproc-per-node 8 \
     --master-addr [IP] \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
+    --endpoint http://[IP]:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 16
@@ -198,8 +197,9 @@ Launch SGLang server:
 export SGLANG_ADMIN_API_KEY=<key>
 python -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
-    --tp 8 \
+    --tp 16 \
     --load-format dummy \
+    --port 19730 \
     --checkpoint-engine-wait-weights-before-ready \
     --host [IP] \
     --dist-init-addr [IP]:9120 \
@@ -209,16 +209,6 @@ python -m sglang.launch_server \
 
 Run checkpoint engine:
 
-Using sglang entrypoint (recommended):
-```bash Command
-export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.srt.checkpoint_engine.update \
-    --update-method broadcast \
-    --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
-    --inference-parallel-size 16
-```
-
-Using torchrun directly:
 ```bash Command
 export SGLANG_ADMIN_API_KEY=<key>
 torchrun --nproc-per-node 8 \
@@ -227,6 +217,7 @@ torchrun --nproc-per-node 8 \
     --master-addr [IP] \
     --master-port 29500 \
     examples/checkpoint_engine/update.py \
+    --endpoint http://[IP]:19730 \
     --update-method broadcast \
     --checkpoint-path /path/to/Qwen/Qwen3-8B/ \
     --inference-parallel-size 16
@@ -246,8 +237,8 @@ torchrun --nproc-per-node 8 \
 - `--update-method`: Weight update method (`broadcast`, `p2p`, or `all`)
 - `--checkpoint-path`: Path to model checkpoint directory
 - `--inference-parallel-size`: Number of inference parallel processes
-- `--endpoint`: SGLang server endpoint (default: `http://localhost:19730`)
-- `--admin-api-key`: The server's admin key, required by `/update_weights_from_ipc` (default: `SGLANG_ADMIN_API_KEY`; `examples/checkpoint_engine/update.py` has no default)
+- `--endpoint`: SGLang server endpoint (default: `http://localhost:19730`). The server itself listens on port 30000 unless `--port` is set, so either launch it with `--port 19730` or pass `--endpoint http://<host>:<port>` here.
+- `--admin-api-key`: The server's admin key, required by `/update_weights_from_ipc` (default: `SGLANG_ADMIN_API_KEY`)
 - `--checkpoint-name`: Name for the checkpoint (default: `my-checkpoint-iter-0`)
 - `--save-metas-file`: File to save checkpoint metadata
 - `--load-metas-file`: File to load checkpoint metadata from
