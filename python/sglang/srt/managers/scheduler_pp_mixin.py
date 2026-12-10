@@ -528,6 +528,9 @@ class SchedulerPPMixin:
                 next_pp_outputs = None
                 d2h_event = None
                 next_batch_result = None
+                # A forward launched from here on has no KV slot in the tree yet
+                # for a checkpoint of this iteration to find.
+                self.disagg_prefill_result_wait_event = self.launch_event
 
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()

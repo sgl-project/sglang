@@ -27,6 +27,10 @@ from sglang.srt.parser.reasoning_parser import (
     ReasoningParser,
 )
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
+from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_ALLOWS_TOOLS,
+    ANSWER_FRAME_OFF,
+)
 from sglang.srt.utils.token_sequence_matcher import TokenSequenceMatcher
 
 from .base_grammar_backend import (
@@ -39,6 +43,8 @@ logger = logging.getLogger(__name__)
 
 _OPEN_ANSWER_VARIANT = "open_answer"
 _THINK_BUDGET_VARIANT = "think_budget="
+_TOOLS_VARIANT = "tools"
+_UNFRAMED_VARIANT = "unframed"
 # Arbitrary bound; budgets are a per-request knob, so only recent variants stay cached.
 _BUDGET_VARIANT_CACHE_SIZE = 32
 
@@ -643,19 +649,24 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
         *,
         input_ids: Sequence[int],
         thinking_budget: Optional[int],
+        answer_frame: Optional[str] = None,
     ) -> Tuple[str, str]:
         key_type, key_string = key
         if not self._is_framed(key_type):
             return key
+        if answer_frame == ANSWER_FRAME_OFF:
+            return (f"{key_type}:{_UNFRAMED_VARIANT}", key_string)
         if self._answer_frame.ends_in_open_answer_block(input_ids):
             return (f"{key_type}:{_OPEN_ANSWER_VARIANT}", key_string)
+        variants = [_TOOLS_VARIANT] if answer_frame == ANSWER_FRAME_ALLOWS_TOOLS else []
         # Mirrors the strict wrapper, which applies a request budget only while filtering.
-        if not self.enable_token_filter or thinking_budget is None:
+        if self.enable_token_filter and thinking_budget is not None:
+            budget = max(thinking_budget, -1)
+            if budget != max(self.max_think_tokens, -1):
+                variants.append(f"{_THINK_BUDGET_VARIANT}{budget}")
+        if not variants:
             return key
-        budget = max(thinking_budget, -1)
-        if budget == max(self.max_think_tokens, -1):
-            return key
-        return (f"{key_type}:{_THINK_BUDGET_VARIANT}{budget}", key_string)
+        return (f"{key_type}:{','.join(variants)}", key_string)
 
     def _is_framed(self, key_type: str) -> bool:
         return (
@@ -697,7 +708,7 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
             return ret
         if key[0] == "full_assistant_ebnf":
             return ret
-        if self._is_framed(key[0]):
+        if self._is_framed(key[0]) and variant != _UNFRAMED_VARIANT:
             # The frame delimits thinking by message kind, so it owns the whole
             # turn; strict thinking only caps the thinking message.
             framed = self._frame_answer(ret, variant)
@@ -715,9 +726,13 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
     def _frame_answer(
         self, grammar: BaseGrammarObject, variant: str
     ) -> Optional[BaseGrammarObject]:
-        in_answer_block = variant == _OPEN_ANSWER_VARIANT
-        if variant.startswith(_THINK_BUDGET_VARIANT):
-            max_think_tokens = int(variant.removeprefix(_THINK_BUDGET_VARIANT))
+        variants = variant.split(",") if variant else []
+        in_answer_block = _OPEN_ANSWER_VARIANT in variants
+        budget = next(
+            (v for v in variants if v.startswith(_THINK_BUDGET_VARIANT)), None
+        )
+        if budget is not None:
+            max_think_tokens = int(budget.removeprefix(_THINK_BUDGET_VARIANT))
         elif self.enable_strict_thinking:
             max_think_tokens = self.max_think_tokens
         else:
@@ -728,5 +743,6 @@ class ReasonerGrammarBackend(BaseGrammarBackend):
                 content,
                 in_answer_block=in_answer_block,
                 max_think_tokens=max_think_tokens,
+                allows_tools=_TOOLS_VARIANT in variants,
             ),
         )
