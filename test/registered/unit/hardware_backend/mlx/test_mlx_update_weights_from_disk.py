@@ -929,6 +929,83 @@ class TestMlxUpdateWeightsFromDisk(CustomTestCase):
         self.assertEqual(len(after), 4)
         self.assertNotEqual(before, after)
 
+    def test_flush_cache_false_rejected_preserving_weights_version_and_cache(self):
+        prompt = [1, 3, 4, 6]
+        expected_a_tokens, expected_a_lps = _run_prompt_and_logprobs(
+            self._new_runner(self.ckpt_a), prompt
+        )
+        _, manager, _, mlx_runner, tree_cache, kv_allocator = (
+            self._build_scheduler_stack(self.ckpt_a)
+        )
+        slots = kv_allocator.alloc(len(prompt)).tolist()
+        tree_cache.insert(
+            InsertParams(
+                key=RadixKey(prompt),
+                value=torch.tensor(slots, dtype=torch.int64),
+            )
+        )
+
+        out = manager.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(
+                model_path=str(self.ckpt_b),
+                weight_version="vB-noflush",
+                flush_cache=False,
+            )
+        )
+        self.assertFalse(out.success)
+        self.assertIn("flush_cache", out.message)
+        self.assertEqual(get_serving().weight_version, "v0")
+        self.assertGreater(tree_cache.evictable_size(), 0)
+        toks, lps = _run_prompt_and_logprobs(mlx_runner, prompt)
+        self.assertEqual(toks, expected_a_tokens)
+        for got, exp in zip(lps, expected_a_lps):
+            self.assertAlmostEqual(got, exp, places=4)
+
+    def test_sharded_huggingface_symlink_snapshot_allowed(self):
+        prompt = [1, 3, 4, 6]
+        expected_b_tokens, expected_b_lps = _run_prompt_and_logprobs(
+            self._new_runner(self.ckpt_b), prompt
+        )
+        _, manager, _, mlx_runner, _, _ = self._build_scheduler_stack(self.ckpt_a)
+
+        blobs_dir = self.root / "hf_blobs"
+        blobs_dir.mkdir(parents=True, exist_ok=True)
+        snap_dir = self._copy_ckpt_with_config(self.root / "hf_snapshot")
+        (snap_dir / "model.safetensors").unlink()
+
+        weights_b = dict(mx.load(str(self.ckpt_b / "model.safetensors")))
+        items = list(weights_b.items())
+        mid = len(items) // 2
+        shard1, shard2 = dict(items[:mid]), dict(items[mid:])
+        blob1 = blobs_dir / "sha256_shard_1.safetensors"
+        blob2 = blobs_dir / "sha256_shard_2.safetensors"
+        mx.save_safetensors(str(blob1), shard1)
+        mx.save_safetensors(str(blob2), shard2)
+
+        link1 = snap_dir / "model-00001-of-00002.safetensors"
+        link2 = snap_dir / "model-00002-of-00002.safetensors"
+        link1.symlink_to(blob1)
+        link2.symlink_to(blob2)
+
+        weight_map = {k: link1.name for k in shard1}
+        weight_map.update({k: link2.name for k in shard2})
+        (snap_dir / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+
+        out = manager.update_weights_from_disk(
+            UpdateWeightFromDiskReqInput(
+                model_path=str(snap_dir),
+                weight_version="vB-hf-symlink",
+            )
+        )
+        self.assertTrue(out.success, out.message)
+        self.assertEqual(get_serving().weight_version, "vB-hf-symlink")
+        toks_b, lps_b = _run_prompt_and_logprobs(mlx_runner, prompt)
+        self.assertEqual(toks_b, expected_b_tokens)
+        for got, exp in zip(lps_b, expected_b_lps):
+            self.assertAlmostEqual(got, exp, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()
