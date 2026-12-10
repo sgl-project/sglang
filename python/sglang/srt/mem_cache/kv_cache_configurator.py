@@ -4392,11 +4392,24 @@ class KVCacheConfigurator:
                     and get_schedule().max_running_requests is not None
                 ):
                     # Host-only checkpoints store no radix states in GPU HBM;
-                    # cap device slots to live running requests + tracking
-                    # buffers so unused GPU HBM goes to the KV cache.
+                    # cap device slots to live running requests + peak tracking
+                    # buffers (lazy=False so overlap decode boundaries keep room
+                    # for their in-flight second tracking slot) so unused GPU
+                    # HBM goes to the KV cache.
+                    if (
+                        get_memory().disable_radix_cache
+                        or get_exec().mamba.decode_state_free_radix
+                    ):
+                        slots_per_req = 1
+                    else:
+                        slots_per_req = 1 + get_mamba_tracking_slots(
+                            extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
+                            overlap=get_schedule().launches_before_result,
+                            lazy=False,
+                        )
                     host_only_slots = (
                         max(1, get_schedule().max_running_requests // self.attn_dp_size)
-                        * self._calculate_mamba_ratio()
+                        * slots_per_req
                     )
                     max_mamba_cache_size = min(max_mamba_cache_size, host_only_slots)
                 get_context().override(

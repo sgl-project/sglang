@@ -6,21 +6,33 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
+from sglang.srt.mem_cache.hicache_auto_size import _estimate_hicache_bytes
+from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
 from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
-    _ratio_mode_mamba_host_size,
+    _ratio_mode_mamba_host_ratio,
     _split_mamba_hicache_size,
 )
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host import mamba as mamba_host_mod
+from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
 
 
-def _fake_pool(size_bytes: int):
+def _fake_pool(size_bytes: int, *, size: int = 1024):
     return SimpleNamespace(
+        size=size,
+        host_capacity_tokens=None,
         host_capacity_bytes=None,
         get_kv_size_bytes=lambda: (size_bytes,),
     )
@@ -55,32 +67,223 @@ class TestHicacheMambaFullMemoryRatio(CustomTestCase):
         self.assertAlmostEqual(kv_gb, 80.0)
         self.assertAlmostEqual(mamba_gb, 40.0)
 
-    def test_explicit_ratio_preserves_full_swa_split(self):
+    def test_explicit_ratio_preserves_full_swa_split_with_full_kv_denominator(self):
         full_pool = _fake_pool(30 << 30)
         swa_pool = _fake_pool(10 << 30)
         mamba_pool = _fake_pool(5 << 30)
         with get_context().override_server_args(
             enable_hierarchical_cache=True,
             hicache_size=120,
-            hicache_mamba_full_memory_ratio=0.5,  # 40 GB Mamba, 80 GB split 3:1 across full/SWA
+            # Weights: full=30, swa=10, mamba=0.5*30=15 -> total=55.
+            hicache_mamba_full_memory_ratio=0.5,
         ):
             full_gb, swa_gb, mamba_gb = _split_mamba_hicache_size(
                 120, (full_pool, swa_pool), mamba_pool
             )
-        self.assertAlmostEqual(full_gb, 60.0)
-        self.assertAlmostEqual(swa_gb, 20.0)
-        self.assertAlmostEqual(mamba_gb, 40.0)
+        self.assertAlmostEqual(full_gb + swa_gb + mamba_gb, 120.0)
+        self.assertAlmostEqual(mamba_gb / full_gb, 0.5)
+        self.assertAlmostEqual(full_gb / swa_gb, 3.0)
 
-    def test_ratio_mode_computes_host_mamba_gb_from_kv_pool(self):
-        kv_pool = _fake_pool(50_000_000_000)  # 50 GB device KV
+    def test_ratio_mode_computes_host_mamba_h2d_ratio(self):
+        kv_pool = _fake_pool(50_000_000_000)  # 50 GB device full KV
+        mamba_pool = _fake_pool(5_000_000_000)  # 5 GB device Mamba
         with get_context().override_server_args(
             enable_hierarchical_cache=True,
             hicache_size=0,
-            hicache_ratio=2.0,  # 100 GB host KV
-            hicache_mamba_full_memory_ratio=0.3,  # -> 30 GB host Mamba
+            hicache_ratio=2.0,  # 100 GB host full KV
+            # 30 GB host Mamba -> 6x device Mamba.
+            hicache_mamba_full_memory_ratio=0.3,
         ):
-            mamba_gb = _ratio_mode_mamba_host_size((kv_pool,))
-        self.assertAlmostEqual(mamba_gb, 30.0)
+            h2d_ratio = _ratio_mode_mamba_host_ratio(kv_pool, mamba_pool)
+        self.assertAlmostEqual(h2d_ratio, 6.0)
+
+    def test_packed_mtp_draft_layers_included_in_full_kv_denominator(self):
+        kv_pool = _fake_pool(40_000_000_000, size=1000)
+        # 20 GB over 500 slots scales to 40 GB at target's 1000-slot capacity.
+        draft_pool = _fake_pool(20_000_000_000, size=500)
+        mamba_pool = _fake_pool(4_000_000_000, size=100)
+        with get_context().override_server_args(
+            enable_hierarchical_cache=True,
+            hicache_size=0,
+            hicache_ratio=2.0,
+            hicache_mamba_full_memory_ratio=0.5,
+        ):
+            # Target (40 GB) + draft (40 GB) = 80 GB -> 160 GB KV -> 80 GB Mamba (20x).
+            h2d_ratio = _ratio_mode_mamba_host_ratio(
+                kv_pool, mamba_pool, packed_draft_device_pools=(draft_pool,)
+            )
+        self.assertAlmostEqual(h2d_ratio, 20.0)
+
+    def test_gfx950_ratio_mode_preserves_env_ratio_when_cli_ratio_unset(self):
+        kv_pool = _fake_pool(50_000_000_000)
+        mamba_pool = _fake_pool(5_000_000_000)
+        with (
+            envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.override(True),
+            envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.override(1.5),
+            patch.object(assembler, "is_gfx95_supported", return_value=True),
+            patch(
+                "sglang.srt.mem_cache.pool_host.rocm_budget.is_gfx95_supported",
+                return_value=True,
+            ),
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_size=0,
+                hicache_ratio=2.0,
+                hicache_mamba_full_memory_ratio=None,
+                mamba_full_memory_ratio=0.86,
+            ),
+        ):
+            h2d_ratio = _ratio_mode_mamba_host_ratio(kv_pool, mamba_pool)
+        self.assertAlmostEqual(h2d_ratio, 1.5)
+
+    def test_auto_size_hicache_prices_mamba_ratio_bytes(self):
+        pool = MHATokenToKVPool(
+            size=128,
+            page_size=2,
+            dtype=torch.float16,
+            head_num=2,
+            head_dim=4,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        kv_bytes = sum(pool.get_kv_size_bytes())
+        state_pool = _fake_pool(kv_bytes // 10)
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=True),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                get_kvcache=lambda: pool,
+                state=SimpleNamespace(pool=state_pool),
+            ),
+            page_size=2,
+        )
+        with get_context().override_server_args(
+            enable_hierarchical_cache=True,
+            hicache_size=0,
+            hicache_mamba_full_memory_ratio=0.5,
+        ):
+            estimated = _estimate_hicache_bytes(params, None)
+        self.assertEqual(estimated, kv_bytes + kv_bytes // 2)
+
+    def test_empty_mamba_pp_stage_syncs_without_div_by_zero(self):
+        empty_info = MambaStateBufferInfo(
+            temporal=torch.zeros((0, 4, 2, 2), dtype=torch.float16),
+            conv=(torch.zeros((0, 4, 2), dtype=torch.float16),),
+        )
+        seen_calls = []
+
+        def fake_sync(size: int, host_size: int) -> int:
+            seen_calls.append((size, host_size))
+            return 512
+
+        with patch.object(
+            mamba_host_mod, "sync_fixed_hicache_size", side_effect=fake_sync
+        ):
+            host = MambaPoolHost(
+                empty_info,
+                host_to_device_ratio=2.0,
+                host_size=40.0,
+                device_capacity=4,
+                pin_memory=False,
+                layout="page_first_direct",
+            )
+        self.assertEqual(len(seen_calls), 1)
+        self.assertGreater(seen_calls[0][0], 1 << 60)
+        self.assertEqual(host.size, 513)
+
+        # Without PP peers, the sentinel resolves back to 0 base slots (+1 padding).
+        with patch.object(
+            mamba_host_mod, "sync_fixed_hicache_size", side_effect=lambda s, _: s
+        ):
+            solo = MambaPoolHost(
+                empty_info,
+                host_to_device_ratio=2.0,
+                host_size=40.0,
+                device_capacity=4,
+                pin_memory=False,
+                layout="page_first_direct",
+            )
+        self.assertEqual(solo.size, 1)
+
+    def test_unified_memory_ratio_mode_applies_hicache_mamba_ratio(self):
+        from sglang.srt.mem_cache.kv.layout.mha import MHAHostLayout
+        from sglang.srt.mem_cache.kv.layout.state import StateHostLayout
+        from sglang.test.unified_allocator_fixtures import (
+            UnifiedGeometry,
+            build_unified_bundle,
+            setup_allocator_context,
+        )
+
+        setup_allocator_context()
+        bundle = build_unified_bundle(
+            UnifiedGeometry(
+                chain="mamba",
+                full_layer_ids=(0, 1),
+                state_layer_ids=(2, 3),
+                page_size=16,
+                full_tokens=64 * 16,
+                swa_tokens=64 * 16,
+            )
+        )
+        allocator = bundle.token_to_kv_pool_allocator
+        storage = allocator.storage
+        params = SimpleNamespace(
+            token_to_kv_pool_allocator=allocator,
+            req_to_token_pool=getattr(bundle, "req_to_token_pool", None),
+            page_size=16,
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+            mtp_draft_device_pools=(),
+            mtp_draft_mamba_pools=(),
+        )
+        built_options = {}
+
+        def record_host(layout, options, *, draft_buffer_infos=()):
+            built_options[options.pool_label] = options
+            return SimpleNamespace(
+                page_size=options.page_size,
+                host_size=options.size,
+                layout=options.layout,
+            )
+
+        class _Group:
+            def __init__(self, entries):
+                self.entry_map = {e.name: e for e in entries}
+
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                enable_unified_memory=True,
+                hicache_size=0,
+                hicache_ratio=2.0,
+                hicache_mamba_full_memory_ratio=0.5,
+            ),
+            patch.object(MHAHostLayout, "build", record_host),
+            patch.object(StateHostLayout, "build", record_host),
+            patch.object(assembler, "_get_allocator_type", return_value="default"),
+            patch.object(assembler, "HostPoolGroup", _Group),
+            patch.object(assembler, "HybridCacheController", MagicMock()),
+        ):
+            assembler.build_unified_host_stack(
+                storage=storage,
+                params=params,
+                cache=None,
+                load_cache_event=None,
+                storage_backend=None,
+            )
+
+        full_bytes = assembler._pool_bytes(storage.view("full"))
+        mamba_bytes = assembler._pool_bytes(storage.view("mamba"))
+        self.assertAlmostEqual(built_options["full"].ratio, 2.0)
+        self.assertEqual(built_options["full"].size, 0)
+        self.assertAlmostEqual(
+            built_options["mamba"].ratio,
+            full_bytes * 2.0 * 0.5 / mamba_bytes,
+        )
+        self.assertEqual(built_options["mamba"].size, 0)
 
     def test_host_only_mamba_default_preserves_mamba_full_memory_ratio(self):
         """With host-only Mamba checkpoints and --hicache-mamba-full-memory-ratio unset,
@@ -201,6 +404,26 @@ class TestHicacheMambaFullMemoryRatio(CustomTestCase):
         ):
             cfg._handle_max_mamba_cache(40.0)
             self.assertEqual(get_schedule().max_mamba_cache_size, slots_default)
+
+    def test_host_only_extra_buffer_lazy_accounts_for_inflight_boundary_slot(self):
+        """With extra_buffer_lazy under overlap scheduling, a decode boundary can
+        hold 3 slots until its result is processed, so 2 allowed requests cap at
+        6 slots rather than 4."""
+        per_slot = 200 << 20
+        cfg = self._make_configurator(per_req_bytes=per_slot, attn_dp_size=1)
+        with (
+            envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.override(True),
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_size=120,
+                mamba_full_memory_ratio=0.86,
+                mamba_radix_cache_strategy="extra_buffer_lazy",
+                max_running_requests=2,
+                disable_overlap_schedule=False,
+            ),
+        ):
+            cfg._handle_max_mamba_cache(40.0)
+            self.assertEqual(get_schedule().max_mamba_cache_size, 6)
 
 
 if __name__ == "__main__":

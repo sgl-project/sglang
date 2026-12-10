@@ -251,7 +251,11 @@ class TestTriPoolAssembly(CustomTestCase):
             attn_tp_cache_group=None,
             pp_cache_group=None,
         )
-        memory = MagicMock(enable_unified_memory=False, hicache_size=0)
+        memory = MagicMock(
+            enable_unified_memory=False,
+            hicache_size=0,
+            hicache_mamba_full_memory_ratio=None,
+        )
         host = MagicMock()
         with (
             patch.object(assembler, "get_memory", return_value=memory),

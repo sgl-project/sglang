@@ -90,6 +90,28 @@ def _draft_bytes(target, draft) -> int:
     return total
 
 
+def _full_kv_and_draft_bytes(pool, drafts) -> int:
+    """Full-attention device KV bytes plus packed full-attention draft layers."""
+    router = pool.layer_router
+    if router.sub_pool(IdSpaceKind.FULL) is not None:
+        full_pool = router.view(IdSpaceKind.FULL)
+        full_bytes = _leaf_bytes(full_pool)
+    else:
+        full_pool = pool
+        full_bytes = _pool_bytes(pool)
+    for draft in drafts:
+        draft_router = draft.layer_router
+        if draft_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None and not isinstance(
+            draft, DeepSeekV4TokenToKVPool
+        ):
+            full_bytes += _sidecar_bytes(full_pool, draft)
+        elif not isinstance(draft, DeepSeekV4TokenToKVPool) and draft_router.routes_to(
+            IdSpaceKind.FULL
+        ):
+            full_bytes += _sidecar_bytes(full_pool, draft_router.view(IdSpaceKind.FULL))
+    return full_bytes
+
+
 def _estimate_hicache_bytes(
     params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
 ) -> int:
@@ -101,13 +123,32 @@ def _estimate_hicache_bytes(
             f"HiCache auto-sizing does not support {type(pool).__name__}; "
             "set --hicache-ratio or --hicache-size explicitly."
         )
-    total = _pool_bytes(pool)
-    if params.req_to_token_pool.holds_state_slots:
-        total += _leaf_bytes(params.token_to_kv_pool_allocator.state.pool)
     drafts = params.mtp_draft_device_pools
     if draft_plan is not None and draft_plan.mode == "sidecar":
         drafts = draft_plan.device_pools
-    return total + sum(_draft_bytes(pool, draft) for draft in drafts)
+    total = _pool_bytes(pool) + sum(_draft_bytes(pool, draft) for draft in drafts)
+    if params.req_to_token_pool.holds_state_slots:
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+            _effective_hicache_mamba_ratio,
+            _packed_draft_bytes,
+            _sync_pp_byte_totals,
+        )
+
+        state_pool = params.token_to_kv_pool_allocator.state.pool
+        state_bytes = _leaf_bytes(state_pool) + sum(
+            _packed_draft_bytes(state_pool, d) for d in params.mtp_draft_mamba_pools
+        )
+        mamba_ratio = _effective_hicache_mamba_ratio(ratio_mode=True)
+        if mamba_ratio is not None:
+            full_bytes = _full_kv_and_draft_bytes(pool, params.mtp_draft_device_pools)
+            total_full, total_mamba = _sync_pp_byte_totals(full_bytes, state_bytes)
+            if total_full > 0 and total_mamba > 0:
+                total += int(state_bytes * (total_full * mamba_ratio / total_mamba))
+            else:
+                total += state_bytes
+        else:
+            total += state_bytes
+    return total
 
 
 @contextmanager

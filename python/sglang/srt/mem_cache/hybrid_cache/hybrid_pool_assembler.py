@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
@@ -63,6 +64,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_serving,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -247,11 +249,22 @@ def _split_hicache_size(
     )
 
 
-def _effective_hicache_mamba_ratio() -> Optional[float]:
-    """Resolve the host Mamba-to-KV memory ratio, or None to follow device pools."""
-    ratio = get_memory().hicache_mamba_full_memory_ratio
+def _effective_hicache_mamba_ratio(*, ratio_mode: bool = False) -> Optional[float]:
+    """Resolve the host Mamba-to-full-KV memory ratio, or None to follow device pools.
+
+    In ``--hicache-ratio`` mode on gfx950, an unset CLI ratio preserves
+    ``SGLANG_HICACHE_MAMBA_HOST_RATIO`` instead of overriding it via the
+    host-only default.
+    """
+    ratio = getattr(get_memory(), "hicache_mamba_full_memory_ratio", None)
     if ratio is not None:
         return ratio
+    if (
+        ratio_mode
+        and is_gfx95_supported()
+        and envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get() is not None
+    ):
+        return None
     from sglang.srt.mem_cache.kv_cache_configurator import host_only_mamba_checkpoint
 
     if host_only_mamba_checkpoint():
@@ -266,44 +279,96 @@ def _pool_bytes(pool: Any) -> int:
     return sum(size_bytes) if isinstance(size_bytes, tuple) else size_bytes
 
 
+def _packed_draft_bytes(target_pool: Any, draft_pool: Any) -> int:
+    """Bytes a packed draft pool adds to ``target_pool``'s host mirror."""
+    draft_bytes = _pool_bytes(draft_pool)
+    target_cap = getattr(target_pool, "host_capacity_tokens", None)
+    if target_cap is None:
+        target_cap = getattr(target_pool, "size", None)
+    draft_cap = getattr(draft_pool, "host_capacity_tokens", None)
+    if draft_cap is None:
+        draft_cap = getattr(draft_pool, "size", None)
+    if target_cap and draft_cap and target_cap != draft_cap:
+        return draft_bytes * target_cap // draft_cap
+    return draft_bytes
+
+
+def _sync_pp_byte_totals(full_bytes: int, mamba_bytes: int) -> tuple[int, int]:
+    """Sum full-KV and Mamba bytes across PP ranks so uneven or empty stages
+    derive one consistent host-to-device Mamba ratio without dividing by zero."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return full_bytes, mamba_bytes
+    try:
+        pp_group = get_parallel().pp_group
+    except RuntimeError:
+        return full_bytes, mamba_bytes
+    if pp_group.world_size <= 1:
+        return full_bytes, mamba_bytes
+    totals = torch.tensor([full_bytes, mamba_bytes], dtype=torch.int64)
+    torch.distributed.all_reduce(
+        totals, op=torch.distributed.ReduceOp.SUM, group=pp_group.cpu_group
+    )
+    return int(totals[0].item()), int(totals[1].item())
+
+
 def _split_mamba_hicache_size(
     hicache_size: int,
     kv_pools: tuple[Any, ...],
     mamba_pool: Any,
+    *,
+    full_kv_drafts: tuple[Any, ...] = (),
 ) -> tuple[float, ...]:
     """Split ``hicache_size`` across ``(*kv_pools, mamba_pool)``.
 
-    Uses ``--hicache-mamba-full-memory-ratio`` when set so host Mamba capacity
-    is decoupled from device Mamba pool sizing. Under host-only Mamba
-    checkpoints (where GPU Mamba stores no radix states and is sized tightly
-    for live requests), falls back to ``mamba_full_memory_ratio`` so reclaiming
-    idle GPU Mamba HBM does not shrink the host Mamba pool.
+    ``kv_pools[0]`` is the full-attention KV pool (with any packed draft layers
+    in ``full_kv_drafts``). When ``--hicache-mamba-full-memory-ratio`` (or the
+    host-only fallback ``--mamba-full-memory-ratio``) is active, the host Mamba
+    share is sized as ``ratio`` times the host full-KV share while keeping any
+    additional KV pools (such as SWA) proportional to their device sizes.
     """
     ratio = _effective_hicache_mamba_ratio()
     if ratio is not None:
-        mamba_host_size = float(hicache_size) * ratio / (1.0 + ratio)
-        kv_budget = float(hicache_size) - mamba_host_size
-        kv_shares = (
-            _split_hicache_size(kv_budget, kv_pools)
-            if len(kv_pools) > 1
-            else (kv_budget,)
+        kv_sizes = [_pool_bytes(p) for p in kv_pools]
+        full_bytes = kv_sizes[0] + sum(
+            _packed_draft_bytes(kv_pools[0], d) for d in full_kv_drafts
         )
-        return (*kv_shares, mamba_host_size)
+        if full_bytes > 0:
+            weights = [full_bytes, *kv_sizes[1:], full_bytes * ratio]
+            total = sum(weights)
+            return tuple(float(hicache_size) * w / total for w in weights)
 
     return _split_hicache_size(hicache_size, (*kv_pools, mamba_pool))
 
 
-def _ratio_mode_mamba_host_size(kv_pools: tuple[Any, ...]) -> float:
-    """Host Mamba GB budget in --hicache-ratio mode when an explicit or
-    host-only Mamba ratio decouples host Mamba from device Mamba pool size."""
-    ratio = _effective_hicache_mamba_ratio()
-    if ratio is None:
-        return 0
-    hicache_ratio = get_memory().hicache_ratio
-    if not hicache_ratio:
-        return 0
-    kv_bytes = sum(_pool_bytes(p) for p in kv_pools)
-    return kv_bytes * float(hicache_ratio) * ratio / 1e9
+def _ratio_mode_mamba_host_ratio(
+    full_kv_pool: Any,
+    mamba_pool: Any,
+    *,
+    packed_draft_device_pools: tuple[Any, ...] = (),
+    packed_mamba_draft_pools: tuple[Any, ...] = (),
+) -> float:
+    """Host-to-device Mamba slot ratio in ``--hicache-ratio`` mode.
+
+    Keeps ``host_size=0`` so gfx950 GTT clamping and ``SGLANG_HICACHE_MAMBA_HOST_RATIO``
+    continue to apply, while scaling host Mamba capacity to
+    ``full_kv_host_bytes * effective_ratio``.
+    """
+    from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
+
+    base_ratio = get_memory().hicache_ratio
+    ratio = _effective_hicache_mamba_ratio(ratio_mode=True)
+    if ratio is None or not base_ratio:
+        return mamba_host_ratio(base_ratio)
+    full_bytes = _pool_bytes(full_kv_pool) + sum(
+        _packed_draft_bytes(full_kv_pool, d) for d in packed_draft_device_pools
+    )
+    mamba_bytes = _pool_bytes(mamba_pool) + sum(
+        _packed_draft_bytes(mamba_pool, d) for d in packed_mamba_draft_pools
+    )
+    total_full, total_mamba = _sync_pp_byte_totals(full_bytes, mamba_bytes)
+    if total_full <= 0 or total_mamba <= 0:
+        return mamba_host_ratio(base_ratio)
+    return total_full * float(base_ratio) * ratio / total_mamba
 
 
 def build_pool_entry(
@@ -1507,17 +1572,21 @@ def build_mamba_host_pool(
     host_size: float,
     layout: str,
     mtp_draft_device_pools=(),
+    host_to_device_ratio: Optional[float] = None,
 ):
     draft_buffer_infos = []
     for draft_pool in mtp_draft_device_pools:
         (draft_info,) = draft_pool.get_device_pool_infos()
         draft_info.buffer_info.validate(layer_ids=draft_info.layer_ids)
         draft_buffer_infos.append(draft_info.buffer_info)
-    from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
+    if host_to_device_ratio is None:
+        from sglang.srt.mem_cache.pool_host.rocm_budget import mamba_host_ratio
+
+        host_to_device_ratio = mamba_host_ratio(get_memory().hicache_ratio)
 
     return MambaPoolHost(
         pool_info.buffer_info,
-        mamba_host_ratio(get_memory().hicache_ratio),
+        host_to_device_ratio,
         host_size,
         device_capacity=_device_capacity_tokens(mamba_pool),
         mtp_draft_buffer_infos=draft_buffer_infos,
@@ -1547,6 +1616,7 @@ def _mamba_entry(
     host_size: float,
     host_evict_fn: Optional[Callable[[int], Any]],
     device_evict_fn: Optional[Callable[[int], Any]],
+    host_to_device_ratio: Optional[float] = None,
 ) -> PoolEntry:
     drafts = params.mtp_draft_mamba_pools
     allocator = params.token_to_kv_pool_allocator.state_slots
@@ -1558,6 +1628,7 @@ def _mamba_entry(
             host_size=host_size,
             layout=_state_host_layout(),
             mtp_draft_device_pools=drafts,
+            host_to_device_ratio=host_to_device_ratio,
         ),
         device_pool=mamba_pool,
         layer_mapping=with_packed_draft_layer_mapping(
@@ -1609,12 +1680,21 @@ def build_hybrid_mamba_stack(
     )
     kv_pool = config.root
     kv_host_size, mamba_host_size = None, 0
+    mamba_h2d_ratio = None
     if get_memory().hicache_size > 0:
         kv_host_size, mamba_host_size = _split_mamba_hicache_size(
-            get_memory().hicache_size, (kv_pool,), mamba_pool
+            get_memory().hicache_size,
+            (kv_pool,),
+            mamba_pool,
+            full_kv_drafts=config.packed_draft_device_pools,
         )
     else:
-        mamba_host_size = _ratio_mode_mamba_host_size((kv_pool,))
+        mamba_h2d_ratio = _ratio_mode_mamba_host_ratio(
+            kv_pool,
+            mamba_pool,
+            packed_draft_device_pools=config.packed_draft_device_pools,
+            packed_mamba_draft_pools=params.mtp_draft_mamba_pools,
+        )
     index_bytes = _kv_budget_index_bytes(config)
     if index_bytes and kv_host_size is not None:
         kv_bytes = sum(kv_pool.get_kv_size_bytes())
@@ -1635,6 +1715,7 @@ def build_hybrid_mamba_stack(
             host_size=mamba_host_size,
             host_evict_fn=host_mamba_evict_fn,
             device_evict_fn=device_mamba_evict_fn,
+            host_to_device_ratio=mamba_h2d_ratio,
         ),
     ]
     host_pool_group = HostPoolGroup(entries)
@@ -1683,13 +1764,23 @@ def build_hybrid_mamba_swa_stack(
         + 1
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
+    mtp_full_drafts = _mtp_full_device_pools(params)
     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
+    mamba_h2d_ratio = None
     if get_memory().hicache_size > 0:
         kv_host_size, swa_host_size, mamba_host_size = _split_mamba_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool), mamba_pool
+            get_memory().hicache_size,
+            (full_kv_pool, swa_kv_pool),
+            mamba_pool,
+            full_kv_drafts=mtp_full_drafts,
         )
     else:
-        mamba_host_size = _ratio_mode_mamba_host_size((full_kv_pool, swa_kv_pool))
+        mamba_h2d_ratio = _ratio_mode_mamba_host_ratio(
+            full_kv_pool,
+            mamba_pool,
+            packed_draft_device_pools=mtp_full_drafts,
+            packed_mamba_draft_pools=params.mtp_draft_mamba_pools,
+        )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
         full_kv_pool=full_kv_pool,
@@ -1701,7 +1792,7 @@ def build_hybrid_mamba_swa_stack(
         host_swa_evict_fn=host_swa_evict_fn,
         device_swa_evict_fn=device_swa_evict_fn,
         swa_attn_allocator=swa_attn_allocator,
-        mtp_full_device_pools=_mtp_full_device_pools(params),
+        mtp_full_device_pools=mtp_full_drafts,
         mtp_swa_device_pools=_mtp_swa_device_pools(params, full_indices=False),
         mtp_swa_full_device_pools=_mtp_swa_device_pools(params, full_indices=True),
         transfer_layer_id_max=transfer_layer_id_max,
@@ -1716,6 +1807,7 @@ def build_hybrid_mamba_swa_stack(
             host_size=mamba_host_size,
             host_evict_fn=host_mamba_evict_fn,
             device_evict_fn=device_mamba_evict_fn,
+            host_to_device_ratio=mamba_h2d_ratio,
         ),
     )
     cache_controller = _build_cache_controller(
@@ -1819,17 +1911,20 @@ def build_unified_host_stack(
         envelope = None
 
     host_sizes = {s.name: 0 if s.holds_state else None for s in sub_pools}
+    host_ratios = {s.name: memory.hicache_ratio for s in sub_pools}
+    state_subs = [s for s in sub_pools if s.holds_state]
+    kv_subs = [s for s in sub_pools if not s.holds_state]
     if memory.hicache_size > 0 and envelope is None:
-        state_subs = [s for s in sub_pools if s.holds_state]
-        kv_subs = [s for s in sub_pools if not s.holds_state]
         if len(state_subs) == 1 and kv_subs:
+            ordered_kv = sorted(kv_subs, key=lambda s: s.name != owner)
             shares = _split_mamba_hicache_size(
                 memory.hicache_size,
-                tuple(storage.view(s.name) for s in kv_subs),
+                tuple(storage.view(s.name) for s in ordered_kv),
                 storage.view(state_subs[0].name),
+                full_kv_drafts=token_drafts.get(ordered_kv[0].name, ()),
             )
             host_sizes = {
-                **dict(zip((s.name for s in kv_subs), shares[:-1])),
+                **dict(zip((s.name for s in ordered_kv), shares[:-1])),
                 state_subs[0].name: shares[-1],
             }
         else:
@@ -1842,6 +1937,14 @@ def build_unified_host_stack(
                     ),
                 )
             )
+    elif memory.hicache_size == 0 and len(state_subs) == 1 and kv_subs:
+        full_sub = next((s for s in kv_subs if s.name == owner), kv_subs[0])
+        host_ratios[state_subs[0].name] = _ratio_mode_mamba_host_ratio(
+            storage.view(full_sub.name),
+            storage.view(state_subs[0].name),
+            packed_draft_device_pools=token_drafts.get(full_sub.name, ()),
+            packed_mamba_draft_pools=params.mtp_draft_mamba_pools,
+        )
     if owner_id_drafts and host_sizes[owner]:
         host_sizes[owner] = _reserve_draft_swa_share(
             host_sizes[owner],
@@ -1854,7 +1957,7 @@ def build_unified_host_stack(
     def build_host(name, drafts):
         layout = storage.host_layout(name)
         options = HostPoolOptions(
-            ratio=memory.hicache_ratio,
+            ratio=host_ratios[name],
             size=memory.hicache_size if host_sizes[name] is None else host_sizes[name],
             page_size=page_size,
             layout=memory.hicache_mem_layout,
