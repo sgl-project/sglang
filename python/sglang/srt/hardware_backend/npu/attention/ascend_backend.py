@@ -2126,7 +2126,7 @@ class AscendAttnBackend(AttentionBackend):
                 getattr(self.token_to_kv_pool, "quant_block_size", None)
                 or DSA_KV_QUANT_BLOCK_SIZE
             )
-        output = kv_quant_sparse_flash_attention_torch_npu(
+        return kv_quant_sparse_flash_attention_torch_npu(
             query=query,
             key=packed_kv,
             value=packed_kv,
@@ -2152,9 +2152,6 @@ class AscendAttnBackend(AttentionBackend):
             tile_size=tile_size,
             rope_head_dim=self.qk_rope_head_dim,
         )
-        if isinstance(output, tuple):
-            output = output[0]
-        return output
 
     def do_cp_attn_fia(
         self,

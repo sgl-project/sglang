@@ -949,7 +949,7 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         with patch(
             "sglang.srt.hardware_backend.npu.attention.ascend_backend."
             "kv_quant_sparse_flash_attention_torch_npu",
-            return_value=(kernel_output, None, None),
+            return_value=kernel_output,
         ) as quant_attn:
             output = backend._forward_fp8_sparse(
                 query,
