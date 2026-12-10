@@ -37,7 +37,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_sm103, is_xpu
 
 if is_xpu():
     # custom_all_reduce_v2 imports tvm_ffi, absent on XPU; isinstance(x, ()) is False.
@@ -497,6 +497,23 @@ def init_dp_gathered_buffer(model_config: ModelConfig):
 
 def is_dp_attention_enabled() -> bool:
     return get_flags().dp.enabled
+
+
+def is_tep_layout() -> bool:
+    """Attention TP over the whole TP group (no attention DP or CP) and MoE EP == TP > 1:
+    every rank holds every row and the block outputs are all-reduced over TP."""
+    parallel = get_parallel()
+    return (
+        parallel.attn_dp_size == 1
+        and parallel.attn_cp_size == 1
+        and parallel.moe_ep_size == parallel.tp_size > 1
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def is_sm103_tep() -> bool:
+    """GB300 in the TEP layout, the gate of the GB300 TEP decode paths."""
+    return is_sm103() and is_tep_layout()
 
 
 def get_dp_tp_group() -> GroupCoordinator:

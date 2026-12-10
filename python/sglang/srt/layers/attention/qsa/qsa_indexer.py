@@ -36,6 +36,7 @@ from sglang.srt.layers.cp.utils import (
     cp_shard_position_ids,
     get_cp_strategy,
 )
+from sglang.srt.layers.dp_attention import is_sm103_tep
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
@@ -128,6 +129,11 @@ _QSA_DRAFT_EXTEND_UNION = envs.SGLANG_ENABLE_QSA_DRAFT_EXTEND_UNION.get()
 _PREFILL_ROW_SEQLENS: list = [None]
 _PREFILL_GROUP_LOCS: list = [None]
 _QSA_SPLIT_TOPK_MAX_ROWS = 64
+
+
+def _qsa_grouped_tp_ok() -> bool:
+    # GB300 TEP: the indexer is replicated and every rank holds every row, as at TP1.
+    return get_parallel().tp_size == 1 or is_sm103_tep()
 
 
 @functools.lru_cache(maxsize=None)
@@ -951,7 +957,7 @@ class QSAIndexer(MultiPlatformOp):
             and not is_batch_invariant_mode_enabled()
         )
         if not (
-            get_parallel().tp_size == 1
+            _qsa_grouped_tp_ok()
             and is_sm100_supported()
             and rows_per_group > 1
             and q.shape[0] % rows_per_group == 0
@@ -1274,7 +1280,7 @@ class QSAIndexer(MultiPlatformOp):
                 indexer_metadata.get_decode_mqa_inputs(self.layer_id)
             )
             rows_per_group = 1
-            if is_target_verify and get_parallel().tp_size == 1:
+            if is_target_verify and _qsa_grouped_tp_ok():
                 width = int(getattr(forward_batch.spec_info, "draft_token_num", 1) or 1)
                 if width > 1 and num_valid_tokens % width == 0:
                     rows_per_group = width
@@ -1282,7 +1288,7 @@ class QSAIndexer(MultiPlatformOp):
             if (
                 _QSA_GROUPED4_DRAFT_EXTEND
                 and is_draft_extend
-                and get_parallel().tp_size == 1
+                and _qsa_grouped_tp_ok()
                 and forward_batch.req_pool_indices.numel() > 0
                 and num_valid_tokens == 4 * forward_batch.req_pool_indices.numel()
             ):
