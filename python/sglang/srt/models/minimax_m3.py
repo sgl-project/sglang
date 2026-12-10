@@ -1674,6 +1674,24 @@ class MiniMaxM3Attention(nn.Module):
             if getattr(hidden_states, "is_norm_mxfp8_output", False):
                 # The input norm already wrote this GEMM's MXFP8 input
                 # (SGLANG_MINIMAX_M3_DEP_NORM_MXFP8).
+                from sglang.srt.models.minimax_common.nvidia import qkv_fused
+
+                if qkv_fused.enabled():
+                    # One GEMM whose epilogue is the rest of the front
+                    # (SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE).
+                    fused = qkv_fused.try_run(
+                        self, hidden_states, positions, forward_batch
+                    )
+                    if fused is not None:
+                        q, idx_q = fused
+                        rows = q.shape[0]
+                        # K, V and index-K are in the cache; nothing reads these.
+                        kv = q.new_empty((rows, self.kv_size), dtype=torch.bfloat16)
+                        idx_k = q.new_empty(
+                            (rows, self.idx_head_dim), dtype=torch.bfloat16
+                        )
+                        inner_state = (q, kv, kv, idx_q, idx_k, None, forward_batch)
+                        return None, forward_batch, inner_state
                 hidden_states = hidden_states.linear_input()
             fused_out = self.fused_qkv_index_proj(hidden_states)
             qkv = fused_out[:, : self._fused_main_size]
@@ -1838,7 +1856,8 @@ class MiniMaxM3Attention(nn.Module):
             extra = _hip.sparse_attn_kwargs(self, forward_batch, q) if _is_hip else {}
             precached = forward_batch.minimax_m3_precached_sparse_layers
             if _is_cuda and precached is not None and self.attn.layer_id in precached:
-                # The merged store kernel already wrote K, V and index-K.
+                # The merged store kernel or the fused QKV epilogue already wrote
+                # K, V and index-K; the tensors here may be placeholders.
                 extra["save_kv_cache"] = False
             idx_o, attn_output = self.attn(
                 q, k, v, forward_batch, idx_q=idx_q, idx_k=idx_k, idx_v=idx_v, **extra

@@ -7,10 +7,15 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import minimax_m3
-from sglang.srt.models.minimax_common.nvidia import norm_mxfp8, qknorm_store
+from sglang.srt.models.minimax_common.nvidia import (
+    norm_mxfp8,
+    qknorm_store,
+    qkv_fused,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -84,15 +89,27 @@ class TestDepNorms(CustomTestCase):
 
 
 class TestFrontSwitches(CustomTestCase):
+    def test_fused_epilogue_mode(self):
+        flag = envs.SGLANG_MINIMAX_M3_QKV_FUSED_EPILOGUE
+        self.assertIsNone(qkv_fused.fused_mode())
+        self.assertFalse(qkv_fused.enabled())
+        for value, want in (("off", None), ("exact", "exact"), ("F32", "f32")):
+            with flag.override(value):
+                self.assertEqual(qkv_fused.fused_mode(), want)
+        with flag.override("bf16"), self.assertRaises(ValueError):
+            qkv_fused.fused_mode()
+
     def test_prefill_batches_keep_the_stock_front(self):
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        x = SimpleNamespace(data=torch.zeros(4, HIDDEN))
+        self.assertIsNone(qkv_fused.try_run(None, x, None, batch))
         self.assertFalse(
             qknorm_store.try_run(None, torch.zeros(4, HIDDEN), None, None, batch, 0, 0)
         )
 
     def test_backend_store_is_skipped_for_layers_stored_by_the_front(self):
-        # The merged store kernel already wrote K, V and index-K: the attention
-        # backend must not store them again over the kernel's cache writes.
+        # The fused QKV epilogue hands placeholders for K, V and index-K: the
+        # attention backend must not store them over the kernel's cache writes.
         seen = {}
 
         def attn(q, k, v, forward_batch, **kwargs):
@@ -123,6 +140,8 @@ class TestFrontSwitches(CustomTestCase):
 
     def test_more_than_128_rows_keep_the_stock_front(self):
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        x = SimpleNamespace(data=torch.zeros(129, HIDDEN))
+        self.assertIsNone(qkv_fused.try_run(None, x, None, batch))
         self.assertFalse(
             qknorm_store.try_run(
                 None, torch.zeros(129, HIDDEN), None, None, batch, 0, 0
