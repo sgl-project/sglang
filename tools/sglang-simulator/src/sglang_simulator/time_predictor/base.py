@@ -1,3 +1,4 @@
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
@@ -18,11 +19,17 @@ class ScheduleRequest:
 @dataclass
 class ScheduleBatch:
     reqs: list[ScheduleRequest] = field(default_factory=list)
+    # A cached or chunked prefill can have exactly one query token.
+    prefill: bool | None = None
+
+    prefill_count: int | None = None
 
     def __repr__(self) -> str:
         return f"batch_size={len(self.reqs)},reqs={[(req.extend_length, req.past_kv_length) for req in self.reqs]}"
 
     def __eq__(self, batch: "ScheduleBatch"):
+        if not isinstance(batch, ScheduleBatch):
+            return NotImplemented
         if self.batch_size != batch.batch_size:
             return False
 
@@ -56,6 +63,10 @@ class ScheduleBatch:
         return not self.is_decode()
 
     def is_decode(self) -> bool:
+        if self.prefill_count is not None:
+            return self.prefill_count == 0
+        if self.prefill is not None:
+            return not self.prefill
         for req in self.reqs:
             if req.extend_length > 1:
                 return False
@@ -63,11 +74,13 @@ class ScheduleBatch:
 
     @property
     def num_ctx_requests(self) -> int:
+        if self.prefill_count is not None:
+            return self.prefill_count
         return self.batch_size if self.is_prefill() else 0
 
     @property
     def num_gen_requests(self) -> int:
-        return self.batch_size if self.is_decode() else 0
+        return self.batch_size - self.num_ctx_requests
 
 
 class InferTimePredictor(ABC):
@@ -87,6 +100,17 @@ class InferTimePredictor(ABC):
     def predict_infer_time(self, batch: ScheduleBatch) -> float:
         # Return the inference time in seconds. Return a negative value if an exception occurs (e.g., out of memory).
         pass
+
+    def predict_step(self, batches: tuple[ScheduleBatch, ...]) -> float:
+        """Predict one forward from local batches in attention-DP rank order."""
+        duration = 0.0
+        for batch in batches:
+            if not batch.is_empty():
+                local = float(self.predict_infer_time(batch))
+                if not math.isfinite(local) or local < 0:
+                    raise ValueError(f"Invalid predicted latency {local} for {batch}")
+                duration = max(duration, local)
+        return duration
 
     def get_metrics(self) -> dict:
         """Return predictor-specific metrics for the current profile interval."""
