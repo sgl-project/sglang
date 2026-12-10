@@ -428,7 +428,11 @@ class TestPLAPrefillContract(CustomTestCase):
                 torch, "split", side_effect=AssertionError("unnecessary split")
             ),
         ):
-            self.assertIs(backend.forward_extend(layer, batch, packed, a, b), output)
+            backend._packed_prefill = backend.kernel_dispatcher.packed_prefill
+            for _ in range(2):
+                self.assertIs(
+                    backend.forward_extend(layer, batch, packed, a, b), output
+                )
             lookup.assert_called_once_with()
         self.assertIs(packed_call.call_args.args[0], convolved)
         self.assertIs(packed_call.call_args.args[1], a)
@@ -437,7 +441,7 @@ class TestPLAPrefillContract(CustomTestCase):
         self.assertIs(packed_call.call_args.kwargs["dt_bias"], bias)
         self.assertIs(packed_call.call_args.kwargs["ssm_states"], pool)
         backend._prefill_gates.assert_not_called()
-        backend.state_layer_cache.assert_called_once_with(layer.layer_id)
+        self.assertEqual(backend.state_layer_cache.call_count, 2)
 
     def test_missing_packed_kernel_skips_shape_checks_on_cuda_and_hip(self):
         class HeadCount(int):
@@ -508,7 +512,7 @@ class TestPLAPrefillContract(CustomTestCase):
                     self.assertIs(
                         backend.forward_extend(layer, batch, qkv, None, None), v
                     )
-                lookup.assert_called_once_with()
+                lookup.assert_not_called()
                 split.assert_called_once()
                 extend.assert_called_once()
                 backend._prefill_gates.assert_called_once_with(layer, None, None)
@@ -531,6 +535,39 @@ class TestPLAPrefillContract(CustomTestCase):
         for value in (None, False):
             dispatcher.extend_kernel = SimpleNamespace(packed_prefill=value)
             self.assertIsNone(dispatcher.packed_prefill)
+
+    def test_prefill_callable_is_bound_after_platform_kernel_installation(self):
+        from sglang.srt.hardware_backend.sail.attention.gdn_backend import (
+            SailGDNAttnBackend,
+        )
+        from sglang.srt.layers.attention.linear.utils import (
+            LinearAttnBackends,
+            LinearAttnKernelBackend,
+        )
+
+        backends = LinearAttnBackends(
+            decode=LinearAttnKernelBackend.TRITON,
+            prefill=LinearAttnKernelBackend.TRITON,
+            verify=LinearAttnKernelBackend.TRITON,
+        )
+        for backend_cls in (GDNAttnBackend, SailGDNAttnBackend):
+            backend = object.__new__(backend_cls)
+            backend._model_runner = SimpleNamespace(
+                model_config=SimpleNamespace(hf_config=SimpleNamespace())
+            )
+            with patch.object(
+                GDNKernelDispatcher,
+                "packed_prefill",
+                new_callable=PropertyMock,
+                return_value=Mock(),
+            ) as lookup:
+                dispatcher = backend._create_kernel_dispatcher(backends)
+                self.assertIs(backend._packed_prefill, lookup.return_value)
+                lookup.assert_called_once_with()
+            if backend_cls is SailGDNAttnBackend:
+                self.assertEqual(
+                    dispatcher.packed_prefill, dispatcher.extend_kernel.packed_prefill
+                )
 
     def test_capture_warmup_uses_independent_scratch_and_bounded_cache(self):
         from sglang.kernels.ops.attention.fla import chunk, index

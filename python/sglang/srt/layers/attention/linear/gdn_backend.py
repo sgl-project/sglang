@@ -651,6 +651,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
     _kernel_dispatcher_cls = GDNKernelDispatcher
+    _packed_prefill = None
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -667,12 +668,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 False,
             )
         )
-        return self._kernel_dispatcher_cls(
+        dispatcher = self._kernel_dispatcher_cls(
             backends.decode,
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
         )
+        # Platform constructors have now installed their final extend kernel.
+        self._packed_prefill = dispatcher.packed_prefill
+        return dispatcher
 
     def __init__(self, model_runner: ModelRunner):
         backends = bound_linear_attn_backends()
@@ -1612,7 +1616,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         packed_prefill_result = None
         if (
             not is_target_verify
-            and (packed_prefill := self.kernel_dispatcher.packed_prefill) is not None
+            and (packed_prefill := self._packed_prefill) is not None
             and layer.num_q_heads == layer.num_k_heads
             and (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128)
         ):

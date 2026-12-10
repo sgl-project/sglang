@@ -187,6 +187,24 @@ class TestQwen4QSAIdle(CustomTestCase):
                     self.assertEqual(output.device, q.device)
                     torch.testing.assert_close(output, torch.zeros_like(output))
 
+    def test_hybrid_mode_entries_do_not_repeat_the_idle_check(self):
+        class Batch:
+            @property
+            def _original_forward_mode(self):
+                raise AssertionError("duplicate idle check")
+
+        backend = object.__new__(QwenSparseAttnBackend)
+        output = torch.ones(3, 6)
+        backend._try_fused_kv_attention = Mock(return_value=output)
+        layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=3)
+        for forward in (backend.forward_extend, backend.forward_decode):
+            self.assertIs(
+                forward(
+                    torch.ones(3, 8), None, None, layer, Batch(), topk_indices=object()
+                ),
+                output,
+            )
+
     def test_live_draft_still_requires_sparse_indices(self):
         backend = object.__new__(QwenSparseAttnBackend)
         layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=3)

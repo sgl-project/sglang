@@ -641,6 +641,24 @@ class TestPLAKDADispatch(CustomTestCase):
             sail_kda.configure_pla()
             self.assertFalse(envs.SGLANG_SAIL_PLA.get())
 
+    def test_sail_scatter_imports_the_current_layout_validator(self):
+        from sglang.kernels.ops.mamba import mamba_state_scatter_sail
+
+        self.assertIs(
+            mamba_state_scatter_sail._require_entry_contiguous,
+            scatter._require_entry_contiguous,
+        )
+        for name in (
+            "fused_mamba_state_scatter_with_mask",
+            "fused_conv_window_scatter_with_mask",
+        ):
+            getattr(mamba_state_scatter_sail, name)(
+                None,
+                None,
+                torch.empty(0, dtype=torch.int32),
+                torch.empty(0, dtype=torch.int32),
+            )
+
     def test_scatter_dispatch_preserves_imported_consumers(self):
         for name in (
             "fused_mamba_state_scatter_with_mask",

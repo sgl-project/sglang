@@ -18,7 +18,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     _prepare_src_rows,
-    _require_entry_contiguous_dst,
+    _require_entry_contiguous,
 )
 
 
@@ -158,7 +158,7 @@ def fused_mamba_state_scatter_with_mask(
     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
     src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
-    _require_entry_contiguous_dst(dst, 2, "fused_mamba_state_scatter_with_mask")
+    _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_with_mask")
     if not src.is_contiguous():
         raise ValueError("src tensor must be contiguous")
 
@@ -312,7 +312,7 @@ def fused_conv_window_scatter_with_mask(
     # `src` is an intentionally non-contiguous (overlapping) view indexed per
     # dim through its real strides, so we do NOT assert src contiguity here
     # (unlike the dense scatter).
-    _require_entry_contiguous_dst(dst, 2, "fused_conv_window_scatter_with_mask")
+    _require_entry_contiguous(dst, 2, "fused_conv_window_scatter_with_mask")
 
     dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
