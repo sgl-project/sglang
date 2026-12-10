@@ -11,7 +11,10 @@ from torch import nn
 
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
-from sglang.srt.speculative.domino_utils import corrector_unary_scores
+from sglang.srt.speculative.domino_utils import (
+    corrector_pool_size,
+    corrector_unary_scores,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft import (
     ForceGreedy,
     resolve_greedy_rows_by_slot,
@@ -216,6 +219,9 @@ class TransformerCorrector(nn.Module):
         self.output_norm = nn.RMSNorm(width, eps)
         self.mlp_act = SiluAndMul()
         self._rollout_plans: dict = {}
+        # corrector_rollout's stacked weights, and whether it serves a rollout shape
+        self._kernel_weight_cache: dict = {}
+        self._kernel_serves_cache: dict = {}
 
     def project_context(self, hidden: torch.Tensor) -> torch.Tensor:
         """Project committed target context to [..., layers, 2 * d_model]."""
@@ -251,7 +257,7 @@ class TransformerCorrector(nn.Module):
         unary_scores: torch.Tensor,
         candidate_ids: Optional[torch.Tensor] = None,
         sampling: Optional[CorrectorSampling] = None,
-        prepared: Optional[dict] = None,
+        prepared: Optional["_OneLaunchInputs"] = None,
         overlap_previous: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Propose [batch, slots] tokens. Slot 1 follows the anchor.
@@ -276,7 +282,7 @@ class TransformerCorrector(nn.Module):
         if (
             candidate_ids is not None
             and prepared is not None
-            and prepared["pool"] == candidate_ids.shape[1]
+            and prepared.pool == candidate_ids.shape[1]
         ):
             return self._launch_one(
                 prepared,
@@ -404,7 +410,7 @@ class TransformerCorrector(nn.Module):
         num_unary_slots: int,
         pool: int,
         sampling: Optional[CorrectorSampling],
-    ) -> Optional[dict]:
+    ) -> Optional["_OneLaunchInputs"]:
         """The inputs of ``corrector_rollout`` that do not depend on the candidate pool
         (the two products over the draft hidden, the contiguous context, the sampling
         state), or None when the kernel does not serve this rollout. A caller that
@@ -439,7 +445,7 @@ class TransformerCorrector(nn.Module):
             temperatures, greedy = sampling.temperatures, sampling.greedy_mask
             greedy = greedy.view(torch.uint8)
             noise = sampling.noise.transpose(0, 1)
-        return dict(
+        return _OneLaunchInputs(
             pool=pool,
             num_slots=num_slots,
             token_table=token_inputs,
@@ -492,7 +498,7 @@ class TransformerCorrector(nn.Module):
 
     def _launch_one(
         self,
-        prepared: dict,
+        prepared: "_OneLaunchInputs",
         *,
         unary_picks: torch.Tensor,
         unary_scores: torch.Tensor,
@@ -507,10 +513,10 @@ class TransformerCorrector(nn.Module):
             corrector_rollout,
         )
 
-        num_slots, embed_proj = prepared["num_slots"], prepared["embed_proj"]
+        num_slots, embed_proj = prepared.num_slots, prepared.embed_proj
         plan = self._rollout_plan(num_slots)
         weights = self._kernel_weights(num_slots)
-        hidden_part = prepared["hidden_part"]
+        hidden_part = prepared.hidden_part
         bs, pool = candidate_ids.shape
         corrected = num_slots - unary_picks.shape[1]
         tokens = torch.empty(
@@ -518,19 +524,19 @@ class TransformerCorrector(nn.Module):
         )
         q = hidden_part.new_empty((bs, corrected, pool))
         corrector_rollout(
-            anchors=prepared["anchors"],
-            hidden_query=prepared["hidden_query"],
+            anchors=prepared.anchors,
+            hidden_query=prepared.hidden_query,
             hidden_part=hidden_part,
-            context_kv=prepared["context_kv"],
-            context_valid=prepared["context_valid"],
+            context_kv=prepared.context_kv,
+            context_valid=prepared.context_valid,
             unary_picks=unary_picks.contiguous(),
             unary_scores=unary_scores.to(plan.wide).contiguous(),
             candidate_ids=candidate_ids.contiguous(),
-            noise=prepared["noise"],
-            temperatures=prepared["temperatures"],
-            greedy=prepared["greedy"],
-            token_table=prepared["token_table"],
-            state_proj=embed_proj[0].weight[:, prepared["hidden_size"] :],
+            noise=prepared.noise,
+            temperatures=prepared.temperatures,
+            greedy=prepared.greedy,
+            token_table=prepared.token_table,
+            state_proj=embed_proj[0].weight[:, prepared.hidden_size :],
             candidate_table=embed_proj[2].weight,
             context_cos=plan.context_cos,
             context_sin=plan.context_sin,
@@ -544,12 +550,12 @@ class TransformerCorrector(nn.Module):
 
     def _kernel_weights(self, num_slots: int) -> "_KernelWeights":
         weight = self.input_token.weight
-        key = ("kernel", num_slots, weight.device, weight.dtype)
-        if key not in self._rollout_plans:
-            self._rollout_plans[key] = _KernelWeights.build(
+        key = (num_slots, weight.device, weight.dtype)
+        if key not in self._kernel_weight_cache:
+            self._kernel_weight_cache[key] = _KernelWeights.build(
                 self, self._rollout_plan(num_slots)
             )
-        return self._rollout_plans[key]
+        return self._kernel_weight_cache[key]
 
 
 _rollout_paths_logged: set = set()
@@ -568,7 +574,31 @@ def _rollout_kernel_serves(
     16-byte vectors (a head dimension that is a multiple of 8), and what
     ``corrector_rollout_fits`` checks: width, emb_dim and hidden_size + width multiples
     of 8, a CTA per head, and the per-CTA layout (the window chunk) in shared memory.
-    The first decision per shape is logged (which rollout serves, and why not the kernel)."""
+    Decided once per corrector and shape, and logged (which rollout serves, and why not
+    the kernel)."""
+    shape = (hidden.device, hidden.dtype, hidden.shape[1], num_unary_slots, pool, emb_dim)
+    served = corrector._kernel_serves_cache.get(shape)
+    if served is None:
+        served = _rollout_kernel_decides(
+            hidden,
+            corrector,
+            num_unary_slots=num_unary_slots,
+            pool=pool,
+            emb_dim=emb_dim,
+        )
+        corrector._kernel_serves_cache[shape] = served
+    return served
+
+
+def _rollout_kernel_decides(
+    hidden: torch.Tensor,
+    corrector: "TransformerCorrector",
+    *,
+    num_unary_slots: int,
+    pool: int,
+    emb_dim: int,
+) -> bool:
+    """``_rollout_kernel_serves``' decision for one shape, logged once."""
     reason = None
     if not hidden.is_cuda or hidden.dtype != torch.bfloat16:
         reason = f"activations {hidden.dtype} on {hidden.device.type}"
@@ -609,6 +639,25 @@ def _rollout_kernel_serves(
         else:
             logger.warning("DFLASH corrector rollout: per-op reference, %s", reason)
     return reason is None
+
+
+class _OneLaunchInputs(msgspec.Struct, frozen=True, kw_only=True):
+    """``corrector_rollout``'s inputs that do not depend on the candidate pool
+    (``TransformerCorrector.one_launch_inputs``)."""
+
+    pool: int
+    num_slots: int
+    hidden_size: int
+    token_table: torch.Tensor  # [vocab, width]
+    embed_proj: nn.Sequential
+    anchors: torch.Tensor  # [batch] int64
+    hidden_query: torch.Tensor  # [batch, slots, width] BF16
+    hidden_part: torch.Tensor  # [batch, slots, emb_dim] FP32
+    context_kv: torch.Tensor  # [batch, window, layers, 2 * width] BF16
+    context_valid: torch.Tensor  # [batch, window] uint8
+    noise: torch.Tensor  # [batch, corrected slots, pool] FP32, any strides
+    temperatures: torch.Tensor  # [batch] FP32
+    greedy: torch.Tensor  # [batch] uint8
 
 
 class _KernelWeights(msgspec.Struct, frozen=True, kw_only=True):
@@ -955,7 +1004,13 @@ class CorrectorDraftSampler:
             req_pool_indices, positions.view(bs, self.block_size)[:, 0]
         )
         prepared, drawn = None, False
-        if self.pool_head is not None:
+        pool = corrector_pool_size(
+            num_corrected_slots=self.block_size - 1 - self.num_unary_slots,
+            candidate_pool_size=self.candidate_pool_size,
+            vocab_size=self.vocab_size,
+        )
+        # Over the whole vocabulary (no pool) the reference rollout runs: nothing to prepare.
+        if self.pool_head is not None and pool > 0:
             # The rollout kernel's inputs that do not depend on the pool, and the block's
             # draws, before the pool head: the rollout then follows the pool head's last
             # kernel directly and overlaps it (corrector_rollout's overlap_previous).
@@ -970,7 +1025,7 @@ class CorrectorDraftSampler:
                 token_inputs=self.token_inputs,
                 embed_proj=self.embed_proj,
                 num_unary_slots=self.num_unary_slots,
-                pool=min(self.candidate_pool_size, self.vocab_size),
+                pool=pool,
                 sampling=sampling,
             )
         scored = self.pool_head(hidden_states) if self.pool_head is not None else None

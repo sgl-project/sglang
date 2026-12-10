@@ -14,6 +14,8 @@ from sglang.srt.speculative.domino_corrector import (
     TransformerCorrector,
     check_corrector_pd_transfer,
 )
+from sglang.srt.speculative import domino_corrector as dc
+from sglang.srt.speculative.domino_utils import corrector_pool_size
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -219,6 +221,38 @@ class TestDominoCorrector(unittest.TestCase):
         drawn = (pool == picks).float().mean(0)
         self.assertGreater(q_rows[0, 0].min().item(), 0.05)
         torch.testing.assert_close(drawn, q_rows[0, 0], atol=0.015, rtol=0)
+
+
+class TestRolloutKernelDispatch(unittest.TestCase):
+    def test_pool_size_is_zero_without_a_pool(self):
+        pool = dict(candidate_pool_size=8, vocab_size=13)
+        self.assertEqual(corrector_pool_size(num_corrected_slots=2, **pool), 8)
+        self.assertEqual(corrector_pool_size(num_corrected_slots=0, **pool), 0)
+        # a pool no smaller than the vocabulary scores over the vocabulary
+        self.assertEqual(
+            corrector_pool_size(
+                num_corrected_slots=2, candidate_pool_size=13, vocab_size=13
+            ),
+            0,
+        )
+        self.assertEqual(
+            corrector_pool_size(
+                num_corrected_slots=2, candidate_pool_size=0, vocab_size=13
+            ),
+            0,
+        )
+
+    def test_serving_decision_is_made_once_per_shape(self):
+        model, _, _, hidden, *_ = _corrector_case()
+        shape = dict(num_unary_slots=1, pool=8, emb_dim=5)
+        with patch.object(
+            dc, "_rollout_kernel_decides", wraps=dc._rollout_kernel_decides
+        ) as decides:
+            for _ in range(3):
+                self.assertFalse(dc._rollout_kernel_serves(hidden, model, **shape))
+            self.assertEqual(decides.call_count, 1)
+            dc._rollout_kernel_serves(hidden, model, **{**shape, "pool": 4})
+            self.assertEqual(decides.call_count, 2)
 
 
 class TestCorrectorContext(unittest.TestCase):
