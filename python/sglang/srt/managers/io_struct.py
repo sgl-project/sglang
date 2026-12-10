@@ -2170,6 +2170,16 @@ class FlushCacheReqOutput(BaseReq, kw_only=True):
     message: str = ""
 
 
+class KVControlReqInput(BaseReq, kw_only=True):
+    request_id: str
+    command: Dict[str, Any]
+
+
+class KVControlReqOutput(BaseReq, kw_only=True):
+    request_id: str
+    result: Dict[str, Any]
+
+
 class CheckpointReqType(Enum):
     # Also reports whether PREPARE would be refused, changing nothing.
     STATE = 1

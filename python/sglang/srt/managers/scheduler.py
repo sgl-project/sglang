@@ -197,6 +197,7 @@ from sglang.srt.managers.io_struct import (
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsSendGroupForRemoteInstanceReqOutput,
     InitWeightsUpdateGroupReqInput,
+    KVControlReqInput,
     ListExternalCorporaReqInput,
     ListExternalCorporaReqOutput,
     LoadLoRAAdapterFromTensorsReqInput,
@@ -238,6 +239,10 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+)
+from sglang.srt.managers.kv_control.service import (
+    create_scheduler_service,
+    scheduler_control_handler,
 )
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
 from sglang.srt.managers.min_free_slots_delayer import (
@@ -561,6 +566,7 @@ class Scheduler(
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    kv_control_service = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -853,6 +859,7 @@ class Scheduler(
 
         self.init_deferred_responses()
 
+        self.maybe_init_kv_control()
         self.init_request_receiver()
 
         self.maybe_init_decode_offload_manager()
@@ -2304,6 +2311,7 @@ class Scheduler(
                     ListExternalCorporaReqInput,
                     self.list_external_corpora,
                 ),
+                (KVControlReqInput, self.handle_kv_control_request),
             ]
         )
 
@@ -2689,6 +2697,8 @@ class Scheduler(
     def process_input_requests(self, recv_reqs: List):
         now = time.monotonic()
         self.session_controller.maybe_reap(now)
+        if self.kv_control_service is not None:
+            self.kv_control_service.progress()
 
         linker = (
             self.tree_cache.linker
@@ -3067,6 +3077,14 @@ class Scheduler(
         )
         self.resolve_forward_inputs = self.uocr_runtime.resolve_forward_inputs
 
+    def maybe_init_kv_control(self):
+        self.kv_control_service = create_scheduler_service(
+            self.tree_cache, waiting_queue=self.waiting_queue
+        )
+
+    def handle_kv_control_request(self, recv_req: KVControlReqInput):
+        return scheduler_control_handler(self.kv_control_service, recv_req)
+
     def init_request_receiver(self) -> None:
         receiver_factory = SchedulerRequestReceiver
         if self.uocr_runtime is not None:
@@ -3089,6 +3107,12 @@ class Scheduler(
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
             mm_input_validator=resolve_mm_input_validator(self.model_config),
+            kv_control=(
+                self.kv_control_service
+                if self.kv_control_service is not None
+                and self.kv_control_service.tp_group is not None
+                else None
+            ),
         )
 
     def init_dp_attn_adapter(self) -> None:
@@ -3697,6 +3721,10 @@ class Scheduler(
         ) and self.tree_cache.supports_prefix_sharing():
             self.kv_event_lora_names.register(req, lora_name)
 
+    def _maybe_namespace_kv_control(self, req: Req) -> None:
+        if self.kv_control_service is not None:
+            self.kv_control_service.namespace_cache_salt(req)
+
     def _maybe_namespace_elastic_radix_cache(self, req: Req) -> None:
         if (
             get_exec().moe.elastic_ep_backend is None
@@ -3930,6 +3958,7 @@ class Scheduler(
         if recv_req.pp_prefetch_ticketed is True:
             self.tree_cache.bind_prefetch_ticket(req.rid)
         self._maybe_namespace_elastic_radix_cache(req)
+        self._maybe_namespace_kv_control(req)
         self._record_kv_event_lora_name(req, recv_req.lora_name)
 
         if mm_input_error is not None:
@@ -4720,6 +4749,7 @@ class Scheduler(
         )
         req.tokenizer = self.tokenizer
         self._maybe_namespace_elastic_radix_cache(req)
+        self._maybe_namespace_kv_control(req)
         self._record_kv_event_lora_name(req, recv_req.lora_name)
 
         if mm_input_error is not None:
@@ -6979,6 +7009,8 @@ class Scheduler(
                 # An offload pins its nodes until its ack commits.
                 linker = self.tree_cache.linker
                 idle &= not linker.prefetches and not linker.pending_offloads
+            if self.kv_control_service is not None:
+                idle &= not self.kv_control_service.has_pending
 
         return idle
 
@@ -7124,6 +7156,8 @@ class Scheduler(
                     },
                 )
             self.tree_cache.reset()
+            if self.kv_control_service is not None:
+                self.kv_control_service.reset_after_cache_flush()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
@@ -7314,6 +7348,8 @@ class Scheduler(
         logger.info(
             f"Weight version changed. {old_version=} {new_version=} {num_recorded=}"
         )
+        if self.kv_control_service is not None:
+            self.kv_control_service.on_weight_version_change(new_version)
 
     def collect_inflight_reqs(self) -> Set[Req]:
         inflight_reqs = {
@@ -7861,11 +7897,15 @@ class Scheduler(
             self.uocr_runtime.release_doc(recv_req.doc_id)
 
     def maybe_sleep_on_idle(self):
-        if self.idle_sleeper is not None:
-            if self.input_blocker is not None and self.input_blocker.has_pending():
-                time.sleep(0 if self.input_blocker.needs_polling() else 0.001)
-                return
+        if self.idle_sleeper is None:
+            return
+        if self.input_blocker is not None and self.input_blocker.has_pending():
+            time.sleep(0 if self.input_blocker.needs_polling() else 0.001)
+            return
+        if self.kv_control_service is None:
             self.idle_sleeper.maybe_sleep()
+            return
+        self.kv_control_service.sleep_on_idle(self.idle_sleeper)
 
     def handle_freeze_gc(self, recv_req: FreezeGCReq):
         """Handle freeze_gc request: freeze scheduler's GC and forward to detokenizer."""

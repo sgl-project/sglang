@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bounded, owner-thread eviction exclusion leases."""
+
+from collections import OrderedDict
+from dataclasses import dataclass
+
+import msgspec
+from sglang.srt.managers.kv_control.contracts import (
+    ClaimState,
+    ControlError,
+    ExecutionUpdate,
+    Status,
+)
+
+
+@dataclass
+class _Lease:
+    state: ClaimState
+    deadline: float | None = None
+
+
+class ProtectionLeases:
+    def __init__(self, *, clock, unpin, max_claims, max_records):
+        self.clock = clock
+        self.unpin = unpin
+        self.max_claims = max_claims
+        self.max_records = max_records
+        self.retired: OrderedDict[tuple[str, str], _Lease] = OrderedDict()
+        self.active: dict[tuple[str, str], _Lease] = {}
+        self.next_deadline: float | None = None
+
+    def _schedule(self):
+        self.next_deadline = min(
+            (lease.deadline for lease in self.active.values()), default=None
+        )
+
+    def _retire(self, key, state):
+        lease = self.active.pop(key, None)
+        if lease is not None:
+            self.unpin(key)
+        else:
+            lease = self.retired[key]
+        lease.deadline = None
+        lease.state = msgspec.structs.replace(
+            lease.state,
+            state=state,
+            actual_scope=(),
+            effective_protection=None,
+            tombstone=True,
+        )
+
+        self._remember(key, lease)
+
+    def _remember(self, key, lease):
+        self.retired[key] = lease
+        self.retired.move_to_end(key)
+        if len(self.retired) > self.max_records:
+            self.retired.popitem(last=False)
+
+    def progress(self):
+        deadline = self.next_deadline
+        if deadline is None:
+            return
+        now = self.clock()
+        if now < deadline:
+            return
+        for key, lease in tuple(self.active.items()):
+            if lease.deadline <= now:
+                self._retire(key, "expired")
+        self._schedule()
+
+    def invalidate(self):
+        for key in tuple(self.active):
+            self._retire(key, "invalidated")
+        self._schedule()
+
+    def get(self, *, caller_id, claim_id):
+        lease = self.active.get((caller_id, claim_id)) or self.retired.get(
+            (caller_id, claim_id)
+        )
+        if lease is None:
+            raise ControlError("missing", "Unknown PIN claim")
+        return msgspec.structs.replace(
+            lease.state,
+            remaining_ttl=max(0, lease.deadline - self.clock())
+            if lease.deadline is not None
+            else None,
+        )
+
+    def apply(self, ref, payload, prepare, pin):
+        context = ref.context
+        key = context.caller_id, payload.claim_id
+        old = self.active.get(key) or self.retired.get(key)
+        if old is not None and old.state.revision >= payload.revision:
+            raise ControlError("stale_revision", "PIN revision must increase")
+        if payload.mode == "acquire":
+            if old is not None:
+                raise ControlError(
+                    "claim_conflict", "Use a fresh claim ID to acquire a PIN"
+                )
+            if len(self.active) >= self.max_claims:
+                raise ControlError("capacity", "Active PIN limit reached")
+            anchor, outcome = prepare()
+            pin(key, anchor)
+            lease = _Lease(
+                ClaimState(
+                    caller_id=key[0],
+                    claim_id=key[1],
+                    task_incarnation=key[0],
+                    revision=payload.revision,
+                    state="active",
+                    owner_epoch=context.engine_epoch,
+                    effective_protection="eviction_exclusion",
+                    actual_scope=(outcome,),
+                    location=msgspec.structs.replace(
+                        payload.location, engine_id=context.engine_id
+                    ),
+                ),
+                self.clock() + payload.ttl_seconds,
+            )
+            self.active[key] = lease
+        elif payload.mode == "renew":
+            if key not in self.active:
+                raise ControlError("missing", "PIN claim is no longer active")
+            old.deadline = self.clock() + payload.ttl_seconds
+            old.state = msgspec.structs.replace(old.state, revision=payload.revision)
+        else:
+            if old is None:
+                self._remember(
+                    key,
+                    _Lease(
+                        ClaimState(
+                            caller_id=key[0],
+                            claim_id=key[1],
+                            task_incarnation=key[0],
+                            revision=payload.revision,
+                            state="released",
+                            owner_epoch=context.engine_epoch,
+                            tombstone=True,
+                        )
+                    ),
+                )
+            else:
+                self._retire(key, "released")
+                old.state = msgspec.structs.replace(
+                    old.state, revision=payload.revision
+                )
+        self._schedule()
+        claim = self.get(caller_id=key[0], claim_id=key[1])
+        return ExecutionUpdate(
+            status=Status.COMPLETED,
+            quiescent=True,
+            completed_steps=("protection_active",) if claim.state == "active" else (),
+            target_outcomes=claim.actual_scope,
+        ), claim
