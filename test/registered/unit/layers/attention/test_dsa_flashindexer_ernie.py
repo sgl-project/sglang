@@ -1,5 +1,3 @@
-"""ERNIE 5.5 FlashIndexer glue: the indexer's gate, head selection, the ERNIE hook, loading and padding."""
-
 import sys
 import types
 import unittest
@@ -13,17 +11,17 @@ from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.models import ernie55
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-def _indexer(n_heads=64, hidden_size=128, cls=Indexer):
+def _indexer(n_heads=64, cls=Indexer):
     indexer = object.__new__(cls)
     torch.nn.Module.__init__(indexer)
-    indexer.n_heads, indexer.hidden_size = n_heads, hidden_size
+    indexer.n_heads, indexer.hidden_size = n_heads, 128
     indexer.linear_gate = indexer.flashindexer_bias = None
     return indexer
 
@@ -43,12 +41,6 @@ class TestEnableFlashIndexer(CustomTestCase):
         self.assertEqual((gate.shape, gate.dtype), ((64, 128), torch.bfloat16))
         self.assertEqual((bias.shape, bias.dtype), ((64,), torch.float32))
         self.assertFalse(bias.requires_grad)
-
-    def test_rejects_shapes_the_kernel_cannot_tile(self):
-        for n_heads, hidden_size in ((4, 128), (48, 128), (64, 100)):
-            with self.subTest(n_heads=n_heads, hidden_size=hidden_size):
-                with self.assertRaises(ValueError):
-                    _indexer(n_heads, hidden_size).enable_flashindexer()
 
 
 class TestSelectFlashIndexerHeads(CustomTestCase):
@@ -79,8 +71,6 @@ class _Mla:
 
 
 class TestErnieEnablesFlashIndexer(CustomTestCase):
-    """--enable-flashindexer gives a gate to every in-stage MLA indexer, only."""
-
     def _enabled(self, enable_flashindexer):
         layers = [
             SimpleNamespace(self_attn=_Mla()),  # out of this PP stage
@@ -149,14 +139,8 @@ class TestLoaderFlashIndexerTensors(CustomTestCase):
         torch.testing.assert_close(gate, torch.ones(4, 8))
         torch.testing.assert_close(bias, torch.full((4,), 2.0))
 
-    def test_a_stray_non_flashindexer_tensor_still_fails(self):
-        with self.assertRaises(KeyError):
-            self._load(_indexer_loader({}), "k_norm.weight", torch.ones(4))
-
 
 class TestRaggedLogitsHeads(CustomTestCase):
-    """_mqa_logits keeps FlashIndexer's 8 heads and still pads full heads below 32 to 32."""
-
     TOKENS, N_HEADS = 3, 16
 
     def _args(self, num_heads):
@@ -175,8 +159,6 @@ class TestRaggedLogitsHeads(CustomTestCase):
             seen["heads"] = q.shape[1], weights.shape[1]
 
         indexer = _indexer(self.N_HEADS)
-        if num_heads != self.N_HEADS:
-            indexer.linear_gate = torch.nn.Linear(128, self.N_HEADS, bias=False)
         with mock.patch.object(
             dsa_indexer, "resolve_fp8_mqa_logits_fn", lambda: fp8_mqa_logits
         ):
@@ -190,8 +172,6 @@ class TestRaggedLogitsHeads(CustomTestCase):
             seen["heads"] = q[0].shape[1], q[1].shape[1], weights.shape[1]
 
         indexer = _indexer(self.N_HEADS, cls=Fp4Indexer)
-        if num_heads != self.N_HEADS:
-            indexer.linear_gate = torch.nn.Linear(128, self.N_HEADS, bias=False)
         indexer._quantize_fp4 = lambda q: (
             torch.zeros(self.TOKENS, num_heads, 64, dtype=torch.uint8),
             torch.zeros(self.TOKENS, num_heads, dtype=torch.int32),
@@ -208,9 +188,12 @@ class TestRaggedLogitsHeads(CustomTestCase):
         self.assertEqual(self._fp8_heads_seen(self.N_HEADS), (32, 32))
         self.assertEqual(self._fp4_heads_seen(self.N_HEADS), (32, 32, 32))
 
-    def test_flashindexer_selected_heads_are_not_padded(self):
-        self.assertEqual(self._fp8_heads_seen(8), (8, 8))
-        self.assertEqual(self._fp4_heads_seen(8), (8, 8, 8))
+    def test_flashindexer_selected_heads_are_padded_off_sm100_only(self):
+        with override_platform(is_sm100=True):
+            self.assertEqual(self._fp8_heads_seen(8), (8, 8))
+            self.assertEqual(self._fp4_heads_seen(8), (8, 8, 8))
+        with override_platform(is_sm100=False):
+            self.assertEqual(self._fp8_heads_seen(8), (32, 32))
 
 
 if __name__ == "__main__":

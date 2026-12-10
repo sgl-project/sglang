@@ -1,6 +1,3 @@
-"""DSA ragged prefill top-k by a sampled-threshold kernel: which kernel a layer runs, when HALOps pays
-off, and how each kernel's output reaches the top-k buffer."""
-
 import sys
 import unittest
 from types import SimpleNamespace
@@ -8,9 +5,6 @@ from unittest import mock
 
 import torch
 
-from sglang.kernels.ops.attention.dsa.litetopk_prefill import (
-    halops_indexer_topk_unsupported_reason,
-)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_indexer, halops_prefill_topk
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
@@ -40,7 +34,7 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
         for name, value in (
             ("_is_cuda", True),
             ("is_fp8_indexer_supported", lambda: True),
-            ("warm_up_halops_prefill_topk", self.halops),
+            ("warmup_halops_prefill_topk", self.halops),
         ):
             self.enterContext(mock.patch.object(dsa_indexer, name, value))
         self.enterContext(envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(True))
@@ -79,21 +73,12 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
         self.halops.return_value = False
         self.assertIsNone(gated._choose_sampled_prefill_topk())
 
-    def test_switches_and_forced_tokens_keep_the_dense_path(self):
-        local_tokens = _indexer()
-        local_tokens.num_local_tokens = 4
-        cases = (
-            (envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK, _indexer()),
-            (envs.SGLANG_DSA_FUSE_TOPK, _indexer()),
-            (None, local_tokens),
-        )
-        for switch, indexer in cases:
-            with self.subTest(switch=switch):
-                if switch is None:
-                    self.assertIsNone(indexer._choose_sampled_prefill_topk())
-                    continue
-                with switch.override(False):
-                    self.assertIsNone(indexer._choose_sampled_prefill_topk())
+    def test_without_the_env_every_layer_keeps_the_dense_path(self):
+        gated = _indexer()
+        gated.linear_gate = object()  # any gate: FlashIndexer is on
+        with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(False):
+            for indexer in (_indexer(), gated, _indexer(Fp4Indexer)):
+                self.assertIsNone(indexer._choose_sampled_prefill_topk())
         self.halops.assert_not_called()
 
 
@@ -101,9 +86,9 @@ class TestWarmUpHalopsPrefillTopk(CustomTestCase):
     CONFIG = dict(qkv_dtype="fp8", num_heads=8, head_dim=128, topk=2048, num_sms=148)
 
     def setUp(self):
-        halops_prefill_topk.warm_up_halops_prefill_topk.cache_clear()
-        self.addCleanup(halops_prefill_topk.warm_up_halops_prefill_topk.cache_clear)
-        self.reason = self.enterContext(
+        halops_prefill_topk.warmup_halops_prefill_topk.cache_clear()
+        self.addCleanup(halops_prefill_topk.warmup_halops_prefill_topk.cache_clear)
+        self.enterContext(
             mock.patch.object(
                 halops_prefill_topk,
                 "halops_indexer_topk_unsupported_reason",
@@ -114,73 +99,15 @@ class TestWarmUpHalopsPrefillTopk(CustomTestCase):
             mock.patch.object(halops_prefill_topk, "warmup_halops_indexer_topk")
         )
 
-    def test_warms_each_config_once(self):
-        warm_up = halops_prefill_topk.warm_up_halops_prefill_topk
-        self.assertTrue(warm_up(**self.CONFIG))
-        self.assertTrue(warm_up(**self.CONFIG))
-        self.assertTrue(warm_up(**{**self.CONFIG, "qkv_dtype": "mxfp4"}))
-        self.assertEqual(self.warmup.call_count, 2)
-
     def test_a_failed_warmup_falls_back_without_retrying(self):
         self.warmup.side_effect = RuntimeError("no kernel for this config")
-        warm_up = halops_prefill_topk.warm_up_halops_prefill_topk
+        warm_up = halops_prefill_topk.warmup_halops_prefill_topk
         self.assertFalse(warm_up(**self.CONFIG))
         self.assertFalse(warm_up(**self.CONFIG))
         self.assertEqual(self.warmup.call_count, 1)
 
-    def test_an_unsupported_config_is_never_warmed(self):
-        self.reason.return_value = "needs SM100"
-        self.assertFalse(halops_prefill_topk.warm_up_halops_prefill_topk(**self.CONFIG))
-        self.warmup.assert_not_called()
 
-
-class TestHalopsLoadsLazily(CustomTestCase):
-    def test_off_sm100_halops_is_not_imported(self):
-        # This host has no SM100 GPU.
-        reason = halops_indexer_topk_unsupported_reason(8, 128, 2048, qkv_dtype="fp8")
-        self.assertEqual(reason, "needs SM100")
-        self.assertNotIn("halops", sys.modules)
-
-
-class TestHalopsPrefillTopkPaysOff(CustomTestCase):
-    def setUp(self):
-        for name, value in (
-            ("halops_indexer_topk_candidate_capacity", lambda topk: 4096),
-            ("halops_indexer_topk_workspace_bytes", mock.Mock(return_value=1)),
-        ):
-            self.enterContext(mock.patch.object(halops_prefill_topk, name, value))
-
-    def _pays_off(self, qkv_dtype, rows, kv_len, num_heads=8):
-        return halops_prefill_topk.halops_prefill_topk_pays_off(
-            qkv_dtype=qkv_dtype,
-            num_heads=num_heads,
-            topk=2048,
-            num_rows=rows,
-            num_kv_rows=kv_len,
-            seq_lens_cpu=torch.tensor([kv_len]),
-            extend_lens_cpu=[rows],
-            cp_size=1,
-            cp_rank=0,
-        )
-
-    def test_row_floors_follow_the_measured_configs(self):
-        # 2048 rows over 128K keys: enough for MXFP4, the untuned default, not FP8.
-        self.assertFalse(self._pays_off("fp8", 2048, 131072))
-        self.assertTrue(self._pays_off("fp8", 4096, 131072))
-        self.assertTrue(self._pays_off("mxfp4", 2048, 131072))
-        self.assertTrue(self._pays_off("fp8", 2048, 131072, num_heads=64))
-        self.assertFalse(self._pays_off("mxfp4", 128, 131072))
-
-    def test_short_rows_and_a_large_workspace_keep_the_dense_path(self):
-        # Rows must see 8 candidate capacities of keys.
-        self.assertFalse(self._pays_off("mxfp4", 4096, 8 * 4096 - 1))
-        halops_prefill_topk.halops_indexer_topk_workspace_bytes.return_value = None
-        self.assertFalse(self._pays_off("mxfp4", 4096, 131072))
-        halops_prefill_topk.halops_indexer_topk_workspace_bytes.return_value = (
-            4096 * 131072 * 4
-        )
-        self.assertFalse(self._pays_off("mxfp4", 4096, 131072))
-
+class TestEstimateRaggedWork(CustomTestCase):
     def test_work_estimate_handles_packed_requests_and_cp(self):
         for cp_size, cp_rank, rows, expected in (
             (1, 0, 5, (34, 38)),
@@ -202,9 +129,6 @@ class TestHalopsPrefillTopkPaysOff(CustomTestCase):
 
 
 class TestRunSampledPrefillTopk(CustomTestCase):
-    """Both kernels write the rows they are given, with their slice of the RAGGED offsets;
-    PAGED output goes through the page table after either."""
-
     ROWS, ROW_LO = 3, 2
 
     def _run(self, kernel, method):

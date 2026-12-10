@@ -1,12 +1,12 @@
 """Prefill DSA indexer top-k on the optional HALOps wheel: MQA logits and a sampled-threshold top-k in one kernel.
 
-Serves SM100 with ``halops`` 0.2.0 installed, FP8 or MXFP4 index K, 8, 16, 32 or 64 heads, head_dim 128 and
-top-k 128 through 2048 (:func:`halops_indexer_topk_unsupported_reason` names what a config misses), so it
-covers FlashIndexer's 8 heads and MXFP4 keys, which the in-repo kernels of this package do not. Output as
-:func:`fp8_indexer_topk`: ``out[r]`` holds ``j - ks[r] + out_offsets[r]`` for the ``topk`` highest-scoring keys
-``j`` in ``[ks[r], ke[r])``, ``-1`` past ``min(topk, ke[r] - ks[r])``. ``ke`` must not decrease over the rows of a
-request (HALOps' ``ordered_bounds``), as causal prefill gives. Scores accumulate in the dtype of the head
-weights (fp32, or bf16). HALOps is imported on first use, never at module import.
+Serves SM100 with ``halops`` 0.2.0 installed (:func:`halops_indexer_topk_unsupported_reason` names what a
+config misses), including FlashIndexer's 8 heads and MXFP4 keys, which the in-repo kernels of this package do
+not. Output as :func:`fp8_indexer_topk`: ``out[r]`` holds ``j - ks[r] + out_offsets[r]`` for the ``topk``
+highest-scoring keys ``j`` in ``[ks[r], ke[r])``, ``-1`` past ``min(topk, ke[r] - ks[r])``. ``ke`` must not
+decrease over the rows of a request (HALOps' ``ordered_bounds``), as causal prefill gives. Head weights are
+fp32 and scores accumulate in fp32, the variant warmup compiles. HALOps is imported on first use, never at
+module import.
 """
 
 from __future__ import annotations
@@ -99,7 +99,17 @@ def halops_fp8_indexer_topk(
     ``[rows, heads]``, ``kv_fp8`` ``[keys, 128]`` e4m3, ``kv_scale`` ``[keys]`` fp32; the
     persistent grid spans ``num_sms`` SMs."""
     return _halops_indexer_topk(
-        q_fp8, None, weights, kv_fp8, kv_scale, ks, ke, topk, num_sms, out_offsets, out
+        q=q_fp8,
+        q_sf=None,
+        weights=weights,
+        kv=kv_fp8,
+        kv_scale=kv_scale,
+        ks=ks,
+        ke=ke,
+        topk=topk,
+        num_sms=num_sms,
+        out_offsets=out_offsets,
+        out=out,
     )
 
 
@@ -122,12 +132,22 @@ def halops_fp4_indexer_topk(
     ``[keys]`` int32 (four exponents per 128 values), ``weights`` ``[rows, heads]``; the
     persistent grid spans ``num_sms`` SMs."""
     return _halops_indexer_topk(
-        q_fp4, q_sf, weights, kv_fp4, kv_sf, ks, ke, topk, num_sms, out_offsets, out
+        q=q_fp4,
+        q_sf=q_sf,
+        weights=weights,
+        kv=kv_fp4,
+        kv_scale=kv_sf,
+        ks=ks,
+        ke=ke,
+        topk=topk,
+        num_sms=num_sms,
+        out_offsets=out_offsets,
+        out=out,
     )
 
 
 def _halops_indexer_topk(
-    q, q_sf, weights, kv, kv_scale, ks, ke, topk, num_sms, out_offsets, out
+    *, q, q_sf, weights, kv, kv_scale, ks, ke, topk, num_sms, out_offsets, out
 ) -> torch.Tensor:
     if out is None:
         out = torch.empty((ks.shape[0], topk), dtype=torch.int32, device=ks.device)
@@ -143,7 +163,7 @@ def _halops_indexer_topk(
         ke,
         out_offsets,
         topk,
-        scores_bf16=weights.dtype == torch.bfloat16,
+        scores_bf16=False,
         num_sms=num_sms,
         ordered_bounds=True,
         topk_indices=out,

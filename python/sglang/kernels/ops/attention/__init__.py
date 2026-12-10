@@ -708,8 +708,8 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
-# DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The
-# HALOps wheel also takes 8 or 16 heads, top-k 128 through 2048 and MXFP4 with fp32 weights.
+# DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
+# HALOps wheel serves the same ops for shapes the in-repo kernels do not take, with fp32 head weights.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
     for _backend, _target in (
         (KernelBackend.JIT, f"indexer_topk:{_fn}"),

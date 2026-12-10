@@ -28,7 +28,7 @@ _DEFAULT_FLOORS = (512, 1 << 25, 0)
 
 
 @functools.cache
-def warm_up_halops_prefill_topk(
+def warmup_halops_prefill_topk(
     *, qkv_dtype: str, num_heads: int, head_dim: int, topk: int, num_sms: int
 ) -> bool:
     """Warm HALOps up for one config, once per process; False when it cannot serve the config."""
@@ -66,7 +66,6 @@ def halops_prefill_topk_pays_off(
     cp_size: int,
     cp_rank: int,
 ) -> bool:
-    """Whether HALOps beats dense logits + top-k on these ``num_rows`` rows over ``num_kv_rows`` keys."""
     work = _estimate_ragged_work(
         seq_lens_cpu, extend_lens_cpu, num_rows, cp_size=cp_size, cp_rank=cp_rank
     )
@@ -76,7 +75,6 @@ def halops_prefill_topk_pays_off(
     min_rows, min_scores, min_kv_per_row = _MEASURED_FLOORS.get(
         (qkv_dtype, num_heads, topk), _DEFAULT_FLOORS
     )
-    # Every config also wants at least 8 candidate capacities of keys per row.
     min_kv_per_row = max(
         min_kv_per_row, 8 * halops_indexer_topk_candidate_capacity(topk)
     )

@@ -56,7 +56,7 @@ from sglang.srt.layers.attention.dsa.dsa_prefill_cuda_graph import (
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.halops_prefill_topk import (
     halops_prefill_topk_pays_off,
-    warm_up_halops_prefill_topk,
+    warmup_halops_prefill_topk,
 )
 from sglang.srt.layers.attention.dsa.paged_mqa_logits_backend import (
     DSAPagedMQALogitsBackend,
@@ -128,9 +128,9 @@ class SampledPrefillTopk(Enum):
     """The sampled-threshold kernel an indexer layer runs for its ragged prefill top-k instead of
     dense logits + top-k (SGLANG_OPT_USE_PREFILL_LITE_TOPK)."""
 
-    # kernels/ops/attention/dsa/litetopk_prefill: FP8 index K, 32 or 64 heads, top-k 512/1024/2048.
+    # The in-repo kernels of kernels/ops/attention/dsa/litetopk_prefill.
     LITE_TOPK = "lite_topk"
-    # The optional HALOps wheel, for the configs LiteTopK does not take (FlashIndexer's 8 heads, MXFP4).
+    # The optional HALOps wheel, for the configs LiteTopK does not take.
     HALOPS = "halops"
 
 
@@ -675,8 +675,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             _FUSED_FP8_WRITER_LOGGED = True
 
     def _choose_sampled_prefill_topk(self) -> Optional[SampledPrefillTopk]:
-        """The sampled-threshold kernel for this layer's prefill top-k, or None to keep dense
-        logits + top-k: LiteTopK where it serves, else HALOps where it serves."""
+        """The sampled-threshold kernel for this layer's ragged prefill top-k; None keeps dense logits + top-k."""
         if not (
             envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
             and envs.SGLANG_DSA_FUSE_TOPK.get()
@@ -694,7 +693,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and self.index_topk in (512, 1024, 2048)
         ):
             return SampledPrefillTopk.LITE_TOPK
-        if _is_cuda and warm_up_halops_prefill_topk(
+        if _is_cuda and warmup_halops_prefill_topk(
             qkv_dtype=self._INDEX_K_DTYPE,
             num_heads=num_heads,
             head_dim=self.head_dim,
@@ -1484,13 +1483,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return pool.get_broadcastable_index_k_with_scale_buffer(layer_id)
         return pool.get_index_k_with_scale_buffer(layer_id=layer_id)
 
-    def _pad_heads_for_deep_gemm(self, q_fp8, weights):
+    @staticmethod
+    def _pad_heads_for_deep_gemm(q_fp8, weights):
         """Pad q and weights to 32 heads when num_heads < 32,
         so that block_q = 128/num_heads doesn't exceed seq_len_alignment(4).
-        FlashIndexer's selected heads stay unpadded, taken as a head count
-        DeepGEMM's MQA logits run natively."""
+        SM100 runs FlashIndexer's 8 selected heads natively, so they stay unpadded."""
         num_heads = q_fp8.shape[1]
-        if num_heads >= 32 or self.linear_gate is not None:
+        if num_heads >= 32 or (
+            num_heads == FLASHINDEXER_TOPK_HEADS and get_platform().is_sm100
+        ):
             return q_fp8, weights, num_heads
         target_heads = 32
         q_fp8 = torch.nn.functional.pad(q_fp8, (0, 0, 0, target_heads - num_heads))

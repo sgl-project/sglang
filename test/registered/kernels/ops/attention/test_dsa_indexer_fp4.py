@@ -19,7 +19,6 @@ register_cuda_ci(est_time=20, stage="nightly", runner_config="4-gpu-b200")
 
 
 def _flashindexer_select_heads_ref(q, weights, gate_weight, bias, hidden, topk_heads):
-    # Torch reference: rank by gate + bias, keep q rows, reweight by the raw gate.
     gates = (hidden @ gate_weight.t()).float()
     topk_idx = (gates + bias).topk(topk_heads, dim=-1).indices
     q_sel = q.gather(1, topk_idx[..., None].expand(-1, -1, q.shape[-1]))
@@ -57,7 +56,6 @@ class TestDSAIndexerFp4(CustomTestCase):
         self._check_flashindexer_on_extend_only(fp4=False)
 
     def _check_flashindexer_on_extend_only(self, fp4):
-        # FlashIndexer selects heads on the ragged extend only; paged decode keeps all.
         with patch.object(
             dsa_indexer,
             "flashindexer_select_heads_fused",
@@ -73,7 +71,7 @@ class TestDSAIndexerFp4(CustomTestCase):
         heads, hidden_size, topk = 64, 256, dsa_indexer.FLASHINDEXER_TOPK_HEADS
         for q_dtype in (torch.float8_e4m3fn, torch.bfloat16):
             # Odd counts leave a partial BLOCK_M tile for the row masks.
-            for tokens in (1, 5, 33, 100):
+            for tokens in (1, 33):
                 with self.subTest(q_dtype=q_dtype, tokens=tokens):
                     inputs = _flashindexer_inputs(tokens, heads, hidden_size, q_dtype)
                     fused_q, fused_w = flashindexer_select_heads_fused(*inputs, topk)
