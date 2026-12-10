@@ -56,7 +56,7 @@ def projection(*args, quant_config=None, params_dtype=torch.bfloat16, **kwargs):
     return nn.Linear(2, 2, dtype=params_dtype)
 
 
-def build_model(quant_config):
+def build_model(quant_config, *, kv_cache_dtype: str = "fp8_e4m3"):
     config = SimpleNamespace(
         hidden_size=128,
         intermediate_size=128,
@@ -85,6 +85,13 @@ def build_model(quant_config):
                 gpt_oss,
                 "get_parallel",
                 return_value=SimpleNamespace(attn_tp_size=1, tp_size=1),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                gpt_oss,
+                "get_model",
+                return_value=SimpleNamespace(kv_cache_dtype=kv_cache_dtype),
             )
         )
         stack.enter_context(
@@ -244,6 +251,63 @@ class TestGptOssKVCacheScales(CustomTestCase):
             self.assertEqual(
                 (attn.k_scale_float, attn.v_scale_float), (expected, expected)
             )
+
+    def test_auto_kv_cache_dtype_enables_scales_only_for_fp8_declared_checkpoints(self):
+        for quant_name, quant_config in quant_configs().items():
+            with self.subTest(quant=quant_name):
+                model = build_model(quant_config, kv_cache_dtype="auto")
+                model.load_weights(
+                    iter(
+                        [
+                            ("model.layers.0.self_attn.k_scale", torch.tensor(0.5)),
+                            ("model.layers.0.self_attn.v_scale", torch.tensor(0.125)),
+                        ]
+                    )
+                )
+                attn = model.model.layers[0].self_attn.attn
+                if quant_name in ("compressed-tensors", "modelopt"):
+                    self.assertIsNotNone(attn.quant_method)
+                    attn.quant_method.process_weights_after_loading(attn)
+                    self.assertEqual(
+                        (attn.k_scale_float, attn.v_scale_float), (0.5, 0.125)
+                    )
+                else:
+                    # MXFP4 does not declare FP8 KV under auto, so storage is BF16.
+                    self.assertIsNone(attn.quant_method)
+                    self.assertIsNone(attn.k_scale)
+                    self.assertIsNone(attn.v_scale)
+
+    def test_bf16_kv_cache_dtype_keeps_scales_unset(self):
+        for kv_cache_dtype in ("bf16", "bfloat16"):
+            for quant_name, quant_config in quant_configs().items():
+                with self.subTest(kv_cache_dtype=kv_cache_dtype, quant=quant_name):
+                    model = build_model(quant_config, kv_cache_dtype=kv_cache_dtype)
+                    model.load_weights(
+                        iter(
+                            [
+                                ("model.layers.0.self_attn.k_scale", torch.tensor(0.5)),
+                                (
+                                    "model.layers.0.self_attn.v_scale",
+                                    torch.tensor(0.125),
+                                ),
+                                (
+                                    "model.layers.1.self_attn.k_proj.k_scale",
+                                    torch.tensor(0.25),
+                                ),
+                                (
+                                    "model.layers.1.self_attn.v_proj.v_scale",
+                                    torch.tensor(0.0625),
+                                ),
+                            ]
+                        )
+                    )
+                    for layer in model.model.layers:
+                        attn = layer.self_attn.attn
+                        self.assertIsNone(attn.quant_method)
+                        self.assertIsNone(attn.k_scale)
+                        self.assertIsNone(attn.v_scale)
+                        self.assertIsNone(attn.k_scale_float)
+                        self.assertIsNone(attn.v_scale_float)
 
     def test_unquantized_attention_is_unchanged(self):
         model = build_model(None)
