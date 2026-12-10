@@ -1270,12 +1270,6 @@ class ModelRunner:
         ElasticEPStateManager.instance().reset()
 
     def get_or_create_fused_sparse_kv_manager(self, sparse_topk: int):
-        if not (
-            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
-            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
-        ):
-            return None
-
         if self.fused_sparse_kv_manager is None:
             pool = self.token_to_kv_pool
             if pool.sparse_kv_budget_plan.uses_fp8_kv:
