@@ -8,9 +8,11 @@ SENSENOVA_U1_REQUEST_EXTRA_KEY = "sensenova_u1"
 
 SENSENOVA_U1_MODEL_IDS = {
     "sensenova/sensenova-u1.5-8b-mot",
+    "sensenova/sensenova-u1.6-8b-mot",
 }
 SENSENOVA_U1_ADAPTER_ONLY_MODEL_IDS = {
     "sensenova/sensenova-u1.5-8b-mot-loras",
+    "sensenova/sensenova-u1.6-8b-mot-loras",
 }
 
 SENSENOVA_U1_CFG_NORM_CHOICES = (
