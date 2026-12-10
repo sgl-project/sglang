@@ -28,7 +28,7 @@ def _device_module_stub():
     )
 
 
-def _make_backend(runner=None):
+def _make_backend(runner=None, *, attn_dp_enabled=False):
     # The backend holds its runner from construction (no bind hook): pass
     # a white-box runner to exercise a specific replay() branch.
     if runner is None:
@@ -37,7 +37,8 @@ def _make_backend(runner=None):
         )
     with (
         get_parallel().override(
-            tp_group=SimpleNamespace(world_size=1, barrier=mock.Mock())
+            tp_group=SimpleNamespace(world_size=1, barrier=mock.Mock()),
+            attn_dp_enabled=attn_dp_enabled,
         ),
         mock.patch.object(mod.TorchMemorySaverAdapter, "create", return_value=None),
     ):
@@ -126,26 +127,32 @@ class TestNPUCudaGraphBackend(CustomTestCase):
         self.assertIs(backend._rebind_fence, second_done)
         self.assertEqual(output, "second")
 
-    def test_rebind_keeps_host_fence_when_update_stream_is_unavailable(self):
-        backend, _ = _make_backend()
-        self.addCleanup(backend.cleanup)
-        shape = ShapeKey(size=1)
-        graph = mock.Mock(spec=["update", "replay"])
-        backend._graphs[shape] = graph
-        backend._outputs[shape] = "output"
-        previous = mock.Mock()
-        backend._rebind_fence = previous
+    def test_rebind_keeps_host_fence_for_dp_attention_or_missing_update_stream(self):
+        for dp_attention, graph in (
+            (True, mock.Mock()),
+            (False, mock.Mock(spec=["update", "replay"])),
+        ):
+            with self.subTest(dp_attention=dp_attention):
+                backend, _ = _make_backend(attn_dp_enabled=dp_attention)
+                self.addCleanup(backend.cleanup)
+                shape = ShapeKey(size=1)
+                backend._graphs[shape] = graph
+                backend._outputs[shape] = "output"
+                previous = mock.Mock()
+                backend._rebind_fence = previous
 
-        def check_fence(*args, **kwargs):
-            previous.synchronize.assert_called_once_with()
+                def check_fence(*args, **kwargs):
+                    previous.synchronize.assert_called_once_with()
 
-        graph.replay.side_effect = check_fence
-        graph.update.side_effect = check_fence
-        backend.replay_with_input_update(shape, [257], "actual_seq_lengths_kv")
-        graph.update.assert_called_once_with(
-            cpu_update_input=[{"actual_seq_lengths_kv": [257]}]
-        )
-        graph.replay.assert_called_once_with()
+                graph.replay.side_effect = check_fence
+                graph.update.side_effect = check_fence
+                backend.replay_with_input_update(shape, [257], "actual_seq_lengths_kv")
+                graph.update.assert_called_once_with(
+                    cpu_update_input=[{"actual_seq_lengths_kv": [257]}]
+                )
+                graph.replay.assert_called_once_with()
+                if dp_attention:
+                    graph.graph_dispatch_mode.update_stream.wait_event.assert_not_called()
 
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()

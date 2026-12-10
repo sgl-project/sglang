@@ -67,7 +67,10 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
-        self._tp_group = get_parallel().tp_group
+        parallel = get_parallel()
+        self._tp_group = parallel.tp_group
+        # DP attention with pinned host buffers relies on the host fence (#40446).
+        self._use_rebind_stream = not parallel.attn_dp_enabled
         if (
             self._tp_group.world_size > 1
             and is_deepseek_v4(cuda_graph_runner.model_runner.model_config.hf_config)
@@ -603,10 +606,10 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         previous_replay = self._rebind_fence
         update_stream = None
         if previous_replay is not None:
-            dispatch = getattr(graph, "graph_dispatch_mode", None)
-            update_stream = getattr(dispatch, "update_stream", None)
+            if self._use_rebind_stream:
+                dispatch = getattr(graph, "graph_dispatch_mode", None)
+                update_stream = getattr(dispatch, "update_stream", None)
             if update_stream is None:
-                # Keep the host fence when torch_npu doesn't expose its update stream.
                 previous_replay.synchronize()
 
         def update_inputs():
