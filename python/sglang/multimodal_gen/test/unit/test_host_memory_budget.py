@@ -470,3 +470,16 @@ def test_the_physical_reading_ignores_the_forced_host_view(monkeypatch):
     assert not host_memory_budget.page_cache_cannot_hold(
         45 * host_memory_budget.GIB_BYTES
     )
+
+
+def test_host_copies_would_not_fit_counts_every_local_worker(monkeypatch) -> None:
+    from sglang.multimodal_gen.runtime.managers.memory_managers import (
+        host_memory_budget as budget,
+    )
+
+    monkeypatch.setattr(budget, "host_memory_available_bytes", lambda: 90 * GIB_BYTES)
+    monkeypatch.setattr(budget, "_local_worker_count", 1)
+    assert not budget.host_copies_would_not_fit(47 * GIB_BYTES)
+    budget.set_local_worker_count(2)
+    assert budget.host_copies_would_not_fit(47 * GIB_BYTES)
+    assert not budget.host_copies_would_not_fit(40 * GIB_BYTES)

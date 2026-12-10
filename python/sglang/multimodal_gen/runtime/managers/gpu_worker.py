@@ -16,6 +16,9 @@ import numpy as np
 import torch
 from setproctitle import setproctitle
 
+from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+    set_local_worker_count,
+)
 from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
@@ -449,6 +452,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # num_gpus is the total world size across every node; the co-located,
         # CPU-contending worker count on THIS host is num_gpus // nnodes.
         local_num_gpus = self.server_args.num_gpus // self.server_args.nnodes
+        set_local_worker_count(local_num_gpus)
         intra_op_threads = _worker_cpu_intra_op_threads(local_num_gpus)
         if intra_op_threads is not None:
             torch.set_num_threads(intra_op_threads)
