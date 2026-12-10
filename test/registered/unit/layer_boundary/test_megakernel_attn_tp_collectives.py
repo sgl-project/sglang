@@ -3,6 +3,7 @@ gathers, reduce-scatters and the fused reduce-scatter + add + norm of a stage's 
 a declining one leaves each to SGLang."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -11,7 +12,10 @@ from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
 from sglang.srt.layers.layer_boundary import ops, prepare
 from sglang.srt.layers.layer_boundary.adapters import attention
 from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT
+from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_forward, get_parallel
+from sglang.test import boundary_fixtures as fixture
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -114,6 +118,65 @@ class TestMegakernelAttnTpCollectives(CustomTestCase):
         normed, written = entry()
         self.assertTrue(torch.equal(written, torch.full((2, 2), 4.0)))
         self.assertTrue(torch.equal(normed, torch.full((2, 2), 40.0)))
+
+
+class _Unread(torch.Tensor):
+    """An attention output the boundary may only hand on: any op on it fails."""
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if getattr(func, "__name__", "") in ("__get__", "size", "dim"):
+            return super().__torch_function__(func, types, args, kwargs or {})
+        raise AssertionError(f"{func} read the attention output")
+
+
+class TestAttentionOutputReachesTheFusedEntry(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def test_a_sparse_layers_attention_output_reaches_the_fused_entry_unread(self):
+        """attention_output_projection may return a stand-in that only
+        reduce_scatter_add_norm consumes: under DP attention with an a2a MoE,
+        the boundary hands a sparse layer's attention output to the FFN entry's
+        fused reduce-scatter as the same tensor, with no op on it."""
+        rows, slice_rows = 4, 2
+        for first in (False, True):
+            with (
+                self.subTest(first=first),
+                fixture.planning(fixture.parallel_of(attn_dp=2, attn_tp=2), a2a=True),
+            ):
+                stages = fixture.make_test_stages(
+                    attention_norm=fixture.Norm(),
+                    ffn_norm=fixture.Norm(),
+                    first=first,
+                    sparse=True,
+                    previous_sparse=True,
+                    next_layer_sparse=True,
+                )
+                residual = torch.ones(rows if first else slice_rows, 8)
+                forward_batch = SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    residual_stream=ResidualStream(residual),
+                )
+                output = torch.empty(rows, 8).as_subclass(_Unread)
+                collectives = MagicMock()
+                collectives.reduce_scatter_add_norm.return_value = (
+                    torch.zeros(slice_rows, 8),
+                    torch.zeros(slice_rows, 8),
+                )
+                slots = MegakernelSlots(attn_tp_collectives=collectives)
+                with get_forward().scoped(megakernel_slots=slots):
+                    stages.ffn.prepare(
+                        stages.attn.finish(output, forward_batch), forward_batch
+                    )
+                hidden, given_residual, _ = (
+                    collectives.reduce_scatter_add_norm.call_args.args
+                )
+                self.assertIs(hidden, output)
+                self.assertIs(given_residual, residual)
 
 
 if __name__ == "__main__":

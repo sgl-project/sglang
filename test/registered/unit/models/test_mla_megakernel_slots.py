@@ -268,5 +268,65 @@ class TestTopkV2PagedKernel(CustomTestCase):
         self.assertEqual(args[4:], (64, metadata.topk_v2_plan))
 
 
+class _OProj:
+    """Stands in for RowParallelLinear: returns (3 * x, None)."""
+
+    def __init__(self, reduce_results=False, use_decode_attn_tp=False):
+        self.reduce_results = reduce_results
+        self.use_decode_attn_tp = use_decode_attn_tp
+
+    def __call__(self, x):
+        return x * 3, None
+
+
+class _LoraOProj:
+    """Stands in for a LoRA wrapper around o_proj, which is no RowParallelLinear."""
+
+    reduce_results = False
+    use_decode_attn_tp = False
+
+    def __call__(self, x):
+        return x * 3, None
+
+
+class TestAttentionOutputProjection(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        override = get_context().override_server_args()
+        override.install()
+        self.addCleanup(override.restore)
+
+    def _finish(self, o_proj, slot, next_skip_topk=None):
+        module = SimpleNamespace(o_proj=o_proj, next_skip_topk=next_skip_topk)
+        slots = MegakernelSlots(attention_output_projection=slot)
+        with (
+            patch.object(forward_mla, "RowParallelLinear", _OProj),
+            get_forward().scoped(megakernel_slots=slots),
+        ):
+            return forward_mla._finish_absorb_output(
+                module, torch.ones(2, 4), None, "topk"
+            )
+
+    def test_the_slot_replaces_an_o_proj_that_leaves_its_sum_to_the_boundary(self):
+        pushed = torch.zeros(2, 4)
+        slot = MagicMock(return_value=pushed)
+        self.assertIs(self._finish(_OProj(), slot), pushed)
+        self.assertEqual(self._finish(_OProj(), slot, next_skip_topk=True)[1], "topk")
+
+        # An o_proj that completes its own sum, or a LoRA wrapper that adds its
+        # delta, keeps the stock projection; so does a declining slot.
+        slot.reset_mock()
+        stock = torch.full((2, 4), 3.0)
+        for o_proj in (
+            _OProj(reduce_results=True),
+            _OProj(use_decode_attn_tp=True),
+            _LoraOProj(),
+        ):
+            with self.subTest(o_proj=o_proj):
+                torch.testing.assert_close(self._finish(o_proj, slot), stock)
+        slot.assert_not_called()
+        torch.testing.assert_close(self._finish(_OProj(), lambda m, x: None), stock)
+
+
 if __name__ == "__main__":
     unittest.main()
