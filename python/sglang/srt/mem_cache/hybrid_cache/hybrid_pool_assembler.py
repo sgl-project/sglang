@@ -346,7 +346,9 @@ def _split_mamba_hicache_size(
             mamba_bytes = _pool_bytes(mamba_pool)
             other_kv_bytes = sum(kv_sizes[1:])
             if other_kv_bytes > 0:
-                mamba_weight = mamba_bytes if mamba_bytes > 0 else other_kv_bytes * ratio
+                mamba_weight = (
+                    mamba_bytes if mamba_bytes > 0 else other_kv_bytes * ratio
+                )
                 weights = [0.0, *kv_sizes[1:], mamba_weight]
                 total = sum(weights)
                 shares = [float(hicache_size) * w / total for w in weights]
