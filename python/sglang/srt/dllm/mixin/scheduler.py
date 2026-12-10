@@ -189,7 +189,7 @@ class SchedulerDllmMixin:
                     self.metrics_reporter.num_generated_tokens += accepted
                     req.output_ids.extend(next_token_ids)
                     req.update_finish_state(new_accepted_len=accepted)
-                    self._finish_dllm_request_if_needed(req)
+                    self._finish_dllm_request_if_needed(req, release_ops)
                     continue
 
                 req.dllm_incomplete_ids = array("q")

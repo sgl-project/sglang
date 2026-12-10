@@ -3,7 +3,7 @@
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
@@ -268,8 +268,9 @@ class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
 
 class TestCausalPrefixAcceptance(unittest.TestCase):
     def test_accepted_prefix_is_emitted_and_only_rejected_kv_pages_are_freed(self):
-        for accepted in (1, 2, 3, 4):
-            with self.subTest(accepted=accepted):
+        cases = ((1, False), (2, False), (3, False), (4, False), (2, True))
+        for accepted, finishes in cases:
+            with self.subTest(accepted=accepted, finishes=finishes):
                 config = DllmConfig(
                     algorithm="NemotronLinearSpec",
                     algorithm_config={},
@@ -284,7 +285,9 @@ class TestCausalPrefixAcceptance(unittest.TestCase):
                     rid="prefix",
                     origin_input_text="",
                     origin_input_ids=array("q", range(10)),
-                    sampling_params=SamplingParams(temperature=0, max_new_tokens=64),
+                    sampling_params=SamplingParams(
+                        temperature=0, max_new_tokens=accepted if finishes else 64
+                    ),
                     dllm_config=config,
                     vocab_size=64,
                 )
@@ -304,7 +307,9 @@ class TestCausalPrefixAcceptance(unittest.TestCase):
                     num_generated_tokens=0, report_prefill_stats=Mock()
                 )
                 scheduler.model_config = SimpleNamespace(context_len=128)
-                scheduler.output_streamer = SimpleNamespace(stream_output=Mock())
+                output = Mock()
+                scheduler.output_streamer = SimpleNamespace(stream_output=output.stream)
+                scheduler.request_retirer = SimpleNamespace(release=output.release)
                 scheduler.token_to_kv_pool_allocator = SimpleNamespace(
                     page_size=4,
                     free_segment=Mock(),
@@ -335,6 +340,16 @@ class TestCausalPrefixAcceptance(unittest.TestCase):
                 self.assertEqual(len(req.full_untruncated_fill_ids), 10 + accepted)
                 self.assertEqual(req.extend_end, 10 + accepted)
                 self.assertIs(req.dllm_algo_state, state)
+                if finishes:
+                    self.assertEqual(
+                        output.mock_calls,
+                        [
+                            call.stream(batch.reqs, False),
+                            call.release(req, checkpoint=False),
+                        ],
+                    )
+                    continue
+                output.release.assert_not_called()
                 scheduler.finish_dllm_forward(req)
                 self.assertEqual(req.kv.kv_committed_len, 10 + accepted)
                 self.assertEqual(req.kv.req_pool_idx, 1)
