@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 import msgspec
 import torch
 
+from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
 from sglang.srt.mem_cache.kv.decl import StateReplay, TensorPartDecl
 from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions, SubPoolSpec
@@ -21,6 +22,7 @@ from sglang.srt.mem_cache.layout.token_major import (
 )
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.platforms import current_platform
+from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect, resolve_level
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -28,6 +30,12 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.memory.arena import KVArena
 
 logger = logging.getLogger(__name__)
+
+# A state copy is one page-copy launch whose pairs run concurrently, so no
+# slot is both a source and a destination of it.
+_STATE_COPY_DISJOINT = Invariant(
+    "state.copy_disjoint", Bucket.FATAL_UNCONTAINABLE, IsTrue()
+)
 
 
 def _prod(iterable) -> int:
@@ -37,21 +45,39 @@ def _prod(iterable) -> int:
     return out
 
 
-def state_entry_layout(parts) -> TensorEntryLayout:
+def state_entry_layout(parts, *, address_granule: int = 1) -> TensorEntryLayout:
     """The temporal-state ABI shared by target and fused draft entries.
 
     CuTe GDN/KDA prefill requires 16-element state strides; FlashInfer KDA
     additionally requires a 32-byte base. Align every temporal layer and slot,
     including when other state payloads are appended. Inner channel strides
-    remain the model geometry's responsibility.
+    remain the model geometry's responsibility. ``address_granule`` (bytes)
+    further aligns every temporal row, so that one pool view with that slot
+    stride addresses them all (see ``ADDRESS_GRANULE_BYTES``).
     """
     temporal = next(part for part in parts if part.name == "temporal")
     alignments = (
-        {"temporal": max(32, 16 * temporal.dtype.itemsize)}
+        {"temporal": math.lcm(max(32, 16 * temporal.dtype.itemsize), address_granule)}
         if temporal.row_bytes
         else {}
     )
     return TensorEntryLayout(parts, row_alignments=alignments)
+
+
+def _as_widest_words(rows: torch.Tensor) -> torch.Tensor:
+    """Byte rows ``(n, row_bytes)`` as the widest integer words that their row
+    size, row stride and address allow, so a fill stores words, not bytes."""
+    for dtype in (torch.int64, torch.int32):
+        width = dtype.itemsize
+        if (
+            rows.stride(1) == 1
+            and rows.shape[1] % width == 0
+            and rows.stride(0) % width == 0
+            and rows.storage_offset() % width == 0
+            and rows.data_ptr() % width == 0
+        ):
+            return rows.view(dtype)
+    return rows
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -73,6 +99,8 @@ class MambaSubPoolSpec(SubPoolSpec):
     conv_slice_axis: int = 0
     extra_parts: Tuple[TensorPartDecl, ...] = ()
     replay: Optional[StateReplay] = None
+    # Bytes every temporal row (target and fused draft) is aligned to.
+    address_granule: int = 1
 
     def __post_init__(self):
         super().__post_init__()
@@ -113,8 +141,13 @@ class MambaSubPoolSpec(SubPoolSpec):
                     slice_axis=0,
                 ),
                 *self.extra_parts,
-            )
+            ),
+            address_granule=self.address_granule,
         )
+
+    def draft_entry_layout(self) -> TensorEntryLayout:
+        assert self.draft_region is not None
+        return self.draft_region.entry_layout(address_granule=self.address_granule)
 
     def host_entry_bytes(self) -> int:
         return self.entry_layout().entry_bytes
@@ -122,7 +155,7 @@ class MambaSubPoolSpec(SubPoolSpec):
     def draft_offset_in_entry(self) -> int:
         """Byte offset of the fused draft state block inside one slot's entry."""
         assert self.draft_region is not None
-        alignment = self.draft_region.entry_layout().alignment
+        alignment = self.draft_entry_layout().alignment
         offset = align_part_offset(self.host_entry_bytes())
         return -(-offset // alignment) * alignment
 
@@ -131,10 +164,10 @@ class MambaSubPoolSpec(SubPoolSpec):
             return self.host_entry_bytes()
         alignment = math.lcm(
             self.entry_layout().alignment,
-            self.draft_region.entry_layout().alignment,
+            self.draft_entry_layout().alignment,
         )
         size = align_entry_bytes(
-            self.draft_offset_in_entry() + self.draft_region.entry_bytes()
+            self.draft_offset_in_entry() + self.draft_entry_layout().entry_bytes
         )
         return -(-size // alignment) * alignment
 
@@ -167,7 +200,7 @@ class MambaSubPoolSpec(SubPoolSpec):
         assert isinstance(region, DraftStateRegion), (
             f"sub-pool {self.name!r} carries no fused draft state region"
         )
-        views = region.entry_layout().views(
+        views = self.draft_entry_layout().views(
             arena.raw,
             arena.extent_entries(self.name),
             entry_bytes=self.entry_bytes(),
@@ -201,18 +234,21 @@ class StateView:
     custom_mem_pool = None
     debug_memory_pool = False
     conv_shard_groups = None
-    # GDN/KDA ReplaySSM is not supported in the arena: its rings are not per
-    # slot entry. Readers test these for None.
+    # ReplaySSM rings and cursors; None without them. Readers test for None.
     enable_linear_replayssm = False
     linear_replayssm_cache_len = 16
     replayssm_write_pos = None
     replayssm_is_kda = False
     enable_linear_replayssm_spec = False
     replayssm_spec_fold = False
+    replayssm_is_mamba2 = False
     replayssm_request_ring = False
     replayssm_spec_write_pos = None
     replayssm_cache_base = None
     replayssm_is_flush = None
+    # Verify scratch lives beside the arena, its rows batch positions (stable
+    # request rows under PP spec), not request units.
+    verify_scratch_by_request_unit = False
 
     def __init__(
         self,
@@ -230,6 +266,7 @@ class StateView:
         self._arena = arena
         self._sub_pool_name = spec.name
         self._entry_bytes = spec.entry_bytes()
+        self._entry_words = _as_widest_words(arena.entries(spec.name))
         # PD state transfer maps entries by global layer id.
         self.mamba_layer_ids = list(mamba_layer_ids)
         self.num_mamba_layers = spec.layer_num
@@ -288,6 +325,9 @@ class StateView:
             self.replayssm_spec_write_pos = payloads.get("replayssm_spec_write_pos")
             self.replayssm_cache_base = payloads.get("replayssm_cache_base")
             self.replayssm_is_flush = payloads.get("replayssm_is_flush")
+            # Parts a request owns (the GDN and KDA speculative rings) are indexed
+            # by the request row's unit, the rest by state slot.
+            self.replayssm_request_ring = "replayssm_d" in request_parts
         if intermediate_conv_window is None:
             self.mamba_cache = self.State(
                 conv=list(conv_views), temporal=temporal_view, **ring_fields
@@ -333,9 +373,7 @@ class StateView:
     def clear_slots(self, indices: torch.Tensor) -> None:
         # index_fill_, not `view[indices] = 0`: assigning a Python scalar
         # through an index tensor synchronizes the host.
-        self._arena.entries(self._sub_pool_name).index_fill_(
-            0, indices.to(torch.int64), 0
-        )
+        self._entry_words.index_fill_(0, indices.to(torch.int64), 0)
         for part in self.extra_parts:
             if part.reset_value != 0:
                 self.extra_views[part.name].index_fill_(
@@ -343,8 +381,26 @@ class StateView:
                 )
 
     def copy_from(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
-        entries = self._arena.entries(self._sub_pool_name)
-        entries[dst_indices] = entries[src_indices]
+        # Whole entries through the band's unit copy: one word-wide launch,
+        # with no entry-sized gathered temporary.
+        if resolve_level() >= InvariantCheckLevel.WARN:
+            # A fixed-shape comparison: torch.isin sorts larger inputs through
+            # torch.unique, which reads its output length back to the host.
+            expect(
+                _STATE_COPY_DISJOINT,
+                (dst_indices[:, None] != src_indices[None, :]).all(dim=1),
+                msg=f"{self._sub_pool_name}: a state copy writes one of its sources",
+            )
+        self._arena.move_units(self._sub_pool_name, dst_indices, src_indices)
+
+    def prewarm_copy(self) -> None:
+        """Compile and load the copy for the int32 slot ids a copy-on-write
+        passes, at startup: compaction's prewarm covers only its int64 ids. The
+        pairs name the sink slot 0 at both ends, so nothing is copied."""
+        if torch.device(self.device).type != "cuda":
+            return
+        sink = torch.zeros(2, dtype=torch.int32, device=self.device)
+        self._arena.move_units(self._sub_pool_name, sink, sink)
 
     def get_cpu_copy(self, indices):
         current_platform.synchronize()
@@ -504,9 +560,12 @@ class DraftStateView(StateView):
         takes over the draft's block. The host's whole-entry clear covers the
         block too, but only on a plain extend forward, not on the decode,
         target-verify and draft-extend forwards the draft needs it in."""
+        # index_fill_, not `view[:, indices] = 0`: assigning a Python scalar
+        # through an index tensor synchronizes the host.
+        indices = indices.to(device=self.device, dtype=torch.int64)
         for view in self.mamba_cache.conv:
-            view[:, indices] = 0
-        self.mamba_cache.temporal[:, indices] = 0
+            view.index_fill_(1, indices, 0)
+        self.mamba_cache.temporal.index_fill_(1, indices, 0)
 
     def copy_from(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
         """Copy-on-write this runner's state block, the block only."""

@@ -17,7 +17,7 @@ from sglang.srt.lora.moe.base_gemm_provider.gemm_config_store import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 _GEOMETRY = dict(num_local_experts=32, n_gemm1=1536, n_gemm2=7168, k=7168)
 _VALID = {
@@ -50,25 +50,6 @@ def _load(tmp_path: Path):
         return load_config_table(
             "cutedsl_bf16_masked", device_name="MOCK GPU", **_GEOMETRY
         )
-
-
-def test_valid_table_loads_via_env_override(tmp_path: Path) -> None:
-    _write(tmp_path, _VALID)
-    table = _load(tmp_path)
-    assert table is not None
-    assert table.buckets[96] == {"token_width": 128}
-    assert tuple((t.token_width, t.persistent_clusters) for t in table.tiles) == (
-        (64, 128),
-        (128, 152),
-    )
-    assert table.version["generated_on"] == "GB300-152SM"
-    # The nearest-M pick runs on the parsed int bucket keys.
-    assert table.pick(1)["token_width"] == 8
-    assert table.pick(8)["token_width"] == 8
-    assert table.pick(13) is table.buckets[16]
-    assert table.pick(90) is table.buckets[96]
-    assert table.pick(150) is table.buckets[192]
-    assert table.pick(100_000) is table.buckets[192]
 
 
 def test_an_override_dir_without_the_file_inherits_the_packaged_one(

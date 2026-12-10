@@ -13,10 +13,9 @@
 # ==============================================================================
 """Shared helpers used by config, tokenizer, and processor modules."""
 
-import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Type, Union
+from typing import Dict, Optional, Type, Union
 
 import torch
 from huggingface_hub import snapshot_download
@@ -43,11 +42,14 @@ from sglang.srt.configs.all_configs import (
     FalconH1Config,
     FalconMambaConfig,
     FlintConfig,
+    GigaChat4Config,
     GigaChat35Config,
     Glm5NextConfig,
     Glm5NextTextConfig,
     GraniteMoeHybridConfig,
     HYV4Config,
+    HYV4FlashConfig,
+    HYV4FlashTextConfig,
     InklingAudioConfig,
     InklingMMConfig,
     InklingModelConfig,
@@ -70,6 +72,7 @@ from sglang.srt.configs.all_configs import (
     LongcatFlashConfig,
     Mamba2Config,
     MambaConfig,
+    MiniCPM5Config,
     MiniCPMHybridConfig,
     MiniCPMV4_6Config,
     MiniCPMV4_6VisionConfig,
@@ -84,6 +87,7 @@ from sglang.srt.configs.all_configs import (
     NemotronH_Omni_Reasoning_V3_Config,
     NemotronHConfig,
     NemotronHPuzzleConfig,
+    NemotronLabsDiffusionConfig,
     Olmo3Config,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
@@ -96,12 +100,20 @@ from sglang.srt.configs.all_configs import (
     Step3p5Config,
     Step3p7Config,
     Step3VLConfig,
+    Step5Config,
+    Step5VLConfig,
     Xing4_0Config,
     XllmConfig,
 )
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v41 import DEEPSEEK_V41_CONFIG_CLASSES
+from sglang.srt.configs.inkling2 import (
+    Inkling2LoopMMConfig,
+    Inkling2MMConfig,
+    Inkling2ModelConfig,
+)
 from sglang.srt.configs.internvl import InternVLChatConfig
+from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
 from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
@@ -154,9 +166,12 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         FalconMambaConfig,
         Mamba2Config,
         MambaConfig,
+        GigaChat4Config,
         GigaChat35Config,
         GraniteMoeHybridConfig,
         HYV4Config,
+        HYV4FlashConfig,
+        HYV4FlashTextConfig,
         DotsVLMConfig,
         DotsOCRConfig,
         Dots3Config,
@@ -165,6 +180,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         NemotronH_Omni_Reasoning_V3_Config,
         NemotronHConfig,
         NemotronHPuzzleConfig,
+        NemotronLabsDiffusionConfig,
         NanbeigeConfig,
         DeepseekVLV2Config,
         Qwen3_5Config,
@@ -182,11 +198,17 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         KimiK25Config,
         Step3p5Config,
         Step3p7Config,
+        MiniCPM5Config,
         MiniCPMHybridConfig,
+        Step5Config,
+        Step5VLConfig,
         MiniCPMV4_6Config,
         MiniCPMV4_6VisionConfig,
         MiniCPMV4_7Config,
         InklingModelConfig,
+        Inkling2MMConfig,
+        Inkling2LoopMMConfig,
+        Inkling2ModelConfig,
         InklingAudioConfig,
         InklingVisionConfig,
         InklingMMConfig,
@@ -238,6 +260,12 @@ try:
         model_type = "kimi_k2"
 
     _CONFIG_REGISTRY["kimi_k2"] = _KimiK2ConfigAlias
+
+    # Built from a native params.json by mistral_utils.adapt_config_dict.
+    class _MistralLarge4ConfigAlias(_HFDeepseekV3Config):
+        model_type = "mistral_large_4"
+
+    _CONFIG_REGISTRY["mistral_large_4"] = _MistralLarge4ConfigAlias
 except ImportError:
     pass
 
@@ -294,6 +322,16 @@ for name, cls in _CONFIG_REGISTRY.items():
         if "already registered" not in err and "already used" not in err:
             logger.warning("Failed to register config %s: %s", name, e)
 
+for _qwen4_config_cls in (Qwen4MoeConfig, Qwen4Config):
+    try:
+        AutoConfig.register(_qwen4_config_cls.model_type, _qwen4_config_cls)
+    except ValueError as e:
+        err = str(e).lower()
+        if "already registered" not in err and "already used" not in err:
+            logger.warning(
+                "Failed to register config %s: %s", _qwen4_config_cls.model_type, e
+            )
+
 # Cosmos3 (understanding tower) reuses the Qwen3-VL config schema. Register it
 # with AutoConfig only (not `_CONFIG_REGISTRY`), so the nested `text_config` is
 # flattened onto the top-level config in `get_config` — the same path the base
@@ -345,6 +383,7 @@ for _cosmos3_edge_config_cls in (
 def download_from_hf(
     model_path: str,
     allow_patterns: Optional[Union[str, list]] = None,
+    revision: Optional[str] = None,
 ):
     if os.path.exists(model_path):
         return model_path
@@ -352,7 +391,9 @@ def download_from_hf(
     if not allow_patterns:
         allow_patterns = ["*.json", "*.bin", "*.model"]
 
-    return snapshot_download(model_path, allow_patterns=allow_patterns)
+    return snapshot_download(
+        model_path, allow_patterns=allow_patterns, revision=revision
+    )
 
 
 def resolve_runai_obj_uri(model_name_or_path: str) -> str:
@@ -665,7 +706,7 @@ def _override_v_head_dim_if_zero(config: PretrainedConfig, patch: int = 128) -> 
 
 
 # ---------------------------------------------------------------------------
-# Context length / generation config / sparse attention
+# Context length / generation config
 # ---------------------------------------------------------------------------
 
 # Models don't use the same configuration key for determining the maximum
@@ -738,24 +779,6 @@ def get_generation_config(
         return None
 
 
-# Qwen-1M related
-def get_sparse_attention_config(
-    model: str,
-    sparse_attention_config_filename: str = "sparse_attention_config.json",
-) -> Dict[str, Any]:
-    is_local = os.path.isdir(model)
-    if not is_local:
-        model = download_from_hf(model, allow_patterns=["*.json"])
-
-    config_file = os.path.join(model, sparse_attention_config_filename)
-    if not os.path.exists(config_file):
-        return {}
-
-    with open(config_file) as f:
-        config = json.load(f)
-    return config
-
-
 # ---------------------------------------------------------------------------
 # Tokenizer / processor helpers
 # ---------------------------------------------------------------------------
@@ -785,4 +808,11 @@ _ADDITIONAL_STOP_TOKEN_TEXTS = (
 def attach_additional_stop_token_ids(tokenizer):
     added = tokenizer.get_added_vocab()
     stop_ids = {added[text] for text in _ADDITIONAL_STOP_TOKEN_TEXTS if text in added}
+    assistant_id = added.get("<|assistant|>")
+    if assistant_id is not None and isinstance(tokenizer.chat_template, str):
+        from sglang.srt.parser.template_detection import is_glm53_template
+
+        if is_glm53_template(tokenizer.chat_template):
+            # The checkpoint can emit another assistant turn after the answer.
+            stop_ids.add(assistant_id)
     tokenizer.additional_stop_token_ids = stop_ids or None
