@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 
 // Kept out of sgl_kernel/utils.cuh: every JIT build's cache key covers that
 // header's contents, so an edit there rebuilds every CUDA kernel.
@@ -615,7 +616,7 @@ struct AllReduceKernel {
       CHECK_HOST(num_vecs <= slot && slot % kInboxWave == 0) << num_vecs << " packs exceed a gather slot of " << slot;
       CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
       if (num_vecs == 0) return;
-      uint8_t* w[8] = {};
+      uint8_t* w[kInboxPtrs<kWorldSize>] = {};
       for (uint32_t i = 0; i < kWorldSize; ++i) {
         w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
       }
@@ -625,35 +626,23 @@ struct AllReduceKernel {
       const auto r = static_cast<uint32_t>(rank);
       const auto s = static_cast<uint32_t>(slot);
       const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
-      const auto launch = [&]<uint32_t kBlock>() {
-        const auto kernel = num_vecs <= kGatherBatchMaskPacks ? all_gather_inbox_kernel<kWorldSize, kBlock, true>
-                                                              : all_gather_inbox_kernel<kWorldSize, kBlock, false>;
+      const auto launch = [&]<uint32_t kBlock, std::size_t... I>(std::index_sequence<I...>) {
+        const auto kernel = num_vecs <= kGatherBatchMaskPacks
+                                ? all_gather_inbox_kernel<kWorldSize, kBlock, true, inbox_ptr_t<I>...>
+                                : all_gather_inbox_kernel<kWorldSize, kBlock, false, inbox_ptr_t<I>...>;
         LaunchKernel(blocks, kBlock, stream)(
-            kernel,
-            in.data_ptr(),
-            out.data_ptr(),
-            num_vecs,
-            rounds_ptr,
-            s,
-            r,
-            w[0],
-            w[1],
-            w[2],
-            w[3],
-            w[4],
-            w[5],
-            w[6],
-            w[7]);
+            kernel, in.data_ptr(), out.data_ptr(), num_vecs, rounds_ptr, s, r, w[I]...);
       };
+      constexpr auto ptrs = std::make_index_sequence<kInboxPtrs<kWorldSize>>{};
       switch (threads) {
         case 64:
-          launch.template operator()<64>();
+          launch.template operator()<64>(ptrs);
           break;
         case 256:
-          launch.template operator()<256>();
+          launch.template operator()<256>(ptrs);
           break;
         case 512:
-          launch.template operator()<512>();
+          launch.template operator()<512>(ptrs);
           break;
         default:
           CHECK_HOST(false) << "no gather kernel for " << threads << " threads";
@@ -671,8 +660,8 @@ struct AllReduceKernel {
       int64_t rank,
       bool two_shot) {
     using namespace host;
-    if constexpr (kWorldSize > 8) {
-      CHECK_HOST(false) << "the inbox all-reduce takes at most 8 ranks, got " << kWorldSize;
+    if constexpr (kWorldSize > 16) {
+      CHECK_HOST(false) << "the inbox all-reduce takes at most 16 ranks, got " << kWorldSize;
       return in;
     } else {
       CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
@@ -685,7 +674,7 @@ struct AllReduceKernel {
       CHECK_HOST(rounds.numel() * kInboxWave >= slot && is_type<int32_t>(rounds.dtype()));
       Tensor out = ffi::empty_like(in);
       if (num_vecs == 0) return out;
-      uint8_t* w[8] = {};
+      uint8_t* w[kInboxPtrs<kWorldSize>] = {};
       for (uint32_t i = 0; i < kWorldSize; ++i) {
         w[i] = reinterpret_cast<uint8_t*>(inbox[i]);
       }
@@ -695,10 +684,10 @@ struct AllReduceKernel {
       const auto r = static_cast<uint32_t>(rank);
       const auto s = static_cast<uint32_t>(slot);
       const auto rounds_ptr = static_cast<uint32_t*>(rounds.data_ptr());
-      const auto launch = [&]<uint32_t kBlock>() {
+      const auto launch = [&]<uint32_t kBlock, std::size_t... I>(std::index_sequence<I...>) {
         if (two_shot) {
           LaunchKernel(blocks, kBlock, stream)(
-              all_reduce_2shot_inbox_kernel<T, kWorldSize, kBlock>,
+              all_reduce_2shot_inbox_kernel<T, kWorldSize, kBlock, inbox_ptr_t<I>...>,
               in.data_ptr(),
               out.data_ptr(),
               num_vecs,
@@ -706,42 +695,29 @@ struct AllReduceKernel {
               rounds_ptr,
               s,
               r,
-              w[0],
-              w[1],
-              w[2],
-              w[3],
-              w[4],
-              w[5],
-              w[6],
-              w[7]);
+              w[I]...);
         } else {
           LaunchKernel(blocks, kBlock, stream)(
-              all_reduce_1shot_inbox_kernel<T, kWorldSize, kBlock>,
+              all_reduce_1shot_inbox_kernel<T, kWorldSize, kBlock, inbox_ptr_t<I>...>,
               in.data_ptr(),
               out.data_ptr(),
               num_vecs,
               rounds_ptr,
               s,
               r,
-              w[0],
-              w[1],
-              w[2],
-              w[3],
-              w[4],
-              w[5],
-              w[6],
-              w[7]);
+              w[I]...);
         }
       };
+      constexpr auto ptrs = std::make_index_sequence<kInboxPtrs<kWorldSize>>{};
       switch (threads) {
         case 64:
-          launch.template operator()<64>();
+          launch.template operator()<64>(ptrs);
           break;
         case 256:
-          launch.template operator()<256>();
+          launch.template operator()<256>(ptrs);
           break;
         case 512:
-          launch.template operator()<512>();
+          launch.template operator()<512>(ptrs);
           break;
         default:
           CHECK_HOST(false) << "no inbox kernel for " << threads << " threads";
