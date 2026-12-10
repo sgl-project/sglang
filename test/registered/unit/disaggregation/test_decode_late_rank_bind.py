@@ -13,7 +13,11 @@ import msgspec
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
-from sglang.srt.disaggregation.common.conn import PrefillServerInfo
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVReceiver,
+    PrefillServerInfo,
+)
 from sglang.srt.disaggregation.common.header import (
     MsgType,
     TransportId,
@@ -1318,17 +1322,29 @@ class TestDecodeRank(CustomTestCase):
         queue._create_receiver_and_enqueue = create_receiver
         queue._init_receiver = Mock()
         fresh = SimpleNamespace(dp_size=4, transport_ver=2)
-        queue.kv_manager = SimpleNamespace(
+        pool = {
+            "prefill:8998_0_0_0": [{"rank_ip": "10.0.0.1", "rank_port": 17000}],
+            "other:8998_0_0_0": [{"rank_ip": "10.0.0.2", "rank_port": 17000}],
+        }
+        kv_manager = SimpleNamespace(
             prefill_info_table=table,
+            connection_pool=pool,
+            connection_lock=threading.Lock(),
             can_rebind_with=lambda info: info.transport_ver == 2,
             try_ensure_parallel_info=lambda addr: (
                 table.setdefault(addr, fresh) is not None
             ),
         )
+        kv_manager.forget_prefill = lambda addr: CommonKVManager.forget_prefill(
+            kv_manager, addr
+        )
+        queue.kv_manager = kv_manager
         self.add_moved_in(queue, entry)
-        # Dropped before the receiver exists; other prefills keep theirs.
+        # Dropped before the receiver exists, with the rank endpoints cached
+        # for that prefill; other prefills keep theirs.
         self.assertNotIn("prefill:8998", read_at_construction[0])
         self.assertIn("other:8998", table)
+        self.assertEqual(list(pool), ["other:8998_0_0_0"])
         self.assertTrue(entry.kv_receiver.rebind)
         self.assertTrue(entry.awaiting_prefill_dp_rank)
         queue._init_receiver.assert_not_called()
@@ -1340,6 +1356,51 @@ class TestDecodeRank(CustomTestCase):
         queue._resolve_pending_reqs()
         self.assertIs(table["prefill:8998"], fresh)
         queue._init_receiver.assert_called_once_with(entry, 2)
+
+    def test_rebind_after_forget_prefill_fetches_the_new_endpoint(self):
+        # The prefill restarted on a new rank port. Before forget_prefill the
+        # receiver reuses the cached endpoint; after it, init() asks the
+        # bootstrap server again, registers, and sends to the new port.
+        old = [{"rank_ip": "10.0.0.1", "rank_port": 17000}]
+        kv_mgr = SimpleNamespace(
+            prefill_info_table={"prefill:8998": SimpleNamespace()},
+            connection_pool={"prefill:8998_0_0_0": old},
+            connection_lock=threading.Lock(),
+            is_mla_backend=False,
+        )
+
+        def setup():
+            receiver = SimpleNamespace(
+                kv_mgr=kv_mgr,
+                bootstrap_addr="prefill:8998",
+                bootstrap_room=1,
+                prefill_dp_rank=0,
+                target_tp_rank=0,
+                target_tp_ranks=[0],
+                target_cp_ranks=[0],
+                target_pp_ranks=[0],
+                _connection_pool_entries={},
+                _get_bootstrap_info_from_server=Mock(
+                    side_effect=lambda *a: {"rank_ip": "10.0.0.1", "rank_port": 18000}
+                ),
+                _register_kv_args=Mock(return_value=True),
+            )
+            CommonKVReceiver._setup_bootstrap_infos(receiver)
+            return receiver
+
+        stale = setup()
+        self.assertEqual(stale.bootstrap_infos[0]["rank_port"], 17000)
+        stale._get_bootstrap_info_from_server.assert_not_called()
+
+        CommonKVManager.forget_prefill(kv_mgr, "prefill:8998")
+        self.assertEqual(kv_mgr.prefill_info_table, {})
+        self.assertEqual(kv_mgr.connection_pool, {})
+        fresh = setup()
+        self.assertEqual(fresh.bootstrap_infos[0]["rank_port"], 18000)
+        fresh._register_kv_args.assert_called_once()
+        self.assertEqual(
+            kv_mgr.connection_pool["prefill:8998_0_0_0"][0]["rank_port"], 18000
+        )
 
     def test_request_that_arrives_normally_is_not_marked(self):
         queue = self.queue_with(rank=7)

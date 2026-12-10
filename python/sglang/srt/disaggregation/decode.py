@@ -1303,13 +1303,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         """A moved-in request takes the room over with BOOTSTRAP_REBIND. This
         rank may hold a version negotiated before the prefill was upgraded,
         one without the message, while the home rank negotiated a newer one.
-        Drop that entry: the request then takes the slow path, which asks the
-        prefill's /route again before the receiver's init() reads the table."""
+        Drop that entry, and the rank endpoints cached with it (the prefill may
+        have restarted on new ports): the request then takes the slow path,
+        which asks the prefill's /route again before the receiver's init()
+        reads the table, and init() fetches the endpoints afresh."""
         addr = _bootstrap_addr(req)
-        table = self.kv_manager.prefill_info_table
-        info = table.get(addr)
+        info = self.kv_manager.prefill_info_table.get(addr)
         if info is not None and not self.kv_manager.can_rebind_with(info):
-            table.pop(addr, None)
+            self.kv_manager.forget_prefill(addr)
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
         prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
