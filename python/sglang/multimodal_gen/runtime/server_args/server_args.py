@@ -726,6 +726,19 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_light_decoder()
+
+    def _validate_light_decoder(self) -> None:
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            validate_light_decoder_config,
+        )
+
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.backend == Backend.DIFFUSERS
+        ):
+            raise ValueError("Light decoders require the native SGLang backend")
+        validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every
@@ -883,7 +896,13 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         # ComfyUI requests carry the sampler's tensors, which a synthetic warmup
         # cannot build; the ComfyUI step stage captures on its first real step.
-        if not self.warmup_resolutions and not self.comfyui_mode:
+        # Pipelines that capture on repeated shapes at serve time need no
+        # warmup resolution.
+        if (
+            not self.warmup_resolutions
+            and not self.comfyui_mode
+            and not getattr(self.pipeline_config, "bcg_captures_on_repeat", False)
+        ):
             self._default_bcg_warmup_resolution()
 
     def _breakable_cuda_graph_default(self) -> bool:
@@ -3156,7 +3175,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "auto-detected from the checkpoint config or safetensors metadata when "
                 "possible. Use this flag to override auto-detection. "
                 "Online (post-load) quantization from a BF16/FP16 checkpoint "
-                "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
+                "is supported for 'fp8', 'mxfp4', 'mxfp6', 'a6w4', 'convrot_int8' "
+                "(ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
                 "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
@@ -3165,7 +3185,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
-                "Note: 'mxfp4' targets ROCm + MI350+ (gfx95x); "
+                "Note: 'mxfp4', 'mxfp6' and 'a6w4' (MXFP6 activations by MXFP4 "
+                "weights) target ROCm + MI350+ (gfx95x); "
                 "'mxfp4_npu' / 'mxfp8' target Ascend NPU (Ascend 950 series for mxfp4_npu)."
             ),
         )
@@ -3176,8 +3197,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
-                "layer prefix. "
+                "(fp8/mxfp4/mxfp6/a6w4/convrot_int8/nvfp4). Each pattern is matched "
+                "against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
             ),
         )

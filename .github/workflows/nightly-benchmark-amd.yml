@@ -73,9 +73,9 @@ on:
         required: false
         default: 'none'
         type: choice
-        options: [none, all, qwen35-fp8, qwen35-mxfp4]
+        options: [none, all, qwen35-fp8, qwen35-mxfp4, minimax-m3-mxfp8, minimax-m3-mxfp4]
       fixed_length_bench_cell:
-        description: 'One server cell of that model, e.g. tp4-c16 (empty: every cell)'
+        description: 'One server cell of that model, e.g. tp4-c16 or tp4-8k1k (empty: every cell)'
         required: false
         default: ''
         type: string
@@ -709,7 +709,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: ${{ fromJson(inputs.fixed_length_bench && inputs.fixed_length_bench != 'all' && format('["{0}"]', inputs.fixed_length_bench) || '["qwen35-fp8", "qwen35-mxfp4"]') }}
+        model: ${{ fromJson(inputs.fixed_length_bench && inputs.fixed_length_bench != 'all' && format('["{0}"]', inputs.fixed_length_bench) || '["qwen35-fp8", "qwen35-mxfp4", "minimax-m3-mxfp8", "minimax-m3-mxfp4"]') }}
     runs-on: linux-sglang-mi35x-perf-bench
     timeout-minutes: 850
     steps:
