@@ -38,6 +38,7 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
     QwenSparseMultiStepDraftBackend,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.mem_cache_utils import routed
 
@@ -443,13 +444,28 @@ def _make_mtp_draft_batch(steps: int, seq_lens=(8, 16), loc_base: int = 40):
     return backend, forward_batch, pool
 
 
-@pytest.mark.parametrize("verify", [False, True], ids=["draft-extend", "target-verify"])
-def test_qsa_speculative_row_bound(verify):
+@pytest.mark.parametrize(
+    "case",
+    ["draft-extend", "target-verify", "dflash-unextended-verify"],
+)
+def test_qsa_speculative_row_bound(case):
     from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 
-    # Draft-extend lengths already include four draft tokens: 16 + 4 = 20.
-    spec = SimpleNamespace(draft_token_num=4) if verify else EagleDraftExtendInput()
-    lengths = torch.tensor([8, 16] if verify else [12, 20], dtype=torch.int32)
+    # Draft-extend lengths already include four draft tokens (16 + 4 = 20).
+    # Verify paths (including DSpark DFLASH_VERIFY when needs_cpu_seq_lens is
+    # False) may carry pre-verify prefix lengths (16), so the eager gather
+    # over-bound must still add draft_token_num (4).
+    if case == "draft-extend":
+        spec = EagleDraftExtendInput()
+        lengths = torch.tensor([12, 20], dtype=torch.int32)
+    elif case == "dflash-unextended-verify":
+        spec = SimpleNamespace(
+            spec_input_type=SpecInputType.DFLASH_VERIFY, draft_token_num=4
+        )
+        lengths = torch.tensor([8, 16], dtype=torch.int32)
+    else:
+        spec = SimpleNamespace(draft_token_num=4)
+        lengths = torch.tensor([8, 16], dtype=torch.int32)
     batch = SimpleNamespace(seq_lens_cpu=lengths, spec_info=spec)
     assert QwenSparseAttnBackend._speculative_max_row_length(batch, lengths) == 20
 
@@ -485,6 +501,240 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
     assert row_lengths.tolist() == [10, 11, 12, 13, 1, 1, 1, 1]
     assert row_req_pool_indices.tolist() == [3] * 8
     assert row_prefix_lengths.tolist() == [9, 9, 9, 9, 0, 0, 0, 0]
+
+
+def _make_qsa_host_replay_backend(bs: int = 2, num_tokens: int = 8):
+    runner, pool, _ = _make_qsa_runner_and_pool(num_reqs=4)
+    backend = QwenSparseAttnBackend(runner)
+    seq_buf = torch.zeros(num_tokens, dtype=torch.int32)
+    req_buf = torch.zeros(num_tokens, dtype=torch.int32)
+    indexer_meta = QSAIndexerMetadata(
+        sequence_lengths=seq_buf,
+        token_to_batch_idx=torch.arange(num_tokens, dtype=torch.int32),
+        token_slot_table=torch.zeros((num_tokens, 1), dtype=torch.int32),
+        out_cache_loc=torch.zeros(num_tokens, dtype=torch.int64),
+        token_to_kv_pool=pool,
+        compress_ratio=COMPRESS_RATIO,
+        block_topk=BLOCK_TOPK,
+        req_pool_indices=req_buf,
+        is_cuda_graph=True,
+        graph_write_locs=torch.zeros(num_tokens, dtype=torch.int32),
+        graph_compressed_page_table=torch.zeros((num_tokens, 1), dtype=torch.int32),
+        graph_compressed_lengths=torch.zeros(num_tokens, dtype=torch.int32),
+        graph_prefix_lengths=torch.zeros(num_tokens, dtype=torch.int32),
+        decode_logical_positions=torch.zeros(num_tokens, dtype=torch.int32),
+        pending_ring_slots=torch.zeros(num_tokens, dtype=torch.int64),
+        graph_ring_group_locs=torch.zeros(
+            (num_tokens, COMPRESS_RATIO), dtype=torch.int32
+        ),
+    )
+    metadata = qsa_backend_module.QwenSparseAttnMetadata(
+        sequence_lengths=seq_buf,
+        token_to_batch_idx=indexer_meta.token_to_batch_idx,
+        token_slot_table=indexer_meta.token_slot_table,
+        indexer_metadata=indexer_meta,
+        row_req_pool_indices=req_buf,
+        is_cuda_graph=True,
+        req_to_token=backend.req_to_token,
+    )
+    backend._cuda_graph_metadata[(ForwardMode.TARGET_VERIFY, bs)] = metadata
+    return backend, metadata, indexer_meta
+
+
+@pytest.mark.parametrize(
+    ("spec_input_type", "live_seq_lens_cpu", "seq_lens_cpu"),
+    [
+        (
+            SpecInputType.DFLASH_VERIFY,
+            torch.tensor([9], dtype=torch.int32),
+            torch.tensor([13, 1], dtype=torch.int32),
+        ),
+        (
+            SpecInputType.DFLASH_VERIFY,
+            torch.tensor([9], dtype=torch.int32),
+            torch.tensor([9, 1], dtype=torch.int32),
+        ),
+        (
+            SpecInputType.DFLASH_VERIFY,
+            None,
+            torch.tensor([17, 1], dtype=torch.int32),
+        ),
+        (
+            SpecInputType.DFLASH_VERIFY,
+            None,
+            torch.tensor([13, 1], dtype=torch.int32),
+        ),
+        (
+            SpecInputType.DFLASH_VERIFY,
+            None,
+            None,
+        ),
+        (
+            SpecInputType.EAGLE_VERIFY,
+            None,
+            torch.tensor([9, 1], dtype=torch.int32),
+        ),
+    ],
+    ids=[
+        "dflash-live-prefix-with-expanded-host",
+        "dspark-live-prefix-with-unextended-host",
+        "dflash-allocator-upper-bound",
+        "dflash-expanded-host-without-live",
+        "dflash-none-host",
+        "eagle-host",
+    ],
+)
+def test_qsa_host_graph_replay_target_verify_row_lengths(
+    spec_input_type, live_seq_lens_cpu, seq_lens_cpu
+):
+    """Host-fallback graph replay must produce exact causal row lengths
+    [L+1..L+W] across every DFlash/DSpark/EAGLE seq_lens_cpu convention:
+    expanded L+W, unextended prefix L, allocator upper bound nxt_kv_lens_cpu,
+    or absent seq_lens_cpu."""
+    backend, metadata, indexer_meta = _make_qsa_host_replay_backend(bs=2, num_tokens=8)
+    spec_info = SimpleNamespace(
+        spec_input_type=spec_input_type,
+        topk=1,
+        draft_token_num=4,
+        live_seq_lens_cpu=live_seq_lens_cpu,
+    )
+    backend._replay_cuda_graph_metadata(
+        bs=2,
+        req_pool_indices=torch.tensor([3, 0], dtype=torch.int32),
+        seq_lens=torch.tensor([9, 1], dtype=torch.int32),
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        spec_info=spec_info,
+        seq_lens_cpu=seq_lens_cpu,
+        num_padding=1,
+    )
+
+    assert metadata.sequence_lengths.tolist() == [10, 11, 12, 13, 1, 1, 1, 1]
+    assert metadata.row_req_pool_indices[:4].tolist() == [3] * 4
+    assert indexer_meta.graph_prefix_lengths.tolist() == [9, 9, 9, 9, 0, 0, 0, 0]
+    assert indexer_meta.decode_logical_positions.tolist() == [9, 10, 11, 12, 0, 0, 0, 0]
+    assert indexer_meta.graph_compressed_lengths.tolist() == [2, 2, 3, 3, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("num_padding", "live_seq_lens_cpu", "expected_row_lengths"),
+    [
+        (0, torch.tensor([9, 20]), [10, 11, 12, 13, 21, 22, 23, 24]),
+        (1, torch.tensor([9]), [10, 11, 12, 13, 1, 1, 1, 1]),
+        (2, None, [1] * 8),
+    ],
+    ids=["no-padding", "partial-padding", "all-padding"],
+)
+def test_qsa_host_graph_replay_without_device_readback(
+    num_padding, live_seq_lens_cpu, expected_row_lengths
+):
+    backend, metadata, _ = _make_qsa_host_replay_backend(bs=2, num_tokens=8)
+    backend._replay_cuda_graph_metadata(
+        bs=2,
+        req_pool_indices=torch.tensor([3, 2], dtype=torch.int32),
+        # A meta tensor has no storage, so any attempt to read its values fails.
+        seq_lens=torch.empty(2, dtype=torch.int32, device="meta"),
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        spec_info=SimpleNamespace(
+            spec_input_type=SpecInputType.DFLASH_VERIFY,
+            draft_token_num=4,
+            live_seq_lens_cpu=live_seq_lens_cpu,
+        ),
+        seq_lens_cpu=None,
+        num_padding=num_padding,
+    )
+    assert metadata.sequence_lengths.tolist() == expected_row_lengths
+
+
+@pytest.mark.parametrize(
+    ("needs_cpu_seq_lens", "initial_seq_lens_cpu", "expected_host_len"),
+    [
+        (False, torch.tensor([9], dtype=torch.int32), 9),
+        (True, torch.tensor([9], dtype=torch.int32), 13),
+        (True, None, 17),
+    ],
+    ids=[
+        "dspark-unextended-prefix",
+        "dspark-expanded-window",
+        "dspark-allocator-upper-bound",
+    ],
+)
+def test_qsa_dspark_producer_handoff_preserves_eager_bound_and_host_replay(
+    needs_cpu_seq_lens, initial_seq_lens_cpu, expected_host_len
+):
+    """End-to-end producer check from TargetVerifyExecutor.run_non_compact into
+    QSA's eager gather bound and host-fallback graph replay."""
+    from sglang.srt.speculative.dspark_components.dspark_verify import (
+        TargetVerifyExecutor,
+    )
+
+    backend, metadata, indexer_meta = _make_qsa_host_replay_backend(bs=2, num_tokens=8)
+    backend.needs_cpu_seq_lens = needs_cpu_seq_lens
+
+    captured = {}
+    executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
+    executor.verify_num_draft_tokens = 4
+    executor.target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(attn_backend=backend)
+    )
+    executor._verify_backend_self_adds_seq_lens_cache = None
+
+    def capture_verify(
+        *, batch, verify_input, seq_lens_cpu_backup, seq_lens_sum_backup
+    ):
+        captured["seq_lens_cpu"] = batch.seq_lens_cpu
+        captured["verify_input"] = verify_input
+        return None
+
+    executor._forward_prepared_verify = capture_verify
+
+    batch = SimpleNamespace(
+        seq_lens=torch.tensor([9], dtype=torch.int32),
+        seq_lens_cpu=initial_seq_lens_cpu,
+        seq_lens_sum=9 if initial_seq_lens_cpu is not None else None,
+        out_cache_loc=None,
+    )
+    draft_input = SimpleNamespace(
+        nxt_kv_lens_cpu=torch.tensor([17], dtype=torch.int32),
+        nxt_kv_lens_sum=17,
+    )
+    verify_window = SimpleNamespace(
+        positions_2d=torch.arange(9, 13, dtype=torch.int64).unsqueeze(0),
+        verify_cache_loc=torch.arange(4, dtype=torch.int32),
+        iteration_ids=None,
+    )
+    executor.run_non_compact(
+        batch=batch,
+        draft_input=draft_input,
+        verify_ids_2d=torch.zeros((1, 4), dtype=torch.int64),
+        verify_window=verify_window,
+    )
+
+    produced_host_lens = captured["seq_lens_cpu"]
+    verify_input = captured["verify_input"]
+    assert produced_host_lens.tolist() == [expected_host_len]
+
+    # Eager token-slot gather bound must always cover L + W = 13.
+    eager_bound = QwenSparseAttnBackend._speculative_max_row_length(
+        SimpleNamespace(seq_lens_cpu=produced_host_lens, spec_info=verify_input),
+        torch.tensor([10, 11, 12, 13], dtype=torch.int32),
+    )
+    assert eager_bound == expected_host_len + 4
+    assert eager_bound >= 13
+
+    # Host-fallback graph replay must produce exact causal lengths [10..13]
+    # even when the producer passed unextended 9 or allocator upper bound 17.
+    padded_host_lens = torch.tensor([expected_host_len, 1], dtype=torch.int32)
+    backend._replay_cuda_graph_metadata(
+        bs=2,
+        req_pool_indices=torch.tensor([3, 0], dtype=torch.int32),
+        seq_lens=torch.tensor([9, 1], dtype=torch.int32),
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        spec_info=verify_input,
+        seq_lens_cpu=padded_host_lens,
+        num_padding=1,
+    )
+    assert metadata.sequence_lengths.tolist() == [10, 11, 12, 13, 1, 1, 1, 1]
+    assert indexer_meta.graph_prefix_lengths.tolist() == [9, 9, 9, 9, 0, 0, 0, 0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
