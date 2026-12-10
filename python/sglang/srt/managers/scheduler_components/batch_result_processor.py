@@ -775,7 +775,12 @@ class SchedulerBatchResultProcessor:
         logits_output: LogitsProcessorOutput,
     ) -> None:
         if batch.return_logprob:
-            logits_output.finalize_input_logprobs()
+            # A request with flat prompt top logprobs keeps its spans, which
+            # become its flat arrays without a list per row.
+            keep_spans = None
+            if logits_output.input_top_logprobs_val is not None:
+                keep_spans = [req.return_flat_raw_top_logprobs for req in batch.reqs]
+            logits_output.finalize_input_logprobs(keep_top_logprob_spans=keep_spans)
             if logits_output.next_token_logprobs is not None:
                 logits_output.next_token_logprobs = (
                     logits_output.next_token_logprobs.tolist()
