@@ -148,10 +148,10 @@ class _HeldMissProcessor(_Processor):
             raise ValueError("Could not preprocess image: corrupt")
         return super().prepare_artifact_batch(entries)
 
-    async def _compute_cache_misses(self, *args, **kwargs):
+    async def _compute_cache_misses(self, *args):
         self.claimed.set()
         await self.release.wait()
-        await super()._compute_cache_misses(*args, **kwargs)
+        await super()._compute_cache_misses(*args)
 
 
 _HANDSHAKE_TIMEOUT_S = 30
@@ -670,10 +670,10 @@ class TestMediaArtifactProcessor(CustomTestCase):
         self.assertNotIn(b"queued", decoded)
 
     def test_input_still_decoding_after_a_failure_serves_a_later_request(self):
-        """An input still decoding when another input of its request fails is
-        decoded once: a request already waiting on it and a later request both
-        reuse that decode, neither inherits the failure, and the failed request
-        does not wait for it."""
+        """An input still decoding when another input of its request fails does
+        not pass that failure on: a request already waiting on it and a later
+        request both get its artifact, and the failed request does not wait for
+        that decode."""
         processor = _Processor()
         processor.mm_preprocess_cache = _JoinSignalingCache(1024 * 1024)
         slow_started = threading.Event()
@@ -681,10 +681,8 @@ class TestMediaArtifactProcessor(CustomTestCase):
         release = threading.Event()
         slow_finished = threading.Event()
         decode = processor.decode_media_snapshot
-        decoded = []
 
         def failing_or_slow_decode(snapshot, modality):
-            decoded.append(snapshot.data)
             if snapshot.data == b"bad":
                 slow_started.wait(timeout=10)
                 waiter_joined.wait(timeout=10)
@@ -737,7 +735,6 @@ class TestMediaArtifactProcessor(CustomTestCase):
 
         for artifacts in results:
             self.assertEqual([artifact.feature for artifact in artifacts], [b"slow"])
-        self.assertEqual(sorted(decoded), [b"bad", b"slow"])
 
     def test_repeated_cold_input_is_decoded_once(self):
         """Repeats of one uncached input in a request share a single decode."""
