@@ -86,13 +86,13 @@ Every overlapping file across `t98-topk1-sink`, FA-next Prefill (`p-fp8-nvl3`), 
 
 `sgl_nvidia_mega` is a separate plugin repository loaded when `--enable-nvidia-megakernel` is active (`TP4`, `TP8`, `TP16` low-latency points; NOT required for `DEP16`/`DEP32` FlashInfer MegaMoE points).
 
-Both `docker/Dockerfile.cu134` and `docker/Dockerfile` pin the single unified plugin branch **`unified/vr200-fp8-mega`**:
-- **`SGL_NVIDIA_MEGA_REPO`:** `https://gitlab-master.nvidia.com/kaiximatteoc/glm52-rubin-repro.git`
-- **`SGL_NVIDIA_MEGA_COMMIT`:** `24e340b6f5fcc05fcfc06caa8e5cc24a8674f081`
+Both `docker/Dockerfile.cu134` and `docker/Dockerfile` pin the public unified plugin branch **`glm53-fp8kv-rubin`** on GitHub (SOLIS-scanned, no GitLab PAT required):
+- **`SGL_NVIDIA_MEGA_REPO`:** `https://github.com/mattteochen/sgl-nvidia-mega.git` ([`glm53-fp8kv-rubin`](https://github.com/mattteochen/sgl-nvidia-mega/tree/glm53-fp8kv-rubin))
+- **`SGL_NVIDIA_MEGA_COMMIT`:** `a5f57b5aed7f45fa04bd68f3087116c494753e33`
 
-### Upstream `sgl-project/sgl-nvidia-mega` `main` (`ae42f19`) vs `unified/vr200-fp8-mega` Delta
+### Upstream `sgl-project/sgl-nvidia-mega` `main` (`ae42f19`) vs `glm53-fp8kv-rubin` Delta
 
-| VR200 SM107 Megakernel Stack | Upstream `main` (`ae42f19`) Status | What Is in `unified/vr200-fp8-mega` Delta |
+| VR200 SM107 Megakernel Stack | Upstream `main` (`ae42f19`) Status | What Is in `glm53-fp8kv-rubin` Delta |
 |---|---|---|
 | **`TP16 AGG c=1` (`X = 1094.37`, `shuw`)** | **Merged** via [`sgl-nvidia-mega#19`](https://github.com/sgl-project/sgl-nvidia-mega/pull/19) (`5aeb11a5`, `glm5_3/sm107` + `spec_step`, `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS`) | API v2/v4 dual compatibility in `glm5_3/sm107/verify_tail.py` and `spec_step/{hooks,lifted,runner}.py` (upstream `main` bumped to API v4 via `#136`/`#39`/`#144`; this branch runs API v2) |
 | **`6×TP4 v7` SM107 (`X = 339–378`)** | **Not yet merged** — `main` has [`#75`](https://github.com/sgl-project/sgl-nvidia-mega/pull/75) (`targets.py` / `sm107/tp4.py` `RUBIN` 212 SMs), but [`#102`](https://github.com/sgl-project/sgl-nvidia-mega/pull/102) (`v7`, `2c0a9cd`) is still **OPEN** | Merged `#102` (`Nvfp4MoePacked`, `MlaUvProj16`, `MlaPrologue16`, `IndexerQProj16`, `GlmLLMnnvlFp32ZeroOneshot`, `indexer_split`, API 2/3/4 `spec.py`) + **7 surgical SM107 port fixes** (`ll/{moe,attention,hops,sparse_mla}.py` `(10, 7)` relaxation; `sm107/tp4.py` `lm_head` M=1-only TGV cap; `ll/gemm.py` opt-in `SGLANG_NVIDIA_MEGAKERNEL_GLM_RUBIN_ROUTER_SPLITK=1`; `ll/csrc/distributed/glm_ll_mnnvl_oneshot.cuh` nvcc 13.4 `.template with_dtype<fp32_t>()`) |
@@ -136,9 +136,7 @@ Clone the branch and build with `docker/Dockerfile.cu134`:
 git clone -b glm53-fp8kv-rubin https://gitlab-master.nvidia.com/dl/sglang/sglang.git
 cd sglang
 
-# NOTE: SGL_NVIDIA_MEGA_REPO points to internal GitLab (requires credentials inside Docker).
-# Pass an authenticated HTTPS URL via --build-arg SGL_NVIDIA_MEGA_REPO, or build with
-# ENABLE_SGL_NVIDIA_MEGA=0 and install /sgl-workspace/sgl-nvidia-mega separately.
+# SGL_NVIDIA_MEGA_REPO defaults to the public GitHub fork (no GitLab PAT required inside Docker).
 DOCKER_BUILDKIT=1 docker build \
   -f docker/Dockerfile.cu134 \
   --build-arg BRANCH_TYPE=local \
@@ -147,8 +145,6 @@ DOCKER_BUILDKIT=1 docker build \
   --build-arg SGL_WHEELS_SOURCE=source \
   --build-arg INSTALL_AI_DYNAMO=1 \
   --build-arg ENABLE_SGL_NVIDIA_MEGA=1 \
-  --build-arg SGL_NVIDIA_MEGA_REPO="https://oauth2:${GITLAB_TOKEN}@gitlab-master.nvidia.com/kaiximatteoc/glm52-rubin-repro.git" \
-  --build-arg SGL_NVIDIA_MEGA_COMMIT="24e340b6f5fcc05fcfc06caa8e5cc24a8674f081" \
   -t sglang:glm53-fp8kv-rubin-cu134 \
   .
 ```
