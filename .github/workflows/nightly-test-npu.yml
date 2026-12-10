@@ -528,7 +528,6 @@ jobs:
 #      run_start_metadata: ${{ needs.set-image-config.outputs.run_start_metadata }}
 #      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
 #      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
-
   nightly-poc-multi-node-mix-tests:
     name: multi-node-mix-poc
     if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-mix-tests,')) }}
