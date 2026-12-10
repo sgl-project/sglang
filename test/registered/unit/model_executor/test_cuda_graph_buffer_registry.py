@@ -1117,6 +1117,47 @@ class TestFillOncePolicy(unittest.TestCase):
 
 
 class TestGlobalLiveTokenCount(unittest.TestCase):
+    def test_original_ragged_layout_overrides_padded_metadata(self):
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_decode_registry,
+            build_prefill_registry,
+        )
+
+        for builder in (build_decode_registry, build_prefill_registry):
+            kwargs = dict(
+                device=torch.device("cpu"),
+                max_bs=4,
+                max_num_token=4,
+                cache_loc_dtype=torch.int64,
+                enable_global_num_token_non_padded=True,
+                share_pool=False,
+            )
+            if builder is build_decode_registry:
+                kwargs.update(seq_len_fill_value=0, register_global_num_tokens=False)
+            registry = builder(**kwargs)
+            scalar = registry.get_slot("global_num_token_non_padded").buffer
+            pointer = scalar.data_ptr()
+            for host_count in (True, False):
+                for live in (2, 0, 4):
+                    with self.subTest(builder=builder, host=host_count, live=live):
+                        fb = _MiniForwardBatch(
+                            global_num_token_non_padded=torch.tensor(4),
+                            global_num_token_non_padded_cpu=4,
+                        )
+                        fb.ragged_verify_layout = SimpleNamespace(
+                            total_verify_tokens=live if host_count else None,
+                            qo_indptr_device=torch.tensor([0, live], dtype=torch.int32),
+                        )
+                        registry.fill_from(
+                            fb,
+                            raw_bs=2,
+                            padded_bs=4,
+                            raw_num_tokens=4,
+                            padded_num_tokens=4,
+                        )
+                        self.assertEqual(scalar.data_ptr(), pointer)
+                        self.assertEqual(int(scalar), live)
+
     def test_replay_retains_global_count_while_local_count_uses_padded_shard(self):
         from sglang.srt.model_executor.cuda_graph_buffer_registry import (
             build_decode_registry,

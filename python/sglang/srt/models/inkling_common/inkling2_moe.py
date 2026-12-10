@@ -1497,15 +1497,18 @@ class Inkling2MoE(nn.Module):
         ):
             raise ValueError("Inkling2 experts support tensor or expert parallelism")
         self.layer_id = layer_id
-        self._record_distribution = (
+        record_distribution = (
             get_exec().moe.expert_distribution_recorder_mode is not None
         )
+        # Tensor shards see the same complete token rows and physical IDs.
+        # The recorder reduces over WORLD, so record once within each TP group.
+        self._record_distribution = record_distribution and parallel.moe_tp_rank == 0
         self.gate = Inkling2Gate(config)
         checkpoint_prefix = "model." + prefix + ".experts."
         self.experts = Inkling2Experts(
             config, config.n_routed_experts, checkpoint_prefix, quant_config, layer_id
         )
-        if self._record_distribution and not self.experts.uses_hip_path():
+        if record_distribution and not self.experts.uses_hip_path():
             raise ValueError(
                 "Inkling2 distribution recording requires the ROCm quantized expert path; SM120 and MegaMoE recording are unsupported"
             )

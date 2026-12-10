@@ -598,7 +598,16 @@ class CudaGraphBufferRegistry:
 
 def _register_global_num_token_non_padded(reg: CudaGraphBufferRegistry) -> None:
     def post_fill(buf, fb, ctx):
-        if fb.global_num_token_non_padded_cpu is not None:
+        # This slot is enabled for Inkling recording. Use the original live
+        # ragged layout, before capture adds phantom request lengths to cover
+        # the tier. Its final device indptr also works for GPU-only layouts.
+        layout = getattr(fb, "ragged_verify_layout", None)
+        if layout is not None:
+            if layout.total_verify_tokens is not None:
+                buf.fill_(layout.total_verify_tokens)
+            else:
+                buf.copy_(layout.qo_indptr_device[-1].reshape_as(buf))
+        elif fb.global_num_token_non_padded_cpu is not None:
             buf.fill_(fb.global_num_token_non_padded_cpu)
         elif fb.global_num_token_non_padded is not None:
             buf.copy_(fb.global_num_token_non_padded.reshape_as(buf))

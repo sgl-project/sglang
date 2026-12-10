@@ -637,6 +637,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
             raise ValueError("Inkling2 requires full-width convolution states")
         recording = get_exec().moe.expert_distribution_recorder_mode
         if recording is not None:
+            if get_parallel().attn_cp_size != 1:
+                raise ValueError(
+                    "Inkling2 distribution recording does not support context parallelism"
+                )
             if not get_platform().is_hip or not get_moe_a2a_backend().is_none():
                 raise ValueError(
                     "Inkling2 distribution recording requires ROCm and moe-a2a-backend=none"

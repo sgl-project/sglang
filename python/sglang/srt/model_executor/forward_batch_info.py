@@ -1430,6 +1430,19 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         else:
             num_tokens = 0
         if enable_global_num_token_non_padded():
+            # Compact Inkling verification stores padded tier rows in input_ids.
+            # Only its recorder needs the original layout's live prefix here;
+            # other models keep their existing row/shard metadata contract.
+            if (
+                enable_inkling2_recorder_token_count()
+                and self.ragged_verify_layout is not None
+            ):
+                layout = self.ragged_verify_layout
+                if layout.total_verify_tokens is None:
+                    self.global_num_token_non_padded = layout.qo_indptr_device[-1]
+                    self.global_num_token_non_padded_cpu = None
+                    return
+                num_tokens = layout.total_verify_tokens
             if _kernel_writes_metadata(device):
                 # A kernel writes the 0-dim count; see _host_ints_to_device.
                 self.global_num_token_non_padded = _host_ints_to_device(
