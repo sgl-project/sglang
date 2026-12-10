@@ -3754,7 +3754,16 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
-        with ExitStack() as mm_cleanup:
+        with ExitStack() as ticket_cleanup, ExitStack() as mm_cleanup:
+            if (
+                recv_req.pp_prefetch_ticketed is True
+                and self.enable_unified_cache_external_linker
+            ):
+                # The source already issued the ticket. An early validation
+                # return on this stage still owes the worker an empty vote.
+                ticket_cleanup.callback(
+                    self.tree_cache.linker.pp_tickets.skip_unbound, recv_req.rid
+                )
             if isinstance(
                 recv_req.mm_inputs, (MultimodalInputs, MultimodalProcessorOutput)
             ):
@@ -3929,7 +3938,10 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
-        if recv_req.pp_prefetch_ticketed is True:
+        if (
+            recv_req.pp_prefetch_ticketed is True
+            and not self.enable_unified_cache_external_linker
+        ):
             self.tree_cache.bind_prefetch_ticket(req.rid)
         self._maybe_namespace_elastic_radix_cache(req)
         self._record_kv_event_lora_name(req, recv_req.lora_name)
@@ -4253,6 +4265,7 @@ class Scheduler(
             self.enable_unified_cache_external_linker
             and get_parallel().pp_size > 1
             and self.tree_cache.linker is not None
+            and self.tree_cache.linker.load_mode == "layer_wise"
         )
 
     def _bind_pp_linker_arrival(
@@ -4332,6 +4345,17 @@ class Scheduler(
     def _bind_pp_arrival_prefetch(self, req: Req, recv_req) -> None:
         """PP0 decides the request's L3 ticket on arrival; every stage takes the
         prefix match behind that decision at the same step."""
+        linker = getattr(self.tree_cache, "linker", None)
+        if linker is not None:
+            tickets = linker.pp_tickets
+            if (
+                tickets is not None
+                and self.disaggregation_mode != DisaggregationMode.DECODE
+            ):
+                recv_req.pp_prefetch_ticketed = tickets.bind(
+                    req, recv_req.pp_prefetch_ticketed
+                )
+            return
         controller = self.tree_cache.cache_controller
         if controller is None or controller.pp_prefetch_command_group is None:
             return
@@ -6829,7 +6853,7 @@ class Scheduler(
                 or (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
-                    and self.tree_cache.linker.prefetches
+                    and self.tree_cache.linker.has_pending_prefetch()
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -6984,7 +7008,9 @@ class Scheduler(
             ):
                 # An offload pins its nodes until its ack commits.
                 linker = self.tree_cache.linker
-                idle &= not linker.prefetches and not linker.pending_offloads
+                idle &= (
+                    not linker.has_pending_prefetch() and not linker.pending_offloads
+                )
 
         return idle
 

@@ -31,7 +31,7 @@ def handle_hicache(server_args: Any):
     )
 
     config = cfg.unified_cache_external_linker_config
-    _, _, _, backend_config = parse_linker_load_options(config)
+    load_mode, _, _, backend_config = parse_linker_load_options(config)
     if cfg.unified_cache_external_linker_backend == "dynamic" and (
         cfg.enable_unified_cache_external_linker or config is not None
     ):
@@ -44,7 +44,7 @@ def handle_hicache(server_args: Any):
     ):
         raise ValueError("--enable-linker-mla-dedup requires the Mooncake linker.")
     if cfg.enable_unified_cache_external_linker:
-        if cfg.pp_size > 1:
+        if cfg.pp_size > 1 and load_mode == "layer_wise":
             if cfg.disaggregation_mode != "prefill":
                 raise ValueError(
                     "--enable-unified-cache-external-linker with --pp-size > 1 "

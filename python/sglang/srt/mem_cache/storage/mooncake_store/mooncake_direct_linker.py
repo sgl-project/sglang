@@ -265,7 +265,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             for name in self.pools
         }
         # PP0 probes every stage's keys, so it records each stage's suffixes.
-        self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
+        self.pp_stage_suffixes = (
+            self._gather_pp_stage_suffixes(params, local_suffixes)
+            if self.load_mode == "layer_wise"
+            else None
+        )
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
                 params, local_suffixes
@@ -317,7 +321,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
         self.lookup_thread: threading.Thread | None = None
-        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+        if (
+            self.load_mode == "prefetch"
+            and params.pp_size == 1
+            and self.prefetch_async_lookup
+        ):
             self.lookup_thread = threading.Thread(
                 target=self.lookup_thread_func,
                 daemon=True,
@@ -441,10 +449,79 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         page_keys = list(kv.keys)
         if not page_keys:
             return []
-        result = self.storage.batch_exists_v2(page_keys, expanded)
+        if self.load_mode == "prefetch" and self.storage.pp_size > 1:
+            # A local ticket can vote for a shorter window after its lookup.
+            # Lease every candidate window until the stages select the boundary.
+            result = self.storage.batch_exists_v2(page_keys, expanded, probe=False)
+        else:
+            result = self.storage.batch_exists_v2(page_keys, expanded)
         restorable = result.restorable_prefix_pages or []
         self._record_lookup(rid, restorable)
         return restorable
+
+    def prepare_pp_lookup(self, groups, windows):
+        """Collect the keys actually owned by each stage, including sparse sidecars."""
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        widths = {PoolName.KV: 0, PoolName.MAMBA: 1}
+        widths.update(
+            {window.pool_name: window.full_window_pages for window in windows}
+        )
+        layout = set()
+        try:
+            if (
+                isinstance(self.storage, MooncakeStore)
+                and self.storage.unified_suffixes is None
+            ):
+                namespace = self.storage.pp_query_namespace()
+                objects = self.storage.pp_query_layout()
+                layout = {
+                    (source, widths[source], suffix, namespace)
+                    for name, source in self.pool_group.sources.items()
+                    for suffix in objects[name]
+                }
+        except Exception:
+            logger.warning(
+                "Cannot describe this Mooncake shard for PP0 lookup", exc_info=True
+            )
+        for group in groups:
+            peers = [None] * torch.distributed.get_world_size(group)
+            torch.distributed.all_gather_object(peers, layout, group=group)
+            if any(not peer for peer in peers):
+                layout = set()
+            else:
+                layout = set().union(*peers)
+        if len({entry[3] for entry in layout}) != 1:
+            return None
+        pool_suffixes = {}
+        pool_widths = {}
+        for source, width, suffix, _ in sorted(layout, key=lambda item: item[2]):
+            if pool_widths.setdefault(source, width) != width:
+                return None
+            pool_suffixes.setdefault(source, []).append(suffix)
+
+        def lookup(rid, pages):
+            transfers = [
+                PoolTransfer(
+                    name,
+                    keys=pages[-width:] if width else pages,
+                    hit_policy=(
+                        PoolHitPolicy.TRAILING_PAGES
+                        if width
+                        else PoolHitPolicy.ALL_PAGES
+                    ),
+                )
+                for name, width in pool_widths.items()
+            ]
+            result = self.storage.batch_exists_v2(
+                pages, transfers, pool_suffixes=pool_suffixes
+            )
+            self.stats["lookup"] += 1
+            return result.restorable_prefix_pages or []
+
+        return lookup
 
     def submit_lookup(
         self, rid: str, transfers: list[PoolTransfer]

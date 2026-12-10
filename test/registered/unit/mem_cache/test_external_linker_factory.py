@@ -111,6 +111,20 @@ class TestExternalLinkerConfig(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 UnifiedCacheLinkerConfig.from_dict(value)
 
+    def test_pipeline_prefetch_accepts_dynamic_linker(self):
+        handle_hicache(
+            ServerArgs(
+                model_path="dummy",
+                pp_size=2,
+                enable_unified_cache_external_linker=True,
+                unified_cache_external_linker_backend="dynamic",
+                unified_cache_external_linker_config={
+                    **_CONFIG,
+                    "load_mode": "prefetch",
+                },
+            )
+        )
+
     def test_invalid_config_in_server_args(self):
         for backend in ("dynamic", "mooncake", "mori"):
             for enabled in (False, True):
