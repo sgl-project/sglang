@@ -133,6 +133,7 @@ from sglang.srt.parser.jinja_template_utils import (
 from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
     BaseReasoningFormatDetector,
+    GptOssDetector,
     IQuestQ1ReasoningDetector,
     ReasoningParser,
 )
@@ -539,7 +540,7 @@ class OpenAIServingChat(OpenAIServingBase):
             template = self.tokenizer_manager.tokenizer.chat_template
         return jinja_template_reads_reasoning_content(template)
 
-    def _reasoning_think_tokens(self) -> tuple[str, str] | None:
+    def _resolve_reasoning_detector(self):
         detector = self._reasoning_detector
         if detector is None and self.reasoning_parser:
             try:
@@ -550,7 +551,11 @@ class OpenAIServingChat(OpenAIServingBase):
                 ).detector
             except ValueError:
                 detector = None
-        if isinstance(detector, ResponseTemplateReasoningDetector):
+        return detector
+
+    def _reasoning_think_tokens(self) -> tuple[str, str] | None:
+        detector = self._resolve_reasoning_detector()
+        if isinstance(detector, (ResponseTemplateReasoningDetector, GptOssDetector)):
             return None
         if isinstance(detector, BaseReasoningFormatDetector):
             return detector.think_start_token, detector.think_end_token
@@ -586,6 +591,12 @@ class OpenAIServingChat(OpenAIServingBase):
             last_reasoning = messages[-1].get("reasoning_content")
             if last_reasoning is None:
                 last_reasoning = messages[-1].get("reasoning")
+            if (
+                last_content is None
+                and request.continue_final_message
+                and isinstance(last_reasoning, str)
+            ):
+                last_content = ""
             # Only process string content, ignore multimodal content (lists)
             if isinstance(last_content, str):
                 if request.continue_final_message:
@@ -647,7 +658,7 @@ class OpenAIServingChat(OpenAIServingBase):
         Returns:
             Updated prompt_ids with assistant prefix appended
         """
-        detector = self._reasoning_detector
+        detector = self._resolve_reasoning_detector()
         if isinstance(detector, ResponseTemplateReasoningDetector):
             prompt = self.tokenizer_manager.tokenizer.decode(
                 prompt_ids,

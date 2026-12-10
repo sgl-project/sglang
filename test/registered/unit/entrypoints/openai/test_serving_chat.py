@@ -4720,6 +4720,68 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(req_without_content._continuation_prefix, "")
         self.assertEqual("".join(chr(t) for t in adapted_empty.input_ids), prompt)
 
+        # GptOssDetector also uses channel framing (`<|channel|>analysis...<|end|>`
+        # followed by a separate final channel opener), so skip flat think markup.
+        self.tm._config_overrides.pop("reasoning_parser", None)
+        self.tm._config_overrides.pop("tool_call_parser", None)
+        self._setup_fallback("gpt-oss")
+        self.assertEqual(self.chat.reasoning_parser, "gpt-oss")
+        req_gpt_oss = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "Ans",
+                },
+            ],
+            continue_final_message=True,
+        )
+        _, prefix_gpt_oss = self.chat._handle_last_assistant_message(
+            [
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "Ans",
+                },
+            ],
+            req_gpt_oss,
+        )
+        self.assertEqual(prefix_gpt_oss, "Ans")
+        self.assertEqual(req_gpt_oss._continuation_prefix, "Ans")
+
+        # Callers that do not coerce `content=None` before `_handle_last_assistant_message`
+        # (such as the dsv32 encoding path) should still preserve `reasoning_content`.
+        self._setup_fallback("qwen3")
+        req_null_content = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Step 1",
+                    "content": None,
+                },
+            ],
+            continue_final_message=True,
+        )
+        remaining, prefix_null = self.chat._handle_last_assistant_message(
+            [
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Step 1",
+                    "content": None,
+                },
+            ],
+            req_null_content,
+        )
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(prefix_null, "<think>\nStep 1")
+        self.assertEqual(req_null_content._continuation_prefix, "<think>\nStep 1")
+
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
     def _setup_fallback(self, parser_name):
