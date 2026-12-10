@@ -1282,6 +1282,7 @@ def resolve_engram_config(columns: int) -> EngramConfig:
         config.placement == EngramPlacement.GPU
         and is_cuda()
         and tp > 1
+        and not get_exec().features.enable_memory_saver
         and _tp_in_one_nvlink_domain()
     ):
         lookup = EngramLookup.PEER_READ
