@@ -78,6 +78,7 @@ from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
 from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 if TYPE_CHECKING:
+    from sglang.srt.layers.aux_hidden_states import AuxCaptureSelector
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -679,6 +680,7 @@ class TpModelWorker(BaseTpWorker):
         skip_attn_backend_init: Optional[bool] = None,  # deprecated
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
+        aux_capture_indices: Optional[AuxCaptureSelector] = None,
         pp_loras: Optional[set[Optional[str]]] = None,
         return_iteration_ids: bool = False,
         input_ids_from_graph: bool = False,
@@ -707,6 +709,7 @@ class TpModelWorker(BaseTpWorker):
                 batch if folded is None else folded.batch,
                 self.model_runner,
                 capture_hidden_mode=capture_hidden_mode,
+                aux_capture_indices=aux_capture_indices if folded is None else None,
                 return_hidden_states_before_norm=False,
                 input_ids_from_graph=input_ids_from_graph,
                 pp_loras=pp_loras,
@@ -718,6 +721,9 @@ class TpModelWorker(BaseTpWorker):
             assert forward_batch is not None
             assert capture_hidden_mode is None, (
                 "capture_hidden_mode override requires a ScheduleBatch input"
+            )
+            assert aux_capture_indices is None, (
+                "aux_capture_indices override requires a ScheduleBatch input"
             )
 
         # Deprecated kwarg: pre-planners mark the batch themselves now.

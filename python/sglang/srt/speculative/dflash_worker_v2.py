@@ -32,6 +32,7 @@ from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+from sglang.srt.layers.aux_hidden_states import AuxCaptureSelector, select_aux_rows
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,
@@ -53,6 +54,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     compute_position,
     enable_num_token_non_padded,
+    get_server_return_hidden_states_mode,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import SamplingPrewarmResult
@@ -87,8 +89,10 @@ from sglang.srt.speculative.dflash_draft_l2_prefetch import (
 )
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    DraftKVRingTailPlan,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
+    plan_draft_kv_ring_tail,
 )
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -146,6 +150,7 @@ from sglang.srt.speculative.dspark_components.dspark_verify import (
 )
 from sglang.srt.speculative.lilicorr_utils import (
     build_lilicorr_draft_sampler,
+    has_lilicorr_draft_config,
     propose_lilicorr_block,
     publish_anchor,
     resolve_sampling_enabled,
@@ -604,11 +609,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.corrector_context: Optional[CorrectorContext] = None
+        draft_hf_config = (
+            target_worker.model_runner.spec_aux_config.draft_model_config.hf_config
+        )
         self.has_corrector = (
-            parse_dflash_draft_config(
-                draft_hf_config=target_worker.model_runner.spec_aux_config.draft_model_config.hf_config
-            ).corrector
+            parse_dflash_draft_config(draft_hf_config=draft_hf_config).corrector
             is not None
+        )
+        self.has_lilicorr = has_lilicorr_draft_config(draft_hf_config=draft_hf_config)
+        # All PP stages compute the ring span from config so non-last stages
+        # agree on tail-only capture and PP proxy transfer without holding the ring.
+        self._draft_kv_ring_span: Optional[int] = (
+            draft_kv_ring_rows_per_req_from_config(draft_hf_config)
+            * get_parallel().attn_dcp_size
+            if get_spec().speculative_dflash_draft_kv_ring
+            else None
         )
         if self.has_corrector:
             disagg = get_disagg()
@@ -3312,6 +3327,64 @@ class DFlashWorkerV2(BaseSpecWorker):
     ) -> DFlashDraftInputV2:
         return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
 
+    def _plan_prefill_ring_tail(
+        self, batch: ScheduleBatch
+    ) -> Tuple[
+        Optional[DraftKVRingTailPlan],
+        CaptureHiddenMode,
+        Optional[AuxCaptureSelector],
+    ]:
+        """Plan tail-only aux capture and projection for a draft KV ring extend.
+
+        Returns ``(plan, capture_mode, aux_capture_indices)``. Non-last PP stages
+        and the draft-hosting last stage call the same helper so every stage
+        agrees on whether to skip or slice aux hidden states.
+        """
+        ring_span = (
+            self.draft_kv_ring.span
+            if self.draft_kv_ring is not None
+            else getattr(self, "_draft_kv_ring_span", None)
+        )
+        if (
+            ring_span is None
+            or getattr(self, "has_corrector", False)
+            or getattr(self, "corrector", None) is not None
+            or getattr(self, "has_lilicorr", False)
+            or getattr(self, "lilicorr", None) is not None
+            or batch.forward_mode.is_idle()
+            or not (batch.forward_mode.is_extend() or batch.is_extend_in_batch)
+            or batch.extend_lens is None
+            or batch.prefix_lens is None
+            or getattr(batch, "return_hidden_states_mode", CaptureHiddenMode.NULL)
+            != CaptureHiddenMode.NULL
+            or get_server_return_hidden_states_mode() != CaptureHiddenMode.NULL
+            or get_exec().features.aux_hidden_state_capture is not None
+        ):
+            return None, CaptureHiddenMode.FULL, None
+
+        plan = plan_draft_kv_ring_tail(
+            batch.reqs,
+            batch.prefix_lens,
+            batch.extend_lens,
+            span=ring_span,
+            decoding_reqs=getattr(batch, "decoding_reqs", None),
+        )
+        if plan.is_empty:
+            return plan, CaptureHiddenMode.NULL, None
+        if plan.is_full:
+            return plan, CaptureHiddenMode.FULL, None
+
+        can_filter_target = (
+            get_parallel().attn_cp_size == 1
+            and getattr(batch, "tbo_split_seq_index", None) is None
+            and not getattr(batch, "can_run_dp_prefill_cuda_graph", False)
+            and not get_exec().features.enable_encoder_swa_bounded_replay
+        )
+        aux_capture_indices = (
+            plan.row_selector(self.device) if can_filter_target else None
+        )
+        return plan, CaptureHiddenMode.FULL, aux_capture_indices
+
     def forward_batch_generation(
         self,
         batch: ScheduleBatch,
@@ -3319,10 +3392,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if not self._hosts_draft:
+            _, capture_mode, aux_capture_indices = self._plan_prefill_ring_tail(batch)
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
+                capture_hidden_mode=capture_mode,
+                aux_capture_indices=aux_capture_indices,
             )
             batch_output.new_seq_lens = batch.seq_lens
             if on_publish is not None:
@@ -3341,11 +3416,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._note_non_decode_step()
             self._wait_for_fused_hicache_load(batch)
-            # Target prefill: capture DFlash aux hidden states for prompt tokens.
+            tail_plan, capture_mode, aux_capture_indices = self._plan_prefill_ring_tail(
+                batch
+            )
+            # Target prefill: capture DFlash aux hidden states for prompt tokens
+            # (or only the ring's surviving tail rows).
             batch_output = self.target_worker.forward_batch_generation(
                 batch,
                 pp_proxy_tensors=pp_proxy_tensors,
-                capture_hidden_mode=CaptureHiddenMode.FULL,
+                capture_hidden_mode=capture_mode,
+                aux_capture_indices=aux_capture_indices,
                 return_iteration_ids=True,
             )
             iteration_ids, batch_output.iteration_ids = batch_output.iteration_ids, None
@@ -3369,76 +3449,142 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
                 return batch_output
 
-            if logits_output.hidden_states is None:
-                raise RuntimeError(
-                    "DFLASH requires target aux hidden capture for prefill, but got None. "
-                    "Make sure the target model has DFlash layers-to-capture configured."
-                )
-
             if batch.extend_lens is None or batch.prefix_lens is None:
                 raise RuntimeError(
                     "DFLASH expected extend_lens / prefix_lens to be populated in extend mode, "
                     "but got None."
                 )
 
-            # Materialize prompt tokens into the draft KV cache immediately. This is required
-            # for radix cache safety (the scheduler may update radix after prefill returns).
-            device = next_token_ids.device
-            # Enqueue metadata copies without waiting for the target prefill's
-            # outstanding GPU work; the same stream orders their consumers.
-            ctx_lens = async_h2d(batch.extend_lens, dtype=torch.int32, device=device)
-            draft_seq_lens = async_h2d(
-                batch.prefix_lens, dtype=torch.int32, device=device
-            )
-
-            if batch.out_cache_loc is None:
-                raise RuntimeError(
-                    "DFLASH prefill expected out_cache_loc, but got None."
-                )
-            positions, _ = compute_position(
-                self.model_runner.prefill_attention_backend_str,
-                draft_seq_lens,
-                ctx_lens,
-                int(sum(batch.extend_lens)),
-            )
-            if self.draft_kv_ring is not None:
+            if tail_plan is not None and tail_plan.is_empty:
+                # Intermediate chunks with no tokens inside any request's final
+                # ring window still record min_pos on the first chunk, then skip
+                # all aux projection and draft KV writes.
                 self.draft_kv_ring.record_floors(
                     batch.reqs,
                     batch.prefix_lens,
                     self.model_runner.req_to_token_pool.req_generation,
                 )
-                draft_cache_loc = self.draft_kv_ring.extend_locs(
+                logits_output.hidden_states = None
+                batch_output.next_draft_input = self._make_next_draft_input_prefill(
+                    bonus_tokens=next_token_ids,
+                    seq_lens=new_seq_lens,
+                )
+                return batch_output
+
+            if logits_output.hidden_states is None:
+                raise RuntimeError(
+                    "DFLASH requires target aux hidden capture for prefill, but got None. "
+                    "Make sure the target model has DFlash layers-to-capture configured."
+                )
+
+            # Materialize prompt tokens into the draft KV cache immediately. This is required
+            # for radix cache safety (the scheduler may update radix after prefill returns).
+            device = next_token_ids.device
+
+            if batch.out_cache_loc is None:
+                raise RuntimeError(
+                    "DFLASH prefill expected out_cache_loc, but got None."
+                )
+            if tail_plan is not None and tail_plan.is_partial:
+                self.draft_kv_ring.record_floors(
+                    batch.reqs,
+                    batch.prefix_lens,
+                    self.model_runner.req_to_token_pool.req_generation,
+                )
+                target_hidden = logits_output.hidden_states
+                num_rows = int(target_hidden.shape[0])
+                if num_rows == tail_plan.total_kept:
+                    pass
+                elif num_rows >= tail_plan.total_extend:
+                    selector = (
+                        aux_capture_indices
+                        if aux_capture_indices is not None
+                        else tail_plan.row_selector(target_hidden.device)
+                    )
+                    target_hidden = select_aux_rows(target_hidden, selector)
+                else:
+                    raise ValueError(
+                        "DFLASH tail capture row mismatch: "
+                        f"target_hidden={num_rows}, kept={tail_plan.total_kept}, "
+                        f"extend={tail_plan.total_extend}."
+                    )
+                kept_pos_starts = async_h2d(
+                    tail_plan.pos_starts, dtype=torch.int32, device=device
+                )
+                kept_lens = async_h2d(
+                    tail_plan.kept_lens, dtype=torch.int32, device=device
+                )
+                positions, _ = compute_position(
+                    self.model_runner.prefill_attention_backend_str,
+                    kept_pos_starts,
+                    kept_lens,
+                    tail_plan.total_kept,
+                )
+                draft_cache_loc = self.draft_kv_ring.extend_tail_locs(
                     req_pool_indices=batch.req_pool_indices,
+                    plan=tail_plan,
                     positions=positions,
-                    extend_lens=ctx_lens,
-                    seq_ends=draft_seq_lens + ctx_lens,
+                    kept_lens_gpu=kept_lens,
+                )
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=target_hidden,
+                    cache_loc=draft_cache_loc,
+                    swa_cache_loc=None,
+                    positions=positions,
                 )
             else:
-                # The draft KV goes to the slots the target prefill just wrote.
-                draft_cache_loc = self._draft_write_ids(iteration_ids)
-            self._append_target_hidden_to_draft_kv_by_loc(
-                target_hidden=logits_output.hidden_states,
-                cache_loc=draft_cache_loc,
-                swa_cache_loc=(
-                    None
-                    if self.draft_kv_ring is not None
-                    else self._draft_write_ids(
-                        iteration_ids, IdSpaceKind.SLIDING_WINDOW
-                    )
-                ),
-                positions=positions,
-                extend_lens=ctx_lens,
-                corrector_locs=(
-                    self.corrector_context.extend_locs(
-                        batch,
-                        positions,
-                        ctx_lens,
+                # Enqueue metadata copies without waiting for the target prefill's
+                # outstanding GPU work; the same stream orders their consumers.
+                ctx_lens = async_h2d(
+                    batch.extend_lens, dtype=torch.int32, device=device
+                )
+                draft_seq_lens = async_h2d(
+                    batch.prefix_lens, dtype=torch.int32, device=device
+                )
+                positions, _ = compute_position(
+                    self.model_runner.prefill_attention_backend_str,
+                    draft_seq_lens,
+                    ctx_lens,
+                    int(sum(batch.extend_lens)),
+                )
+                if self.draft_kv_ring is not None:
+                    self.draft_kv_ring.record_floors(
+                        batch.reqs,
+                        batch.prefix_lens,
                         self.model_runner.req_to_token_pool.req_generation,
                     )
-                    if self.corrector is not None
-                    else None
-                ),
-            )
+                    draft_cache_loc = self.draft_kv_ring.extend_locs(
+                        req_pool_indices=batch.req_pool_indices,
+                        positions=positions,
+                        extend_lens=ctx_lens,
+                        seq_ends=draft_seq_lens + ctx_lens,
+                    )
+                else:
+                    # The draft KV goes to the slots the target prefill just wrote.
+                    draft_cache_loc = self._draft_write_ids(iteration_ids)
+                self._append_target_hidden_to_draft_kv_by_loc(
+                    target_hidden=logits_output.hidden_states,
+                    cache_loc=draft_cache_loc,
+                    swa_cache_loc=(
+                        None
+                        if self.draft_kv_ring is not None
+                        else self._draft_write_ids(
+                            iteration_ids, IdSpaceKind.SLIDING_WINDOW
+                        )
+                    ),
+                    positions=positions,
+                    extend_lens=ctx_lens,
+                    corrector_locs=(
+                        self.corrector_context.extend_locs(
+                            batch,
+                            positions,
+                            ctx_lens,
+                            self.model_runner.req_to_token_pool.req_generation,
+                        )
+                        if self.corrector is not None
+                        else None
+                    ),
+                )
 
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None

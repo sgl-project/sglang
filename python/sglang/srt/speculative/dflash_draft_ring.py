@@ -29,19 +29,22 @@ its rows are relative to only from that transfer.
 """
 
 from contextlib import nullcontext
-from typing import Any, Callable, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
 from sglang.kernels.ops.speculative.dflash_ring_locs import dflash_ring_block_locs
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
+from sglang.srt.layers.aux_hidden_states import AuxCaptureSelector
 from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
     get_spec,
 )
+from sglang.srt.utils.device import async_h2d, async_h2d_tensor
 
 DFLASH_MHA_RING_DRAFT_BACKENDS = ("trtllm_mha", "fa3", "fa4")
 
@@ -222,6 +225,96 @@ def draft_kv_ring_pool_rows_from_config(
     )
 
 
+@dataclass(frozen=True)
+class DraftKVRingTailPlan:
+    """Surviving token spans of one extend batch for a DFLASH draft KV ring.
+
+    Each entry in ``spans`` is a ``(local_start, local_end)`` half-open token
+    range inside the packed extend batch corresponding to ``req_batch_indices``,
+    ``pos_starts`` and ``kept_lens``. Tokens outside ``spans`` either land on
+    sink row 0 or are overwritten by a later chunk of the same request before
+    decode can read them.
+    """
+
+    spans: Tuple[Tuple[int, int], ...]
+    req_batch_indices: Tuple[int, ...]
+    pos_starts: Tuple[int, ...]
+    kept_lens: Tuple[int, ...]
+    total_extend: int
+    total_kept: int
+
+    @property
+    def is_empty(self) -> bool:
+        return self.total_kept == 0
+
+    @property
+    def is_full(self) -> bool:
+        return self.total_kept == self.total_extend
+
+    @property
+    def is_partial(self) -> bool:
+        return 0 < self.total_kept < self.total_extend
+
+    def row_selector(self, device: torch.device) -> Optional[AuxCaptureSelector]:
+        """Contiguous ``(start, end)`` slice or 1D int64 index tensor for kept rows."""
+        if not self.is_partial:
+            return None
+        if len(self.spans) == 1:
+            return self.spans[0]
+        indices = torch.cat(
+            [torch.arange(start, end, dtype=torch.int64) for start, end in self.spans]
+        )
+        return async_h2d_tensor(indices, device)
+
+
+def plan_draft_kv_ring_tail(
+    reqs: Sequence[Any],
+    prefix_lens: Sequence[int],
+    extend_lens: Sequence[int],
+    *,
+    span: int,
+    decoding_reqs: Optional[Sequence[Any]] = None,
+) -> DraftKVRingTailPlan:
+    """Identify extend tokens that survive in a draft KV ring of width ``span``."""
+    decoding_ids = {id(req) for req in decoding_reqs} if decoding_reqs else ()
+    spans: List[Tuple[int, int]] = []
+    req_batch_indices: List[int] = []
+    pos_starts: List[int] = []
+    kept_lens: List[int] = []
+    offset = 0
+    kept = 0
+    for batch_idx, (req, prefix_len, extend_len) in enumerate(
+        zip(reqs, prefix_lens, extend_lens, strict=True)
+    ):
+        p = int(prefix_len)
+        e = int(extend_len)
+        seq_end = p + e
+        if id(req) in decoding_ids:
+            final_end = seq_end
+        else:
+            full_ids = getattr(req, "full_untruncated_fill_ids", None)
+            final_end = max(seq_end, len(full_ids)) if full_ids is not None else seq_end
+        keep_start_pos = max(p, final_end - span)
+        if keep_start_pos < seq_end:
+            local_start = offset + (keep_start_pos - p)
+            local_end = offset + e
+            spans.append((local_start, local_end))
+            req_batch_indices.append(batch_idx)
+            pos_starts.append(keep_start_pos)
+            kept_len = local_end - local_start
+            kept_lens.append(kept_len)
+            kept += kept_len
+        offset += e
+    return DraftKVRingTailPlan(
+        spans=tuple(spans),
+        req_batch_indices=tuple(req_batch_indices),
+        pos_starts=tuple(pos_starts),
+        kept_lens=tuple(kept_lens),
+        total_extend=offset,
+        total_kept=kept,
+    )
+
+
 class DFlashDraftKVRing:
     def __init__(
         self,
@@ -342,6 +435,29 @@ class DFlashDraftKVRing:
         locs = self.locs(req_of_token, positions)
         keep = positions.to(torch.int64) >= end_of_token - self.span
         return torch.where(keep, locs, torch.zeros_like(locs))
+
+    def extend_tail_locs(
+        self,
+        *,
+        req_pool_indices: torch.Tensor,
+        plan: DraftKVRingTailPlan,
+        positions: torch.Tensor,
+        kept_lens_gpu: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Ring locs for only the surviving tail tokens described by ``plan``."""
+        device = positions.device
+        req_indices = req_pool_indices.to(device=device, dtype=torch.int64)
+        if len(plan.req_batch_indices) != int(req_indices.shape[0]):
+            batch_idx = async_h2d(
+                plan.req_batch_indices, dtype=torch.int64, device=device
+            )
+            req_indices = req_indices.index_select(0, batch_idx)
+        if kept_lens_gpu is None:
+            kept_lens_gpu = async_h2d(plan.kept_lens, dtype=torch.int32, device=device)
+        req_of_token = torch.repeat_interleave(
+            req_indices, kept_lens_gpu, output_size=plan.total_kept
+        )
+        return self.locs(req_of_token, positions)
 
     def record_floors(self, reqs, prefix_lens, req_generation: torch.Tensor) -> None:
         """Sets a slot's floor on the first extend after the slot is allocated;

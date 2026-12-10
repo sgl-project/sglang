@@ -93,6 +93,7 @@ from sglang.srt.utils.device import (
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.layers.aux_hidden_states import AuxCaptureSelector
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
     from sglang.srt.layers.dcp.metadata import DecodeContextParallelMetadata
     from sglang.srt.layers.engram_staging import StagedRows
@@ -726,6 +727,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # Decode-graph-owned destination for AuxHiddenStatePacker; None when eager.
     aux_hidden_states_buffer: Optional[torch.Tensor] = None
 
+    # Optional token-row selector for partial aux capture during eager prefill
+    # (e.g. DFLASH draft KV ring tail-only capture).
+    aux_capture_indices: Optional[AuxCaptureSelector] = None
+
     # Prefill body-CUDA-graph context limit. Attention backends that allocate
     # context-shaped metadata use this fixed maximum instead of deriving a
     # shape from the live batch. None preserves eager/default graph behavior.
@@ -985,6 +990,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         model_runner: ModelRunner,
         *,
         capture_hidden_mode: Optional[CaptureHiddenMode] = None,
+        aux_capture_indices: Optional[AuxCaptureSelector] = None,
         return_hidden_states_before_norm: bool,
         ragged_verify_layout: Optional[RaggedVerifyLayout] = None,
         extend_position_info=None,
@@ -1134,6 +1140,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             extend_is_final_cpu=extend_is_final_cpu,
             spec_algorithm=batch.spec_algorithm,
             capture_hidden_mode=capture_hidden_mode,
+            aux_capture_indices=aux_capture_indices,
             return_hidden_states_before_norm=return_hidden_states_before_norm,
             tbo_split_seq_index=batch.tbo_split_seq_index,
             input_ids_from_graph=input_ids_from_graph,

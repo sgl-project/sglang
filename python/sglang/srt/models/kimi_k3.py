@@ -37,9 +37,11 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.attn_residual import aggregate_stream, get_cw
 from sglang.srt.layers.aux_hidden_states import (
+    AuxCaptureSelector,
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
     AuxHiddenStatePacker,
+    select_aux_rows,
 )
 from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
 from sglang.srt.layers.communication.kda_dwdp import KdaDwdp
@@ -3840,31 +3842,35 @@ class KimiK3LinearModel(nn.Module):
                 ),
             )
 
-        packs_aux = self.packs_aux_hidden_states
+        capture_dspark = (
+            self.dspark_layers_to_capture is not None
+            and forward_batch.capture_hidden_mode.need_capture()
+        )
+        packs_aux = capture_dspark and self.packs_aux_hidden_states
         aux_hidden_states: AuxHiddenStateAccumulator = (
             AuxHiddenStatePacker.for_batch(
                 forward_batch, len(self.dspark_layers_to_capture)
             )
             if packs_aux
-            else AuxHiddenStateList()
+            else AuxHiddenStateList.for_batch(forward_batch)
         )
-        captures = self.dspark_layers_to_capture or ()
+        captures = self.dspark_layers_to_capture if capture_dspark else ()
         # On the standard residual path the stream a layer hands on is what the
         # next layer's attention input reads, captured there on every row (the
         # final norm's, after the last layer). The bank's is the mixture the
         # next read would form, captured after the layer.
         captures_at_input = self.attn_bank is None
-        if (
-            self.dspark_layers_to_capture is not None
-            and not self.pp_group.is_first_rank
-        ):
+        if capture_dspark and not self.pp_group.is_first_rank:
             if "dspark_hidden_states" in pp_proxy_tensors.tensors:
-                aux_hidden_states.append(pp_proxy_tensors["dspark_hidden_states"])
+                aux_hidden_states.append_selected(
+                    pp_proxy_tensors["dspark_hidden_states"], owned=True
+                )
             if self.start_layer - 1 in captures and not captures_at_input:
-                aux_hidden_states.append(
-                    self._dspark_capture_stream(
-                        self.start_layer - 1, hidden_states, forward_batch
-                    )
+                self._capture_dspark_bank_stream(
+                    self.start_layer - 1,
+                    hidden_states,
+                    forward_batch,
+                    aux_hidden_states,
                 )
         for i in range(self.start_layer, self.end_layer):
             with get_global_expert_distribution_recorder().with_current_layer(i):
@@ -3884,12 +3890,9 @@ class KimiK3LinearModel(nn.Module):
                 and i in captures
                 and (i + 1 < self.end_layer or self.pp_group.is_last_rank)
             ):
-                capture = self._dspark_capture_stream(i, hidden_states, forward_batch)
-                if get_forward().sp_active:
-                    capture = layernorm_sp.sp_exit_gather(
-                        capture, num_tokens=layernorm_sp.sp_num_tokens()
-                    )
-                aux_hidden_states.append(capture)
+                self._capture_dspark_bank_stream(
+                    i, hidden_states, forward_batch, aux_hidden_states
+                )
 
         if not self.pp_group.is_last_rank:
             if self.attn_bank is not None:
@@ -3924,7 +3927,7 @@ class KimiK3LinearModel(nn.Module):
         if packs_aux:
             return hidden_states, aux_hidden_states.finalize()
         if self.dspark_layers_to_capture is not None:
-            return hidden_states, aux_hidden_states
+            return hidden_states, (aux_hidden_states if capture_dspark else None)
         return hidden_states
 
     @property
@@ -3934,11 +3937,44 @@ class KimiK3LinearModel(nn.Module):
             self.dspark_layers_to_capture is not None and self.pp_group.world_size == 1
         )
 
+    def _capture_dspark_bank_stream(
+        self,
+        layer_idx: int,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        aux_hidden_states: AuxHiddenStateAccumulator,
+    ) -> None:
+        pre_slice = (
+            forward_batch.aux_capture_indices is not None
+            and not get_forward().sp_active
+            and not _is_gfx95
+        )
+        capture = self._dspark_capture_stream(
+            layer_idx,
+            hidden_states,
+            forward_batch,
+            row_selector=forward_batch.aux_capture_indices if pre_slice else None,
+        )
+        if get_forward().sp_active:
+            capture = layernorm_sp.sp_exit_gather(
+                capture, num_tokens=layernorm_sp.sp_num_tokens()
+            )
+        if pre_slice:
+            # Slice views can alias hidden_states directly when nvb == 0.
+            aux_hidden_states.append_selected(
+                capture,
+                owned=not isinstance(forward_batch.aux_capture_indices, tuple),
+            )
+        else:
+            aux_hidden_states.capture(capture, owned=True)
+
     def _dspark_capture_stream(
         self,
         layer_idx: int,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        *,
+        row_selector: Optional[AuxCaptureSelector] = None,
     ) -> torch.Tensor:
         """Stream value after `layer_idx` on the bank path: the pre-norm
         mixture its next consumer would compute (next layer's attention side;
@@ -3960,9 +3996,13 @@ class KimiK3LinearModel(nn.Module):
             return aggregate_stream_hip(
                 self.attn_bank.require(), hidden_states, nvb, score_proj, score_norm
             )
+        bank = self.attn_bank.require().block_residual
+        if row_selector is not None:
+            hidden_states = select_aux_rows(hidden_states, row_selector)
+            bank = select_aux_rows(bank, row_selector)
         return aggregate_stream(
             hidden_states,
-            self.attn_bank.require().block_residual,
+            bank,
             nvb,
             score_proj,
             score_norm,

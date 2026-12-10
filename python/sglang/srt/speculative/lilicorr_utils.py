@@ -100,6 +100,13 @@ def _parse_lilicorr_config(dflash_cfg: dict) -> Optional[LiLiCorrConfig]:
     )
 
 
+def has_lilicorr_draft_config(*, draft_hf_config: Any) -> bool:
+    archs = getattr(draft_hf_config, "architectures", None) or ()
+    if "LiLiCorrDraftModel" in archs:
+        return True
+    return _parse_lilicorr_config(_get_dflash_config(draft_hf_config)) is not None
+
+
 def parse_lilicorr_draft_config(*, draft_hf_config: Any) -> LiLiCorrConfig:
     config = _parse_lilicorr_config(_get_dflash_config(draft_hf_config))
     if config is None:

@@ -13,9 +13,42 @@ if TYPE_CHECKING:
 # packed [tokens, K * hidden] tensor, the rest still pass a list of K tensors.
 AuxHiddenStates = Union[torch.Tensor, List[torch.Tensor]]
 
+# Row filter for partial aux capture (e.g. DFLASH draft KV ring tail rows):
+# either a contiguous (start, end) slice or a 1D int64 index tensor on device.
+AuxCaptureSelector = Union[tuple[int, int], torch.Tensor]
+
+
+def select_aux_rows(
+    tensor: torch.Tensor, selector: Optional[AuxCaptureSelector]
+) -> torch.Tensor:
+    """Filter ``tensor`` along its leading token dimension according to ``selector``."""
+    if selector is None:
+        return tensor
+    if isinstance(selector, tuple):
+        start, end = selector
+        return tensor[start:end]
+    return tensor.index_select(0, selector)
+
 
 class AuxHiddenStateList(list):
     """Retain aux snapshots independently of storage reused by later layers."""
+
+    def __init__(
+        self,
+        iterable: Iterable[torch.Tensor] = (),
+        *,
+        row_selector: Optional[AuxCaptureSelector] = None,
+    ) -> None:
+        super().__init__(iterable)
+        self._row_selector = row_selector
+
+    @classmethod
+    def for_batch(cls, forward_batch: ForwardBatch) -> AuxHiddenStateList:
+        return cls(row_selector=forward_batch.aux_capture_indices)
+
+    def append_selected(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
+        """Append a tensor whose token rows are already filtered."""
+        super().append(hidden if owned else hidden.clone())
 
     def capture(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
         """Copy borrowed storage, or adopt a value whose ownership is transferred.
@@ -23,7 +56,11 @@ class AuxHiddenStateList(list):
         Views and reusable communication buffers are borrowed even when they
         are different tensor objects from the source.
         """
-        self.append(hidden if owned else hidden.clone())
+        if self._row_selector is not None:
+            hidden = select_aux_rows(hidden, self._row_selector)
+            # Slice views still alias borrowed storage; index_select owns its output.
+            owned = owned or not isinstance(self._row_selector, tuple)
+        super().append(hidden if owned else hidden.clone())
 
 
 class AuxHiddenStatePacker:
@@ -37,9 +74,15 @@ class AuxHiddenStatePacker:
     carries one, so every graph size aliases it instead of pinning its own.
     """
 
-    def __init__(self, num_captures: int, out: Optional[torch.Tensor] = None) -> None:
+    def __init__(
+        self,
+        num_captures: int,
+        out: Optional[torch.Tensor] = None,
+        row_selector: Optional[AuxCaptureSelector] = None,
+    ) -> None:
         self._num_captures = int(num_captures)
         self._buffer = out
+        self._row_selector = row_selector if out is None else None
         self._feature_size: Optional[int] = None
         self._idx = 0
 
@@ -47,7 +90,11 @@ class AuxHiddenStatePacker:
     def for_batch(
         cls, forward_batch: ForwardBatch, num_captures: int
     ) -> AuxHiddenStatePacker:
-        return cls(num_captures, out=forward_batch.aux_hidden_states_buffer)
+        return cls(
+            num_captures,
+            out=forward_batch.aux_hidden_states_buffer,
+            row_selector=forward_batch.aux_capture_indices,
+        )
 
     def slot(self, like: torch.Tensor) -> torch.Tensor:
         """Take the next capture's view of the packed buffer, shaped like ``like``,
@@ -68,6 +115,12 @@ class AuxHiddenStatePacker:
         return self._buffer[..., start : start + self._feature_size]
 
     def append(self, hidden: torch.Tensor) -> None:
+        if self._row_selector is not None:
+            hidden = select_aux_rows(hidden, self._row_selector)
+        self.slot(hidden).copy_(hidden)
+
+    def append_selected(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
+        """Write a tensor whose token rows are already filtered."""
         self.slot(hidden).copy_(hidden)
 
     def extend(self, hiddens: Iterable[torch.Tensor]) -> None:

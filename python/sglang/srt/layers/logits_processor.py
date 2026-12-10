@@ -992,7 +992,10 @@ class LogitsProcessor(nn.Module):
             else:
                 pruned_states = hidden_states
                 pruned_states_before_norm = hidden_states_before_norm
-            if aux_hidden_states is not None:
+            if (
+                aux_hidden_states is not None
+                and logits_metadata.capture_hidden_mode.is_last()
+            ):
                 if draft_extend_select_index is not None:
                     aux_pruned_states = (
                         aux_hidden_states[draft_extend_select_index]
@@ -1020,7 +1023,10 @@ class LogitsProcessor(nn.Module):
             pruned_states = hidden_states[last_index]
             if hidden_states_before_norm is not None:
                 pruned_states_before_norm = hidden_states_before_norm[last_index]
-            if aux_hidden_states is not None:
+            if (
+                aux_hidden_states is not None
+                and logits_metadata.capture_hidden_mode.is_last()
+            ):
                 aux_pruned_states = (
                     aux_hidden_states[last_index]
                     if isinstance(aux_hidden_states, torch.Tensor)
@@ -1059,7 +1065,10 @@ class LogitsProcessor(nn.Module):
             pt, pruned_states_list, pruned_states_before_norm_list = 0, [], []
             is_packed_aux_hidden_states = isinstance(aux_hidden_states, torch.Tensor)
             aux_pruned_states_lists = None
-            if aux_hidden_states is not None:
+            if (
+                aux_hidden_states is not None
+                and logits_metadata.capture_hidden_mode.is_last()
+            ):
                 aux_pruned_states_lists = (
                     []
                     if is_packed_aux_hidden_states
@@ -1227,6 +1236,7 @@ class LogitsProcessor(nn.Module):
         """
         if (
             self._aux_hidden_states_checked
+            or not logits_metadata.capture_hidden_mode.need_capture()
             or logits_metadata.forward_mode.is_idle()
             or hidden_states.shape[0] == 0
         ):
