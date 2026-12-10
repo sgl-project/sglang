@@ -27,6 +27,9 @@ from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.shared_context_attention import BeamAttentionMetadata
+    from sglang.srt.beam_search.shared_context_attention_variable_width import (
+        VariableWidthBeamAttentionMetadata,
+    )
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -37,7 +40,9 @@ class BeamForwardInputs:
     # Per-row SID codebook depths for trie-conditioned decode batches.
     trie_levels: Optional[torch.Tensor] = None
     # Shared-context attention metadata for all-beam decode batches.
-    attention_metadata: Optional[BeamAttentionMetadata] = None
+    attention_metadata: Optional[
+        BeamAttentionMetadata | VariableWidthBeamAttentionMetadata
+    ] = None
     # Ask for the logits as the LM head wrote them, without an fp32 copy; the
     # LogitsProcessor decides whether it can.
     logits_in_lm_head_dtype: bool = False
