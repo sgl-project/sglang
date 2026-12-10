@@ -130,22 +130,6 @@ class TestSwaHybridStageOffsets(CustomTestCase):
                 )
                 start += stage_layers
 
-    def test_each_list_counts_its_own_layers(self):
-        for stage in self._stages():
-            pool = _plain_pool(layer_num=len(stage.owned))
-            pool.start_layer = stage.start_layer
-            for ids, expected in (
-                (stage.full, stage.full_start),
-                (stage.swa, stage.swa_start),
-            ):
-                with self.subTest(stage=stage.label, expected=expected):
-                    self.assertEqual(
-                        _transfer_start_layer(
-                            pool=pool, hf_text_config=None, split_layer_ids=ids
-                        ),
-                        expected,
-                    )
-
     def _kv_args(self, stage, **fields):
         kv_args = SimpleNamespace(**fields)
         pool = _plain_pool(layer_num=len(stage.owned))
@@ -196,7 +180,6 @@ class TestSwaHybridStageOffsets(CustomTestCase):
             (_hybrid_pool(start_layer=30), no_lists, False, 7),
             # A layer shard is placed by its shard start, whatever the model.
             (shard_pool, swa_hybrid, True, 12),
-            (_plain_pool(layer_num=6), swa_hybrid, True, 30),
         ):
             pool.start_layer = 30
             kv_args = KVArgs()

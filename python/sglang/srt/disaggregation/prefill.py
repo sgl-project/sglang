@@ -238,8 +238,8 @@ def _transfer_start_layer(*, pool, hf_text_config, split_layer_ids=None) -> int:
 def _set_stage_list_offsets(kv_args, *, pool, model_config, layer_shard_enabled):
     # Where this PP stage's entries sit in the lists of a peer holding the model.
     if layer_shard_enabled:
-        kv_args.prefill_start_layer = kv_args.prefill_swa_start_layer = getattr(
-            pool, "layer_shard_start", pool.start_layer
+        kv_args.prefill_start_layer = kv_args.prefill_swa_start_layer = (
+            pool.layer_shard_start
         )
         return
     full_layer_ids = model_config.full_attention_layer_ids
