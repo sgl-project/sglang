@@ -42,6 +42,7 @@ class DPSpecPrefillCoordinationPlan(msgspec.Struct, frozen=True):
 
     def apply(self, batch, phase, rank, *, local_only):
         tokens, logprobs = self.phase_counts(phase)
+        batch.all_dp_global_num_tokens = tokens if local_only else None
         # Local drafts and EP-only batches retain only this rank's counts.
         if local_only:
             tokens, logprobs = [tokens[rank]], [logprobs[rank]]
