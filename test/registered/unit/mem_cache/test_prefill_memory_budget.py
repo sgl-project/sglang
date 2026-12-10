@@ -843,9 +843,9 @@ class TestDecodeProjection(unittest.TestCase):
     """An exact-length request's future-memory check: every decode beside it
     runs to its end, fewest tokens left first, instead of the total."""
 
-    def _fits(self, available, *requests):
-        """Whether a fixed pool with ``available`` rows left after the
-        candidate's prompt admits it; the total check would refuse it."""
+    def _admits(self, projection):
+        """Whether a fixed pool of 1000 rows admits by ``projection`` alone;
+        the total check would refuse it."""
         budget = PrefillBudget(
             SimpleNamespace(state=None, page_size=1, available_size=lambda: 1000),
             SimpleNamespace(supports_mamba=lambda: False, evictable_size=lambda: 0),
@@ -856,11 +856,20 @@ class TestDecodeProjection(unittest.TestCase):
             max_new_tokens=1,
             input_tokens=1,
             chunk_limit=None,
-            decode_projection=DecodeProjection(
-                list(requests), paged_input=1000 - available, reserve_tokens=1
-            ),
+            decode_projection=projection,
         )
         return admitted
+
+    def _fits(self, available, *requests, upfront_tokens=0):
+        """With ``available`` rows left after the candidate's prompt."""
+        return self._admits(
+            DecodeProjection(
+                list(requests),
+                paged_input=1000 - available,
+                reserve_tokens=1,
+                upfront_tokens=upfront_tokens,
+            )
+        )
 
     def test_shared_prefix_is_counted_once_and_freed_at_its_last_user(self):
         node = ("prefix", 100)
@@ -909,6 +918,37 @@ class TestDecodeProjection(unittest.TestCase):
             self.assertEqual(
                 self._fits(available, *requests), static_rule(available, states)
             )
+
+    def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
+        rng = random.Random(1)
+        nodes = (("a", 100), ("b", 40), ("c", 7))
+        bound_admits = 0
+        for _ in range(2000):
+            requests = [
+                DecodingRequest(
+                    rng.choice((4, 50, 400)) - rng.randint(0, 60),
+                    rng.randint(0, 300),
+                    tuple(rng.sample(nodes, rng.randint(0, 3))),
+                )
+                for _ in range(rng.randint(0, 8))
+            ]
+            upfront_tokens = rng.choice((0, rng.randint(0, 500)))
+            decode_tokens = upfront_tokens + sum(
+                r.tokens_left + 1 for r in requests if r.tokens_left > 0
+            )
+            # Half land within a few rows of the bound, where an undercount shows.
+            available = rng.choice(
+                (rng.randint(-50, 3000), decode_tokens + rng.randint(-3, 3))
+            )
+            bound = DecodeProjection.at_once(
+                decode_tokens, paged_input=1000 - available, reserve_tokens=1
+            )
+            if self._admits(bound):
+                bound_admits += 1
+                self.assertTrue(
+                    self._fits(available, *requests, upfront_tokens=upfront_tokens)
+                )
+        self.assertGreater(bound_admits, 100)
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):

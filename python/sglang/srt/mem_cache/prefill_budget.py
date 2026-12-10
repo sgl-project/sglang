@@ -93,8 +93,8 @@ def estimate_swa_kv_tokens(
 
 
 class DecodingRequest(NamedTuple):
-    # Tokens it still decodes: exact for an ignore-EOS request, estimated
-    # otherwise; one at or below zero is left out of the projection.
+    # Tokens it still decodes, exactly. One at or below zero (done, or not
+    # projected) is left out of the projection and frees nothing.
     tokens_left: float
     # Tokens only it holds, freed when it finishes: its prompt past
     # ``prefix_path`` and its output so far.
@@ -105,8 +105,10 @@ class DecodingRequest(NamedTuple):
 
 
 class DecodeProjection(NamedTuple):
-    """Every request in ``requests``, the candidate included, decodes to its
-    end with ``reserve_tokens`` to spare, beside the candidate's prompt.
+    """Every request in ``requests`` with tokens left, the candidate included,
+    decodes to its end with ``reserve_tokens`` to spare, beside the
+    candidate's prompt; ``upfront_tokens`` (requests not projected: an
+    estimated length, or a beam group) are charged from the start.
 
     Tokens only grow until a request finishes, so memory peaks just before a
     finish: checking each finish is exact. State slots stay constant while a
@@ -115,6 +117,16 @@ class DecodeProjection(NamedTuple):
     requests: Sequence[DecodingRequest]
     paged_input: int
     reserve_tokens: int
+    upfront_tokens: float = 0
+
+    @classmethod
+    def at_once(
+        cls, decode_tokens: float, *, paged_input: int, reserve_tokens: int
+    ) -> "DecodeProjection":
+        """Every decode charged upfront: ``decode_tokens`` sums each exact
+        request's tokens left and reserve, and the upfront tokens. No
+        projection of those requests peaks higher."""
+        return cls([], paged_input, reserve_tokens, decode_tokens)
 
     def peak_tokens(self) -> float:
         """The most tokens the decodes add beyond what is held now, reserve
@@ -145,7 +157,7 @@ class DecodeProjection(NamedTuple):
             stage = (r.tokens_left + self.reserve_tokens) * num_decoding - freed
             peak = max(peak, stage)
             freed += r.private_tokens + released[i]
-        return peak
+        return self.upfront_tokens + peak
 
 
 def _single_window_hit(
