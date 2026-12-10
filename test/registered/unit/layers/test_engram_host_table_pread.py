@@ -340,8 +340,9 @@ def _truncated_child(when, path):
         os.truncate(path, 4096)
     emb = _embedding(7, 0, ROWS, EngramReplication.PER_NODE)
     try:
-        with patch.object(engram, "_PREAD_CHUNK_BYTES", 4099), patch.object(
-            engram.os, "preadv", side_effect=preadv
+        with (
+            patch.object(engram, "_PREAD_CHUNK_BYTES", 4099),
+            patch.object(engram.os, "preadv", side_effect=preadv),
         ):
             emb._load_rows(emb.weight, weight)
     except RuntimeError as e:
