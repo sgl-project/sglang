@@ -1611,8 +1611,8 @@ SGLang supports various environment variables that can be used to configure its 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>{'{}'}</code></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DISAGGREGATION_NIXL_LOCAL_SHM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable on both prefill and decode for same-node Linux/CUDA D2H writes into HiSparse shared host KV. NIXL still carries GPU state and notifications. Requires matching attention TP, PP1/DCP1, deferred release, and flat MLA/DSA host pools without staging or draft KV. See the <a href="/docs/advanced_features/hisparse_guide#same-node-shared-memory-kv-transfer">HiSparse guide</a>.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable on both processes to write HiSparse KV directly from the prefill GPU into the decode process’s pinned host KV pool on the same Linux/CUDA node. NIXL still carries GPU state and notifications. Requires matching attention TP, PP1/DCP1, deferred release, and flat MLA/DSA host pools without staging or draft KV. See the <a href="/docs/advanced_features/hisparse_guide#intra-node-kv-transfer-with-shared-memory">HiSparse guide</a>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
     </tr>
     <tr>

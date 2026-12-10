@@ -697,7 +697,7 @@ class HiSparseCoordinator:
                     override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
                     allocator_type=(
                         "shm"
-                        if envs.SGLANG_DISAGGREGATION_NIXL_LOCAL_SHM.get()
+                        if envs.SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM.get()
                         and get_disagg().disaggregation_mode == "decode"
                         and get_disagg().disaggregation_transfer_backend == "nixl"
                         else "default"

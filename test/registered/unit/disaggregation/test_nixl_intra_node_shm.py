@@ -10,11 +10,11 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.srt.disaggregation.nixl.local_shm import (
-    LocalShmExport,
-    LocalShmMapping,
-    LocalShmPeer,
-    LocalShmTransfer,
+from sglang.srt.disaggregation.nixl.intra_node_shm import (
+    ShmExport,
+    ShmMapping,
+    ShmPeer,
+    ShmTransfer,
     build_copy_plan,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -23,16 +23,16 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-class TestLocalShm(CustomTestCase):
+class TestShm(CustomTestCase):
     def handle(self, error=None):
-        owner = LocalShmMapping.__new__(LocalShmMapping)
+        owner = ShmMapping.__new__(ShmMapping)
         owner.pending = set()
         owner._lock = threading.RLock()
         owner.gpu_id = 0
         event = Mock()
         event.query.return_value = False
         notify = Mock()
-        handle = LocalShmTransfer(owner, event, object(), notify, error)
+        handle = ShmTransfer(owner, event, object(), notify, error)
         owner.pending.add(handle)
         return handle
 
@@ -70,7 +70,9 @@ class TestLocalShm(CustomTestCase):
         handle.abandon()
         with (
             patch("torch.cuda.device", side_effect=lambda _: nullcontext()),
-            self.assertLogs("sglang.srt.disaggregation.nixl.local_shm", level="ERROR"),
+            self.assertLogs(
+                "sglang.srt.disaggregation.nixl.intra_node_shm", level="ERROR"
+            ),
         ):
             handle.owner.reap_abandoned()
         self.assertIn(handle, handle.owner.pending)
@@ -85,7 +87,9 @@ class TestLocalShm(CustomTestCase):
         handle.abandon()
         with (
             patch("torch.cuda.device", side_effect=lambda _: nullcontext()),
-            self.assertLogs("sglang.srt.disaggregation.nixl.local_shm", level="ERROR"),
+            self.assertLogs(
+                "sglang.srt.disaggregation.nixl.intra_node_shm", level="ERROR"
+            ),
         ):
             handle.owner.reap_abandoned()
         self.assertIn(handle, handle.owner.pending)
@@ -122,7 +126,7 @@ class TestLocalShm(CustomTestCase):
         from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 
         manager = NixlKVManager.__new__(NixlKVManager)
-        manager.local_shm_enabled = True
+        manager.shm_enabled = True
         from sglang.srt.disaggregation.transport.base import Result, Status
 
         for error in (None, RuntimeError("partial copy failed")):
@@ -148,7 +152,7 @@ class TestLocalShm(CustomTestCase):
         from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 
         manager = NixlKVManager.__new__(NixlKVManager)
-        manager.local_shm_enabled = True
+        manager.shm_enabled = True
         handle = self.handle()
         handle.event = None
         self.assertEqual(
@@ -160,7 +164,7 @@ class TestLocalShm(CustomTestCase):
         from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 
         manager = NixlKVManager.__new__(NixlKVManager)
-        manager.local_shm_enabled = False
+        manager.shm_enabled = False
         manager.src_mem_kind = "VRAM"
         manager.kv_args = SimpleNamespace(kv_data_ptrs=[10], kv_item_lens=[16])
         manager.decode_kv_args_table = {
@@ -179,7 +183,7 @@ class TestLocalShm(CustomTestCase):
     def test_failed_mapping_cannot_fall_back_to_nixl_write(self):
 
         manager, info = self.mapping_manager()
-        manager._get_local_shm_peer("peer").error = RuntimeError("mapping failed")
+        manager._get_shm_peer("peer").error = RuntimeError("mapping failed")
         manager.decode_kv_args_table = {"peer": info}
         manager._send_kvcache_generic = Mock()
         with self.assertRaisesRegex(RuntimeError, "mapping failed"):
@@ -191,19 +195,19 @@ class TestLocalShm(CustomTestCase):
         settled = Mock()
         pending = Mock()
         pending.close.side_effect = RuntimeError("DMA unresolved")
-        manager._local_shm_shutdown = threading.Event()
-        manager._local_shm_reaper = None
-        manager._local_shm_lock = threading.RLock()
-        manager._local_shm_peers = {
-            "settled": LocalShmPeer(mapping=settled),
-            "pending": LocalShmPeer(mapping=pending),
+        manager._shm_shutdown = threading.Event()
+        manager._shm_reaper = None
+        manager._shm_lock = threading.RLock()
+        manager._shm_peers = {
+            "settled": ShmPeer(mapping=settled),
+            "pending": ShmPeer(mapping=pending),
         }
         with self.assertLogs("sglang.srt.disaggregation.nixl.conn", level="ERROR"):
             manager.release_host_resources()
         settled.close.assert_called_once()
-        self.assertIsNone(manager._local_shm_peers["settled"].mapping)
-        self.assertIs(manager._local_shm_peers["pending"].mapping, pending)
-        manager.local_shm_enabled = True
+        self.assertIsNone(manager._shm_peers["settled"].mapping)
+        self.assertIs(manager._shm_peers["pending"].mapping, pending)
+        manager.shm_enabled = True
         manager.decode_kv_args_table = {
             name: SimpleNamespace(**{**vars(template), "agent_name": name})
             for name in ("settled", "pending", "new")
@@ -214,15 +218,15 @@ class TestLocalShm(CustomTestCase):
                 patch(
                     "sglang.srt.disaggregation.nixl.conn.same_host", return_value=True
                 ),
-                patch("sglang.srt.disaggregation.nixl.conn.LocalShmMapping") as create,
+                patch("sglang.srt.disaggregation.nixl.conn.ShmMapping") as create,
             ):
                 with self.assertRaisesRegex(RuntimeError, "shut down"):
-                    manager._ensure_local_shm_mapping(info)
+                    manager._ensure_shm_mapping(info)
                 with self.assertRaisesRegex(RuntimeError, "shut down"):
                     manager.send_kvcache(name, [0], [0])
                 create.assert_not_called()
         pending.submit.assert_not_called()
-        self.assertIsNone(manager._local_shm_peers["new"].mapping)
+        self.assertIsNone(manager._shm_peers["new"].mapping)
 
     def test_sender_preserves_early_send_producer_event(self):
         from sglang.srt.disaggregation.base.conn import KVPoll
@@ -230,7 +234,7 @@ class TestLocalShm(CustomTestCase):
         from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 
         manager = NixlKVManager.__new__(NixlKVManager)
-        manager.local_shm_enabled = True
+        manager.shm_enabled = True
         manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.request_status = {1: KVPoll.WaitingForInput}
         manager.transfer_infos = {1: {}}
@@ -265,10 +269,10 @@ class TestLocalShm(CustomTestCase):
         from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 
         manager = NixlKVManager.__new__(NixlKVManager)
-        manager.local_shm_enabled = True
-        manager._local_shm_shutdown = threading.Event()
-        manager._local_shm_peers = {}
-        manager._local_shm_lock = threading.Lock()
+        manager.shm_enabled = True
+        manager._shm_shutdown = threading.Event()
+        manager._shm_peers = {}
+        manager._shm_lock = threading.Lock()
         manager._deferred_ack_targets = {}
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
@@ -292,7 +296,7 @@ class TestLocalShm(CustomTestCase):
         )
         info = SimpleNamespace(
             agent_name="peer",
-            local_shm={"items": [16]},
+            shm_descriptor={"items": [16]},
             dst_dsa_kv_format=None,
             decode_tp_size=4,
             dst_dcp_size=1,
@@ -312,31 +316,31 @@ class TestLocalShm(CustomTestCase):
         with (
             patch(module + ".same_host", return_value=True),
             patch(
-                module + ".LocalShmMapping",
+                module + ".ShmMapping",
                 side_effect=[TimeoutError("FD timeout"), mapping],
             ) as create,
             patch(module + ".time.monotonic", return_value=10) as clock,
         ):
             with self.assertRaisesRegex(RuntimeError, "FD timeout"):
-                manager._ensure_local_shm_mapping(info)
+                manager._ensure_shm_mapping(info)
             manager._add_remote_peer(info)
             self.assertIsNone(info.layout_error)
             self.assertIn("peer", manager._peers)
             with self.assertRaises(RuntimeError):
-                manager._ensure_local_shm_mapping(info)
+                manager._ensure_shm_mapping(info)
             self.assertEqual(create.call_count, 1)
             clock.return_value = 12
-            self.assertIs(manager._ensure_local_shm_mapping(info), mapping)
+            self.assertIs(manager._ensure_shm_mapping(info), mapping)
             self.assertEqual(create.call_count, 2)
-            self.assertIsNone(manager._get_local_shm_peer("peer").error)
-            self.assertIsNone(manager._get_local_shm_peer("peer").retry_at)
-            self.assertIs(manager._ensure_local_shm_mapping(info), mapping)
+            self.assertIsNone(manager._get_shm_peer("peer").error)
+            self.assertIsNone(manager._get_shm_peer("peer").retry_at)
+            self.assertIs(manager._ensure_shm_mapping(info), mapping)
             self.assertEqual(create.call_count, 2)
 
     def test_registration_does_not_wait_for_fd_import(self):
         """FD exchange must not block the thread receiving other rooms and aborts."""
         manager, info = self.mapping_manager()
-        manager._ensure_local_shm_mapping = Mock(
+        manager._ensure_shm_mapping = Mock(
             side_effect=AssertionError("blocking FD import during registration")
         )
         with patch("sglang.srt.disaggregation.nixl.conn.same_host", return_value=True):
@@ -353,7 +357,7 @@ class TestLocalShm(CustomTestCase):
             ("dst_kv_mem_kinds", ["VRAM"]),
             ("dst_kv_item_lens", [32]),
             ("dst_kv_layer_ids", [1]),
-            ("local_shm", {"items": [32]}),
+            ("shm_descriptor", {"items": [32]}),
         ):
             with self.subTest(field=field):
                 manager, info = self.mapping_manager()
@@ -362,7 +366,7 @@ class TestLocalShm(CustomTestCase):
                 manager._init_dcp_pack_buffers_once = Mock()
                 with (
                     patch(module + ".same_host", return_value=True),
-                    patch(module + ".LocalShmMapping") as create,
+                    patch(module + ".ShmMapping") as create,
                 ):
                     manager._add_remote_peer(info)
                     self.assertNotIn("peer", manager._peers)
@@ -373,9 +377,9 @@ class TestLocalShm(CustomTestCase):
                     manager._init_dcp_pack_buffers_once.assert_not_called()
                     for _ in range(2):
                         with self.assertRaisesRegex(RuntimeError, "matching flat MLA"):
-                            manager._ensure_local_shm_mapping(info)
+                            manager._ensure_shm_mapping(info)
                     create.assert_not_called()
-                    self.assertIsNone(manager._get_local_shm_peer("peer").retry_at)
+                    self.assertIsNone(manager._get_shm_peer("peer").retry_at)
 
     def test_dead_exporter_released_only_after_pending_copy_settles(self):
         """A failed barrier must not strand a copy whose DMA completes later."""
@@ -385,7 +389,7 @@ class TestLocalShm(CustomTestCase):
         for failure in ("nixl_error", "settle_timeout"):
             with self.subTest(failure=failure):
                 manager, info = self.mapping_manager()
-                mapping = LocalShmMapping.__new__(LocalShmMapping)
+                mapping = ShmMapping.__new__(ShmMapping)
                 mapping._lock = threading.RLock()
                 mapping.gpu_id = 3
                 mapping.pending = set()
@@ -395,9 +399,9 @@ class TestLocalShm(CustomTestCase):
                 mapping.exporter_closed = Mock(return_value=False)
                 event, notify = Mock(), Mock()
                 event.query.return_value = False
-                handle = LocalShmTransfer(mapping, event, object(), notify)
+                handle = ShmTransfer(mapping, event, object(), notify)
                 mapping.pending.add(handle)
-                manager._get_local_shm_peer("peer").mapping = mapping
+                manager._get_shm_peer("peer").mapping = mapping
                 manager.transport = Mock()
                 manager.transport.status.return_value = Result(
                     Status.FAILED, "state failed"
@@ -418,29 +422,29 @@ class TestLocalShm(CustomTestCase):
                 ) as device:
                     # A live exporter still needs its mapping, even after DMA
                     # drains. A dead exporter cannot be freed before DMA drains.
-                    manager._reap_local_shm_mappings()
+                    manager._reap_shm_mappings()
                     self.assertIs(mapping.mapping, backing)
                     self.assertIn(handle, mapping.pending)
                     mapping.exporter_closed.return_value = True
-                    manager._reap_local_shm_mappings()
+                    manager._reap_shm_mappings()
                     self.assertIs(mapping.mapping, backing)
                     mapping.exporter_closed.return_value = False
                     event.query.return_value = True
-                    manager._reap_local_shm_mappings()
+                    manager._reap_shm_mappings()
                     self.assertFalse(mapping.pending)
-                    self.assertIs(manager._get_local_shm_peer("peer").mapping, mapping)
+                    self.assertIs(manager._get_shm_peer("peer").mapping, mapping)
                     self.assertIs(mapping.mapping, backing)
                     mapping.exporter_closed.return_value = True
-                    manager._reap_local_shm_mappings()
+                    manager._reap_shm_mappings()
 
                 self.assertIsNone(mapping.mapping)
                 backing.close.assert_called_once()
                 device.assert_called_with(3)
-                self.assertIsNone(manager._get_local_shm_peer("peer").mapping)
+                self.assertIsNone(manager._get_shm_peer("peer").mapping)
                 notify.assert_not_called()
                 # Cleanup does not turn a failed request into a successful one.
                 with self.assertRaisesRegex(RuntimeError, "exporter has closed"):
-                    manager._ensure_local_shm_mapping(info)
+                    manager._ensure_shm_mapping(info)
 
     def test_live_exporter_and_failed_unregister_are_retained(self):
         manager, _ = self.mapping_manager()
@@ -453,35 +457,35 @@ class TestLocalShm(CustomTestCase):
         broken.reap_abandoned.side_effect = RuntimeError("CUDA context unavailable")
         settled = Mock(pending=set())
         settled.exporter_closed.return_value = True
-        manager._local_shm_peers = {
-            "broken": LocalShmPeer(mapping=broken),
-            "live": LocalShmPeer(mapping=live),
-            "dead": LocalShmPeer(mapping=dead),
-            "settled": LocalShmPeer(mapping=settled),
+        manager._shm_peers = {
+            "broken": ShmPeer(mapping=broken),
+            "live": ShmPeer(mapping=live),
+            "dead": ShmPeer(mapping=dead),
+            "settled": ShmPeer(mapping=settled),
         }
         with self.assertLogs("sglang.srt.disaggregation.nixl.conn", level="ERROR"):
-            manager._reap_local_shm_mappings()
+            manager._reap_shm_mappings()
         live.close.assert_not_called()
         broken.close.assert_not_called()
-        self.assertIs(manager._get_local_shm_peer("broken").mapping, broken)
-        self.assertIs(manager._get_local_shm_peer("live").mapping, live)
-        self.assertIs(manager._get_local_shm_peer("dead").mapping, dead)
-        self.assertIsNone(manager._get_local_shm_peer("settled").mapping)
+        self.assertIs(manager._get_shm_peer("broken").mapping, broken)
+        self.assertIs(manager._get_shm_peer("live").mapping, live)
+        self.assertIs(manager._get_shm_peer("dead").mapping, dead)
+        self.assertIsNone(manager._get_shm_peer("settled").mapping)
 
     def test_reaper_cannot_race_submission(self):
         manager, _ = self.mapping_manager()
         mapping = Mock(pending=set())
         mapping.exporter_closed.return_value = True
-        manager._get_local_shm_peer("peer").mapping = mapping
+        manager._get_shm_peer("peer").mapping = mapping
         finished = threading.Event()
 
         def reap():
             try:
-                manager._reap_local_shm_mappings()
+                manager._reap_shm_mappings()
             finally:
                 finished.set()
 
-        with manager._get_local_shm_peer("peer").lock:
+        with manager._get_shm_peer("peer").lock:
             worker = threading.Thread(target=reap)
             worker.start()
             # The reaper must finish its nonblocking attempt while we still
@@ -501,7 +505,7 @@ class TestLocalShm(CustomTestCase):
         healthy = SimpleNamespace(**vars(info))
         healthy.agent_name = "healthy"
         healthy_mapping = Mock()
-        manager._get_local_shm_peer("healthy").mapping = healthy_mapping
+        manager._get_shm_peer("healthy").mapping = healthy_mapping
         manager.decode_kv_args_table = {"healthy": healthy}
         manager.kv_args.kv_data_lens = [64]
         manager.agent = Mock()
@@ -520,7 +524,7 @@ class TestLocalShm(CustomTestCase):
 
         def initialize():
             try:
-                manager._ensure_local_shm_mapping(info)
+                manager._ensure_shm_mapping(info)
             except Exception as exc:
                 errors.append(exc)
 
@@ -535,7 +539,7 @@ class TestLocalShm(CustomTestCase):
         module = "sglang.srt.disaggregation.nixl.conn"
         with (
             patch(module + ".same_host", return_value=True),
-            patch(module + ".LocalShmMapping", side_effect=create),
+            patch(module + ".ShmMapping", side_effect=create),
         ):
             initializing = threading.Thread(target=initialize)
             sending = threading.Thread(target=send)
@@ -592,7 +596,7 @@ class TestLocalShm(CustomTestCase):
             pool.kv_buffer.data_ptr.return_value = 1000
             pool.kv_buffer.numel.return_value = 4096
             pool.kv_buffer.element_size.return_value = 1
-            module = "sglang.srt.disaggregation.nixl.local_shm"
+            module = "sglang.srt.disaggregation.nixl.intra_node_shm"
             duplicated = []
             real_dup = os.dup
 
@@ -615,7 +619,7 @@ class TestLocalShm(CustomTestCase):
                     if stage == "socket":
                         socket_factory.side_effect = OSError("socket allocation")
                     with self.assertRaises((OSError, RuntimeError)):
-                        LocalShmExport(pool)
+                        ShmExport(pool)
                     with self.assertRaises(OSError):
                         os.fstat(duplicated[-1])
                     if stage == "thread":
@@ -623,7 +627,7 @@ class TestLocalShm(CustomTestCase):
 
     def test_export_close_retries_after_join_failure(self):
         with tempfile.TemporaryFile() as file:
-            export = LocalShmExport.__new__(LocalShmExport)
+            export = ShmExport.__new__(ShmExport)
             export.fd = os.dup(file.fileno())
             fd = export.fd
             export.stopped = threading.Event()
@@ -645,7 +649,7 @@ class TestLocalShm(CustomTestCase):
         self.check_submit_failure(event_record_fails=True)
 
     def check_submit_failure(self, *, event_record_fails):
-        mapping = LocalShmMapping.__new__(LocalShmMapping)
+        mapping = ShmMapping.__new__(ShmMapping)
         mapping.ptrs, mapping.lengths, mapping.items = [100], [64], [16]
         mapping.gpu_id, mapping.pending = 0, set()
         mapping._lock = threading.RLock()
@@ -687,7 +691,7 @@ class TestLocalShm(CustomTestCase):
 
 
 @unittest.skipUnless(sys.platform == "linux", "FD exchange requires Linux")
-class TestLocalShmFDExchange(CustomTestCase):
+class TestShmFDExchange(CustomTestCase):
     def setUp(self):
         self.fd = os.memfd_create("sglang-shm-test", os.MFD_CLOEXEC)
         os.ftruncate(self.fd, 4096)
@@ -702,7 +706,7 @@ class TestLocalShmFDExchange(CustomTestCase):
             kv_buffer=buffer,
             get_contiguous_buf_infos=lambda: ([1000], [4096], [256]),
         )
-        self.export = LocalShmExport(self.pool)
+        self.export = ShmExport(self.pool)
 
     def tearDown(self):
         self.export.close()
@@ -727,14 +731,14 @@ class TestLocalShmFDExchange(CustomTestCase):
             os.close(fds[0])
 
     def test_exporter_liveness_tracks_endpoint_shutdown(self):
-        mapping = LocalShmMapping.__new__(LocalShmMapping)
+        mapping = ShmMapping.__new__(ShmMapping)
         mapping.endpoint = self.export.descriptor["endpoint"]
         self.assertFalse(mapping.exporter_closed())
         self.export.close()
         self.assertTrue(mapping.exporter_closed())
 
     def test_probe_timeout_does_not_establish_peer_death(self):
-        mapping = LocalShmMapping.__new__(LocalShmMapping)
+        mapping = ShmMapping.__new__(ShmMapping)
         mapping.endpoint = self.export.descriptor["endpoint"]
         with patch("socket.socket") as sock:
             sock.return_value.__enter__.return_value.connect.side_effect = (
@@ -745,7 +749,7 @@ class TestLocalShmFDExchange(CustomTestCase):
     def test_pool_restart_has_new_identity(self):
         old = self.export.descriptor
         self.export.close()
-        self.export = LocalShmExport(self.pool)
+        self.export = ShmExport(self.pool)
         self.assertNotEqual(old["endpoint"], self.export.descriptor["endpoint"])
         self.assertNotEqual(old["token"], self.export.descriptor["token"])
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:

@@ -608,9 +608,9 @@ A non-empty `UCX_NET_DEVICES` takes precedence over this CLI option. SGLang leav
 
 To use per-GPU CLI selection, unset `UCX_NET_DEVICES`; keep it configured on hosts that require the loopback entry. An explicit `device_list` in `SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS` is left unchanged and still overrides `UCX_NET_DEVICES`; do not set it if you rely on the environment's complete device list.
 
-#### Same-node HiSparse KV transfer
+#### Intra-node HiSparse KV transfer
 
-On Linux/NVIDIA CUDA, set `SGLANG_DISAGGREGATION_NIXL_LOCAL_SHM=1` on both P and D to write HiSparse KV directly into decode's shared pinned host memory using D2H, without RDMA for that copy. GPU state and notifications still use NIXL. The option is disabled by default and requires matching attention TP, PP1/DCP1, no staging or draft KV, and deferred release enabled. See the [HiSparse guide](/docs/advanced_features/hisparse_guide#same-node-shared-memory-kv-transfer) for the full prerequisites and a GLM-5.3-Flash example.
+On Linux/NVIDIA CUDA, set `SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM=1` on both P and D to write HiSparse KV directly into decode's shared pinned host memory using D2H, without RDMA for that copy. GPU state and notifications still use NIXL. The option is disabled by default and requires matching attention TP, PP1/DCP1, no staging or draft KV, and deferred release enabled. See the [HiSparse guide](/docs/advanced_features/hisparse_guide#intra-node-kv-transfer-with-shared-memory) for the full prerequisites and a GLM-5.3-Flash example.
 
 ## ASCEND
 

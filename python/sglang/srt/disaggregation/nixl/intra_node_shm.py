@@ -1,4 +1,4 @@
-"""Opt-in same-node HiSparse host KV writes. NIXL still carries notifications.
+"""Intra-node HiSparse KV transfer through shared memory. NIXL still carries notifications.
 
 An exported pool has a fresh endpoint and capability for its entire lifetime.
 Imported mappings retain the backing file even if the exporting process exits.
@@ -33,9 +33,9 @@ logger = logging.getLogger(__name__)
 
 
 # Internal state, never serialized; one lock protects one peer's lifecycle.
-class LocalShmPeer(msgspec.Struct):
+class ShmPeer(msgspec.Struct):
     lock: threading.RLock = msgspec.field(default_factory=threading.RLock)
-    mapping: Optional[LocalShmMapping] = None
+    mapping: Optional[ShmMapping] = None
     error: Optional[Exception] = None
     retry_at: Optional[float] = None
 
@@ -52,11 +52,11 @@ def same_host(descriptor: dict) -> bool:
     return descriptor.get("host") == host_identity()
 
 
-class LocalShmExport:
+class ShmExport:
     def __init__(self, pool: MLATokenToKVPoolHost) -> None:
         buffer = pool.kv_buffer
         if pool.fd is None or not buffer.is_contiguous():
-            raise ValueError("Local SHM requires a contiguous shared host KV pool")
+            raise ValueError("SHM requires a contiguous shared host KV pool")
         ptrs, lengths, items = pool.get_contiguous_buf_infos()
         self.token = secrets.token_bytes(32)
         self.stopped = threading.Event()
@@ -134,9 +134,9 @@ def build_copy_plan(
     if len(src_lengths_bytes) != len(dst_lengths_bytes) or len(page_sizes_bytes) != len(
         src_lengths_bytes
     ):
-        raise ValueError("Local SHM KV region count mismatch")
+        raise ValueError("SHM KV region count mismatch")
     if len(src_indices) != len(dst_indices):
-        raise ValueError("Local SHM page count mismatch")
+        raise ValueError("SHM page count mismatch")
     pairs = [
         (operator.index(s), operator.index(d)) for s, d in zip(src_indices, dst_indices)
     ]
@@ -145,7 +145,7 @@ def build_copy_plan(
         zip(src_lengths_bytes, dst_lengths_bytes, page_sizes_bytes)
     ):
         if item <= 0:
-            raise ValueError("Invalid local SHM page size")
+            raise ValueError("Invalid SHM page size")
         for src, dst in pairs:
             if (
                 src < 0
@@ -153,15 +153,15 @@ def build_copy_plan(
                 or (src + 1) * item > src_size
                 or (dst + 1) * item > dst_size
             ):
-                raise ValueError("Local SHM page index outside KV region")
+                raise ValueError("SHM page index outside KV region")
             plan.append((layer, src * item, dst * item, item))
     return plan
 
 
-class LocalShmTransfer(Handle):
+class ShmTransfer(Handle):
     def __init__(
         self,
-        owner: LocalShmMapping,
+        owner: ShmMapping,
         event: Optional[torch.cuda.Event],
         stream: torch.cuda.Stream,
         notify: Callable[[], None],
@@ -186,7 +186,7 @@ class LocalShmTransfer(Handle):
             if self.state != "PROC":
                 return self.state
             if self.event is None:
-                raise RuntimeError("Local SHM completion event could not be recorded")
+                raise RuntimeError("SHM completion event could not be recorded")
             if not self.event.query():
                 return "PROC"
             if self.error is None and not self.abandoned:
@@ -199,14 +199,14 @@ class LocalShmTransfer(Handle):
             return self.state
 
 
-class LocalShmMapping:
+class ShmMapping:
     def __init__(self, descriptor: dict, gpu_id: int) -> None:
         import torch
 
         from sglang.srt.mem_cache.pool_host.common import _cuda_host_register
 
         if descriptor.get("version") != 1 or not same_host(descriptor):
-            raise ValueError("Incompatible local SHM descriptor")
+            raise ValueError("Incompatible SHM descriptor")
         self.gpu_id = gpu_id
         self.endpoint = descriptor["endpoint"]
         # Workers and the reaper share transfer state and pending ownership.
@@ -224,10 +224,10 @@ class LocalShmMapping:
             or len(offsets) != len(self.lengths)
             or len(offsets) != len(self.items)
         ):
-            raise ValueError("Invalid local SHM regions")
+            raise ValueError("Invalid SHM regions")
         for offset, length, item in zip(offsets, self.lengths, self.items):
             if offset < 0 or length <= 0 or offset + length > size or item <= 0:
-                raise ValueError("Invalid local SHM region bounds")
+                raise ValueError("Invalid SHM region bounds")
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(5)
             conn.connect("\0" + descriptor["endpoint"])
@@ -236,11 +236,11 @@ class LocalShmMapping:
         if message != b"F" or len(fds) != 1:
             for fd in fds:
                 os.close(fd)
-            raise RuntimeError("Local SHM FD exchange failed")
+            raise RuntimeError("SHM FD exchange failed")
         self.fd = fds[0]
         try:
             if os.fstat(self.fd).st_size < size:
-                raise ValueError("Local SHM backing size mismatch")
+                raise ValueError("SHM backing size mismatch")
             self.mapping = mmap.mmap(self.fd, size, flags=mmap.MAP_SHARED)
             self.buffer = torch.frombuffer(self.mapping, dtype=torch.uint8)
             with torch.cuda.device(gpu_id):
@@ -265,19 +265,19 @@ class LocalShmMapping:
         src_indices: Sequence[int],
         dst_indices: Sequence[int],
         notify: Callable[[], None],
-    ) -> LocalShmTransfer:
+    ) -> ShmTransfer:
         import torch
         from cuda.bindings import runtime
 
         if len(src_ptrs) != len(self.ptrs):
-            raise ValueError("Local SHM source region count mismatch")
+            raise ValueError("SHM source region count mismatch")
         plan = build_copy_plan(
             src_lengths, self.lengths, self.items, src_indices, dst_indices
         )
         with self._lock, torch.cuda.device(self.gpu_id):
             stream = torch.cuda.Stream()
             event = torch.cuda.Event()
-            handle = LocalShmTransfer(self, event, stream, notify)
+            handle = ShmTransfer(self, event, stream, notify)
             self.pending.add(handle)
             try:
                 for layer, src, dst, size in plan:
@@ -289,20 +289,16 @@ class LocalShmMapping:
                         stream.cuda_stream,
                     )
                     if int(rc):
-                        raise RuntimeError(f"Local SHM cudaMemcpyAsync failed: {rc}")
+                        raise RuntimeError(f"SHM cudaMemcpyAsync failed: {rc}")
             except Exception as exc:
-                logger.exception(
-                    "Local SHM submission failed; waiting for queued writes"
-                )
+                logger.exception("SHM submission failed; waiting for queued writes")
                 handle.error = exc
             finally:
                 try:
                     event.record(stream)
                 except Exception as exc:
                     # Unknown completion: retain mapping and never acknowledge drain.
-                    logger.exception(
-                        "Local SHM completion is unknown; retaining mapping"
-                    )
+                    logger.exception("SHM completion is unknown; retaining mapping")
                     handle.error = exc
                     handle.event = None
             return handle
@@ -334,25 +330,21 @@ class LocalShmMapping:
                         handle.poll()
                     except Exception:
                         # A failed query or missing event is not proof of drain.
-                        logger.exception("Retaining unresolved local SHM transfer")
+                        logger.exception("Retaining unresolved SHM transfer")
 
     def close(self) -> None:
         with self._lock:
             from sglang.srt.mem_cache.pool_host.common import _cuda_host_unregister
 
             if self.pending:
-                raise RuntimeError(
-                    "Cannot close local SHM while writes may be in flight"
-                )
+                raise RuntimeError("Cannot close SHM while writes may be in flight")
             if self.buffer is not None:
                 import torch
 
                 with torch.cuda.device(self.gpu_id):
                     _cuda_host_unregister(self.buffer)
                 if getattr(self.buffer, "_sglang_cuda_host_registered_ranges", []):
-                    raise RuntimeError(
-                        "Local SHM host unregister failed; retaining mapping"
-                    )
+                    raise RuntimeError("SHM host unregister failed; retaining mapping")
                 self.buffer = None
             if self.mapping is not None:
                 self.mapping.close()

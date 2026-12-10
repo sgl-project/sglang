@@ -16,7 +16,7 @@ from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 KV_MEM_KINDS = {"VRAM", "DRAM"}
 
 
-class LocalShmDescriptor(TypedDict):
+class ShmDescriptor(TypedDict):
     version: Literal[1]
     host: Annotated[list[str], msgspec.Meta(min_length=2, max_length=2)]
     endpoint: Annotated[str, msgspec.Meta(min_length=1)]
@@ -106,5 +106,5 @@ class KVArgsRegisterInfo:
     dst_aux_item_lens: Optional[List[int]] = None
     dst_unified_layout: Optional[dict] = None
     layout_error: Optional[str] = None
-    local_shm: Optional[LocalShmDescriptor] = None
+    shm_descriptor: Optional[ShmDescriptor] = None
     dst_dsa_kv_format: Optional[str] = None

@@ -444,7 +444,7 @@ class CommonKVManager(BaseKVManager):
         self.failure_records: Dict[int, str] = {}
         self.failure_lock = threading.Lock()
         # Change only through _add_staging_outstanding / _pop_staging_outstanding:
-        # under PP they also sync the room's held flag. Local SHM uses the
+        # under PP they also sync the room's held flag. SHM uses the
         # same lock because its reaper can finish chunks concurrently.
         self._staging_outstanding: Dict[int, int] = {}
         self._staging_lock = threading.Lock()
@@ -872,7 +872,7 @@ class CommonKVManager(BaseKVManager):
         pp = isinstance(self.request_status, PPConsensusStore)
         with (
             self._staging_lock
-            if pp or getattr(self, "local_shm_enabled", False)
+            if pp or getattr(self, "shm_enabled", False)
             else nullcontext()
         ):
             count = self._staging_outstanding.get(room)
@@ -888,7 +888,7 @@ class CommonKVManager(BaseKVManager):
         pp = isinstance(self.request_status, PPConsensusStore)
         with (
             self._staging_lock
-            if pp or getattr(self, "local_shm_enabled", False)
+            if pp or getattr(self, "shm_enabled", False)
             else nullcontext()
         ):
             self._staging_outstanding.pop(room, None)

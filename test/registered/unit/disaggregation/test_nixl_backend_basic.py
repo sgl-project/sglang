@@ -105,7 +105,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
         for src_stride, dst_stride in ((32, 16), (16, 32)):
             with self.subTest(src_stride=src_stride, dst_stride=dst_stride):
                 mgr = object.__new__(NixlKVManager)
-                mgr.local_shm_enabled = False
+                mgr.shm_enabled = False
                 agent = MagicMock()
                 mgr.transport = NixlTransport(agent=agent)
                 mgr.pp_size = mgr.state_tp_size = 1
@@ -152,7 +152,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
 
     def test_paired_state_entries_reject_item_length_mismatch(self):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         agent = StagingFakeAgent()
         attach_nixl_transport(
             mgr, agent, state=[[10]], peers=("decode",), peer_state=[[20]]
@@ -181,7 +181,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
 class TestNixlDraftRingTransfer(CustomTestCase):
     def _manager(self, paged=True):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         mgr.agent = StagingFakeAgent()
         mgr.is_mla_backend = False
         mgr.enable_unified_memory = False
@@ -272,7 +272,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
 class TestNixlTransferWorker(CustomTestCase):
     def _make_manager(self, room):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.request_status = {room: KVPoll.WaitingForInput}
@@ -967,7 +967,7 @@ class TestNixlTransferWorker(CustomTestCase):
 class TestNixlNodeFailure(CustomTestCase):
     def _make_manager(self):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         mgr.connection_lock = threading.Lock()
         # Connection keys are "{addr}_{dp_rank}_{cp_rank}_{tp_rank}".
         mgr.connection_pool = {
@@ -1058,7 +1058,7 @@ class TestNixlNodeFailure(CustomTestCase):
 class TestNixlStaging(CustomTestCase):
     def _make_manager(self):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.attn_tp_size = 2
@@ -1195,7 +1195,7 @@ class TestNixlHeteroTpReplicatedKV(CustomTestCase):
 
     def _make_manager(self, peer):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         self.agent = DlistCaptureAgent()
         attach_nixl_transport(
             mgr, self.agent, kv=self.SRC_PTRS, peers=(peer,), peer_kv=self.DST_PTRS
@@ -1304,7 +1304,7 @@ class ReloadFakeAgent:
 class TestNixlInvalidatedPeerReload(CustomTestCase):
     def _make_manager(self, peers):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         self.agent = ReloadFakeAgent()
@@ -1522,8 +1522,8 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
 class TestNixlUnifiedMemory(CustomTestCase):
     def _manager(self):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
-        mgr.local_shm_descriptor = None
+        mgr.shm_enabled = False
+        mgr.shm_descriptor = None
         mgr.enable_unified_memory = True
         self.agent = StagingFakeAgent()
         mgr.attn_tp_size = mgr.state_tp_size = mgr.pp_size = 1
@@ -1660,17 +1660,17 @@ class TestNixlUnifiedMemory(CustomTestCase):
         self.assertEqual(mgr.build_receiver_registration_message()[1:], message[:-1])
         mgr.kv_args.dsa_kv_format = "raw_fp8:240:16"
         plain = mgr.build_receiver_registration_message()[1:]
-        self.assertIsNone(nixl_legacy.parse_register(plain).local_shm)
+        self.assertIsNone(nixl_legacy.parse_register(plain).shm_descriptor)
         self.assertEqual(
             nixl_legacy.parse_register(plain).dst_dsa_kv_format,
             mgr.kv_args.dsa_kv_format,
         )
         self.assertIsNone(legacy.dst_dsa_kv_format)
-        mgr.local_shm_descriptor = SHM_DESCRIPTOR
+        mgr.shm_descriptor = SHM_DESCRIPTOR
         shm_peer = nixl_legacy.parse_register(
             mgr.build_receiver_registration_message()[1:]
         )
-        self.assertEqual(shm_peer.local_shm, mgr.local_shm_descriptor)
+        self.assertEqual(shm_peer.shm_descriptor, mgr.shm_descriptor)
         self.assertEqual(shm_peer.dst_dsa_kv_format, mgr.kv_args.dsa_kv_format)
         self.assertIsNone(shm_peer.dst_unified_layout)
         frames = mgr.build_receiver_registration_message()[1:]
@@ -1765,7 +1765,7 @@ class TestNixlLegacyControlMessages(CustomTestCase):
             dst_kv_item_len=256,
             dst_kv_item_lens=[256],
             dst_num_slots=16,
-            local_shm=SHM_DESCRIPTOR,
+            shm_descriptor=SHM_DESCRIPTOR,
         )
         shm_register = nixl_legacy.encode_register(register, has_staging=False)
         malformed_shm = [*shm_register[:-1], b"[]"]
@@ -1817,7 +1817,7 @@ class TestNixlLegacyControlMessages(CustomTestCase):
 class TestNixlPrefillComplete(CustomTestCase):
     def test_send_while_bootstrapping_is_queued_on_the_bootstrap_thread(self):
         mgr = object.__new__(NixlKVManager)
-        mgr.local_shm_enabled = False
+        mgr.shm_enabled = False
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.request_status = {1: KVPoll.Bootstrapping, 2: KVPoll.WaitingForInput}
         mgr.transfer_infos = {2: {"agent": SimpleNamespace(dst_port=7)}}

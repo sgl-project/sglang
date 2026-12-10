@@ -56,11 +56,11 @@ from sglang.srt.disaggregation.nixl.buffers import (
     copy_ranges,
     group_units,
 )
-from sglang.srt.disaggregation.nixl.local_shm import (
-    LocalShmExport,
-    LocalShmMapping,
-    LocalShmPeer,
-    LocalShmTransfer,
+from sglang.srt.disaggregation.nixl.intra_node_shm import (
+    ShmExport,
+    ShmMapping,
+    ShmPeer,
+    ShmTransfer,
     same_host,
 )
 from sglang.srt.disaggregation.nixl.peer_info import (
@@ -450,8 +450,8 @@ def repeat_indices_over_layers(
     return (offsets[:, None] + indices[None, :]).ravel().astype(np.int32)
 
 
-_LOCAL_SHM_REAP_INTERVAL_S = 5
-_LOCAL_SHM_RETRY_BACKOFF_S = 2
+_SHM_REAP_INTERVAL_S = 5
+_SHM_RETRY_BACKOFF_S = 2
 
 
 class NixlKVManager(StagingManagerMixin, CommonKVManager):
@@ -463,8 +463,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
 
-    _local_shm_pending_drains: Optional[
-        List[Tuple[TransferKVChunk, List[LocalShmTransfer], List[Handle]]]
+    _shm_pending_drains: Optional[
+        List[Tuple[TransferKVChunk, List[ShmTransfer], List[Handle]]]
     ] = None
 
     enable_unified_memory: bool = False
@@ -501,23 +501,23 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # Prefill only: decode peers by agent name.
         self._peers: Dict[str, PeerBuffers] = {}
 
-        self.local_shm_enabled = envs.SGLANG_DISAGGREGATION_NIXL_LOCAL_SHM.get()
-        self.local_shm_descriptor = None
-        self._local_shm_peers: Dict[str, LocalShmPeer] = {}
-        self._local_shm_lock = threading.Lock()
-        self._local_shm_shutdown = threading.Event()
-        self._local_shm_reaper = None
-        self._local_shm_pending_drains = []
-        if self.local_shm_enabled:
+        self.shm_enabled = envs.SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM.get()
+        self.shm_descriptor = None
+        self._shm_peers: Dict[str, ShmPeer] = {}
+        self._shm_lock = threading.Lock()
+        self._shm_shutdown = threading.Event()
+        self._shm_reaper = None
+        self._shm_pending_drains = []
+        if self.shm_enabled:
             if not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get():
-                raise ValueError("Local SHM requires deferred decode KV release")
+                raise ValueError("SHM requires deferred decode KV release")
             if (
                 self.pp_size != 1
                 or self.dcp_size != 1
                 or envs.SGLANG_DISAGG_STAGING_BUFFER.get()
             ):
-                raise ValueError("Local SHM requires PP1, DCP1 and no staging buffer")
-            pool = args.local_shm_pool
+                raise ValueError("SHM requires PP1, DCP1 and no staging buffer")
+            pool = args.shm_pool
             if disaggregation_mode == DisaggregationMode.DECODE:
                 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
@@ -525,11 +525,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     kind != "DRAM" for kind in args.kv_data_mem_kinds
                 ):
                     raise ValueError(
-                        "Local SHM requires a HiSparse MLA host pool without draft KV"
+                        "SHM requires a HiSparse MLA host pool without draft KV"
                     )
-                export = LocalShmExport(pool)
+                export = ShmExport(pool)
                 pool.register_host_resource_cleanup(export.close)
-                self.local_shm_descriptor = export.descriptor
+                self.shm_descriptor = export.descriptor
 
         self.register_buffer_to_engine()
 
@@ -650,14 +650,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
 
-        if (
-            self.local_shm_enabled
-            and self.disaggregation_mode == DisaggregationMode.PREFILL
-        ):
-            self._local_shm_reaper = threading.Thread(
-                target=self._reap_local_shm_loop, daemon=True
-            )
-            self._local_shm_reaper.start()
+        if self.shm_enabled and self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self._shm_reaper = threading.Thread(target=self._reap_shm_loop, daemon=True)
+            self._shm_reaper.start()
 
     def _prepared_state_component_indices(self, backend: str) -> frozenset[int]:
         if get_device().device != "cuda" or backend != "UCX":
@@ -1027,27 +1022,27 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if upto_tokens is None:
             self._staging_ctx.prefetched_rooms.add(room)
 
-    def _get_local_shm_peer(self, peer_name: str) -> LocalShmPeer:
+    def _get_shm_peer(self, peer_name: str) -> ShmPeer:
         # This lock only protects the table, never socket or CUDA operations.
-        with self._local_shm_lock:
-            peer = self._local_shm_peers.get(peer_name)
+        with self._shm_lock:
+            peer = self._shm_peers.get(peer_name)
             if peer is None:
-                peer = LocalShmPeer()
-                self._local_shm_peers[peer_name] = peer
+                peer = ShmPeer()
+                self._shm_peers[peer_name] = peer
             return peer
 
-    def _local_shm_peer_snapshot(self) -> List[Tuple[str, LocalShmPeer]]:
-        with self._local_shm_lock:
-            return list(self._local_shm_peers.items())
+    def _shm_peer_snapshot(self) -> List[Tuple[str, ShmPeer]]:
+        with self._shm_lock:
+            return list(self._shm_peers.items())
 
-    def _reap_local_shm_loop(self) -> None:
-        while not self._local_shm_shutdown.wait(_LOCAL_SHM_REAP_INTERVAL_S):
-            self._reap_local_shm_mappings()
+    def _reap_shm_loop(self) -> None:
+        while not self._shm_shutdown.wait(_SHM_REAP_INTERVAL_S):
+            self._reap_shm_mappings()
 
-    def _reap_local_shm_mappings(self) -> None:
-        self._reap_local_shm_drains()
-        self._retry_local_shm_abort_acks()
-        for peer_name, peer in self._local_shm_peer_snapshot():
+    def _reap_shm_mappings(self) -> None:
+        self._reap_shm_drains()
+        self._retry_shm_abort_acks()
+        for peer_name, peer in self._shm_peer_snapshot():
             # Busy peers are revisited next time; one slow initialization must
             # not prevent the reaper from servicing other peers.
             if not peer.lock.acquire(blocking=False):
@@ -1062,24 +1057,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         continue
                     mapping.close()
                 except Exception:
-                    logger.exception(
-                        "Retaining local SHM mapping for peer %s", peer_name
-                    )
+                    logger.exception("Retaining SHM mapping for peer %s", peer_name)
                     continue
                 peer.mapping = None
-                peer.error = RuntimeError("Local SHM exporter has closed")
+                peer.error = RuntimeError("SHM exporter has closed")
                 peer.retry_at = None
-                logger.info("Released local SHM mapping for closed peer %s", peer_name)
+                logger.info("Released SHM mapping for closed peer %s", peer_name)
             finally:
                 peer.lock.release()
 
     def release_host_resources(self) -> None:
-        self._local_shm_shutdown.set()
-        if self._local_shm_reaper is not None:
-            self._local_shm_reaper.join()
-        self._reap_local_shm_drains()
-        self._retry_local_shm_abort_acks()
-        for peer_name, peer in self._local_shm_peer_snapshot():
+        self._shm_shutdown.set()
+        if self._shm_reaper is not None:
+            self._shm_reaper.join()
+        self._reap_shm_drains()
+        self._retry_shm_abort_acks()
+        for peer_name, peer in self._shm_peer_snapshot():
             with peer.lock:
                 if peer.mapping is None:
                     continue
@@ -1088,18 +1081,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     peer.mapping.close()
                 except Exception:
                     # Never unmap unresolved writes or still-pinned memory.
-                    logger.exception(
-                        "Retaining local SHM mapping for peer %s", peer_name
-                    )
+                    logger.exception("Retaining SHM mapping for peer %s", peer_name)
                 else:
                     peer.mapping = None
-                    peer.error = RuntimeError("Local SHM manager has shut down")
+                    peer.error = RuntimeError("SHM manager has shut down")
                     peer.retry_at = None
 
-    def _validate_local_shm_peer(self, decode_kv_args: KVArgsRegisterInfo) -> bool:
-        if not self.local_shm_enabled or decode_kv_args.local_shm is None:
+    def _validate_shm_peer(self, decode_kv_args: KVArgsRegisterInfo) -> bool:
+        if not self.shm_enabled or decode_kv_args.shm_descriptor is None:
             return False
-        if not same_host(decode_kv_args.local_shm):
+        if not same_host(decode_kv_args.shm_descriptor):
             return False
         if (
             not (self.is_mla_backend or self.is_hybrid_mla_backend)
@@ -1109,24 +1100,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             or decode_kv_args.dst_kv_mem_kinds
             != ["DRAM"] * len(self.kv_args.kv_data_ptrs)
             or decode_kv_args.dst_kv_item_lens != self.kv_args.kv_item_lens
-            or decode_kv_args.local_shm["items"] != self.kv_args.kv_item_lens
+            or decode_kv_args.shm_descriptor["items"] != self.kv_args.kv_item_lens
             or decode_kv_args.dst_kv_layer_ids != self.kv_args.kv_layer_ids
         ):
-            raise ValueError(
-                "Local SHM requires matching flat MLA KV layouts and TP sizes"
-            )
+            raise ValueError("SHM requires matching flat MLA KV layouts and TP sizes")
         return True
 
-    def _ensure_local_shm_mapping(
+    def _ensure_shm_mapping(
         self, decode_kv_args: KVArgsRegisterInfo
-    ) -> Optional[LocalShmMapping]:
-        if not self.local_shm_enabled or decode_kv_args.local_shm is None:
+    ) -> Optional[ShmMapping]:
+        if not self.shm_enabled or decode_kv_args.shm_descriptor is None:
             return None
         agent_name = decode_kv_args.agent_name
-        peer = self._get_local_shm_peer(agent_name)
+        peer = self._get_shm_peer(agent_name)
         with peer.lock:
-            if self._local_shm_shutdown.is_set():
-                raise RuntimeError("Local SHM manager has shut down")
+            if self._shm_shutdown.is_set():
+                raise RuntimeError("SHM manager has shut down")
             mapping = peer.mapping
             if mapping is not None:
                 return mapping
@@ -1136,14 +1125,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if retry_at is None or time.monotonic() < retry_at:
                     raise RuntimeError(str(error)) from error
             try:
-                if not self._validate_local_shm_peer(decode_kv_args):
+                if not self._validate_shm_peer(decode_kv_args):
                     return None
-                mapping = LocalShmMapping(decode_kv_args.local_shm, self.kv_args.gpu_id)
+                mapping = ShmMapping(decode_kv_args.shm_descriptor, self.kv_args.gpu_id)
             except Exception as exc:
                 peer.error = exc
-                error = f"Local SHM peer initialization failed: {exc}"
+                error = f"SHM peer initialization failed: {exc}"
                 if isinstance(exc, OSError):
-                    peer.retry_at = time.monotonic() + _LOCAL_SHM_RETRY_BACKOFF_S
+                    peer.retry_at = time.monotonic() + _SHM_RETRY_BACKOFF_S
                 else:
                     peer.retry_at = None
                 logger.error("%s", error)
@@ -1151,7 +1140,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             peer.mapping = mapping
             peer.error = None
             peer.retry_at = None
-            logger.info("Local SHM D2H enabled for peer %s", agent_name)
+            logger.info("Intra-node shared-memory D2H enabled for peer %s", agent_name)
             return mapping
 
     def check_status(self, bootstrap_room: int):
@@ -1177,12 +1166,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         any_failed = failure_seen
         settled = False
         local_handles = (
-            [handle for handle in handles if isinstance(handle, LocalShmTransfer)]
-            if self.local_shm_enabled
+            [handle for handle in handles if isinstance(handle, ShmTransfer)]
+            if self.shm_enabled
             else []
         )
         native_handles = (
-            [handle for handle in handles if not isinstance(handle, LocalShmTransfer)]
+            [handle for handle in handles if not isinstance(handle, ShmTransfer)]
             if local_handles
             else handles
         )
@@ -1193,9 +1182,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     try:
                         state = handle.poll()
                     except Exception as exc:
-                        logger.warning(
-                            "Failed to read local SHM transfer state: %s", exc
-                        )
+                        logger.warning("Failed to read SHM transfer state: %s", exc)
                         return False, True
                     if state == "ERR":
                         any_failed = True
@@ -1228,22 +1215,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     handle.abandon()
 
     def register_deferred_ack_target(self, room: int, target: AckTarget) -> None:
-        if not self.local_shm_enabled:
+        if not self.shm_enabled:
             return super().register_deferred_ack_target(room, target)
         with self._status_lock:
             super().register_deferred_ack_target(room, target)
 
     def poison_deferred_ack_room(self, room: int) -> None:
-        if not self.local_shm_enabled:
+        if not self.shm_enabled:
             return super().poison_deferred_ack_room(room)
         with self._status_lock:
             super().poison_deferred_ack_room(room)
 
     def _send_abort_ack(self, room: int, target: AckTarget) -> bool:
-        return super()._send_abort_ack(room, target, nonblocking=self.local_shm_enabled)
+        return super()._send_abort_ack(room, target, nonblocking=self.shm_enabled)
 
     def _maybe_ack_drained_abort(self, room: int) -> None:
-        if not self.local_shm_enabled:
+        if not self.shm_enabled:
             return super()._maybe_ack_drained_abort(room)
         # Serialize with registration, poison and room reuse. Socket acquisition
         # and sending are nonblocking, so the reaper never waits for a peer.
@@ -1253,10 +1240,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 return
             if self._staging_outstanding.get(room, 0) > 0:
                 return
-            with self._local_shm_lock:
+            with self._shm_lock:
                 if any(
-                    chunk.room == room
-                    for chunk, _, _ in self._local_shm_pending_drains or ()
+                    chunk.room == room for chunk, _, _ in self._shm_pending_drains or ()
                 ):
                     return
             targets = self._deferred_ack_targets.get(room)
@@ -1272,27 +1258,27 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             else:
                 self._deferred_ack_targets.pop(room, None)
 
-    def _retry_local_shm_abort_acks(self) -> None:
-        if not self.local_shm_enabled:
+    def _retry_shm_abort_acks(self) -> None:
+        if not self.shm_enabled:
             return
         with self._status_lock:
             rooms = list(self._deferred_ack_targets)
         for room in rooms:
             self._maybe_ack_drained_abort(room)
 
-    def _defer_local_shm_drain(
+    def _defer_shm_drain(
         self,
         chunk: TransferKVChunk,
         handles: List[Handle],
         *,
         aux_not_created: bool = False,
     ) -> bool:
-        if not self.local_shm_enabled or not handles:
+        if not self.shm_enabled or not handles:
             return False
         local_handles = []
         pending_native = []
         for handle in handles:
-            if isinstance(handle, LocalShmTransfer):
+            if isinstance(handle, ShmTransfer):
                 if handle.event is None:
                     return False
                 local_handles.append(handle)
@@ -1306,19 +1292,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return False
         for handle in local_handles:
             handle.abandon()
-        with self._local_shm_lock:
-            if self._local_shm_shutdown.is_set():
+        with self._shm_lock:
+            if self._shm_shutdown.is_set():
                 return False
-            self._local_shm_pending_drains.append(
-                (chunk, local_handles, pending_native)
-            )
+            self._shm_pending_drains.append((chunk, local_handles, pending_native))
         return True
 
-    def _reap_local_shm_drains(self) -> None:
-        if not self._local_shm_pending_drains:
+    def _reap_shm_drains(self) -> None:
+        if not self._shm_pending_drains:
             return
-        with self._local_shm_lock:
-            pending = list(self._local_shm_pending_drains)
+        with self._shm_lock:
+            pending = list(self._shm_pending_drains)
         for entry in pending:
             chunk, local_handles, pending_native = entry
             try:
@@ -1337,7 +1321,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 continue
             self.note_send_finished(chunk.room, chunk.send_record)
             # Opening a reused room resets its counter and send record together.
-            with self._status_lock, self._local_shm_lock:
+            with self._status_lock, self._shm_lock:
                 if chunk.staging_counted:
                     chunk.staging_counted = False
                     current = (self._send_records or {}).get(chunk.room)
@@ -1347,9 +1331,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         or current is chunk.send_record
                     ):
                         self._add_staging_outstanding(chunk.room, -1, if_counted=True)
-                self._local_shm_pending_drains = [
+                self._shm_pending_drains = [
                     pending_entry
-                    for pending_entry in self._local_shm_pending_drains
+                    for pending_entry in self._shm_pending_drains
                     if pending_entry is not entry
                 ]
 
@@ -1933,7 +1917,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if dst_info.layout_error:
                         raise ValueError(dst_info.layout_error)
                     decode_tp_size = dst_info.decode_tp_size
-                    self._ensure_local_shm_mapping(dst_info)
+                    self._ensure_shm_mapping(dst_info)
                     if self.kv_shard_state_peer_only:
                         # Every prefill rank checks, not only the state peer:
                         # a decode that cannot pair would otherwise finish
@@ -2148,7 +2132,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         f"{NIXL_ERR_SETTLE_TIMEOUT_S}s after a peer handle failed"
                     )
                 if failed:
-                    raise RuntimeError(f"Local SHM transfer for room {room} failed")
+                    raise RuntimeError(f"SHM transfer for room {room} failed")
 
                 if staging_deferred:
                     # Drain posted writes before the retry reuses this worker's
@@ -2233,7 +2217,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     try:
                         deferred = not isinstance(
                             e, _NixlPostError
-                        ) and self._defer_local_shm_drain(
+                        ) and self._defer_shm_drain(
                             kv_chunk,
                             handles,
                             aux_not_created=isinstance(e, _NixlAuxNotCreated),
@@ -2370,7 +2354,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         decode_kv_args.layout_error = None
         try:
             self._validate_unified_peer(decode_kv_args)
-            self._validate_local_shm_peer(decode_kv_args)
+            self._validate_shm_peer(decode_kv_args)
             src_format = self.kv_args.dsa_kv_format
             dst_format = decode_kv_args.dst_dsa_kv_format
             if src_format and dst_format and src_format != dst_format:
@@ -2593,12 +2577,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         prefill_kv_indices: npt.NDArray[np.int32],
         dst_kv_indices: npt.NDArray[np.int32],
     ) -> List[Handle]:
-        peer = self._get_local_shm_peer(peer_name) if self.local_shm_enabled else None
+        peer = self._get_shm_peer(peer_name) if self.shm_enabled else None
         if peer is not None:
             with peer.lock:
-                mapping = self._ensure_local_shm_mapping(
-                    self.decode_kv_args_table[peer_name]
-                )
+                mapping = self._ensure_shm_mapping(self.decode_kv_args_table[peer_name])
                 if mapping is not None:
                     return [
                         mapping.submit(
@@ -3313,7 +3295,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
         handles = self._transfer_copies(peer_name, copies)
         # All aux buffers are host-to-host, so they form a single NIXL write.
-        if self.local_shm_enabled and len(handles) == 1 and handles[0].xfer is None:
+        if self.shm_enabled and len(handles) == 1 and handles[0].xfer is None:
             error = handles[0].error
             raise _NixlAuxNotCreated(
                 str(error)
@@ -3937,7 +3919,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             # Failed or already cleared; nothing to enqueue.
             return None
 
-        if wait_event is None and self.local_shm_enabled:
+        if wait_event is None and self.shm_enabled:
             wait_event = torch.cuda.Event()
             wait_event.record()
         kv_chunk = TransferKVChunk(
@@ -4176,7 +4158,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             staging_total_size=staging_total_size,
             dst_state_data_lens=[list(lens) for lens in kv_args.state_data_lens or []],
             dst_unified_layout=self._unified_wire_layout(),
-            local_shm=self.local_shm_descriptor,
+            shm_descriptor=self.shm_descriptor,
             dst_dsa_kv_format=kv_args.dsa_kv_format,
         )
 

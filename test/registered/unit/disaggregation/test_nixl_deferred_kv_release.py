@@ -27,7 +27,7 @@ from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.nixl import conn as nixl_conn
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
-from sglang.srt.disaggregation.nixl.local_shm import LocalShmTransfer
+from sglang.srt.disaggregation.nixl.intra_node_shm import ShmTransfer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
@@ -43,7 +43,7 @@ def _manager(
     *, enabled: bool = True, status: KVPoll | None = KVPoll.WaitingForInput
 ) -> NixlKVManager:
     manager = NixlKVManager.__new__(NixlKVManager)
-    manager.local_shm_enabled = False
+    manager.shm_enabled = False
     manager.customized_info_enabled = False
     manager.exchange_aux_item_lens = False
     manager.enable_kv_packing = False
@@ -142,14 +142,14 @@ class TestNixlAbortNotification(
                 manager = _manager(status=KVPoll.Transferring)
                 if failure == "shm_copy_error":
                     self._prepare_worker(manager, num_peers=1)
-                    manager.local_shm_enabled = True
-                    manager._local_shm_lock = threading.Lock()
+                    manager.shm_enabled = True
+                    manager._shm_lock = threading.Lock()
                     manager._staging_lock = threading.Lock()
                     owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
                     event = MagicMock()
                     event.query.return_value = True
                     notify = MagicMock()
-                    handle = LocalShmTransfer(
+                    handle = ShmTransfer(
                         owner,
                         event,
                         object(),
@@ -235,7 +235,7 @@ class TestNixlAbortNotification(
             )
             manager.decode_kv_args_table[agent_name] = SimpleNamespace(
                 layout_error=None,
-                local_shm=None,
+                shm_descriptor=None,
                 decode_tp_size=1,
                 requires_dcp_relayout=False,
                 kv_xfer_segments=None,
@@ -272,18 +272,18 @@ class TestNixlAbortNotification(
             with self.subTest(initial=initial, final=final, reused=reused):
                 manager = _manager(status=KVPoll.Transferring)
                 self._prepare_worker(manager, num_peers=1)
-                manager.local_shm_enabled = True
-                manager._local_shm_lock = threading.Lock()
+                manager.shm_enabled = True
+                manager._shm_lock = threading.Lock()
                 manager._staging_lock = threading.Lock()
-                manager._local_shm_shutdown = threading.Event()
-                manager._local_shm_pending_drains = []
-                manager._local_shm_peers = {}
+                manager._shm_shutdown = threading.Event()
+                manager._shm_pending_drains = []
+                manager._shm_peers = {}
                 manager.kv_args.gpu_id = 0
                 owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
                 event = MagicMock()
                 event.query.return_value = False
                 notify = MagicMock()
-                handle = LocalShmTransfer(owner, event, object(), notify)
+                handle = ShmTransfer(owner, event, object(), notify)
                 owner.pending.add(handle)
                 manager.send_kvcache = MagicMock(return_value=[handle])
                 state = nixl_conn.NixlHandle(xfer=object())
@@ -326,33 +326,31 @@ class TestNixlAbortNotification(
                     new_owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
                     new_event = MagicMock()
                     new_event.query.return_value = True
-                    new_handle = LocalShmTransfer(
-                        new_owner, new_event, object(), notify
-                    )
+                    new_handle = ShmTransfer(new_owner, new_event, object(), notify)
                     new_owner.pending.add(new_handle)
-                    self.assertTrue(manager._defer_local_shm_drain(newer, [new_handle]))
+                    self.assertTrue(manager._defer_shm_drain(newer, [new_handle]))
                 self._dispatch_abort(manager)
                 self.assertEqual(manager._sent, [])
                 with patch("torch.cuda.device", side_effect=lambda _: nullcontext()):
-                    manager._reap_local_shm_mappings()
+                    manager._reap_shm_mappings()
                     self.assertEqual(manager._sent, [])
                     if reused:
-                        self.assertEqual(len(manager._local_shm_pending_drains), 1)
-                        self.assertIs(manager._local_shm_pending_drains[0][0], chunk)
+                        self.assertEqual(len(manager._shm_pending_drains), 1)
+                        self.assertIs(manager._shm_pending_drains[0][0], chunk)
                         self.assertEqual(manager.send_counts(ROOM), (1, 1))
                     event.query.return_value = True
-                    manager._reap_local_shm_mappings()
+                    manager._reap_shm_mappings()
                     if initial == "PROC":
                         self.assertEqual(manager._sent, [])
                         self.assertEqual(manager._staging_outstanding[ROOM], 1)
                         self.assertNotIn(ROOM, manager._deferred_ack_poisoned_rooms)
-                        self.assertTrue(manager._local_shm_pending_drains)
+                        self.assertTrue(manager._shm_pending_drains)
                         if isinstance(final, Exception):
                             self.agent.check_xfer_state.side_effect = final
                         else:
                             self.agent.check_xfer_state.return_value = final
-                        manager._reap_local_shm_mappings()
-                    manager._reap_local_shm_mappings()
+                        manager._reap_shm_mappings()
+                    manager._reap_shm_mappings()
                 if final == "DONE":
                     self.assertEqual(
                         manager._sent,
@@ -371,10 +369,10 @@ class TestNixlAbortNotification(
     def test_shm_ack_backpressure_does_not_block_other_rooms(self):
         """Retry a backpressured ACK without stalling DMA or sending it twice."""
         manager = _manager(status=KVPoll.Failed)
-        manager.local_shm_enabled = True
-        manager._local_shm_lock = threading.Lock()
+        manager.shm_enabled = True
+        manager._shm_lock = threading.Lock()
         manager._staging_lock = threading.Lock()
-        manager._local_shm_peers = {}
+        manager._shm_peers = {}
         manager.kv_args = SimpleNamespace(gpu_id=0)
         manager._staging_outstanding = {ROOM: 1, ROOM + 1: 1}
         manager.attn_tp_rank = manager.pp_rank = manager.attn_cp_rank = 0
@@ -414,7 +412,7 @@ class TestNixlAbortNotification(
             owner = SimpleNamespace(_lock=threading.RLock(), pending=set())
             event = MagicMock()
             event.query.return_value = True
-            handle = LocalShmTransfer(owner, event, object(), lambda: None)
+            handle = ShmTransfer(owner, event, object(), lambda: None)
             owner.pending.add(handle)
             handle.abandon()
             chunk = _chunk()
@@ -422,14 +420,14 @@ class TestNixlAbortNotification(
             chunk.staging_counted = True
             return chunk, [handle], []
 
-        manager._local_shm_pending_drains = [
+        manager._shm_pending_drains = [
             completed_chunk(ROOM),
             completed_chunk(ROOM + 1),
         ]
 
         def reap():
             try:
-                manager._reap_local_shm_mappings()
+                manager._reap_shm_mappings()
             except Exception as exc:
                 errors.append(exc)
 
@@ -448,7 +446,7 @@ class TestNixlAbortNotification(
             self.assertIn(ROOM, manager._deferred_ack_targets)
             self.assertNotIn(ROOM + 1, manager._deferred_ack_targets)
             self.assertEqual(manager._staging_outstanding, {ROOM: 0, ROOM + 1: 0})
-            self.assertFalse(manager._local_shm_pending_drains)
+            self.assertFalse(manager._shm_pending_drains)
 
             endpoint = f"tcp://{DECODE_IP}:{DECODE_PORT}"
             # Queue a disconnect while the worker owns the endpoint. A retry
