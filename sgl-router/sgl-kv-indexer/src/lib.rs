@@ -13,10 +13,16 @@ pub mod pb {
     tonic::include_proto!("kv_indexer.v1");
 }
 
+/// Generated bindings for the Global KVCM RPCs used by the KV Indexer.
+pub mod kvcm_pb {
+    tonic::include_proto!("kv_cache_manager.proto.meta");
+}
+
 mod admission;
 mod memory_backend;
 mod service;
 mod shutdown;
+mod tair_kvcm_indexer_backend;
 
 pub use admission::stamp_arrival;
 pub use client::{
@@ -31,6 +37,10 @@ pub use service::{
     MAX_GRPC_DECODING_MESSAGE_SIZE,
 };
 pub use shutdown::shutdown_signal;
+pub use tair_kvcm_indexer_backend::{
+    KvcmAutoRegister, KvcmBackendConfig, KvcmConfigError, KvcmIndexerBackend,
+    DEFAULT_APPLY_TIMEOUT_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_QUERY_TIMEOUT_MS,
+};
 /// Re-exported because [`PrefixIndexError::Rejected`] carries it, so callers can
 /// match on a rejection without depending on tonic.
 pub use tonic::Code as RpcCode;
