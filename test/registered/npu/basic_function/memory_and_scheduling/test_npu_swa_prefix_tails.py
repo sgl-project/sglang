@@ -1,7 +1,7 @@
 """Cover existing DeepSeek-V4.1 SWA prefix-tail sizing on the NPU path.
 
-These configuration checks run in the CPU-hosted NPU suite without loading
-weights or NPU operators.
+These configuration checks run in CPU CI without loading weights or NPU
+operators.
 """
 
 import unittest
@@ -17,10 +17,10 @@ from sglang.srt.model_executor.pool_configurator import (
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_npu_ci(est_time=5, suite="base-a-test-npu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestNpuDsv41SwaPrefixTails(CustomTestCase):
@@ -53,7 +53,9 @@ class TestNpuDsv41SwaPrefixTails(CustomTestCase):
         handle_cache_compatibility(args)
         return args
 
-    def _pool_sizes(self, prefix_tails=None, ratio=None, **kwargs):
+    def _pool_sizes(
+        self, prefix_tails=None, ratio=None, *, available_bytes=None, **kwargs
+    ):
         args = self._resolved_args(prefix_tails, ratio, **kwargs)
         publish(args, role="test")
         ratios = [0, 2, 1]
@@ -61,7 +63,7 @@ class TestNpuDsv41SwaPrefixTails(CustomTestCase):
             hf_config=SimpleNamespace(
                 architectures=["DeepseekV4ForCausalLM"],
                 model_type="deepseek_v41",
-                kv_source_layer_ids=[],
+                kv_source_layer_ids=[1],
             ),
             qk_nope_head_dim=448,
             qk_rope_head_dim=64,
@@ -84,7 +86,10 @@ class TestNpuDsv41SwaPrefixTails(CustomTestCase):
         )
         with patch("sglang.srt.model_executor.pool_configurator._is_npu", True):
             planner = create_memory_pool_configurator(kvc)
-            sizes = planner.calculate_pool_sizes_from_max_tokens(65536, 128)
+            if available_bytes is None:
+                sizes = planner.calculate_pool_sizes_from_max_tokens(65536, 128)
+            else:
+                sizes = planner.calculate_pool_sizes(available_bytes, 128)
         return planner, sizes
 
     def test_default_uses_cap_sizing(self):
@@ -108,6 +113,22 @@ class TestNpuDsv41SwaPrefixTails(CustomTestCase):
                     tails * (128 + 128),
                 )
                 self.assertEqual(sizes.full_max_total_num_tokens, 65536)
+
+    def test_prefix_tails_reduce_full_kv_capacity_at_fixed_memory_budget(self):
+        available_bytes = 256 * 1024**2
+        _, base_sizes = self._pool_sizes(
+            prefix_tails=0, available_bytes=available_bytes
+        )
+        _, tail_sizes = self._pool_sizes(
+            prefix_tails=128, available_bytes=available_bytes
+        )
+
+        self.assertGreater(
+            tail_sizes.swa_max_total_num_tokens, base_sizes.swa_max_total_num_tokens
+        )
+        self.assertLess(
+            tail_sizes.full_max_total_num_tokens, base_sizes.full_max_total_num_tokens
+        )
 
     def test_explicit_ratio_takes_priority(self):
         for ratio, expected_tokens in ((0.1, 6528), (0.25, 16384), (1.0, 65536)):
