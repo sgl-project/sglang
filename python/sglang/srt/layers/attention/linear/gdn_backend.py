@@ -644,6 +644,28 @@ class GDNKernelDispatcher:
         )
 
 
+def _uses_cuda_verify_conv(
+    *,
+    draft_token_num: Optional[int],
+    conv_dim: int,
+    temporal_shape: tuple[int, ...],
+    state_dtype: torch.dtype,
+) -> bool:
+    """The CUDA draft-window conv, measured with 4 draft tokens and a bf16 SSM state."""
+    from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+        is_measured_gdn_layout,
+    )
+
+    # temporal: [layers, slots, HV, V, K]; conv_dim = 2 * H * K + HV * V.
+    HV, V, K = temporal_shape[-3:]
+    H = (conv_dim - HV * V) // (2 * K)
+    return (
+        draft_token_num == 4
+        and state_dtype == torch.bfloat16
+        and is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
+    )
+
+
 class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
@@ -710,16 +732,19 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Checked once at the first lossless verify (see
         # _assert_lossless_verify_kernel).
         self._lossless_kernel_checked = False
-        self._verify_conv_cuda = (
-            envs.SGLANG_OPT_GDN_VERIFY_CONV_CUDA.get() and is_cuda()
+        draft_token_num = get_spec().speculative_num_draft_tokens
+        self._verify_conv_cuda = _uses_cuda_verify_conv(
+            draft_token_num=draft_token_num,
+            conv_dim=self.conv_states_shape[-2],
+            temporal_shape=tuple(self.state_pool.mamba_cache.temporal.shape),
+            state_dtype=self.state_pool.mamba_cache.temporal.dtype,
         )
         if self._verify_conv_cuda:
             from sglang.kernels.ops.mamba.gdn_verify_conv import (
                 _jit_gdn_verify_conv_module,
             )
 
-            spec_draft_tokens = get_spec().speculative_num_draft_tokens or 4
-            _jit_gdn_verify_conv_module(4 if spec_draft_tokens <= 4 else 8)
+            _jit_gdn_verify_conv_module(draft_token_num)
         # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
         self._replayssm_verify_cuda = (
             envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()

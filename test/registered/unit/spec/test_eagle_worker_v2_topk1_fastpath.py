@@ -8,13 +8,14 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import (
@@ -234,12 +235,15 @@ class _InnerProcessorOnly(torch.nn.Module):
 
 
 class TestBf16DraftLogitsProcessor(CustomTestCase):
+    # The Qwen4-35B-A3B MTP draft: hidden 2048, vocab 248320, 4 draft tokens.
+    MEASURED = dict(hidden_size=2048, vocab_size=248320, draft_token_num=4)
+
     def test_resolves_only_a_draft_level_processor(self):
         """BF16 draft logits need a draft-level processor (own or forwarded by property);
         one only on language_model (standalone Gemma 3) keeps float32 without raising."""
         processor = LogitsProcessor.__new__(LogitsProcessor)
         torch.nn.Module.__init__(processor)
-        with envs.SGLANG_OPT_SPEC_VERIFY_FUSION.override(True):
+        with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: True):
             for model_cls, expected in (
                 (_OwnsProcessor, processor),
                 (_ForwardsProcessor, processor),
@@ -247,12 +251,31 @@ class TestBf16DraftLogitsProcessor(CustomTestCase):
             ):
                 with self.subTest(model=model_cls.__name__):
                     self.assertIs(
-                        resolve_bf16_draft_logits_processor(model_cls(processor)),
+                        resolve_bf16_draft_logits_processor(
+                            model_cls(processor), **self.MEASURED
+                        ),
                         expected,
                     )
-        with envs.SGLANG_OPT_SPEC_VERIFY_FUSION.override(False):
+
+    def test_unmeasured_drafts_keep_float32_logits(self):
+        processor = LogitsProcessor.__new__(LogitsProcessor)
+        torch.nn.Module.__init__(processor)
+        model = _OwnsProcessor(processor)
+        with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: True):
+            for name, change in (
+                ("other hidden size", dict(hidden_size=5120)),
+                ("other vocabulary", dict(vocab_size=151936)),
+                ("8 draft tokens", dict(draft_token_num=8)),
+            ):
+                with self.subTest(name):
+                    self.assertIsNone(
+                        resolve_bf16_draft_logits_processor(
+                            model, **{**self.MEASURED, **change}
+                        )
+                    )
+        with patch.object(eagle_worker_v2, "is_sm100_supported", lambda: False):
             self.assertIsNone(
-                resolve_bf16_draft_logits_processor(_OwnsProcessor(processor))
+                resolve_bf16_draft_logits_processor(model, **self.MEASURED)
             )
 
 

@@ -114,6 +114,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
     get_parallel,
+    get_spec,
     linear_attn_parallel_group,
 )
 from sglang.srt.utils import (
@@ -123,6 +124,7 @@ from sglang.srt.utils import (
     logger,
 )
 from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.device import is_sm100_supported
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
@@ -1227,6 +1229,14 @@ class Qwen4ExpPLELayer(nn.Module):
             self.conv_kernel_size - 1
         ) * self.short_conv_dilation
         self.conv_channels = self.hc_hidden_size
+        # The one-pass verify conv kernel: measured on SM100/SM103 for Qwen4-35B-A3B
+        # (8192 channels, kernel 4, dilation 3) with 4 draft tokens.
+        self._verify_conv_one_pass = (
+            is_sm100_supported()
+            and (self.conv_channels, self.conv_kernel_size, self.short_conv_dilation)
+            == (8192, 4, 3)
+            and get_spec().speculative_num_draft_tokens == 4
+        )
         self.key_proj = ReplicatedLinear(
             self.ple_embed_dim,
             self.conv_channels,
@@ -1650,6 +1660,7 @@ class Qwen4ExpPLELayer(nn.Module):
                 output = fused_qwen4_verify_conv(
                     *conv_args,
                     intermediate_state_indices=batch.intermediate_state_indices,
+                    one_pass=self._verify_conv_one_pass,
                 )
                 return _pad_token_rows(output, batch.physical_tokens)
         if sp_active:

@@ -4,11 +4,17 @@ from unittest.mock import MagicMock, patch, sentinel
 
 import torch
 
+from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    _use_active_row_commit,
+    is_measured_gdn_layout,
+)
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNAttnBackend,
     GDNKernelDispatcher,
+    _uses_cuda_verify_conv,
     _validate_gdn_linear_attn_backends,
     validate_gdn_mis_backend,
 )
@@ -475,6 +481,75 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             [2, 2], cu_seqlens=metadata.query_start_loc
         )
         self.assertIs(prefill_metadata, sentinel.schedule)
+
+
+# Qwen4-35B-A3B at TP1 (H, HV, K, V): the layout the SM100 verify fast paths were measured on.
+_MEASURED = (16, 32, 128, 128)
+_UNMEASURED = (
+    ("Qwen4 TP2", (8, 16, 128, 128)),
+    ("Qwen4 TP8", (2, 4, 128, 128)),
+    ("HV=6", (2, 6, 128, 128)),
+    ("Qwen3.8-27B TP1", (16, 48, 128, 128)),
+)
+
+
+def _layout(layout):
+    return dict(zip(("H", "HV", "K", "V"), layout))
+
+
+def _on_sm100(on=True):
+    return patch.object(gdn_replayssm_spec_decode, "is_sm100_supported", lambda: on)
+
+
+class TestGDNSM100VerifyFastPaths(CustomTestCase):
+    def test_only_the_measured_layout_on_sm100_takes_the_fast_paths(self):
+        with _on_sm100():
+            self.assertTrue(is_measured_gdn_layout(**_layout(_MEASURED)))
+            for name, layout in _UNMEASURED:
+                with self.subTest(name):
+                    self.assertFalse(is_measured_gdn_layout(**_layout(layout)))
+        with _on_sm100(False):
+            self.assertFalse(is_measured_gdn_layout(**_layout(_MEASURED)))
+
+    def test_cuda_verify_conv_needs_4_draft_tokens_and_a_bf16_state(self):
+        def uses(draft_token_num=4, layout=_MEASURED, state_dtype=torch.bfloat16):
+            h, hv, k, v = layout
+            return _uses_cuda_verify_conv(
+                draft_token_num=draft_token_num,
+                conv_dim=2 * h * k + hv * v,
+                temporal_shape=(30, 129, hv, v, k),
+                state_dtype=state_dtype,
+            )
+
+        with _on_sm100():
+            self.assertTrue(uses())
+            self.assertFalse(uses(draft_token_num=8))
+            self.assertFalse(uses(draft_token_num=None))
+            self.assertFalse(uses(state_dtype=torch.float32))
+            for name, layout in _UNMEASURED:
+                with self.subTest(name):
+                    self.assertFalse(uses(layout=layout))
+
+    def test_active_row_commit_needs_the_measured_bf16_pool(self):
+        def pool(state_dtype=torch.bfloat16, cache_dtype=torch.bfloat16):
+            return (
+                SimpleNamespace(dtype=state_dtype),
+                SimpleNamespace(dtype=cache_dtype),
+                SimpleNamespace(dtype=cache_dtype),
+            )
+
+        def uses(tensors, layout=_MEASURED):
+            h, hv, k, v = layout
+            return _use_active_row_commit(*tensors, h, hv, v, k)
+
+        with _on_sm100():
+            self.assertTrue(uses(pool()))
+            self.assertFalse(uses(pool(torch.float16, torch.float16)))
+            self.assertFalse(uses(pool(state_dtype=torch.float32)))
+            self.assertFalse(uses(pool(cache_dtype=torch.float32)))
+            for name, layout in _UNMEASURED:
+                with self.subTest(name):
+                    self.assertFalse(uses(pool(), layout))
 
 
 if __name__ == "__main__":

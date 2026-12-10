@@ -8,7 +8,6 @@ from sglang.kernels.ops.mamba.qwen4_short_conv import (
     _qwen4_verify_conv_one_pass_kernel,
     fused_qwen4_verify_conv,
 )
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -51,8 +50,7 @@ class TestQwen4VerifyConvOnePass(CustomTestCase):
             args[-1] = None
         ref_args = [a.clone() if isinstance(a, torch.Tensor) else a for a in args]
         expected = fused_qwen4_verify_conv(*ref_args)
-        with envs.SGLANG_OPT_SPEC_VERIFY_FUSION.override(True):
-            actual = fused_qwen4_verify_conv(*args)
+        actual = fused_qwen4_verify_conv(*args, one_pass=True)
         self.assertTrue(
             torch.equal(actual.view(torch.int16), expected.view(torch.int16))
         )
@@ -77,10 +75,18 @@ class TestQwen4VerifyConvOnePass(CustomTestCase):
         x, residual, weight, state, indices, valid, width, dilation, cache = _inputs(
             9, 512, 16, 4, 3, 4, 5, torch.bfloat16, torch.bfloat16
         )
-        with envs.SGLANG_OPT_SPEC_VERIFY_FUSION.override(True):
-            actual = fused_qwen4_verify_conv(
-                x, residual, weight, state, indices, valid, width, dilation, cache
-            )
+        actual = fused_qwen4_verify_conv(
+            x,
+            residual,
+            weight,
+            state,
+            indices,
+            valid,
+            width,
+            dilation,
+            cache,
+            one_pass=True,
+        )
         seq = torch.cat(
             [state[indices].double(), x.view(9, width, 512).transpose(1, 2).double()],
             -1,

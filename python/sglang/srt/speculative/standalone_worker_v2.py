@@ -87,7 +87,10 @@ class StandaloneDraftWorker(EagleDraftWorker):
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
         self._bf16_draft_logits_processor = resolve_bf16_draft_logits_processor(
-            self.draft_runner.model
+            self.draft_runner.model,
+            hidden_size=self.draft_runner.model_config.hidden_size,
+            vocab_size=self.draft_runner.model_config.vocab_size,
+            draft_token_num=self.speculative_num_draft_tokens,
         )
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)

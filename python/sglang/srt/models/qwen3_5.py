@@ -387,9 +387,19 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.activation = config.hidden_act
         self.output_gate_type = config.output_gate_type
         self.layer_norm_epsilon = config.rms_norm_eps
-        self._gdn_verify_proj_views = (
-            _is_cuda and envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get()
-        )
+        self._gdn_verify_proj_views = False
+        if _is_cuda:
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+                is_measured_gdn_layout,
+            )
+
+            # Strided verify QKV views: on only for the measured per-rank layout.
+            self._gdn_verify_proj_views = is_measured_gdn_layout(
+                H=self.num_k_heads // self.attn_tp_size,
+                HV=self.num_v_heads // self.attn_tp_size,
+                K=self.head_k_dim,
+                V=self.head_v_dim,
+            )
 
         # Conv1d layer
         self.conv_dim = self.key_dim * 2 + self.value_dim
@@ -1050,7 +1060,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             else:
                 num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
-            # Strided views feed prefill GDN and, when opted in, target verify
+            # Strided views feed prefill GDN and, on the measured layout, target verify
             # when the backend accepts strided QKV (DP-relabeled decode runs decode).
             use_strided_prefill_z = (_is_cuda or _is_hip) and (
                 forward_batch.logical_forward_mode.is_extend_without_speculative()

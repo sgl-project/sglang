@@ -5,7 +5,6 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import round_bf16_to_fp32
-from sglang.srt.environ import envs
 
 _QWEN4_MAX_SHORT_CONV_STATE_LEN = 16
 
@@ -705,6 +704,7 @@ def fused_qwen4_verify_conv(
     intermediate,
     *,
     intermediate_state_indices: torch.Tensor | None = None,
+    one_pass: bool = False,
 ):
     """Verify a draft block and save step windows in request or batch rows."""
     if not can_fuse_qwen4_verify_conv(
@@ -722,7 +722,7 @@ def fused_qwen4_verify_conv(
         return output
     requests = state_indices.numel()
     channels, state_len = state.shape[1:]
-    if envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get():
+    if one_pass:
         block, cache_block = 256, 1024
         conv_programs = triton.cdiv(channels, block)
         cache_programs = (

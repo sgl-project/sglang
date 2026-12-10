@@ -13,7 +13,6 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
-from sglang.srt.environ import envs
 from sglang.srt.utils.device import get_device_core_count
 
 
@@ -491,6 +490,8 @@ def fused_conv_window_scatter_with_mask(
     dst_indices_raw: torch.Tensor,  # [total_requests]
     step_indices_raw: torch.Tensor,  # [total_requests], entry >= 0 means valid
     src_indices_raw: torch.Tensor | None = None,  # [total_requests]
+    *,
+    wide_blocks: bool = False,
 ):
     """Conv-window variant of :func:`fused_mamba_state_scatter_with_mask`.
 
@@ -543,7 +544,7 @@ def fused_conv_window_scatter_with_mask(
     step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
     src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
-    if envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get():
+    if wide_blocks:
         BLOCK_SIZE, num_warps = 8192, 8
     else:
         BLOCK_SIZE, num_warps = 1024, 4

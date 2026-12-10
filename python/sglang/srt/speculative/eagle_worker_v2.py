@@ -136,6 +136,7 @@ from sglang.srt.utils.device import (
     is_hip,
     is_musa,
     is_npu,
+    is_sm100_supported,
     is_xpu,
 )
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -183,10 +184,19 @@ def _qsa_index_share_requested(hf_config) -> bool:
 
 def resolve_bf16_draft_logits_processor(
     model: torch.nn.Module,
+    *,
+    hidden_size: int,
+    vocab_size: int,
+    draft_token_num: int,
 ) -> Optional[LogitsProcessor]:
-    """The draft's logits processor that keeps greedy top-1 logits in BF16 under
-    SGLANG_OPT_SPEC_VERIFY_FUSION; None keeps the float32 logits path."""
-    if not envs.SGLANG_OPT_SPEC_VERIFY_FUSION.get():
+    """The draft's logits processor that keeps greedy top-1 logits in BF16; None keeps
+    the float32 logits path."""
+    # Measured on SM100/SM103 for the Qwen4-35B-A3B MTP draft (hidden 2048, vocab
+    # 248320) with 4 draft tokens; other drafts keep float32 logits.
+    if not (
+        is_sm100_supported()
+        and (hidden_size, vocab_size, draft_token_num) == (2048, 248320, 4)
+    ):
         return None
     # A top-level submodule, or a wrapper's property forwarding its language model's.
     # A standalone Gemma 3 draft has neither and keeps the float32 path.
@@ -273,7 +283,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Alias for better readability
         self.draft_runner = self.draft_worker.model_runner
         self._bf16_draft_logits_processor = resolve_bf16_draft_logits_processor(
-            self.draft_runner.model
+            self.draft_runner.model,
+            hidden_size=self.draft_runner.model_config.hidden_size,
+            vocab_size=self.draft_runner.model_config.vocab_size,
+            draft_token_num=self.speculative_num_draft_tokens,
         )
         self._init_dsa_index_share_state()
         # Eager draft-extend seed buffer (graph paths use their own static ones).

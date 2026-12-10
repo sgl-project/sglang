@@ -7,7 +7,6 @@ import torch
 from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
     fused_conv_window_scatter_with_mask,
 )
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -51,8 +50,9 @@ class TestConvWindowScatterWideBlocks(CustomTestCase):
         expected = dst.clone()
         fused_conv_window_scatter_with_mask(expected, src, dst_idx, steps, src_idx)
         actual = dst.clone()
-        with envs.SGLANG_OPT_SPEC_VERIFY_FUSION.override(True):
-            fused_conv_window_scatter_with_mask(actual, src, dst_idx, steps, src_idx)
+        fused_conv_window_scatter_with_mask(
+            actual, src, dst_idx, steps, src_idx, wide_blocks=True
+        )
         self.assertTrue(torch.equal(actual, expected))
         rows = steps >= 0
         source = torch.arange(requests, device="cuda") if src_idx is None else src_idx

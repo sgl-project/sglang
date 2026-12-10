@@ -47,39 +47,37 @@ import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 from sglang.srt.utils.device import is_sm100_supported
 
 _IS_GFX95 = is_gfx95_supported()
 
-_TILED_COMMIT_BV = 32
-_TILED_COMMIT_HEADS_PER_PROGRAM = 4
-_TILED_COMMIT_STAGES = 2
-_TILED_COMMIT_WARPS = 1
-_TILED_COMMIT_ROWS_BV = 32
-_TILED_COMMIT_ROWS_HEADS_PER_PROGRAM = 24
-_TILED_COMMIT_ROWS_WARPS = 1
+_ACTIVE_ROW_COMMIT_BV = 32
+_ACTIVE_ROW_COMMIT_HEADS_PER_PROGRAM = 24
+_ACTIVE_ROW_COMMIT_STAGES = 2
+_ACTIVE_ROW_COMMIT_WARPS = 1
 
 
-def _use_tiled_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K) -> bool:
+def is_measured_gdn_layout(*, H: int, HV: int, K: int, V: int) -> bool:
+    # The per-rank GDN layout the SM100/SM103 verify fast paths were measured on:
+    # Qwen4-35B-A3B at TP1 (H=16, HV=32, K=V=128). Other layouts keep the stock paths.
+    return is_sm100_supported() and (H, HV, K, V) == (16, 32, 128, 128)
+
+
+def _use_active_row_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K) -> bool:
     return (
-        (
-            envs.SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT.get()
-            or envs.SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS.get()
-        )
-        and is_sm100_supported()
-        # FP32 state keeps the stock commit (the tiled fold differs there by an ULP).
-        and checkpoint_state.dtype in (torch.bfloat16, torch.float16)
-        and d_cache.is_cuda
-        and torch.version.hip is None
-        and d_cache.dtype in (torch.bfloat16, torch.float16)
+        is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
+        # Measured with a bf16 state; fp32 keeps the stock commit (the tiled fold
+        # differs there by an ULP).
+        and checkpoint_state.dtype == torch.bfloat16
+        and d_cache.dtype == torch.bfloat16
         and k_cache.dtype == d_cache.dtype
+        # Active-row kernel tiling.
         and K >= 16
         and K == triton.next_power_of_2(K)
-        and V % _TILED_COMMIT_BV == 0
+        and V % _ACTIVE_ROW_COMMIT_BV == 0
         and HV % H == 0
-        and HV % _TILED_COMMIT_HEADS_PER_PROGRAM == 0
+        and HV % 4 == 0
     )
 
 
@@ -962,7 +960,6 @@ def _compact_commit_tiled_item(
     NULL_BLOCK_ID: tl.constexpr,
     HAS_TRACK: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
-    FOLD: tl.constexpr = True,
     # Element strides between the replay rows of each cursor, as in the stock kernel.
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
@@ -979,7 +976,7 @@ def _compact_commit_tiled_item(
         tl.int32
     )
     flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL, mask=valid, other=0)
-    fold_active = valid & (flush != 0) & FOLD
+    fold_active = valid & (flush != 0)
     if HAS_TRACK:
         track_idx = tl.load(
             mamba_track_indices + i_n * stride_track, mask=valid, other=NULL_BLOCK_ID
@@ -1082,110 +1079,6 @@ def _compact_commit_tiled_item(
 
 
 @triton.jit
-def gdn_replayssm_compact_commit_tiled_kernel(
-    h0,
-    d_cache,
-    k_cache,
-    g_cache,
-    d_residual_cache,
-    k_residual_cache,
-    ssm_state_indices,
-    replay_indices,
-    write_pos,
-    cache_base,
-    is_flush_flags,
-    accept_lens,
-    mamba_track_indices,
-    mamba_steps_to_track,
-    stride_state_slot: tl.constexpr,
-    stride_d_slot: tl.constexpr,
-    stride_k_slot: tl.constexpr,
-    stride_g_slot: tl.constexpr,
-    stride_d_residual_slot: tl.constexpr,
-    stride_k_residual_slot: tl.constexpr,
-    stride_state_layer: tl.constexpr,
-    stride_d_layer: tl.constexpr,
-    stride_k_layer: tl.constexpr,
-    stride_g_layer: tl.constexpr,
-    stride_d_residual_layer: tl.constexpr,
-    stride_k_residual_layer: tl.constexpr,
-    stride_indices: tl.constexpr,
-    stride_replay_indices: tl.constexpr,
-    stride_accept: tl.constexpr,
-    stride_track: tl.constexpr,
-    stride_steps: tl.constexpr,
-    H: tl.constexpr,
-    HV: tl.constexpr,
-    K: tl.constexpr,
-    V: tl.constexpr,
-    BV: tl.constexpr,
-    HEADS_PER_PROGRAM: tl.constexpr,
-    NUM_STAGES: tl.constexpr,
-    MAX_CACHE_LEN: tl.constexpr,
-    NULL_BLOCK_ID: tl.constexpr,
-    HAS_TRACK: tl.constexpr,
-    HAS_RESIDUAL: tl.constexpr,
-    FOLD: tl.constexpr = True,
-    # Element strides between the replay rows of each cursor, as in the stock kernel.
-    STRIDE_WP: tl.constexpr = 1,
-    STRIDE_CB: tl.constexpr = 1,
-    STRIDE_FL: tl.constexpr = 1,
-):
-    """Bit-identical ``gdn_replayssm_compact_commit_kernel`` over (V tile, req, head group)."""
-    _compact_commit_tiled_item(
-        tl.program_id(0),
-        tl.program_id(1),
-        tl.program_id(2),
-        h0,
-        d_cache,
-        k_cache,
-        g_cache,
-        d_residual_cache,
-        k_residual_cache,
-        ssm_state_indices,
-        replay_indices,
-        write_pos,
-        cache_base,
-        is_flush_flags,
-        accept_lens,
-        mamba_track_indices,
-        mamba_steps_to_track,
-        stride_state_slot,
-        stride_d_slot,
-        stride_k_slot,
-        stride_g_slot,
-        stride_d_residual_slot,
-        stride_k_residual_slot,
-        stride_state_layer,
-        stride_d_layer,
-        stride_k_layer,
-        stride_g_layer,
-        stride_d_residual_layer,
-        stride_k_residual_layer,
-        stride_indices,
-        stride_replay_indices,
-        stride_accept,
-        stride_track,
-        stride_steps,
-        H,
-        HV,
-        K,
-        V,
-        BV,
-        HEADS_PER_PROGRAM,
-        NUM_STAGES,
-        MAX_CACHE_LEN,
-        NULL_BLOCK_ID,
-        HAS_TRACK,
-        HAS_RESIDUAL,
-        FOLD,
-        STRIDE_WP,
-        STRIDE_CB,
-        STRIDE_FL,
-    )
-
-
-@triton.jit
 def gdn_replayssm_compact_commit_rows_kernel(
     h0,
     d_cache,
@@ -1229,7 +1122,6 @@ def gdn_replayssm_compact_commit_rows_kernel(
     NULL_BLOCK_ID: tl.constexpr,
     HAS_TRACK: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
-    FOLD: tl.constexpr = True,
     # Element strides between the replay rows of each cursor, as in the stock kernel.
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
@@ -1286,7 +1178,6 @@ def gdn_replayssm_compact_commit_rows_kernel(
             NULL_BLOCK_ID,
             HAS_TRACK,
             HAS_RESIDUAL,
-            FOLD,
             STRIDE_WP,
             STRIDE_CB,
             STRIDE_FL,
@@ -1309,7 +1200,6 @@ def _gdn_replayssm_commit_rows_kernel(
     BLOCK: tl.constexpr,
     NULL_BLOCK_ID: tl.constexpr,
     HAS_TRACK: tl.constexpr,
-    FOLD: tl.constexpr,
     STRIDE_FL: tl.constexpr = 1,
 ):
     """fold_rows = [count, the request rows the tiled commit folds or tracks...]."""
@@ -1323,7 +1213,7 @@ def _gdn_replayssm_commit_rows_kernel(
         replay_indices + offs * stride_replay_indices, mask=valid, other=0
     ).to(tl.int64)
     flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL, mask=valid, other=0)
-    active = valid & (flush != 0) & FOLD
+    active = valid & (flush != 0)
     if HAS_TRACK:
         track_idx = tl.load(
             mamba_track_indices + offs * stride_track, mask=valid, other=NULL_BLOCK_ID
@@ -1915,7 +1805,9 @@ def commit_gdn_replayssm_circular(
     k_residual_buf = k_residual_cache if has_residual else k_cache
     BV = min(triton.next_power_of_2(V), 64)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
-    tiled = _use_tiled_commit(checkpoint_state, d_cache, k_cache, H, HV, V, K)
+    active_rows = _use_active_row_commit(
+        checkpoint_state, d_cache, k_cache, H, HV, V, K
+    )
     if has_track:
         track_indices = mamba_track_indices
         track_steps = mamba_steps_to_track
@@ -1926,23 +1818,7 @@ def commit_gdn_replayssm_circular(
         track_steps = accept_lens
         stride_track = 0
         stride_steps = 0
-    if tiled:
-        grid = (
-            V // _TILED_COMMIT_BV,
-            B,
-            HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
-        )
-        kernel = gdn_replayssm_compact_commit_tiled_kernel
-        extra = dict(
-            HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
-            NUM_STAGES=_TILED_COMMIT_STAGES,
-        )
-    else:
-        grid = (triton.cdiv(V, BV), B, HV * num_layers)
-        kernel = gdn_replayssm_compact_commit_kernel
-        extra = {}
-    rows_kwargs = {}
-    if tiled and envs.SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS.get():
+    if active_rows:
         fold_rows = torch.empty(B + 1, dtype=torch.int32, device=d_cache.device)
         _gdn_replayssm_commit_rows_kernel[(1,)](
             state_batch_indices,
@@ -1959,14 +1835,20 @@ def commit_gdn_replayssm_circular(
             BLOCK=triton.next_power_of_2(max(1, B)),
             NULL_BLOCK_ID=null_block_id,
             HAS_TRACK=has_track,
-            FOLD=True,
             STRIDE_FL=is_flush.stride(0),
         )
         kernel = gdn_replayssm_compact_commit_rows_kernel
-        heads = math.gcd(HV, _TILED_COMMIT_ROWS_HEADS_PER_PROGRAM)
-        extra = dict(HEADS_PER_PROGRAM=heads, NUM_STAGES=_TILED_COMMIT_STAGES)
-        rows_kwargs = dict(fold_rows=fold_rows)
-        grid = (V // _TILED_COMMIT_ROWS_BV, B, HV * num_layers // heads)
+        heads = math.gcd(HV, _ACTIVE_ROW_COMMIT_HEADS_PER_PROGRAM)
+        extra = dict(
+            HEADS_PER_PROGRAM=heads,
+            NUM_STAGES=_ACTIVE_ROW_COMMIT_STAGES,
+            fold_rows=fold_rows,
+        )
+        grid = (V // _ACTIVE_ROW_COMMIT_BV, B, HV * num_layers // heads)
+    else:
+        grid = (triton.cdiv(V, BV), B, HV * num_layers)
+        kernel = gdn_replayssm_compact_commit_kernel
+        extra = {}
     kernel[grid](
         checkpoint_state,
         d_cache,
@@ -2003,26 +1885,17 @@ def commit_gdn_replayssm_circular(
         HV=HV,
         K=K,
         V=V,
-        BV=(
-            (_TILED_COMMIT_ROWS_BV if rows_kwargs else _TILED_COMMIT_BV)
-            if tiled
-            else BV
-        ),
+        BV=_ACTIVE_ROW_COMMIT_BV if active_rows else BV,
         MAX_CACHE_LEN=max_cache_len,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
         HAS_RESIDUAL=has_residual,
-        num_warps=(
-            (_TILED_COMMIT_ROWS_WARPS if rows_kwargs else _TILED_COMMIT_WARPS)
-            if tiled
-            else 4
-        ),
-        num_stages=1 if tiled else 2,
+        num_warps=_ACTIVE_ROW_COMMIT_WARPS if active_rows else 4,
+        num_stages=1 if active_rows else 2,
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
         **extra,
-        **rows_kwargs,
     )
     block = triton.next_power_of_2(max(1, B))
     _finish_gdn_replayssm_circular_fold_kernel[(1,)](
@@ -2104,6 +1977,12 @@ def commit_gdn_replayssm_after_verify(
         null_block_id=null_block_id,
     )
     # Roll back the active conv state and snapshot its interval-crossing window.
+    # The wide conv-window scatter: measured with the layout's bf16 SSM state.
+    _, _, HV, V, K = spec_state.temporal.shape
+    wide_blocks = (
+        is_measured_gdn_layout(H=spec_state.replayssm_k.shape[2], HV=HV, K=K, V=V)
+        and spec_state.temporal.dtype == torch.bfloat16
+    )
     for conv_states, intermediate_conv_window in zip(
         spec_state.conv, spec_state.intermediate_conv_window
     ):
@@ -2113,6 +1992,7 @@ def commit_gdn_replayssm_after_verify(
             state_batch_indices,
             last_correct_step_indices,
             src_indices_raw,
+            wide_blocks=wide_blocks,
         )
         if mamba_track_indices is not None:
             fused_conv_window_scatter_with_mask(
@@ -2121,4 +2001,5 @@ def commit_gdn_replayssm_after_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                wide_blocks=wide_blocks,
             )

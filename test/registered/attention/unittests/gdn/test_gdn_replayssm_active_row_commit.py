@@ -1,47 +1,48 @@
-"""B200 parity check for tiled and active-row GDN ReplaySSM circular commit."""
+"""B200 parity check for the active-row GDN ReplaySSM circular commit."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear import gdn_replayssm_spec_decode
 from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-    _use_tiled_commit,
+    _use_active_row_commit,
     commit_gdn_replayssm_circular,
 )
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 RING = 16
-WIDTH = 8
 
 
-class TestGDNReplaySSMTiledCommit(CustomTestCase):
-    def test_tiled_and_commit_rows_match_stock_circular_commit(self):
-        """Tiled compact commit and active-row commit match stock circular commit bit for bit."""
-        torch.manual_seed(3)
+class TestGDNReplaySSMActiveRowCommit(CustomTestCase):
+    def test_active_row_commit_matches_stock_circular_commit(self):
+        """The SM100 active-row commit matches the stock circular commit bit for bit."""
         slots, layers, b = 12, 2, 8
-        h, hv, k, v = 16, 48, 128, 128
+        # The only layout the active-row commit runs on: Qwen4-35B-A3B at TP1, bf16.
+        h, hv, k, v, dtype = 16, 32, 128, 128, torch.bfloat16
         for with_track in (False, True):
             with self.subTest(with_track=with_track):
+                torch.manual_seed(3)
                 ckpt = (torch.randn(layers, slots, hv, v, k, device="cuda") * 0.05).to(
-                    torch.bfloat16
+                    dtype
                 )
                 d_cache = (
                     torch.randn(layers, slots, hv, RING, v, device="cuda") * 0.05
-                ).to(torch.bfloat16)
+                ).to(dtype)
                 k_cache = (
                     torch.randn(layers, slots, h, RING, k, device="cuda") * 0.05
-                ).to(torch.bfloat16)
+                ).to(dtype)
                 g_cache = -torch.rand(layers, slots, hv, RING, device="cuda") * 0.5
                 d_res = (
                     torch.randn(layers, slots, hv, RING, v, device="cuda") * 1e-4
-                ).to(torch.bfloat16)
+                ).to(dtype)
                 k_res = (
                     torch.randn(layers, slots, h, RING, k, device="cuda") * 1e-4
-                ).to(torch.bfloat16)
+                ).to(dtype)
                 state_idx = torch.tensor(
                     [2, -1, 4, 6, 7, 9, -1, 1], dtype=torch.int64, device="cuda"
                 )
@@ -61,7 +62,8 @@ class TestGDNReplaySSMTiledCommit(CustomTestCase):
                     dtype=torch.int8,
                     device="cuda",
                 )
-                accept_lens = torch.randint(1, WIDTH + 2, (b,), device="cuda")
+                # Within the commit contract: 1 <= accept_len <= write_pos, tracked step < accept_len.
+                accept_lens = torch.tensor([3, 2, 4, 1, 3, 4, 1, 5], device="cuda")
                 track_kw = (
                     dict(
                         mamba_track_indices=torch.tensor(
@@ -79,17 +81,17 @@ class TestGDNReplaySSMTiledCommit(CustomTestCase):
                     else {}
                 )
 
-                def run_with(tiled: bool, commit_rows: bool):
+                def run_with(active_rows: bool):
                     c = ckpt.clone()
                     wp, cb, fl = write_pos.clone(), cache_base.clone(), is_flush.clone()
-                    with (
-                        envs.SGLANG_OPT_GDN_REPLAYSSM_TILED_COMMIT.override(tiled),
-                        envs.SGLANG_OPT_GDN_REPLAYSSM_COMMIT_ROWS.override(commit_rows),
+                    with patch.object(
+                        gdn_replayssm_spec_decode,
+                        "is_sm100_supported",
+                        lambda: active_rows,
                     ):
-                        expected_tiled = tiled or commit_rows
                         self.assertEqual(
-                            _use_tiled_commit(c, d_cache, k_cache, h, hv, v, k),
-                            expected_tiled,
+                            _use_active_row_commit(c, d_cache, k_cache, h, hv, v, k),
+                            active_rows,
                         )
                         commit_gdn_replayssm_circular(
                             checkpoint_state=c,
@@ -108,15 +110,14 @@ class TestGDNReplaySSMTiledCommit(CustomTestCase):
                         )
                     return c, wp, cb, fl
 
-                ref_c, ref_wp, ref_cb, ref_fl = run_with(False, False)
-                for tiled, rows in ((True, False), (True, True)):
-                    got_c, got_wp, got_cb, got_fl = run_with(tiled, rows)
-                    self.assertTrue(
-                        torch.equal(got_c.view(torch.int16), ref_c.view(torch.int16))
-                    )
-                    self.assertEqual(got_wp.tolist(), ref_wp.tolist())
-                    self.assertEqual(got_cb.tolist(), ref_cb.tolist())
-                    self.assertEqual(got_fl.tolist(), ref_fl.tolist())
+                ref_c, ref_wp, ref_cb, ref_fl = run_with(False)
+                got_c, got_wp, got_cb, got_fl = run_with(True)
+                self.assertTrue(
+                    torch.equal(got_c.view(torch.int16), ref_c.view(torch.int16))
+                )
+                self.assertEqual(got_wp.tolist(), ref_wp.tolist())
+                self.assertEqual(got_cb.tolist(), ref_cb.tolist())
+                self.assertEqual(got_fl.tolist(), ref_fl.tolist())
 
 
 if __name__ == "__main__":
