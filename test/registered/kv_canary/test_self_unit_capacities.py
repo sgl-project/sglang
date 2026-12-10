@@ -29,6 +29,8 @@ class TestComputeLaunchCapacities(CustomTestCase):
         max_seq_len: int,
         max_total_num_tokens: int | None = None,
         speculative_num_draft_tokens: int | None = 0,
+        chunked_prefill_size: int | None = None,
+        max_prefill_tokens: int = 128,
     ) -> CanaryLaunchCapacities:
         """`from_args` reads the published configuration, so publish one.
 
@@ -43,8 +45,8 @@ class TestComputeLaunchCapacities(CustomTestCase):
                 decode=PhaseConfig(backend=Backend.FULL, max_bs=max_bs)
             ),
             speculative_num_draft_tokens=speculative_num_draft_tokens,
-            chunked_prefill_size=None,
-            max_prefill_tokens=128,
+            chunked_prefill_size=chunked_prefill_size,
+            max_prefill_tokens=max_prefill_tokens,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -53,6 +55,19 @@ class TestComputeLaunchCapacities(CustomTestCase):
             max_seq_len_per_req=max_seq_len,
             pool_slot_count=max_total_num_tokens,
         )
+
+    def test_write_entries_cover_a_chunk_above_the_prefill_budget(self) -> None:
+        # One request may take a whole chunk even when --max-prefill-tokens is
+        # set below it, so the chunk bounds a forward's new tokens.
+        capacities = self._from_args(
+            max_bs=4,
+            max_seq_len=8192,
+            chunked_prefill_size=4096,
+            max_prefill_tokens=1024,
+        )
+        self.assertEqual(capacities.per_forward_write_entry_capacity, 4096)
+        capacities = self._from_args(max_bs=4, max_seq_len=8192)
+        self.assertEqual(capacities.per_forward_write_entry_capacity, 128)
 
     def test_workspace_matches_allocated_tensors(self) -> None:
         device = torch.device("cpu")
