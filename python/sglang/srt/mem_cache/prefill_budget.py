@@ -108,7 +108,7 @@ class DecodeProjection(NamedTuple):
     """Every request in ``requests`` with tokens left, the candidate included,
     decodes to its end with ``reserve_tokens`` to spare, beside
     ``paged_input``; ``upfront_tokens`` (decodes not projected) are charged
-    from the start.
+    from the start. The peak is scaled by ``headroom``.
 
     Tokens only grow until a request finishes, so memory peaks just before a
     finish: checking each finish is exact. State slots stay constant while a
@@ -118,19 +118,26 @@ class DecodeProjection(NamedTuple):
     paged_input: int
     reserve_tokens: int
     upfront_tokens: float = 0
+    headroom: float = 1.0
 
     @classmethod
     def at_once(
-        cls, decode_tokens: float, *, paged_input: int, reserve_tokens: int
+        cls,
+        decode_tokens: float,
+        *,
+        paged_input: int,
+        reserve_tokens: int,
+        headroom: float = 1.0,
     ) -> "DecodeProjection":
         """Every decode charged upfront: ``decode_tokens`` sums each exact
         request's tokens left and reserve, and the upfront tokens. No
-        projection of those requests peaks higher."""
-        return cls([], paged_input, reserve_tokens, decode_tokens)
+        projection of those requests at the same headroom peaks higher."""
+        return cls([], paged_input, reserve_tokens, decode_tokens, headroom)
 
     def peak_tokens(self) -> float:
         """The most tokens the decodes add beyond what is held now, reserve
-        included; requests finish fewest tokens left first."""
+        included, times ``headroom``; requests finish fewest tokens left
+        first."""
         finishes = sorted(
             (r for r in self.requests if r.tokens_left > 0),
             key=lambda r: r.tokens_left,
@@ -157,7 +164,7 @@ class DecodeProjection(NamedTuple):
             stage = (r.tokens_left + self.reserve_tokens) * num_decoding - freed
             peak = max(peak, stage)
             freed += r.private_tokens + released[i]
-        return self.upfront_tokens + peak
+        return self.headroom * (self.upfront_tokens + peak)
 
 
 def _single_window_hit(

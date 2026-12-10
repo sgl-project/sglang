@@ -860,7 +860,7 @@ class TestDecodeProjection(unittest.TestCase):
         )
         return admitted
 
-    def _fits(self, available, *requests, upfront_tokens=0):
+    def _fits(self, available, *requests, upfront_tokens=0, headroom=1.0):
         """With ``available`` rows left after the candidate's prompt."""
         return self._admits(
             DecodeProjection(
@@ -868,6 +868,7 @@ class TestDecodeProjection(unittest.TestCase):
                 paged_input=1000 - available,
                 reserve_tokens=1,
                 upfront_tokens=upfront_tokens,
+                headroom=headroom,
             )
         )
 
@@ -896,20 +897,32 @@ class TestDecodeProjection(unittest.TestCase):
                 for _ in range(rng.randint(0, 8))
             ]
             upfront_tokens = rng.choice((0, rng.randint(0, 500)))
+            headroom = rng.choice((1.0, 1.3))
             decode_tokens = upfront_tokens + sum(
                 r.tokens_left + 1 for r in requests if r.tokens_left > 0
             )
             # Half land within a few rows of the bound, where an undercount shows.
             available = rng.choice(
-                (rng.randint(-50, 3000), decode_tokens + rng.randint(-3, 3))
+                (
+                    rng.randint(-50, 3000),
+                    round(headroom * decode_tokens) + rng.randint(-3, 3),
+                )
             )
             bound = DecodeProjection.at_once(
-                decode_tokens, paged_input=1000 - available, reserve_tokens=1
+                decode_tokens,
+                paged_input=1000 - available,
+                reserve_tokens=1,
+                headroom=headroom,
             )
             if self._admits(bound):
                 bound_admits += 1
                 self.assertTrue(
-                    self._fits(available, *requests, upfront_tokens=upfront_tokens)
+                    self._fits(
+                        available,
+                        *requests,
+                        upfront_tokens=upfront_tokens,
+                        headroom=headroom,
+                    )
                 )
         self.assertGreater(bound_admits, 100)
 

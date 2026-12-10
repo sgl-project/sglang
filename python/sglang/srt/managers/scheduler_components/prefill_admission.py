@@ -292,6 +292,7 @@ class PrefillAdder:
         self.preempt_list = []
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
+        self._decode_headroom = max(1.0, envs.SGLANG_DECODE_PROJECTION_HEADROOM.get())
         self.new_chunked_req = None
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
@@ -1057,6 +1058,7 @@ class PrefillAdder:
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
             upfront_tokens=self._estimated_tokens(running, running=True)
             + self._estimated_tokens(admitted, running=False),
+            headroom=self._decode_headroom,
         )
 
     def _decode_bound(self, req: Req) -> DecodeProjection:
@@ -1072,6 +1074,7 @@ class PrefillAdder:
             + self._estimated_tokens(admitted, running=False),
             paged_input=self._paged_input(req),
             reserve_tokens=IGNORE_EOS_RESERVE_TOKENS,
+            headroom=self._decode_headroom,
         )
 
     def _paged_input(self, req: Req) -> int:
