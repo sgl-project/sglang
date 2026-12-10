@@ -239,17 +239,39 @@ def _kpool_cpu_plan(
     local_extend_seq_lens_cpu: Optional[List[int]] = None,
     local_seq_lens_cpu: Optional[List[int]] = None,
     build_ragged_metadata: bool = True,
+    npu_seq_lens_cpu: Optional[torch.Tensor] = None,
 ) -> _KPoolCpuPlan:
     plan = _KPoolCpuPlan()
 
     extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
     if isinstance(extend_seq_lens_cpu, torch.Tensor):
         extend_seq_lens_cpu = extend_seq_lens_cpu.tolist()
-    seq_lens_cpu = forward_batch.seq_lens_cpu.tolist()
     req_pool_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
-    if req_pool_indices_cpu is None:
-        req_pool_indices_cpu = forward_batch.req_pool_indices
-    req_pool_indices_cpu = req_pool_indices_cpu.tolist()
+    if build_ragged_metadata:
+        seq_lens_cpu = forward_batch.seq_lens_cpu.tolist()
+        if req_pool_indices_cpu is None:
+            req_pool_indices_cpu = forward_batch.req_pool_indices
+        req_ids = req_pool_indices_cpu.tolist()
+    else:
+        # Compile per-request rows using scheduler-known lengths. Physical
+        # request IDs are looked up on device when materializing the plan.
+        if npu_seq_lens_cpu is None:
+            seq_lens_cpu = [
+                prefix + q_len
+                for prefix, q_len in zip(
+                    forward_batch.extend_prefix_lens_cpu,
+                    extend_seq_lens_cpu,
+                    strict=True,
+                )
+            ]
+        else:
+            seq_lens_cpu = npu_seq_lens_cpu.tolist()
+        req_ids = (
+            req_pool_indices_cpu.tolist()
+            if req_pool_indices_cpu is not None
+            and req_pool_indices_cpu.device.type == "cpu"
+            else list(range(forward_batch.batch_size))
+        )
 
     _append_compress_rows(
         plan,
@@ -257,7 +279,7 @@ def _kpool_cpu_plan(
         forward_batch.batch_size,
         extend_seq_lens_cpu,
         seq_lens_cpu,
-        req_pool_indices_cpu,
+        req_ids,
     )
 
     if build_ragged_metadata:
@@ -278,6 +300,7 @@ def _kpool_cpu_plan(
 def _kpool_plan_to_npu(
     cpu: _KPoolCpuPlan,
     full_real_page_table: torch.Tensor,
+    req_pool_indices: Optional[torch.Tensor],
     kpool: int,
     index_page_size: int,
 ) -> KPoolExtendPlan:
@@ -356,7 +379,9 @@ def _kpool_plan_to_npu(
 
     return KPoolExtendPlan(
         writes=PoolWriteRows(
-            req=pool_req_t,
+            req=pool_req_t
+            if req_pool_indices is None
+            else req_pool_indices[pool_req_t].long(),
             pool_id=pool_pool_id_t,
             n_from_tail=pool_n_from_tail_t,
             chunk_src=pool_chunk_src_t,
@@ -364,7 +389,9 @@ def _kpool_plan_to_npu(
             write_loc=pool_write_locs,
         ),
         tails=TailWriteRows(
-            req=tail_req_t,
+            req=tail_req_t
+            if req_pool_indices is None
+            else req_pool_indices[tail_req_t].long(),
             dst_logical_start=tail_dst_logical_start_t,
             chunk_src=tail_chunk_src_t,
             n_write=tail_n_write_t,
@@ -570,6 +597,7 @@ def init_kpool_extend_metadata(
     local_seq_lens_cpu: Optional[List[int]] = None,
     local_req_pool_indices: Optional[torch.Tensor] = None,
     build_ragged_metadata: bool = True,
+    npu_seq_lens_cpu: Optional[torch.Tensor] = None,
 ) -> DSAMetadata:
     mode = forward_batch.forward_mode
     is_extend_like = mode.is_extend_without_speculative() or mode.is_draft_extend_v2()
@@ -577,9 +605,16 @@ def init_kpool_extend_metadata(
         not _is_kpool_layout_enabled(kpool, physical_page_size)
         or not is_extend_like
         or forward_batch.extend_seq_lens_cpu is None
-        or forward_batch.seq_lens_cpu is None
+        or (build_ragged_metadata and forward_batch.seq_lens_cpu is None)
     ):
         return metadata
+
+    if not build_ragged_metadata and npu_seq_lens_cpu is None:
+        mirror = forward_batch.seq_lens_cpu
+        if mirror is not None and mirror.device.type == "cpu":
+            npu_seq_lens_cpu = mirror
+        elif forward_batch.extend_prefix_lens_cpu is None:
+            raise ValueError("KPool prefill needs host prefix and query lengths")
 
     if local_real_page_table is None:
         local_real_page_table = full_real_page_table
@@ -595,6 +630,7 @@ def init_kpool_extend_metadata(
         local_extend_seq_lens_cpu=local_extend_seq_lens_cpu,
         local_seq_lens_cpu=local_seq_lens_cpu,
         build_ragged_metadata=build_ragged_metadata,
+        npu_seq_lens_cpu=npu_seq_lens_cpu,
     )
     if build_ragged_metadata:
         plan = _kpool_plan_to_gpu(
@@ -609,7 +645,15 @@ def init_kpool_extend_metadata(
             topk_transform_method,
         )
     else:
-        plan = _kpool_plan_to_npu(cpu, full_real_page_table, kpool, index_page_size)
+        req_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
+        req_indices = (
+            forward_batch.req_pool_indices
+            if req_indices_cpu is None or req_indices_cpu.device.type != "cpu"
+            else None
+        )
+        plan = _kpool_plan_to_npu(
+            cpu, full_real_page_table, req_indices, kpool, index_page_size
+        )
     return dataclasses.replace(metadata, kpool_extend_plan=plan)
 
 
