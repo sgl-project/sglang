@@ -13,6 +13,8 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.inkling2_attn import _sigmoid
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_gfx942_supported
 
 LOG2E = 1.4426950408889634
 LOG2E_C = tl.constexpr(LOG2E)
@@ -121,6 +123,7 @@ def _rel_extend_fwd(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    FAR_BM: tl.constexpr,
 ):
     h = tl.program_id(0)
     mblk = tl.program_id(1)
@@ -150,7 +153,13 @@ def _rel_extend_fwd(
     # only, so no masks); window layers have none.
     far_end = 0
     if WINDOW < 0:
-        far_end = tl.maximum(prefix + mblk * BM - EXTENT + 1, 0) // BN * BN
+        if FAR_BM == BM:
+            far_end = tl.maximum(prefix + mblk * BM - EXTENT + 1, 0) // BN * BN
+        else:
+            # The far / near split of a FAR_BM-row block (FAR_BM a multiple of BM):
+            # a key tile's loop decides its rounding, so this keeps the numerics.
+            far_start = mblk * BM // FAR_BM * FAR_BM
+            far_end = tl.maximum(prefix + far_start - EXTENT + 1, 0) // BN * BN
         far_end = tl.minimum(far_end, prefix // BN * BN)
     for start_n in range(0, far_end, BN):
         qk, v = _prefix_tile(
@@ -223,6 +232,17 @@ def _rel_extend_fwd(
     tl.store(LSE + q_rows * stride_lt + h, lse, m_mask)
 
 
+# Read once: _rel_extend_fwd takes MI300X-swept tiles (block height -> (block
+# height, warps)). The far / near key split stays at the default block height, so
+# every row sees the same key tiles in the same loops: bitwise equal. gfx942 only:
+# gfx950 (and CUDA) keep the default tiles with the flag set.
+REL_EXTEND_TILES = (
+    {256: (128, 4), 64: (32, 4)}
+    if envs.SGLANG_OPT_INKLING2_ROCM_REL_EXTEND_TILES.get() and is_gfx942_supported()
+    else None
+)
+
+
 def rel_extend_attention(
     q,
     k_ext,
@@ -249,6 +269,9 @@ def rel_extend_attention(
     # Measured on MI350X at 8k-token chunks over 256k keys; short extends waste most
     # of a 256-row tile.
     block_m = 256 if max_extend_len > 128 else 64
+    block_n, warps, far_bm = 32, 8, block_m
+    if REL_EXTEND_TILES:
+        block_m, warps = REL_EXTEND_TILES[block_m]
     assert lse.stride(1) == 1 and lse.shape == (tokens, heads)
     kb = k_buf.view(-1, page_size, kv_heads, d)
     vb = v_buf.view(-1, page_size, kv_heads, d)
@@ -267,8 +290,8 @@ def rel_extend_attention(
         rel_bias.stride(0), rel_bias.stride(1),
         o.stride(0), o.stride(1), lse.stride(0),
         heads // kv_heads, d, page_size, rel_bias.shape[-1], window,
-        block_m, 32,
-        num_warps=8,
+        block_m, block_n, far_bm,
+        num_warps=warps,
         num_stages=1,
     )  # fmt: skip
     return o, lse

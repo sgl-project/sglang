@@ -7,11 +7,12 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype_for_device
 from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
 from sglang.srt.utils import is_gfx95_supported
 
-fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
+# Compatibility alias for callers; readers below select the cache device.
+fp8_dtype = fp8_dtype_for_device()
 
 # v4 KV cache layout (see kvcache.dsv4_main_kv_store._set_k_and_s_triton_kernel):
 #   per-token: 448 fp8 nope + 64 bf16 rope (= 576 contiguous bytes) +
@@ -57,6 +58,7 @@ def dequantize_k_cache_paged_dsv4(
 
     # The buffer's dtype is whatever the pool exposes (often bf16); the
     # underlying storage is uint8. Reinterpret to byte-space first.
+    fp8_dtype = fp8_dtype_for_device(quant_k_cache.device.index)
     quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
     num_tokens = page_table_1_flattened.shape[0]
     bytes_per_page = quant_k_cache_u8.shape[-1]
@@ -125,6 +127,7 @@ def dequantize_k_cache_paged_v41(
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
 
+    fp8_dtype = fp8_dtype_for_device(quant_k_cache.device.index)
     quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
     num_tokens = page_table_1_flattened.shape[0]
     bytes_per_page = quant_k_cache_u8.shape[-1]
@@ -196,6 +199,7 @@ def gather_dequant_requant_fp8_paged_dsv4(
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
     assert extra_rows >= 0
 
+    fp8_dtype = fp8_dtype_for_device(quant_k_cache.device.index)
     quant_k_cache_u8 = quant_k_cache.view(torch.uint8)
     num_tokens = page_table_1_flattened.shape[0]
     total_rows = num_tokens + extra_rows

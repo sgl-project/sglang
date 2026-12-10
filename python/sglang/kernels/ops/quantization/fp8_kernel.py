@@ -13,7 +13,6 @@
 # ==============================================================================
 
 import logging
-from functools import lru_cache
 from typing import Optional, Tuple
 
 import torch
@@ -22,6 +21,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils.common import rocm_uses_fp8_fnuz
 from sglang.kernels.ops.quantization.fp8_utils import fp8_dtype_to_triton
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
@@ -122,12 +122,13 @@ if _is_musa:
 logger = logging.getLogger(__name__)
 
 
-@lru_cache()
-def is_fp8_fnuz() -> bool:
-    if _is_hip:
-        # only device 0 is checked, this assumes MI300 platforms are homogeneous
-        return "gfx94" in torch.cuda.get_device_properties(0).gcnArchName
-    return False
+def is_fp8_fnuz(device: Optional[int] = None) -> bool:
+    return _is_hip and rocm_uses_fp8_fnuz(device)
+
+
+def fp8_dtype_for_device(device: Optional[int] = None) -> torch.dtype:
+    """The cache storage format on a process-local GPU ordinal."""
+    return torch.float8_e4m3fnuz if is_fp8_fnuz(device) else torch.float8_e4m3fn
 
 
 if is_fp8_fnuz():

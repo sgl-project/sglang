@@ -171,7 +171,6 @@ def host_compiler_path() -> str:
     return os.environ.get("CXX", "c++")
 
 
-@cache_once
 def gpu_arch_name() -> str:
     """The compile target as the vendor names it.
 
@@ -182,6 +181,10 @@ def gpu_arch_name() -> str:
     if not is_hip_runtime():
         return get_compile_arch().target_name
     return rocm_gcn_arch_name()
+
+
+def _hip_gpu_arch_name(device: int) -> str:
+    return rocm_gcn_arch_name(device)
 
 
 @cache_once

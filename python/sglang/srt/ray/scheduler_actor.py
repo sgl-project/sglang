@@ -16,15 +16,41 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Dict, Optional
 
 import ray
 
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.runtime_context import SpawnRanks, get_device, publish, spawn_world_rank
+from sglang.srt.runtime_context import (
+    SpawnRanks,
+    get_device,
+    get_platform,
+    publish,
+    spawn_world_rank,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 
 logger = logging.getLogger(__name__)
+
+
+def _actor_gpu_id(assigned_gpu: str) -> int:
+    """Translate Ray's accelerator ID to a Torch ordinal in this actor."""
+    # Ray normally masks the actor to its reserved GPU. Its physical ID is
+    # then device 0 to Torch, including CUDA/ROCm and UUID-based masks.
+    masks = (
+        ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+        if get_platform().is_hip
+        else ("CUDA_VISIBLE_DEVICES",)
+    )
+    for name in masks:
+        visible = os.environ.get(name)
+        if visible is not None:
+            devices = [device.strip() for device in visible.split(",")]
+            if assigned_gpu in devices:
+                return devices.index(assigned_gpu)
+    # Respect Ray's opt-out of automatic visibility masking.
+    return int(assigned_gpu)
 
 
 @ray.remote
@@ -45,6 +71,7 @@ class SchedulerActor:
         dp_rank: Optional[int],
         dist_init_addr: Optional[str] = None,
     ):
+        from sglang.srt.arg_groups.model_overrides.inkling import validate_ray_worker
         from sglang.srt.environ import envs
         from sglang.srt.managers.scheduler import (
             Scheduler,
@@ -71,8 +98,11 @@ class SchedulerActor:
 
         if assigned_gpus:
             # Ray assigned specific GPU(s), use the first one
-            actual_gpu_id = int(assigned_gpus[0])
-            logger.info(f"[TP{tp_rank}] Ray assigned GPU: {actual_gpu_id}")
+            actual_gpu_id = _actor_gpu_id(str(assigned_gpus[0]))
+            logger.info(
+                f"[TP{tp_rank}] Ray assigned GPU: {assigned_gpus[0]} "
+                f"(actor device {actual_gpu_id})"
+            )
         else:
             # Fallback to passed gpu_id
             actual_gpu_id = gpu_id
@@ -93,6 +123,8 @@ class SchedulerActor:
                 gpu_id=actual_gpu_id,
             ),
         )
+
+        validate_ray_worker(server_args, actual_gpu_id)
 
         # Configure worker (logging, process title, etc.)
         configure_scheduler_process(server_args, actual_gpu_id)
