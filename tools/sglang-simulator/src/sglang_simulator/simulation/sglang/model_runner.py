@@ -1,11 +1,18 @@
 import logging
+import math
+import time
 from contextlib import nullcontext
 from unittest.mock import patch
 
 import torch
 from sglang_simulator.hook import BaseHook
-from sglang_simulator.simulation.manager import ConfigManager, Envs
-from sglang_simulator.simulation.sglang.forward_timing import ForwardClock
+from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
+from sglang_simulator.simulation.sglang.forward_timing import (
+    AttentionDPTimingCoordinator,
+    ForwardTiming,
+    ForwardTimingCoordinator,
+    offline_time,
+)
 from sglang_simulator.simulation.sglang.meta_layout import (
     MetaFactories,
     build_meta_model,
@@ -17,6 +24,33 @@ from sglang_simulator.simulation.sglang.utils import (
     resolve_scheduler_config,
 )
 from sglang_simulator.simulation.types import SimulationMode
+from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
+
+
+def _local_batch(batch) -> ScheduleBatch:
+    if batch.forward_mode.is_extend():
+        lengths, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
+        if lengths is None or prefixes is None:
+            lengths, prefixes = (
+                batch.extend_seq_lens.cpu(),
+                batch.extend_prefix_lens.cpu(),
+            )
+        reqs = [
+            ScheduleRequest(int(n), int(prefix))
+            for n, prefix in zip(lengths, prefixes, strict=True)
+        ]
+    elif batch.forward_mode.is_decode():
+        lengths = batch.seq_lens_cpu
+        if lengths is None:
+            lengths = batch.seq_lens.cpu()
+        reqs = [ScheduleRequest(1, int(n) - 1) for n in lengths]
+    else:
+        reqs = []
+    return ScheduleBatch(
+        reqs,
+        prefill=batch.forward_mode.is_extend(),
+        prefill_count=getattr(batch, "simulation_prefill_count", None),
+    )
 
 
 class _MockModelLoader:
@@ -31,6 +65,34 @@ def _make_mock_model_loader(model_runner_type):
     return None
 
 
+class C_ForwardBatchHook(BaseHook):
+    HOOK_CLASS_NAME = "ForwardBatch"
+    HOOK_MODULE_NAME = "sglang.srt.model_executor.forward_batch_info"
+
+    @classmethod
+    def hook(cls, target):
+        init_new = target.init_new.__func__
+
+        @classmethod
+        def from_schedule_batch(cls, batch, *args, **kwargs):
+            result = init_new(cls, batch, *args, **kwargs)
+            if hasattr(batch, "num_prefill_rows"):
+                count = batch.num_prefill_rows()
+            elif batch.forward_mode.is_mixed():
+                count = result.batch_size - len(batch.mix_running_indices_cpu)
+            elif (
+                batch.forward_mode.is_extend_without_speculative()
+                and getattr(batch, "decoding_reqs", None) is None
+            ):
+                count = result.batch_size
+            else:
+                count = 0
+            result.simulation_prefill_count = count
+            return result
+
+        target.init_new = from_schedule_batch
+
+
 class C_ModelRunnerHook(BaseHook):
     HOOK_CLASS_NAME = "ModelRunner"
     HOOK_MODULE_NAME = "sglang.srt.model_executor.model_runner"
@@ -41,6 +103,7 @@ class C_ModelRunnerHook(BaseHook):
             from sglang.srt.model_executor.model_runner import (
                 resolve_sliding_window_size,
             )
+            from sglang.srt.runtime_context import get_parallel
 
             with (
                 model_parallel_layout(self.server_args),
@@ -67,30 +130,80 @@ class C_ModelRunnerHook(BaseHook):
             ConfigManager.set_scheduler_config(
                 resolve_scheduler_config(self.server_args, self.model_config)
             )
-            predictor = ConfigManager.get_inference_time_predictor(
-                model,
-                ConfigManager.get_accelerator_info(),
-                ConfigManager.get_scheduler_config(),
-                disaggregation_mode=self.server_args.disaggregation_mode,
+            parallel = get_parallel()
+            coordinator = (
+                AttentionDPTimingCoordinator(parallel)
+                if parallel.attn_dp_enabled
+                else ForwardTimingCoordinator()
             )
-            self.simulation_clock = ForwardClock(
-                predictor,
-                SimulationMode(Envs.simulation_mode()),
-                ignore_cpu_overhead=ConfigManager.ignore_cpu_overhead(),
-            )
+            self.simulation_predictor = None
+            if coordinator.is_root:
+                self.simulation_predictor = ConfigManager.get_inference_time_predictor(
+                    model,
+                    ConfigManager.get_accelerator_info(),
+                    ConfigManager.get_scheduler_config(),
+                    disaggregation_mode=self.server_args.disaggregation_mode,
+                )
+            self.simulation_coordinator = coordinator
+            self.simulation_ready_at = 0.0
+            self.simulation_mode = SimulationMode(Envs.simulation_mode())
+            self.simulation_ignore_cpu_overhead = ConfigManager.ignore_cpu_overhead()
 
         def wrapped_forward(self, forward_batch, *args, **kwargs):
-            batch = forward_batch
             from sglang.srt.layers.logits_processor import LogitsProcessorOutput
             from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 
             output = LogitsProcessorOutput(
                 next_token_logits=torch.empty(
-                    size=(batch.batch_size, self.model_config.vocab_size),
+                    size=(forward_batch.batch_size, self.model_config.vocab_size),
                     device=self.device,
                 )
             )
-            output.simulation_timing = self.simulation_clock.launch(batch)
+            # A blocking prediction consumes part of this device deadline in real time.
+            if self.simulation_mode == SimulationMode.BLOCKING:
+                launch_time = time.time()
+            start = time.perf_counter()
+            local_batch = _local_batch(forward_batch)
+            coordinator = self.simulation_coordinator
+            load = StateManager.pop_hicache_l2_load_dur()
+            if self.simulation_mode == SimulationMode.BLOCKING:
+                compute_start = coordinator.shared_compute_start(
+                    max(self.simulation_ready_at, launch_time + load)
+                )
+            batches = coordinator.gather_batches(local_batch)
+            duration, error = None, None
+            if coordinator.is_root:
+                try:
+                    duration = float(self.simulation_predictor.predict_step(batches))
+                    if not math.isfinite(duration) or duration < 0:
+                        raise ValueError(
+                            f"Invalid step latency {duration} for {batches}"
+                        )
+                except Exception as exc:
+                    error = exc
+            duration = coordinator.share_duration(duration, error)
+            cost = time.perf_counter() - start
+            StateManager.record_prediction_time(cost)
+            if self.simulation_mode == SimulationMode.BLOCKING:
+                now = launch_time
+            else:
+                now = offline_time(self.simulation_ignore_cpu_overhead)
+                compute_start = max(self.simulation_ready_at, now + load)
+            # Transfers for this batch can run while an earlier forward is in flight.
+            # Its compute waits for both that forward and its own inputs.
+            load_ready_at = now + load
+            visible_load_start = max(now, self.simulation_ready_at)
+            self.simulation_ready_at = compute_start + duration
+            output.simulation_timing = ForwardTiming(
+                batch=local_batch,
+                duration=duration,
+                ready_at=self.simulation_ready_at,
+                prediction_cost=cost if coordinator.is_root else 0.0,
+                ignore_cpu_overhead=self.simulation_ignore_cpu_overhead,
+                mode=self.simulation_mode,
+                load_duration=load,
+                visible_load=max(load_ready_at - visible_load_start, 0.0),
+            )
             return ModelRunnerOutput(
                 logits_output=output,
                 can_run_graph=False,

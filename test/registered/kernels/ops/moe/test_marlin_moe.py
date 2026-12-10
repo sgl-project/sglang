@@ -148,6 +148,10 @@ def marlin_moe_generate_valid_test_cases():
     for case in all_combinations:
         if is_valid(*case):
             cases.append(case)
+    # End-to-end Marlin alignment with the production top-8 router shape.
+    cases.append(
+        (16, 128, 256, 128, 8, torch.bfloat16, 128, False, scalar_types.uint4, True)
+    )
     return cases
 
 
@@ -351,6 +355,9 @@ class TestFusedMarlinMoe(CustomTestCase):
                 from sglang.srt.layers.moe.topk import fused_topk_torch_native
 
                 topk_weights, topk_ids = fused_topk_torch_native(a, score, topk, False)
+                if e == 128:
+                    # Match the production router dtype for medium-batch alignment.
+                    topk_ids = topk_ids.to(torch.int32)
 
                 torch_output = torch_moe(
                     a,
