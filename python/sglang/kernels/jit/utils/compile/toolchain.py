@@ -23,7 +23,12 @@ from typing import List, Tuple
 import torch
 
 from sglang.kernels.jit.utils.arch import CompileArch, get_compile_arch
-from sglang.kernels.jit.utils.common import cache_once, is_hip_runtime, is_sail_runtime
+from sglang.kernels.jit.utils.common import (
+    cache_once,
+    is_hip_runtime,
+    is_sail_runtime,
+    rocm_gcn_arch_name,
+)
 from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
@@ -176,12 +181,7 @@ def gpu_arch_name() -> str:
     """
     if not is_hip_runtime():
         return get_compile_arch().target_name
-    try:
-        device = torch.cuda.current_device()
-        return str(torch.cuda.get_device_properties(device).gcnArchName)
-    except Exception:
-        logger.warning("Cannot detect ROCm gcnArchName; the JIT cache target degrades.")
-        return "unknown"
+    return rocm_gcn_arch_name()
 
 
 @cache_once
@@ -204,7 +204,9 @@ def tvm_ffi_paths() -> Tuple[Tuple[str, ...], str, str]:
     return includes, str(lib.parent), lib.stem.removeprefix("lib")
 
 
-def target_flags(arch: CompileArch | None = None) -> List[str]:
+def target_flags(
+    arch: CompileArch | None = None, *, with_device: bool = True
+) -> List[str]:
     """The device flags that pin the build to ``arch`` (CUDA; default: this GPU).
 
     Emitted from the architecture sglang already detected, rather than left to
@@ -220,7 +222,8 @@ def target_flags(arch: CompileArch | None = None) -> List[str]:
             )
         return [f"--gpu-architecture={sail_arch}"]
     if is_hip_runtime():
-        return [f"--offload-arch={gpu_arch_name()}"]
+        # The HIP probe can fail where a host-only (c++) build still works.
+        return [f"--offload-arch={gpu_arch_name()}"] if with_device else []
     arch = arch or get_compile_arch()
     target = f"{arch.major}{arch.minor}{arch.suffix}"
     return [f"-gencode=arch=compute_{target},code=sm_{target}"]

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
+from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
@@ -29,6 +31,7 @@ from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+from sglang.srt.speculative.spec_utils import draft_tp_context
 from sglang.srt.utils import is_xpu
 
 if TYPE_CHECKING:
@@ -59,9 +62,11 @@ class DsparkDraftSampler:
         out=None,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
+        base_logits_layout: Optional[DraftParallelLayout] = None,
         verify_ids_out: Optional[torch.Tensor] = None,
     ):
         self.model = model
+        self._base_logits_layout = base_logits_layout
         self.markov_head = model.markov_head
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
@@ -236,7 +241,18 @@ class DsparkDraftSampler:
             )
 
     def _markov_block(self, model_hidden, sample_hidden, anchor, bs: int):
-        base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
+        # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
+        # LM-head gather stays within attention TP via the layout resolved once
+        # in target scope. Standalone callers leave base_logits_layout as None.
+        logits_context = (
+            nullcontext()
+            if self._base_logits_layout is None
+            else draft_tp_context(self._base_logits_layout)
+        )
+        with logits_context:
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden
+            )
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
@@ -290,6 +306,7 @@ def maybe_build_draft_sampler(
     sharded_accept: bool = False,
     out=None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+    base_logits_layout: Optional[DraftParallelLayout] = None,
     verify_ids_out: Optional[torch.Tensor] = None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
@@ -329,6 +346,7 @@ def maybe_build_draft_sampler(
         out=out,
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
+        base_logits_layout=base_logits_layout,
         verify_ids_out=verify_ids_out,
     )
     if tp_rank == 0:
