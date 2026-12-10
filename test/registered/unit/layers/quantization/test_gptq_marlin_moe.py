@@ -172,11 +172,30 @@ class TestGPTQMarlinMoE(CustomTestCase):
                 "sglang.srt.layers.quantization.marlin_utils._moe_backend_is_auto",
                 return_value=True,
             ),
+            patch(
+                "sglang.srt.layers.quantization.moe_wna16.get_device_capability",
+                return_value=(8, 9),
+            ),
         ):
             method = cfg.get_quant_method(
                 _DummyFusedMoE(2560, 160), "model.layers.0.mlp.experts"
             )
             self.assertIsInstance(method, GPTQMarlinMoEMethod)
+
+            # AutoRound AWQ must stay unpadded (MoeWNA16Method) until
+            # AWQMoEKernel supports intermediate tile padding.
+            from sglang.srt.layers.quantization.moe_wna16 import MoeWNA16Method
+
+            awq_cfg = AutoRoundConfig(
+                weight_bits=4,
+                group_size=32,
+                sym=False,
+                packing_format="auto_round:auto_awq",
+            )
+            awq_method = awq_cfg.get_quant_method(
+                _DummyFusedMoE(2560, 160), "model.layers.0.mlp.experts"
+            )
+            self.assertIsInstance(awq_method, MoeWNA16Method)
 
 
 if __name__ == "__main__":
