@@ -452,6 +452,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
+          PRECISE_TEST_CACHE_ROOT: /tmp/precise-test
           ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_1_npu_a3 }}
         run: |
           set -o pipefail
@@ -528,16 +529,12 @@ jobs:
         if: always() && inputs.coverage_mode == true
         uses: actions/upload-artifact@v4
         with:
-          # Coverage data lands on this A3 runner's local disk under
-          # /root/.cache/tests/precise-test/<run>-attempt-<n>/outputs/...,
-          # which setup-covstub cannot see (it runs on linux-amd64-cpu-4).
-          # Relay it via artifact, matching the extra-a coverage relay layout
-          # so setup-covstub can cp -a 1:1 into the shared cache.
-          # Scope to this run's dir only: the A3 runner's /root/.cache is
-          # persistent across runs, so uploading the whole tree would carry
-          # stale coverage from previous schedules.
+          # Coverage data is staged in the job-local /tmp/precise-test (see
+          # PRECISE_TEST_CACHE_ROOT above) and keeps the
+          # <run>-attempt-<n>/outputs/... layout, so setup-covstub can cp -a
+          # 1:1 into the shared cache exactly like the extra-a relay.
           name: coverage-outputs-multimodal-gen-test-1-npu-a3-part${{ matrix.part }}
-          path: /root/.cache/tests/precise-test/${{ github.run_id }}-attempt-${{ github.run_attempt }}/
+          path: /tmp/precise-test/
           if-no-files-found: warn
           retention-days: 1
           overwrite: true
@@ -612,6 +609,7 @@ jobs:
           PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
           STREAMS_PER_DEVICE: 32
           SGLANG_DIFFUSION_ARTIFACT_DIR: ${{ github.workspace }}/diffusion-failures
+          PRECISE_TEST_CACHE_ROOT: /tmp/precise-test
           ONLY_TESTS: ${{ needs.recommend-tests-from-coverage.outputs.extra_only_tests_multimodal_gen_test_4_npu_a3 }}
         run: |
           set -o pipefail
@@ -688,12 +686,10 @@ jobs:
         if: always() && inputs.coverage_mode == true
         uses: actions/upload-artifact@v4
         with:
-          # Same layout as multimodal-gen-test-1-npu-a3 above — relay the A3
-          # runner-local coverage data so setup-covstub on linux-amd64-cpu-4
-          # can cp -a 1:1 into the shared cache. Scoped to this run's dir for
-          # the same persistence reason as the 1-npu job.
+          # Same local staging and layout as multimodal-gen-test-1-npu-a3
+          # above — setup-covstub cp -a's it 1:1 into the shared cache.
           name: coverage-outputs-multimodal-gen-test-4-npu-a3-part${{ matrix.part }}
-          path: /root/.cache/tests/precise-test/${{ github.run_id }}-attempt-${{ github.run_attempt }}/
+          path: /tmp/precise-test/
           if-no-files-found: warn
           retention-days: 1
           overwrite: true
@@ -1053,10 +1049,11 @@ jobs:
           path: /tmp/extra-a-coverage
 
       - name: Collect multimodal coverage artifacts
-        # Multimodal gen tests run on linux-aarch64-a3-800t-4 (A3 NPU runner),
-        # whose local /root/.cache is invisible to this cpu runner — same relay
-        # pattern as extra-a. Two partitions per suite → two artifacts each.
-        continue-on-error: true
+        # Multimodal gen tests stage coverage in their job-local /tmp and ship
+        # it here via artifacts — same relay pattern as extra-a. Two partitions
+        # per suite → two artifacts each. A pattern that matches nothing is a
+        # no-op (e.g. all suites skipped), while a real download failure fails
+        # this job instead of silently publishing a baseline with gaps.
         uses: actions/download-artifact@v4
         with:
           pattern: coverage-outputs-multimodal-gen-test-*-part*
@@ -1075,12 +1072,12 @@ jobs:
           echo "Merged extra-a coverage into ${CACHE_ROOT}:"
           find "${CACHE_ROOT}" -maxdepth 3 -type d | head -20 || true
 
-          # Multimodal coverage (A3 runner-local, 2 suites × 2 partitions) is
-          # staged identically to extra-a — same cp -a layout, just more shards.
+          # Multimodal coverage (2 suites × 2 partitions) is staged exactly
+          # like extra-a: <run>-attempt-<n>/outputs/... → cp -a 1:1.
           if [ -d /tmp/multimodal-coverage ]; then
             cp -a /tmp/multimodal-coverage/. "${CACHE_ROOT}/"
             echo "Merged multimodal coverage into ${CACHE_ROOT}:"
-            find "${CACHE_ROOT}" -path '*multimodal_gen*' -maxdepth 6 -type d | head -20 || true
+            find "${CACHE_ROOT}" -maxdepth 6 -path '*multimodal_gen*' -type d | head -20 || true
           else
             echo "No multimodal coverage artifact downloaded (not a scheduled run or all suites skipped)"
           fi
