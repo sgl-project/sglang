@@ -438,7 +438,7 @@ def _apply_warmup_frame_contract(
     Warmup requests skip ``SamplingParams._adjust``, so the cap must run the
     model frame contract itself -- without this, e.g. LongLive2's capped 17
     frames map to 5 latent frames (not divisible by its 8-frame causal block)
-    and every server warmup fails silently under fail-open. Pipelines that
+    and server warmup fails. Pipelines that
     align frames to ``num_gpus`` (rather than sharding the sequence dim) get
     the same latent alignment real requests get.
     """
@@ -687,25 +687,15 @@ def build_warmup_reqs(
             num_inference_steps=sampling_defaults.num_inference_steps,
             num_frames=num_frames,
         )
-        if (
-            server_args.enable_breakable_cuda_graph is True
-            and sampling_defaults.image_path
-        ):
-            # Optional image conditioning changes the captured signature. Use
-            # the configured references rather than capturing text-only inputs.
+        if sampling_defaults.image_path:
+            # The reference geometry can specialize attention even without CUDA graphs.
             req_kwargs["image_path"] = sampling_defaults.image_path
         elif include_warmup_image:
             if warmup_input_path is None:
                 raise RuntimeError(
                     "Warmup image path is required for image-input model"
                 )
-            default_image_path = sampling_defaults.image_path
-            image_count = (
-                len(default_image_path)
-                if isinstance(default_image_path, (list, tuple))
-                else 1
-            )
-            req_kwargs["image_path"] = [warmup_input_path] * max(1, image_count)
+            req_kwargs["image_path"] = [warmup_input_path]
         if task_type.requires_audio_input():
             if warmup_audio_path is None:
                 raise RuntimeError(

@@ -34,6 +34,19 @@ logger = init_logger(__name__)
 _TORCH_NATIVE_RMS_NORM_OPS = ["_fused_rms_norm", "_fused_rms_norm_backward"]
 
 
+def uses_aten_rms_norm() -> bool:
+    """Query at module construction, not in the denoise loop or CUDA graph."""
+    try:
+        from torch.backends.python_native import (
+            get_dsl_operations,
+            is_operation_disabled,
+        )
+    except ImportError:
+        return True
+    op = _TORCH_NATIVE_RMS_NORM_OPS[0]
+    return is_operation_disabled(op) or op not in get_dsl_operations("cutedsl")
+
+
 def _pin_aten_rms_norm() -> None:
     """Keep F.rms_norm on aten's kernel instead of torch's native DSL override.
 

@@ -47,9 +47,6 @@ class Model(msgspec.Struct):
         default=None,
     )
 
-    # Runtime-only: every model's resolved execution choices, by role. The
-    # scheduler installs it once, before building workers; only the runners'
-    # model scopes read it.
     execution_configs = Derived(
         doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
         default=MappingProxyType({}),
@@ -175,7 +172,9 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 'Which model-config parser to use. "auto" picks "mistral" '
-                'via the is_mistral_model name heuristic, else "hf" '
+                "via the is_mistral_model name heuristic or when the checkpoint "
+                "ships params.json with no config.json or with Mistral-native "
+                'consolidated weights, else "hf" '
                 "(AutoConfig over config.json). Plugins can register additional "
                 "parsers via @register_model_config_parser."
             )
@@ -261,7 +260,13 @@ class Model(msgspec.Struct):
         str,
         Arg(
             help=(
-                'Data type for kv cache storage. "auto" will use model data type. '
+                'Data type for kv cache storage. "auto" resolves per model and '
+                "hardware: the model data type, unless the checkpoint declares "
+                "an FP8 KV cache or the model sets its own default. On CUDA, "
+                "DeepSeek sparse-attention (DSA) models resolve to fp8_e4m3 on "
+                "SM100 and newer when the checkpoint allows FP8 KV and has no "
+                "attention sinks, and to bfloat16 otherwise. Pin a dtype when "
+                "comparing precision. "
                 '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
                 'by the FA4 backend. "nvfp4" selects '
@@ -477,7 +482,7 @@ class Model(msgspec.Struct):
         Arg(
             help="How the weight cache daemon shares weights with engines: "
             "'torch_ipc' (CUDA IPC handles; the engine dies with the daemon) or "
-            "'vmm_fd' (CUDA VMM allocations passed as file descriptors; the "
+            "'vmm_fd' (CUDA or HIP VMM allocations passed as file descriptors; the "
             "engine maps them at addresses it reserves and keeps them if the "
             "daemon exits). The daemon's setting picks the transport, and "
             "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "

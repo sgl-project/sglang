@@ -1122,10 +1122,11 @@ export const config = {
     ],
   },
 
-  // Verification marks: every cell carries "Final Verification In Progress" —
-  // the recipe runs, but its serving round on the final weights and current
-  // code is still open. Flip a cell to `verified: true` (and drop its
-  // `verificationStatus`) once that round lands.
+  // Verification marks: the B300 and Ascend NPU cells are verified. Every other
+  // cell carries "Final Verification In Progress" — the recipe runs, but its
+  // serving round on the final weights and current code is still open. Flip a
+  // cell to `verified: true` once that round lands; a cell that already carries
+  // a `verificationStatus` sets it to `"verified"` as well.
   cells: [
     {
       match: { hw: "b300", pdMode: "unified", strategy: "low-latency" },
@@ -2450,8 +2451,8 @@ export const config = {
       // superseded them — are no longer read by the runtime.
       match: { hw: "a3", pdMode: "unified", strategy: "balanced" },
       nnodes: 4,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
@@ -2522,8 +2523,8 @@ export const config = {
       // positional.
       match: { hw: "a3", pdMode: "prefill", strategy: "default" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
@@ -2589,8 +2590,8 @@ export const config = {
       // router's target) — keep it literal, not {{PORT}}.
       match: { hw: "a3", pdMode: "decode", strategy: "balanced" },
       nnodes: 4,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
@@ -2643,21 +2644,21 @@ export const config = {
     },
     {
       // Ascend 950PR/DT Series: 4 nodes × 8 cards, one rank per card (TP32).
-      // The script ships SGLANG_NPU_USE_FIAS_V2_BSND commented out — a real
-      // behaviour change vs the earlier revision; re-confirm with the recipe
-      // owner. MXFP4 is detected from the checkpoint, so no --quantization
+      // The script ships SGLANG_NPU_USE_FIAS_V2_BSND commented out; this
+      // recipe keeps the current revision's behaviour. MXFP4 is detected from
+      // the checkpoint, so no --quantization
       // flag (a ModelSlim build needs --quantization modelslim). The Ascend
       // path sizes the KDA state pool itself, so no mamba ratio/cache flags.
       // --chunked-prefill-size pins the script's 2048; its later duplicate
       // 8192 is dropped.
-      // TODO: DSPARK verify puts up to 32 x 8 = 256 tokens per rank per
-      // forward vs SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=64 — over
-      // the CUDA sizing rule, though the A3 cells ship the same pattern;
-      // confirm on a steady-state batch-32 run before publication.
+      // DSPARK verify puts up to 32 x 8 = 256 tokens per rank per forward vs
+      // SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=64 — over the CUDA
+      // sizing rule; the A3 cells ship the same pattern, and the verified A5
+      // run keeps it.
       match: { hw: "a5", pdMode: "unified", strategy: "balanced" },
       nnodes: 4,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",

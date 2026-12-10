@@ -16,7 +16,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.tree_slots import core_window_evictable, core_window_protected
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 from sglang.srt.disaggregation.kv_events import (
@@ -91,6 +91,10 @@ from sglang.srt.mem_cache.utils import (
     get_hash_str,
     get_storage_hash_str,
     hash_str_to_int64,
+)
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, publish, reset_context
@@ -223,6 +227,51 @@ def test_multimodal_hash_collision_does_not_reuse_image_kv(
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("page_size", [1, 4, 16])
+@pytest.mark.parametrize("is_eagle", [False, True])
+def test_media_query_identity_survives_partial_matches_and_node_splits(
+    backend, page_size, is_eagle
+):
+    """Full media history, not colliding token IDs, bounds each reusable prefix."""
+    core = _tree_core(
+        backend, page_size=page_size, is_eagle=is_eagle, enable_media_prefix=True
+    )
+    tokens = array("q", [7] * (32 + is_eagle))
+    first = MediaCacheSpan(5, 6, b"a" * 32)
+    second = MediaCacheSpan(19, 20, b"b" * 32)
+    original = MediaPrefixIdentity.from_spans([first, second])
+    key = RadixKey(tokens, is_bigram=is_eagle, media_identity=original)
+    _pump_insert(core, InsertParams(key=key, value=torch.arange(32)))
+
+    for spans, raw_hit in (
+        ([first, second], len(tokens)),
+        ([first, second, MediaCacheSpan(27, 28, b"c" * 32)], 27),
+        ([first, MediaCacheSpan(19, 20, b"b" * 31 + b"c")], 19),
+        ([MediaCacheSpan(5, 6, b"a" * 31 + b"b"), second], 5),
+        ([], 5),
+    ):
+        query = RadixKey(
+            tokens,
+            is_bigram=is_eagle,
+            media_identity=MediaPrefixIdentity.from_spans(spans),
+        )
+        expected = max(0, raw_hit - is_eagle) // page_size * page_size
+        assert core.match_full_device_prefix(query)[0] == expected
+        result = core.match_prefix(MatchPrefixParams(key=query))
+        assert result.device_prefix_len == expected
+        assert _path_indices(core, result.last_device_node).tolist() == list(
+            range(expected)
+        )
+        assert core.match_full_device_prefix(query)[0] == expected
+
+    # previous partial matches split nodes but must preserve the original full path
+    result = core.match_prefix(MatchPrefixParams(key=key))
+    assert result.device_prefix_len == 32
+    assert _path_indices(core, result.last_device_node).tolist() == list(range(32))
+    core.reset()
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 def test_insert_then_match_back_returns_the_exact_indices(backend):
     core = _tree_core(backend)
     result = _insert(core, [1, 2, 3], [10, 11, 12])
@@ -233,6 +282,70 @@ def test_insert_then_match_back_returns_the_exact_indices(backend):
     assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
     assert matched.last_visited_node_id == result.last_device_node
     assert matched.full_device_match_len is None
+
+
+def _record_match_keys(monkeypatch, token_ids: array) -> list:
+    real = mem_cache.MatchParamsBinding
+    keys = []
+
+    def match_params(key, **kwargs):
+        base = key.obj if isinstance(key, memoryview) else key
+        # Keep the key's type, base and tokens, not the key, so no view outlives the call.
+        keys.append((type(key), base is token_ids, list(key)))
+        return real(key, **kwargs)
+
+    monkeypatch.setattr(mem_cache, "MatchParamsBinding", match_params)
+    return keys
+
+
+def test_capped_match_hands_the_binding_a_view_and_leaves_its_ids_resizable(
+    monkeypatch,
+):
+    """Fails when a capped key reaches the binding copied, mis-capped or still viewed after the match."""
+    core = _tree_core()
+    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
+    token_ids = array("q", [1, 2, 3, 4, 5])
+    keys = _record_match_keys(monkeypatch, token_ids)
+    matched = core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=3)))
+    assert keys == [(memoryview, True, [1, 2, 3])]
+    assert _path_indices(core, matched.last_device_node).tolist() == [10, 11, 12]
+    # The scheduler extends a request's ids in place, which raises BufferError while a view is held.
+    token_ids.extend(array("q", [6, 7]))
+
+
+@pytest.mark.parametrize("limit", [None, 3, 4])
+def test_uncapped_match_hands_the_binding_its_token_array(monkeypatch, limit):
+    """Fails when a key with no cap, or one at or past its length, reaches the binding as a view."""
+    core = _tree_core()
+    token_ids = array("q", [1, 2, 3])
+    keys = _record_match_keys(monkeypatch, token_ids)
+    core.match_prefix(MatchPrefixParams(key=RadixKey(token_ids, limit=limit)))
+    assert keys == [(array, True, [1, 2, 3])]
+
+
+def test_failed_capped_insert_leaves_its_ids_resizable():
+    """Fails when begin_insert holds a capped key's view in a frame a kept exception keeps."""
+    core = _tree_core()
+    token_ids = array("q", [1, 2, 3, 4, 5])
+    with pytest.raises(ValueError) as failed:
+        core.begin_insert(
+            InsertParams(
+                key=RadixKey(token_ids, limit=3),
+                value=torch.tensor([10], dtype=torch.int64),
+            )
+        )
+    # The kept exception keeps the failed call's frame, which must not hold a view of the ids.
+    token_ids.extend(array("q", [6]))
+    assert failed.type is ValueError
+
+
+def test_capped_insert_without_a_value_stores_its_token_ids():
+    """Fails when a capped insert without a value stores more than its first `limit` token ids."""
+    core = _tree_core()
+    _pump_insert(core, InsertParams(key=RadixKey(array("q", [7, 8, 9, 10]), limit=3)))
+    matched = core.match_prefix(MatchPrefixParams(key=_key([7, 8, 9, 10])))
+    assert matched.device_prefix_len == 3
+    assert _path_indices(core, matched.last_device_node).tolist() == [7, 8, 9]
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])

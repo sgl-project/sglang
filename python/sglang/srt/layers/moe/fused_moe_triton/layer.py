@@ -86,7 +86,6 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import (
-    cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
     is_hip,
@@ -94,14 +93,14 @@ from sglang.srt.utils import (
     is_sail,
     round_up,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
 _is_sail = is_sail()
-_is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the
@@ -110,15 +109,14 @@ _deferred_finalize_info_logged = False
 
 
 def _fuses_routed_scaling_factor_in_topk(quant_method, runner_backend) -> bool:
+    # The LoRA MoE runner applies routed scaling in its own finalize.
+    if runner_backend is not None and runner_backend.is_lora():
+        return False
     return (
         getattr(quant_method, "fuse_routed_scaling_factor_in_topk", False)
         or (
             isinstance(quant_method, ModelOptNvFp4FusedMoEMethod)
-            # Marlin, or the LoRA MoE runner on its Marlin NVFP4 vendor.
-            and (
-                runner_backend is None
-                or not (runner_backend.is_marlin() or runner_backend.is_lora_marlin())
-            )
+            and (runner_backend is None or not runner_backend.is_marlin())
         )
         or (
             runner_backend is not None
