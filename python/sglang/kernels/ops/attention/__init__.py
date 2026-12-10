@@ -183,13 +183,8 @@ for _mod, _fn in (
 del _mod, _fn
 
 
-register_kernel(
-    KernelSpec(
-        op="attention.native_bf16_rope",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.attention.rotary_triton:native_bf16_rope",
-        capabilities=CUDA_ONLY,
-    )
+register_op(
+    "attention.native_bf16_rope", KernelBackend.TRITON, spec.CUDA_ONLY, module="rotary_triton"
 )
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
