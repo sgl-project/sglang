@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
     from sglang.srt.layers.moe.utils import MoeRunnerBackendLike, RoutingMethodType
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
 class QuantizeMethodBase(ABC):
@@ -175,6 +175,10 @@ class QuantizationConfig(ABC):
 
     def update_packed_modules_mapping(self, mapping: Dict[str, List[str]]) -> None:
         self.packed_modules_mapping = mapping
+
+    def can_fuse_shared_expert(self) -> bool:
+        """Whether shared experts can fuse into the routed-expert FusedMoE."""
+        return True
 
     @abstractmethod
     def get_name(self) -> str:

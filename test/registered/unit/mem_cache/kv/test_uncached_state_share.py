@@ -10,7 +10,7 @@ from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestUncachedStateShare(CustomTestCase):
@@ -25,6 +25,7 @@ class TestUncachedStateShare(CustomTestCase):
         inp = KVSizingInputs(
             budget_bytes=4096 * state_bytes,
             context_len=16,
+            req_to_token_row_width=16,
             radix_cache=False,
             state_share=0.5,
             alignment=1,

@@ -66,19 +66,6 @@ def declares_lifetime_beside_full(model_config) -> bool:
     return model_config.is_hybrid_swa or mambaish_config(model_config) is not None
 
 
-def declared_lifetime_types(model_config) -> frozenset:
-    """The lifetimes a model's layers declare: full attention always, sliding
-    windows and recurrent state when the model has them."""
-    from sglang.srt.configs.hybrid_arch import mambaish_config
-
-    types = {FullLifetime}
-    if model_config.is_hybrid_swa:
-        types.add(WindowLifetime)
-    if mambaish_config(model_config) is not None:
-        types.add(StateLifetime)
-    return frozenset(types)
-
-
 class MHAGeometry(msgspec.Struct, frozen=True, kw_only=True):
     head_num: int  # per rank
     head_dim: int
@@ -339,18 +326,6 @@ class ScratchDecl(msgspec.Struct, frozen=True, kw_only=True):
     part: TensorPartDecl
 
 
-class DerivedPartDecl(msgspec.Struct, frozen=True, kw_only=True):
-    """Contiguous payload per physical page of a sub-pool.
-
-    Its shape describes one complete page blob; it is not interleaved with
-    token entries. Relocation and reset follow the owning physical page.
-    """
-
-    sub_pool: str
-    part: TensorPartDecl
-    wire: Optional[str] = None
-
-
 def with_state_replay(
     geometry: StateGeometry,
     replay: StateReplay,
@@ -514,7 +489,7 @@ def with_state_ple(
     )
 
 
-# The part every token KV view holds; derived parts get their own names.
+# The part every token KV view holds; other parts get their own names.
 KV_PART = "kv"
 # A sparse-attention indexer's keys, beside a layer's KV in the same sub-pool.
 INDEX_K_PART = "index_k"
