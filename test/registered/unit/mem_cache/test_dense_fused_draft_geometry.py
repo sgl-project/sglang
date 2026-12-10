@@ -20,6 +20,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.mem_cache import memory_pool as mem_pool
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import (
@@ -51,6 +52,9 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 _DTYPE = torch.bfloat16
+
+# The window these pools' `swa` sub-pool holds; it names no sub-pool here.
+_SWA_WINDOW = 128
 
 
 def _host_spec(draft_region=None, layer_num=2, head_num=2, head_dim=4):
@@ -550,6 +554,7 @@ class TestRoutedDraftPool(CustomTestCase):
                 regions={"full": full_region, "swa": swa_region},
                 # This pool names its window sub-pool `swa`.
                 hosted={"swa": "window"},
+                lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
             ),
         )
 

@@ -33,6 +33,7 @@ import torch
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
@@ -55,6 +56,9 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _DEV = "cpu"
 _PS = 2
+
+# The window these pools' `swa` sub-pool holds; it names no sub-pool here.
+_SWA_WINDOW = 128
 
 
 def _build(n_full=32, n_swa=16, *, swa_region=None):
@@ -95,6 +99,7 @@ def _build(n_full=32, n_swa=16, *, swa_region=None):
             regions=regions,
             # This pool names its window sub-pool `swa`.
             hosted={"swa": "window"} if "swa" in counts else None,
+            lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
         ),
     )
     kvcache = FakeUnifiedSWAKVPool(pool)

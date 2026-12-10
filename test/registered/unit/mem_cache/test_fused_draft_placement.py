@@ -558,17 +558,14 @@ class TestMambaHostPricing(CustomTestCase):
                 temporal_dtype=_DTYPE,
             ),
         )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"mamba": [1]}, regions={"mamba": state}
+        )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
-            spec, entry_bytes = _fused_plan(
-                cfg,
-                FusedDraftPlacement(
-                    runners=(RunnerLanes(ranges={"mamba": (0, 1)}),),
-                    regions={"mamba": state},
-                ),
-                "mamba",
-            )
+            spec, entry_bytes = _fused_plan(cfg, placement, "mamba")
         self.assertEqual(spec.layer_num, 2)
-        self.assertIs(spec.draft_region, state)
+        self.assertEqual(placement.region("mamba"), state)
+        self.assertIs(spec.draft_region, placement.region("mamba"))
         self.assertEqual(entry_bytes, spec.entry_bytes())
 
 
@@ -621,40 +618,35 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         region = DenseDraftRegion(
             lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
         )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"full": [1]}, regions={"full": region}
+        )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
-            spec, entry_bytes = _fused_plan(
-                self._configurator(),
-                FusedDraftPlacement(
-                    runners=(RunnerLanes(ranges={"full": (0, 1)}),),
-                    regions={"full": region},
-                ),
-                "full",
-            )
+            spec, entry_bytes = _fused_plan(self._configurator(), placement, "full")
         self.assertEqual(
             (spec.layer_num, spec.head_dim, spec.v_head_dim), (2, 192, 128)
         )
-        self.assertIs(spec.draft_region, region)
+        self.assertIs(spec.draft_region, placement.region("full"))
         self.assertEqual(entry_bytes, spec.entry_bytes())
 
     def test_the_swa_fused_price_reads_this_runners_window_layers(self):
         region = DenseDraftRegion(
             lane_num=1, head_num=4, head_dim=64, store_dtype=_DTYPE
         )
+        placement = FusedDraftPlacement.from_counts(
+            counts={"window_128": [1]},
+            regions={"window_128": region},
+            hosted={"window_128": "window"},
+        )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             spec, entry_bytes = _fused_plan(
-                self._configurator(),
-                FusedDraftPlacement(
-                    runners=(RunnerLanes(ranges={"window_128": (0, 1)}),),
-                    regions={"window_128": region},
-                    hosted={"window_128": "window"},
-                ),
-                "window_128",
+                self._configurator(), placement, "window_128"
             )
         self.assertEqual(
             (spec.layer_num, spec.head_num, spec.head_dim, spec.v_head_dim),
             (2, 8, 192, 128),
         )
-        self.assertIs(spec.draft_region, region)
+        self.assertIs(spec.draft_region, placement.region("window_128"))
         self.assertEqual(entry_bytes, spec.entry_bytes())
 
 
