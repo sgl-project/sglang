@@ -1203,6 +1203,8 @@ class AscendAttnBackend(AttentionBackend):
         forward_mode: ForwardMode,
         seq_lens: torch.Tensor,
         out_cache_loc: Optional[torch.Tensor] = None,
+        *,
+        capture_cpu_seq_lens: bool = True,
     ) -> ForwardMetadata:
         """Create and store the per-bs ForwardMetadata for CUDA graph capture."""
         metadata = self._create_forward_metadata()
@@ -1249,7 +1251,11 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.uniform_query_len = self.speculative_num_draft_tokens
             else:
                 metadata.uniform_query_len = 1
-        if self.needs_cpu_seq_lens and not self.dense_mla_dcp_target:
+        if (
+            capture_cpu_seq_lens
+            and self.needs_cpu_seq_lens
+            and not self.dense_mla_dcp_target
+        ):
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
             metadata.seq_lens = torch.empty_like(seq_lens, dtype=torch.int32)
