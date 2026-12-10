@@ -18,11 +18,14 @@ use sglang_api_types::api::v1::{
     encoder_service_server::{EncoderService, EncoderServiceServer},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tonic::service::interceptor::InterceptedService;
 use tonic::{Code, Request, Response, Status};
 
 use crate::utils::sock::bind_tcp_listener;
 
 const MIB: usize = 1024 * 1024;
+const MAX_STREAMS_PER_CONNECTION: u32 = 128;
+const HANDOFF_BUDGET_EXHAUSTED: &str = "encoder handoff budget exhausted";
 
 #[pyclass]
 struct EncodePart {
@@ -74,6 +77,7 @@ impl Completion {
 struct Encoder {
     submit: mpsc::Sender<(EncodePart, Completion)>,
     pending: Arc<Semaphore>,
+    pending_mib: u32,
 }
 
 #[tonic::async_trait]
@@ -111,13 +115,18 @@ impl EncoderService for Encoder {
             + media.modality.capacity()
             + media.sources.capacity() * std::mem::size_of::<String>()
             + media.sources.iter().map(String::capacity).sum::<usize>();
-        let units = u32::try_from(bytes.div_ceil(MIB).max(1))
-            .map_err(|_| Status::resource_exhausted("encoder handoff budget exhausted"))?;
+        let units = bytes.div_ceil(MIB).max(1);
+        if units > self.pending_mib as usize {
+            return Err(Status::invalid_argument(format!(
+                "encoder media part exceeds the {} MiB handoff budget",
+                self.pending_mib
+            )));
+        }
         let pending = self
             .pending
             .clone()
-            .try_acquire_many_owned(units)
-            .map_err(|_| Status::resource_exhausted("encoder handoff budget exhausted"))?;
+            .try_acquire_many_owned(units as u32)
+            .map_err(|_| Status::resource_exhausted(HANDOFF_BUDGET_EXHAUSTED))?;
         let part = EncodePart {
             rid: req.rid,
             modality: media.modality,
@@ -147,10 +156,10 @@ pub(crate) struct EncoderGrpcListener {
 #[pymethods]
 impl EncoderGrpcListener {
     #[new]
-    fn new(address: &str, submit: Py<PyAny>, pending_mib: usize) -> PyResult<Self> {
-        if !(1..=Semaphore::MAX_PERMITS).contains(&pending_mib) {
+    fn new(address: &str, submit: Py<PyAny>, pending_mib: u32) -> PyResult<Self> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&(pending_mib as usize)) {
             return Err(PyValueError::new_err(
-                "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB must be a positive encoder handoff budget",
+                "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB must be a positive encoder handoff budget",
             ));
         }
         let mut listener = Err(io::Error::new(
@@ -193,12 +202,21 @@ impl EncoderGrpcListener {
             .spawn(move || {
                 runtime.block_on(async move {
                     let limit = super::app::max_message_size();
+                    let pending = Arc::new(Semaphore::new(pending_mib as usize));
                     let service = EncoderServiceServer::new(Encoder {
                         submit: submit_tx,
-                        pending: Arc::new(Semaphore::new(pending_mib)),
+                        pending: pending.clone(),
+                        pending_mib,
                     })
                     .max_decoding_message_size(limit)
                     .max_encoding_message_size(limit);
+                    let service = InterceptedService::new(service, move |request: Request<()>| {
+                        // Avoid reading or decoding the body when every unit is in use.
+                        if pending.available_permits() == 0 {
+                            return Err(Status::resource_exhausted(HANDOFF_BUDGET_EXHAUSTED));
+                        }
+                        Ok(request)
+                    });
                     let (closed_tx, closed_rx) = oneshot::channel();
                     let incoming = async_stream::stream! {
                         loop {
@@ -215,6 +233,7 @@ impl EncoderGrpcListener {
                         let _ = closed_tx.send(());
                     };
                     if let Err(error) = tonic::transport::Server::builder()
+                        .max_concurrent_streams(Some(MAX_STREAMS_PER_CONNECTION))
                         .add_service(service)
                         .serve_with_incoming_shutdown(incoming, async {
                             let _ = closed_rx.await;
@@ -224,6 +243,9 @@ impl EncoderGrpcListener {
                         tracing::error!(%error, "encoder gRPC service exited");
                     }
                 });
+                // A disconnected connection can leave request tasks queued in
+                // this runtime. Drop their senders before joining the worker.
+                drop(runtime);
                 if submit_thread.join().is_err() {
                     tracing::error!("encoder gRPC submission thread panicked");
                 }

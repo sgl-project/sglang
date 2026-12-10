@@ -2236,6 +2236,8 @@ class Envs:
     SGLANG_ENCODER_SEND_TIMEOUT = EnvFloat(180.0)
     SGLANG_ENCODER_HTTP_TIMEOUT = EnvFloat(1800.0)
     SGLANG_ENCODER_REQ_TIMEOUT = EnvFloat(180.0)
+    # Decoded gRPC parts waiting for the encoder runtime, in MiB.
+    SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB = EnvInt(256)
     SGLANG_ENCODER_DISPATCH_MIN_ITEMS = EnvInt(2)
     SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU = EnvBool(False)
     SGLANG_ENCODER_MAX_BATCH_SIZE = EnvInt(8)
@@ -2257,7 +2259,6 @@ class Envs:
     # Fallback for --grpc-port. Encoder-only launches serve EncoderService
     # directly. Language serving requires SGLANG_RUST_SERVER.
     SGLANG_GRPC_PORT = EnvInt(None)
-    SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB = EnvInt(256)
 
     # ===================================================================
     # NUMA and CPU affinity

@@ -83,8 +83,11 @@ over gRPC or HTTP 409 from `/encode`.
 
 The encoder gRPC listener budgets 256 MiB for decoded parts waiting for the
 encoder runtime. Each part uses at least 1 MiB of the budget. Set
-`SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB` to change the budget. When a part exceeds
-the available capacity, `Encode` returns `RESOURCE_EXHAUSTED` before scheduling it.
+`SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB` to change the budget. `Encode` returns
+`RESOURCE_EXHAUSTED` when capacity is temporarily unavailable. When the budget
+is full, the listener rejects new calls before reading their bodies. A decoded
+part larger than the entire budget receives `INVALID_ARGUMENT`. Each gRPC
+connection permits up to 128 concurrent streams.
 
 ### Encoder transfer with Mooncake
 

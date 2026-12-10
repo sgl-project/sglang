@@ -201,6 +201,19 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         await asyncio.wait_for(self.finished.wait(), 3)
         self.assertEqual(len(self.calls), 1)
 
+    @staticmethod
+    async def _wait_for_port_to_close(port):
+        async with asyncio.timeout(3):
+            while True:
+                try:
+                    _, writer = await asyncio.open_connection("127.0.0.1", port)
+                except ConnectionRefusedError:
+                    return
+                writer.close()
+                with suppress(ConnectionResetError):
+                    await writer.wait_closed()
+                await asyncio.sleep(0.01)
+
     async def test_shutdown_preserves_the_accepted_rpc_reply(self):
         """An accepted part keeps its success reply while the listener drains."""
         call = self.rpc(self._image(), timeout=8)
@@ -209,18 +222,7 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         try:
             # The bound port must refuse TCP connections before the accepted
             # RPC finishes. A socket left in the backlog never does this.
-            async with asyncio.timeout(3):
-                while True:
-                    try:
-                        _, writer = await asyncio.open_connection(
-                            "127.0.0.1", self.port
-                        )
-                    except ConnectionRefusedError:
-                        break
-                    writer.close()
-                    with suppress(ConnectionResetError):
-                        await writer.wait_closed()
-                    await asyncio.sleep(0.01)
+            await self._wait_for_port_to_close(self.port)
             async with grpc.aio.insecure_channel(f"127.0.0.1:{self.port}") as channel:
                 rpc = self._rpc(channel)
                 with self.assertRaises(grpc.aio.AioRpcError) as rejected:
@@ -232,6 +234,46 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             await asyncio.wait_for(closing, 5)
         await call
         self.assertEqual([part["req_id"] for part in self.calls], ["r_local_part_0"])
+
+    async def test_shutdown_finishes_when_client_disconnects_during_drain(self):
+        loop = asyncio.get_running_loop()
+        received = asyncio.Event()
+        closed = loop.create_future()
+        pending_completions = []
+
+        def hold_parts(batch):
+            pending_completions.extend(completion for _, completion in batch)
+            if len(pending_completions) == 100:
+                loop.call_soon_threadsafe(received.set)
+
+        listener = self.listener_cls("127.0.0.1:0", hold_parts, 256)
+        port = listener.port
+
+        def close_listener():
+            try:
+                listener.close()
+            except Exception as error:
+                loop.call_soon_threadsafe(closed.set_exception, error)
+            else:
+                loop.call_soon_threadsafe(closed.set_result, None)
+
+        # The failure case is a native thread join that cannot be canceled.
+        # Keep the regression bounded even when that join never returns.
+        closer = threading.Thread(target=close_listener, daemon=True)
+        try:
+            async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+                rpc = self._rpc(channel)
+                calls = [rpc(self._image(rid=f"r{i}"), timeout=12) for i in range(100)]
+                await asyncio.wait_for(received.wait(), 3)
+                closer.start()
+                await self._wait_for_port_to_close(port)
+                self.assertFalse(closed.done())
+                self.assertTrue(all(not call.done() for call in calls))
+                # Closing the channel cancels all 100 streams during the drain.
+        finally:
+            if closer.ident is None:
+                closer.start()
+            await asyncio.wait_for(asyncio.shield(closed), 5)
 
     async def test_pending_python_submission_does_not_block_rust_reactor(self):
         """A blocked submission cannot delay validation on another connection."""
@@ -283,10 +325,13 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
 
         listener = self.listener_cls("127.0.0.1:0", submit, 66)
         try:
-            async with grpc.aio.insecure_channel(
-                f"127.0.0.1:{listener.port}"
-            ) as channel:
+            target = f"127.0.0.1:{listener.port}"
+            async with (
+                grpc.aio.insecure_channel(target) as channel,
+                grpc.aio.insecure_channel(target) as second,
+            ):
                 rpc = self._rpc(channel)
+                raw_rpc = second.unary_unary("/sglang.api.v1.EncoderService/Encode")
                 # The first part costs two MiB with its metadata. Sixty-four
                 # small parts fit behind it while Python submission is held.
                 first = rpc(
@@ -308,6 +353,13 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                     self.assertEqual(
                         overloaded.exception.code(), grpc.StatusCode.RESOURCE_EXHAUSTED
                     )
+                    # An invalid protobuf can only get this status if the
+                    # listener rejects its headers before decoding the body.
+                    with self.assertRaises(grpc.aio.AioRpcError) as shed:
+                        await raw_rpc(b"\xff", timeout=3)
+                    self.assertEqual(
+                        shed.exception.code(), grpc.StatusCode.RESOURCE_EXHAUSTED
+                    )
                 finally:
                     release_first.set()
                     results = await asyncio.gather(
@@ -320,6 +372,28 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 )
                 self.assertEqual(batch_sizes, [1, 64])
                 await rpc(self._image(rid="after-burst"), timeout=3)
+                with self.assertRaises(grpc.aio.AioRpcError) as malformed:
+                    await raw_rpc(b"\xff", timeout=3)
+                self.assertEqual(malformed.exception.code(), grpc.StatusCode.INTERNAL)
+        finally:
+            await asyncio.to_thread(listener.close)
+
+    async def test_part_larger_than_the_entire_budget_is_invalid(self):
+        submissions = []
+        listener = self.listener_cls("127.0.0.1:0", submissions.extend, 1)
+        try:
+            async with grpc.aio.insecure_channel(
+                f"127.0.0.1:{listener.port}"
+            ) as channel:
+                with self.assertRaises(grpc.aio.AioRpcError) as oversized:
+                    await self._rpc(channel)(
+                        self._image(("A" * (1024 * 1024),)), timeout=3
+                    )
+                self.assertEqual(
+                    oversized.exception.code(), grpc.StatusCode.INVALID_ARGUMENT
+                )
+                self.assertIn("1 MiB handoff budget", oversized.exception.details())
+            self.assertEqual(submissions, [])
         finally:
             await asyncio.to_thread(listener.close)
 

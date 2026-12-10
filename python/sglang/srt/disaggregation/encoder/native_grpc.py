@@ -55,7 +55,7 @@ async def serve_encoder_grpc(address, encode, listener_cls):
             task.add_done_callback(tasks.discard)
 
     submit = partial(loop.call_soon_threadsafe, schedule, context=copy_context())
-    pending_mib = envs.SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB.get()
+    pending_mib = envs.SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MB.get()
     listener = listener_cls(address, submit, pending_mib)
     try:
         yield listener.port
