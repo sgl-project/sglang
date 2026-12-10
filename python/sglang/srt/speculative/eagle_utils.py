@@ -946,7 +946,7 @@ def _tree_accept(
             temperatures=sampling_info.temperatures,
             need_top_k=sampling_info.facts.need_top_k,
             need_min_p=sampling_info.facts.need_min_p,
-            has_seed=sampling_info.sampling_seed is not None,
+            has_seed=sampling_info.sampling_seeds is not None,
             has_grammar=has_grammar,
             chain=chain,
             threshold_single=get_spec().speculative_accept_threshold_single,
