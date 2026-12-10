@@ -498,13 +498,19 @@ class TestPPDraftDSAOutput(CustomTestCase):
                 patch.object(model_config, "is_hip", return_value=hip),
             ):
                 tensor_dict = scheduler._pp_prepare_tensor_dict(result, batch)
-                scheduler._pp_send_dict_to_next_stage(tensor_dict, msg_type="output")
+                tensor_dict["caller_local_slots"] = seed
+                scheduler._pp_send_dict_to_next_stage(
+                    tensor_dict,
+                    msg_type="output",
+                    no_all_gather_keys=("caller_local_slots",),
+                )
                 self.assertEqual(len(sent), 1)
                 entry = sent.pop()
                 self.assertEqual(
                     entry["draft_dsa_topk_indices"].allow_all_gather, replicated
                 )
                 self.assertTrue(entry["draft_hidden_states"].allow_all_gather)
+                self.assertFalse(entry["caller_local_slots"].allow_all_gather)
 
 
 if __name__ == "__main__":

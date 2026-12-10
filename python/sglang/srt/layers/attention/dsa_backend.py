@@ -1553,7 +1553,10 @@ class DeepseekSparseAttnBackend(
         buffer = self.get_pp_dcp_topk_length(forward_mode)
         if buffer is not None:
             # CUDA graph replay reads the metadata buffer at its captured address.
-            buffer.copy_(lengths.narrow(0, 0, buffer.shape[0]))
+            rows = min(buffer.shape[0], lengths.shape[0])
+            buffer[:rows].copy_(lengths[:rows])
+            if rows < buffer.shape[0]:
+                buffer[rows:].zero_()
 
     def _dcp_topk_length_buffer(
         self, forward_mode: ForwardMode, seqlens_expanded: torch.Tensor
@@ -1561,6 +1564,9 @@ class DeepseekSparseAttnBackend(
         # The sharded indexer writes each query row's local top-k count here.
         if not self._uses_dcp_local_topk(forward_mode):
             return None
+        if forward_mode.is_idle():
+            # An eager idle indexer can return invalid slots without writing counts.
+            return seqlens_expanded.new_zeros(seqlens_expanded.shape[0])
         return seqlens_expanded.new_empty(seqlens_expanded.shape[0])
 
     def _build_topk_v2_plan(

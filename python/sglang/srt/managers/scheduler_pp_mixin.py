@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, AbstractSet, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Collection, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
@@ -1344,7 +1344,7 @@ class SchedulerPPMixin:
 
     def _pp_output_no_all_gather_keys(
         self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
-    ) -> Optional[AbstractSet[str]]:
+    ) -> Optional[set[str]]:
         # A sharded draft seed addresses KV slots owned by this DCP rank.
         if "draft_dsa_topk_indices" in tensor_dict and (
             dsa_shards_index_k()
@@ -1361,10 +1361,12 @@ class SchedulerPPMixin:
         async_send: bool = True,
         msg_type: str = "default",
         ready_event: Optional[torch.Event] = None,
-        no_all_gather_keys: Optional[AbstractSet[str]] = None,
+        no_all_gather_keys: Optional[Collection[str]] = None,
     ):
         if msg_type == "output":
-            no_all_gather_keys = self._pp_output_no_all_gather_keys(tensor_dict)
+            output_keys = self._pp_output_no_all_gather_keys(tensor_dict)
+            if output_keys:
+                no_all_gather_keys = output_keys.union(no_all_gather_keys or ())
         # Warn once if using default untyped messages
         if msg_type == "default":
             logger.warning_once(

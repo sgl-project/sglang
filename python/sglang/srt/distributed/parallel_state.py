@@ -37,7 +37,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import shared_memory
-from typing import AbstractSet, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple, Union
 from unittest.mock import patch
 
 import msgspec
@@ -161,7 +161,7 @@ class P2PWork:
 
 def _split_tensor_dict(
     tensor_dict: Dict[str, Union[torch.Tensor, Any]],
-    no_all_gather_keys: Optional[AbstractSet[str]] = None,
+    no_all_gather_keys: Optional[Collection[str]] = None,
 ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
     """Split the tensor dictionary into two parts:
     1. A list of (key, value) pairs. If the value is a tensor, it is replaced
@@ -1985,7 +1985,7 @@ class GroupCoordinator:
         dst: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
         async_send: bool = False,
-        no_all_gather_keys: Optional[AbstractSet[str]] = None,
+        no_all_gather_keys: Optional[Collection[str]] = None,
     ) -> Optional[List[P2PWork]]:
         """Send the input tensor dictionary.
 
@@ -2117,7 +2117,7 @@ class GroupCoordinator:
         recv_src: Optional[int] = None,
         send_all_gather_group: Optional["GroupCoordinator"] = None,
         recv_all_gather_group: Optional["GroupCoordinator"] = None,
-        no_all_gather_keys: Optional[AbstractSet[str]] = None,
+        no_all_gather_keys: Optional[Collection[str]] = None,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Send tensor dict to *send_dst* and simultaneously recv from *recv_src*.
 

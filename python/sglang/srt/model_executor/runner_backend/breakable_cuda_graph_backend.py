@@ -186,7 +186,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 # output buffer.
                 # The warmup ran the same forward, so its output gives the
                 # captured rows.
-                out_rows = self._output_rows(warmup_out, size)
+                out = warmup_out
+                out_rows = self._output_rows(out, size)
 
                 @eager_on_graph
                 def forward_into_buffer(output_buffer: Any) -> None:
@@ -198,7 +199,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 out_rows = self._output_rows(out, size)
                 self._copy_output_to_buffer(out, buffer, out_rows)
 
-        stored = self._slice_output(buffer, out_rows)
+        stored = self._slice_output(buffer, out, out_rows)
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = stored
         # CUDA graphs retain tensor addresses, not Python tensor lifetimes.
@@ -233,8 +234,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 {
                     key: t.new_empty((size, *t.shape[1:]))
                     for key, t in output.tensors.items()
-                },
-                output.no_all_gather_keys,
+                }
             )
         if isinstance(output, tuple):
             return tuple(self._alloc_full_buffer(o, size) for o in output)
@@ -242,18 +242,23 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return [self._alloc_full_buffer(o, size) for o in output]
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
-    def _slice_output(self, output: Any, num_tokens: int) -> Any:
-        if output is None:
+    def _slice_output(self, buffer: Any, output: Any, num_tokens: int) -> Any:
+        if buffer is None:
             return None
-        if torch.is_tensor(output):
-            return output[:num_tokens]
-        if isinstance(output, PPProxyTensors):
-            return output[:num_tokens]
-        if isinstance(output, tuple):
-            return tuple(self._slice_output(item, num_tokens) for item in output)
-        if isinstance(output, list):
-            return [self._slice_output(item, num_tokens) for item in output]
-        raise TypeError(f"Unsupported BCG output type: {type(output)}")
+        if torch.is_tensor(buffer):
+            return buffer[:num_tokens]
+        if isinstance(buffer, PPProxyTensors):
+            # Tensor storage is shared across captures, but the wire policy is not.
+            return PPProxyTensors(
+                {key: tensor[:num_tokens] for key, tensor in buffer.tensors.items()},
+                output.no_all_gather_keys,
+            )
+        if isinstance(buffer, (tuple, list)):
+            return type(buffer)(
+                self._slice_output(buf, item, num_tokens)
+                for buf, item in zip(buffer, output)
+            )
+        raise TypeError(f"Unsupported BCG output type: {type(buffer)}")
 
     def _copy_output_to_buffer(
         self, output: Any, output_buffer: Any, num_tokens: int
