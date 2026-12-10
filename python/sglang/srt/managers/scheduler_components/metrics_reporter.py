@@ -316,6 +316,7 @@ class SchedulerMetricsReporter:
                 self._mfu_log_write_bytes = 0.0
 
         self.fwd_occupancy = float("nan")
+        self._step_waiting_uncached_tokens: Optional[int] = None
         self._scheduler_time_accounting: Optional[_SchedulerTimeAccountingSnapshot] = (
             None
         )
@@ -1443,16 +1444,27 @@ class SchedulerMetricsReporter:
             self.fwd_occupancy = float("nan")
             self.stats.fwd_occupancy = float("nan")
 
+    def set_step_waiting_uncached_tokens(
+        self, num_waiting_uncached_tokens: Optional[int]
+    ) -> None:
+        """Stash a per-step LoadSnapshot token count so `_update_queue_stats()`
+        reuses it instead of walking the waiting queue a second time."""
+        self._step_waiting_uncached_tokens = num_waiting_uncached_tokens
+
     def _update_queue_stats(self, priority_enabled: bool) -> None:
         lists = self.scheduler.request_lists()
         self.stats.num_queue_reqs = QueueCount.from_reqs(
             lists[ListKind.WAITING], priority_enabled
         )
-        load_inquirer = getattr(self.scheduler, "load_inquirer", None)
-        if load_inquirer is not None:
-            self.stats.num_waiting_uncached_tokens = (
-                load_inquirer.get_num_waiting_uncached_tokens()
-            )
+        cached_tokens = getattr(self, "_step_waiting_uncached_tokens", None)
+        if cached_tokens is not None:
+            self.stats.num_waiting_uncached_tokens = cached_tokens
+        else:
+            load_inquirer = getattr(self.scheduler, "load_inquirer", None)
+            if load_inquirer is not None:
+                self.stats.num_waiting_uncached_tokens = (
+                    load_inquirer.get_num_waiting_uncached_tokens()
+                )
         self.stats.num_grammar_queue_reqs = len(lists[ListKind.GRAMMAR])
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.num_prefill_bootstrap_queue_reqs = QueueCount.from_reqs(
