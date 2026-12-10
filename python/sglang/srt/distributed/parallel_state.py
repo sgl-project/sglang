@@ -69,7 +69,6 @@ from sglang.srt.runtime_context import (
     set_global_dwdp_manager,
 )
 from sglang.srt.utils import (
-    get_bool_env_var,
     get_current_device_stream_fast,
     get_int_env_var,
     is_cpu,
@@ -84,6 +83,7 @@ from sglang.srt.utils import (
     is_shm_available,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.network import get_local_ip_auto
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
@@ -94,7 +94,7 @@ _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
 # Same definition the layer boundary uses to gate the fused AR+quant path.
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+_use_aiter = use_aiter()
 
 TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 
