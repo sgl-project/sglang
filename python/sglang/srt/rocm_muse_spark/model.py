@@ -1322,26 +1322,52 @@ class MuseSpark1xMoE(nn.Module):
                 self.expert_load.index_add_(
                     0, ids, torch.ones_like(ids, dtype=torch.int32)
                 )
+        use_compact_bf16_ar = (
+            not self.mxfp4_checkpoint
+            and not self.nvfp4_checkpoint
+            and self.top_k == 8
+            and _want_fused_moe()
+            and self.post_expert_norm is not None
+            and getattr(self.experts, "w13_weight", None) is not None
+            and self.experts.w13_weight.dtype == torch.bfloat16
+            and 8 <= rows <= 512
+            and self.experts.num_local_experts in (32, 64)
+            and self.expert_hidden_size == 4096
+            and self.intermediate_size == 4096
+        )
         if (
             sp is None
             and self._finalize_ar is not None
             and not use_a4w4
-            and self.uses_compact_a4(rows, target_verify)
+            and (self.uses_compact_a4(rows, target_verify) or use_compact_bf16_ar)
             and self._finalize_ar.applies(rows)
         ):
             norm_weight, gain, _ = _post_expert_norm_args(self.post_expert_norm)
-            output = finalize_allreduce.run_compact_a4_allreduce(
-                self._finalize_ar,
-                expert_input,
-                topk_scores,
-                topk_ids,
-                self.experts,
-                self.local_expert_start,
-                norm_weight,
-                self.post_expert_norm.eps,
-                gain,
-                quantized=quantized,
-            )
+            if use_compact_bf16_ar:
+                output = finalize_allreduce.run_compact_bf16_allreduce(
+                    self._finalize_ar,
+                    expert_input,
+                    topk_scores,
+                    topk_ids,
+                    self.experts,
+                    self.local_expert_start,
+                    norm_weight,
+                    self.post_expert_norm.eps,
+                    gain,
+                )
+            else:
+                output = finalize_allreduce.run_compact_a4_allreduce(
+                    self._finalize_ar,
+                    expert_input,
+                    topk_scores,
+                    topk_ids,
+                    self.experts,
+                    self.local_expert_start,
+                    norm_weight,
+                    self.post_expert_norm.eps,
+                    gain,
+                    quantized=quantized,
+                )
             if skip_post_expert_proj:
                 return output
             return self.unpool(output, prefill_fp8=prefill_fp8)
