@@ -1743,5 +1743,68 @@ class TestEmbeddingReqInputRid(CustomTestCase):
                     req.normalize_batch_and_arguments()
 
 
+class TestGenerateReqInputSharedPrefix(CustomTestCase):
+    def test_batch_prepends_shared_prefix_per_item(self):
+        adapter = TypeAdapter(GenerateReqInput)
+        req = adapter.validate_python(
+            {
+                "shared_prefix_input_ids": [10, 20, 30],
+                "input_ids": [[1, 2], [3], []],
+                "bidir_prefix_len": 3,
+                "sampling_params": {"max_new_tokens": 1},
+            }
+        )
+        req.normalize_batch_and_arguments()
+        self.assertFalse(req.is_single)
+        self.assertEqual(req.batch_size, 3)
+        self.assertEqual(req[0].input_ids, [10, 20, 30, 1, 2])
+        self.assertEqual(req[1].input_ids, [10, 20, 30, 3])
+        self.assertEqual(req[2].input_ids, [10, 20, 30])
+        self.assertEqual(req[0].bidir_prefix_len, 3)
+        self.assertIsNone(req[0].shared_prefix_input_ids)
+
+    def test_batch_parallel_sampling_preserves_shared_prefix(self):
+        req = GenerateReqInput(
+            shared_prefix_input_ids=[10, 20],
+            input_ids=[[1], [2]],
+            sampling_params={"n": 2, "max_new_tokens": 1},
+        )
+        req.normalize_batch_and_arguments()
+        self.assertEqual(
+            [req[i].input_ids for i in range(4)],
+            [[10, 20, 1], [10, 20, 2], [10, 20, 1], [10, 20, 2]],
+        )
+
+    def test_single_request_prepends_shared_prefix(self):
+        req = GenerateReqInput(shared_prefix_input_ids=[7, 8], input_ids=[9])
+        req.normalize_batch_and_arguments()
+        self.assertTrue(req.is_single)
+        self.assertEqual(req.input_ids, [7, 8, 9])
+        self.assertIsNone(req.shared_prefix_input_ids)
+
+        req_empty_suffix = GenerateReqInput(
+            shared_prefix_input_ids=[7, 8], input_ids=[]
+        )
+        req_empty_suffix.normalize_batch_and_arguments()
+        self.assertEqual(req_empty_suffix.input_ids, [7, 8])
+
+    def test_invalid_shared_prefix_combinations_rejected(self):
+        for kwargs in (
+            {"shared_prefix_input_ids": [1, 2], "text": "hello"},
+            {"shared_prefix_input_ids": [1, 2], "input_embeds": [[0.1, 0.2]]},
+            {"shared_prefix_input_ids": [1, 2], "text": "hi", "input_ids": [3]},
+        ):
+            with self.subTest(kwargs=kwargs):
+                req = GenerateReqInput(**kwargs)
+                with self.assertRaisesRegex(ValueError, "shared_prefix_input_ids"):
+                    req.normalize_batch_and_arguments()
+
+        adapter = TypeAdapter(GenerateReqInput)
+        with self.assertRaises(ValidationError):
+            adapter.validate_python(
+                {"shared_prefix_input_ids": ["bad"], "input_ids": [[1]]}
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

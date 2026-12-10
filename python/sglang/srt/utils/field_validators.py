@@ -55,6 +55,13 @@ def validate_list_i64_1d(v: Any) -> list[int]:
     return v
 
 
+def validate_optional_list_i64_1d(v: Any) -> list[int] | None:
+    """Validates type: list[int] | None"""
+    if v is None:
+        return v
+    return validate_list_i64_1d(v)
+
+
 def validate_optional_list_i64_1d_2d(
     v: Any,
 ) -> list[int] | list[list[int]] | None:
