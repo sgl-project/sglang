@@ -83,10 +83,18 @@ def create_offloader():
     return NoopOffloader()
 
 
-def _get_offloaded_device_state(module: torch.nn.Module, device: torch.device):
+def _unmapped_state_items(items):
+    return (
+        (name, value)
+        for name, value in items
+        if not getattr(value, "_sglang_host_mapped", False)
+    )
+
+
+def _get_offloaded_device_state(items, device: torch.device):
     transferred = {}
     device_state = {}
-    for name, value in module.state_dict(keep_vars=True).items():
+    for name, value in items:
         key = id(value)
         if key not in transferred:
             transferred[key] = value.detach().to(device, non_blocking=True)
@@ -147,15 +155,20 @@ class OffloaderV1(BaseOffloader):
         return [self.maybe_offload_to_cpu(module) for module in all_modules_generator]
 
     def maybe_offload_to_cpu(self, module: torch.nn.Module) -> torch.nn.Module:
-        if (params := next(module.parameters(), None)) is None:
+        if self._cpu_offload_bytes >= self._cpu_offload_max_bytes:
             return module
 
-        device = params.device
+        parameters = [
+            p
+            for p in module.parameters()
+            if not getattr(p, "_sglang_host_mapped", False)
+        ]
+        if not parameters:
+            return module
+
+        device = parameters[0].device
 
         if device == torch.device("cpu"):
-            return module
-
-        if self._cpu_offload_bytes >= self._cpu_offload_max_bytes:
             return module
 
         pin_memory = is_pin_memory_available()
@@ -163,7 +176,7 @@ class OffloaderV1(BaseOffloader):
         # use pin_memory if possible, which helps cudagraph capture speed
         offloaded_parameters = False
         resident_parameter_ids = _get_resident_parameter_ids(module)
-        for p in module.parameters():
+        for p in parameters:
             if id(p) in resident_parameter_ids:
                 continue
             if self._cpu_offload_bytes >= self._cpu_offload_max_bytes:
@@ -187,10 +200,19 @@ class OffloaderV1(BaseOffloader):
 
         if offloaded_parameters:
             original_forward = module.forward
+            select_items = (
+                _unmapped_state_items
+                if any(
+                    getattr(value, "_sglang_host_mapped", False)
+                    for value in module.state_dict(keep_vars=True).values()
+                )
+                else iter
+            )
 
             def forward(*args, **kwargs):
                 module.forward = original_forward
-                device_state = _get_offloaded_device_state(module, device)
+                items = module.state_dict(keep_vars=True).items()
+                device_state = _get_offloaded_device_state(select_items(items), device)
                 output = functional_call(module, device_state, args=args, kwargs=kwargs)
                 module.forward = forward
                 return output
