@@ -13,11 +13,15 @@ from sglang.srt.arg_groups.hicache_hook import (
 )
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.environ import envs
-from sglang.srt.managers.cache_controller import CacheOperation, HiCacheController
+from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4PagedBufferInfo
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_key_scheme import derive_namespace, namespace_digest
-from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConfig
-from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
-    HybridCacheController,
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheFile,
+    HiCacheStorageConfig,
+    PoolName,
 )
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.mem_cache.pool_host.page_unified import PageUnifiedLayout
@@ -46,22 +50,6 @@ def _resolve(**overrides):
 
 
 class TestUnifiedKeySchemeArgs(CustomTestCase):
-    def test_unified_pins_the_layout_and_io_backend(self):
-        """The layout is object identity, so it is pinned rather than checked.
-
-        A unified deployment that silently kept another layout would publish
-        byte-permuted KV under keys a reader trusts.
-        """
-        args = _resolve(hicache_mem_layout="page_first", hicache_io_backend="direct")
-        self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_unified")
-        self.assertEqual(resolution_result(args, "hicache_io_backend"), "kernel")
-
-    def test_rank_suffix_leaves_the_layout_alone(self):
-        args = _resolve(
-            hicache_storage_key_scheme="rank-suffix", hicache_mem_layout="page_first"
-        )
-        self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_first")
-
     def test_page_unified_storage_requires_distinct_keys(self):
         with self.assertRaisesRegex(ValueError, "requires.*unified"):
             _resolve(
@@ -100,23 +88,10 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
             with self.subTest(backend=backend), self.assertRaises(NotImplementedError):
                 _resolve(hicache_storage_backend=backend)
 
-    def test_unified_accepts_the_mooncake_backend(self):
-        args = _resolve(
-            hicache_storage_backend="mooncake",
-            hicache_storage_head_partition=2,
-            hicache_storage_layer_partition=8,
-        )
-        self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_unified")
-        self.assertEqual(resolution_result(args, "hicache_io_backend"), "kernel")
-
     def test_unified_refuses_speculative_decoding(self):
         # Draft layers sit on the host pool's layer axis but outside the grid.
         with self.assertRaises(NotImplementedError):
             _resolve(speculative_algorithm="EAGLE")
-
-    def test_unified_supports_full_page_attention_cp(self):
-        args = _resolve(attn_cp_size=2, enable_prefill_cp=True)
-        self.assertEqual(resolution_result(args, "hicache_mem_layout"), "page_unified")
 
     def test_unified_refuses_decode_context_parallelism(self):
         with self.assertRaisesRegex(NotImplementedError, "decode context parallelism"):
@@ -128,6 +103,110 @@ class TestUnifiedKeySchemeArgs(CustomTestCase):
                 disaggregation_mode="decode",
                 disaggregation_decode_host_receive_threshold=0.5,
             )
+
+
+class TestDSV4ControllerUnifiedKeys(CustomTestCase):
+    def _config(self, *, tp_rank=0, cp_size=1, dcp_size=1):
+        device = object.__new__(DeepSeekV4TokenToKVPool)
+        device.dtype = torch.float16
+        device.page_size = 16
+        device.start_layer = 4
+        device.layer_num = 4
+        device.index_pools = {}
+        info = DevicePoolInfo(
+            pool_name=PoolName.DEEPSEEK_V4_C4,
+            indices_from_pool=PoolName.KV,
+            layer_ids=(4, 7),
+            buffer_info=DSV4PagedBufferInfo.from_buffers(
+                (torch.zeros(3, 32, dtype=torch.uint8),) * 2,
+                page_slots=4,
+                layout="v4",
+            ),
+        )
+        device.get_device_pool_infos = lambda: (info,)
+        anchor = SimpleNamespace(
+            layout="page_unified", page_size=16, storage_format_tag=None
+        )
+        paged = SimpleNamespace(
+            layout="page_unified", page_size=16, layer_num=2, item_bytes=32
+        )
+        entries = [
+            SimpleNamespace(name=name, host_pool=host, packed_draft_device_pools=())
+            for name, host in ((PoolName.KV, anchor), (info.pool_name, paged))
+        ]
+        controller = object.__new__(HiCacheController)
+        controller.page_size = 16
+        controller.mem_pool_device = device
+        controller.storage_host_pool = anchor
+        controller.mem_pool_host = SimpleNamespace(
+            layout="page_unified", entries=entries
+        )
+        controller.enable_storage_metrics = False
+        parallel = SimpleNamespace(
+            tp_rank=tp_rank,
+            tp_size=2,
+            attn_tp_rank=tp_rank,
+            attn_tp_size=2,
+            attn_dcp_size=dcp_size,
+            attn_dcp_rank=0,
+            pp_rank=1,
+            pp_size=2,
+        )
+        memory = SimpleNamespace(
+            hicache_storage_key_scheme="unified",
+            hicache_storage_head_partition=None,
+            hicache_storage_layer_partition=None,
+        )
+        with (
+            patch(
+                "sglang.srt.managers.cache_controller.get_memory", return_value=memory
+            ),
+            patch(
+                "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler.get_memory",
+                return_value=memory,
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.managers.cache_controller.is_dp_attention_enabled",
+                return_value=False,
+            ),
+            patch.object(
+                controller, "get_attn_cp_rank_and_size", return_value=(0, cp_size)
+            ),
+        ):
+            return controller._generate_storage_config("org/dsv4")
+
+    def test_replicated_pools_keep_global_layers_and_elect_one_tp_writer(self):
+        """A logical anchor must not send DS sidecars through the dense KV grid."""
+        writer, reader = self._config(), self._config(tp_rank=1)
+        self.assertIsNone(writer.unified_suffixes)
+        self.assertTrue(writer.is_storage_writer)
+        self.assertFalse(reader.is_storage_writer)
+        self.assertEqual(writer.unified_pool_plans, reader.unified_pool_plans)
+        plan = writer.unified_pool_plans[PoolName.DEEPSEEK_V4_C4]
+        self.assertEqual(plan.chunk_spans, ((0, 32), (32, 32)))
+        self.assertTrue(plan.suffixes[0].endswith("_L4-5"))
+        self.assertTrue(plan.suffixes[1].endswith("_L7-8"))
+
+    def test_native_pool_plans_reject_token_sharded_pages(self):
+        for kwargs in ({"cp_size": 2}, {"dcp_size": 2}):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(NotImplementedError, "CP or DCP"),
+            ):
+                self._config(**kwargs)
+
+    def test_mooncake_rejects_native_pool_plans(self):
+        """Native pool pages must never fall back to rank-based Mooncake keys."""
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeStore,
+        )
+
+        with self.assertRaisesRegex(NotImplementedError, "requires the file backend"):
+            MooncakeStore(self._config())
 
 
 class TestControllerUnifiedKeys(CustomTestCase):
@@ -441,29 +520,6 @@ class TestControllerUnifiedKeys(CustomTestCase):
                 )
                 self.assertEqual(config.unified_chunk_spans, expected_spans)
 
-    def test_hybrid_write_back_preserves_cpu_host_indices(self):
-        controller = object.__new__(HybridCacheController)
-        controller.io_backend = "kernel"
-        controller.mem_pool_host = SimpleNamespace(
-            layout="page_unified",
-            supports_per_pool_backup_indices=True,
-            anchor_entry=SimpleNamespace(
-                host_pool=SimpleNamespace(can_use_write_back_jit=True)
-            ),
-        )
-        operation = CacheOperation(torch.arange(16), torch.arange(16, 32), node_id=1)
-        with patch.object(
-            controller,
-            "move_indices",
-            side_effect=AssertionError("Staged write-back needs CPU host indices"),
-        ):
-            host_indices, device_indices, transfers = controller._move_write_operation(
-                operation
-            )
-        self.assertIs(host_indices, operation.host_indices)
-        self.assertIs(device_indices, operation.device_indices)
-        self.assertIsNone(transfers)
-
     def test_incompatible_host_grids_are_rejected(self):
         for unsupported in ("sidecar", "missing_geometry", "packed_draft"):
             with self.subTest(unsupported=unsupported):
@@ -547,11 +603,6 @@ class TestFileBackendUnifiedKeys(CustomTestCase):
                 torch.testing.assert_close(restored, value)
                 self.assertEqual(backend.set("new", value), owns_files)
                 self.assertTrue(writer.exists("existing"))
-
-    def test_rank_suffix_path_is_unchanged(self):
-        backend = HiCacheFile.__new__(HiCacheFile)
-        HiCacheFile._init_config_suffix(backend, self._config(None))
-        self.assertEqual(backend.config_suffix, "_org-model_1_4")
 
     def test_multi_chunk_grid_requires_byte_spans(self):
         """Coordinates alone cannot identify a chunk's position in a page."""

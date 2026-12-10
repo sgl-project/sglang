@@ -1,20 +1,25 @@
 ---
 title: Ideogram 4
-description: "Deploy Ideogram 4 with SGLang Diffusion for high-aesthetic text-to-image generation."
+description: "Serve Ideogram 4 text-to-image models and Ideogram 4.6 dev for generation and multi-image editing with SGLang Diffusion."
 metatags:
-    description: "Deploy Ideogram 4 with SGLang Diffusion for high-aesthetic text-to-image generation."
+    description: "Serve Ideogram 4 text-to-image models and Ideogram 4.6 dev for generation and multi-image editing with SGLang Diffusion."
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
 
-<DiffusionModelTags tags={["image", "text-to-image", "typography", "8/20-step distilled", "NF4 / FP8 / NVFP4"]} />
+<DiffusionModelTags tags={["image", "text-to-image", "multi-image editing (4.6)", "typography", "8/12/20-step distilled", "NF4 / FP8 / NVFP4"]} />
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Ideogram/ideogram4.jsx';
 
 ## 1. Quick start
 
-Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation) for your GPU platform.
+Set up your GPU environment using the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installation), then install the diffusion package from the branch for [PR #56757](https://github.com/sgl-project/sglang/pull/56757).
+
+```bash
+uv pip install --prerelease=allow 'sglang[diffusion] @ git+https://github.com/mickqian/sglang.git@codex/diffusion-generation-editing#subdirectory=python'
+```
 
 Set `HF_TOKEN` with access to the gated Ideogram repositories. Install `bitsandbytes>=0.46.1` and `accelerate>=1.1.0` for NF4 and the shared NF4 text encoder.
 
@@ -49,6 +54,139 @@ Choose NF4 when memory is the primary constraint, FP8/NVFP4 for supported accele
 
 The fal repositories contain only the transformer component. When either model ID is passed directly to `--model-path`, SGLang loads the text encoder, tokenizer, VAE, and scheduler from the `ideogram-ai/ideogram-4-nf4-diffusers` revision referenced by fal's model cards, then runs the distilled transformer without the unconditional branch.
 
+### Single H200 latency
+
+At 1024×1024 and batch size 1, the official FP8 checkpoint completed the default 20-step request in 5.89 seconds. NF4 took 6.53 seconds and saved 48.7 GiB of peak reserved GPU memory.
+
+| Checkpoint | Turbo · 12 steps | Default · 20 steps | Quality · 48 steps | Peak reserved GPU memory |
+| --- | ---: | ---: | ---: | ---: |
+| FP8 | 3.55 s | 5.89 s | 13.98 s | 69.6 GiB |
+| NF4 | 3.96 s | 6.53 s | 15.54 s | 20.9 GiB |
+
+Each latency is the median of three sequential requests after one warmup per preset. The local HTTP client alternated two structured captions with seed 42 and decoded the returned PNG from Base64. The server used eager execution with the DiTs resident, automatic placement for the remaining components, and the default FP8 dequantization cache. About 81 GiB was free before each server started. Memory is the image worker's PyTorch peak reserved memory across the three presets.
+
+For FP8 on a memory-constrained H200, setting `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` reduced the peak to 26.4 GiB and increased the default 20-step median to 7.58 seconds. The seeded bookstore output matched the cached FP8 output pixel for pixel.
+
+### Single RTX 5090 latency
+
+On a 32 GB RTX 5090, the 1024×1024 default 20-step preset gave the following warm HTTP medians under the same timing protocol. Both recipes used PyTorch SDPA.
+
+| Checkpoint | Latency | Peak reserved GPU memory | Component placement |
+| --- | ---: | ---: | --- |
+| NF4 | 17.55 s | 22.9 GiB | All components resident |
+| FP8 | 18.63 s | 30.0 GiB | DiTs resident, text encoder and VAE offloaded, FP8 dequantization cache disabled |
+
+FP8 with all components resident ran out of memory on a subsequent request. Select **RTX 5090** in the deployment picker to use the measured placement.
+
+### Ideogram 4.6 dev
+
+Use any of the following checkpoints for generation or editing. Each includes a conditional DiT, Qwen3-VL encoder, tokenizer, VAE and the 12-step sampler. The precision in the table applies to the DiT and encoder. The VAE and optional Magic Prompt adapter are shared across variants.
+
+| Model ID | Weight format |
+| --- | --- |
+| `ideogram-ai/Ideogram-4.6-dev` | BF16 |
+| `ideogram-ai/Ideogram-4.6-dev-fp8` | Row-scaled, weight-only FP8 |
+| `ideogram-ai/Ideogram-4.6-dev-nf4` | bitsandbytes NF4 with mixed-precision layers |
+
+For a single H200, start the image server with the model ID you want to serve.
+
+```bash
+export MODEL_ID=ideogram-ai/Ideogram-4.6-dev
+sglang serve --model-path "$MODEL_ID" --num-gpus 1 --dit-cpu-offload false --port 30010
+```
+
+Use the command picker's generation request, or use an ordered set of source images with the edit endpoint. Omitting `size` preserves the first image's dimensions. Pass `-F 'size=1024x1024'` to set an explicit canvas.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:30010/v1/images/edits \
+  -F "model=$MODEL_ID" -F 'prompt=Use the colors in the second image to repaint the cup in the first.' \
+  -F 'image=@cup.png' -F 'image=@palette.png' -F 'output_format=png' \
+  -F 'response_format=b64_json' | jq -r '.data[0].b64_json' | base64 -d > edited.png
+```
+
+#### Single RTX 5090 recipes and latency
+
+All three Ideogram 4.6 dev checkpoints fit on a single 32 GB RTX 5090 for both text-to-image generation and ordered multi-image editing. Select **RTX 5090** and a **4.6 dev** checkpoint in the deployment picker above, or launch one of the verified lossless commands below:
+
+- **BF16** (fastest lossless recipe; keeps the 18.56 GB DiT and VAE on GPU while streaming the Qwen3-VL text encoder layerwise from ~14.1 GB of host RAM, including 12.9 GB pinned):
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --component-residency dit=resident text_encoder=layerwise-offload vae=resident \
+  --port 30010
+```
+
+- **NF4** (lowest VRAM, all components GPU-resident, zero host offloading; requires `bitsandbytes>=0.46.1` and `accelerate>=1.1.0`):
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev-nf4 \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --component-residency all=resident \
+  --port 30010
+```
+
+- **FP8** (all components GPU-resident with the FP8 dequantization cache disabled so the text encoder does not promote its weights into BF16 and exhaust headroom):
+
+```bash
+HF_TOKEN=$HF_TOKEN SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0 sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev-fp8 \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --component-residency all=resident \
+  --port 30010
+```
+
+At 1024×1024, batch size 1, and the default 12-step `V4_6_TURBO_12` preset on a single 32 GB RTX 5090, warm HTTP medians were:
+
+| Checkpoint | 1024×1024 T2I | 1024×1024 2-image edit | Peak reserved GPU memory | Peak allocated GPU memory | Component placement and settings |
+| --- | ---: | ---: | ---: | ---: | --- |
+| BF16 | 5.26 s | 7.21 s | 23.07 GiB | 20.03 GiB | `dit=resident text_encoder=layerwise-offload vae=resident` |
+| NF4 | 5.42 s | 7.46 s | 15.32 GiB | 12.93 GiB | `all=resident` |
+| FP8 | 5.68 s | 7.64 s | 20.69 GiB | 19.00 GiB | `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` |
+| FP8 (approximate W8A8) | 3.12 s | 4.59 s | 21.50 GiB | 19.00 GiB | `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`, `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` |
+
+Each latency is the median of three sequential HTTP requests after one warmup per mode, using distinct prompts on every request (no conditioning-cache hits), seed 42, and Base64 PNG decoding. The 2-image edit benchmark passed a 1024×1024 primary image and a 512×512 color-palette reference with default snapback enabled. All runs used eager execution and the default SM120 `torch_sdpa` attention backend (PyTorch 2.14.1+cu130, Transformers 5.19.0, bitsandbytes 0.50.2).
+
+- **Attention and graph modes**: explicit `fa` and `flashinfer_fa2` matched `torch_sdpa` in steady-state BF16 latency (5.24 s T2I / 7.19 s edit) while adding 4–20 s of cold JIT startup; Breakable CUDA Graph was slower on 1024×1024 T2I (6.32 s) and used more reserved VRAM (24.29 GiB).
+- **Placement tradeoffs**: BF16 with `dit=component-offload text_encoder=component-offload` ran slower on T2I (7.10 s) and hit CUDA OOM during 2-image edits (30.14 GiB reserved). With `dit=resident text_encoder=layerwise-offload vae=resident`, BF16 also cleared 1536×1024 (8.26 s) and 1024×1536 (8.46 s) across 10 consecutive requests at 25.70 GiB peak reserved. Omitting `--component-residency` under `--performance-mode auto` runs all three checkpoints end to end (NF4: 5.39 s T2I / 7.42 s edit at 15.32 GiB; FP8 with `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`: 6.07 s T2I / 8.05 s edit at 13.84 GiB reserved, a lower-VRAM option; BF16: 6.06 s T2I / 7.94 s edit at 22.75 GiB).
+- **FP8 cache and approximate W8A8**: disabling `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE` matched cached FP8 pixel for pixel while cutting peak reserved VRAM from 30.02 GiB to 20.69 GiB. Adding `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` is an opt-in approximate path that quantizes activations to FP8 (T2I SSIM 0.9395, RGB MAE 9.35/255 against weight-only FP8 at seed 42) to cut latency to 3.12 s T2I / 4.59 s edit.
+
+#### Optional Magic Prompt
+
+The image server accepts plain text and prewritten structured captions. To have it rewrite natural-language requests, serve Qwen3-VL-8B-Instruct with the trained Magic Prompt adapter on an OpenAI-compatible endpoint. The adapter covers the vision tower as well as the language model. The generator repositories contain the adapter and LM head. The standalone prompt-enhancer repository packages the captioning stage for modular workflows. See the [official server setup](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/main/docs/prompting.md#faster-magic-prompt-on-a-separate-server).
+
+You can also serve both models with SGLang. Download the BF16 generator once, then export the language and vision LoRA weights into a BF16 Qwen3-VL checkpoint. Allow about 17 GB of disk space for the export. This step requires `peft` and `accelerate`.
+
+```bash
+BF16_DIR=$(hf download ideogram-ai/Ideogram-4.6-dev --include 'text_encoder/*' 'magic_prompt_lora/*')
+python -m sglang.multimodal_gen.tools.prepare_ideogram46_prompt_enhancer \
+  --model-dir "$BF16_DIR" --output-dir ./ideogram46-magic-prompt
+sglang serve --model-path ./ideogram46-magic-prompt \
+  --served-model-name magic-prompt-llm --context-length 8192 \
+  --mem-fraction-static 0.23 --host 127.0.0.1 --port 8000
+```
+
+The memory fraction above was tested with both servers on one H200. On a 32 GB RTX 5090, run the BF16 Magic Prompt server (~17 GB weights) on a separate GPU or host instead of co-locating it with the image server. The exported enhancer can caption for any of the three image checkpoints.
+
+Save the following as `enhancer.json`, adapt the endpoint address, and add `--prompt-enhancer-config enhancer.json` to the image server command.
+
+```json
+{
+  "protocol": "ideogram46-magic-prompt",
+  "protocol_source": "ideogram-ai/Ideogram-4.6-dev",
+  "base_url": "http://127.0.0.1:8000/v1",
+  "model": "magic-prompt-llm",
+  "timeout": 240
+}
+```
+
+Set `"enhance_prompt": true` in a generation request or add `-F 'enhance_prompt=true'` to an edit. Generation expands a brief into a structured caption in two calls. Editing sends the instruction and reference images together in one call. The image response includes the caption in `revised_prompt`.
+
 ## 3. Serve the model
 
 NF4:
@@ -61,12 +199,6 @@ HF_TOKEN=$HF_TOKEN sglang serve \
   --port 30010
 ```
 
-Intel Xeon CPU deployment is supported for the fal checkpoints with `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu`; omit GPU-only flags.
-
-```bash Command
-SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu HF_TOKEN=$HF_TOKEN sglang serve --model-path ideogram-ai/ideogram-4-nf4 --port 30010
-```
-
 FP8:
 
 ```bash Command
@@ -75,12 +207,6 @@ HF_TOKEN=$HF_TOKEN sglang serve \
   --num-gpus 1 \
   --performance-mode auto \
   --port 30010
-```
-
-Intel Xeon CPU deployment is supported for the fal checkpoints with `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu`; omit GPU-only flags.
-
-```bash Command
-SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu HF_TOKEN=$HF_TOKEN sglang serve --model-path ideogram-ai/ideogram-4-fp8 --port 30010
 ```
 
 Comfy-Org NVFP4:
@@ -105,12 +231,6 @@ HF_TOKEN=$HF_TOKEN sglang serve \
   --port 30010
 ```
 
-Intel Xeon CPU deployment is supported for the fal checkpoints with `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu`; omit GPU-only flags.
-
-```bash Command
-SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu HF_TOKEN=$HF_TOKEN sglang serve --model-path fal/ideogram-v4-fast --port 30010
-```
-
 fal Instant:
 
 ```bash Command
@@ -119,12 +239,6 @@ HF_TOKEN=$HF_TOKEN sglang serve \
   --num-gpus 1 \
   --performance-mode auto \
   --port 30010
-```
-
-Intel Xeon CPU deployment is supported for the fal checkpoints with `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu`; omit GPU-only flags.
-
-```bash Command
-SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu HF_TOKEN=$HF_TOKEN sglang serve --model-path fal/ideogram-v4-instant --port 30010
 ```
 
 ### Tensor and sequence parallelism
@@ -174,17 +288,33 @@ The released Fast weights are stored in a floating-point pre-pack form and can b
 
 ```python Example
 import base64
+import json
+
 from openai import OpenAI
 
 client = OpenAI(api_key="EMPTY", base_url="http://localhost:30010/v1")
 
 response = client.images.generate(
     model="ideogram-ai/ideogram-4-nf4",
-    prompt="A cinematic poster of a quiet bookstore at dusk with elegant hand-lettered signage",
+    prompt=json.dumps({
+        "high_level_description": "A quiet bookstore at dusk with a hand-lettered OPEN sign.",
+        "compositional_deconstruction": {
+            "background": "A blue storefront lit by warm light from the window.",
+            "elements": [
+                {
+                    "type": "text",
+                    "bbox": [350, 400, 650, 600],
+                    "text": "OPEN",
+                    "desc": "Cream lettering centered on the glass door.",
+                    "color_palette": ["#FFF0CB"],
+                }
+            ],
+        },
+    }),
     size="1024x1024",
     n=1,
     response_format="b64_json",
-    extra_body={"preset": "V4_QUALITY_48", "seed": 0},
+    extra_body={"preset": "V4_QUALITY_48", "seed": 0, "output_format": "png"},
 )
 
 image_bytes = base64.b64decode(response.data[0].b64_json)
@@ -208,8 +338,10 @@ prompt = json.dumps(
             "elements": [
                 {
                     "type": "text",
+                    "bbox": [100, 350, 900, 650],
                     "text": "INSTANT BY FAL",
                     "desc": "Large uppercase geometric sans-serif lettering, precisely centered.",
+                    "color_palette": ["#161616", "#F46821"],
                 }
             ],
         },
