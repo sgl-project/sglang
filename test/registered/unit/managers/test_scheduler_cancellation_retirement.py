@@ -33,7 +33,12 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
 )
 from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.managers.req_types import FINISH_ABORT  # noqa: E402
-from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all  # noqa: E402
+from sglang.srt.managers.schedule_batch import (  # noqa: E402
+    ScheduleBatch,
+    decode_retraction_order,
+    retract_all,
+    retract_decode,
+)
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
     move,
@@ -330,7 +335,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         scheduler.running_batch = second
         self._cancel(scheduler, req)
 
-        scheduler.request_retirer.retract(req, offload_kv=False)
+        scheduler.request_retirer.retract(req, evict_for_req_count=0, offload_kv=False)
         scheduler.request_retirer.abort_retracted(req, reason=req.to_finish)
         self.assertFalse(req.finished())
         self.assertFalse(req.kv.holds_kv)
@@ -387,7 +392,9 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         pressure = scheduler.token_to_kv_pool_allocator.alloc(24)
         self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
         with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
-            retracted, _, to_abort = batch.retract_decode(scheduler.request_retirer)
+            retracted, _, to_abort = retract_decode(
+                batch=batch, request_retirer=scheduler.request_retirer
+            )
         for aborted in to_abort:
             scheduler.request_retirer.abort_retracted(aborted, reason=aborted.to_finish)
         for resumed in retracted:
@@ -434,12 +441,14 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         move([req, survivor], scheduler.running_reqs)
         self._cancel(scheduler, req)
 
-        self.assertEqual(batch._get_decode_retraction_order(batch.reqs)[-1], 0)
+        self.assertEqual(decode_retraction_order(batch.reqs)[-1], 0)
         pressure = scheduler.token_to_kv_pool_allocator.alloc(24)
         self.addCleanup(scheduler.token_to_kv_pool_allocator.free, pressure)
 
         with patch.object(batch, "check_decode_mem", side_effect=[False] + [True] * 20):
-            retracted, _, to_abort = batch.retract_decode(scheduler.request_retirer)
+            retracted, _, to_abort = retract_decode(
+                batch=batch, request_retirer=scheduler.request_retirer
+            )
         for aborted in to_abort:
             scheduler.request_retirer.abort_retracted(aborted, reason=aborted.to_finish)
         for resumed in retracted:
@@ -1004,9 +1013,7 @@ class TestSchedulerCancellationRetirement(CustomTestCase):
         # retract_all must not overwrite the pending reason with the unresumable 503.
         to_abort = retract_all(
             reqs=[req, survivor],
-            tree_cache=scheduler.tree_cache,
             request_retirer=scheduler.request_retirer,
-            offload_kv=False,
         )
         self.assertIn(req, to_abort)
         self.assertEqual(req.to_finish.message, timeout_message)
