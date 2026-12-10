@@ -36,7 +36,15 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv.decl import window_sub_pool_name
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    KVLifetime,
+    StateLifetime,
+    WindowLifetime,
+    shared_lifetime,
+    sub_pool_name,
+    window_sub_pool_name,
+)
 from sglang.srt.mem_cache.layout.token_major import DensePart, align_part_offset
 
 LAYER_FULL = "full"
@@ -209,7 +217,7 @@ class DraftStateRegion(msgspec.Struct, frozen=True, kw_only=True):
         """Draft state bytes per slot, before the host entry's alignment."""
         return self.entry_layout().entry_bytes
 
-    def entry_layout(self):
+    def entry_layout(self, address_granule: int = 1):
         from sglang.srt.mem_cache.kv.decl import TensorPartDecl
         from sglang.srt.mem_cache.kv.layout.state import state_entry_layout
 
@@ -231,7 +239,8 @@ class DraftStateRegion(msgspec.Struct, frozen=True, kw_only=True):
                     dtype=self.state.temporal_dtype,
                     layer_ids=layers,
                 ),
-            )
+            ),
+            address_granule=address_granule,
         )
 
 
@@ -266,13 +275,32 @@ class DraftKVProfile(msgspec.Struct, frozen=True, kw_only=True):
 
 class PlacementContext(msgspec.Struct, frozen=True, kw_only=True):
     """Target-side facts a host kind consults when placing a layer set: the
-    sub-pools the host builds and the windows its layers declare. No attention
-    backend is among them: a fused draft's layers are parts of the host
-    sub-pools, read through the same views and id spaces as the target's."""
+    lifetimes the target's layers declare, which name the sub-pools the plan
+    builds. No attention backend is among them: a fused draft's layers are
+    parts of the host sub-pools, read through the same views and id spaces as
+    the target's."""
 
-    host_names: Tuple[str, ...]
-    target_windows: Tuple[Optional[int], ...] = ()
+    target_lifetimes: Tuple[KVLifetime, ...]
     dcp_size: int = 1
+
+    @property
+    def host_names(self) -> Tuple[str, ...]:
+        """The target's sub-pools, by name."""
+        return tuple(sub_pool_name(lt) for lt in self.target_lifetimes)
+
+    @property
+    def target_windows(self) -> Tuple[Optional[int], ...]:
+        """The windows the target's layers declare, by retention."""
+        return tuple(
+            sorted(
+                (
+                    lt.window
+                    for lt in self.target_lifetimes
+                    if isinstance(lt, WindowLifetime)
+                ),
+                key=lambda window: WindowLifetime(window=window).retention(),
+            )
+        )
 
 
 class HostKind(msgspec.Struct, frozen=True, kw_only=True):
@@ -287,17 +315,25 @@ class HostKind(msgspec.Struct, frozen=True, kw_only=True):
     serves: str
     family: str
 
+    def lifetime(self, layers: DraftLayerSet) -> KVLifetime:
+        """The lifetime ``layers`` declare: it decides the sub-pool they share."""
+        raise NotImplementedError
+
     def admits(self, *, layers: DraftLayerSet, ctx: PlacementContext) -> Optional[str]:
-        """None when this host's entries can carry ``layers``, else why not."""
-        if self.host_name(layers=layers, ctx=ctx) not in ctx.host_names:
+        """None when a target sub-pool's entries can carry ``layers``, else why not."""
+        if shared_lifetime(ctx.target_lifetimes, self.lifetime(layers)) is None:
             return (
                 f"the host has no {self.host_name(layers=layers, ctx=ctx)!r} sub-pool"
             )
         return None
 
     def host_name(self, *, layers: DraftLayerSet, ctx: PlacementContext) -> str:
-        """The target sub-pool whose entries carry ``layers``."""
-        return self.name
+        """The sub-pool whose entries carry ``layers``: the target's that shares
+        their lifetime, else the one their own lifetime names."""
+        lifetime = self.lifetime(layers)
+        return sub_pool_name(
+            shared_lifetime(ctx.target_lifetimes, lifetime) or lifetime
+        )
 
     def region_for(
         self,
@@ -387,8 +423,13 @@ def register_host_kind(kind: HostKind) -> HostKind:
     return kind
 
 
+class FullHostKind(DenseHostKind):
+    def lifetime(self, layers: DraftLayerSet) -> KVLifetime:
+        return FullLifetime()
+
+
 FULL_HOST = register_host_kind(
-    DenseHostKind(name="full", serves=LAYER_FULL, family="dense")
+    FullHostKind(name=sub_pool_name(FullLifetime()), serves=LAYER_FULL, family="dense")
 )
 
 
@@ -397,20 +438,20 @@ class WindowHostKind(DenseHostKind):
     window equals its own, whichever of the target's windows that is;
     eviction keeps any further reach the draft worker declares."""
 
+    def lifetime(self, layers: DraftLayerSet) -> KVLifetime:
+        return WindowLifetime(window=layers.window)
+
     def admits(self, *, layers: DraftLayerSet, ctx: PlacementContext) -> Optional[str]:
         if layers.window is None:
             return "the draft declares no sliding window size"
         if not ctx.target_windows:
             return "the target declares no sliding window size"
-        if layers.window not in ctx.target_windows:
+        if super().admits(layers=layers, ctx=ctx) is not None:
             return (
                 f"its window {layers.window} differs from the target's windows "
                 f"{list(ctx.target_windows)}"
             )
-        return super().admits(layers=layers, ctx=ctx)
-
-    def host_name(self, *, layers: DraftLayerSet, ctx: PlacementContext) -> str:
-        return window_sub_pool_name(layers.window)
+        return None
 
 
 WINDOW_HOST = register_host_kind(
@@ -421,6 +462,9 @@ WINDOW_HOST = register_host_kind(
 class StateHostKind(HostKind):
     """The mamba sub-pool: its entries take the draft's recurrent-state block
     after the host's streams, so the slot that is the request's carries both."""
+
+    def lifetime(self, layers: DraftLayerSet) -> KVLifetime:
+        return StateLifetime()
 
     def region_for(
         self,
@@ -445,7 +489,9 @@ class StateHostKind(HostKind):
 
 
 MAMBA_HOST = register_host_kind(
-    StateHostKind(name="mamba", serves=LAYER_STATE, family="state")
+    StateHostKind(
+        name=sub_pool_name(StateLifetime()), serves=LAYER_STATE, family="state"
+    )
 )
 
 

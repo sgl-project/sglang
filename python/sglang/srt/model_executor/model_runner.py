@@ -2701,6 +2701,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = None
         capture = recapture_elastic_cuda_graph(model_runner=self)
         self.decode_cuda_graph_runner = capture.runner
+        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
             capture.memory_usage,
