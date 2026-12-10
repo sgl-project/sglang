@@ -4427,7 +4427,8 @@ class Scheduler(
                 req.rid,
                 req.storage_prefetch_retry_attempts,
             )
-        self._prefetch_kvcache(req, storage_hit_end)
+        decision = self._prefetch_kvcache(req, storage_hit_end)
+        self.tree_cache.sync_pp_prefetch_decision(req.rid, decision)
 
     def _prefetch_after_device_hit_loss(self, req: Req) -> bool:
         """Re-query an L3 range newly exposed by queue-time device eviction."""

@@ -63,7 +63,7 @@ from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
     default_belief_policy,
 )
-from sglang.srt.mem_cache.capacity import owner_rows_ready, shares_memory
+from sglang.srt.mem_cache.capacity import owner_rows_ready
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -948,20 +948,23 @@ class UnifiedRadixCache(BasePrefixCache):
         """
         if self.disable:
             return EvictResult()
-        result = super().evict_for_alloc(demand)
-        if self.buffer_pipeline is not None:
-            self._reclaim_buffer_mode_device_pins(demand, result)
-        return result
+        return super().evict_for_alloc(demand)
 
     def _reclaim_buffer_mode_device_pins(
-        self, demand: KVDemand, result: EvictResult
+        self,
+        result: EvictResult,
+        *,
+        has_shortfall: Callable[[], bool],
+        has_anchor_shortfall: Callable[[], bool],
+        retry_evict: Callable[[], EvictResult],
     ) -> None:
         """Reclaim transient buffer-mode GPU pins when normal eviction fell short.
 
         In ``buffer_only`` mode, two non-running activities can pin otherwise
         evictable GPU radix chains:
           1. ``ongoing_write_through`` holds device locks while async D2H
-             backup copies are in flight (drained synchronously in <1ms).
+             backup copies are in flight (drained one ack at a time so
+             remaining copies stay async once room is freed).
           2. ``anchor_locks`` holds soft FULL pins for queued L3 prefetches
              (optional optimization; buffer mode recovers unpinned anchors via
              ``shrunk`` refetch).
@@ -974,61 +977,38 @@ class UnifiedRadixCache(BasePrefixCache):
         if pipeline is None:
             return
 
-        allocator = self.token_to_kv_pool_allocator
-        if shares_memory(allocator):
-            demands = {
-                name: pages
-                for name, pages in allocator.page_demands(
-                    demand.completed(allocator.window_pool_names())
-                ).items()
-                if pages > 0
-            }
-
-            def _has_shortfall() -> bool:
-                return bool(demands) and not allocator.fits_after_frees(demands)
-
-        else:
-            demand_by_type = {
-                ct: n for ct, n in self._demand_by_type(demand).items() if n > 0
-            }
-
-            def _has_shortfall() -> bool:
-                return any(
-                    self._pool_available(ct) < n for ct, n in demand_by_type.items()
-                )
-
-        if not _has_shortfall():
-            return
-
         def _retry_evict() -> int:
-            if not _has_shortfall():
+            if not has_shortfall():
                 return 0
-            extra = super(UnifiedRadixCache, self).evict_for_alloc(demand)
+            extra = retry_evict()
             result.add(extra)
             return extra.num_tokens_evicted
 
-        drained_d2h = False
+        drained_d2h_acks = 0
         reclaimed_anchors = 0
         reclaimed_tokens = 0
 
-        drain_fn = getattr(pipeline, "drain_inflight_write_through_locks", None)
-        if drain_fn is not None and drain_fn():
-            drained_d2h = True
-            reclaimed_tokens += _retry_evict()
+        drain_one_fn = getattr(pipeline, "drain_one_inflight_write_through_lock", None)
+        if drain_one_fn is not None:
+            while has_shortfall():
+                if not drain_one_fn():
+                    break
+                drained_d2h_acks += 1
+                reclaimed_tokens += _retry_evict()
 
         release_fn = getattr(pipeline, "release_newest_anchor_lock", None)
         if release_fn is not None:
-            while _has_shortfall():
+            while has_anchor_shortfall():
                 if release_fn() is None:
                     break
                 reclaimed_anchors += 1
                 reclaimed_tokens += _retry_evict()
 
-        if drained_d2h or reclaimed_anchors > 0:
+        if drained_d2h_acks > 0 or reclaimed_anchors > 0:
             logger.info(
                 "HiCache buffer_mode reclaimed device pins during evict_for_alloc: "
-                "drained_d2h=%s released_anchor_locks=%d evicted_tokens=%d",
-                drained_d2h,
+                "drained_d2h_acks=%d released_anchor_locks=%d evicted_tokens=%d",
+                drained_d2h_acks,
                 reclaimed_anchors,
                 reclaimed_tokens,
             )
@@ -1038,32 +1018,84 @@ class UnifiedRadixCache(BasePrefixCache):
     ) -> EvictResult:
         allocator = self.token_to_kv_pool_allocator
         demand = demand.completed(allocator.window_pool_names())
-        return self._reclaim(
-            allocator.page_demands(demand), windows_first=windows_first
-        )
+        demands = {n: p for n, p in allocator.page_demands(demand).items() if p > 0}
+        if not demands or allocator.fits_after_frees(demands):
+            return EvictResult()
+        result = self._reclaim(demands, windows_first=windows_first)
+        pipeline = getattr(self, "buffer_pipeline", None)
+        if (
+            pipeline is not None
+            and (pipeline.ongoing_write_through or pipeline.anchor_locks)
+            and not allocator.fits_after_frees(demands)
+        ):
+
+            def _has_shortfall() -> bool:
+                return not allocator.fits_after_frees(demands)
+
+            self._reclaim_buffer_mode_device_pins(
+                result,
+                has_shortfall=_has_shortfall,
+                has_anchor_shortfall=_has_shortfall,
+                retry_evict=lambda: self._reclaim(demands, windows_first=windows_first),
+            )
+        return result
 
     def evict_pool_shortfalls(self, demand: KVDemand) -> EvictResult:
         demand_by_type = {
             ct: n for ct, n in self._demand_by_type(demand).items() if n > 0
         }
-        shortfall = {
-            ct: n - self._pool_available(ct) for ct, n in demand_by_type.items()
-        }
-        short = {ct: n for ct, n in shortfall.items() if n > 0}
-        if not short:
-            return EvictResult()
-        return self._evict(
-            EvictParams(
-                num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
-                window_num_tokens={
-                    name: short[ct]
-                    for ct, name in self._window_sub_pools_by_slot().items()
-                    if ct in short
-                },
-                mamba_num=short.get(self.slot_id(TREE_STATE), 0),
-            ),
-            demand={ct: demand_by_type[ct] for ct in short},
+
+        def _evict_once() -> EvictResult:
+            short = {
+                ct: n - self._pool_available(ct)
+                for ct, n in demand_by_type.items()
+                if self._pool_available(ct) < n
+            }
+            if not short:
+                return EvictResult()
+            return self._evict(
+                EvictParams(
+                    num_tokens=short.get(self.slot_id(TREE_TOKEN), 0),
+                    window_num_tokens={
+                        name: short[ct]
+                        for ct, name in self._window_sub_pools_by_slot().items()
+                        if ct in short
+                    },
+                    mamba_num=short.get(self.slot_id(TREE_STATE), 0),
+                ),
+                demand={ct: demand_by_type[ct] for ct in short},
+            )
+
+        result = _evict_once()
+        pipeline = getattr(self, "buffer_pipeline", None)
+        if pipeline is None or not (
+            pipeline.ongoing_write_through or pipeline.anchor_locks
+        ):
+            return result
+
+        def _has_shortfall() -> bool:
+            return any(self._pool_available(ct) < n for ct, n in demand_by_type.items())
+
+        if not _has_shortfall():
+            return result
+
+        # anchor_locks only pins FULL via inc_full_pin; on non-shared pools an
+        # independent state or window shortfall cannot be relieved by dropping
+        # queued FULL anchors.
+        full_need = demand_by_type.get(BASE_COMPONENT_TYPE, 0)
+
+        def _has_anchor_shortfall() -> bool:
+            return (
+                full_need > 0 and self._pool_available(BASE_COMPONENT_TYPE) < full_need
+            )
+
+        self._reclaim_buffer_mode_device_pins(
+            result,
+            has_shortfall=_has_shortfall,
+            has_anchor_shortfall=_has_anchor_shortfall,
+            retry_evict=_evict_once,
         )
+        return result
 
     def _demand_by_type(self, demand: KVDemand) -> dict[ComponentType, int]:
         """Per tree component, what an allocation's ``demand`` takes of it."""
@@ -3374,6 +3406,16 @@ class UnifiedRadixCache(BasePrefixCache):
                     media_identity=media_identity,
                 )
             )
+        if (
+            buffer_mode
+            and getattr(self, "pp_size", 1) > 1
+            and self.buffer_pipeline is not None
+            and getattr(self.cache_controller, "pp_prefetch_command_group", None)
+            is not None
+        ):
+            event_kwargs["pin_anchor"] = self.buffer_pipeline.has_anchor_headroom(
+                last_host_node_id
+            )
         submission = self.cache_controller.submit_prefetch(
             request,
             prefetch_key,
@@ -3540,6 +3582,21 @@ class UnifiedRadixCache(BasePrefixCache):
                 PPPrefetchDecision.TICKETED if decision else PPPrefetchDecision.SKIPPED
             )
 
+    def sync_pp_prefetch_decision(self, req_id: str, decision: Optional[bool]) -> None:
+        """Broadcast PP0's retry ticket verdict so downstream stages bind a
+        renewed ticket before ``poll_prefetch_progress`` runs."""
+        cc = self.cache_controller
+        if cc is None or cc.pp_prefetch_command_group is None:
+            return
+        verdict = torch.tensor(
+            [int(self.pp_rank == 0 and bool(decision))],
+            dtype=torch.int,
+            device="cpu",
+        )
+        self._all_reduce(verdict, torch.distributed.ReduceOp.MAX)
+        if self.pp_rank != 0:
+            self.bind_prefetch_ticket(req_id, bool(verdict.item()))
+
     def _is_pp_ticketed(self, request: CacheRequestHandle) -> bool:
         return (
             self.cache_controller is not None
@@ -3605,7 +3662,8 @@ class UnifiedRadixCache(BasePrefixCache):
             cache_salt=prefetch_key.cache_salt,
             media_identity=ticket.media_identity,
         )
-        self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
+        if ticket.pin_anchor:
+            self.buffer_pipeline.try_lock_anchor(request, operation.completed_tokens)
         self.cache_controller.append_host_mem_release(
             operation.host_indices[operation.completed_tokens :]
         )

@@ -138,6 +138,7 @@ class PPPrefetchTicket:
     pool_specs: tuple[PPPrefetchPoolSpec, ...]
     storage_read_metadata: Optional[dict[str, Any]] = None
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
+    pin_anchor: bool = True
 
 
 class PPPrefetchDecision(Enum):
@@ -1412,6 +1413,7 @@ class HybridCacheController(BaseHiCacheController):
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
         storage_read_metadata: Optional[dict[str, Any]] = None,
         kv_event_metadata_builder: Optional[Callable[[list[str]], dict]] = None,
+        pin_anchor: bool = True,
     ) -> PrefetchSubmission:
         if self.pp_prefetch_command_group is None:
             return PrefetchSubmission(
@@ -1452,6 +1454,7 @@ class HybridCacheController(BaseHiCacheController):
                 for transfer in pool_transfers or []
             ),
             storage_read_metadata=storage_read_metadata,
+            pin_anchor=pin_anchor,
         )
         operation = PrefetchOperation(
             handle,

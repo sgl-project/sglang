@@ -1460,6 +1460,47 @@ class BufferModePipeline:
         cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
         cc.prefetch_buffer.put(operation)
 
+    def _has_anchor_headroom_after_pin(self, evict_before: int) -> bool:
+        """Check whether live GPU headroom remains above the reserve after
+        pinning an anchor that removed ``evict_before - evict_after`` tokens."""
+        cache = self._cache
+        min_headroom = getattr(self, "_anchor_min_headroom_tokens", 0)
+        allocator = getattr(cache, "token_to_kv_pool_allocator", None)
+        if min_headroom <= 0 or allocator is None:
+            return True
+        evict_after = cache.full_evictable_size()
+        if not isinstance(evict_after, int) or evict_before - evict_after <= 0:
+            return True
+        if shares_memory(allocator):
+            headroom_demand = KVDemand.same_tokens(allocator, min_headroom)
+            return allocator.admits(
+                headroom_demand, evictable=evictable_by_sub_pool(cache)
+            )
+        avail_now = allocator.owner_available_size()
+        return not isinstance(avail_now, int) or avail_now + evict_after >= min_headroom
+
+    def has_anchor_headroom(self, anchor_node: NodeId) -> bool:
+        """Probe whether pinning ``anchor_node`` keeps live GPU headroom above
+        the reserve without leaving the pin held. Used by PP0 to carry one
+        pin decision through ``PPPrefetchTicket``."""
+        cache = self._cache
+        min_headroom = getattr(self, "_anchor_min_headroom_tokens", 0)
+        allocator = getattr(cache, "token_to_kv_pool_allocator", None)
+        if (
+            min_headroom <= 0
+            or allocator is None
+            or cache.tree_core.is_root(anchor_node)
+        ):
+            return True
+        evict_before = cache.full_evictable_size()
+        if not isinstance(evict_before, int):
+            return True
+        cache.tree_core.inc_full_pin(anchor_node)
+        try:
+            return self._has_anchor_headroom_after_pin(evict_before)
+        finally:
+            cache.tree_core.dec_full_pin(anchor_node)
+
     def try_lock_anchor(
         self, request: CacheRequestHandle, remaining_full_tokens: int
     ) -> tuple[str, int]:
@@ -1522,29 +1563,17 @@ class BufferModePipeline:
             return ("cap_skip" if over_cap else "cap_busy"), matched_full
         min_headroom = getattr(self, "_anchor_min_headroom_tokens", 0)
         allocator = getattr(cache, "token_to_kv_pool_allocator", None)
-        evict_before = None
-        if min_headroom > 0 and allocator is not None:
-            evict_before = cache.full_evictable_size()
+        check_local_headroom = (
+            getattr(cache, "pp_size", 1) <= 1
+            and min_headroom > 0
+            and allocator is not None
+        )
+        evict_before = cache.full_evictable_size() if check_local_headroom else None
         cache.tree_core.inc_full_pin(anchor_node)
-        if min_headroom > 0 and allocator is not None and isinstance(evict_before, int):
-            evict_after = cache.full_evictable_size()
-            if isinstance(evict_after, int) and evict_before - evict_after > 0:
-                if shares_memory(allocator):
-                    headroom_demand = KVDemand(full_tokens=min_headroom).completed(
-                        allocator.window_pool_names()
-                    )
-                    has_headroom = allocator.admits(
-                        headroom_demand, evictable=evictable_by_sub_pool(cache)
-                    )
-                else:
-                    avail_now = allocator.owner_available_size()
-                    has_headroom = (
-                        not isinstance(avail_now, int)
-                        or avail_now + evict_after >= min_headroom
-                    )
-                if not has_headroom:
-                    cache.tree_core.dec_full_pin(anchor_node)
-                    return "cap_skip", matched_full
+        if check_local_headroom and isinstance(evict_before, int):
+            if not self._has_anchor_headroom_after_pin(evict_before):
+                cache.tree_core.dec_full_pin(anchor_node)
+                return "cap_skip", matched_full
         self.anchor_locks[request] = _AnchorLock(
             node_id=anchor_node,
             tokens=anchor_tokens,
@@ -1552,8 +1581,10 @@ class BufferModePipeline:
         self.anchor_locked_tokens_ += anchor_tokens
         return "locked", matched_full
 
-    def drain_inflight_write_through_locks(self) -> bool:
-        """Synchronize in-flight D2H backup copies to drop their device locks.
+    def drain_one_inflight_write_through_lock(self) -> bool:
+        """Synchronize the oldest in-flight D2H backup copy to drop its device
+        locks, leaving any later copies asynchronous if that release frees
+        enough room.
 
         Called only on the rank-consensus ``evict_for_alloc`` shortfall path so
         every TP/PP rank drains the exact same ``ongoing_write_through`` acks
@@ -1565,20 +1596,16 @@ class BufferModePipeline:
         if cc is None:
             return False
         cc.start_writing()
-        drained = False
-        remaining = []
-        for ack in cc.ack_write_queue:
+        for idx, ack in enumerate(cc.ack_write_queue):
             if any(ack_id in self.ongoing_write_through for ack_id in ack.node_ids):
+                cc.ack_write_queue.pop(idx)
                 ack.finish_event.synchronize()
                 for ack_id in ack.node_ids:
                     if ack_id in self.ongoing_write_through:
                         self.finish_backup_ack(ack_id)
-                        drained = True
                 self._cache._log_write_ack_metrics(ack)
-            else:
-                remaining.append(ack)
-        cc.ack_write_queue[:] = remaining
-        return drained
+                return True
+        return False
 
     def release_newest_anchor_lock(self) -> Optional[CacheRequestHandle]:
         """Release the most recently acquired soft anchor pin under GPU memory
@@ -1589,12 +1616,18 @@ class BufferModePipeline:
         refetch in ``prepare_staged_prefetch``.
         """
         protected = getattr(self, "_active_load_back_request", None)
-        for request in reversed(list(self.anchor_locks)):
-            if request == protected:
-                continue
-            self.release_anchor_lock(request)
-            return request
-        return None
+        target = next(
+            (
+                request
+                for request in reversed(self.anchor_locks)
+                if request != protected
+            ),
+            None,
+        )
+        if target is None:
+            return None
+        self.release_anchor_lock(target)
+        return target
 
     def release_anchor_lock(self, request: CacheRequestHandle) -> None:
         """Drop a staged prefetch's anchor lock (idempotent; called at every
@@ -1864,6 +1897,15 @@ class BufferModePipeline:
 
     def _refetch_staged(self, f: _StagedPrefetch) -> None:
         self.release_staged_hold(f.request, reason="shrunk")
+        cc = getattr(self._cache, "cache_controller", None)
+        if (
+            cc is not None
+            and getattr(cc, "pp_prefetch_command_group", None) is not None
+        ):
+            # Retire the consumed PP ticket on every stage so the replacement
+            # retry can issue and bind a fresh ticket instead of being rejected
+            # by PP0's consumed-ticket deduplication.
+            cc.release_pp_prefetch(f.request.rid)
         self._cache.storage_prefetch_retries.refetch(
             f.request.rid, f.matched_len + f.num_tokens
         )
