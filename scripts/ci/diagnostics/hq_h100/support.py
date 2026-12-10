@@ -14,11 +14,19 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CASE = "ltx_2_3_hq_pipeline"
+NODE_SUFFIX = f"::TestDiffusionServerOneGpu::test_diffusion_generation[{CASE}]"
 CORE = (
     "torch torchvision torchaudio torchcodec triton flashinfer-python flashinfer-cubin "
     "flashinfer-jit-cache flashinfer-jit-cache-sm90a sglang-kernel nvidia-cublas nvidia-cudnn-cu13 "
     "nvidia-nccl-cu13 transformers diffusers cache-dit numpy pillow av pytest"
 ).split()
+# SHA256 of Hub 1.33's complete public tree listing at the manifest revision.
+# The native overlay and its materializer call snapshot_download by commit.
+TREE_SHA256 = {
+    "MickJ/LTX-2.3-overlay": "ca3e35da82acf6edde4133f1f5f4d3ae8a0e85950e89a732d743f61fb2470e43",
+    "Lightricks/LTX-2": "df0873bb6e9ab8090411a7bdfd6d9d6852e35a8815a2a7bc49d85bf2e522d710",
+    "FastVideo/LTX-2.3-Distilled-Diffusers": "25ee31f569d90c2990070d9d6b39d8f5d8ac6e10a961d02b52c3271f97ed95e1",
+}
 
 
 def require(ok, reason):
@@ -146,6 +154,37 @@ def snapshot_specs():
     ]
 
 
+def seed_tree(m, src, dest):
+    digest = TREE_SHA256[m["id"]]
+    rel = Path("trees") / (m["rev"] + ".json")
+    original, target = (src / rel).resolve(), dest / rel
+    if (
+        original.is_relative_to(src)
+        and original.is_file()
+        and original.stat().st_size < 1 << 20
+        and checksum(original, digest, 0) == digest
+    ):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, target)
+    else:
+        require(os.environ["HQ_OFFLINE"] != "1", "missing pinned Hub tree")
+        from huggingface_hub import snapshot_download
+
+        # Populate the actual full tree, without adding files to the snapshot
+        # (even .gitattributes changes the native overlay fingerprint).
+        snapshot_download(
+            m["id"],
+            revision=m["rev"],
+            cache_dir=dest.parent,
+            allow_patterns=["__hq_tree_metadata_only__"],
+            token=False,
+        )
+    require(
+        target.is_file() and checksum(target, digest, 0) == digest,
+        "invalid pinned Hub tree",
+    )
+
+
 def seed():
     # No hub client ever sees the shared directory. Copy/reflink only verified
     # regular files under the named model cache. Never link to a runner inode.
@@ -158,6 +197,8 @@ def seed():
         name = "models--" + m["id"].replace("/", "--")
         src = shared / name
         dest = hub / name
+        if m["id"] in TREE_SHA256:
+            seed_tree(m, src, dest)
         local = downloads = 0
         for rel, size, oid in m["files"]:
             # Match the native metadata allow_patterns; .gitattributes would
@@ -233,6 +274,10 @@ def arm_hub(root):
         model = "models--" + m["id"].replace("/", "--")
         for sub in ("refs", "snapshots"):
             view(src / model / sub, target / model / sub, src)
+        if m["id"] in TREE_SHA256:
+            rel = Path(model) / "trees" / (m["rev"] + ".json")
+            (target / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src / rel, target / rel)
 
 
 def arm_cache(root, label):
@@ -270,9 +315,6 @@ def pytest_status(xml, rc, phases=None):
     )
     failures = tree.findall(".//failure")
     if phases is not None:
-        expected_node = (
-            f"::TestDiffusionServerOneGpu::test_diffusion_generation[{CASE}]"
-        )
         require(
             [(r["phase"], r["status"]) for r in phases]
             == [
@@ -280,7 +322,7 @@ def pytest_status(xml, rc, phases=None):
                 ("call", "failed" if rc else "passed"),
                 ("teardown", "passed"),
             ]
-            and all(r["testcase"].endswith(expected_node) for r in phases),
+            and all(r["testcase"].endswith(NODE_SUFFIX) for r in phases),
             "unexpected native pytest phases",
         )
     if rc == 0 and not failures:
@@ -348,6 +390,20 @@ def verdict(root, label, trace, rc, revision, uuid):
         records,
     )
     p = root / "private" / trace
+    require(
+        all(
+            (p / f).is_file()
+            for f in (
+                "summary.json",
+                "worker.json",
+                "request.json",
+                "trace.jsonl",
+                "stages",
+                "cache.json",
+            )
+        ),
+        "missing measured trace",
+    )
     summary, worker = load(p / "summary.json"), load(p / "worker.json")
     require(
         summary["mode"] == ("capture" if trace in ("A", "B") else "replay")
@@ -366,6 +422,8 @@ def verdict(root, label, trace, rc, revision, uuid):
         "wrong worker UUID",
     )
     endpoint = root / "endpoints" / (label + ".mp4")
+    if not endpoint.is_file():
+        raise FileNotFoundError("missing MP4")
     data = endpoint.read_bytes()
     require(len(data) > 32 and data[4:8] == b"ftyp", "missing MP4")
     log = (work / "pytest.log").read_text(errors="replace")
@@ -391,6 +449,130 @@ def verdict(root, label, trace, rc, revision, uuid):
     )
 
 
+def native_failure(work, data):
+    """Project only closed enums from the HQ records; never publish native error text."""
+    phases = work / "artifacts/diffusion-test-summary.json"
+    if not phases.is_file():
+        return
+    data["detail_id"] = "invalid_phase_summary"
+    try:
+        with phases.open("rb") as f:
+            raw = f.read((1 << 20) + 1)
+        if len(raw) > 1 << 20:
+            return
+        records = json.loads(raw)
+        if not isinstance(records, list) or not 1 <= len(records) <= 3:
+            return
+        expected = ("setup", "call", "teardown")
+        by_phase = {}
+        for row in records:
+            when, status = row["phase"], row["status"]
+            if (
+                not row["testcase"].endswith(NODE_SUFFIX)
+                or when not in expected
+                or when in by_phase
+                or status not in ("passed", "failed", "skipped")
+            ):
+                return
+            by_phase[when] = row
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+        return
+    for when in expected:
+        data["native_" + when] = by_phase.get(when, {}).get("status", "not_recorded")
+    data["detail_id"] = "native_evidence_rejected"
+    for when in expected:
+        row = by_phase.get(when)
+        if not row or row["status"] == "passed":
+            continue
+        data["detail_id"] = f"native_{when}_{row['status']}"
+        kind = row.get("error_type")
+        data["native_exception"] = (
+            kind
+            if kind
+            in (
+                "RuntimeError",
+                "TimeoutError",
+                "Failed",
+                "AssertionError",
+                "PerformanceValidationError",
+                "FileNotFoundError",
+                "ImportError",
+                "ModuleNotFoundError",
+                "ValueError",
+                "KeyError",
+                "AttributeError",
+                "OutOfMemoryError",
+                "ConnectionError",
+                "OSError",
+                "Skipped",
+            )
+            else "other"
+        )
+        msg = row.get("error")
+        if when == "setup" and isinstance(msg, str):
+            match = re.match(r"^Server exited early \(code (-?\d{1,3})\)\.", msg)
+            if match and kind == "RuntimeError":
+                data.update(
+                    server_status="exited_before_ready", server_exit=int(match[1])
+                )
+            elif kind == "TimeoutError" and msg.startswith("Server not ready within "):
+                data["server_status"] = "ready_timeout"
+            # These are observations from the fixture's bounded server tail;
+            # absence is not evidence that a worker never started.
+            data["worker_init_observed"] = (
+                "Initializing distributed environment with world_size=" in msg
+            )
+            data["worker_ready_observed"] = (
+                "[server-load] workers_ready_monotonic_ns=" in msg
+            )
+            if (
+                "Could not read model config" in msg
+                and "offline mode" in msg
+                and "'DiffusersTI2VPipelineConfig' object has no attribute 'default_sigmas'"
+                in msg
+            ):
+                data["server_detail_id"] = "offline_overlay_config_fallback"
+            elif (
+                "Overlay source model Lightricks/LTX-2.3 is still missing required files"
+                in msg
+                and "after re-download" in msg
+            ):
+                data["server_detail_id"] = "overlay_source_files_missing"
+        elif when == "call" and isinstance(msg, str):
+            data["consistency_check_reported"] = "[consistency]" in msg
+            data["performance_check_reported"] = "[performance]" in msg
+        break
+
+
+def verdict_id(work):
+    # Match only our own exact terminal exceptions, never echo a traceback.
+    reasons = {
+        "not exactly the native HQ node": "wrong_junit_node",
+        "setup/teardown error or skipped HQ case": "junit_error_or_skip",
+        "unexpected native pytest phases": "unexpected_phases",
+        "unexpected pytest exit or failure count": "unexpected_pytest_result",
+        "unexpected test exception": "unexpected_call_exception",
+        "unrecognized pytest failure category": "unexpected_call_category",
+        "unexpected native failure; see private junit.xml": "unexpected_call_failure",
+        "missing measured trace": "missing_trace",
+        "incomplete measured trace": "incomplete_trace",
+        "trace digest mismatch": "trace_digest",
+        "wrong worker UUID": "worker_device",
+        "missing MP4": "missing_or_invalid_endpoint",
+        "missing native warmup/measurement": "missing_warmup_or_measurement",
+    }
+    path = work / "verdict.log"
+    if path.is_file():
+        with path.open("rb") as f:
+            f.seek(max(0, path.stat().st_size - 2048))
+            lines = f.read(2048).decode(errors="replace").splitlines()
+        if lines and lines[-1].startswith("ValueError: "):
+            return reasons.get(lines[-1].removeprefix("ValueError: "), "other")
+        if lines and lines[-1] == "FileNotFoundError: missing MP4":
+            return "missing_or_invalid_endpoint"
+    return "other"
+
+
 def failure(root, phase, rc):
     # No raw log lines: resolver output can contain URLs, credentials, paths,
     # command lines and test inputs. Emit a small typed record even on setup failure.
@@ -405,6 +587,8 @@ def failure(root, phase, rc):
             ("disk guard:", "insufficient_private_disk"),
             ("no space left", "insufficient_private_disk"),
             ("missing pinned local input", "offline_snapshot_missing"),
+            ("missing pinned hub tree", "offline_tree_missing"),
+            ("invalid pinned hub tree", "hub_tree_digest"),
             ("invalid pinned input", "checkpoint_digest"),
             ("no solution found", "dependency_resolution"),
             ("no matching distribution", "wheel_unavailable"),
@@ -441,10 +625,14 @@ def failure(root, phase, rc):
                 5: "pytest_no_tests",
             }.get(pytest_rc, "pytest_evidence_rejected")
             data["detail_id"] = (
-                "missing_phase_summary" if not phases else "unclassified"
+                "missing_phase_summary" if not phases else "missing_junit"
+            )
+            native_failure(work, data)
+            data["verdict_id"] = (
+                verdict_id(work) if junit and phases else "missing_evidence"
             )
             log = work / "pytest.log"
-            if log.is_file():
+            if not phases and log.is_file():
                 with log.open("rb") as f:
                     f.seek(max(0, log.stat().st_size - 65536))
                     tail = f.read().decode(errors="replace")
@@ -461,7 +649,7 @@ def failure(root, phase, rc):
                 ):
                     data["detail_id"] = "native_port_requires_numeric_device"
     save(root / "report" / "driver-failure.json", data)
-    print("HQ failure: " + json.dumps(data), file=sys.stderr)
+    print("HQ failure: " + json.dumps(data))
 
 
 if __name__ == "__main__":

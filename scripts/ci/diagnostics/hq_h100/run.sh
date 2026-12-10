@@ -142,7 +142,10 @@ private_run() {
     [[ -d $root/state/work && ! -e $root/state/start ]] || die 'not a new run'
     date -u > "$root/state/start"
     phase=preflight
-    trap 'rc=$?; if (( rc != 0 )); then "$base" -I -B "$here/support.py" failure "$root" "$phase" "$rc"; fi' EXIT
+    trap 'rc=$?; if (( rc != 0 )); then
+        "$base" -I -B "$here/support.py" failure "$root" "$phase" "$rc" 2>"$root/state/failure.log" ||
+            printf "HQ failure: phase=%s exit=%d detail_id=report_unavailable\n" "$phase" "$rc" >&2
+    fi; exit "$rc"' EXIT
     mkdir -p "$HOME" "$TMPDIR"
     export XDG_CACHE_HOME="$root/state/cache" UV_CACHE_DIR="$root/state/uv" UV_LINK_MODE=copy
     export UV_PYTHON_DOWNLOADS=never UV_HTTP_TIMEOUT=300
