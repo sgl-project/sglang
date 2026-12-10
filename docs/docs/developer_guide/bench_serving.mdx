@@ -371,7 +371,7 @@ python3 -m sglang.benchmark.serving \
   --apply-chat-template
 ```
 
-5) Generated shared prefix (long system prompts + short questions):
+5) Generated shared prefix (long system prompts + short questions; see [Shared prefix-cache workloads](#shared-prefix-cache-workloads) to target a specific cache-hit ratio):
 
 ```bash Command
 python3 -m sglang.benchmark.serving \
@@ -488,6 +488,41 @@ python3 -m sglang.benchmark.one_batch_server \
 ```
 
 The `--fake-prefill` flag automatically injects special sentinel values into each request, telling the decode server to skip real KV transfer and generate fake KV data locally.
+
+### Shared prefix-cache workloads
+
+Use `--dataset-name generated-shared-prefix` to build a synthetic workload with a target prefix-cache share ratio.
+
+For a target total input length `L` and shared-prefix fraction `r` (for example, 90% shared prefix on a 128K-token input):
+
+- Set `--gsp-system-prompt-len` to `round(L * r)` for the shared prefix reused across prompts in the same group (for example, `115200` for 90% of `128000`).
+- Set `--gsp-question-len` to `L - round(L * r)` for the unique suffix per request (for example, `12800` for the remaining 10%).
+- Set `--gsp-num-groups` and `--gsp-prompts-per-group` to control the number of distinct prefixes and how many requests reuse each prefix. The total request count is `gsp_num_groups * gsp_prompts_per_group` (with `--gsp-num-groups 1 --gsp-prompts-per-group 32`, the first request populates the shared prefix in the radix cache and the remaining 31 requests reuse it). With the default `--gsp-range-ratio 1.0`, every prompt uses fixed target lengths.
+
+```bash Command
+python3 -m sglang.benchmark.serving \
+  --backend sglang \
+  --host 127.0.0.1 --port 30000 \
+  --model MODEL_PATH \
+  --dataset-name generated-shared-prefix \
+  --gsp-num-groups 1 \
+  --gsp-prompts-per-group 32 \
+  --gsp-system-prompt-len 115200 \
+  --gsp-question-len 12800 \
+  --gsp-output-len 1000 \
+  --max-concurrency 8 \
+  --request-rate inf \
+  --tokenize-prompt
+```
+
+#### Avoiding tokenization length drift
+
+Without `--tokenize-prompt`, `generated-shared-prefix` samples random token IDs of length `--gsp-system-prompt-len` and `--gsp-question-len`, decodes them to text with `tokenizer.decode`, and joins them with `"\n\n"`. Because decoding random tokens and re-tokenizing the resulting string is not length-preserving for many tokenizers, the actual prompt length sent to the server can grow by a few percent. For example, in [issue #50447](https://github.com/sgl-project/sglang/issues/50447), passing `115200` and `12800` with the Qwen3.8 tokenizer expanded by about 2.6% to roughly `118155 + 13121 ≈ 131K` tokens, requiring scaled values (`112300` and `12480`) to land near 128K.
+
+You can control exact prompt lengths in two ways:
+
+- **Pass `--tokenize-prompt` (recommended for single-turn SGLang runs):** Supported with `--backend sglang` and `--gsp-num-turns 1`. It sends raw integer token IDs (`system_prompt + question`) directly, avoiding text decode/re-encode round-trips and eliminating length drift.
+- **Check startup statistics and scale lengths (for text-only backends or multi-turn runs):** Unless `--gsp-fast-prepare` is set, the benchmark prints `Average system prompt length`, `Average question length`, and `Total input tokens` before sending requests. Inspect those values and scale `--gsp-system-prompt-len` and `--gsp-question-len` down if re-tokenization expands them past your target length or context limit.
 
 ### Troubleshooting
 
