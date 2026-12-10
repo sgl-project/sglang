@@ -156,6 +156,7 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
         backend.state_pool = SimpleNamespace(
             replayssm_is_kda=ring,
             replayssm_is_mamba2=False,
+            verify_scratch_by_request_unit=False,
             replayssm_request_ring=False,
             enable_linear_replayssm=False,
             get_speculative_mamba2_params_all_layers=lambda: state,
@@ -170,7 +171,7 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
             retrieve_next_token=None,
             retrieve_next_sibling=None,
             retrieve_parent_token=None,
-            replayssm_ring_indices=None,
+            request_units=None,
         )
         backend.verify_intermediate_state_indices = torch.arange(
             slots.numel(), device="cuda", dtype=torch.int32
