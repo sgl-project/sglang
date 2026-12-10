@@ -990,6 +990,9 @@ class RustServer:
             raise
         try:
             self._attach_buffers(obj, buffers)
+            ext = buffers.get("ext")
+            if ext is not None:
+                obj = self._admit_ext(obj, ext.tobytes())
         except Exception as e:
             logger.warning(
                 "rust ingress: rejecting request %s: %s: %s",
@@ -1018,6 +1021,16 @@ class RustServer:
                 self.server.push_error(obj.rid, f"invalid request: {e}")
             raise
         return obj
+
+    def _admit_ext(self, obj, ext: bytes):
+        """The request to admit for one with an ``ext`` buffer, once its other
+        buffers are attached: the msgpack map an embedding package's HTTP
+        layer set (``sglang-server`` ``GenerateExt``), which only that
+        package's subclass reads. Here nothing set it to be read, so the
+        request fails."""
+        raise RuntimeError(
+            "the request carries an ext buffer this server does not read"
+        )
 
     def _attach_buffers(self, obj, buffers: dict) -> None:
         """Attach one drained request's named buffers to its decoded header."""

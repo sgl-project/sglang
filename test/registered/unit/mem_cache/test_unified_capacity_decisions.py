@@ -12,7 +12,7 @@ from test_prefill_memory_budget import (
 )
 
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )

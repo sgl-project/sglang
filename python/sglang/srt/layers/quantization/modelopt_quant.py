@@ -897,6 +897,18 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 "MIXED_PRECISION quantization requires a non-empty quantized_layers map."
             )
 
+        for name, recipe in quantized_layers.items():
+            quant_algo_for_layer = recipe.get("quant_algo", "").upper()
+            if quant_algo_for_layer in ("Q8_0", "IQ2_XXS"):
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    validate_ggml_recipe,
+                )
+
+                try:
+                    validate_ggml_recipe(quant_algo_for_layer, recipe)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid GGML recipe for {name}: {exc}") from exc
+
         group_size = None
         for layer_info in quantized_layers.values():
             if layer_info.get("quant_algo", "").upper() in (
@@ -1126,6 +1138,12 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return ModelOptFp4LinearMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4A16LinearMethod(self.nvfp4a16_config)
+            if quant_algo in ("Q8_0", "IQ2_XXS"):
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    ModelOptGGMLLinearMethod,
+                )
+
+                return ModelOptGGMLLinearMethod(quant_algo)
             return UnquantizedLinearMethod()
 
         # Must stay after the ParallelLMHead branch: ParallelLMHead subclasses
@@ -1159,6 +1177,24 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
             if quant_algo == "W4A16_NVFP4":
                 return ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+            if quant_algo == "Q8_0":
+                raise ValueError("ModelOpt Q8_0 experts are not supported")
+            if quant_algo == "IQ2_XXS":
+                from sglang.srt.layers.quantization.modelopt_ggml import (
+                    ModelOptGGMLMoEMethod,
+                )
+
+                expert_algos = {
+                    info["quant_algo"].upper()
+                    for candidate in self._quantized_layer_prefix_candidates(prefix)
+                    for name, info in self.quantized_layers.items()
+                    if name == candidate or name.startswith(candidate + ".")
+                }
+                if expert_algos != {quant_algo}:
+                    raise ValueError(
+                        f"Mixed GGML expert formats in {prefix}: {expert_algos}"
+                    )
+                return ModelOptGGMLMoEMethod(quant_algo)
             return None
 
         return None
@@ -2453,6 +2489,9 @@ def _keeps_w4a16_activations(backend: MoeRunnerBackend) -> bool:
     """Whether ``backend`` keeps W4A16 NVFP4 MoE layers' 16-bit activations."""
     if backend.is_marlin() or backend.is_lora_marlin():
         return True
+    if backend == MoeRunnerBackend.LORA_CUTEDSL:
+        # Its W4A16 provider takes these layers (lora/moe/families.py).
+        return True
     if not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get():
         return False
     # The CuTe DSL masked GEMM behind DeepEP has no W4A16 path.
@@ -2926,7 +2965,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_lora_marlin():
             moe_runner_backend = MoeRunnerBackend.MARLIN
         elif moe_runner_backend.is_lora():
-            # lora_cutedsl reads the canonical weights and all scales as loaded.
+            if moe_runner_backend == MoeRunnerBackend.LORA_CUTEDSL:
+                from sglang.srt.lora.moe.quant_info import bind_swizzled_blockscales
+
+                bind_swizzled_blockscales(layer)
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():

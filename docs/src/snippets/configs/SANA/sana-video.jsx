@@ -24,10 +24,11 @@ export const config = (() => {
   };
   const config = {
     modelName: "SANA-Video",
-    supportedHardware: ["cuda", "xeon"],
+    supportedHardware: ["cuda", "xeon", "arc_b"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+      { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,
     matchDims: [],
@@ -39,7 +40,7 @@ export const config = (() => {
           nodes: { min: 1, max: 1 },
           gpus_per_node: { min: 1, max: 1, disabledWhen: (s) => s.hw === "xeon", disabledValue: 1 },
         },
-        verifiedRecipes: ["cuda", "xeon"].map((hw) => {
+        verifiedRecipes: ["cuda", "xeon", "arc_b"].map((hw) => {
           const s = { ...defaults, hw };
           const p = plan(s);
           return {
