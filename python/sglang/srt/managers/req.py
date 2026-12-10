@@ -27,7 +27,6 @@ from functools import cached_property
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
-import msgspec
 import numpy as np
 import torch
 
@@ -1636,7 +1635,6 @@ class Req(ReqDllmMixin):
                 "skip_special_tokens": sp.skip_special_tokens,
                 "spaces_between_special_tokens": sp.spaces_between_special_tokens,
                 "no_stop_trim": sp.no_stop_trim,
-                "watermark": msgspec.to_builtins(sp.watermark),
             },
             "return_logprob": False,
             "stream": False,

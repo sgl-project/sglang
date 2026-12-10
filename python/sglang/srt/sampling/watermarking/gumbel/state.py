@@ -123,7 +123,7 @@ class WatermarkState:
         self.write_positions[pool_indices] = (
             lengths.to(torch.int64) % self.context_window
         )
-        self.num_watermarked_contexts[pool_indices] = 0
+        self.num_watermarked_contexts.index_fill_(0, pool_indices, 0)
         if context_hash_history is None:
             return
         assert len(context_hash_history) == req_pool_indices.shape[0]
