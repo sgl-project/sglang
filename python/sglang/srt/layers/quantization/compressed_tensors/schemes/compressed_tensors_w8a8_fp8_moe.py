@@ -27,7 +27,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
-    repack_moe_fp8_layer_for_marlin,
+    prepare_moe_fp8_layer_for_marlin,
 )
 from sglang.srt.layers.quantization.utils import (
     all_close_1d,
@@ -35,7 +35,7 @@ from sglang.srt.layers.quantization.utils import (
     swap_w13_to_w31,
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_hip, is_sail, is_xpu
+from sglang.srt.utils import is_sail, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
@@ -47,7 +47,6 @@ if TYPE_CHECKING:
 
 __all__ = ["CompressedTensorsW8A8Fp8MoE"]
 
-_is_hip = is_hip()
 _is_xpu = is_xpu()
 _is_sail = is_sail()
 _use_aiter = use_aiter()
@@ -266,14 +265,15 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
     def process_weights_after_loading(self, layer: torch.nn.Module | FusedMoE) -> None:
         if self.use_marlin:
             # No activation scales or gate/up requant in W8A16: repack before any fold.
+            block_size = [1, 128]
             if self.weight_quant.strategy == QuantizationStrategy.TENSOR:
-                repack_moe_fp8_layer_for_marlin(layer, "tensor")
+                # Per-expert or per-gate/up-half scale.
+                block_size = [layer.intermediate_size_per_partition, 128]
             elif self.block_quant:
-                repack_moe_fp8_layer_for_marlin(
-                    layer, "block", block_n=self.weight_block_size[0]
-                )
-            else:
-                repack_moe_fp8_layer_for_marlin(layer, "channel")
+                block_size = self.weight_block_size
+            prepare_moe_fp8_layer_for_marlin(
+                layer, block_size, torch.bfloat16, scales="weight_scale"
+            )
             return
 
         # Fp8 moe kernels require a single activation scale.

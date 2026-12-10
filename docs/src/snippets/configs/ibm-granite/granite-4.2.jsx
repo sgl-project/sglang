@@ -68,7 +68,6 @@ export const config = {
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "xeon" ? {} : deltas,
     attention: {
       showWhen: (base) => base.hw !== "xeon",
       knobs: [

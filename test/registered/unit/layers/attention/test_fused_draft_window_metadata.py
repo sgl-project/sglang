@@ -13,6 +13,7 @@ import torch
 from torch import nn
 
 from sglang.srt.layers.attention import aiter_backend as ab
+from sglang.srt.layers.attention import flashattention_backend as fa
 from sglang.srt.layers.attention import flashinfer_backend as fb
 from sglang.srt.layers.attention import triton_backend as tb
 from sglang.srt.layers.attention import trtllm_mha_backend as tm
@@ -21,7 +22,13 @@ from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
-from sglang.srt.mem_cache.kv.decl import MHAGeometry, WindowLayers, kv_layer_decls
+from sglang.srt.mem_cache.kv.decl import (
+    FullLifetime,
+    MHAGeometry,
+    WindowLayers,
+    WindowLifetime,
+    kv_layer_decls,
+)
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.kv.routed_cache import RoutedKVCache
@@ -38,10 +45,16 @@ from sglang.srt.mem_cache.layout.fused_draft import (
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_draft_pool import bind_fused_draft
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, publish, reset_context
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    publish,
+    reset_context,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
-from sglang.srt.utils import is_cuda
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.utils import is_cuda, is_sm100_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods import (
     dense_attention as _kit,
@@ -87,10 +100,8 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             ),
             num_runners=1,
             ctx=PlacementContext(
-                host_names=(
-                    ("full", f"window_{target_window}") if target_window else ("full",)
-                ),
-                target_windows=(target_window,) if target_window else (),
+                target_lifetimes=(FullLifetime(),)
+                + ((WindowLifetime(window=target_window),) if target_window else ()),
             ),
             store_dtype=torch.bfloat16,
         )
@@ -556,11 +567,16 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             )
         )
 
-    def _trtllm_verify_backend(
-        self, window, *, full_layer=False, window_attn_type=AttentionType.ENCODER_ONLY
+    def _encoder_only_verify_backend(
+        self,
+        window,
+        *,
+        full_layer=False,
+        window_attn_type=AttentionType.ENCODER_ONLY,
+        backend="trtllm_mha",
     ):
-        """A trtllm_mha backend built by its own init for the fused window
-        draft, whose layers run ENCODER_ONLY as a non-causal DFLASH draft's do;
+        """A ``backend`` built by its own init for the fused window draft,
+        whose layers run ENCODER_ONLY as a non-causal DFLASH draft's do;
         with ``full_layer``, a second ENCODER_ONLY layer lives on the full band."""
         override = get_parallel().override(attn_tp_size=1, attn_dcp_rank=0)
         override.__enter__()
@@ -568,7 +584,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         self._fixture(window, 128, backend_kind="trtllm", full_layer=full_layer)
         case = DenseAttentionCase(
             name="fused_draft_encoder_only_verify",
-            backend="trtllm_mha",
+            backend=backend,
             forward_mode=ForwardMode.TARGET_VERIFY,
             num_heads=1,
             num_kv_heads=1,
@@ -612,23 +628,34 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             )
             for layer_id in ((0, 1) if full_layer else (0,))
         )
+        self.verify_layers = runner.model
+        if backend == "fa4":
+            # The kit marks any windowed config chunked-local; a DFLASH draft's
+            # window layers are sliding-window.
+            runner.model_config.is_local_attention_model = False
+            # Sizes the verify width the graph tables cover: the draft block.
+            runner.spec_algorithm = SpeculativeAlgorithm.DFLASH
+            return fa.FlashAttentionBackend(runner, fa_impl_ver=4)
         return tm.TRTLLMHAAttnBackend(runner)
 
-    def _verify_batch(self, seq_len):
+    def _verify_batch(self, seq_len, *, write=False):
         seq_lens = torch.tensor([seq_len], dtype=torch.int32, device="cuda")
         rows = torch.zeros(1, dtype=torch.int64, device="cuda")
+        written = self.virtual[seq_len : seq_len + _VERIFY] if write else None
         plan = self.reader.plan(
             req_pool_indices=rows,
             seq_lens=seq_lens,
             seq_lens_cpu=None,
-            write_virtual=None,
+            write_virtual=written,
             read_extent=_VERIFY,
         )
-        return SimpleNamespace(
+        batch = SimpleNamespace(
             batch_size=1,
             forward_mode=ForwardMode.TARGET_VERIFY,
             req_pool_indices=rows,
             seq_lens=seq_lens,
+            seq_lens_cpu=None,
+            encoder_lens=None,
             input_ids=torch.zeros(_VERIFY, dtype=torch.int64, device="cuda"),
             positions=torch.arange(_VERIFY, dtype=torch.int64, device="cuda"),
             ragged_verify_layout=None,
@@ -636,6 +663,9 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             out_cache_loc=None,
             spec_info=None,
         )
+        if write:
+            plan.bind(batch, self.reader)
+        return batch
 
     def _assert_encoder_rows_read(self, metadata, kind, seq_len, window):
         """Every expanded verify row reads ``kind``'s ids over the window that
@@ -652,14 +682,16 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         self.assertTrue(torch.equal(rows, expected[live].expand_as(rows)))
 
     @unittest.skipUnless(is_cuda(), "trtllm_mha runs on CUDA only")
-    def test_trtllm_encoder_only_verify_reads_the_window_table(self):
+    def test_trtllm_expanded_encoder_only_verify_reads_the_window_table(self):
         """An all-sliding non-causal DFLASH draft on a window band verifies
-        through the ENCODER_ONLY rows, which take one page table for every
+        through expanded ENCODER_ONLY rows, which take one page table for every
         layer. Those rows must hold the window ids in eager metadata and on
         every graph replay; the full table holds other ids for the same
         tokens, so a draft reading it attends the wrong KV without failing."""
         window, seq_len = 64, 300
-        backend = self._trtllm_verify_backend(window)
+        backend = self._encoder_only_verify_backend(window)
+        if not backend.expand_encoder_only_verify:
+            self.skipTest("expanded ENCODER_ONLY BF16 verify requires XQA")
         self.assertTrue(backend._encoder_only_reads_swa)
 
         backend.init_forward_metadata(self._verify_batch(seq_len))
@@ -689,25 +721,116 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
             )
 
     @unittest.skipUnless(is_cuda(), "trtllm_mha runs on CUDA only")
-    def test_trtllm_encoder_only_verify_across_both_bands_is_refused(self):
-        """The ENCODER_ONLY rows take one table for all their layers, so either
-        table reads the wrong KV for the layers on the other band."""
+    def test_trtllm_expanded_encoder_only_verify_across_both_bands_is_refused(self):
+        """Expanded ENCODER_ONLY rows take one table for all their layers, so
+        either table reads the wrong KV for the layers on the other band."""
+        if not (get_platform().is_sm90 or get_platform().is_sm120):
+            self.skipTest("expanded ENCODER_ONLY BF16 verify requires XQA")
         with self.assertRaisesRegex(ValueError, "both the window and full bands"):
-            self._trtllm_verify_backend(64, full_layer=True)
+            self._encoder_only_verify_backend(64, full_layer=True)
+
+    @unittest.skipUnless(is_sm100_supported(), "BF16 GenMHA runs on SM100 only")
+    def test_trtllm_nonexpanded_encoder_only_verify_uses_per_layer_tables(self):
+        """Ordinary SM100/BF16 GenMHA folds verify into the GQA group, so each
+        ENCODER_ONLY layer reads the table for its own band."""
+        window, seq_len = 64, 300
+        backend = self._encoder_only_verify_backend(window, full_layer=True)
+        self.assertFalse(backend.expand_encoder_only_verify)
+        self.assertFalse(backend._encoder_only_reads_swa)
+
+        batch = self._verify_batch(seq_len)
+        backend.init_forward_metadata(batch)
+        metadata = backend.forward_metadata
+        self.assertIsNone(metadata.encoder_page_table)
+        self.assertIs(
+            backend._get_layer_page_table(self.verify_layers[0], batch),
+            metadata.swa_page_table,
+        )
+        self.assertIs(
+            backend._get_layer_page_table(self.verify_layers[1], batch),
+            metadata.page_table,
+        )
 
     @unittest.skipUnless(is_cuda(), "trtllm_mha runs on CUDA only")
     def test_trtllm_causal_window_layer_keeps_the_full_table(self):
         """A causal-default DFLASH draft runs its window layers as DECODER, so
         only its full layer verifies ENCODER_ONLY; it must not be refused."""
         window, seq_len = 64, 300
-        backend = self._trtllm_verify_backend(
+        backend = self._encoder_only_verify_backend(
             window, full_layer=True, window_attn_type=AttentionType.DECODER
         )
         self.assertFalse(backend._encoder_only_reads_swa)
-        backend.init_forward_metadata(self._verify_batch(seq_len))
-        self._assert_encoder_rows_read(
-            backend.forward_metadata, IdSpaceKind.FULL, seq_len, window
+        batch = self._verify_batch(seq_len)
+        backend.init_forward_metadata(batch)
+        if backend.expand_encoder_only_verify:
+            self._assert_encoder_rows_read(
+                backend.forward_metadata, IdSpaceKind.FULL, seq_len, window
+            )
+        else:
+            self.assertIsNone(backend.forward_metadata.encoder_page_table)
+            self.assertIs(
+                backend._get_layer_page_table(self.verify_layers[1], batch),
+                backend.forward_metadata.page_table,
+            )
+
+    def _assert_fa4_verify_uses_window_ids(self, backend, batch, seq_len, window):
+        layer = self.verify_layers[0]
+        seen = {}
+
+        def kernel(**kwargs):
+            seen.update(kwargs)
+            return torch.zeros_like(kwargs["q"])
+
+        q = torch.zeros((_VERIFY, 1, 8), dtype=torch.bfloat16, device="cuda")
+        k = (torch.arange(_VERIFY * 8, device="cuda") + seq_len % 64).view(-1, 1, 8)
+        k = k.to(torch.bfloat16)
+        with patch.object(backend, "flash_attn_with_kvcache", side_effect=kernel):
+            backend.forward_extend(q, k, -k, layer, batch, save_kv_cache=True)
+        window_ids = self.reader.space(IdSpaceKind.SLIDING_WINDOW).ids(self.virtual)
+        written = window_ids[seq_len : seq_len + _VERIFY]
+        key_cache, value_cache = backend.kv_layers.read(layer.layer_id).kv()
+        self.assertTrue(torch.equal(key_cache.view(-1, 1, 8)[written], k))
+        self.assertTrue(torch.equal(value_cache.view(-1, 1, 8)[written], -k))
+        # The first draft token attends back to `window` tokens before it.
+        reads = slice(seq_len - window, seq_len + _VERIFY)
+        full_ids = self.allocator.translate_kv_loc(self.virtual)
+        self.assertFalse(torch.equal(window_ids[reads], full_ids[reads]))
+        self.assertTrue(
+            torch.equal(seen["page_table"][0, reads].to(torch.int64), window_ids[reads])
         )
+
+    @unittest.skipUnless(is_sm100_supported(), "fa4 runs on SM100 only")
+    def test_fa4_encoder_only_verify_uses_the_window_ids(self):
+        """An all-sliding non-causal DFLASH draft on a window band, verified by
+        fa4: the window layer must use the window ids in eager metadata
+        and on every graph replay, for its writes and its reads. The full
+        table holds other ids for the same tokens, so using it attends the wrong
+        KV without failing."""
+        window, seq_len = 64, 300
+        backend = self._encoder_only_verify_backend(window, backend="fa4")
+        self.assertTrue(backend.use_sliding_window_kv_pool)
+
+        batch = self._verify_batch(seq_len, write=True)
+        backend.init_forward_metadata(batch)
+        self._assert_fa4_verify_uses_window_ids(backend, batch, seq_len, window)
+
+        backend.init_cuda_graph_state(max_bs=1, max_num_tokens=_VERIFY)
+        batch = self._verify_batch(seq_len, write=True)
+        backend.init_forward_metadata_out_graph(batch, in_capture=True)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            backend.init_forward_metadata_in_graph(batch)
+        torch.cuda.current_stream().wait_stream(stream)
+        for length in (seq_len + 1, seq_len + 40):
+            replay = self._verify_batch(length, write=True)
+            batch.seq_lens.copy_(replay.seq_lens)
+            replay.iteration_ids.bind(batch, self.reader)
+            backend.init_forward_metadata_out_graph(batch, in_capture=False)
+            graph.replay()
+            torch.cuda.synchronize()
+            self._assert_fa4_verify_uses_window_ids(backend, batch, length, window)
 
     def test_aiter_refuses_a_routed_window_view_at_init(self):
         """BUG REGRESSION. With the draft backend lists gone, an aiter draft
@@ -743,7 +866,9 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                 },
             ),
             num_runners=1,
-            ctx=PlacementContext(host_names=("full", "swa"), target_windows=(128,)),
+            ctx=PlacementContext(
+                target_lifetimes=(FullLifetime(), WindowLifetime(window=128))
+            ),
             store_dtype=torch.bfloat16,
         ).placement
         self.assertEqual(placement.hosts(), ("full",))
