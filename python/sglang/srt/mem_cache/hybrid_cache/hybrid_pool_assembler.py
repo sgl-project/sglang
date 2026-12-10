@@ -19,6 +19,10 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     SidecarPoolSpec,
 )
+from sglang.srt.mem_cache.host_pool_wrapper import (
+    HostPoolWrapperMixin,
+    require_host_pool_contract,
+)
 from sglang.srt.mem_cache.hybrid_cache.host_pool_config import (
     HostPoolConfig,
     HostPoolGroupConfig,
@@ -46,9 +50,6 @@ from sglang.srt.mem_cache.pool_host.mha import (
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.npu_host_memory import (
     reserve_dsv4_paged_host_memory,
-)
-from sglang.srt.mem_cache.pool_host.page_interleave import (
-    PageInterleaveHostPool,
 )
 from sglang.srt.mem_cache.pool_host.page_unified import resolve_kv_host_geometry
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
@@ -217,13 +218,14 @@ def build_kv_host_pool(
         pool_label=pool_label,
         **kwargs,
     )
-    wrapper_fn = getattr(kv_pool, "get_host_pool_wrapper", None)
-    if wrapper_fn is not None:
-        wrapped = wrapper_fn(host_pool)
+    # A device pool may declare how its host mirror is composed: the sharded
+    # page-interleave facade, or a tier between HBM and host DRAM. The hook sees
+    # the pool that was just built, and None keeps it.
+    if isinstance(kv_pool, HostPoolWrapperMixin):
+        wrapped = kv_pool.get_host_pool_wrapper(host_pool)
         if wrapped is not None:
+            require_host_pool_contract(wrapped, device_pool=kv_pool)
             return wrapped
-    if isinstance(kv_pool, PageInterleaveKVPoolMixin):
-        return PageInterleaveHostPool(host_pool, kv_pool.placement)
     return host_pool
 
 

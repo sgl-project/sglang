@@ -88,6 +88,7 @@ from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache import page_interleave
+from sglang.srt.mem_cache.host_pool_wrapper import HostPoolWrapperMixin
 from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
@@ -179,33 +180,7 @@ class _ScratchSlot:
         self.resident_key: Optional[Tuple[int, int]] = None
 
 
-class HostPoolWrapperMixin:
-    """Let a device pool declare a wrapper for its HiCache host mirror.
-
-    ``build_kv_host_pool`` wraps the native host pool it built through this
-    hook when the device pool class opts in. The wrapper must expose the
-    ``HostKVCache`` contract -- the controller and the L2 transfer engine only
-    know that contract -- while buffers, kernels and lifecycle stay owned by
-    the native pool inside it.
-
-    Returning ``None`` means "no wrapper for this instance": the native pool
-    is used as-is, so a mixin can gate on configuration instead of forcing
-    every instance through the wrapper.
-
-    This generalises the assembler's existing ``PageInterleaveHostPool``
-    branch. "A device pool knows how its host mirror should be composed" is
-    the semantics that branch already implies; the mixin makes it available
-    to pools that are not page-interleave.
-    """
-
-    def get_host_pool_wrapper(self, native_pool):
-        """Return the host pool wrapper for ``native_pool``, or None."""
-        raise NotImplementedError(
-            "HostPoolWrapperMixin subclasses must implement get_host_pool_wrapper"
-        )
-
-
-class PageInterleaveKVPoolMixin:
+class PageInterleaveKVPoolMixin(HostPoolWrapperMixin):
     """Shard-generic state and mechanics; mixed into concrete pools below.
 
     Subclasses call ``_init_page_shard_state`` after the base pool has created
@@ -213,6 +188,21 @@ class PageInterleaveKVPoolMixin:
     shapes and dtypes) and ``_gather_pairs`` (pool buffer -> scratch tensor
     pairs of one layer).
     """
+
+    # ---- HiCache host mirror ------------------------------------------------
+
+    def get_host_pool_wrapper(self, native_pool):
+        """The host mirror is striped exactly like the device pool.
+
+        ``PageInterleaveHostPool`` composes owner-classed host slots over the
+        native pool's buffers, so every backup / load-back pairs device and
+        host pages of the same owner and each rank moves only its own stripe.
+        """
+        from sglang.srt.mem_cache.pool_host.page_interleave import (
+            PageInterleaveHostPool,
+        )
+
+        return PageInterleaveHostPool(native_pool, self.placement)
 
     # ---- init ---------------------------------------------------------------
 
