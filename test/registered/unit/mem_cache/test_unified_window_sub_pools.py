@@ -23,6 +23,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLAGeometry,
     WindowLayers,
     kv_layer_decls,
+    target_lifetimes,
     window_sub_pool_name,
 )
 from sglang.srt.mem_cache.kv.plan import (
@@ -33,8 +34,8 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
-register_cuda_ci(est_time=20, stage="extra-a", runner_config="1-gpu-small")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cuda_ci(est_time=15, stage="extra-a", runner_config="1-gpu-small")
 
 _MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16)
 _MLA = MLAGeometry(kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.bfloat16)
@@ -92,7 +93,6 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
         """A draft window equal to any target window shares that window's
         entries; one equal to none gets a band of its own, named by its length
         as a target window of that length would be."""
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
         from sglang.srt.mem_cache.layout.fused_draft import (
             DraftKVGeometry,
             DraftKVProfile,
@@ -123,10 +123,7 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
                         },
                     ),
                     num_runners=1,
-                    ctx=PlacementContext(
-                        host_names=sub_pool_names(decls),
-                        target_windows=target_windows,
-                    ),
+                    ctx=PlacementContext(target_lifetimes=target_lifetimes(decls)),
                     store_dtype=torch.bfloat16,
                 ).placement
                 self.assertEqual(placement.hosts(), (host,))
@@ -334,7 +331,8 @@ class TestSeveralWindowsAllocate(CustomTestCase):
 class TestTwoTargetWindowsRetire(CustomTestCase):
     def test_decode_retires_each_window_by_its_length(self):
         from sglang.srt.environ import envs
-        from sglang.srt.managers.schedule_batch import ReqKvInfo, ScheduleBatch
+        from sglang.srt.managers.req import ReqKvInfo
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
         from sglang.srt.mem_cache.base_prefix_cache import (
             EvictParams,
             InsertParams,
@@ -531,7 +529,7 @@ class TestThreeWindowTree(CustomTestCase):
         stays until the request's final unlock."""
         from types import SimpleNamespace
 
-        from sglang.srt.managers.schedule_batch import ReqKvInfo
+        from sglang.srt.managers.req import ReqKvInfo
         from sglang.srt.mem_cache.base_prefix_cache import (
             InsertParams,
             MatchPrefixParams,

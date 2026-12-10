@@ -5,7 +5,19 @@ from typing import TYPE_CHECKING, List, Optional
 
 import torch
 import torch_npu
-from sgl_kernel_npu.operators.attention import attention_sinks, attention_sinks_prefill
+from sgl_kernel_npu.operators.attention import (
+    attention_sinks,
+    attention_sinks_prefill,
+    attention_update,
+    flash_attention_qlens,
+    fused_infer_attention_score,
+    fused_infer_attention_score_get_max_workspace,
+    fused_infer_attention_score_out,
+    fused_infer_attention_score_v2,
+    kv_quant_sparse_flash_attention_torch_npu,
+    paged_attention,
+    paged_attention_mla,
+)
 
 from sglang.srt.configs.model_config import AttentionArch, is_deepseek_dsa
 from sglang.srt.dllm.config import DllmConfig
@@ -33,8 +45,8 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 )
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+    get_sparse_kv_offload_mode,
     get_sparsity_driven_kv_offload_sparse_context_len,
-    is_sparsity_driven_kv_offload_enabled,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -67,6 +79,9 @@ from sglang.srt.utils import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
+        LIMSelection,
+    )
     from sglang.srt.layers.radix_attention import RadixAttention
     from sglang.srt.model_executor.model_runner import ModelRunner
 
@@ -102,6 +117,14 @@ def _reshape_kv_for_fia_nz(
 
 @dataclass
 class ForwardMetadata:
+    # Eager fused prefill plan is owned by this forward.
+    sparse_kv_fused_prefill_plan: Optional[object] = None
+    # Current anchor plan, also consumed by following IndexShare layers. The
+    # tensors are owned by the sparse manager and updated inside graph replay.
+    sparse_kv_lim_plan: Optional[LIMSelection] = None
+    sparse_kv_offload_rows: Optional[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ] = None
     # calculated map for kv positions [bs * maxseqlen]
     block_tables: Optional[torch.Tensor] = None
 
@@ -308,9 +331,6 @@ def _cp_allgather_and_save_kv_npu(
     k shape: [S_local, tp_k_head_num, qk_head_dim]
     v shape: [S_local, tp_v_head_num, v_head_dim]
 
-    Equivalent to cp_allgather_and_save_kv_cache() in cp_utils.py, but uses
-    a single all-gather for both K and V.
-
     window_locs holds the pre-translated window write targets, by sub-pool, for
     hybrid SWA pools (None for non-SWA pools); set_kv_buffer never translates
     internally.
@@ -445,29 +465,47 @@ class AscendAttnBackend(AttentionBackend):
             self.dcp_fp8_sparse_attention = kv_quant_sparse_flash_attention
         self.graph_mode = False
         self.use_fa = get_bool_env_var("ASCEND_USE_FA", "False")
-        self.enable_sparsity_driven_kv_offload = is_sparsity_driven_kv_offload_enabled(
+        offload_mode = get_sparse_kv_offload_mode(
             model_config=model_runner.model_config,
             use_mla_backend=model_runner.use_mla_backend,
+            is_draft_worker=self.is_draft_worker,
         )
-        self.sparse_kv_manager = None
+        self.enable_sparsity_driven_kv_offload = offload_mode is not None
+        self.use_fused_sparse_kv = offload_mode == "fused"
         if self.enable_sparsity_driven_kv_offload:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.manager import (
-                SparseKVCacheManager,
-                register_sparse_kv_manager,
+            sparse_topk = get_sparsity_driven_kv_offload_sparse_context_len(
+                model_config=model_runner.model_config
             )
+            if self.use_fused_sparse_kv:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_attention import (
+                    forward_fused_sparse_kv_offload as sparse_kv_attention,
+                )
 
-            self.sparse_kv_manager = SparseKVCacheManager(
-                model_runner.req_to_token_pool,
-                model_runner.token_to_kv_pool_allocator,
-                sparse_context_len=get_sparsity_driven_kv_offload_sparse_context_len(
-                    model_config=model_runner.model_config
-                ),
-            )
-            register_sparse_kv_manager(self.sparse_kv_manager)
+                self.sparse_kv_manager = (
+                    model_runner.get_or_create_fused_sparse_kv_manager(sparse_topk)
+                )
+            else:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.attention import (
+                    forward_sparsity_driven_kv_offload as sparse_kv_attention,
+                )
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.manager import (
+                    SparseKVCacheManager,
+                    register_sparse_kv_manager,
+                )
+
+                self.sparse_kv_manager = SparseKVCacheManager(
+                    model_runner.req_to_token_pool,
+                    model_runner.token_to_kv_pool_allocator,
+                    sparse_topk,
+                )
+                register_sparse_kv_manager(self.sparse_kv_manager)
+            self.sparse_kv_attention = sparse_kv_attention
             logger.info(
                 "Sparsity-driven KV offload is enabled with manager %s.",
                 self.sparse_kv_manager,
             )
+        else:
+            self.sparse_kv_manager = None
         self.use_fia = get_bool_env_var("ASCEND_USE_FIA", "False")
         self.use_fias_v2_bsnd = (
             get_bool_env_var("SGLANG_NPU_USE_FIAS_V2_BSND", "False")
@@ -1054,6 +1092,8 @@ class AscendAttnBackend(AttentionBackend):
         metadata.fa_metadata.copy_(schedule)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if self.use_fused_sparse_kv:
+            self.sparse_kv_manager.budget.validate_batch_size(max_bs, "graph")
         total_context_len = self.max_kv_len + self.page_size - 1
         if self.speculative_num_draft_tokens is not None:
             total_context_len += self.speculative_num_draft_tokens
@@ -1161,7 +1201,7 @@ class AscendAttnBackend(AttentionBackend):
     ) -> ForwardMetadata:
         """Create and store the per-bs ForwardMetadata for CUDA graph capture."""
         metadata = self._create_forward_metadata()
-        if self.enable_sparsity_driven_kv_offload:
+        if self.enable_sparsity_driven_kv_offload and not self.use_fused_sparse_kv:
             from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_callback import (
                 register_npu_host_callback_stream,
             )
@@ -2077,7 +2117,7 @@ class AscendAttnBackend(AttentionBackend):
 
         assert q_nope.dtype == q_pe.dtype == torch.bfloat16
         # A packed pool hands back its K buffer in the record's one-byte dtype.
-        return torch_npu.npu_kv_quant_sparse_flash_attention(
+        return kv_quant_sparse_flash_attention_torch_npu(
             query=torch.cat((q_nope, q_pe), dim=-1).contiguous(),
             key=packed_kv,
             value=packed_kv,
@@ -2139,7 +2179,7 @@ class AscendAttnBackend(AttentionBackend):
             v_cache_paged = v_cache.view(
                 -1, self.page_size, layer.tp_v_head_num * layer.v_head_dim
             )
-            return torch_npu.npu_fused_infer_attention_score(
+            return fused_infer_attention_score(
                 query=q_chunk.contiguous(),
                 key=k_cache_paged,
                 value=v_cache_paged,
@@ -2324,6 +2364,13 @@ class AscendAttnBackend(AttentionBackend):
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
             topk_indices = _expand_dsa_sparse_indices(topk_indices)
             if self.dsa_dcp_target:
+                if self.kv_cache_dtype not in (torch.bfloat16, torch.float16):
+                    raise NotImplementedError(
+                        f"KV cache dtype {self.kv_cache_dtype} with decode "
+                        "context parallelism is not supported: the DCP sparse "
+                        "attention path has no FP8 handling and is validated "
+                        "only with bf16/fp16 KV."
+                    )
                 return forward_dcp_sparse_attention(
                     q_nope=q_nope,
                     q_rope=q_pe,
@@ -2438,11 +2485,7 @@ class AscendAttnBackend(AttentionBackend):
             )
         if topk_indices is not None:
             if self.enable_sparsity_driven_kv_offload:
-                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.attention import (
-                    forward_sparsity_driven_kv_offload,
-                )
-
-                return forward_sparsity_driven_kv_offload(
+                return self.sparse_kv_attention(
                     self,
                     q,
                     k,
@@ -2602,7 +2645,7 @@ class AscendAttnBackend(AttentionBackend):
                             ]
                         q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                         block_size = self.page_size
-                        attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                        attn_out, _ = fused_infer_attention_score_v2(
                             query=q,
                             key=k_cache.view(
                                 -1,
@@ -2670,7 +2713,7 @@ class AscendAttnBackend(AttentionBackend):
                             if q_len == 0:
                                 continue
                             total_kv_len = seq_lens_cpu[seq_idx]
-                            result, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                            result, _ = fused_infer_attention_score_v2(
                                 query=q[None, q_len_offset : q_len_offset + q_len],
                                 key=k_cache.view(
                                     -1,
@@ -2743,7 +2786,7 @@ class AscendAttnBackend(AttentionBackend):
                             data[: forward_batch.global_num_token_non_padded_cpu]
                             for data in [q, k, v]
                         ]
-                    attn_output, _ = torch_npu.npu_fused_infer_attention_score(
+                    attn_output, _ = fused_infer_attention_score(
                         query=q,
                         key=k_cache.view(
                             -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
@@ -2795,7 +2838,7 @@ class AscendAttnBackend(AttentionBackend):
                         if q_len == 0:
                             continue
                         total_kv_len = seq_lens_cpu[seq_idx]
-                        result, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                        result, _ = fused_infer_attention_score_v2(
                             query=q[None, q_len_offset : q_len_offset + q_len],
                             key=k_cache.view(
                                 -1,
@@ -2888,7 +2931,7 @@ class AscendAttnBackend(AttentionBackend):
                             dtype=query.dtype,
                             device=query.device,
                         )
-                        torch_npu._npu_flash_attention_qlens(
+                        flash_attention_qlens(
                             query=query,
                             key_cache=k_cache,
                             value_cache=v_cache,
@@ -3001,7 +3044,7 @@ class AscendAttnBackend(AttentionBackend):
                     v_full = torch.cat([v_pre_slice, v_cur_slice], dim=1)
 
                     attn_output[q_len_offset : q_len_offset + q_len] = (
-                        torch.ops.npu.npu_fused_infer_attention_score(
+                        fused_infer_attention_score(
                             q[None, q_len_offset : q_len_offset + q_len],
                             k_full,
                             v_full,
@@ -3036,7 +3079,7 @@ class AscendAttnBackend(AttentionBackend):
                 cu_query_lens = query_lens.cumsum(0).tolist()
                 q_nope, q_rope = q_nope.contiguous(), q_rope.contiguous()
 
-                attn_output, attn_lse = torch_npu.npu_fused_infer_attention_score_v2(
+                attn_output, attn_lse = fused_infer_attention_score_v2(
                     query=q_nope,
                     key=k_nope.contiguous(),
                     value=v.contiguous(),
@@ -3067,22 +3110,20 @@ class AscendAttnBackend(AttentionBackend):
 
                 k_rope = k_rope_cached.expand(-1, layer.tp_k_head_num, -1)
                 prefix_lens = self.forward_metadata.prefix_lens
-                prefix_output, prefix_lse = (
-                    torch_npu.npu_fused_infer_attention_score_v2(
-                        query=q_nope,
-                        key=k_nope.contiguous(),
-                        value=v.contiguous(),
-                        query_rope=q_rope,
-                        key_rope=k_rope.contiguous(),
-                        num_query_heads=layer.tp_q_head_num,
-                        num_key_value_heads=layer.tp_k_head_num,
-                        input_layout="TND",
-                        actual_seq_qlen=cu_query_lens,
-                        actual_seq_kvlen=prefix_lens.cumsum(0).tolist(),
-                        sparse_mode=0,
-                        softmax_scale=layer.scaling,
-                        return_softmax_lse=True,
-                    )
+                prefix_output, prefix_lse = fused_infer_attention_score_v2(
+                    query=q_nope,
+                    key=k_nope.contiguous(),
+                    value=v.contiguous(),
+                    query_rope=q_rope,
+                    key_rope=k_rope.contiguous(),
+                    num_query_heads=layer.tp_q_head_num,
+                    num_key_value_heads=layer.tp_k_head_num,
+                    input_layout="TND",
+                    actual_seq_qlen=cu_query_lens,
+                    actual_seq_kvlen=prefix_lens.cumsum(0).tolist(),
+                    sparse_mode=0,
+                    softmax_scale=layer.scaling,
+                    return_softmax_lse=True,
                 )
 
                 query_start = 0
@@ -3092,7 +3133,7 @@ class AscendAttnBackend(AttentionBackend):
                         prefix_lse[query_start:query_end].fill_(-float("inf"))
                     query_start = query_end
 
-                attn_output, _ = torch_npu.npu_attention_update(
+                attn_output, _ = attention_update(
                     (attn_lse.reshape(-1), prefix_lse.reshape(-1)),
                     (
                         attn_output.float().reshape(-1, layer.v_head_dim),
@@ -3127,7 +3168,7 @@ class AscendAttnBackend(AttentionBackend):
                 q_len_offset = 0
                 for q_len in forward_batch.extend_seq_lens_cpu:
                     attn_output[q_len_offset : q_len_offset + q_len] = (
-                        torch.ops.npu.npu_fused_infer_attention_score(
+                        fused_infer_attention_score(
                             q[None, q_len_offset : q_len_offset + q_len],
                             k[None, q_len_offset : q_len_offset + q_len],
                             v[None, q_len_offset : q_len_offset + q_len].contiguous(),
@@ -3188,7 +3229,7 @@ class AscendAttnBackend(AttentionBackend):
                     [layer.v_head_dim, self.qk_rope_head_dim], dim=-1
                 )
 
-                attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                attn_output, _ = fused_infer_attention_score(
                     q_nope,
                     k_nope.contiguous(),
                     v.contiguous(),
@@ -3270,7 +3311,7 @@ class AscendAttnBackend(AttentionBackend):
                 .tolist()
             )
 
-        attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+        attn_output, _ = fused_infer_attention_score(
             query,
             k_cache.view(-1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim),
             v_cache.view(-1, self.page_size, layer.tp_v_head_num * layer.v_head_dim),
@@ -3354,7 +3395,7 @@ class AscendAttnBackend(AttentionBackend):
         if modelslim_kv_scheme is not None:
             # The model compensates the BF16 side by sq*sc before FIA
             # applies sq*sc to QK and sc to PV.
-            attn_output, softmax_lse = torch_npu.npu_fused_infer_attention_score_v2(
+            attn_output, softmax_lse = fused_infer_attention_score_v2(
                 q_nope.contiguous(),
                 kv_cache,
                 kv_cache,
@@ -3380,7 +3421,7 @@ class AscendAttnBackend(AttentionBackend):
             fia_kwargs = {}
             if actual_seq_lengths is not None:
                 fia_kwargs["actual_seq_lengths"] = actual_seq_lengths
-            attn_output, softmax_lse = torch.ops.npu.npu_fused_infer_attention_score(
+            attn_output, softmax_lse = fused_infer_attention_score(
                 q_nope.contiguous(),
                 kv_cache,
                 kv_cache,
@@ -3592,7 +3633,7 @@ class AscendAttnBackend(AttentionBackend):
                 sparse_mode = 4 if is_swa_layer else 3
 
             if self.is_hybrid_swa or self.use_fias_v2_bsnd:
-                attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                attn_output, _ = fused_infer_attention_score_v2(
                     query,
                     k_cache,
                     v_cache,
@@ -3615,7 +3656,7 @@ class AscendAttnBackend(AttentionBackend):
                     learnable_sink=sinks,
                 )
             else:
-                attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                attn_output, _ = fused_infer_attention_score(
                     query,
                     k_cache,
                     v_cache,
@@ -3832,7 +3873,7 @@ class AscendAttnBackend(AttentionBackend):
                             value_quant_mode=0,
                             out_dtype=modelslim_kv_scheme.compute_dtype,
                         )
-                    attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                    attn_output, _ = fused_infer_attention_score_v2(
                         q_nope_bnsd,
                         c_kv_cache,
                         c_kv_cache,
@@ -3863,7 +3904,7 @@ class AscendAttnBackend(AttentionBackend):
                     )
             elif modelslim_kv_scheme is not None:
                 # The model has compensated the BF16 side by sq*sc.
-                attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                attn_output, _ = fused_infer_attention_score_v2(
                     q_nope,
                     c_kv_cache,
                     c_kv_cache,
@@ -3913,32 +3954,30 @@ class AscendAttnBackend(AttentionBackend):
                         else FULL_ATTENTION_WINDOW
                     )
                     verify_next_tokens = 0
-                workspace = (
-                    torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                        q_nope,
-                        c_kv_cache,
-                        c_kv_cache,
-                        query_rope=q_rope,
-                        key_rope=k_rope_cache,
-                        num_heads=num_query_heads,
-                        num_key_value_heads=layer.tp_k_head_num,
-                        input_layout="TND",
-                        scale=layer.scaling,
-                        antiquant_mode=0,
-                        antiquant_scale=None,
-                        block_table=block_table,
-                        block_size=self.page_size,
-                        sparse_mode=verify_sparse_mode,
-                        atten_mask=verify_mask,
-                        actual_seq_lengths=actual_seq_lengths,
-                        actual_seq_lengths_kv=actual_seq_lengths_kv,
-                        pre_tokens=verify_pre_tokens,
-                        next_tokens=verify_next_tokens,
-                    )
+                workspace = fused_infer_attention_score_get_max_workspace(
+                    q_nope,
+                    c_kv_cache,
+                    c_kv_cache,
+                    query_rope=q_rope,
+                    key_rope=k_rope_cache,
+                    num_heads=num_query_heads,
+                    num_key_value_heads=layer.tp_k_head_num,
+                    input_layout="TND",
+                    scale=layer.scaling,
+                    antiquant_mode=0,
+                    antiquant_scale=None,
+                    block_table=block_table,
+                    block_size=self.page_size,
+                    sparse_mode=verify_sparse_mode,
+                    atten_mask=verify_mask,
+                    actual_seq_lengths=actual_seq_lengths,
+                    actual_seq_lengths_kv=actual_seq_lengths_kv,
+                    pre_tokens=verify_pre_tokens,
+                    next_tokens=verify_next_tokens,
                 )
                 attn_output = torch.empty_like(q_nope, dtype=q.dtype, device=q.device)
                 softmax_lse = torch.empty(1, dtype=q.dtype, device=q.device)
-                torch_npu.npu_fused_infer_attention_score.out(
+                fused_infer_attention_score_out(
                     q_nope,
                     c_kv_cache,
                     c_kv_cache,
@@ -4091,7 +4130,7 @@ class AscendAttnBackend(AttentionBackend):
                 else:
                     sparse_mode = 3
 
-                attn_output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                attn_output, _ = fused_infer_attention_score_v2(
                     query,
                     k_cache,
                     v_cache,
@@ -4161,7 +4200,7 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_len_kv = seq_lens_cpu_int.cpu().int().tolist()
 
             num_tokens = query.shape[0]
-            workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+            workspace = fused_infer_attention_score_get_max_workspace(
                 query,
                 k_cache,
                 v_cache,
@@ -4181,7 +4220,7 @@ class AscendAttnBackend(AttentionBackend):
                 device=q.device,
             )
             softmax_lse = torch.empty(1, dtype=q.dtype, device=q.device)
-            torch_npu.npu_fused_infer_attention_score.out(
+            fused_infer_attention_score_out(
                 query,
                 k_cache,
                 v_cache,
@@ -4254,7 +4293,7 @@ class AscendAttnBackend(AttentionBackend):
 
             if modelslim_kv_scheme is not None:
                 num_heads = q_nope.shape[-2]
-                output, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                output, _ = fused_infer_attention_score_v2(
                     q_nope,
                     c_kv_cache,
                     c_kv_cache,
@@ -4280,7 +4319,7 @@ class AscendAttnBackend(AttentionBackend):
                     -1, layer.tp_q_head_num * layer.v_head_dim
                 )
 
-            workspace = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+            workspace = fused_infer_attention_score_get_max_workspace(
                 q_nope,
                 c_kv_cache,
                 c_kv_cache,
@@ -4300,7 +4339,7 @@ class AscendAttnBackend(AttentionBackend):
             output = torch.empty_like(q_nope, dtype=q.dtype, device=q.device)
             softmax_lse = torch.empty(1, dtype=q.dtype, device=q.device)
 
-            torch_npu.npu_fused_infer_attention_score.out(
+            fused_infer_attention_score_out(
                 q_nope,
                 c_kv_cache,
                 c_kv_cache,
@@ -4347,11 +4386,7 @@ class AscendAttnBackend(AttentionBackend):
                 save_kv_cache = False
         if topk_indices is not None:
             if self.enable_sparsity_driven_kv_offload:
-                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.attention import (
-                    forward_sparsity_driven_kv_offload,
-                )
-
-                return forward_sparsity_driven_kv_offload(
+                return self.sparse_kv_attention(
                     self,
                     q,
                     k,
@@ -4501,7 +4536,7 @@ class AscendAttnBackend(AttentionBackend):
                             layer.sliding_window_size,
                         )
 
-                    attn_out, _ = torch_npu.npu_fused_infer_attention_score_v2(
+                    attn_out, _ = fused_infer_attention_score_v2(
                         q.view(
                             forward_batch.batch_size,
                             -1,
@@ -4554,7 +4589,7 @@ class AscendAttnBackend(AttentionBackend):
                 num_token_padding = q.shape[0]
                 actual_bs = self.forward_metadata.block_tables.shape[0]
                 q = q[:actual_bs]
-                attn_output, _ = torch.ops.npu.npu_fused_infer_attention_score(
+                attn_output, _ = fused_infer_attention_score(
                     q.view(
                         -1,
                         1,
@@ -4619,7 +4654,7 @@ class AscendAttnBackend(AttentionBackend):
                         device=query.device,
                     )
 
-                    torch_npu._npu_paged_attention(
+                    paged_attention(
                         query=query,
                         key_cache=k_cache,
                         value_cache=v_cache,
@@ -4696,8 +4731,7 @@ class AscendAttnBackend(AttentionBackend):
             kv_c = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
             k_pe = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
-            if self.use_fia and (layer.tp_q_head_num // layer.tp_k_head_num) >= 8:
-                """layer.tp_q_head_num // layer.tp_k_head_num < 8 will support in the later version of CANN"""
+            if self.use_fia:
                 if is_fia_nz():
                     kv_c = _reshape_kv_for_fia_nz(
                         kv_c, layer.tp_k_head_num, self.kv_lora_rank, self.page_size
@@ -4750,7 +4784,7 @@ class AscendAttnBackend(AttentionBackend):
                     dtype=q.dtype,
                     device=q.device,
                 )
-                torch_npu._npu_paged_attention_mla(
+                paged_attention_mla(
                     query=query,
                     key_cache=kv_c_and_k_pe_cache,
                     num_kv_heads=layer.tp_k_head_num,

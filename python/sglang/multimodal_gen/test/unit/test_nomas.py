@@ -2,6 +2,7 @@
 """Weightless Nomas tests: DiT segment session, pipeline stages and request contracts."""
 
 import json
+from contextlib import nullcontext
 from dataclasses import fields
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -390,6 +391,44 @@ def tiny_decoder():
         head_dim=32,
     )
     return NomasPixelUMMDecoder(NomasVAEConfig(arch_config=arch)).eval()
+
+
+@pytest.mark.parametrize("offload", [False, True])
+def test_pixelumm_decode_under_offload_execution_context(offload):
+    from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor import (
+        PipelineExecutor,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.nomas.stages import (
+        NomasDecodingStage,
+    )
+    from sglang.multimodal_gen.runtime.server_args import set_global_server_args
+
+    args = SimpleNamespace(
+        pipeline_config=NomasPipelineConfig(vae_precision="fp32"),
+        component_precisions={},
+        disable_autocast=True,
+        enable_torch_compile=False,
+        use_fsdp_inference=False,
+        should_cpu_offload_component=lambda name: offload and name == "vae",
+    )
+    set_global_server_args(args)
+    decoder = tiny_decoder()
+    stage = NomasDecodingStage(decoder)
+    latent = torch.randn(1, 32, 2, 2, 2)
+    raw = decoder.decode(latent).sample
+    assert raw.is_inference()
+    expected = (raw / 2 + 0.5).clamp(0, 1)
+    with (
+        patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.decoding.get_local_torch_device",
+            return_value=torch.device("cpu"),
+        ),
+        torch.inference_mode(),
+        PipelineExecutor._stage_execution_context(stage, args),
+    ):
+        assert torch.is_inference_mode_enabled() is not offload
+        pixels = stage.decode(latent, args, vae_dtype=torch.float32)
+    torch.testing.assert_close(pixels, expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA fusion")
@@ -1447,13 +1486,21 @@ def test_fp8_transfer_preserves_bytes_and_blocking_semantics(non_blocking):
     layer.weight_scale_inv.data = torch.full((2, 2), 0.01003).pin_memory()
     expected = {name: value.clone() for name, value in model.named_parameters()}
     stream = torch.cuda.Stream()
-    ready = torch.cuda.Event()
-    with torch.cuda.stream(stream):
-        # A blocking copy would also wait for this preceding stream work.
-        torch.cuda._sleep(100_000_000)
-        ready.record()
-        model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
-    assert ready.query() is (not non_blocking)
+    previous_mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error" if non_blocking else "warn")
+        # observe the copy's synchronization directly, independent of runner speed
+        expected_sync = (
+            nullcontext()
+            if non_blocking
+            else pytest.warns(
+                UserWarning, match="called a synchronizing CUDA operation"
+            )
+        )
+        with torch.cuda.stream(stream), expected_sync:
+            model.to("cuda", dtype=torch.bfloat16, non_blocking=non_blocking)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous_mode)
     stream.synchronize()
     for name, value in model.named_parameters():
         assert value.is_cuda
