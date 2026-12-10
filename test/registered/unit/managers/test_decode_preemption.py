@@ -2,6 +2,7 @@
 
 import unittest
 from array import array
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
