@@ -39,8 +39,8 @@ fn report(running: u64, waiting: u64, kv_tokens: u64, pending: u64) -> LoadStat 
             total_prefill_uncached_tokens: 0,
             total_prefill_busy_us: 0,
         }),
+        telemetry: None,
     }
-    telemetry: None,
 }
 
 fn reject(name: &str) -> Decision {
