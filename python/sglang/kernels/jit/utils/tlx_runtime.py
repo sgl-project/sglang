@@ -48,6 +48,17 @@ class InvalidInput(ValueError):
     """Upstream ``tlx.ops`` ``InvalidInput``: inputs outside the vendored TLX kernel's contract."""
 
 
+_TLX_MODULE = "triton.language.extra.tlx"
+
+
+def tlx_missing(error: ImportError) -> bool:
+    """Whether ``error`` means this Triton has no TLX (neither fbtriton nor uTLX), so a TLX path may quietly fall back;
+    any other import failure, such as a stale SGLang module path, is a bug the caller should re-raise."""
+    return error.name is not None and (
+        error.name == _TLX_MODULE or _TLX_MODULE.startswith(error.name + ".")
+    )
+
+
 @functools.cache
 def add_missing_triton_knobs() -> None:
     """Define fbtriton-only instrumentation knobs as False on stock Triton; a no-op on fbtriton.

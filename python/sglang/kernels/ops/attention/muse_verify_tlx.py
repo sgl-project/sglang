@@ -16,6 +16,8 @@ import functools
 import torch
 import triton
 
+from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
+
 QL = 8
 GQA = 8
 HEAD_DIM = 64
@@ -33,7 +35,10 @@ def _kernels():
 def available() -> bool:
     try:
         _kernels()
-    except Exception:  # noqa: BLE001  (no TLX: the FlyDSL / Triton verify kernels stay in charge)
+    except ImportError as e:
+        # No TLX: the FlyDSL / Triton verify kernels stay in charge.
+        if not tlx_missing(e):
+            raise
         return False
     return True
 

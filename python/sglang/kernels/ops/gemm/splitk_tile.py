@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
 from sglang.srt.environ import envs
 
 
@@ -68,7 +69,9 @@ def wait_stores(anchor):
 def tlx_available() -> bool:
     try:
         from sglang.kernels.ops.gemm import tlx_splitk  # noqa: F401
-    except Exception:  # noqa: BLE001  (no uTLX / fbtriton TLX in this Triton)
+    except ImportError as e:
+        if not tlx_missing(e):
+            raise
         return False
     return True
 
