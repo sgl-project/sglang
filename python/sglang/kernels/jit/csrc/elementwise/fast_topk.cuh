@@ -356,39 +356,59 @@ SGL_DEVICE void write_selected(
     const Threshold thr) {
   __shared__ int s_warp_sums[kNumWarps];
   if (thr.marked) {
-    // Scan one 32-entry bitmap word per thread. The radix candidate buffers are free
-    // by now and hold the per-word prefixes.
+    // Thread t holds bitmap word t. Only the warps that hold live words scan them, rounded
+    // up to whole 64-lane HIP waves; one barrier publishes the warp totals.
     extern __shared__ int s_word_before[];
+    const int num_words = (length + 31) / 32;
+    const int num_scan_warps = 2 * ((num_words + 63) / 64);
+    const uint32_t lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
     const int word = threadIdx.x;
-    const bool live = word < (length + 31) / 32;
-    const uint32_t sel = live ? s_selected_bits[word] : 0;
-    const uint32_t tie = live ? s_tie_bits[word] : 0;
-    int total;
-    const int word_before = block_exclusive_sum((__popc(sel) << 16) | __popc(tie), s_warp_sums, total);
-    if (length > 2 * int(kThreadsPerBlock)) {
+    const bool dense = length <= 2 * int(kThreadsPerBlock);
+    uint32_t sel = 0;
+    uint32_t tie = 0;
+    int before = 0;
+    if (warp < num_scan_warps) {
+      if (word < num_words) {
+        sel = s_selected_bits[word];
+        tie = s_tie_bits[word];
+      }
+      const int count = (__popc(sel) << 16) | __popc(tie);
+      const int inclusive = device::warp::inclusive_sum<32>(count, lane);
+      if (lane == 31) s_warp_sums[warp] = inclusive;
+      before = inclusive - count;
+      if (dense) s_word_before[word] = before;
+    }
+    __syncthreads();
+    if (!dense) {
       // Long rows select sparsely: each thread walks the set bits of its own word.
-      write_word<kTopK>(indice, word * 32, sel, tie, word_before >> 16, word_before & 0xFFFF, thr.remain);
+      if (warp >= num_scan_warps) return;
+      const int earlier = int(lane) < warp ? s_warp_sums[lane] : 0;
+      before += device::warp::reduce_sum<32>(earlier);
+      write_word<kTopK>(indice, word * 32, sel, tie, before >> 16, before & 0xFFFF, thr.remain);
       return;
     }
-    // Short rows select densely: spread the writes over all threads.
-    s_word_before[word] = word_before;
-    __syncthreads();
-    for (int idx = threadIdx.x; idx < length; idx += kThreadsPerBlock) {
+    // Short rows select densely: spread the writes over all threads. Entry idx lies in
+    // word idx / 32 of warp k = idx / 1024, after the totals of warps 0..k-1.
+    int warp_base = 0;
+    for (int idx = threadIdx.x, k = 0; idx < length; idx += kThreadsPerBlock, ++k) {
       const int w = idx >> 5;
       const uint32_t bit = 1u << (idx & 31);
       const uint32_t w_sel = s_selected_bits[w];
       const uint32_t w_tie = s_tie_bits[w];
-      if (!((w_sel | w_tie) & bit)) continue;
-      const int before = s_word_before[w];
-      const int s_rank = (before >> 16) + __popc(w_sel & (bit - 1));
-      const int t_rank = (before & 0xFFFF) + __popc(w_tie & (bit - 1));
-      int pos = kTopK;
-      if (w_sel & bit) {
-        pos = s_rank + min(t_rank, thr.remain);
-      } else if (t_rank < thr.remain) {
-        pos = s_rank + t_rank;
+      if ((w_sel | w_tie) & bit) {
+        const int w_before = warp_base + s_word_before[w];
+        const int s_rank = (w_before >> 16) + __popc(w_sel & (bit - 1));
+        const int t_rank = (w_before & 0xFFFF) + __popc(w_tie & (bit - 1));
+        int pos = kTopK;
+        if (w_sel & bit) {
+          pos = s_rank + min(t_rank, thr.remain);
+        } else if (t_rank < thr.remain) {
+          pos = s_rank + t_rank;
+        }
+        if (pos < kTopK) indice[pos] = idx;
       }
-      if (pos < kTopK) indice[pos] = idx;
+      warp_base += s_warp_sums[k];
     }
     return;
   }
