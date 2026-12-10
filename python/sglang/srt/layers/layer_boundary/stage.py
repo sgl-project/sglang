@@ -32,8 +32,11 @@ from sglang.srt.layers.layer_boundary.contracts import (
     StagePath,
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
-from sglang.srt.layers.layer_boundary.ops import sum_output
-from sglang.srt.layers.layer_boundary.prepare import reads_quantized
+from sglang.srt.layers.layer_boundary.ops import GatheredInput, sum_output
+from sglang.srt.layers.layer_boundary.prepare import (
+    _attn_input_default,
+    reads_quantized,
+)
 from sglang.srt.layers.layer_boundary.residual import bind_update
 from sglang.srt.layers.layer_boundary.residual.access import buffer, from_pp
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
@@ -52,6 +55,28 @@ from sglang.srt.runtime_context import get_forward
 if TYPE_CHECKING:
     from sglang.srt.layers.layer_boundary.construction import StagePlan
     from sglang.srt.layers.layer_boundary.factories import StageDeclaration
+
+
+def _megakernel_input_on_slices(entry: EntryPath, hidden_states, plan) -> bool:
+    """Whether a covered megakernel step leaves this attention's input on this rank's
+    attention-TP slice (MegakernelSlots.attn_input_on_slices) instead of gathering it."""
+    if not entry.input_gathers_attn_tp:
+        return False
+    slots = get_forward().megakernel_slots
+    if slots is None or not slots.attn_input_on_slices:
+        return False
+    # A read that gathered cannot be undone; another adapter or no QKV hook would
+    # hand the attention's own projection the slice.
+    if (
+        isinstance(hidden_states, GatheredInput)
+        or entry.attn_input_adapter is not _attn_input_default
+        or plan.qkv_latent_func is None
+    ):
+        raise RuntimeError(
+            "attn_input_on_slices needs an attention entry that reads the slice and "
+            "hands it to the QKV latent hook"
+        )
+    return True
 
 
 class StageBoundary:
@@ -125,15 +150,28 @@ class StageBoundary:
         hidden_states, residual = entry.prepare(
             hidden_states, residual, forward_batch, self.norm, **call
         )
-        if entry.input_move is not None:
-            hidden_states = entry.input_move(
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
+        on_slices = (
+            self.kind is StageKind.ATTENTION
+            and entry.input_move is not None
+            and _megakernel_input_on_slices(entry, hidden_states, self.plan)
+        )
+        if on_slices:
+            hidden_states = _attn_input_default(
+                hidden_states,
+                forward_batch,
+                self.plan.qkv_latent_func,
+                on_attn_tp_slices=True,
             )
-        if entry.attn_input_adapter is not None:
-            hidden_states = entry.attn_input_adapter(
-                hidden_states, forward_batch, self.plan.qkv_latent_func
-            )
+        else:
+            if entry.input_move is not None:
+                hidden_states = entry.input_move(
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
+            if entry.attn_input_adapter is not None:
+                hidden_states = entry.attn_input_adapter(
+                    hidden_states, forward_batch, self.plan.qkv_latent_func
+                )
         stream.write(residual)
         if self.uses_row_transport(forward_batch):
             if stream.transport is not None:
