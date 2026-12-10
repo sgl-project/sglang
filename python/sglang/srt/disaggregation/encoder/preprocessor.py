@@ -823,6 +823,47 @@ class EncoderPreprocessor:
                 second_per_grid_ts, dtype=torch.float32
             )
             processor_input["second_per_grid_ts"] = second_per_grid_ts_tensor
+        elif (
+            "glm" in self.model_type
+            and processor_input.get("video_grid_thw", None) is not None
+        ):
+            video_grid_thw = processor_input["video_grid_thw"]
+            temporal_patch_size = (
+                getattr(self.video_processor, "temporal_patch_size", 2) or 2
+            )
+            video_metadata = video_processor_kwargs.get("video_metadata")
+            dp_meta = video_processor_kwargs.get("_dp_meta")
+            if video_metadata is None and dp_meta is not None:
+                video_metadata = [
+                    {
+                        "fps": dp_meta.get("fps"),
+                        "frames_indices": dp_meta.get("global_indices"),
+                    }
+                ]
+            if video_metadata is not None:
+                video_timestamps = []
+                for idx, metadata in enumerate(video_metadata):
+                    if idx >= len(video_grid_thw):
+                        break
+                    num_frames = int(video_grid_thw[idx][0])
+                    video_fps = (
+                        metadata.get("fps")
+                        if isinstance(metadata, dict)
+                        else getattr(metadata, "fps", None)
+                    ) or 24
+                    frames_indices = (
+                        metadata.get("frames_indices")
+                        if isinstance(metadata, dict)
+                        else getattr(metadata, "frames_indices", None)
+                    ) or []
+                    timestamps = [
+                        frame_idx / video_fps for frame_idx in frames_indices
+                    ][::temporal_patch_size]
+                    selected = list(timestamps[:num_frames])
+                    while len(selected) < num_frames:
+                        selected.append(selected[-1] if selected else 0.0)
+                    video_timestamps.append(selected)
+                processor_input["video_timestamps"] = video_timestamps
 
         return processor_input
 
