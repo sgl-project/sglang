@@ -1,4 +1,5 @@
 import dataclasses
+import os
 import unittest
 import weakref
 from types import SimpleNamespace
@@ -82,16 +83,27 @@ class SanaVideoTransformer3DModel(torch.nn.Module):
 
 
 class _FakeBCGRunner:
-    def __init__(self):
+    def __init__(self, max_entries=32):
+        self.max_entries = max_entries
         self.capture_calls = 0
+        self.graph_capture_calls = 0
+        self.eviction_calls = 0
         self.captures = {}
+        self.last_kwargs = None
 
     def capture(self, **kwargs):
         self.capture_calls += 1
-        self.captures.setdefault(_signature_kwargs(kwargs), kwargs)
-        return True
+        signature = _signature_kwargs(kwargs)
+        if signature not in self.captures:
+            self.graph_capture_calls += 1
+            self.captures[signature] = kwargs
+            if self.max_entries and len(self.captures) > self.max_entries:
+                del self.captures[next(iter(self.captures))]
+                self.eviction_calls += 1
+        return signature in self.captures
 
     def __call__(self, **kwargs):
+        self.last_kwargs = kwargs
         return _signature_kwargs(kwargs) in self.captures
 
 
@@ -916,91 +928,160 @@ class TestDiffusionBCGPadding(unittest.TestCase):
             "other_kwargs": {"preserved": True},
         }
 
-    def test_sana_video_warmup_captures_both_widths_and_serves_either_signature(self):
+    def test_sana_video_warmup_respects_bcg_cache_capacity(self):
         prompt_keys = (
             "encoder_hidden_states",
             "encoder_attention_mask",
             "encoder_hidden_states_mask",
         )
-        for initial_width in (64, 300):
-            with self.subTest(initial_width=initial_width):
-                runner = _FakeBCGRunner()
-                warmup_kwargs = self._sana_kwargs(initial_width)
-                original_tensors = {
-                    key: bcg_utils.first_tensor(warmup_kwargs[key])
-                    for key in prompt_keys
-                }
-                original_snapshots = {
-                    key: tensor.clone() for key, tensor in original_tensors.items()
-                }
-                with (
-                    self._patch_buckets(128, 256, 512),
-                    patch(
-                        "sglang.multimodal_gen.runtime.managers.forward_context.get_forward_context",
-                        return_value=SimpleNamespace(
-                            forward_batch=SimpleNamespace(is_warmup=True)
-                        ),
-                    ),
-                ):
-                    self.assertTrue(
-                        self.stage._bcg_run(
-                            runner, warmup_kwargs, self.sana_video_model
+        for max_entries in (1, 32, 0):
+            with patch.dict(
+                os.environ,
+                {"SGLANG_DIFFUSION_BCG_MAX_ENTRIES": str(max_entries)},
+            ):
+                for initial_width in (64, 300):
+                    with self.subTest(
+                        max_entries=max_entries, initial_width=initial_width
+                    ):
+                        runner = _FakeBCGRunner(max_entries=max_entries)
+                        warmup_kwargs = self._sana_kwargs(initial_width)
+                        original_tensors = {
+                            key: bcg_utils.first_tensor(warmup_kwargs[key])
+                            for key in prompt_keys
+                        }
+                        original_snapshots = {
+                            key: tensor.clone()
+                            for key, tensor in original_tensors.items()
+                        }
+                        with (
+                            self._patch_buckets(128, 256, 512),
+                            patch(
+                                "sglang.multimodal_gen.runtime.managers.forward_context.get_forward_context",
+                                return_value=SimpleNamespace(
+                                    forward_batch=SimpleNamespace(is_warmup=True)
+                                ),
+                            ),
+                        ):
+                            self.assertTrue(
+                                self.stage._bcg_run(
+                                    runner, warmup_kwargs, self.sana_video_model
+                                )
+                            )
+                            if max_entries == 1:
+                                # Both warmup widths and later steps reuse 300.
+                                repeat_width = 300 if initial_width == 64 else 64
+                                for _ in range(2):
+                                    self.assertTrue(
+                                        self.stage._bcg_run(
+                                            runner,
+                                            self._sana_kwargs(repeat_width),
+                                            self.sana_video_model,
+                                        )
+                                    )
+
+                        captured_by_width = {
+                            bcg_utils.first_tensor(
+                                kwargs["encoder_hidden_states"]
+                            ).shape[1]: kwargs
+                            for kwargs in runner.captures.values()
+                        }
+                        expected_widths = {300} if max_entries == 1 else {64, 300}
+                        self.assertEqual(set(captured_by_width), expected_widths)
+                        self.assertEqual(len(runner.captures), len(expected_widths))
+                        self.assertEqual(
+                            runner.graph_capture_calls, len(expected_widths)
                         )
-                    )
+                        self.assertEqual(runner.eviction_calls, 0)
 
-                captured_by_width = {
-                    bcg_utils.first_tensor(kwargs["encoder_hidden_states"]).shape[
-                        1
-                    ]: kwargs
-                    for kwargs in runner.captures.values()
-                }
-                self.assertEqual(set(captured_by_width), {64, 300})
-                self.assertEqual(len(runner.captures), 2)
-
-                alternate_width = 300 if initial_width == 64 else 64
-                alternate_kwargs = captured_by_width[alternate_width]
-                self.assertIsInstance(
-                    alternate_kwargs["encoder_hidden_states_mask"], list
-                )
-                self.assertIs(
-                    alternate_kwargs["hidden_states"], warmup_kwargs["hidden_states"]
-                )
-                self.assertIs(
-                    alternate_kwargs["other_kwargs"], warmup_kwargs["other_kwargs"]
-                )
-                for key in prompt_keys:
-                    original = original_tensors[key]
-                    original_after_warmup = bcg_utils.first_tensor(warmup_kwargs[key])
-                    alternate = bcg_utils.first_tensor(alternate_kwargs[key])
-                    self.assertEqual(original_after_warmup.shape[1], initial_width)
-                    torch.testing.assert_close(
-                        original_after_warmup, original_snapshots[key]
-                    )
-                    self.assertEqual(alternate.shape[1], alternate_width)
-                    self.assertEqual(alternate.dtype, original.dtype)
-                    self.assertEqual(alternate.device, original.device)
-                    if initial_width == 64:
-                        torch.testing.assert_close(alternate[:, :64], original)
-                        self.assertFalse(alternate[:, 64:].any())
-                    else:
-                        torch.testing.assert_close(alternate, original[:, :64])
-
-                capture_count = runner.capture_calls
-                serving_width = alternate_width
-                with patch(
-                    "sglang.multimodal_gen.runtime.managers.forward_context.get_forward_context",
-                    return_value=SimpleNamespace(
-                        forward_batch=SimpleNamespace(is_warmup=False)
-                    ),
-                ):
-                    self.assertTrue(
-                        self.stage._bcg_run(
-                            runner,
-                            self._sana_kwargs(serving_width),
-                            self.sana_video_model,
+                        checked_width = (
+                            300 if max_entries == 1 or initial_width == 64 else 64
                         )
-                    )
-                self.assertEqual(runner.capture_calls, capture_count)
+                        checked_kwargs = captured_by_width[checked_width]
+                        self.assertIsInstance(
+                            checked_kwargs["encoder_hidden_states_mask"], list
+                        )
+                        self.assertIs(
+                            checked_kwargs["hidden_states"],
+                            warmup_kwargs["hidden_states"],
+                        )
+                        self.assertIs(
+                            checked_kwargs["other_kwargs"],
+                            warmup_kwargs["other_kwargs"],
+                        )
+                        for key in prompt_keys:
+                            original = original_tensors[key]
+                            captured = bcg_utils.first_tensor(checked_kwargs[key])
+                            self.assertEqual(
+                                captured.shape[1],
+                                300 if max_entries == 1 else checked_width,
+                            )
+                            self.assertEqual(captured.dtype, original.dtype)
+                            self.assertEqual(captured.device, original.device)
+                            if initial_width == 64:
+                                torch.testing.assert_close(captured[:, :64], original)
+                                if captured.shape[1] == 300:
+                                    self.assertFalse(captured[:, 64:].any())
+                            elif max_entries == 1:
+                                torch.testing.assert_close(captured, original)
+                            else:
+                                torch.testing.assert_close(captured, original[:, :64])
+
+                        for key in prompt_keys:
+                            original = bcg_utils.first_tensor(warmup_kwargs[key])
+                            self.assertEqual(original.shape[1], initial_width)
+                            torch.testing.assert_close(
+                                original, original_snapshots[key]
+                            )
+
+                        capture_count = runner.capture_calls
+                        with patch(
+                            "sglang.multimodal_gen.runtime.managers.forward_context.get_forward_context",
+                            return_value=SimpleNamespace(
+                                forward_batch=SimpleNamespace(is_warmup=False)
+                            ),
+                        ):
+                            for serving_width in (64, 300):
+                                serving_kwargs = self._sana_kwargs(serving_width)
+                                serving_snapshots = {
+                                    key: bcg_utils.first_tensor(
+                                        serving_kwargs[key]
+                                    ).clone()
+                                    for key in prompt_keys
+                                }
+                                self.assertTrue(
+                                    self.stage._bcg_run(
+                                        runner,
+                                        serving_kwargs,
+                                        self.sana_video_model,
+                                    )
+                                )
+                                self.assertIsInstance(
+                                    runner.last_kwargs["encoder_hidden_states_mask"],
+                                    list,
+                                )
+                                for key in prompt_keys:
+                                    original = bcg_utils.first_tensor(
+                                        serving_kwargs[key]
+                                    )
+                                    replay = bcg_utils.first_tensor(
+                                        runner.last_kwargs[key]
+                                    )
+                                    replay_width = (
+                                        300 if max_entries == 1 else serving_width
+                                    )
+                                    self.assertEqual(original.shape[1], serving_width)
+                                    torch.testing.assert_close(
+                                        original, serving_snapshots[key]
+                                    )
+                                    self.assertEqual(replay.shape[1], replay_width)
+                                    self.assertEqual(replay.dtype, original.dtype)
+                                    self.assertEqual(replay.device, original.device)
+                                    if max_entries == 1 and serving_width == 64:
+                                        torch.testing.assert_close(
+                                            replay[:, :64], original
+                                        )
+                                        self.assertFalse(replay[:, 64:].any())
+                        self.assertEqual(runner.capture_calls, capture_count)
 
     def test_generic_qwen_warmup_keeps_existing_buckets(self):
         runner = _FakeBCGRunner()

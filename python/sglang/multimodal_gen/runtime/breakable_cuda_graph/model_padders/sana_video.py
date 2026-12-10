@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_utils,
 )
@@ -33,11 +34,22 @@ def is_sana_video_transformer(current_model: Any, call_kwargs: dict) -> bool:
 def keep_sana_video_prompt_shape(
     call_kwargs: dict, _current_model: Any, _buckets: tuple[int, ...]
 ) -> dict:
-    """Keep SANA-Video's supported 64- and 300-token widths unchanged.
+    """Keep both SANA widths, except use width 300 for one-entry caches.
 
-    Expanding either width to generic buckets adds cross-attention work and
-    captures signatures the SANA-Video text stage does not use.
+    Generic buckets add cross-attention work and signatures the text stage does
+    not use. The one-entry cache can retain only the shared width-300 graph.
     """
+    embeddings = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
+    if (
+        envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES == 1
+        and torch.is_tensor(embeddings)
+        and embeddings.ndim == 3
+        and embeddings.shape[1] == _COMPACT_PROMPT_LENGTH
+    ):
+        resized = _resize_sana_video_prompt_kwargs(
+            call_kwargs, _COMPACT_PROMPT_LENGTH, _DEFAULT_PROMPT_LENGTH
+        )
+        return call_kwargs if resized is None else resized
     return call_kwargs
 
 
@@ -55,17 +67,15 @@ def _resize_nested_prompt_dim(value: Any, source: int, target: int) -> Any:
     return value
 
 
-def sana_video_warmup_kwargs(call_kwargs: dict, _current_model: Any) -> dict | None:
-    """Return capture kwargs for the SANA width not present in this warmup."""
+def _resize_sana_video_prompt_kwargs(
+    call_kwargs: dict, source: int, target: int
+) -> dict | None:
     embeddings = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
-    if not torch.is_tensor(embeddings) or embeddings.ndim != 3:
-        return None
-    source = embeddings.shape[1]
-    if source == _COMPACT_PROMPT_LENGTH:
-        target = _DEFAULT_PROMPT_LENGTH
-    elif source == _DEFAULT_PROMPT_LENGTH:
-        target = _COMPACT_PROMPT_LENGTH
-    else:
+    if (
+        not torch.is_tensor(embeddings)
+        or embeddings.ndim != 3
+        or embeddings.shape[1] != source
+    ):
         return None
 
     out = dict(call_kwargs)
@@ -84,6 +94,24 @@ def sana_video_warmup_kwargs(call_kwargs: dict, _current_model: Any) -> dict | N
             return None
         out[key] = _resize_nested_prompt_dim(value, source, target)
     return out
+
+
+def sana_video_warmup_kwargs(call_kwargs: dict, _current_model: Any) -> dict | None:
+    """Return capture kwargs for the SANA width not present in this warmup."""
+    embeddings = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
+    if not torch.is_tensor(embeddings) or embeddings.ndim != 3:
+        return None
+    if envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES == 1:
+        return None
+    source = embeddings.shape[1]
+    if source == _COMPACT_PROMPT_LENGTH:
+        target = _DEFAULT_PROMPT_LENGTH
+    elif source == _DEFAULT_PROMPT_LENGTH:
+        target = _COMPACT_PROMPT_LENGTH
+    else:
+        return None
+
+    return _resize_sana_video_prompt_kwargs(call_kwargs, source, target)
 
 
 bcg_utils.register_prompt_padder(
