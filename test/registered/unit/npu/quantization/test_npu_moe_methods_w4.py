@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 
 import sglang.srt.layers.quantization  # noqa: F401
 from sglang.srt.hardware_backend.npu.moe import standard_dispatch
@@ -13,6 +13,8 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUW4A4Int4MoEMethod,
     NPUW4A8Int8MoEMethod,
 )
+from sglang.srt.hardware_backend.npu.utils import NPUACLFormat, init_npu_backend
+from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -165,6 +167,48 @@ class TestW4A8ProcessScale(CustomTestCase):
         packed[..., ::2] = fp32
         expected = packed.view(np.int64).reshape(-1)
         self.assertEqual(values.tolist(), expected.tolist())
+
+
+class TestW4A8MegaMoEWeights(CustomTestCase):
+    def test_each_expert_owns_one_nz_matrix(self):
+        """A contiguous expert slice can retain the entire stack during NZ conversion."""
+        init_npu_backend()
+        method = NPUW4A8Int8MoEMethod(is_per_channel_weight=True)
+        # NZ tile alignment makes the expected storage size independent of padding.
+        checkpoint = torch.arange(3 * 32 * 64).remainder(251).to(torch.int8)
+        checkpoint = checkpoint.reshape(3, 32, 64).npu()
+        # After transposition, w13 has strided slices and w2 has contiguous ones.
+        for prefix, source in (("w13", checkpoint), ("w2", checkpoint.transpose(1, 2))):
+            with self.subTest(prefix=prefix):
+                experts, packed_channels, _ = source.shape
+                layer = _Layer(
+                    **{
+                        f"{prefix}_weight": source,
+                        f"{prefix}_weight_scale": torch.ones(
+                            experts, 2 * packed_channels, 1, device="npu"
+                        ),
+                    }
+                )
+                layer.dispatcher.moe_ascend_ops_config = AscendOpsConfig(
+                    prefill="fused_op", decode="fused_op"
+                )
+
+                method.process_weights_after_loading(layer, prefix)
+
+                self.assertEqual(getattr(layer, f"{prefix}_weight").numel(), 0)
+                weights = getattr(layer, f"_mega_moe_{prefix}_weights")
+                for packed, original in zip(weights, source, strict=True):
+                    self.assertEqual(packed.dtype, torch.int32)
+                    self.assertEqual(packed.untyped_storage().nbytes(), original.nbytes)
+                    packed_bytes = packed.view(torch.int8)
+                    self.assertEqual(
+                        torch.ops.npu.get_npu_format(packed_bytes),
+                        NPUACLFormat.ACL_FORMAT_FRACTAL_NZ,
+                    )
+                    restored = torch_npu.npu_format_cast(
+                        packed_bytes, int(NPUACLFormat.ACL_FORMAT_ND)
+                    )
+                    torch.testing.assert_close(restored.cpu(), original.cpu().T)
 
 
 if __name__ == "__main__":

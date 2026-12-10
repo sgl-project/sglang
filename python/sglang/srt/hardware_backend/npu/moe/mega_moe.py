@@ -116,10 +116,12 @@ def prepare_mega_moe_arch22_weights(
     name = f"_mega_moe_{prefix}_weights"
     previous = getattr(layer, name, None)
     experts = []
-    for expert in weight.unbind(0):
-        expert = format_cast(
-            expert.contiguous(), int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
-        )
+    for source_expert in weight.unbind(0):
+        # A contiguous expert view can still share the full stack's storage.
+        # Give format_cast an expert-sized base for its NZ allocation.
+        expert = weight.new_empty(source_expert.shape)
+        expert.copy_(source_expert)
+        expert = format_cast(expert, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
         if packed_int4:
             expert = expert.view(torch.int32)
         experts.append(expert)
