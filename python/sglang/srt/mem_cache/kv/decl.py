@@ -250,6 +250,25 @@ def shared_lifetime(
     return next((lt for lt in lifetimes if lt.retention() == retention), None)
 
 
+class DraftPartDecl(msgspec.Struct, frozen=True, kw_only=True):
+    """A fused draft's layers of one lifetime, as one part of a sub-pool's
+    entries: the draft's geometry, the draft config's layer ids each runner
+    keeps there (in lane order), and how many token replicas each lane holds.
+    Draft parts are never grouped with the target's parts, so equal
+    geometries do not merge."""
+
+    # ``draft.<sub_pool>``: never a target part name.
+    name: str
+    lifetime: KVLifetime
+    geometry: Union[MHAGeometry, MLAGeometry, StateGeometry]
+    runner_layers: Tuple[Tuple[int, ...], ...]
+    token_replicas: int = 1
+
+    @property
+    def lane_num(self) -> int:
+        return sum(len(layers) for layers in self.runner_layers)
+
+
 def primary_window(windows: Iterable[Optional[int]]) -> Optional[int]:
     """Of the window lengths the target's layers declare, the one a
     single-window reader sizes and retains by: the longest (a window that

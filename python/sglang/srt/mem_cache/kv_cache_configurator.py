@@ -1596,13 +1596,13 @@ class KVCacheConfigurator:
         An empty decision means this worker has no target-owned draft storage.
         Invalid declarations are reported before the unified arena is built.
         """
-        from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
         from sglang.srt.mem_cache.layout.fused_draft import (
             FusedDraftDecision,
             draft_kv_profile,
             place_fused_draft,
             window_sharing_refusal,
         )
+        from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
         aux = self.spec_aux_config
         host_has_fusable_full_pool = (
@@ -1714,7 +1714,7 @@ class KVCacheConfigurator:
             profile=profile,
             num_runners=num_runners,
             ctx=ctx,
-            store_dtype=_store_dtype_for(region_kv_dtype),
+            store_dtype=store_dtype_for(region_kv_dtype),
             kv_dtype=region_kv_dtype,
         )
 
