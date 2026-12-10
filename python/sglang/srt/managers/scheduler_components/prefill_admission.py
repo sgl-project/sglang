@@ -1057,7 +1057,10 @@ class PrefillAdder:
 
     @capacity_decision
     def add_one_req_ignore_eos(
-        self, req: Req, truncation_align_size: Optional[int] = None
+        self,
+        req: Req,
+        has_chunked_req: bool,
+        truncation_align_size: Optional[int] = None,
     ):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         if is_cp_sharded_padded():
@@ -1219,6 +1222,10 @@ class PrefillAdder:
         else:
             if chunk_limit <= 0:
                 return AddReqResult.OTHER
+            if has_chunked_req:
+                # Only one unfinished chunked request can be tracked; a capped
+                # continuation leaves chunk budget to spare.
+                return AddReqResult.OTHER
 
             # Chunked prefill
             trunc_len = self.floor_chunked_tokens(chunk_limit, cand_extend_input_len)
@@ -1296,7 +1303,9 @@ class PrefillAdder:
             return AddReqResult.NO_TOKEN
 
         if req.sampling_params.ignore_eos and self.tree_cache.disable:
-            return self.add_one_req_ignore_eos(req, truncation_align_size)
+            return self.add_one_req_ignore_eos(
+                req, has_chunked_req, truncation_align_size
+            )
 
         max_new = self._swa_new_tokens(req)
         total_tokens, state_slots = self._prefill_charge(req)
