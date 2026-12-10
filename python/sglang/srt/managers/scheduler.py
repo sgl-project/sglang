@@ -295,6 +295,9 @@ from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
 from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.flush_wrapper import SchedulerFlushWrapper
 from sglang.srt.managers.scheduler_components.gc_controller import GCController
+from sglang.srt.managers.scheduler_components.hisparse_prefill_admission import (
+    HiSparseHiCachePrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.idle_sleeper import (
     IdleSleeper,
     RustServerIdleSleeper,
@@ -725,6 +728,9 @@ class Scheduler(
         )
         self.disable_radix_cache = result.disable_radix_cache
         self.tree_cache = result.tree_cache
+        self.hisparse_hicache_backend = getattr(
+            self.tree_cache, "hisparse_hicache_backend", None
+        )
         self.mm_prefix_page_size = self._mm_cache_proof_page_size()
         if self.enable_hierarchical_cache:
             cache_controller = self.tree_cache.cache_controller
@@ -1515,14 +1521,6 @@ class Scheduler(
 
     def init_hisparse_coordinator(self) -> None:
         self.hisparse_coordinator: Optional[HiSparseCoordinator] = None
-        self.hisparse_hicache_backend = None
-        if get_memory().hisparse_backend == "hicache":
-            self.hisparse_hicache_backend = (
-                self.tp_worker.model_runner.hisparse_hicache_backend
-            )
-            self.hisparse_hicache_backend.attach_tree(self.tree_cache)
-            self.hisparse_hicache_backend.forward_stream = self.forward_stream
-            return
         if not self.enable_hisparse:
             return
 
@@ -3055,6 +3053,8 @@ class Scheduler(
         return False
 
     def get_prefill_adder_class(self) -> type[PrefillAdder]:
+        if self.hisparse_hicache_backend is not None:
+            return HiSparseHiCachePrefillAdder
         return UocrPrefillAdder if self.uocr_runtime is not None else PrefillAdder
 
     def get_rust_server_class(self) -> type[RustServer]:
@@ -5386,7 +5386,6 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
-            hisparse_hicache_backend=self.hisparse_hicache_backend,
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.

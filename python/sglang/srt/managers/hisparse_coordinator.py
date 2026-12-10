@@ -1653,18 +1653,23 @@ class HiSparseHiCacheBackend:
         self._unclaimed_pending_tokens: int | None = 0
         self._admit_count = 0
 
-    def attach_tree(self, tree_cache) -> None:
+    @classmethod
+    def attach_to_tree(
+        cls, tree_cache, cache: HiSparseHiCacheBuffer, forward_stream=None
+    ):
         from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 
         if not isinstance(tree_cache.tree_core, UnifiedTreeCore):
             raise ValueError(
                 "HiSparse HiCache backend requires the Python unified tree core"
             )
-        self.tree_cache = tree_cache
-        host_pool = tree_cache.host_pool_group.get_pool(PoolName.KV)
-        self.cache.attach_host_pool(host_pool)
-        tree_cache.hisparse_hicache_backend = self
-        tree_cache.tree_core.hisparse_hicache_backend = self
+        cache.attach_host_pool(tree_cache.host_pool_group.get_pool(PoolName.KV))
+        backend = cls(cache=cache, allocator=tree_cache.token_to_kv_pool_allocator)
+        backend.tree_cache = tree_cache
+        backend.forward_stream = forward_stream
+        tree_cache.hisparse_hicache_backend = backend
+        tree_cache.tree_core.hisparse_hicache_backend = backend
+        return backend
 
     def _wait_for_forward(self) -> None:
         if self.forward_stream is not None:

@@ -370,6 +370,7 @@ def _in_model_scope(method):
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
+    hisparse_hicache_buffer = None
     watermark: Optional[WatermarkEngine] = None
     # Set by __init__; a runner is the target's unless built as a draft.
     is_draft_worker: bool = False
@@ -574,8 +575,6 @@ class ModelRunner:
 
         # For hisparse (must be set before initialize() so CUDA graph capture can see it)
         self.hisparse_coordinator = None
-        self.hisparse_hicache_backend = None
-        self.hisparse_hicache_buffer = None
 
         # The native overlap path replaces this during load_model(). Keep the
         # no-pending-work invariant for lightweight backends that override the
@@ -1196,11 +1195,8 @@ class ModelRunner:
         self.decode_cuda_graph_capture_bs: list[int] = []
 
     def maybe_init_hisparse_coordinator(self):
-        if get_memory().hisparse_backend == "hicache":
-            if self.is_draft_worker:
-                return
+        if get_memory().hisparse_backend == "hicache" and not self.is_draft_worker:
             from sglang.srt.managers.hisparse_coordinator import (
-                HiSparseHiCacheBackend,
                 build_hisparse_hicache_buffer,
             )
 
@@ -1209,10 +1205,6 @@ class ModelRunner:
                 token_to_kv_pool=self.token_to_kv_pool,
                 model_config=self.model_config,
                 device=self.device,
-            )
-            self.hisparse_hicache_backend = HiSparseHiCacheBackend(
-                cache=self.hisparse_hicache_buffer,
-                allocator=self.token_to_kv_pool_allocator,
             )
             return
         if not self.enable_hisparse:
@@ -2333,8 +2325,6 @@ class ModelRunner:
                 and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
             )
 
-            if self.hisparse_hicache_buffer is not None:
-                self.hisparse_hicache_buffer.prepare_forward(forward_batch)
             if (
                 forward_batch.forward_mode.is_decode()
                 and self.hisparse_coordinator is not None
@@ -2352,6 +2342,8 @@ class ModelRunner:
 
             # Replay cuda graph if applicable
             if can_run_graph:
+                if self.hisparse_hicache_buffer is not None:
+                    self.hisparse_hicache_buffer.prepare_forward(forward_batch)
                 ret = self.decode_cuda_graph_runner.execute(
                     forward_batch,
                     pp_proxy_tensors=pp_proxy_tensors,

@@ -6,8 +6,12 @@ from unittest.mock import MagicMock
 import torch
 
 from sglang.srt.mem_cache.hisparse_memory_pool import HiSparseHiCacheBuffer
-from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
+from sglang.srt.model_executor.hisparse_pool_configurator import (
+    HiSparseHiCachePoolConfigurator,
+)
+from sglang.srt.model_executor.pool_configurator import create_memory_pool_configurator
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -46,22 +50,29 @@ class TestHiSparsePoolConfigurator(CustomTestCase):
 
         kvc = MagicMock(
             use_mla_backend=True,
+            is_hybrid_swa=False,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
             modelslim_cache_layout=None,
             kv_cache_dtype=torch.float8_e4m3fn,
             is_draft_worker=False,
             model_config=SimpleNamespace(
+                context_len=131072,
+                linear_attn_registry_result=None,
                 kv_lora_rank=512,
                 qk_rope_head_dim=64,
                 hf_config=hf_config,
                 hf_text_config=hf_config,
             ),
-            layer_info=SimpleNamespace(start_layer=0, end_layer=num_layers),
+            layer_info=SimpleNamespace(
+                start_layer=0, end_layer=num_layers, num_effective_layers=num_layers
+            ),
             server_args=server_args,
         )
 
         with get_parallel().override(attn_tp_size=1):
-            configurator = object.__new__(DefaultPoolConfigurator)
-            return configurator._compute_cell_size(kvc, num_layers=num_layers)
+            configurator = create_memory_pool_configurator(kvc)
+            self.assertIsInstance(configurator, HiSparseHiCachePoolConfigurator)
+            return configurator._cell_size
 
     def test_hicache_accounts_for_base_and_expanded_index_regions(self):
         for ratio, expected in ((None, 2104), (0.5, 1708), (0.3, 1656)):
@@ -79,23 +90,22 @@ class TestHiSparsePoolConfigurator(CustomTestCase):
         for req_limit in (128, 1024):
             with self.subTest(req_limit=req_limit):
                 allocator_geometry = SimpleNamespace(
+                    sparse_kv_budget_plan=None,
                     resolve_max_num_reqs=lambda tokens, *, log_adjustment: min(
                         req_limit, tokens // 2
                     ),
                     _req_pool_rows=lambda requests: requests,
                     _req_pool_pre_alloc_size=lambda: 0,
                 )
-                configurator = object.__new__(DefaultPoolConfigurator)
-                configurator._kvc = SimpleNamespace(sparse_kv_budget_plan=None)
+                configurator = object.__new__(HiSparseHiCachePoolConfigurator)
+                configurator._kvc = allocator_geometry
                 configurator._fused_sparse_kv = False
                 configurator._cell_size = 64 * 1024
                 configurator._fixed_overhead_bytes = 0
-                configurator._hisparse_workspace = (
-                    allocator_geometry,
-                    context,
-                    layers,
-                    top_k,
-                    hot_slots,
+                configurator._row_width = context
+                configurator._num_layers = layers
+                configurator._config = SimpleNamespace(
+                    top_k=top_k, buffer_tokens=hot_slots
                 )
                 config = configurator.calculate_pool_sizes(budget, page_size)
                 tokens = config.max_total_num_tokens

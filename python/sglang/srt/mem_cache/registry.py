@@ -359,6 +359,14 @@ def create_tree_cache(ctx: TreeCacheBuildContext) -> BasePrefixCache:
             "at https://github.com/sgl-project/sglang if you need this."
         )
 
+    if get_memory().hisparse_backend == "hicache":
+        from sglang.srt.managers.hisparse_coordinator import HiSparseHiCacheBackend
+
+        runner = ctx.tp_worker.model_runner
+        HiSparseHiCacheBackend.attach_to_tree(
+            cache, runner.hisparse_hicache_buffer, runner.forward_stream
+        )
+
     hicache_attached = cache.cache_controller is not None
     logger.info(
         "Tree cache initialized: source=%s impl=%s hybrid_swa=%s hybrid_ssm=%s "
