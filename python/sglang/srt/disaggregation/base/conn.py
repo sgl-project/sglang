@@ -145,7 +145,7 @@ class KVArgs:
     mla_compression_ratios: Optional[List[int]]
     # Only used of npu, for kv buf groups
     kv_buf_groups: int
-    # Only used of npu, for decode total kv layers
+    # Target layers of the whole model, across every PP stage
     hidden_kv_layers: int
     # Only used of npu, for decode total kv layers
     draft_kv_layers: int
