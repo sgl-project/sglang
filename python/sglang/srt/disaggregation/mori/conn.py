@@ -15,18 +15,25 @@ import numpy.typing as npt
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     AckTarget,
+    Inbound,
     KvStatus,
+    WireAuxData,
+    WireRegister,
+    WireTransfer,
 )
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.utils import (
     AuxDataCodec,
     FastQueue,
@@ -52,6 +59,7 @@ from sglang.srt.disaggregation.mori.transport import (
     MoriTransport,
 )
 from sglang.srt.disaggregation.mori.wire import legacy as mori_legacy
+from sglang.srt.disaggregation.mori.wire import v1 as mori_v1
 from sglang.srt.disaggregation.mori.wire.legacy import (
     AuxData,
     DecodeInbound,
@@ -187,6 +195,8 @@ class MoriKVManager(CommonKVManager):
     # is tagged. Mori has always shipped the failure reason with it.
     kv_status_msg_tag = mori_legacy.GUARD
     kv_status_msg_carries_reason = True
+    supported_versions = {0: (0, 0), 1: (1, 1)}
+    wire_bodies = mori_v1.BODIES
 
     def __init__(
         self,
@@ -204,6 +214,9 @@ class MoriKVManager(CommonKVManager):
         )
         # Prefill only: decode peers by engine key.
         self._peers: Dict[str, PeerBuffers] = {}
+        # Prefill control thread only: the engine key each decode rank (host, port)
+        # registered in hv1, whose messages name the rank by that address.
+        self._peer_engines: Dict[Tuple[str, int], str] = {}
         self.transfer_lock = threading.Lock()
         self._submission_local = _SubmissionLocal()
         self._zmq_ctx = zmq.Context()
@@ -714,14 +727,59 @@ class MoriKVManager(CommonKVManager):
 
     def _parse_prefill_inbound(self, msg: List[bytes]) -> Optional[PrefillInbound]:
         """A message to this prefill rank, as the handlers take it; None or
-        ValueError when it is to be dropped."""
-        return mori_legacy.parse_to_prefill(msg)
+        ValueError when it is to be dropped. Notes the version the sending
+        decode rank speaks, which replies to it use."""
+        if not msg or not has_wire_header(msg[0]):
+            body = mori_legacy.parse_to_prefill(msg)
+            self._note_sender_wire_version(body, LEGACY_WIRE)
+            return body
+        inbound = self.wire_codec.decode(msg)
+        self._note_sender_wire_version(inbound.body, inbound.version)
+        return self._from_versioned_to_prefill(inbound)
+
+    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
+        if isinstance(body, (WireRegister, WireTransfer)):
+            self.note_peer_wire_version(host=body.host, port=body.port, version=version)
+        elif isinstance(body, (KVArgsRegisterInfo, TransferInfo)):
+            self.note_peer_wire_version(
+                host=body.endpoint, port=body.dst_port, version=version
+            )
+        elif isinstance(body, AbortNotification):
+            # An ABORT can precede the decode rank's REGISTER.
+            if body.decode_ip is not None and body.decode_port is not None:
+                self.note_peer_wire_version(
+                    host=body.decode_ip, port=body.decode_port, version=version
+                )
+
+    def _from_versioned_to_prefill(self, inbound: Inbound) -> Optional[PrefillInbound]:
+        """An hv1 message to this prefill rank as its legacy parse would give
+        it; a decode rank's address stands in for its engine key."""
+        body = inbound.body
+        if isinstance(body, WireRegister):
+            return mori_v1.parse_register(inbound)
+        if isinstance(body, WireTransfer):
+            engine_key = self._peer_engines.get((body.host, body.port))
+            if engine_key is None:
+                self.drop_from_unregistered(body)
+                return None
+            return mori_v1.parse_transfer(inbound, engine_key=engine_key)
+        return body
 
     def _on_prefill_inbound(self, body: PrefillInbound) -> None:
         if isinstance(body, AbortNotification):
             self._on_abort_notification(body)
         elif isinstance(body, KVArgsRegisterInfo):
             self._add_remote_peer(body)
+            addr = (body.endpoint, body.dst_port)
+            if (
+                self.peer_wire_version(
+                    host=body.endpoint, port=body.dst_port
+                ).header_ver
+                > 0
+            ):
+                self._peer_engines[addr] = body.engine_key
+            else:
+                self._peer_engines.pop(addr, None)
         elif isinstance(body, TransferInfo):
             self._on_transfer(body)
         else:
@@ -732,11 +790,19 @@ class MoriKVManager(CommonKVManager):
     def _parse_decode_inbound(self, msg: List[bytes]) -> Optional[DecodeInbound]:
         """A message to this decode rank, as the handlers take it; None or
         ValueError when it is to be dropped."""
+        if msg and has_wire_header(msg[0]):
+            return self._from_versioned_to_decode(self.wire_codec.decode(msg))
         return mori_legacy.parse_to_decode(
             msg,
             accept_abort_ack=self.enable_deferred_decode_kv_release,
             parse_kv_status=self.parse_legacy_kv_status,
         )
+
+    def _from_versioned_to_decode(self, inbound: Inbound) -> Optional[DecodeInbound]:
+        """An hv1 message to this decode rank as its legacy parse would give it."""
+        if isinstance(inbound.body, WireAuxData):
+            return mori_v1.parse_aux_data(inbound)
+        return inbound.body
 
     def _on_decode_inbound(self, body: DecodeInbound) -> None:
         if isinstance(body, AuxData):
@@ -1344,7 +1410,13 @@ class MoriKVManager(CommonKVManager):
         aux = AuxData(
             room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
         )
-        socket.send_multipart(mori_legacy.encode_aux_data(aux))
+        version = self.peer_wire_version(host=remote, port=dst_port)
+        if version.header_ver == 0:
+            frames = mori_legacy.encode_aux_data(aux)
+        else:
+            body, blobs = mori_v1.encode_aux_data(aux)
+            frames = self.wire_codec.encode(body, version=version, blobs=blobs)
+        socket.send_multipart(frames)
 
     def send_state(
         self,
@@ -1863,6 +1935,30 @@ class MoriKVManager(CommonKVManager):
 
     def build_receiver_registration_message(self) -> List[bytes]:
         return mori_legacy.encode_register(self._registration())
+
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        if version.header_ver == 0:
+            return self.build_receiver_registration_message()
+        body, blobs = mori_v1.encode_register(self._registration())
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
+
+    def build_transfer_frames(
+        self,
+        *,
+        version: WireVersion,
+        bootstrap_room: int,
+        device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        **fields,
+    ) -> List[bytes]:
+        # Mori prefill never reads device KV indices, so neither format sends them.
+        if version.header_ver == 0:
+            return self.build_receiver_metadata_message(
+                bootstrap_room=bootstrap_room, **fields
+            )
+        body, blobs = common_v1.encode_transfer(
+            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+        )
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_metadata_message(
         self,
