@@ -465,6 +465,29 @@ __global__ void __launch_bounds__(kThreads, 1) sample_kernel(const __grid_consta
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
+// This lane's 8 histogram bins (from the top) walked from `cum` until the running count reaches `need`: the bin
+// (0-based), the count above it and the count through it. Static indices keep `h` in registers.
+struct BinSearch {
+  int i;
+  uint32_t above;
+  uint32_t through;
+};
+
+SGL_DEVICE BinSearch search_bins(const uint32_t (&h)[8], uint32_t cum, const uint32_t need) {
+  BinSearch r{7, 0, 0};
+  bool open = true;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if (open && cum + h[j] >= need) {
+      r = {j, cum, cum + h[j]};
+      open = false;
+    } else if (open) {
+      cum += h[j];
+    }
+  }
+  return r;
+}
+
 SGL_DEVICE uint32_t sample_bound(const uint32_t* row_hist) {
   const int lane = threadIdx.x & 31;
   uint32_t h[8];
@@ -479,13 +502,7 @@ SGL_DEVICE uint32_t sample_bound(const uint32_t* row_hist) {
   if (hit == 0) return 0;
   const int src = __ffs(hit) - 1;
   int bin = 0;
-  if (lane == src) {
-    uint32_t cum = incl - sum;
-    int i = 0;
-    while (cum + h[i] < kSampleRank)
-      cum += h[i++];
-    bin = kBins - 1 - 8 * lane - i;
-  }
+  if (lane == src) bin = kBins - 1 - 8 * lane - search_bins(h, incl - sum, kSampleRank).i;
   return window_edge(__shfl_sync(kFull, bin, src));
 }
 
@@ -607,12 +624,9 @@ SGL_DEVICE void pick_row(
       const int src = __ffs(__ballot_sync(kFull, incl >= static_cast<uint32_t>(need))) - 1;
       int bin = 0, above = 0;
       if (lane == src) {
-        uint32_t cum = incl - sum;
-        int i = 0;
-        while (cum + h[i] < static_cast<uint32_t>(need))
-          cum += h[i++];
-        bin = kBins - 1 - 8 * lane - i;
-        above = static_cast<int>(cum);
+        const BinSearch s = search_bins(h, incl - sum, static_cast<uint32_t>(need));
+        bin = kBins - 1 - 8 * lane - s.i;
+        above = static_cast<int>(s.above);
       }
       bin = __shfl_sync(kFull, bin, src);
       need -= __shfl_sync(kFull, above, src);
@@ -756,12 +770,9 @@ SGL_DEVICE void pick_row_block(
         const uint32_t incl = device::warp::inclusive_sum(sum, lane);
         const int src = __ffs(__ballot_sync(kFull, incl >= static_cast<uint32_t>(need))) - 1;
         if (lane == src) {
-          uint32_t cum = incl - sum;
-          int i = 0;
-          while (cum + h[i] < static_cast<uint32_t>(need))
-            cum += h[i++];
-          red[8] = kBins - 1 - 8 * lane - i;
-          red[9] = cum;
+          const BinSearch s = search_bins(h, incl - sum, static_cast<uint32_t>(need));
+          red[8] = kBins - 1 - 8 * lane - s.i;
+          red[9] = s.above;
         }
       }
       __syncthreads();
@@ -853,12 +864,9 @@ SGL_DEVICE void narrow(RowInfo& r, const uint32_t* row_hist) {
   int bin = 0;
   uint32_t total = 0;
   if (lane == src) {
-    uint32_t cum = incl - own + (lane == 0 ? row_hist[kBins] : 0u);
-    int i = 0;
-    while (cum + h[i] < kTopK)
-      cum += h[i++];
-    bin = kBins - 1 - 8 * lane - i;
-    total = cum + h[i];
+    const BinSearch s = search_bins(h, incl - own + (lane == 0 ? row_hist[kBins] : 0u), kTopK);
+    bin = kBins - 1 - 8 * lane - s.i;
+    total = s.through;
   }
   bin = __shfl_sync(kFull, bin, src);
   total = __shfl_sync(kFull, total, src);
