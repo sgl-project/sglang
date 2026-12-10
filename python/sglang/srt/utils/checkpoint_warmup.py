@@ -48,7 +48,7 @@ def maybe_start_checkpoint_warmup(server_args) -> bool:
     """Warm the page cache for a plain safetensors checkpoint on a local disk."""
     from sglang.srt.environ import envs
 
-    if not envs.SGLANG_ENABLE_CHECKPOINT_WARMUP.get():
+    if not envs.SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH.get():
         return False
     if server_args.load_format not in ("auto", "safetensors"):
         return False

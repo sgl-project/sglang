@@ -63,7 +63,9 @@ class TestCheckpointWarmup(CustomTestCase):
                 lambda: 1 << 40,
             ),
             mock.patch.object(cw, "_gpu_has_dedicated_memory", lambda: True),
-            mock.patch.dict(os.environ, {"SGLANG_ENABLE_CHECKPOINT_WARMUP": "1"}),
+            mock.patch.dict(
+                os.environ, {"SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH": "1"}
+            ),
         ]
         for p in patches:
             p.start()
@@ -83,7 +85,7 @@ class TestCheckpointWarmup(CustomTestCase):
         """Off unless enabled; once enabled, modes that own the reads, evict them,
         or load part of the checkpoint still skip."""
         with mock.patch.dict(os.environ):
-            del os.environ["SGLANG_ENABLE_CHECKPOINT_WARMUP"]
+            del os.environ["SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH"]
             self.assertFalse(self._start())
         self.assertTrue(self._start())
         self.assertFalse(self._start(weight_loader_prefetch_checkpoints=True))
