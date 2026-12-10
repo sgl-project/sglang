@@ -126,7 +126,14 @@ class TestAiterGDNVerifyBackendPolicy(CustomTestCase):
             linear_attn_verify_backend="aiter",
             enable_linear_replayssm_spec=True,
         )
-        with override_platform(is_sm100=False), override_platform(is_cuda=False):
+        with (
+            patch(
+                "sglang.srt.arg_groups.attention_hook._is_mamba2_ssd_model",
+                return_value=False,
+            ),
+            override_platform(is_sm100=False),
+            override_platform(is_cuda=False),
+        ):
             with self.assertRaisesRegex(ValueError, "verify-backend aiter"):
                 handle_linear_attn_backend(args)
 
