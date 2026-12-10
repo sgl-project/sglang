@@ -18,6 +18,7 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.quantization.fp4_fake_quant import FP8_BLOCK_SIZE
+from sglang.srt.arg_groups.engram_config import EngramPoolConfig
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
 from sglang.srt.layers.engram import EngramLayout, _e8m0_to_float
 from sglang.srt.runtime_context import (
@@ -243,7 +244,7 @@ def _allocate_pool(entity, config, entry_bytes: int, rows_per_slot: int):
 
 
 def _open_engram_offload(layout: EngramLayout) -> EngramOffloadManager:
-    pool = get_exec().offload.engram_config.pool
+    pool = get_exec().offload.engram_config.pool or EngramPoolConfig()
     aicpu = pool.executor == "aicpu"
     if aicpu and is_npu_arch22():
         raise ValueError(
