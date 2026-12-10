@@ -796,6 +796,10 @@ class CommonKVManager(BaseKVManager):
             num_heads * bytes_per_head,
         )
 
+    # Subclasses opt in once their DCP send/registration paths handle non-MLA
+    # head slicing and MHA PP layer layouts (e.g. Mooncake, NIXL).
+    _supports_non_mla_dcp_relayout: bool = False
+
     def requires_dcp_relayout(self, dst_dcp_size: int, dst_dcp_rank: int) -> bool:
         if self.dcp_size == dst_dcp_size:
             if self.dcp_rank != dst_dcp_rank:
@@ -807,6 +811,11 @@ class CommonKVManager(BaseKVManager):
 
         if self.dcp_size == 1 and dst_dcp_size > 1:
             if not (self.is_mla_backend or self.is_hybrid_mla_backend):
+                if not self._supports_non_mla_dcp_relayout:
+                    raise RuntimeError(
+                        "PD decode DCP relayout is not supported for non-MLA models "
+                        f"on {type(self).__name__}."
+                    )
                 if getattr(self.kv_args, "main_kv_page_row", False):
                     raise RuntimeError(
                         "PD decode DCP relayout does not support page-row KV layouts."

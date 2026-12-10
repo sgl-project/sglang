@@ -252,6 +252,7 @@ def _uses_flat_entry_layout(
 
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
+    _supports_non_mla_dcp_relayout: bool = True
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
     wire_bodies = mooncake_v1.BODIES
@@ -1751,17 +1752,22 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             not (self.is_mla_backend or self.is_hybrid_mla_backend)
             and getattr(self, "pp_size", 1) > 1
         ):
+            n_src_total = len(self.kv_args.kv_data_ptrs)
+            n_dst_total = len(dst_kv_ptrs)
+            n_src_target = n_src_total - num_draft
+            n_dst_target = n_dst_total - num_draft
             src_k, src_v, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
-                list(range(len(self.kv_args.kv_data_ptrs))),
-                list(range(len(dst_kv_ptrs))),
+                list(range(n_src_target)),
+                list(range(n_dst_target)),
             )
-            src_entries = list(src_k) + list(src_v)
-            dst_entries = list(dst_k) + list(dst_v)
+            src_entries = (
+                list(src_k) + list(src_v) + list(range(n_src_target, n_src_total))
+            )
+            dst_entries = (
+                list(dst_k) + list(dst_v) + list(range(n_dst_target, n_dst_total))
+            )
             if dst_kv_item_lens:
-                _, _, dst_k_lens, dst_v_lens, _ = self.get_mha_kv_ptrs_with_pp(
-                    self.kv_args.kv_item_lens, dst_kv_item_lens
-                )
-                dst_kv_item_lens = list(dst_k_lens) + list(dst_v_lens)
+                dst_kv_item_lens = [dst_kv_item_lens[j] for j in dst_entries]
         else:
             src_entries, dst_entries, _ = self.get_mla_kv_ptrs_with_pp(
                 list(range(len(self.kv_args.kv_data_ptrs))),

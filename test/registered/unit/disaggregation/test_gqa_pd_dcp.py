@@ -74,6 +74,8 @@ def _make_prefill_mgr(
     prefill_start_layer: int = 0,
 ):
     mgr = object.__new__(cls)
+    if cls is CommonKVManager:
+        mgr._supports_non_mla_dcp_relayout = True
     mgr.is_mla_backend = is_mla
     mgr.is_hybrid_mla_backend = is_hybrid_mla
     mgr.attn_tp_size = attn_tp_size
@@ -103,6 +105,7 @@ def _make_prefill_mgr(
         main_kv_page_row=main_kv_page_row,
         kv_cache_layout=kv_cache_layout,
         prefill_start_layer=prefill_start_layer,
+        hidden_kv_layers=(len(kv_item_lens) // 2) * pp_size,
     )
     return mgr
 
@@ -666,6 +669,7 @@ class TestGqaPdDcpReplicationGuardsAndPp(CustomTestCase):
             prefill_start_layer=2,
         )
         nx_mgr.kv_args.kv_layer_ids = []
+        nx_mgr.kv_args.hidden_kv_layers = 4
         peer_info = SimpleNamespace(
             unified_layout_error=None,
             requires_dcp_relayout=True,
@@ -832,6 +836,46 @@ class TestGqaPdDcpReplicationGuardsAndPp(CustomTestCase):
         )
         self.assertEqual(dst_k2, [3, 4, 5])
         self.assertEqual(dst_v2, [13, 14, 15])
+
+    def test_unported_backend_rejects_non_mla_dcp_relayout(self):
+        """Backends that have not opted into _supports_non_mla_dcp_relayout
+        (e.g. CommonKVManager / MoriKVManager) must reject non-MLA DCP relayout."""
+        mgr = _make_prefill_mgr(cls=CommonKVManager, attn_tp_size=1, engine_rank=0)
+        mgr._supports_non_mla_dcp_relayout = False
+        with self.assertRaises(RuntimeError):
+            mgr.requires_dcp_relayout(dst_dcp_size=2, dst_dcp_rank=0)
+
+    def test_pp_mha_dcp_excludes_appended_draft_from_kv_half_split(self):
+        """An 8-layer PP2 last stage [4, 8) with 1 appended draft layer (2 draft
+        entries) must map target K/V to [4..7, 12..15] and draft K/V to [16, 17]."""
+        nx_mgr = _make_prefill_mgr(
+            cls=NixlKVManager,
+            attn_tp_size=2,
+            engine_rank=0,
+            total_kv_heads=4,
+            page_size=16,
+            kv_item_lens=[16 * 2048] * 10,
+            pp_size=2,
+            prefill_start_layer=4,
+        )
+        nx_mgr.kv_args.num_draft_entries = 2
+        nx_mgr.kv_args.hidden_kv_layers = 8
+        peer_info = SimpleNamespace(
+            unified_layout_error=None,
+            requires_dcp_relayout=True,
+            dst_kv_layer_ids=[],
+            dst_kv_mem_kinds=["VRAM"] * 18,
+            dst_kv_item_lens=[16 * 2048] * 18,
+            dst_dcp_size=2,
+            dst_draft_rows_dcp_collapsed=False,
+            decode_tp_size=4,
+            decode_tp_rank=0,
+        )
+        nx_mgr._prepare_payload_xfer(peer_info)
+        self.assertEqual(
+            peer_info.dcp_dst_region_indices,
+            [4, 5, 6, 7, 12, 13, 14, 15, 16, 17],
+        )
 
 
 if __name__ == "__main__":

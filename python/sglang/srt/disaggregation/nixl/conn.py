@@ -656,6 +656,7 @@ def repeat_indices_over_layers(
 
 
 class NixlKVManager(StagingManagerMixin, CommonKVManager):
+    _supports_non_mla_dcp_relayout: bool = True
     # The decode control socket multiplexes tagged messages, so the status
     # message is tagged too. It is new to NIXL, hence free to carry the reason.
     kv_status_msg_tag = b"KV_STATUS"
@@ -1619,10 +1620,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 and not (self.is_mla_backend or self.is_hybrid_mla_backend)
                 and self.pp_size > 1
             ):
+                num_draft = self.kv_args.num_draft_entries
+                n_src_target = n_src - num_draft
+                n_dst_target = n_dst - num_draft
                 _, _, dst_k, dst_v, _ = self.get_mha_kv_ptrs_with_pp(
-                    list(range(n_src)), list(range(n_dst))
+                    list(range(n_src_target)), list(range(n_dst_target))
                 )
-                dst_indices = list(dst_k) + list(dst_v)
+                dst_indices = (
+                    list(dst_k) + list(dst_v) + list(range(n_dst_target, n_dst))
+                )
             else:
                 dst_indices = resolve_dcp_dst_entry_indices(
                     self.kv_args.kv_layer_ids,
