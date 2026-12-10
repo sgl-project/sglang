@@ -55,6 +55,7 @@ pub(super) fn configured_handle(
         CoreConfig {
             response_capacity,
             response_activity,
+            thread_panics: Default::default(),
             startup_ready,
             is_disaggregation,
             mm_limits,

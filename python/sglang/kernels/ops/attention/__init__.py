@@ -65,6 +65,11 @@ _TRITON_KERNELS = [
     ("mla_qk_prep", "concat_and_cast_mha_k_triton"),
     ("beam_shared_context", "shared_context_attention"),
     ("beam_shared_context_split_kv", "shared_context_attention_split_kv"),
+    ("beam_shared_context_variable_width", "shared_context_attention_variable_width"),
+    (
+        "beam_shared_context_variable_width_stream_k",
+        "shared_context_attention_variable_width_stream_k",
+    ),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_kernel(
@@ -210,6 +215,7 @@ for _mod, _fn in [
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
     ("dsa.transform_index", "transform_index_page_table_dcp"),
     ("dsa.cp_split", "dsa_cp_interleave_q_seqs"),
+    ("dsa.shard_q_layout", "swap_leading_dims"),
 ]:
     register_kernel(
         KernelSpec(
@@ -287,6 +293,18 @@ for _mod, _fn, _backend, _device in [
         "dsv4.flydsl_v4nm.mla_v4_decode",
         "flydsl_mla_v4_decode_fused",
         KernelBackend.FLYDSL,
+        CapabilityRequirement.HIP,
+    ),
+    (
+        "dflash_draft_swa_verify",
+        "draft_swa_verify_fwd",
+        KernelBackend.TRITON,
+        CapabilityRequirement.HIP,
+    ),
+    (
+        "dflash_draft_verify_metadata",
+        "fill_draft_verify_metadata",
+        KernelBackend.TRITON,
         CapabilityRequirement.HIP,
     ),
 ]:
@@ -671,17 +689,29 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
-register_kernel(
-    KernelSpec(
-        op="attention.fp8_attention",
-        backend=KernelBackend.CUTE_DSL,
-        target="sglang.kernels.ops.attention.fp8_fa_sm120:fp8_attention",
-        # MmaMXF8Op assembles only for SM120 / SM121.
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
-        ),
+for _fn in ("fp8_attention", "fp8_attention_quantized"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.CUTE_DSL,
+            target=f"sglang.kernels.ops.attention.fp8_fa_sm120:{_fn}",
+            # MmaMXF8Op assembles only for SM120 / SM121.
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
+            ),
+        )
     )
-)
+# The fp8_attention prep split for a Ulysses exchange in the kernel's format.
+for _fn in ("head_maximums", "head_scales", "quantize_heads_destination_major"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.fp8_attention_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.fp8_fa_sm120:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
 register_kernel(
     KernelSpec(
         op="attention.topk_page_table_transform_",
@@ -703,6 +733,24 @@ for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
         )
     )
 del _fn
+
+# Muse Spark on Hopper: NVRTC verify (8-token chain / tree) and extend / mixed attention with fused
+# QK-norm, RoPE, FP8 KV write and norm gate (sm_90a).
+for _mod, _fn in (
+    ("muse_spark_verify_sm90", "verify_attention"),
+    ("muse_spark_extend_sm90", "extend_attention"),
+):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.muse_spark_{_fn}_sm90",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.{_mod}:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+            ),
+        )
+    )
+del _mod, _fn
 
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
 # Triton attention backends dispatch to by shape; registered for inventory.
@@ -845,3 +893,15 @@ register_kernel(
         ),
     )
 )
+
+
+for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.vidu_s3_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.vidu_s3_rope:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name

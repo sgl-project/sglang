@@ -10,7 +10,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding, _use_aiter
+from sglang.srt.layers.rotary_embedding.base import (
+    RotaryEmbedding,
+)
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_pos_emb_native,
     rotary_embedding_cpu,
@@ -26,13 +28,13 @@ from sglang.srt.layers.rotary_embedding.yarn import (
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_device,
-    is_cuda,
     is_gfx1250_supported,
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
-_is_cuda = is_cuda()
+_use_aiter = use_aiter()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
@@ -138,6 +140,9 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         sin = freqs.sin() * mscale
         cache = torch.cat((cos, sin), dim=-1)
         return cache
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
 
     def forward(
         self,
@@ -294,6 +299,9 @@ class FourierRotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1)
         return cache
 
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -381,6 +389,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self.sin_cached_total = None
         self.cos_cached = None
         self.sin_cached = None
+        self.lerope_alpha: Optional[torch.Tensor] = None
         self.device = device if device is not None else get_device()
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
@@ -390,6 +399,22 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             self._forward_method = self._forward_aiter_cached
         elif _is_hip:
             self._forward_method = self.forward_native
+
+    def set_lerope_alpha(self, lerope_alpha: torch.Tensor) -> None:
+        """Update in place so existing cache references see the LeRoPE frequencies."""
+        assert lerope_alpha.shape == (self.rotary_dim // 2,), lerope_alpha.shape
+        assert not _is_npu, "LeRoPE does not rebuild the NPU cos/sin tables"
+        self.lerope_alpha = lerope_alpha.detach().to(
+            device=self.cos_sin_cache.device, dtype=torch.float32
+        )
+        with torch.no_grad():
+            cache = self._compute_cos_sin_cache()
+            assert cache.shape == self.cos_sin_cache.shape, (
+                cache.shape,
+                self.cos_sin_cache.shape,
+            )
+            self.cos_sin_cache.copy_(cache)
+        self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
         # The kernel indexes cos/sin as contiguous [max_pos, rotary_dim / 2]
@@ -445,6 +470,10 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
         inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
+        if self.lerope_alpha is not None:
+            lerope_scale = torch.exp(self.lerope_alpha.to(pos_freqs))
+            inv_freq_extrapolation = inv_freq_extrapolation * lerope_scale
+            inv_freq_interpolation = inv_freq_interpolation * lerope_scale
         low, high = yarn_find_correction_range(
             self.beta_fast,
             self.beta_slow,

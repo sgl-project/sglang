@@ -1601,5 +1601,43 @@ class TestKernelEntryGuards(unittest.TestCase):
                 )
 
 
+class TestGuidanceOffPipeline(unittest.TestCase):
+    """A pipeline config without guidance (a distilled checkpoint) must serve
+    requests whose sampling params still carry a guidance scale above 1."""
+
+    def test_no_guidance_pipeline_clears_the_cfg_flag(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
+            DenoisingStage,
+        )
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.magi2.encoding import (
+            Magi2TextEncodingStage,
+        )
+
+        stage = Magi2TextEncodingStage(
+            text_encoder=None, tokenizer=None, tokenizer_kwargs={}, skip_layer=0
+        )
+        batch = SimpleNamespace(
+            prompt="a cat on a sofa",
+            negative_prompt="blurry",
+            negative_prompt_embeds=[],
+            do_classifier_free_guidance=True,
+            extra={"magi2_ref_patch_counts": []},
+        )
+        server_args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(should_use_guidance=False)
+        )
+        with mock.patch.object(
+            stage, "_encode_and_share", return_value=[torch.zeros(3, 4)]
+        ) as encode:
+            stage.forward(batch, server_args)
+
+        encode.assert_called_once_with(["a cat on a sofa"])
+        self.assertFalse(batch.do_classifier_free_guidance)
+        self.assertEqual(batch.negative_prompt_embeds, [])
+        # the denoise stage's negative-prompt check then accepts the request
+        validator = DenoisingStage._get_negative_prompt_embeds_validator(None, batch)
+        self.assertTrue(validator(batch.negative_prompt_embeds))
+
+
 if __name__ == "__main__":
     unittest.main()
