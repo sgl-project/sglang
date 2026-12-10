@@ -8,7 +8,7 @@ more arange calls.
 import pytest
 import torch
 
-from sglang.srt.models.inkling_common.kernels.sconv import (
+from sglang.kernels.ops.mamba.inkling_sconv_triton import (
     PAD_SLOT_ID,
     fused_decode_sconv_metadata,
 )

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 probe = OpenAIServingChat._probe_prompt_text_round_trip
 engine_prompt = OpenAIServingChat._engine_prompt
@@ -90,6 +90,7 @@ class TestEnginePrompt(unittest.TestCase):
     def _server(self, lossy, is_qwen4_tokenizer=False):
         return SimpleNamespace(
             _prompt_text_round_trip_is_lossy=lossy,
+            _uses_mistral_common_tokenizer=False,
             chat_encoding_spec=None,
             is_qwen4_tokenizer=is_qwen4_tokenizer,
         )

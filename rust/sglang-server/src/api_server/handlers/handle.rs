@@ -17,6 +17,7 @@ use crate::message::response::{
     CachedTokensDetails, ChunkEvent, ChunkExtras, ResponseItem, ResponseSink,
 };
 use crate::multi_modality::worker::MmProcessor;
+use crate::tokenizer_manager::channel::PushedCounters;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
 use crate::utils::error::Error;
@@ -195,6 +196,9 @@ pub(super) struct CoreInner {
     pub(super) peer_abort_permits: tokio::sync::Semaphore,
     /// The pause flag and the model-facts cache; see `frontend_state`.
     pub(super) frontend: FrontendState,
+    /// The generation requests intake pushed to the local scheduler (see
+    /// [`CoreHandle::set_pushed_counters`]).
+    pub(super) pushed: OnceLock<Arc<PushedCounters>>,
 }
 
 impl CoreHandle {
@@ -231,6 +235,7 @@ impl CoreHandle {
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
                 frontend: FrontendState::new(&metadata),
                 metadata,
+                pushed: OnceLock::new(),
             }),
         }
     }
@@ -302,6 +307,21 @@ impl CoreHandle {
     /// resolves once none is left in flight. `force` skips that wait.
     pub(crate) fn begin_drain(&self, force: bool) {
         self.inner.drain.begin(force);
+    }
+
+    /// Report `pushed`, intake's count of the generation requests it pushed
+    /// to the local scheduler, in `/v1/loads`; set once, at boot.
+    pub(crate) fn set_pushed_counters(&self, pushed: Arc<PushedCounters>) {
+        let _ = self.inner.pushed.set(pushed);
+    }
+
+    /// `(requests, input tokens)` intake pushed to the local scheduler so far;
+    /// zeros when no count is wired.
+    pub(crate) fn pushed(&self) -> (u64, u64) {
+        self.inner
+            .pushed
+            .get()
+            .map_or((0, 0), |pushed| pushed.get())
     }
 
     /// Set the graceful-close timeout once, at boot; the first value wins.

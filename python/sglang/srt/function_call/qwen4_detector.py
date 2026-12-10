@@ -172,10 +172,6 @@ def _schema_types(
     constraints = [types for types in constraints if types is not None]
     if constraints:
         return frozenset.intersection(*constraints)
-    if "properties" in schema:
-        return frozenset({"object"})
-    if "items" in schema:
-        return frozenset({"array"})
     return None
 
 

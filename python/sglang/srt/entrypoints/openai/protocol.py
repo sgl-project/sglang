@@ -74,6 +74,11 @@ from pydantic import (
 )
 from typing_extensions import Literal
 
+from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_ALLOWS_TOOLS,
+    set_request_answer_frame,
+)
+
 try:
     from xgrammar import StructuralTag
 except:
@@ -282,9 +287,18 @@ class JsonSchemaResponseFormat(BaseModel):
     strict: Optional[StrictBool] = None
 
 
+JSON_RESPONSE_FORMATS = ("json_object", "json_schema")
+
+
 class ResponseFormat(BaseModel):
     type: Literal["text", "json_object", "json_schema"]
     json_schema: Optional[JsonSchemaResponseFormat] = None
+
+
+def _set_answer_allows_tools(params: Dict, tools: Optional[list], tool_choice) -> None:
+    """A JSON answer may give way to tool calls when the request offers tools."""
+    if tools and tool_choice != "none":
+        set_request_answer_frame(params, ANSWER_FRAME_ALLOWS_TOOLS)
 
 
 class StructuresResponseFormat(BaseModel):
@@ -548,6 +562,20 @@ class ChatCompletionMessageContentTextPart(BaseModel):
     text: str
 
 
+class ChatCompletionMessageContentThinkingPart(BaseModel):
+    type: Literal["thinking", "reasoning"]
+    thinking: Optional[str] = None
+    text: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_payload(self):
+        if (self.thinking is None) == (self.text is None):
+            raise ValueError(
+                "thinking parts require exactly one of 'thinking' or 'text'"
+            )
+        return self
+
+
 class ChatCompletionMessageContentImageURL(BaseModel):
     url: str
     detail: Optional[Literal["auto", "low", "high"]] = "auto"
@@ -664,6 +692,7 @@ class ChatCompletionMessageContentToolReferenceBlock(BaseModel):
 
 ChatCompletionMessageContentPart = Union[
     ChatCompletionMessageContentTextPart,
+    ChatCompletionMessageContentThinkingPart,
     ChatCompletionMessageContentImagePart,
     ChatCompletionMessageContentVideoPart,
     ChatCompletionMessageContentAudioPart,
@@ -775,10 +804,45 @@ class ChatCompletionMessageGenericParam(BaseModel):
             return v_lower
         raise ValueError("'role' must be a string")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reasoning_alias(cls, data):
+        # Prior-turn reasoning may arrive as `reasoning`; reasoning_content wins
+        # if both are given.
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("role"), str)
+            and data["role"].lower() == "assistant"
+            and isinstance(data.get("reasoning"), str)
+            and data.get("reasoning_content") is None
+        ):
+            data = {**data, "reasoning_content": data["reasoning"]}
+        return data
+
+    @model_validator(mode="after")
+    def validate_thinking_parts_role(self):
+        if self.role != "assistant" and isinstance(self.content, list):
+            for part in self.content:
+                if isinstance(part, ChatCompletionMessageContentThinkingPart):
+                    raise ValueError(
+                        "thinking content parts are only valid in assistant messages"
+                    )
+        return self
+
 
 class ChatCompletionMessageUserParam(BaseModel):
     role: Literal["user"]
     content: Union[str, List[ChatCompletionMessageContentPart]]
+
+    @model_validator(mode="after")
+    def validate_thinking_parts_role(self):
+        if isinstance(self.content, list):
+            for part in self.content:
+                if isinstance(part, ChatCompletionMessageContentThinkingPart):
+                    raise ValueError(
+                        "thinking content parts are only valid in assistant messages"
+                    )
+        return self
 
 
 ChatCompletionMessageParam = Union[
@@ -929,6 +993,7 @@ class DocSplitOptions(BaseModel):
 
 
 class ChatCompletionRequest(PDRoutingFields):
+    _is_anthropic_messages: bool = PrivateAttr(default=False)
     _response_parser_prefix: str = PrivateAttr(default="")
     # Set by an encoder that closed the final assistant turn's reasoning before
     # the continued text, so the continuation parses as answer text.
@@ -938,6 +1003,7 @@ class ChatCompletionRequest(PDRoutingFields):
     _response_parser_tool_grammar: bool = PrivateAttr(default=False)
     _format_add_generation_prompt: Optional[bool] = PrivateAttr(default=None)
     _format_add_special_tokens: bool = PrivateAttr(default=False)
+    _continuation_prefix: Optional[str] = PrivateAttr(default=None)
 
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -1247,6 +1313,15 @@ class ChatCompletionRequest(PDRoutingFields):
 
         return values
 
+    def continuation_prefix(self) -> str:
+        """The text continue_final_message resumes: the prefix rendering took from
+        the final assistant message, else its string content. Content left as
+        parts is not a prefix."""
+        if self._continuation_prefix is not None:
+            return self._continuation_prefix
+        content = self.messages[-1].content if self.messages else None
+        return content if isinstance(content, str) else ""
+
     @property
     def effective_max_tokens(self) -> Optional[int]:
         """Prefer max_completion_tokens when set, including an explicit zero."""
@@ -1325,7 +1400,7 @@ class ChatCompletionRequest(PDRoutingFields):
             forces_tool_call
             and renderer_handles_response_format
             and response_format
-            and response_format.type in ("json_object", "json_schema")
+            and response_format.type in JSON_RESPONSE_FORMATS
         ):
             response_format = None
 
@@ -1345,6 +1420,9 @@ class ChatCompletionRequest(PDRoutingFields):
             sampling_params["structural_tag"] = convert_json_schema_to_str(
                 response_format.model_dump(by_alias=True)
             )
+
+        if "json_schema" in sampling_params:
+            _set_answer_allows_tools(sampling_params, self.tools, self.tool_choice)
 
         # Check if there are already existing output constraints
         has_existing_constraints = (
@@ -1761,6 +1839,9 @@ class DecisionRequest(BaseModel):
     # Pins the server-owned prompt wording. A different served version is refused.
     prompt_format_version: Optional[int] = None
     return_prompt_token_ids: bool = False
+    read_kwargs: Optional[Dict[str, Any]] = Field(
+        default=None, description="Model-specific options for decision reads."
+    )
     model: str = DEFAULT_MODEL_NAME
 
     @field_validator("questions")
@@ -2246,6 +2327,23 @@ class ResponsesRequest(PDRoutingFields):
     def has_json_schema_constraint(self) -> bool:
         return self._json_schema_from_text_format(self.text) is not None
 
+    def chat_response_format(self) -> Optional[ResponseFormat]:
+        """``text.format`` in the Chat Completions ``response_format`` shape."""
+        response_format = self.text.format if self.text is not None else None
+        if isinstance(response_format, ResponseFormatJSONObject):
+            return ResponseFormat(type="json_object")
+        if isinstance(response_format, ResponseFormatTextJSONSchemaConfig):
+            return ResponseFormat(
+                type="json_schema",
+                json_schema=JsonSchemaResponseFormat(
+                    name=response_format.name,
+                    description=response_format.description,
+                    schema=response_format.schema_,
+                    strict=response_format.strict,
+                ),
+            )
+        return None
+
     def effective_tool_choice(self) -> Union[str, Dict[str, Any]]:
         """``tool_choice`` reduced to what the server can actually honor: of the
         object forms only a named ``function`` / ``custom`` tool survives, the
@@ -2324,6 +2422,7 @@ class ResponsesRequest(PDRoutingFields):
         json_schema = self._json_schema_from_text_format(self.text)
         if json_schema is not None:
             params["json_schema"] = json_schema
+            _set_answer_allows_tools(params, self.tools, self.tool_choice)
 
         has_existing_constraints = (
             params.get("regex")
