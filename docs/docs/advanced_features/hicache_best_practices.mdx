@@ -31,6 +31,20 @@ Notes:
 - Besides configuring `--hicache-storage-backend` at startup, SGLang also supports **runtime attach/detach** of the HiCache storage backend (no restart required) via HTTP admin endpoints. See [Runtime Attach/Detach HiCache Storage Backend](./hicache_storage_runtime_attach_detach).
 - Hybrid Mamba/GDN/KDA models keep a second host pool for recurrent states next to host KV. It is sized from the device Mamba pool (by `--hicache-ratio`, or by the device-byte split of `--hicache-size`), so with a small `--max-mamba-cache-size` it holds far fewer states than host KV holds requests and fills first. When it is full, its LRU drops the oldest states, and a prefix whose KV is still on host cannot be matched again until a request recomputes it. Watch `sglang:hicache_host_mamba_used_states` against `sglang:hicache_host_mamba_total_states`, and raise the ratio if the pool runs full.
 
+## Prefill Admission for Host Hits (Experimental)
+
+A request whose prefix is only in host memory copies that KV back to the GPU while its prefill batch runs, so the requests batched with it wait for the copy. With `--hicache-prefill-admission prefetch`, the scheduler starts the copy while it builds a batch, lets requests whose prefix is already on the GPU prefill first, and admits the restoring request once the copy is acknowledged.
+
+```bash Command
+python -m sglang.launch_server --model-path Qwen/Qwen3-8B \
+  --enable-hierarchical-cache --hicache-prefill-admission prefetch
+```
+
+- Scope: one GPU without TP, PP, DP or PD disaggregation, dense full-attention KV, native HiCache without `--hicache-storage-backend`, and the default `fcfs` schedule policy without priority scheduling. LoRA, speculative decoding, diffusion LLMs, HiSparse, unified memory and multimodal models are not supported. Other configurations fail at startup.
+- A restore is started early only for a request with at least 1,024 host-hit tokens, and only when the same scheduling pass has already admitted other work.
+- When the request at the head of the queue needs a host restore, the first waiting request without a host hit may go ahead of it, once per head request.
+- It helps most near saturation, when many requests share long prefixes that do not all fit on the GPU. At moderate load it made little difference in our measurements, and it can raise inter-token latency because prefills interleave with running decodes.
+
 ## HiCache on Ascend NPU
 
 When you enable HiCache on Ascend NPU, platform initialization selects `kernel_ascend` for I/O and resolves the host-memory layout by model. The generic CLI defaults are `kernel` for `--hicache-io-backend` and `page_first` for `--hicache-mem-layout`.
