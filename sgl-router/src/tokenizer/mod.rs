@@ -377,7 +377,7 @@ impl TokenizerRegistry {
 
     /// Render with dynamo-render and tokenize; return `None` when unavailable or unsuccessful.
     pub fn encode_chat(&self, model_id: &str, request: &serde_json::Value) -> Option<Vec<u32>> {
-        crate::off_worker::run(|| self.encode_chat_now(model_id, request, false))
+        self.encode_chat_for_worker(model_id, request, false, false)
     }
 
     /// [`Self::encode_chat`] for routing: a chat with images carries its images'
@@ -387,35 +387,37 @@ impl TokenizerRegistry {
         model_id: &str,
         request: &serde_json::Value,
     ) -> Option<Vec<u32>> {
-        crate::off_worker::run(|| self.encode_chat_now(model_id, request, true))
+        self.encode_chat_for_worker(model_id, request, true, false)
     }
 
-    fn encode_chat_now(
+    pub(crate) fn encode_chat_for_worker(
         &self,
         model_id: &str,
         request: &serde_json::Value,
         routing: bool,
+        mistral_common: bool,
     ) -> Option<Vec<u32>> {
-        // Clone the Arc and drop the DashMap guard before the CPU-bound
-        // render+encode (mirrors `get`), so no shard read-lock is held across it.
-        let entry = Arc::clone(&*self.formatters.get(model_id)?);
-        let tokenizer = self.get(model_id)?;
-        let ids = if routing {
-            entry.formatter.encode_for_routing(&tokenizer, request)
-        } else {
-            entry.formatter.encode(&tokenizer, request)
-        };
-        match ids {
-            Ok(ids) if !ids.is_empty() => Some(ids),
-            Ok(_) => {
-                entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
-                None
+        crate::off_worker::run(|| {
+            // Clone the Arc and drop the DashMap guard before the CPU-bound
+            // render+encode (mirrors `get`), so no shard read-lock is held across it.
+            let entry = Arc::clone(&*self.formatters.get(model_id)?);
+            let tokenizer = self.get(model_id)?;
+            let ids =
+                entry
+                    .formatter
+                    .encode_for_worker(&tokenizer, request, routing, mistral_common);
+            match ids {
+                Ok(ids) if !ids.is_empty() => Some(ids),
+                Ok(_) => {
+                    entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
+                    None
+                }
+                Err(e) => {
+                    entry.log_fallback(model_id, &format!("render or tokenize failed: {e:#}"));
+                    None
+                }
             }
-            Err(e) => {
-                entry.log_fallback(model_id, &format!("render or tokenize failed: {e:#}"));
-                None
-            }
-        }
+        })
     }
 
     pub fn ids(&self) -> Vec<String> {

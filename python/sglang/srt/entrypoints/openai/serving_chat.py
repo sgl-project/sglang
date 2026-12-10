@@ -114,6 +114,7 @@ from sglang.srt.function_call.utils import (
 )
 from sglang.srt.hf_transformers.mistral_utils import (
     is_mistral_common_tokenizer,
+    mistral_common_supports_thinking,
     mistral_template_renders_null_effort,
     normalize_mistral_reasoning_effort,
     prepare_mistral_common_template_inputs,
@@ -3754,16 +3755,21 @@ class OpenAIServingChat(OpenAIServingBase):
         return None
 
     @property
-    def mistral_thinking_on_effort(self) -> str | None:
-        """Effort used by the Messages API when the Mistral thinking toggle is on."""
-        if not self.reasoning_parser:
-            return None
-        config = self.template_manager.reasoning_config
-        if (config is not None and config.special_case == "mistral") or (
-            config is None and self._reasoning_default_mode() == "mistral"
+    def supports_mistral_common_thinking(self) -> bool:
+        if (
+            self.reasoning_parser != "mistral"
+            or not self._uses_mistral_common_tokenizer
         ):
-            return "high" if self._uses_mistral_common_tokenizer else "medium"
-        return None
+            return False
+        config = self.template_manager.reasoning_config
+        mode = (
+            config.special_case
+            if config is not None
+            else self._reasoning_default_mode()
+        )
+        return mode == "mistral" and mistral_common_supports_thinking(
+            self.tokenizer_manager.tokenizer
+        )
 
     def apply_reasoning_enabled(
         self, request: ChatCompletionRequest, enabled: bool
@@ -3813,11 +3819,16 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.reasoning_effort = "none"
                 return
 
-        if (on_effort := self.mistral_thinking_on_effort) is not None:
+        config = self.template_manager.reasoning_config
+        is_mistral = (config is not None and config.special_case == "mistral") or (
+            config is None and self._reasoning_default_mode() == "mistral"
+        )
+        if is_mistral:
+            # mistral-common accepts only none/high; other Mistral templates keep medium.
+            on_effort = "high" if self._uses_mistral_common_tokenizer else "medium"
             request.reasoning_effort = on_effort if enabled else "none"
             return
 
-        config = self.template_manager.reasoning_config
         is_always_on = (config is not None and config.special_case == "always") or (
             config is None and self._reasoning_default_mode() == "always"
         )

@@ -14,7 +14,9 @@ use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::state::kv_events::CacheNamespace;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
-use crate::tokenizer::prompt::{has_caller_input_ids, request_tokens_for, RequestTokens};
+use crate::tokenizer::prompt::{
+    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
+};
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use axum::http::HeaderMap;
 use bytes::Bytes;
@@ -106,7 +108,14 @@ impl Preprocessor {
         {
             return Err("default_chat_template_kwargs_differ");
         }
-        let render = |request: &Value| self.tokenizers.encode_chat(&model.0, request);
+        let render = |request: &Value| {
+            self.tokenizers.encode_chat_for_worker(
+                &model.0,
+                request,
+                false,
+                settings.supports_mistral_common_thinking,
+            )
+        };
         let chat_model = self.tokenizers.chat_model();
         lower_chat(body, &headers, settings, chat_model, render, tokenizer)
             .map(|(body, mut responder)| {
@@ -300,6 +309,7 @@ impl Preprocessor {
     pub(super) fn openai(
         &self,
         openai_settings: Option<&OpenAiSettings>,
+        mistral_common: bool,
         path: &'static str,
         model: ModelId,
         fields: RoutingFields,
@@ -363,9 +373,9 @@ impl Preprocessor {
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body
-            .as_ref()
-            .and_then(|parsed_body| request_tokens_for(&self.tokenizers, &model, parsed_body));
+        let tokens = parsed_body.as_ref().and_then(|parsed_body| {
+            request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
+        });
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));

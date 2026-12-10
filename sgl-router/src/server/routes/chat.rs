@@ -286,8 +286,10 @@ fn prepare_now<'a>(
             } else {
                 COMPLETIONS_PATH
             };
+            let workers = ctx.registry.workers_for(&model);
             ctx.preprocessor.openai(
-                model_openai_settings(ctx, &model).as_deref(),
+                model_openai_settings(&workers, &model).as_deref(),
+                Worker::all_support_mistral_common_thinking(&workers),
                 path,
                 model,
                 fields,
@@ -826,8 +828,7 @@ fn parse_optional_positive_f64_header(
 }
 
 /// The OpenAI settings every worker of `model` reports; `None` if any is unread or they differ.
-fn model_openai_settings(ctx: &AppContext, model: &ModelId) -> Option<Arc<OpenAiSettings>> {
-    let workers = ctx.registry.workers_for(model);
+fn model_openai_settings(workers: &[Arc<Worker>], model: &ModelId) -> Option<Arc<OpenAiSettings>> {
     let first = Arc::clone(workers.first()?.openai_settings()?);
     let agree = workers.iter().all(|w| w.openai_settings() == Some(&first));
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

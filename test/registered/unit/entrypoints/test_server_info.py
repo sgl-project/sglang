@@ -104,7 +104,7 @@ def _call_server_info_with(
     try:
         chat = SimpleNamespace(
             supports_inline_system=supports_inline_system,
-            mistral_thinking_on_effort=None,
+            supports_mistral_common_thinking=False,
         )
         request = SimpleNamespace(
             app=SimpleNamespace(state=SimpleNamespace(openai_serving_chat=chat))
@@ -178,7 +178,7 @@ class TestServerInfoTransportParity(CustomTestCase):
                     "version",
                     "frontend",
                     "supports_inline_system",
-                    "mistral_thinking_on_effort",
+                    "supports_mistral_common_thinking",
                 ):
                     self.assertIn(field, http_info)
                     http_info.pop(field)

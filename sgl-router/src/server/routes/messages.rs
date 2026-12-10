@@ -25,9 +25,7 @@ use crate::server::error::ApiError;
 use crate::server::routes::chat::{
     enforce_minimax_m31_thinking, serve_http, Endpoint, MESSAGES_STREAM_HEADER,
 };
-use crate::server::routes::reply::{
-    is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
-};
+use crate::server::routes::reply::{is_sse, rebuild, MAX_REPLY_BYTES};
 use crate::server::routes::tokenize::served_tokenizer;
 use crate::workers::Worker;
 
@@ -37,7 +35,7 @@ pub(crate) async fn messages(
     body: Bytes,
 ) -> Response<Body> {
     let prepared = off_worker::run_for_body(body.len(), || {
-        let converted = parse(&ctx, &body, false)?;
+        let (converted, _) = parse(&ctx, &body, false)?;
         let chat_body = Bytes::from(serde_json::to_vec(&converted.chat).expect("serialize chat"));
         Ok::<_, ApiError>((converted, chat_body))
     });
@@ -62,10 +60,11 @@ pub(crate) async fn count_tokens(
     State(ctx): State<Arc<AppContext>>,
     body: Bytes,
 ) -> Response<Body> {
-    let mut converted = match off_worker::run_for_body(body.len(), || parse(&ctx, &body, true)) {
-        Ok(c) => c,
-        Err(e) => return adapt(e.into_response(), None).await,
-    };
+    let (mut converted, mistral_common) =
+        match off_worker::run_for_body(body.len(), || parse(&ctx, &body, true)) {
+            Ok(c) => c,
+            Err(e) => return adapt(e.into_response(), None).await,
+        };
     let model = ctx.config.model.id.as_str();
     if let Err(e) = served_tokenizer(&ctx) {
         return adapt(e.into_response(), None).await;
@@ -76,11 +75,12 @@ pub(crate) async fn count_tokens(
         }
     }
     // No raw-text fallback: a count without template and tool overhead is wrong.
-    match ctx
-        .preprocessor
-        .tokenizers()
-        .encode_chat(model, &converted.chat)
-    {
+    match ctx.preprocessor.tokenizers().encode_chat_for_worker(
+        model,
+        &converted.chat,
+        false,
+        mistral_common,
+    ) {
         Some(ids) => axum::Json(serde_json::json!({"input_tokens": ids.len()})).into_response(),
         None => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -98,36 +98,17 @@ fn parse(
     ctx: &AppContext,
     body: &Bytes,
     count_only: bool,
-) -> Result<anthropic::Converted, ApiError> {
+) -> Result<(anthropic::Converted, bool), ApiError> {
     let req: serde_json::Value = serde_json::from_slice(body)
         .map_err(|e| ApiError::BadRequest(format!("request body is not valid JSON: {e}")))?;
-    let on_effort = req
-        .get("thinking")
-        .and_then(|_| model_mistral_on_effort(ctx));
-    anthropic::to_chat(
-        req,
-        count_only,
-        model_supports_inline_system(ctx),
-        on_effort.as_deref(),
-    )
-    .map_err(ApiError::BadRequest)
-}
-
-fn model_mistral_on_effort(ctx: &AppContext) -> Option<String> {
-    fn on_effort(worker: &Worker) -> Option<&str> {
-        worker
-            .openai_settings()?
-            .mistral_thinking_on_effort
-            .as_deref()
-    }
     let workers = ctx
         .registry
         .workers_for(&ModelId(ctx.config.model.id.clone()));
-    let first = on_effort(workers.first()?)?;
-    workers
-        .iter()
-        .all(|w| on_effort(w) == Some(first))
-        .then(|| first.to_owned())
+    let mistral_common = Worker::all_support_mistral_common_thinking(&workers);
+    let inline_system = !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system());
+    let converted = anthropic::to_chat(req, count_only, inline_system, mistral_common)
+        .map_err(ApiError::BadRequest)?;
+    Ok((converted, mistral_common))
 }
 
 /// `echo` is `Some((echo, streaming))`, `None` on the error paths.

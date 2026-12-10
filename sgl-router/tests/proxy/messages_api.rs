@@ -148,29 +148,63 @@ async fn buffered_message() {
 }
 
 #[tokio::test]
-async fn mistral_thinking_uses_the_effort_reported_by_the_worker() {
-    let mock = MockWorker::start(vec![]).await;
-    for on_effort in ["high", "medium"] {
-        let profile = EngineProfile {
-            openai: Some(Arc::new(
-                serde_json::from_value(json!({
-                    "mistral_thinking_on_effort": on_effort,
-                }))
-                .unwrap(),
-            )),
-            ..WireProtocol::default().into()
-        };
-        let ctx = build_ctx_with_workers(config(), [(mock.url.clone(), profile)]);
-        for (thinking, expected) in [
-            (json!({"type": "enabled", "budget_tokens": 1024}), on_effort),
-            (json!({"type": "adaptive"}), on_effort),
-            (json!({"type": "disabled"}), "none"),
+async fn mistral_common_thinking_requires_support_from_every_worker() {
+    let capable = EngineProfile {
+        openai: Some(Arc::new(
+            serde_json::from_value(json!({"supports_mistral_common_thinking": true})).unwrap(),
+        )),
+        ..WireProtocol::default().into()
+    };
+    for mixed in [false, true] {
+        let first = MockWorker::start(vec![]).await;
+        let second = MockWorker::start(vec![]).await;
+        let ctx = build_ctx_with_workers(
+            config(),
+            [
+                (first.url.clone(), capable.clone()),
+                (
+                    second.url.clone(),
+                    if mixed {
+                        WireProtocol::default().into()
+                    } else {
+                        capable.clone()
+                    },
+                ),
+            ],
+        );
+        for (kind, kwargs, effort, expected) in [
+            ("enabled", json!({}), None, Some("high")),
+            (
+                "adaptive",
+                json!({"reasoning_effort":null}),
+                None,
+                Some("high"),
+            ),
+            ("disabled", json!({}), None, Some("none")),
+            ("enabled", json!({"reasoning_effort":"none"}), None, None),
+            ("disabled", json!({}), Some("high"), Some("high")),
         ] {
-            let request = json!({"model": MODEL, "max_tokens": 2048, "thinking": thinking,
-                "messages": [{"role": "user", "content": "hello"}]});
-            let (status, _, _) = post(ctx.clone(), "/v1/messages", request).await;
-            assert_eq!(status, StatusCode::OK);
-            assert_eq!(captured(&mock).unwrap()["reasoning_effort"], expected);
+            let mut req = json!({"model": MODEL, "max_tokens": 2048, "thinking": {"type":kind},
+                "chat_template_kwargs":kwargs,"messages":[{"role":"user","content":"hi"}]});
+            if kind == "enabled" {
+                req["thinking"]["budget_tokens"] = json!(1024);
+            }
+            if let Some(e) = effort {
+                req["output_config"] = json!({"effort":e});
+            }
+            first.captured.lock().unwrap().last_body = None;
+            second.captured.lock().unwrap().last_body = None;
+            let (status, _, body) = post(ctx.clone(), "/v1/messages", req).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let sent = captured(&first).or_else(|| captured(&second)).unwrap();
+            assert_eq!(
+                sent["reasoning_effort"].as_str(),
+                if mixed { effort } else { expected }
+            );
+            assert_eq!(
+                sent["chat_template_kwargs"]["reasoning_effort"],
+                kwargs["reasoning_effort"]
+            );
         }
     }
 }

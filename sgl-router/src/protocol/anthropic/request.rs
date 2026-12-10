@@ -38,7 +38,7 @@ pub fn to_chat(
     req: Value,
     count_only: bool,
     inline_system: bool,
-    mistral_on_effort: Option<&str>,
+    mistral_common: bool,
 ) -> Result<Converted, String> {
     let Value::Object(req) = req else {
         return Err("request body must be a JSON object".into());
@@ -151,20 +151,24 @@ pub fn to_chat(
 
     if let Some(thinking) = req.get("thinking").filter(|v| !v.is_null()) {
         let enabled = thinking_enabled(thinking)?;
-        if let Some(effort) = mistral_on_effort {
+        if mistral_common
+            && chat
+                .get("chat_template_kwargs")
+                .and_then(|kwargs| kwargs.get("reasoning_effort"))
+                .is_none_or(Value::is_null)
+        {
             chat.insert(
                 "reasoning_effort".into(),
-                if enabled { effort } else { "none" }.into(),
+                if enabled { "high" } else { "none" }.into(),
             );
-        } else {
-            // Templates read different keys; explicit client values win.
-            let ctk = chat
-                .entry("chat_template_kwargs")
-                .or_insert_with(|| json!({}));
-            if let Value::Object(ctk) = ctk {
-                ctk.entry("thinking").or_insert(Value::Bool(enabled));
-                ctk.entry("enable_thinking").or_insert(Value::Bool(enabled));
-            }
+        }
+        // Templates read different keys; explicit client values win.
+        let ctk = chat
+            .entry("chat_template_kwargs")
+            .or_insert_with(|| json!({}));
+        if let Value::Object(ctk) = ctk {
+            ctk.entry("thinking").or_insert(Value::Bool(enabled));
+            ctk.entry("enable_thinking").or_insert(Value::Bool(enabled));
         }
     }
 
@@ -738,7 +742,7 @@ mod tests {
     use super::*;
 
     fn chat(req: Value) -> Value {
-        to_chat(req, false, false, None).expect("converts").chat
+        to_chat(req, false, false, false).expect("converts").chat
     }
 
     #[test]
@@ -930,14 +934,14 @@ mod tests {
                 "video",
             ),
         ] {
-            let err = to_chat(req.clone(), false, false, None).expect_err(&req.to_string());
+            let err = to_chat(req.clone(), false, false, false).expect_err(&req.to_string());
             assert!(err.contains(needle), "{req}: {err}");
         }
         assert!(to_chat(
             json!({"model": "m", "messages": [{"role": "user", "content": "x"}]}),
             true,
             false,
-            None
+            false
         )
         .is_ok());
     }
@@ -997,7 +1001,7 @@ mod tests {
 
     #[test]
     fn inline_system_turns_stay_in_place_when_the_template_renders_them() {
-        let c = to_chat(inline_system_req(), false, true, None)
+        let c = to_chat(inline_system_req(), false, true, false)
             .unwrap()
             .chat;
         assert_eq!(
@@ -1017,7 +1021,7 @@ mod tests {
 
     #[test]
     fn inline_system_turns_are_placed_where_they_are_otherwise() {
-        let c = to_chat(inline_system_req(), false, false, None)
+        let c = to_chat(inline_system_req(), false, false, false)
             .unwrap()
             .chat;
         // No system message after the first: a system turn's text goes at the
@@ -1107,7 +1111,7 @@ mod tests {
                 turns.extend(step.as_array().unwrap().iter().cloned());
                 let mut r = req(Value::Array(turns.clone()));
                 r["system"] = json!("be brief");
-                let c = to_chat(r, false, inline_system, None).unwrap().chat;
+                let c = to_chat(r, false, inline_system, false).unwrap().chat;
                 let messages = c["messages"].as_array().unwrap().clone();
                 assert_eq!(
                     messages[..prev.len()],
@@ -1176,7 +1180,7 @@ mod tests {
         let with = |thinking: Value| {
             let mut r = req(json!([{"role": "user", "content": "q"}]));
             r["thinking"] = thinking;
-            to_chat(r, false, false, None)
+            to_chat(r, false, false, false)
                 .map(|c| c.chat["chat_template_kwargs"]["enable_thinking"].clone())
         };
         assert_eq!(
@@ -1237,7 +1241,7 @@ mod tests {
                 "redacted_thinking",
             ),
         ] {
-            let err = to_chat(req(messages.clone()), false, false, None).unwrap_err();
+            let err = to_chat(req(messages.clone()), false, false, false).unwrap_err();
             assert!(err.contains(needle), "{messages}: {err}");
         }
         // Clients also send `stop_sequences` as a bare string.
