@@ -3765,6 +3765,146 @@
           }
         }
       }
+    },
+    {
+      "name": "thinking_object_effort_off",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "thinking": {"effort": "off"}
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "391",
+          "output_ids": [23005, 1],
+          "meta_info": {
+            "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 15,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [0, 128803, 3085, 344, 223, 1002, 982, 223, 1349, 33, 9361, 24752, 16, 128804, 128822],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 64},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+          "object": "chat.completion",
+          "created": 1796920719,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "391", "reasoning_content": null},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 1
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 15,
+            "total_tokens": 17,
+            "completion_tokens": 2,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}]
+          }
+        }
+      }
+    },
+    {
+      "name": "reasoning_effort_off",
+      "endpoint": "chat",
+      "request": {
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "messages": [{"role": "user", "content": "What is 17 * 23? Answer briefly."}],
+        "max_tokens": 64,
+        "temperature": 0,
+        "reasoning_effort": "off"
+      },
+      "engine": {
+        "status": 200,
+        "body": {
+          "text": "391",
+          "output_ids": [23005, 1],
+          "meta_info": {
+            "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+            "finish_reason": {"type": "stop", "matched": 1},
+            "prompt_tokens": 15,
+            "weight_version": "default",
+            "reasoning_tokens": 0,
+            "completion_tokens": 2,
+            "cached_tokens": 0,
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}],
+            "cached_tokens_details": null
+          }
+        }
+      },
+      "synthetic": true,
+      "generate": {
+        "input_ids": [0, 128803, 3085, 344, 223, 1002, 982, 223, 1349, 33, 9361, 24752, 16, 128804, 128822],
+        "sampling_params": {"temperature": 0.0, "max_new_tokens": 64},
+        "return_logprob": false,
+        "logprob_start_len": -1,
+        "top_logprobs_num": 0,
+        "return_sampling_mask": false,
+        "return_text_in_logprobs": true,
+        "modalities": []
+      },
+      "openai": {
+        "status": 200,
+        "body": {
+          "id": "2756d2d8d84a49fda277dd299dc3a5f4",
+          "object": "chat.completion",
+          "created": 1796920719,
+          "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+          "choices": [
+            {
+              "index": 0,
+              "message": {"role": "assistant", "content": "391", "reasoning_content": null},
+              "logprobs": null,
+              "finish_reason": "stop",
+              "matched_stop": 1
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 15,
+            "total_tokens": 17,
+            "completion_tokens": 2,
+            "prompt_tokens_details": null,
+            "reasoning_tokens": 0,
+            "completion_tokens_details": {"reasoning_tokens": 0}
+          },
+          "metadata": {
+            "weight_version": "default",
+            "weight_versions": [{"version": "default", "start": 0, "end": 2}]
+          }
+        }
+      }
     }
   ],
   "chat_model": {"context_length": 1048576, "generation_config": {}, "chat_encoding_spec": "dsv41"},
