@@ -402,11 +402,12 @@ def dispatch_custom_allreduce(
     """Return the custom all-reduce class to use.
 
     The JIT-compiled CustomAllReduceV2 is the default on CUDA and, on ROCm
-    gfx1250, for single-node all-SPX groups of 2 or 4 ranks (see
-    default_on_gfx1250), where deterministic inference, AITER all-reduce fusion
-    and DP attention keep the AITER / 1-stage path unless
-    SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 is set. Other ROCm archs use v2 only
-    with SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=1. Multi-node v2 is admitted only
+    gfx1250, for single-node all-SPX groups of 2 or 4 ranks and single-node
+    groups of partition pairs with 4, 6 or 8 ranks (see default_on_gfx1250),
+    where deterministic inference, AITER all-reduce fusion and DP attention
+    keep the AITER / 1-stage path unless SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2
+    is set. Other ROCm archs use v2 only with
+    SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2=1. Multi-node v2 is admitted only
     for a single NVLink clique, or on ROCm a single gfx1250 fabric clique (see
     can_use_custom_all_reduce_v2); other cross-node groups fall back to NCCL.
 

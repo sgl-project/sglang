@@ -118,18 +118,42 @@ _INBOX_BUFFERS = 3
 # (gfx1250 SPX TP2/TP4); RCCL is faster above it. Each rank's inbox is 3 x
 # world_size x this, plus a quarter for escape masks.
 _GATHER_MAX = 8 << 20
+# The same for partition pairs over 2-4 accelerators (TP4 / TP6 / TP8)
+_PAIRS_GATHER_MAX = {4: 3 << 20, 6: 3 << 20, 8: 3 << 19}
+# Partition pairs, world size: (inbox one-shot up to, inbox two-shot up to) bytes.
+# Graph-mode crossovers against 1shot_push / 2shot_push_pairs, back to back and
+# with a late rank and a GEMM before the all-reduce alike, and with either
+# HIP_FORCE_DEV_KERNARG. Re-tune with the kernels.
+_PAIRS_INBOX_RANGES = {
+    4: (768 << 10, 3 << 19),
+    6: (384 << 10, 2 << 20),
+    8: (384 << 10, 3 << 20),
+}
 # kGatherEmpty in push_inbox.cuh, as an int32
 _GATHER_EMPTY = 0x80000001 - (1 << 32)
 
 
+def _is_partition_pair_group(group: ProcessGroup, device: torch.device) -> bool:
+    """Whether ranks 2g, 2g + 1 of ``group`` are the two partitions of gfx1250
+    accelerator g, over 2-4 accelerators (TP4 / TP6 / TP8). Collective."""
+    world_size = dist.get_world_size(group=group)
+    return world_size in (4, 6, 8) and probe_dpx_pairs(group, device) == [
+        [r, r + 1] for r in range(0, world_size, 2)
+    ]
+
+
 def default_on_gfx1250(group: ProcessGroup, device: torch.device) -> bool:
-    """Whether carv2 is the default for this gfx1250 group: the measured layout,
-    a single node of SPX accelerators with 2 or 4 ranks. Collective."""
-    if dist.get_world_size(group=group) not in _INBOX_RANGES:
+    """Whether carv2 is the default for this gfx1250 group: the measured
+    layouts on a single node, SPX accelerators with 2 or 4 ranks and partition
+    pairs over 2-4 accelerators. Collective."""
+    world_size = dist.get_world_size(group=group)
+    if world_size not in (2, 4, 6, 8):
         return False
     if not all(in_the_same_node_as(group, source_rank=0)):
         return False
-    return probe_spx(group, device)
+    if world_size in _INBOX_RANGES and probe_spx(group, device):
+        return True
+    return _is_partition_pair_group(group, device)
 
 
 class _Gfx1250Inbox:
@@ -153,6 +177,7 @@ class _Gfx1250Inbox:
         world_size: int,
         one_shot_max: int,
         two_shot_max: int,
+        gather_max: int = _GATHER_MAX,
     ) -> None:
         self.rank = rank
         self.world_size = world_size
@@ -166,6 +191,7 @@ class _Gfx1250Inbox:
         )
         self.inbox = [slab.data_ptr() for slab in self._buffer.slabs]
         self._gather_buffer: Optional[SymmetricBuffer] = None
+        self.gather_max = gather_max
         self.has_gather = envs.SGLANG_USE_AITER_AG.get()
         if self.has_gather:
             self._init_gather(group, device, rank, world_size)
@@ -176,7 +202,7 @@ class _Gfx1250Inbox:
     def _init_gather(
         self, group: ProcessGroup, device: torch.device, rank: int, world_size: int
     ) -> None:
-        self.gather_slot = _ceil_align(_GATHER_MAX // _INBOX_PACK, _INBOX_WAVE)
+        self.gather_slot = _ceil_align(self.gather_max // _INBOX_PACK, _INBOX_WAVE)
         # packs, then a 4-byte escape word a pack
         gather_slots = _INBOX_BUFFERS * world_size * self.gather_slot
         self._gather_buffer = SymmetricBuffer(
@@ -334,11 +360,7 @@ class CustomAllReduceV2:
         # partition pairs over 2-4 accelerators take 2shot_push_pairs, which
         # derives each rank's accelerator from its rank
         self._partition_pairs = (
-            _is_hip
-            and self.world_size in (4, 6, 8)
-            and _is_gfx1250(device)
-            and probe_dpx_pairs(group, device)
-            == [[r, r + 1] for r in range(0, self.world_size, 2)]
+            _is_hip and _is_gfx1250(device) and _is_partition_pair_group(group, device)
         )
         base_config = get_all_reduce_config(self.world_size, spx=spx)
         if max_size is None:
@@ -496,6 +518,15 @@ class CustomAllReduceV2:
                 self.world_size,
                 *_INBOX_RANGES[self.world_size],
             )
+        elif self._partition_pairs and not is_multinode:
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                *_PAIRS_INBOX_RANGES[self.world_size],
+                _PAIRS_GATHER_MAX[self.world_size],
+            )
         # only graph-input registration opens IPC handles
         self._ipc_manager: Optional[IPCManager] = (
             IPCManager() if self._supports_graph_inputs else None
@@ -641,8 +672,8 @@ class CustomAllReduceV2:
         return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
 
     # ------------------------------------------------------------------
-    # All-gather (gfx1250 SPX): the hooks GroupCoordinator._all_gather_into_tensor
-    # calls on a communicator that has them
+    # All-gather (gfx1250 SPX and partition pairs): the hooks
+    # GroupCoordinator._all_gather_into_tensor calls on a communicator that has them
     # ------------------------------------------------------------------
 
     def should_custom_ag(self, inp: torch.Tensor) -> bool:
@@ -657,7 +688,7 @@ class CustomAllReduceV2:
             return False
         nbytes = inp.numel() * inp.element_size()
         return (
-            0 < nbytes <= _GATHER_MAX
+            0 < nbytes <= self._inbox.gather_max
             and nbytes % _INBOX_PACK == 0
             and inp.is_contiguous()
         )
