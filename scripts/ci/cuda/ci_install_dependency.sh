@@ -863,6 +863,18 @@ stabilize_flashinfer_jit_paths() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+preinstall_diffusion_unit_qvg() {
+    [[ "$OPTIONAL_DEPS" == diffusion && "${GITHUB_EVENT_NAME:-}" == pull_request_target &&
+       "${SUITE:-}" == base-b-diffusion-unit-test-1-gpu-large ]] || return 0
+    # The base workflow will request QVG 0.1.0 from PyPI. Satisfy that pin
+    # with the corrected build in this job's venv, never in a shared install.
+    [[ "$USE_VENV" == 1 && "$VIRTUAL_ENV" == "$UV_VENV" ]] || {
+        echo "QVG preinstall requires the isolated CI venv" >&2
+        return 1
+    }
+    UV_NO_CACHE=1 "$UV_VENV/bin/python3" "$REPO_ROOT/scripts/install_quant_videogen.py"
+}
+
 install_extra_deps() {
     MOONCAKE_VERSION="0.3.14"
     NIXL_VERSION="1.3.0"
@@ -897,6 +909,7 @@ install_extra_deps() {
     fi
 
     if [ "$OPTIONAL_DEPS" = "diffusion" ]; then
+        preinstall_diffusion_unit_qvg
         # The media client uses httpcore's sni_hostname when dialing a validated IP.
         # Resolve both packages for runners that retained the older evaluation stack.
         $PIP_CMD install httpx "httpcore>=0.17.2" $PIP_INSTALL_SUFFIX
