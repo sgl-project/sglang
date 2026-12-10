@@ -74,7 +74,7 @@ export const config = (() => {
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "h200", label: "H200", vram: "141 GB", vendor: "hopper" },
       { id: "rtx5090", label: "RTX 5090", vram: "32 GB", vendor: "nvidia" },
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
       { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,
