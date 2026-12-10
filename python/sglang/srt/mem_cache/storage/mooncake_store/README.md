@@ -462,28 +462,63 @@ In Mooncake 0.3.14, a `get_into` read from an EGM segment into GPU memory is sta
 
 ### Lending engine HBM to the pool
 
-With the direct linker, an engine can keep only the device KV pool it needs and
-lend the rest of its HBM to Mooncake as a Store segment. Every engine that shares
-the master can then read and write it, so idle prefix cache is pooled across
-engines instead of being duplicated in each one.
+An engine can keep only the device KV pool it needs and lend the rest of its HBM
+to Mooncake as a Store segment. Every engine that shares the master can then read
+and write it, so idle prefix cache is pooled across engines instead of being
+duplicated in each one.
+
+Set `MOONCAKE_HBM_SEGMENT_SIZE` on every engine that lends, and bound its own KV
+pool with `--max-total-tokens`:
 
 ```bash
---max-total-tokens 1000000 \
---enable-unified-cache-external-linker \
---unified-cache-external-linker-config '{"master_server_address": "<master-ip>:50051", "metadata_server": "P2PHANDSHAKE", "protocol": "nvlink", "global_segment_size": 0, "local_buffer_size": 0, "hbm_segment_size": "auto", "linker_load_staging_mb": 2048}'
+MOONCAKE_HBM_SEGMENT_SIZE=auto \
+python -m sglang.launch_server --model-path [model_path] \
+    --max-total-tokens 1000000 ...
 ```
 
-* `hbm_segment_size`: device memory each rank lends, as bytes, a `"<n>gb"` string,
-  or `"auto"`; `MOONCAKE_HBM_SEGMENT_SIZE` sets it when the config omits it. `"auto"` lends the free memory beyond
-  `total * (1 - mem_fraction_static)` once the engine has started, so set
-  `--mem-fraction-static` to keep the free memory a normal launch of the model
-  leaves after CUDA graph capture.
+Who mounts the lent HBM depends on the engine; the variable is the same:
+
+* An engine with a Mooncake storage backend (the direct linker, or HiCache with
+  `--hicache-storage-backend mooncake`) mounts it on the backend's own client and
+  pool, so the backend config needs no extra key. For example, with the linker:
+
+  ```bash
+  MOONCAKE_HBM_SEGMENT_SIZE=auto \
+  python -m sglang.launch_server --model-path [model_path] \
+      --max-total-tokens 1000000 \
+      --enable-unified-cache-external-linker \
+      --unified-cache-external-linker-config '{"master_server_address": "<master-ip>:50051", "metadata_server": "P2PHANDSHAKE", "protocol": "nvlink", "global_segment_size": 0, "local_buffer_size": 0, "linker_load_staging_mb": 2048}'
+  ```
+
+* An engine without one, such as a PD decode worker, mounts it through a client of
+  its own, which reads the pool from `MOONCAKE_MASTER`, `MOONCAKE_PROTOCOL` and
+  `MOONCAKE_DEVICE`:
+
+  ```bash
+  MOONCAKE_MASTER=<master-ip>:50051 MOONCAKE_PROTOCOL=rdma MOONCAKE_DEVICE=mlx5_0 \
+  MOONCAKE_HBM_SEGMENT_SIZE=auto \
+  python -m sglang.launch_server --model-path [model_path] \
+      --disaggregation-mode decode --max-total-tokens 3000000 ...
+  ```
+
+Options:
+
+* `MOONCAKE_HBM_SEGMENT_SIZE`: device memory each rank lends, as bytes, a
+  `"<n>gb"` or `"<n>mb"` string, or `"auto"`. Unset or `0` lends nothing. An
+  engine with a Mooncake storage backend also accepts `hbm_segment_size` in the
+  backend config or config file, which overrides the variable for that engine.
+  `"auto"` lends the free memory beyond `total * (1 - mem_fraction_static)` once
+  the engine has started, so set `--mem-fraction-static` to keep the free memory
+  a normal launch of the model leaves after CUDA graph capture.
 * `--max-total-tokens` sizes the engine's own KV pool. It must hold the running
   and prefilling requests (about `max_running_requests * context`); whatever
   extra it holds stays a local device hit, and the rest of the prefix cache is
-  served from the pool.
-* `linker_load_staging_mb`: per-rank device buffer for loads, used by both load
-  modes. Each load reads
+  served from the pool. Size a decode KV pool for its running requests at the
+  peak concurrency it serves: a smaller pool makes the decode worker queue
+  requests for KV and retract them, which costs far more throughput than the
+  larger shared pool gains.
+* `linker_load_staging_mb` (linker only): per-rank device buffer for loads, used
+  by both load modes. Each load reads
   whole page objects into it and scatters their layers with one kernel, instead
   of one transfer per page and layer, which Mooncake's NVLink transport serves at
   about 3 us each. Size it to the largest load you expect in one pass; larger
@@ -491,6 +526,10 @@ engines instead of being duplicated in each one.
 * Requires a Mooncake build whose `mount_segment` accepts a buffer pointer, and
   CUDA (the segment is allocated with `cuMemCreate` and a fabric handle where the
   GPU supports it, else `cudaMalloc`).
+
+Lending pays off when the shared pool is too small for the prefix working set.
+When host memory already holds it, a lent segment adds capacity that no request
+uses.
 
 Transport:
 
@@ -505,29 +544,8 @@ Transport:
 * Across nodes without NVLink: `protocol` `"rdma"` with GPUDirect RDMA.
 
 Host memory and lent HBM can share one NVLink pool: set `enable_egm_store_pool`
-with `global_segment_size` for the host part and `hbm_segment_size` for the device
-part (EGM must be enabled; see above).
-
-`MOONCAKE_HBM_SEGMENT_SIZE` works the same on every engine. An engine without a
-Mooncake storage backend, such as a PD decode worker, mounts the lent HBM through
-a client of its own, which reads the pool from `MOONCAKE_MASTER`,
-`MOONCAKE_PROTOCOL` and `MOONCAKE_DEVICE`. Bound its KV pool with
-`--max-total-tokens`:
-
-- Size the decode KV pool for its running requests at the peak concurrency it
-  serves. A smaller pool makes the decode worker queue requests for KV and
-  retract them, which costs far more throughput than the larger shared pool
-  gains.
-- Lending pays off when the shared pool is too small for the prefix working set.
-  When host memory already holds it, a lent segment adds capacity that no
-  request uses.
-
-```bash
-MOONCAKE_MASTER=<master-ip>:50051 MOONCAKE_PROTOCOL=rdma MOONCAKE_DEVICE=mlx5_0 \
-MOONCAKE_HBM_SEGMENT_SIZE=auto \
-python -m sglang.launch_server --model-path [model_path] \
-    --disaggregation-mode decode --max-total-tokens 3000000 ...
-```
+with `global_segment_size` for the host part and `MOONCAKE_HBM_SEGMENT_SIZE` for
+the device part (EGM must be enabled; see above).
 
 A peer that read or wrote a segment keeps it mapped, which pins that memory. With
 a Mooncake build that releases idle mappings, a peer drops a mapping no transfer
