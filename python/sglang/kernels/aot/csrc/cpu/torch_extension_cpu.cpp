@@ -697,6 +697,32 @@ void store_cache_cpu(
 
 void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
+void store_fp4_index_k_cpu(const at::Tensor& input, at::Tensor& cache, const at::Tensor& loc, int64_t page_size);
+at::Tensor gather_dequant_fp4_index_k_cpu(const at::Tensor& cache, const at::Tensor& slots, int64_t page_size);
+void store_paged_kv_cpu(
+    const at::Tensor& input,
+    at::Tensor& cache,
+    const at::Tensor& indices,
+    int64_t page_size,
+    int64_t layout,
+    const std::optional<at::Tensor>& freqs_cis);
+void rmsnorm_rope_store_kv_cpu(
+    const at::Tensor& kv,
+    const at::Tensor& kv_weight,
+    double eps,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    const at::Tensor& out_loc,
+    at::Tensor& cache,
+    int64_t page_size,
+    int64_t layout,
+    const std::optional<at::Tensor>& q);
+at::Tensor rope_fake_quant_fp4_cpu(
+    const at::Tensor& input,
+    const at::Tensor& freqs_cis,
+    int64_t rope_dim,
+    bool compressed_kv,
+    const std::optional<at::Tensor>& positions);
 
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
@@ -1170,6 +1196,22 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // raw base pointers), which schema-level alias annotations cannot express.
   m.def("copy_all_layer_kv_cache_cpu(Tensor data_ptrs, Tensor strides, Tensor tgt_loc, Tensor src_loc) -> ()");
   m.impl("copy_all_layer_kv_cache_cpu", torch::kCPU, &copy_all_layer_kv_cache_cpu);
+  m.def("store_fp4_index_k_cpu(Tensor input, Tensor(a!) cache, Tensor loc, int page_size) -> ()");
+  m.impl("store_fp4_index_k_cpu", torch::kCPU, &store_fp4_index_k_cpu);
+  m.def("gather_dequant_fp4_index_k_cpu(Tensor cache, Tensor slots, int page_size) -> Tensor");
+  m.impl("gather_dequant_fp4_index_k_cpu", torch::kCPU, &gather_dequant_fp4_index_k_cpu);
+  m.def(
+      "store_paged_kv_cpu(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, int layout, "
+      "Tensor? freqs_cis=None) -> ()");
+  m.impl("store_paged_kv_cpu", torch::kCPU, &store_paged_kv_cpu);
+  m.def(
+      "rmsnorm_rope_store_kv_cpu(Tensor kv, Tensor kv_weight, float eps, Tensor freqs_cis, Tensor positions, "
+      "Tensor out_loc, Tensor(a!) cache, int page_size, int layout, Tensor(b!)? q=None) -> ()");
+  m.impl("rmsnorm_rope_store_kv_cpu", torch::kCPU, &rmsnorm_rope_store_kv_cpu);
+  m.def(
+      "rope_fake_quant_fp4_cpu(Tensor input, Tensor freqs_cis, int rope_dim, "
+      "bool compressed_kv=False, Tensor? positions=None) -> Tensor");
+  m.impl("rope_fake_quant_fp4_cpu", torch::kCPU, &rope_fake_quant_fp4_cpu);
 }
 
 TORCH_LIBRARY_IMPL(sgl_kernel, CatchAll, m) {

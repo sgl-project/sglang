@@ -9,7 +9,9 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_gfx95_supported
+from sglang.srt.utils import is_cpu, is_gfx95_supported
+
+_is_cpu = is_cpu()
 
 from .kv_layout import KVLayout
 from .utils import make_name
@@ -94,6 +96,19 @@ def fused_store_cache(
         RoPE tail in-kernel, so ``input`` must then be the un-rotated latent.
     """
     layout = KVLayout.parse(layout)
+    if _is_cpu:
+        assert type == "flashmla", "CPU paged KV store supports flashmla layouts"
+        freqs_arg = None
+        if freqs_cis is not None:
+            freqs_arg = (
+                torch.view_as_real(freqs_cis).flatten(-2).contiguous()
+                if freqs_cis.is_complex()
+                else freqs_cis.contiguous()
+            )
+        torch.ops.sgl_kernel.store_paged_kv_cpu(
+            input, cache, indices, page_size, layout.layout_id, freqs_arg
+        )
+        return
     if is_hip_runtime() and layout is KVLayout.V4:
         assert freqs_cis is None, "the V4 store receives already-rotated inputs"
         from sglang.kernels.ops.kvcache.triton_store_cache import (
