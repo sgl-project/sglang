@@ -615,7 +615,9 @@ def fused_moe_kernel(
                 else:
                     accumulator += tl.dot(a, b)
         else:
-            accumulator += tl.dot(a, b)
+            if swap_ab:
+                a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
+            accumulator = tl.dot(a, b, acc=accumulator)
         # Advance the ptrs to the next K block.
         if a_desc is None:
             a_ptrs += BLOCK_SIZE_K * stride_ak
@@ -887,7 +889,12 @@ def invoke_fused_moe_kernel(
         assert not lora_preserve_base
         assert compute_type == tl.bfloat16
 
-    if use_fp8_w8a8:
+    is_unquant_low_precision = (
+        not (use_fp8_w8a8 or use_int8_w8a8 or use_int8_w8a16 or use_int4_w4a16)
+        and A.dtype in (torch.bfloat16, torch.float16)
+        and a_output_slices == 1
+    )
+    if use_fp8_w8a8 or is_unquant_low_precision:
         swap_ab = should_enable_swap_ab(config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"])
     else:
         swap_ab = False

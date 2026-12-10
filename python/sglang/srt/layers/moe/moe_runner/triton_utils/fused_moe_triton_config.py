@@ -10,7 +10,7 @@ import torch
 import triton
 
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_device_name, is_hip, is_xpu
+from sglang.srt.utils import get_device_name, is_hip, is_sm90_supported, is_xpu
 
 logger = logging.getLogger(__name__)
 _is_hip = is_hip()
@@ -50,6 +50,81 @@ def get_config_file_name(
     per_channel_quant_selector = ",per_channel_quant=True" if per_channel_quant else ""
     down_moe_selector = "_down" if down_moe else ""
     return f"E={E},N={N},device_name={device_name}{dtype_selector}{block_shape_selector}{per_channel_quant_selector}{down_moe_selector}.json"
+
+
+_SM90_BF16_E256_N320_UP_CONFIGS: Dict[int, Dict[str, Any]] = {
+    # Keyed at 128 and 896 so nearest-key lookup splits at M = 512, matching
+    # invoke_fused_moe_kernel's GDC_EARLY (A.shape[0] <= 512) boundary so only
+    # one Up specialization compiles per tier (minimizing Triton JIT RSS).
+    # All tiles keep num_warps=4, num_stages=3, <= 72 KiB SMEM (3 CTAs/SM on
+    # SM90) and exact K divisibility for Beam-1.0 TP8 (w1: [256, 640, 5120]).
+    128: {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 128,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 4,
+        "num_stages": 3,
+    },
+    896: {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 3,
+    },
+}
+
+_SM90_BF16_E256_N320_DOWN_CONFIGS: Dict[int, Dict[str, Any]] = {
+    # Matching BLOCK_SIZE_M per tier with exact K divisibility for w2:
+    # [256, 5120, 320] (320 = 5 * 64) and 4x fewer N-blocks at decode vs the
+    # 16x32x64 default fallback.
+    128: {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 4,
+        "num_stages": 3,
+    },
+    896: {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 3,
+    },
+}
+
+
+def _get_sm90_bf16_moe_configs(
+    E: int,
+    N: int,
+    dtype: Optional[str],
+    block_n: Optional[int],
+    block_k: Optional[int],
+    per_channel_quant: bool,
+    down_moe: bool,
+) -> Optional[Dict[int, Dict[str, Any]]]:
+    """Built-in Hopper SM90 BF16/FP16 configs when no on-disk JSON exists."""
+    if (
+        dtype is not None
+        or block_n
+        or block_k
+        or per_channel_quant
+        or E != 256
+        or N != 320
+        or not is_sm90_supported()
+    ):
+        return None
+    table = (
+        _SM90_BF16_E256_N320_DOWN_CONFIGS
+        if down_moe
+        else _SM90_BF16_E256_N320_UP_CONFIGS
+    )
+    return {k: dict(v) for k, v in table.items()}
 
 
 @functools.lru_cache
@@ -139,6 +214,24 @@ def get_moe_configs(
                 )
                 # If a configuration has been found, return it
                 return {int(key): val for key, val in json.load(f).items()}
+
+    builtin_configs = _get_sm90_bf16_moe_configs(
+        E,
+        N,
+        dtype,
+        block_n,
+        block_k,
+        per_channel_quant=per_channel_quant,
+        down_moe=down_moe,
+    )
+    if builtin_configs is not None:
+        logger.info(
+            "Using built-in SM90 BF16 MoE %s kernel config for E=%d, N=%d.",
+            "down" if down_moe else "up",
+            E,
+            N,
+        )
+        return builtin_configs
 
     if down_moe:
         # A separate down-projection config enables the TMA path, but it is
