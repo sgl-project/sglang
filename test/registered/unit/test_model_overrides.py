@@ -1346,7 +1346,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
             captured_ray_args = []
             with (
-                self.subTest(ray_engine_default_use_ray=True),
+                self.subTest(ray_engine_nemotron_default_use_ray=True),
                 patch.dict(sys.modules, ray_stubs),
                 override_platform(
                     is_cuda=False, is_hip=False, is_sail=False, is_sm100=False
