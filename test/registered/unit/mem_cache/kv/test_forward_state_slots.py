@@ -654,6 +654,7 @@ class TestWriterScratchSource(CustomTestCase):
         # A static pool: the identity request ids, and no request-unit scratch.
         static = object.__new__(MambaPool)
         static.mamba_cache = f.backend.state_pool.mamba_cache
+        static.enable_linear_replayssm = False
         f.backend.state_pool = static
         f.backend._request_ids = SimpleNamespace(ids=lambda rows: rows)
 
