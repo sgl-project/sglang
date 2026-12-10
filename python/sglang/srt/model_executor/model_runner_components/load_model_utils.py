@@ -307,9 +307,6 @@ def resolve_model_loader_extra_config(*, is_draft_worker: bool) -> str | dict | 
 def _model_selection_load_fields(
     load_format: str | None, *, is_draft_worker: bool
 ) -> dict[str, Any]:
-    """The load settings that decide which loader builds a model and the quant
-    config it builds it with; every LoadConfig a model is built from starts
-    from these."""
     from sglang.srt.configs.modelopt_config import ModelOptConfig
 
     return dict(
@@ -421,7 +418,7 @@ def load_model_with_memory_saver(
                     get_exec().offload.ple_offload_dir
                 )
             else:
-                from sglang.srt.models.qwen4_exp_ple_table import (
+                from sglang.srt.layers.ple_host_table import (
                     check_file_backend_supported,
                     default_ple_table_dir,
                 )

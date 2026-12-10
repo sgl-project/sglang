@@ -344,6 +344,34 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
     return backend
 
 
+def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) -> bool:
+    """Whether a prefix match must end where the tree keeps a whole window of SWA."""
+    # SWA the tree does not own must not gate prefix matching: a per-request ring,
+    # or paged SWA beside the target's encoder-replay request window, which then
+    # only the draft uses.
+    if is_swa_req_ring(token_to_kv_pool_allocator) or (
+        isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
+        and token_to_kv_pool.request_window is not None
+    ):
+        return False
+    # A PD decode radix match reuses only full-attention KV when decode caps the
+    # match at fill - window tail and receives that whole SWA tail from prefill
+    # (DecodePreallocQueue._match_prefix_and_lock). Gating such a match on the
+    # tree's SWA values hits only where a kept window ends at or before that cap,
+    # i.e. only when a turn adds more than a window past the cached end. The cap
+    # exists only with SWA tail prealloc (DecodePreallocQueue._uses_swa_tail_prealloc:
+    # page_size > 1 and alloc_extend_swa_tail); without it the match could end
+    # where decode holds no SWA KV, so the gate stays.
+    disagg = get_disagg()
+    decode_caps_match_below_swa_tail = (
+        disagg.disaggregation_mode == "decode"
+        and disagg.disaggregation_decode_enable_radix_cache
+        and token_to_kv_pool_allocator.page_size > 1
+        and hasattr(token_to_kv_pool_allocator, "alloc_extend_swa_tail")
+    )
+    return not decode_caps_match_below_swa_tail
+
+
 def validate_decode_radix_cache(
     *,
     model_config: ModelConfig,
@@ -453,15 +481,8 @@ def build_kv_cache(
         sliding_window_size, draft_window_reaches
     )
     mtp_draft_device_pools = tp_worker.model_runner.mtp_draft_device_pools
-    # SWA the tree does not own must not gate prefix matching: a per-request ring,
-    # or paged SWA beside the target's encoder-replay request window, which then
-    # only the draft uses.
-    swa_gates_prefix_match = not (
-        is_swa_req_ring(token_to_kv_pool_allocator)
-        or (
-            isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
-            and token_to_kv_pool.request_window is not None
-        )
+    swa_gates_prefix_match = swa_gates_tree_prefix_match(
+        token_to_kv_pool_allocator, token_to_kv_pool
     )
 
     retraction_backup = resolve_decode_retraction_backup(tp_worker=tp_worker)
