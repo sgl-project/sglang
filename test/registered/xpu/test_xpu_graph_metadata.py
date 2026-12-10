@@ -63,10 +63,14 @@ from sglang.test.test_utils import CustomTestCase
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 
 
-def _make_xpu_attention_backend(**backend_kwargs):
+def _make_xpu_attention_backend(
+    *,
+    model=None,
+    **backend_kwargs,
+):
     req_to_token = torch.zeros((4, 256), dtype=torch.int32)
     model_runner = SimpleNamespace(
-        model=None,
+        model=model,
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(num_attention_heads=8),
             is_encoder_decoder=False,
@@ -121,6 +125,21 @@ def _make_xpu_attention_backend(**backend_kwargs):
 
 
 class TestXPUGraphMetadata(CustomTestCase):
+    def test_attention_sinks_layer_shape_initializes_backend(self):
+        attn = RadixAttention(
+            num_heads=8,
+            head_dim=128,
+            scaling=1.0,
+            num_kv_heads=8,
+            layer_id=0,
+            sliding_window_size=127,
+        )
+        attn.sinks = torch.nn.Parameter(torch.zeros(8))
+        backend = _make_xpu_attention_backend(model=torch.nn.ModuleList([attn]))
+
+        self.assertEqual(backend._decode_layer_shapes, ((128, 127, True),))
+        self.assertEqual(backend._tree_sliding_windows, (127,))
+
     def test_full_prefill_swa_page_table_with_multi_token_page_size_and_boundary_masking(
         self,
     ):
