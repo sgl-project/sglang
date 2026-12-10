@@ -288,15 +288,6 @@ def build_kv_storage(
         device=ctx.device,
         enable_memory_saver=ctx.enable_memory_saver,
     )
-    for sub_pool in plan.sub_pools:
-        parts = [d.part for d in plan.derived_parts if d.sub_pool == sub_pool.name]
-        if parts:
-            arena.page_parts[sub_pool.name] = FixedMemory(
-                parts,
-                rows=arena.extent_entries(sub_pool.name) // sub_pool.unit,
-                device=ctx.device,
-                enable_memory_saver=ctx.enable_memory_saver,
-            )
     token_sub_pools = [
         s
         for s in plan.owner_first()

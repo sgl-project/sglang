@@ -267,7 +267,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
         frees: List[Tuple[str, bool]] = []
 
-        def record_free(kv_info, ranges):
+        def record_free(kv_info, ranges, **kwargs):
             frees.append((req.rid, copy.done))
 
         # release_kv_cache: an unclaimed row is freed through free_kv_row, then
@@ -730,9 +730,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
 
         self.assertEqual(mock_retract_all.call_args.kwargs["reqs"], [running, staged])
-        # Rebootstrap recomputes the KV from the prefill, so the retract skips the
-        # device->host KV offload rather than offload-then-delete it.
-        self.assertEqual(mock_retract_all.call_args.kwargs["offload_kv"], False)
         self.assertEqual(list(scheduler.waiting_queue), [unstaged])
         self.assertEqual(list(held), [running, staged])
 

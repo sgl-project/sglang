@@ -31,6 +31,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
+from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
@@ -357,6 +358,13 @@ class ServerArgs(DisaggServerArgsMixin):
     lora_alpha: int | None = None  # Override training alpha when metadata omits it
     lora_merge_mode: str = "auto"
     lora_weight_name: str | None = None
+    # Adapters requests may select by name (NAME=PATH); loaded on first use.
+    lora_paths: list[str] | None = None
+    # Let requests load LoRA paths nobody registered (trusted clients only).
+    allow_request_lora_paths: bool = False
+    # LoRA adapters held in device memory at once; the least recently used
+    # request adapter is evicted to load another.
+    max_loaded_loras: int = 8
 
     # Component path overrides (key = model_index.json component name, value = path)
     component_paths: dict[str, str] = field(default_factory=dict)
@@ -502,6 +510,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # warmup and automatic residency planning. Execution remains bounded by
     # warmup_steps and the server warmup frame/area caps.
     warmup_sampling_params: dict[str, Any] | str | None = None
+    bcg_extra_warmup_sampling_params: list[dict[str, Any]] | None = None
 
     disable_autocast: bool | None = None
 
@@ -709,6 +718,7 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_direct_gpu_weight_loading()
         if self.lora_alpha is not None and self.lora_alpha <= 0:
             raise ValueError("lora_alpha must be a positive integer")
+        self._validate_request_lora()
         self._validate_parallelism()
         self._validate_cfg_parallel()
         self._validate_batching()
@@ -716,6 +726,19 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_light_decoder()
+
+    def _validate_light_decoder(self) -> None:
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            validate_light_decoder_config,
+        )
+
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.backend == Backend.DIFFUSERS
+        ):
+            raise ValueError("Light decoders require the native SGLang backend")
+        validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every
@@ -755,6 +778,25 @@ class ServerArgs(DisaggServerArgsMixin):
             return DEFAULT_BCG_TEXT_BUCKETS
         buckets = sorted({int(b) for b in raw if int(b) > 0})
         return tuple(buckets) or DEFAULT_BCG_TEXT_BUCKETS
+
+    def _validate_request_lora(self):
+        if self.max_loaded_loras < 1:
+            raise ValueError("--max-loaded-loras must be at least 1")
+        if self.lora_paths and self.enable_torch_compile:
+            raise ValueError(
+                "--lora-paths cannot be combined with --enable-torch-compile: "
+                "request LoRA adapters recompile the DiT and change the output "
+                "of requests without LoRA. Serve them eager or with "
+                "--enable-breakable-cuda-graph."
+            )
+        registry = parse_lora_paths(self.lora_paths)
+        if len(registry) > self.max_loaded_loras:
+            logger.info(
+                "%d adapters registered with --lora-paths and --max-loaded-loras "
+                "is %d; the least recently used ones are reloaded on demand.",
+                len(registry),
+                self.max_loaded_loras,
+            )
 
     def _validate_breakable_cuda_graph(self):
         if not self.enable_breakable_cuda_graph:
@@ -854,7 +896,13 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         # ComfyUI requests carry the sampler's tensors, which a synthetic warmup
         # cannot build; the ComfyUI step stage captures on its first real step.
-        if not self.warmup_resolutions and not self.comfyui_mode:
+        # Pipelines that capture on repeated shapes at serve time need no
+        # warmup resolution.
+        if (
+            not self.warmup_resolutions
+            and not self.comfyui_mode
+            and not getattr(self.pipeline_config, "bcg_captures_on_repeat", False)
+        ):
             self._default_bcg_warmup_resolution()
 
     def _breakable_cuda_graph_default(self) -> bool:
@@ -1591,6 +1639,23 @@ class ServerArgs(DisaggServerArgsMixin):
 
         if self.warmup_mode is None:
             self.warmup_mode = "off"
+
+        if self.bcg_extra_warmup_sampling_params:
+            if not (
+                self.enable_breakable_cuda_graph
+                and self.warmup_mode == "server"
+                and self.warmup_resolutions
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params requires server BCG warmup "
+                    "with --warmup-resolutions"
+                )
+            if not all(
+                isinstance(case, dict) for case in self.bcg_extra_warmup_sampling_params
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params expects JSON objects"
+                )
 
     @staticmethod
     def _require_port(port: int, name: str) -> None:
@@ -2814,6 +2879,20 @@ class ServerArgs(DisaggServerArgsMixin):
                 "bounded execution caps."
             ),
         )
+        parser.add_argument(
+            "--bcg-extra-warmup-sampling-params",
+            action="extend",
+            type=json.loads,
+            nargs="+",
+            default=ServerArgs.bcg_extra_warmup_sampling_params,
+            metavar="JSON",
+            help=(
+                "Additional independent sampling-parameter objects to warm at each "
+                "explicit --warmup-resolutions size after the primary BCG warmup. "
+                "Each starts from the model defaults, for example "
+                """'{"quality":"lossless","num_outputs_per_prompt":2}' '{"quality":"high"}'."""
+            ),
+        )
         # component residency and legacy offload controls
         parser.add_argument(
             "--component-residency",
@@ -3096,7 +3175,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "auto-detected from the checkpoint config or safetensors metadata when "
                 "possible. Use this flag to override auto-detection. "
                 "Online (post-load) quantization from a BF16/FP16 checkpoint "
-                "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
+                "is supported for 'fp8', 'mxfp4', 'mxfp6', 'a6w4', 'convrot_int8' "
+                "(ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
                 "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
@@ -3105,7 +3185,8 @@ class ServerArgs(DisaggServerArgsMixin):
                 "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
-                "Note: 'mxfp4' targets ROCm + MI350+ (gfx95x); "
+                "Note: 'mxfp4', 'mxfp6' and 'a6w4' (MXFP6 activations by MXFP4 "
+                "weights) target ROCm + MI350+ (gfx95x); "
                 "'mxfp4_npu' / 'mxfp8' target Ascend NPU (Ascend 950 series for mxfp4_npu)."
             ),
         )
@@ -3116,8 +3197,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
-                "layer prefix. "
+                "(fp8/mxfp4/mxfp6/a6w4/convrot_int8/nvfp4). Each pattern is matched "
+                "against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
             ),
         )
@@ -3381,6 +3462,38 @@ class ServerArgs(DisaggServerArgsMixin):
             type=str,
             default=ServerArgs.lora_weight_name,
             help="Specific safetensors filename to load from a multi-file LoRA repo",
+        )
+        parser.add_argument(
+            "--lora-paths",
+            type=str,
+            nargs="*",
+            default=ServerArgs.lora_paths,
+            help=(
+                "LoRA adapters requests can select in their lora field, as "
+                "NAME=PATH (local file or HF hub id) or PATH. Each loads on first "
+                "use."
+            ),
+        )
+        parser.add_argument(
+            "--allow-request-lora-paths",
+            action=StoreBoolean,
+            default=ServerArgs.allow_request_lora_paths,
+            help=(
+                "Let a request's lora field load any local path or HF hub id, "
+                "not only the adapters registered with --lora-paths or loaded by "
+                "the server. Loading an adapter otherwise takes the admin key, so "
+                "enable this only for trusted clients."
+            ),
+        )
+        parser.add_argument(
+            "--max-loaded-loras",
+            type=int,
+            default=ServerArgs.max_loaded_loras,
+            help=(
+                "Maximum LoRA adapters kept in device memory. Loading another "
+                "evicts the least recently used request adapter; the server's own "
+                "adapters (--lora-path, /v1/set_lora) and the active one stay."
+            ),
         )
         # Add pipeline configuration arguments
         PipelineConfig.add_cli_args(parser)

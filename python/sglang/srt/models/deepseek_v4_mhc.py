@@ -879,7 +879,8 @@ def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
 def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:
     return (
         0 < rows <= DECODE_POST_COMBINE_MAX_ROWS
-        and get_platform().is_blackwell
+        # SM80 runs the kernel with one CTA per row (no clusters).
+        and (get_platform().is_blackwell or get_platform().device_sm == 80)
         and cfg.pre_from_prev
         and cfg.mult == 4
         and cfg.hidden == 5120
