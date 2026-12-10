@@ -291,7 +291,10 @@ export const agentxMi355x = {
       configKey: "dsv41flash-fp4-mi355x-sglang-agentic-dspark",
       image: "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261209@sha256:acf04a5e60cd8596609fde5ff5aa74f20c1c795a6425249f7e14380c3e1ecb0e",
       submitted: "sglang",
-      setup: [],
+      setup: [{
+        script: "x-smg-routing-key",
+        reason: "Send the session ID in this request header. Without it, the router picks a rank for each request by load and does not pin the session.",
+      }],
       disclosures: ["synthetic-acceptance"],
       kv: {
         available: [],
@@ -385,6 +388,7 @@ export const agentxMi355x = {
                 ["--watchdog-timeout", "3600"],
               ],
             },
+            // --request-timeout-secs expands to the stream-idle and stale-request timeouts too (toSglRouter).
             {
               kind: "sgl-router",
               cmd: "sgl-router",
@@ -413,7 +417,10 @@ export const agentxMi355x = {
       configKey: "dsv41flash-fp4-mi355x-sglang-agentic-dspark",
       image: "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261209@sha256:acf04a5e60cd8596609fde5ff5aa74f20c1c795a6425249f7e14380c3e1ecb0e",
       submitted: "sglang",
-      setup: [],
+      setup: [{
+        script: "x-smg-routing-key",
+        reason: "Send the session ID in this request header. Without it, the router picks a rank for each request by load and does not pin the session.",
+      }],
       disclosures: ["synthetic-acceptance"],
       kv: {
         available: [],
@@ -536,6 +543,7 @@ export const agentxMi355x = {
                 ["--watchdog-timeout", "3600"],
               ],
             },
+            // --request-timeout-secs expands to the stream-idle and stale-request timeouts too (toSglRouter).
             {
               kind: "sgl-router",
               cmd: "sgl-router",
