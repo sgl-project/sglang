@@ -596,18 +596,23 @@ class MediaArtifactCacheMixin:
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        started_decodes: Sequence[Future] = (),
     ) -> None:
         """Decode and preprocess claimed misses, then wake concurrent waiters.
 
         The full artifact is returned to requests waiting on the miss. A
         possibly smaller ``artifact.cache_value()`` is retained in the bounded
         CPU cache. The two values differ when a CUDA feature must not be cached.
-        An input's own failure reaches its waiters. The other claims are
-        abandoned, and their waiters claim them again.
+        An input's own failure reaches its waiters. When another input fails
+        first, a decode that has already started keeps its claim and is
+        finished in the background; the other claims are abandoned, and their
+        waiters claim them again. ``started_decodes`` are those decodes, one
+        per miss.
         """
-        decodes: list[Future] = []
+        decodes: list[Future] = list(started_decodes)
         # The key a failure at this point belongs to; None when it is unknown.
         failing_key: Optional[str] = None
+        decoding = True
         try:
             # 1. decode (load media) each unique miss, all at once
             missed_snapshots = []
@@ -615,10 +620,13 @@ class MediaArtifactCacheMixin:
                 snapshot = snapshots[first_index_by_key[missed.key]]
                 assert snapshot is not None
                 missed_snapshots.append(snapshot)
-            decodes = [
-                self.io_executor.submit(self.decode_media_snapshot, snapshot, modality)
-                for snapshot in missed_snapshots
-            ]
+            if not decodes:
+                decodes = [
+                    self.io_executor.submit(
+                        self.decode_media_snapshot, snapshot, modality
+                    )
+                    for snapshot in missed_snapshots
+                ]
             await wait_for_all(decodes)
             missed_media = []
             for missed, snapshot, future in zip(
@@ -634,6 +642,7 @@ class MediaArtifactCacheMixin:
                         media=media,
                     )
                 )
+            decoding = False
 
             # 2. preprocess all decoded misses as one model batch
             failing_key = (
@@ -674,15 +683,64 @@ class MediaArtifactCacheMixin:
                 )
                 resolved_by_key[missed.key] = artifact
         except BaseException as error:
-            # Drop the decodes that have not started; a running one finishes unused.
-            for decode in decodes:
-                decode.cancel()
+            # On shutdown (cancellation, exit), waiters must not start new work.
+            shutting_down = not isinstance(error, Exception)
+            # Drop the decodes that have not started. One that has, for an input
+            # that did not fail, keeps its claim and is finished in the background.
+            began = [not decode.cancel() for decode in decodes]
+            started = [
+                (missed, decode)
+                for missed, decode, has_begun in zip(misses_to_compute, decodes, began)
+                if has_begun
+                and decoding
+                and not shutting_down
+                and missed.key != failing_key
+            ]
+            finishing = {missed.key for missed, _ in started}
             for missed in misses_to_compute:
-                if missed.future.done():
+                if missed.future.done() or missed.key in finishing:
                     continue
-                # On shutdown (cancellation, exit), waiters must not start new work.
-                if missed.key == failing_key or not isinstance(error, Exception):
+                if missed.key == failing_key or shutting_down:
                     self.mm_preprocess_cache.fail_miss(missed, error)
                 else:
                     self.mm_preprocess_cache.abandon_miss(missed)
+            if started:
+                self._finish_started_decodes(
+                    started,
+                    first_index_by_key=first_index_by_key,
+                    snapshots=snapshots,
+                    previous_metadata=previous_metadata,
+                    modality=modality,
+                )
             raise
+
+    def _finish_started_decodes(
+        self,
+        started: Sequence[tuple[CacheMiss[str, MediaArtifact], Future]],
+        *,
+        first_index_by_key: Mapping[str, int],
+        snapshots: Sequence[Optional[MediaSnapshot]],
+        previous_metadata: Mapping[str, MediaArtifact],
+        modality: Modality,
+    ) -> None:
+        """Finish, in the background, claims whose decode a failure could not stop.
+
+        Their waiters, and requests that arrive meanwhile, reuse that decode.
+        Only these inputs' snapshots are kept, not the failed request's.
+        """
+        misses = [missed for missed, _ in started]
+        self.mm_preprocess_cache.create_background_task(
+            self._compute_cache_misses(
+                misses,
+                {missed.key: index for index, missed in enumerate(misses)},
+                [snapshots[first_index_by_key[missed.key]] for missed in misses],
+                {
+                    missed.key: previous_metadata[missed.key]
+                    for missed in misses
+                    if missed.key in previous_metadata
+                },
+                {},
+                modality,
+                started_decodes=[decode for _, decode in started],
+            )
+        )
