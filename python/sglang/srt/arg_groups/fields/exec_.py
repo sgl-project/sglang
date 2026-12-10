@@ -521,8 +521,9 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fp4_indexer: A[
         bool,
         "Store the DSA indexer keys in MXFP4 and score them with AITER's FP4 MQA-logits kernels "
-        "(Kimi-K3.1 on gfx950 with DCP): the row-group kernel in decode and target verify, the "
-        "prefill kernel over the DCP-gathered keys in prefill.",
+        "(Kimi-K3.1 on gfx950 at DCP1 or with DCP-sharded keys): the row-group kernel in "
+        "decode, target verify and (at DCP1) draft extend v2, the prefill kernel over "
+        "gathered keys in prefill.",
     ] = False
     enable_dsa_fused_indexer: A[
         Optional[bool],
@@ -724,7 +725,7 @@ class ExecMamba(msgspec.Struct):
     # of the same length. Linear-chain (topk <= 1) only.
     enable_linear_replayssm_spec: A[
         bool,
-        "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models, linear-chain (--speculative-eagle-topk in {None, 1}) only.",
+        "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models and Nemotron-H Mamba2 layers (with --mamba-backend flashinfer), linear-chain (--speculative-eagle-topk in {None, 1}) only.",
     ] = False
 
 
@@ -1323,10 +1324,18 @@ class ExecOffload(msgspec.Struct):
         Optional[Dict[str, Any]],
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
-            "'placement' gpu|cpu, 'replication' none|per_node|group_shards, 'lookup' "
+            "'placement' gpu|cpu (device memory or host memory; on NPU, "
+            "cpu uses the MemFabric host pool by default), 'replication' "
+            "none|per_node|group_shards, 'lookup' "
             "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
-            "'group_store'. "
+            "'group_store'. NPU host offload also accepts 'pool' with "
+            "'store_url', 'world_size', 'contribute' (boolean), and optional "
+            "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
+            "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
+            "discovers contributors. Omit 'pool' to use a node-local pool. "
+            "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
+            "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

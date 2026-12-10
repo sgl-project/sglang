@@ -46,7 +46,9 @@ pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
     MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
 };
-pub use multi_modality::payload::{ResolvedMediaWork, resolve_media_work};
+pub use multi_modality::payload::{
+    ResolvedMediaWork, resolve_media_work, resolve_media_work_with_budget,
+};
 pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
 pub use sglang_mm::common::fetch::ByteBudget as MediaByteBudget;
 pub use sglang_mm::pipeline::{Tensor, TensorData};
@@ -67,8 +69,8 @@ const DETACHED_FRAME_BYTES: usize = 1 << 20;
 /// One drained request handed to Python by [`Server::recv_requests`]: the
 /// msgpack scalar header plus every non-scalar payload as a named buffer --
 /// `input_ids`, `token_ids_logprob`, and for a multimodal request the
-/// `mm.*` set (`mm.feature.{i}` per item, `mm.mrope`, and the `mm.meta`
-/// msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
+/// `mm.*` set (`mm.feature.{i}` per item, `mm.aux.{i}.{j}` per auxiliary tensor,
+/// `mm.mrope`, and the `mm.meta` msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
 /// package's wrapper consumes. An inline buffer is a numpy array, shaped, that
 /// **owns** the Rust vector (no copy); a shm buffer is a [`ShmBuffer`] naming
 /// the segment to map; an external buffer is the object its processor's
@@ -191,6 +193,16 @@ pub type HttpLayer = Arc<dyn Fn(axum::Router) -> axum::Router + Send + Sync>;
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStart(pub std::time::Instant);
 
+/// Per-request data for the scheduler, as a request extension: a msgpack
+/// map an [`HttpLayer`] encodes and inserts. `/generate` attaches it to the
+/// request it decodes, and the request carries it to the scheduler as its
+/// `ext` buffer, which an embedding package's `RustServer._admit_ext` reads.
+/// A client cannot send one: only a layer in this process can set an
+/// extension. `/generate` refuses a batch body that carries one; other routes
+/// ignore it.
+#[derive(Clone, Debug)]
+pub struct GenerateExt(pub Vec<u8>);
+
 /// `process(input_ids, images, videos, audios) -> (input_ids, payload)`, called
 /// with the GIL on each MM worker: the Python processor's expanded ids and its
 /// pickled `MultimodalProcessorOutput`. A `ValueError` is the client's (400).
@@ -233,6 +245,7 @@ impl MmProcessor for PythonMmProcessor {
             identity: None,
             offsets: Vec::new(),
             model_specific_data: Default::default(),
+            auxiliary_tensors: Default::default(),
         };
         Ok(MmProcessOutput {
             input_ids,
