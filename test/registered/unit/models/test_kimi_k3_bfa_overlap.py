@@ -239,6 +239,7 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             gate=module(8),
             routed_expert_down_proj=module(16),
             _front_w=None,
+            _latent_dwdp=False,
         )
 
         def update():
