@@ -2300,6 +2300,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-size-by-headroom`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Pick `--hicache-size` per node from the host memory headroom measured at startup, before any rank allocates its host pool. Comma-separated <code>&lt;headroom GiB&gt;:&lt;size GB&gt;</code> pairs, e.g. <code>760:185,735:180</code>: the headroom is the node's available memory, bounded by visible cgroup limits and shared by all its ranks; the size is per rank. The highest threshold the headroom reaches sets the size, else `--hicache-size` applies. All ranks of a server use the smallest size any of its nodes picks. Requires `--hicache-size`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hicache-write-policy`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The write policy of hierarchical cache.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`write_through`</td>

@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.arg_groups.hicache_hook import parse_hicache_size_by_headroom
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.mem_cache import hicache_auto_size as sizing
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -277,6 +278,103 @@ class TestRocmPinnableShare(CustomTestCase):
             ),
         ):
             self.assertFalse(base._hugetlb_supported(common.HostTensorAllocator, "cpu"))
+
+
+class TestHiCacheSizeByHeadroom(CustomTestCase):
+    def test_spec_picks_the_highest_reached_threshold(self):
+        entries = parse_hicache_size_by_headroom("735:180, 760:185,0:170")
+        self.assertEqual(entries, ((760.0, 185), (735.0, 180), (0.0, 170)))
+        for headroom, size in ((800.0, 185), (760.0, 185), (745.5, 180), (712.0, 170)):
+            self.assertEqual(
+                sizing._hicache_size_for_headroom(
+                    headroom_gib=headroom, entries=entries, default_size=150
+                ),
+                size,
+            )
+        self.assertEqual(
+            sizing._hicache_size_for_headroom(
+                headroom_gib=700.0,
+                entries=parse_hicache_size_by_headroom("760:185,735:180"),
+                default_size=170,
+            ),
+            170,
+        )
+
+    def test_malformed_spec_fails_naming_the_flag(self):
+        for spec in ("760", "760:x", "-1:170", "760:0", "", "760:185,"):
+            with self.subTest(spec=spec):
+                with self.assertRaisesRegex(ValueError, "--hicache-size-by-headroom"):
+                    parse_hicache_size_by_headroom(spec)
+
+    def _run_explicit_size(self, *, hicache_size, spec, headroom_gib, peer_size=None):
+        """Enter auto-sizing for an explicit --hicache-size and return the
+        resolved size plus the headroom probe. A peer_size simulates another
+        node's pick arriving through the cross-rank collective."""
+        params = Mock(
+            token_to_kv_pool_allocator=Mock(
+                get_kvcache=Mock(return_value=SimpleNamespace(device="cpu"))
+            )
+        )
+        probe = Mock(return_value=int(headroom_gib * 1024**3))
+        reduce_ops = []
+
+        def all_reduce(value, op, group):
+            reduce_ops.append(op)
+            value.fill_(min(int(value.item()), peer_size))
+
+        with (
+            get_context().override_server_args(
+                enable_hierarchical_cache=True,
+                hicache_size=hicache_size,
+                hicache_size_by_headroom=spec,
+                hicache_host_memory_fraction=None,
+            ),
+            patch.object(
+                torch.distributed, "is_initialized", return_value=peer_size is not None
+            ),
+            patch.object(torch.distributed, "all_reduce", side_effect=all_reduce),
+            patch.object(torch.distributed, "barrier"),
+            patch.object(sizing, "get_parallel"),
+            patch.object(base, "ranks_per_host", return_value=4),
+            patch.object(base, "available_host_memory_bytes", return_value=1 << 40),
+            patch.object(sizing, "host_memory_headroom_bytes", probe),
+            sizing.auto_size_hicache(params, None, enabled=True),
+        ):
+            if peer_size is not None:
+                self.assertEqual(reduce_ops, [torch.distributed.ReduceOp.MIN])
+            return get_memory().hicache_size, probe
+
+    def test_headroom_class_overrides_the_explicit_size(self):
+        size, probe = self._run_explicit_size(
+            hicache_size=170, spec="760:185,735:180", headroom_gib=812.5
+        )
+        self.assertEqual(size, 185)
+        probe.assert_called_once()
+        size, _ = self._run_explicit_size(
+            hicache_size=170, spec="760:185,735:180", headroom_gib=711.5
+        )
+        self.assertEqual(size, 170)
+
+    def test_every_rank_takes_the_smallest_pick(self):
+        """Ranks with different host pool sizes would evict and match different
+        prefixes, so a node with less headroom lowers every rank's size."""
+        size, _ = self._run_explicit_size(
+            hicache_size=170, spec="760:185,735:180", headroom_gib=812.5, peer_size=180
+        )
+        self.assertEqual(size, 180)
+
+    def test_unset_spec_keeps_the_explicit_size_without_probing(self):
+        size, probe = self._run_explicit_size(
+            hicache_size=170, spec=None, headroom_gib=812.5
+        )
+        self.assertEqual(size, 170)
+        probe.assert_not_called()
+
+    def test_spec_requires_an_explicit_size(self):
+        with self.assertRaisesRegex(ValueError, "explicit --hicache-size"):
+            ServerArgs(
+                model_path="dummy", hicache_size_by_headroom="760:185"
+            ).resolve_once()
 
 
 if __name__ == "__main__":
