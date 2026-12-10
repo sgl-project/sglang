@@ -98,7 +98,9 @@ def test_scoring_neighbor_does_not_expand_replay_support(
         expected_scoring = _top_p(expected_scoring, torch.full((3,), top_p))
     torch.testing.assert_close(capture.target_probs[1 - replay_row], expected_scoring)
     chosen = capture.target_probs.argmax(-1)
-    output = capture.build_output(out_tokens=chosen, commit_lens=torch.tensor([3, 1]))
+    output = capture.build_output(
+        accept_tokens=chosen, accept_lens=torch.tensor([3, 1])
+    )
     assert (output.statuses == SamplingMaskStatus.OK).all()
     assert (output.lengths <= 64).all()
     torch.testing.assert_close(output.support_logprobs.exp().sum(-1), torch.ones(1, 3))
@@ -120,7 +122,7 @@ def test_capture_detects_truncation_even_when_selected_token_is_finite(
         support_capture_indices=torch.tensor([0]) if support else None,
     )
     output = capture.build_output(
-        out_tokens=torch.tensor([[0, 1]]), commit_lens=torch.tensor([2])
+        accept_tokens=torch.tensor([[0, 1]]), accept_lens=torch.tensor([2])
     )
     expected = (
         SamplingMaskStatus.OVERFLOW
@@ -137,7 +139,7 @@ def test_invalid_selected_token_takes_precedence_over_overflow():
     probs = torch.tensor([[[0.5, 0.5, 0.0]]])
     capture = SpeculativeSamplingMaskCapture(probs, torch.tensor([0]), max_top_k=1)
     output = capture.build_output(
-        out_tokens=torch.tensor([[2]]), commit_lens=torch.tensor([1])
+        accept_tokens=torch.tensor([[2]]), accept_lens=torch.tensor([1])
     )
     assert output.statuses.item() == SamplingMaskStatus.INVALID
 
@@ -152,7 +154,7 @@ def test_unbounded_and_greedy_capture_still_work():
             support_capture_indices=torch.tensor([0]),
         )
         output = capture.build_output(
-            out_tokens=torch.tensor([[0, 1]]), commit_lens=torch.tensor([2])
+            accept_tokens=torch.tensor([[0, 1]]), accept_lens=torch.tensor([2])
         )
         assert (output.statuses == SamplingMaskStatus.OK).all()
         torch.testing.assert_close(
@@ -191,8 +193,8 @@ def test_cuda_mixed_batch_captures_complete_policy(
         )
     torch.testing.assert_close(capture.target_probs[1], expected)
     output = capture.build_output(
-        out_tokens=capture.target_probs.argmax(-1),
-        commit_lens=torch.tensor([3, 1], device="cuda"),
+        accept_tokens=capture.target_probs.argmax(-1),
+        accept_lens=torch.tensor([3, 1], device="cuda"),
     )
     assert (output.statuses == SamplingMaskStatus.OK).all()
     torch.testing.assert_close(
@@ -201,8 +203,8 @@ def test_cuda_mixed_batch_captures_complete_policy(
     capture.target_probs[0].zero_()
     capture.target_probs[0, :, :ties] = 1.0 / ties
     overflow = capture.build_output(
-        out_tokens=capture.target_probs.argmax(-1),
-        commit_lens=torch.tensor([3, 1], device="cuda"),
+        accept_tokens=capture.target_probs.argmax(-1),
+        accept_lens=torch.tensor([3, 1], device="cuda"),
     )
     assert (overflow.statuses == SamplingMaskStatus.OVERFLOW).all()
 
