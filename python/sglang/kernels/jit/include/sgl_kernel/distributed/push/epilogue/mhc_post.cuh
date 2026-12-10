@@ -11,11 +11,11 @@ namespace sglang::device::distributed::push {
 using tvm::ffi::TensorView, tvm::ffi::Optional;
 
 /**
- * \brief DeepSeek V4 (HC = 4): `out = x`; the post mix of `x` into the 4 residual streams, rounded in
- *        `mhc_post_split_h`'s order, to `mhc_out`; with `kNorm`, the pre-collapse of the 4 rounded streams, rounded to
- *        bf16 and RMS-normed into `normalized`; with `kQuant`, `normalized` also as fp8 e4m3 with one ue8m0 scale per
- *        32 values, written into a single 128-row swizzled scale tile, whose padding rows (rows >= num_tokens) the
- *        constructor zeroes, spread over every thread of the grid.
+ * \brief DeepSeek V4 (HC = 4): `out = x`; the post mix of `x` into the 4 residual streams, rounded to bf16, to
+ *        `mhc_out`; with `kNorm`, the pre-collapse of the 4 rounded streams, rounded to bf16 and RMS-normed into
+ *        `normalized`; with `kQuant`, `normalized` also as fp8 e4m3 with one ue8m0 scale per 32 values, written into a
+ *        single 128-row swizzled scale tile, whose padding rows (rows >= num_tokens) the constructor zeroes, spread
+ *        over every thread of the grid.
  */
 template <uint32_t kHiddenSize, bool kNorm, bool kQuant>
 struct MHCPost {
