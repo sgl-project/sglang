@@ -1,6 +1,7 @@
 """SM103a fast mHC post-combine-norm decode kernel tests."""
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -47,6 +48,9 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
         mhc_post_combine_norm_decode,
     )
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+        mhc_post_combine_norm_decode_sm103,
+    )
     from sglang.srt.layers.quantization.fp8_utils import flashinfer_mxfp8_quantize
 
     x, residual, post, comb, pre, weight = _post_inputs(m)
@@ -56,9 +60,8 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
         x, residual, post, comb, pre, weight, EPS, quant=quant
     )
 
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "1")
     for prefetch_residual in (False, True):
-        upd, y, q, sf = mhc_post_combine_norm_decode(
+        upd, y, q, sf = mhc_post_combine_norm_decode_sm103(
             x,
             residual,
             post,
@@ -85,13 +88,30 @@ def test_post_combine_sm103_matches_fallback_across_boundaries(
                 assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
 
 
+@pytest.mark.parametrize(("m", "use_sm103"), [(640, True), (641, False)])
+def test_post_combine_sm103_dispatch(m, use_sm103, monkeypatch):
+    from sglang.kernels.ops.layernorm import mhc_post_combine_norm_sm103
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
+        mhc_post_combine_norm_decode,
+    )
+
+    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "1")
+    with patch.object(
+        mhc_post_combine_norm_sm103,
+        "mhc_post_combine_norm_decode_sm103",
+        wraps=mhc_post_combine_norm_sm103.mhc_post_combine_norm_decode_sm103,
+    ) as fast_path:
+        mhc_post_combine_norm_decode(*_post_inputs(m), EPS)
+    assert fast_path.called == use_sm103
+
+
 @pytest.mark.parametrize("m", [16, 48, 256, 641])
 @pytest.mark.parametrize("block_m", [64, 128])
 def test_post_combine_sm103_moe_input_matches_mega_moe_pre_dispatch(
-    m: int, block_m: int, monkeypatch: pytest.MonkeyPatch
+    m: int, block_m: int
 ):
-    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
-        mhc_post_combine_norm_decode,
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+        mhc_post_combine_norm_decode_sm103,
     )
     from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 
@@ -104,10 +124,9 @@ def test_post_combine_sm103_moe_input_matches_mega_moe_pre_dispatch(
         ).t()
         return x_buf, sf_buf, shared_sf
 
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_POST", "1")
     x, residual, post, comb, pre, weight = _post_inputs(m, seed=7)
     moe_x, moe_sf, moe_shared_sf = buffers()
-    upd, y, _, _ = mhc_post_combine_norm_decode(
+    upd, y, _, _ = mhc_post_combine_norm_decode_sm103(
         x,
         residual,
         post,
@@ -117,7 +136,7 @@ def test_post_combine_sm103_moe_input_matches_mega_moe_pre_dispatch(
         EPS,
         moe_input=(moe_x, moe_sf, moe_shared_sf, block_m),
     )
-    upd_plain, y_plain, _, _ = mhc_post_combine_norm_decode(
+    upd_plain, y_plain, _, _ = mhc_post_combine_norm_decode_sm103(
         x, residual, post, comb, pre, weight, EPS
     )
     assert torch.equal(upd, upd_plain) and torch.equal(y, y_plain)
@@ -143,23 +162,29 @@ def test_post_combine_sm103_moe_input_matches_mega_moe_pre_dispatch(
 
 def test_post_combine_sm103_back_to_back_pdl_no_race():
     """Chaining two calls directly on the updated residual must be race-free by default."""
-    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
-        mhc_post_combine_norm_decode,
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+        mhc_post_combine_norm_decode_sm103,
     )
 
     m = 48
     x1, r0, post1, comb1, pre1, w1 = _post_inputs(m, seed=11)
     x2, _, post2, comb2, pre2, w2 = _post_inputs(m, seed=29)
 
-    r1_ref, _, _, _ = mhc_post_combine_norm_decode(x1, r0, post1, comb1, pre1, w1, EPS)
+    r1_ref, _, _, _ = mhc_post_combine_norm_decode_sm103(
+        x1, r0, post1, comb1, pre1, w1, EPS
+    )
     torch.cuda.synchronize()
-    r2_ref, y2_ref, _, _ = mhc_post_combine_norm_decode(
+    r2_ref, y2_ref, _, _ = mhc_post_combine_norm_decode_sm103(
         x2, r1_ref, post2, comb2, pre2, w2, EPS
     )
 
     for _ in range(32):
-        r1, _, _, _ = mhc_post_combine_norm_decode(x1, r0, post1, comb1, pre1, w1, EPS)
-        r2, y2, _, _ = mhc_post_combine_norm_decode(x2, r1, post2, comb2, pre2, w2, EPS)
+        r1, _, _, _ = mhc_post_combine_norm_decode_sm103(
+            x1, r0, post1, comb1, pre1, w1, EPS
+        )
+        r2, y2, _, _ = mhc_post_combine_norm_decode_sm103(
+            x2, r1, post2, comb2, pre2, w2, EPS
+        )
         assert torch.equal(r2, r2_ref)
         assert torch.equal(y2, y2_ref)
 
@@ -167,6 +192,9 @@ def test_post_combine_sm103_back_to_back_pdl_no_race():
 def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyPatch):
     from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
         mhc_post_combine_norm_decode,
+    )
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103 import (
+        mhc_post_combine_norm_decode_sm103,
     )
 
     m = 32
@@ -189,7 +217,7 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
     assert torch.equal(fb_y, ref_fb_y)
 
     # CUDA Graph capture & replay (both quant=True and residual_ready_before_pdl=True).
-    ref_upd, ref_y, ref_q, ref_sf = mhc_post_combine_norm_decode(
+    ref_upd, ref_y, ref_q, ref_sf = mhc_post_combine_norm_decode_sm103(
         x,
         residual,
         post,
@@ -202,7 +230,7 @@ def test_post_combine_sm103_unaligned_and_cuda_graph(monkeypatch: pytest.MonkeyP
     )
     g = torch.cuda.CUDAGraph()
     with torch.cuda.graph(g):
-        g_upd, g_y, g_q, g_sf = mhc_post_combine_norm_decode(
+        g_upd, g_y, g_q, g_sf = mhc_post_combine_norm_decode_sm103(
             x,
             residual,
             post,

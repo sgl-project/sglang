@@ -145,6 +145,7 @@ def mhc_post_combine_norm_decode(
         and x.is_cuda
         and x.ndim == 2
         and x.dtype == torch.bfloat16
+        and x.shape[0] <= 640
         and x.shape[1] == 5120
         and x.is_contiguous()
         and residual.is_contiguous()
