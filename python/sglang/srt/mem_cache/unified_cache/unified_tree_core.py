@@ -782,6 +782,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         return _dfs_weight_order(self.root_node, node_ids, self.node_by_id)
 
+    def full_lock_path(self, node_id: NodeId) -> list[tuple[NodeId, int, int]]:
+        path = []
+        node = self.node_by_id(node_id)
+        while node.parent is not None:
+            full = node.component_data[BASE_COMPONENT_TYPE]
+            if full.value is not None:
+                path.append((node.id, len(full.value), full.lock_ref))
+            node = node.parent
+        return path
+
     def collect_path_info(
         self, end_node_ids: Sequence[NodeId]
     ) -> tuple[tuple[TreePathNodeInfo, ...], ...]:
