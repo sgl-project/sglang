@@ -2692,6 +2692,10 @@ class DeepseekV2AttentionMLA(
                 return hidden_states, None, forward_batch, None
 
         attn_forward_method = self.dispatch_attn_forward_method(forward_batch)
+        if attn_forward_method != AttnForwardMethod.MLA:
+            get_attn_tp_context().require_gathered_input(
+                f"the {attn_forward_method.name} attention"
+            )
         if attn_forward_method == AttnForwardMethod.MHA:
             inner_state = self.forward_normal_prepare(
                 positions, hidden_states, forward_batch, zero_allocator

@@ -15,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
     DSATopKBackend,
     TopkTransformMethod,
 )
+from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
 from sglang.srt.models.deepseek_common.attention_forward_methods import forward_mla
 from sglang.srt.runtime_context import get_context, get_forward, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -233,6 +234,26 @@ class TestIndexerKeyGateSlot(CustomTestCase):
         indexer.wk_weights_proj.return_value = (kw + 1,)
         key, _ = Indexer._fused_k_weights(indexer, x)
         self.assertTrue(torch.equal(key, kw[:, :3] + 1))
+
+    def test_input_left_on_the_slice_has_no_stock_key_gate(self):
+        """An attention input left on this rank's attention-TP slice holds only
+        some of the rows, so the indexer's own GEMM must not run on it."""
+        indexer = SimpleNamespace(
+            head_dim=3,
+            n_heads=2,
+            use_dsa_indexer_fusion=True,
+            wk_weights_proj=MagicMock(),
+        )
+        on_slices = AttentionInputs(
+            torch.zeros(2, 8), None, lambda h, fb: h, on_attn_tp_slices=True
+        )
+        slots = MegakernelSlots(attn_input_on_slices=True)
+        with (
+            get_forward().scoped(megakernel_slots=slots, attn_inputs=on_slices),
+            self.assertRaisesRegex(RuntimeError, "attention-TP slice"),
+        ):
+            Indexer._fused_k_weights(indexer, torch.zeros(2, 8))
+        indexer.wk_weights_proj.assert_not_called()
 
 
 class TestTopkV2PagedKernel(CustomTestCase):

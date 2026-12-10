@@ -335,9 +335,24 @@ def _megakernel_key_gate(
     """A covered megakernel step's [key | head gate] columns of every row, in place of
     the indexer's merged wk / weights_proj GEMM."""
     slots = get_forward().megakernel_slots
-    if slots is None or slots.indexer_key_gate is None:
+    if slots is None:
         return None
-    return slots.indexer_key_gate(indexer, x)
+    columns = (
+        None if slots.indexer_key_gate is None else slots.indexer_key_gate(indexer, x)
+    )
+    if columns is None:
+        _require_gathered_input("the indexer's key / gate GEMM")
+    return columns
+
+
+def _require_gathered_input(reader: str) -> None:
+    """Raise when a covered megakernel step left the attention input on the
+    attention-TP slice (attn_input_on_slices) and ``reader`` would read it."""
+    if get_forward().megakernel_slots is None:
+        return
+    from sglang.srt.layers.layer_boundary import get_attn_tp_context
+
+    get_attn_tp_context().require_gathered_input(reader)
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
@@ -2735,6 +2750,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Optimization: fast path when skipping topk computation
         if skip_logits_computation:
+            _require_gathered_input("the indexer's k-only path")
             topk_result = self._forward_cuda_k_only(
                 x,
                 positions,
@@ -2859,6 +2875,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant,
             )
         elif enable_dual_stream and forward_batch.forward_mode.is_decode_or_idle():
+            _require_gathered_input("the indexer's dual-stream projection")
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             if not self.use_dsa_indexer_fusion:

@@ -239,6 +239,11 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # The layer boundaries' attention-TP gathers, reduce-scatters and the
     # reduce-scatter + residual add + norm of a stage's entry.
     attn_tp_collectives: Optional[AttnTpCollectives] = None
+    # An attention entry that would gather its input over attention TP leaves it on this
+    # rank's slice (get_attn_tp_context().attn_input_on_slices): mla_qkv_latent then
+    # takes the slice and returns the gathered latent, and indexer_key_gate the gathered
+    # columns. SGLang raises where its own code would read the slice instead.
+    attn_input_on_slices: bool = False
     # MoEGate.forward: the rows up to which the router GEMM runs on the tiny GEMM, in
     # place of the gate's own cutoff.
     router_tiny_gemm_max_rows: Optional[int] = None
