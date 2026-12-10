@@ -10,6 +10,7 @@ logger = logging.getLogger(__name__)
 
 import os
 
+import msgspec
 import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
@@ -235,6 +236,7 @@ class Bf16GemmBackend(Enum):
 _BF16_GEMM_BACKEND: Optional[Bf16GemmBackend] = None
 _cutedsl_bf16_gemm = None
 _use_cutedsl_bf16_gemm = None
+_cutedsl_bf16_gemm_tactic = None
 _hopper_bf16_gemv = None
 _use_hopper_bf16_gemv = None
 _hopper_bf16_tiny_gemv = None
@@ -488,7 +490,7 @@ def precompile_sm107_splitk_tactics() -> bool:
 
 def initialize_bf16_gemm_config() -> None:
     global _BF16_GEMM_BACKEND
-    global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
+    global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm, _cutedsl_bf16_gemm_tactic
     global _splitk_tactic
     global _run_splitk_dense
     global _direct_default_tactic
@@ -550,11 +552,13 @@ def initialize_bf16_gemm_config() -> None:
 
         from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
             cutedsl_bf16_gemm,
+            cutedsl_bf16_gemm_tactic,
             use_cutedsl_bf16_gemm,
         )
 
         _cutedsl_bf16_gemm = cutedsl_bf16_gemm
         _use_cutedsl_bf16_gemm = use_cutedsl_bf16_gemm
+        _cutedsl_bf16_gemm_tactic = cutedsl_bf16_gemm_tactic
 
     _enable_bf16_splitk_gemm = False
     _use_sm107_splitk_tactics = False
@@ -615,26 +619,142 @@ def initialize_bf16_gemm_config() -> None:
     _BF16_GEMM_BACKEND = backend
 
 
+class Bf16GemmKind(Enum):
+    """The kernel _bf16_gemm_dispatch_impl runs a BF16 GEMM on."""
+
+    # FlashInfer mm_bf16(backend="cute-dsl", pdl=True); its autotuner picks the runner.
+    LOW_M_AUTOTUNE = "low_m_autotune"
+    # FlashInfer's warp split-K, tactic from the tuned table.
+    WARP_SPLITK = "warp_splitk"
+    # FlashInfer's direct dense GEMM, its default tactic.
+    DIRECT = "direct"
+    # FlashInfer's SM100 split-K, tactic from the tuned table.
+    SPLITK = "splitk"
+    TINY_GEMV = "tiny_gemv"
+    GEMV = "gemv"
+    # SGLang's CuTe DSL TGV GEMM (cutedsl_bf16_gemm).
+    TGV = "tgv"
+    CUBLAS = "cublas"
+
+
+_BF16_SPLITK_KINDS = frozenset(
+    {Bf16GemmKind.WARP_SPLITK, Bf16GemmKind.DIRECT, Bf16GemmKind.SPLITK}
+)
+
+
+class Bf16GemmRoute(msgspec.Struct, frozen=True):
+    kind: Bf16GemmKind
+    # WARP_SPLITK: (output_tile, token_tile, k_tile, stages, b_loader_warps).
+    warp_splitk_tactic: Optional[tuple[int, int, int, int, int]] = None
+    # TGV: the tactic id cutedsl_bf16_gemm runs.
+    tgv_tactic: Optional[int] = None
+
+
+def bf16_gemm_route(m: int, n: int, k: int, *, has_bias: bool = False) -> Bf16GemmRoute:
+    """The kernel SGLang's BF16 GEMM dispatch runs for [m, k] x [n, k]^T of
+    contiguous, 16-byte-aligned BF16 CUDA operands inside a CUDA graph.
+
+    The dispatch is what UnquantizedLinearMethod.apply runs on the cutedsl and
+    gemv BF16 GEMM backends. Pure: no tuning and no launch.
+    """
+    if _bf16_low_m_takes(m=m, k=k, has_bias=has_bias):
+        return Bf16GemmRoute(kind=Bf16GemmKind.LOW_M_AUTOTUNE)
+    kind = _bf16_gemm_kind(m=m, n=n, k=k, has_bias=has_bias)
+    if kind is Bf16GemmKind.WARP_SPLITK:
+        return Bf16GemmRoute(
+            kind=kind, warp_splitk_tactic=_active_warp_splitk_tactics[(m, n, k)]
+        )
+    if kind is Bf16GemmKind.TGV:
+        return Bf16GemmRoute(kind=kind, tgv_tactic=_cutedsl_bf16_gemm_tactic(m, n, k))
+    return Bf16GemmRoute(kind=kind)
+
+
+def _bf16_low_m_takes(*, m: int, k: int, has_bias: bool) -> bool:
+    """Whether the autotuned low-M mm_bf16 serves a call that runs in a CUDA graph."""
+    return (
+        _mm_bf16 is not None
+        and not has_bias
+        and 0 < m <= _BF16_LOW_M_AUTOTUNE_MAX_M
+        and k % _CUTE_DSL_BF16_CTA_K == 0
+    )
+
+
+def _bf16_low_m_operands(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and weight.shape[1] % _CUTE_DSL_BF16_CTA_K == 0
+        and not weight.requires_grad
+    )
+
+
+def _bf16_gemm_kind(
+    *,
+    m: int,
+    n: int,
+    k: int,
+    has_bias: bool,
+    x: Optional[torch.Tensor] = None,
+    weight: Optional[torch.Tensor] = None,
+) -> Bf16GemmKind:
+    """The kernel after the low-M autotune declines; without x and weight,
+    for contiguous, 16-byte-aligned BF16 CUDA operands."""
+    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(m, n, k):
+        return _bf16_splitk_kind(m=m, n=n, k=k, has_bias=has_bias)
+    if (
+        _use_hopper_bf16_tiny_gemv is not None
+        and not has_bias
+        and (x is None or _bf16_tiny_gemv_operands(x, weight))
+        and _use_hopper_bf16_tiny_gemv(m, n, k)
+    ):
+        return Bf16GemmKind.TINY_GEMV
+    if (
+        _use_hopper_bf16_gemv is not None
+        and not has_bias
+        and _use_hopper_bf16_gemv(m, n, k)
+        and (x is None or _bf16_gemv_operands(x, weight))
+    ):
+        return Bf16GemmKind.GEMV
+    if _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(m, n, k):
+        return Bf16GemmKind.TGV
+    return Bf16GemmKind.CUBLAS
+
+
+def _bf16_splitk_kind(*, m: int, n: int, k: int, has_bias: bool) -> Bf16GemmKind:
+    if (m, n, k) in _active_warp_splitk_tactics:
+        return Bf16GemmKind.WARP_SPLITK
+    if not has_bias and _prefer_direct(m, n, k):
+        return Bf16GemmKind.DIRECT
+    return Bf16GemmKind.SPLITK
+
+
+def _bf16_tiny_gemv_operands(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        x.is_cuda
+        and x.dtype == weight.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and weight.is_contiguous()
+    )
+
+
+def _bf16_gemv_operands(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    # The GEMV reads x and weight with 16-byte vector loads;
+    # other layouts take the cuBLAS routes.
+    return (
+        x.is_contiguous()
+        and weight.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and weight.data_ptr() % 16 == 0
+    )
+
+
 def _bf16_gemm_dispatch_fake(
     x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
-
-
-def _use_bf16_tiny_gemv(
-    x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]
-) -> bool:
-    return (
-        _use_hopper_bf16_tiny_gemv is not None
-        and bias is None
-        and x.is_cuda
-        and x.dtype == weight.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and weight.is_contiguous()
-        and _use_hopper_bf16_tiny_gemv(
-            x.numel() // x.shape[-1], weight.shape[0], weight.shape[1]
-        )
-    )
 
 
 def _bf16_splitk_gemm_out(
@@ -644,12 +764,13 @@ def _bf16_splitk_gemm_out(
     out: torch.Tensor,
 ) -> torch.Tensor:
     m, n, k = x_2d.shape[0], weight.shape[0], weight.shape[1]
-    warp_tactic = _active_warp_splitk_tactics.get((m, n, k))
-    if warp_tactic is not None:
+    kind = _bf16_splitk_kind(m=m, n=n, k=k, has_bias=bias is not None)
+    if kind is Bf16GemmKind.WARP_SPLITK:
+        warp_tactic = _active_warp_splitk_tactics[(m, n, k)]
         _run_warp_splitk_dense(
             x_2d, weight.T, out, True, _warp_splitk_tactic(*warp_tactic), bias
         )
-    elif bias is None and _prefer_direct(m, n, k):
+    elif kind is Bf16GemmKind.DIRECT:
         tactic = _direct_default_tactic(m, n, k)
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
@@ -687,27 +808,15 @@ def _bf16_low_m_autotune(
     if _mm_bf16 is None:
         return None
     m = x.numel() // x.shape[-1]
-    taken = (
-        bias is None
-        and 0 < m <= _BF16_LOW_M_AUTOTUNE_MAX_M
-        and (
-            torch.compiler.is_compiling()
-            or get_is_capture_mode()
-            or is_in_prefill_graph_scope()
-            or (x.is_cuda and torch.cuda.is_current_stream_capturing())
-        )
+    taken = _bf16_low_m_takes(m=m, k=weight.shape[1], has_bias=bias is not None) and (
+        torch.compiler.is_compiling()
+        or get_is_capture_mode()
+        or is_in_prefill_graph_scope()
+        or (x.is_cuda and torch.cuda.is_current_stream_capturing())
     )
     if not (taken or (m > 0 and _flashinfer_autotuner.is_tuning_mode)):
         return None
-    if not (
-        x.is_cuda
-        and x.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-        and x.is_contiguous()
-        and weight.is_contiguous()
-        and weight.shape[1] % _CUTE_DSL_BF16_CTA_K == 0
-        and not weight.requires_grad
-    ):
+    if not _bf16_low_m_operands(x, weight):
         return None
     output = _mm_bf16(
         x.view(-1, x.shape[-1])[:_BF16_LOW_M_AUTOTUNE_MAX_M],
@@ -729,32 +838,25 @@ def _bf16_gemm_dispatch_impl(
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:
         return output if addend is None else output.add_(addend)
-    m = x.numel() // x.shape[-1]
-    if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
-        m, weight.shape[0], weight.shape[1]
-    ):
+    kind = _bf16_gemm_kind(
+        m=x.numel() // x.shape[-1],
+        n=weight.shape[0],
+        k=weight.shape[1],
+        has_bias=bias is not None,
+        x=x,
+        weight=weight,
+    )
+    if kind in _BF16_SPLITK_KINDS:
         output = _bf16_splitk_gemm(x, weight, bias)
-    elif _use_bf16_tiny_gemv(x, weight, bias):
+    elif kind is Bf16GemmKind.TINY_GEMV:
         output = _hopper_bf16_tiny_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif (
-        _use_hopper_bf16_gemv is not None
-        and bias is None
-        and _use_hopper_bf16_gemv(m, weight.shape[0], weight.shape[1])
-        # The GEMV reads x and weight with 16-byte vector loads;
-        # other layouts take the cuBLAS routes below.
-        and x.is_contiguous()
-        and weight.is_contiguous()
-        and x.data_ptr() % 16 == 0
-        and weight.data_ptr() % 16 == 0
-    ):
+    elif kind is Bf16GemmKind.GEMV:
         output = _hopper_bf16_gemv(x.view(-1, x.shape[-1]), weight).view(
             *x.shape[:-1], -1
         )
-    elif _use_cutedsl_bf16_gemm is not None and _use_cutedsl_bf16_gemm(
-        m, weight.shape[0], weight.shape[1]
-    ):
+    elif kind is Bf16GemmKind.TGV:
         output = _cutedsl_bf16_gemm(x.view(-1, x.shape[-1]), weight, bias).view(
             *x.shape[:-1], -1
         )
