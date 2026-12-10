@@ -7777,6 +7777,29 @@ class MiniMaxSparseKVPool(KVCache):
         return self.main_pool.get_value_buffer(self.main_pool.start_layer).shape[-1]
 
 
+def _consecutive_run(tgt_loc: torch.Tensor, src_loc: torch.Tensor, max_prefix: int = 4):
+    """Return (prefix, tgt_start, src_start, n) when the locs end in index runs.
+
+    The doc-reuse copy leads with the page marker, whose source slot breaks the
+    run; the tokens behind it are contiguous on both sides.
+    """
+    total = tgt_loc.numel()
+    for prefix in range(max_prefix + 1):
+        n = total - prefix
+        if n <= 0:
+            break
+        t0, s0 = int(tgt_loc[prefix]), int(src_loc[prefix])
+        span = torch.arange(n, dtype=tgt_loc.dtype, device=tgt_loc.device)
+        if not torch.equal(tgt_loc[prefix:], t0 + span):
+            continue
+        if not torch.equal(src_loc[prefix:], s0 + span):
+            continue
+        if abs(t0 - s0) < n:
+            return None  # overlapping runs: keep the element-wise move
+        return prefix, t0, s0, n
+    return None
+
+
 def _move_kv_rows(
     k_buffer,
     v_buffer,
@@ -7788,12 +7811,32 @@ def _move_kv_rows(
 
     A fused pool exposes one 5-D ``[layers, pages, page_size, H, D]`` tensor,
     whose page axis needs the diagonal ``(page, offset)`` gather; advanced
-    indexing on dim 0 alone would move whole pages. Everything else is a list
-    of per-layer buffers.
+    indexing on dim 0 alone would move whole pages. A consecutive run, which is
+    what the doc-reuse prefix copy carries, moves as page-sliced blocks.
+    Everything else is a list of per-layer buffers.
     """
     if tgt_loc.numel() == 0:
         return
     if isinstance(k_buffer, torch.Tensor) and k_buffer.dim() == 5:
+        run = _consecutive_run(tgt_loc, src_loc)
+        if run is not None:
+            prefix, t0, s0, n = run
+            if prefix:
+                tp, to = tgt_loc[:prefix] // page_size, tgt_loc[:prefix] % page_size
+                sp, so = src_loc[:prefix] // page_size, src_loc[:prefix] % page_size
+                k_buffer[:, tp, to] = k_buffer[:, sp, so]
+                if v_buffer is not None:
+                    v_buffer[:, tp, to] = v_buffer[:, sp, so]
+            i = 0
+            while i < n:
+                dp, do = divmod(t0 + i, page_size)
+                sp, so = divmod(s0 + i, page_size)
+                step = min(page_size - do, page_size - so, n - i)
+                k_buffer[:, dp, do : do + step] = k_buffer[:, sp, so : so + step]
+                if v_buffer is not None:
+                    v_buffer[:, dp, do : do + step] = v_buffer[:, sp, so : so + step]
+                i += step
+            return
         tp, to = tgt_loc // page_size, tgt_loc % page_size
         sp, so = src_loc // page_size, src_loc % page_size
         k_buffer[:, tp, to] = k_buffer[:, sp, so]

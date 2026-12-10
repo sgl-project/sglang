@@ -562,6 +562,16 @@ class Attention(nn.Module):
         B, heads, q_len, _ = q.shape
         k_h, k_w = rel_h.size(3), rel_w.size(4)
         bias_bytes = B * heads * q_len * k_h * k_w * rel_h.element_size()
+        scale = 1.0 / (q.shape[-1] ** 0.5)
+        # FIA multiplies qk by ``scale`` and then adds pse, so its bias arrives
+        # pre-divided. Scaling the two decomposed terms (KH and KW wide) costs a
+        # pass over that instead of the materialized [B, H, Q, KH*KW] bias;
+        # head_dim is a power of two, so the rounding is identical.
+        prescaled = q.device.type == "npu"
+        if prescaled:
+            inv_scale = 1.0 / scale
+            rel_h = rel_h * inv_scale
+            rel_w = rel_w * inv_scale
 
         def bias_for(s: int, e: int) -> torch.Tensor:
             rel_h_chunk = rel_h[:, :, s:e]
@@ -571,27 +581,37 @@ class Attention(nn.Module):
             return (rel_h_chunk + rel_w_chunk).view(B, heads, e - s, k_h * k_w)
 
         if bias_bytes <= self._REL_POS_BIAS_MAX_BYTES:
-            return _attn_with_bias(q, k, v, bias_for(0, q_len))
+            return _attn_with_bias(
+                q, k, v, bias_for(0, q_len), scale=scale, prescaled=prescaled
+            )
 
         n_chunks = cdiv(bias_bytes, self._REL_POS_BIAS_MAX_BYTES)
         q_chunk = max(self._REL_POS_MIN_Q_CHUNK, cdiv(q_len, n_chunks))
         out = torch.empty_like(q)
         for s in range(0, q_len, q_chunk):
             e = min(s + q_chunk, q_len)
-            out[:, :, s:e] = _attn_with_bias(q[:, :, s:e], k, v, bias_for(s, e))
+            out[:, :, s:e] = _attn_with_bias(
+                q[:, :, s:e], k, v, bias_for(s, e), scale=scale, prescaled=prescaled
+            )
         return out
 
 
-def _attn_with_bias(q, k, v, bias):
+def _attn_with_bias(q, k, v, bias, *, scale: float, prescaled: bool = False):
     """SDPA on other devices; npu_fusion_attention with the bias folded into pse."""
     if q.device.type != "npu":
         return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=bias)
 
     import torch_npu
 
-    scale = 1.0 / (q.shape[-1] ** 0.5)
     return torch_npu.npu_fusion_attention(
-        q, k, v, q.shape[1], "BNSD", pse=bias / scale, scale=scale, keep_prob=1.0
+        q,
+        k,
+        v,
+        q.shape[1],
+        "BNSD",
+        pse=bias if prescaled else bias / scale,
+        scale=scale,
+        keep_prob=1.0,
     )[0]
 
 
@@ -757,7 +777,7 @@ class PatchEmbed(nn.Module):
             and self.proj.kernel_size == self.proj.stride
             and self.proj.padding == (0, 0)
         ):
-            from sgl_kernel_npu.operators.multimodal import patch_embed
+            from sgl_kernel_npu.operators.multimodal.patch_embed import patch_embed
 
             return patch_embed(x, self.proj.weight, self.proj.bias)
         x = self.proj(x)
