@@ -34,6 +34,7 @@ from sglang.srt.entrypoints.cohere.protocol import (
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
 from sglang.srt.managers.io_struct import EmbeddingReqInput
+from sglang.srt.observability.log_redaction import redact_content
 from sglang.srt.parser.conversation import generate_chat_conv
 from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
 
@@ -85,7 +86,7 @@ def _http_error_response(
         # The client only sees a generic message, so the detail is kept here.
         logger.error(
             f"Cohere embedding request failed with HTTP {error.status_code}: "
-            f"{error.detail}, {rid=}"
+            f"{redact_content(error.detail)}, {rid=}"
         )
     return create_error_response(
         str(error.detail), error.status_code, headers=error.headers

@@ -17,6 +17,7 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.observability.log_redaction import redact_exception
 from sglang.srt.utils import logger
 
 
@@ -425,12 +426,15 @@ class MultimodalProcessorMixin:
                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
                     modality.name,
                     idx,
-                    e,
+                    redact_exception(e),
                 )
-                raise ValueError(
+                wrapped = ValueError(
                     f"An exception occurred while loading {modality.name} data "
                     f"at index {idx}: {e}"
-                ) from e
+                )
+                if getattr(e, "_sglang_sanitized", False):
+                    wrapped._sglang_sanitized = True
+                raise wrapped from e
             except Exception as e:
                 logger.exception(
                     "[load_mm_data(simple)] error loading %s data at index=%d",

@@ -24,6 +24,7 @@ from sglang.srt.multimodal.media_budget import (
     ByteBudget,
     MediaBudgetExceeded,
 )
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,7 @@ def decode_audio_container(
                     "chunk(s). First decode error: %s",
                     skipped_packets,
                     len(chunks),
-                    first_decode_error,
+                    redact_exception(first_decode_error),
                 )
     except (AudioContainerDecodeError, MediaBudgetExceeded):
         raise

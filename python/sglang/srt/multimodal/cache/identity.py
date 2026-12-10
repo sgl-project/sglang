@@ -172,17 +172,15 @@ def snapshot_media(media: Any) -> MediaSnapshot:
             media = media["image"]
 
     if isinstance(media, (str, bytes)):
-        from sglang.srt.multimodal.media_io import (
-            CLIENT_MEDIA_EXCEPTIONS,
-            shorten_media_source,
-        )
+        from sglang.srt.multimodal.media_errors import media_load_error
+        from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS
+        from sglang.srt.multimodal.modality import Modality
 
         try:
             payload = _read_media_bytes(media)
         except CLIENT_MEDIA_EXCEPTIONS as e:
-            raise ValueError(
-                f"Could not load media {shorten_media_source(str(media))}: {e}"
-            ) from e
+            error, cause = media_load_error(ValueError, Modality.IMAGE, media, e)
+            raise error from cause
         return MediaSnapshot(payload, _digest_bytes(payload), len(payload), "bytes")
     if isinstance(media, Image.Image):
         return _snapshot_pil(media)
