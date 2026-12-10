@@ -52,6 +52,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import (
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_spec,
     max_prefill_buffer_tokens,
@@ -201,15 +202,17 @@ class EagerRunner(BaseRunner):
     ) -> Any:
         with self.model_context():
             mode = forward_batch.forward_mode
-            if (
+            mixed_as_extend = (
                 mode.is_mixed()
                 and not is_mlu()
                 and not is_npu()
                 and get_cp_strategy() is None
-            ):
+            )
+            if mixed_as_extend:
                 # A mixed batch is extend-shaped (decode tails are 1-token
                 # extends); run it as EXTEND. MLU and NPU keep MIXED for their
                 # dedicated paths; CP keeps it to skip the zigzag split.
+                forward_batch.eager_mixed_as_extend = True
                 forward_batch.forward_mode = ForwardMode.EXTEND
                 mode = ForwardMode.EXTEND
             if mode.is_decode():
@@ -217,7 +220,9 @@ class EagerRunner(BaseRunner):
             if mode.is_idle():
                 return self._execute_idle(forward_batch, pp_proxy_tensors)
             if mode.is_extend(include_draft_extend_v2=True):
-                return self._execute_extend(forward_batch, pp_proxy_tensors)
+                return self._execute_extend(
+                    forward_batch, pp_proxy_tensors, mixed_as_extend=mixed_as_extend
+                )
             raise ValueError(f"Invalid forward mode for eager runner: {mode}")
 
     def _execute_decode(
@@ -253,11 +258,14 @@ class EagerRunner(BaseRunner):
         self,
         forward_batch: ForwardBatch,
         pp_proxy_tensors=None,
+        mixed_as_extend: bool = False,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
         model_runner = self.model_runner
         kwargs = model_runner._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
 
         forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
+        if mixed_as_extend:
+            forward_batch.eager_mixed_as_extend = True
 
         cp_active = is_cp_active(forward_batch)
         if cp_active:
@@ -328,6 +336,7 @@ class EagerRunner(BaseRunner):
         )
         with (
             device_timer_ctx(model_runner.device_timer, category),
+            get_forward().scoped(forward_batch=forward_batch),
             forward_context(get_forward_context(), forward_batch=forward_batch),
         ):
             if cp_active and (
@@ -380,11 +389,16 @@ class EagerRunner(BaseRunner):
             input_ids,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
-            body = model.model
-            if hasattr(body, "logits_processor"):
-                # A multimodal wrapper exposes its causal LM as `.model`; run
-                # that LM's text body, as the gather/logits tail below does.
-                body = body.model
+            # Wrappers whose decoder is not ``model.model`` name it explicitly;
+            # exposing ``model`` would change how other runners resolve them.
+            if hasattr(model, "get_cp_language_model"):
+                body = model.get_cp_language_model()
+            else:
+                body = model.model
+                if hasattr(body, "logits_processor"):
+                    # A multimodal wrapper exposes its causal LM as `.model`; run
+                    # that LM's text body, as the gather/logits tail below does.
+                    body = body.model
             hidden_states = body(
                 model_input_ids,
                 sharded_positions,

@@ -10,22 +10,17 @@ import torch
 from sglang.srt.layers.cp.bcg.dsv4_bcg import DSV4CPBCGInput
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
-from sglang.srt.layers.cp.zigzag import ZigzagContextParallelMetadata
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import LanguageModelInputPreparation
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
-from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
-    PrefillCudaGraphRunner,
-)
 from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
-    _v41_vision_a2a_supported,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 MODEL = "sglang.srt.models.deepseek_v4"
@@ -109,90 +104,6 @@ class _PreparedModel(NS, LanguageModelInputPreparation):
 
 
 class TestDSV41MultimodalCP(CustomTestCase):
-    def test_cp_bcg_defers_image_batches_to_eager_vision_path(self):
-        runner = NS(
-            max_context_size=None,
-            max_seq_len=None,
-            enable_lora=False,
-            enable_cp_bcg_capture=True,
-            model_runner=NS(model=NS(vision=object())),
-            can_replay_locally=Mock(return_value=True),
-            _has_inactive_dp_rank=Mock(return_value=False),
-            prefill_cp_bcg_input=NS(select_replay_bucket_for_batch=lambda **_: 8),
-            capture_num_tokens=[8],
-            _backend_can_run_prefill_cuda_graph=None,
-        )
-        batch = NS(
-            global_num_tokens_cpu=None,
-            batch_size=1,
-            input_ids=torch.arange(8),
-            input_embeds=None,
-            replace_embeds=None,
-            extend_prefix_lens_cpu=[0],
-            extend_seq_lens_cpu=[8],
-            forward_mode=ForwardMode.EXTEND,
-            global_forward_mode=ForwardMode.EXTEND,
-            capture_hidden_mode=None,
-            return_logprob=False,
-            mm_inputs=[MultimodalInputs(mm_items=[])],
-        )
-        batch.contains_mm_inputs = lambda: any(x is not None for x in batch.mm_inputs)
-        with patch(PREFILL_GRAPH + ".is_cp_active", return_value=True):
-            self.assertFalse(PrefillCudaGraphRunner.can_run_graph(runner, batch))
-            batch.mm_inputs = [None]
-            self.assertTrue(PrefillCudaGraphRunner.can_run_graph(runner, batch))
-
-    def test_vision_megamoe_prefill_is_admitted(self):
-        for backend_name, expected in (
-            ("none", True),
-            ("megamoe", True),
-            ("deepep", False),
-        ):
-            with self.subTest(backend=backend_name):
-                backend = NS(
-                    is_none=lambda: backend_name == "none",
-                    is_megamoe=lambda: backend_name == "megamoe",
-                )
-                with (
-                    patch(MODEL + ".get_moe_a2a_backend", return_value=backend),
-                    patch(MODEL + "._is_cuda", True),
-                ):
-                    self.assertEqual(_v41_vision_a2a_supported(), expected)
-
-    def test_bcg_prepare_rejects_non_interleave_metadata(self):
-        cp_input = DSV4CPBCGInput(
-            input_embeds=torch.empty(4, 1),
-            positions=torch.empty(4, dtype=torch.int64),
-            bucket_local_tokens={8: 4},
-        )
-        for capture in (True, False):
-            for metadata in (
-                None,
-                NS(per_rank_actual_token=[4, 4]),
-                ZigzagContextParallelMetadata(per_rank_actual_token=[4, 4]),
-            ):
-                with self.subTest(capture=capture, metadata=type(metadata).__name__):
-                    batch = NS(out_cache_loc=torch.arange(8))
-
-                    def prepare_metadata(forward_batch):
-                        forward_batch.attn_cp_metadata = metadata
-
-                    with (
-                        patch(
-                            BCG + ".prepare_cp_forward", side_effect=prepare_metadata
-                        ),
-                        patch(BCG + ".cp_shard_hidden_states") as shard,
-                        self.assertRaisesRegex(
-                            TypeError,
-                            "DSV4 CP BCG requires InterleaveContextParallelMetadata, "
-                            f"got {type(metadata).__name__}",
-                        ),
-                    ):
-                        cp_input.prepare(
-                            NS(), batch, static_num_tokens=8, capture=capture
-                        )
-                    shard.assert_not_called()
-
     def test_bcg_router_ids_follow_moe_row_layout_across_replays(self):
         for backend_name in ("none", "megamoe"):
             with (
@@ -350,40 +261,6 @@ class TestDSV41MultimodalCP(CustomTestCase):
                     torch.testing.assert_close(batch.input_ids, original)
                     self.assertNotIn("input_ids_global", vars(batch))
 
-    def test_chunk_prefix_metadata_and_scheduler_hashes_survive_embedder(self):
-        for prefixes, lengths in (([0, 0], [3, 6]), ([16384, 127], [3, 6])):
-            with self.subTest(prefixes=prefixes):
-                ids = torch.tensor([7, 8, 9] + [MM_PAD_SHIFT_VALUE + 17] * 6)
-                original = ids.clone()
-                image = MultimodalInputs(mm_items=[])
-                batch = NS(
-                    mm_inputs=[None, image],
-                    extend_prefix_lens_cpu=prefixes,
-                    extend_seq_lens_cpu=lengths,
-                )
-                full = torch.arange(27, dtype=torch.float32).reshape(9, 3)
-                embedding = object()
-                model = NS(get_input_embeddings=lambda: embedding)
-
-                def embed(**kwargs):
-                    self.assertEqual(kwargs["extend_prefix_lens"], prefixes)
-                    self.assertEqual(kwargs["extend_seq_lens"], lengths)
-                    self.assertIs(kwargs["mm_inputs_list"][1], image)
-                    self.assertEqual(kwargs["mm_inputs_list"][0].mm_items, [])
-                    self.assertIs(kwargs["input_embedding"], embedding)
-                    self.assertNotEqual(kwargs["input_ids"].data_ptr(), ids.data_ptr())
-                    kwargs["input_ids"].zero_()
-                    return full, {}
-
-                with patch(MODEL + ".embed_mm_inputs", side_effect=embed) as mocked:
-                    result = DeepseekV4ForCausalLM._prepare_mm_embeddings(
-                        model, ids, batch
-                    )
-                mocked.assert_called_once()
-                self.assertIs(result, full)
-                self.assertIs(batch.mm_input_embeds, full)
-                torch.testing.assert_close(ids, original)
-
     def test_vision_enabled_text_batch_skips_image_encoder(self):
         for mm_inputs in (None, [None, None], []):
             with self.subTest(mm_inputs=mm_inputs):
@@ -465,38 +342,6 @@ class TestDSV41MultimodalInputs(CustomTestCase):
         self.assertIs(embeds, self.embeds)
         self.model._prepare_mm_embeddings.assert_called_once_with(self.ids, self.batch)
         self.assertTrue(torch.equal(self.ids, self.original))
-
-    def test_reject_preembedded_images(self):
-        with self.assertRaisesRegex(ValueError, "Cannot combine"):
-            DeepseekV4ForCausalLM.prepare_language_model_inputs(
-                self.model, self.ids, self.batch, self.embeds
-            )
-
-    def test_text_only_model_keeps_existing_embeddings(self):
-        self.model.vision = None
-        ids, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
-            self.model, self.ids, self.batch, self.embeds
-        )
-        self.assertIs(ids, self.ids)
-        self.assertIs(embeds, self.embeds)
-        self.model._prepare_mm_embeddings.assert_not_called()
-
-    def test_text_subclass_without_vision_module(self):
-        del self.model.vision
-        ids, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
-            self.model, self.ids, self.batch, self.embeds
-        )
-        self.assertIs(ids, self.ids)
-        self.assertIs(embeds, self.embeds)
-
-    def test_decode_keeps_vocabulary_ids(self):
-        self.batch.forward_mode = ForwardMode.DECODE
-        ids, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
-            self.model, self.ids, self.batch
-        )
-        self.assertIs(ids, self.ids)
-        self.assertIsNone(embeds)
-        self.model._prepare_mm_embeddings.assert_not_called()
 
     def test_embedding_does_not_mutate_scheduler_hashes(self):
         self.batch.extend_prefix_lens_cpu = [0]

@@ -31,6 +31,8 @@
 #include <tensorrt_llm/kernels/quantization_utils.cuh>
 #endif
 
+#include <tvm/ffi/optional.h>
+
 #include <cstdint>
 
 namespace sglang {
@@ -517,7 +519,7 @@ struct ScaleResidualNormScaleShiftNvfp4Kernel {
       tvm::ffi::TensorView res_out,
       tvm::ffi::TensorView residual,
       tvm::ffi::TensorView x,
-      tvm::ffi::TensorView input_bias,
+      tvm::ffi::Optional<tvm::ffi::TensorView> input_bias,
       tvm::ffi::TensorView gate,
       tvm::ffi::TensorView scale,
       tvm::ffi::TensorView shift,
@@ -530,13 +532,10 @@ struct ScaleResidualNormScaleShiftNvfp4Kernel {
     device.set_options<kDLCUDA>();
 
     TensorMatcher({N, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x).verify(residual).verify(res_out);
-    TensorMatcher({kHidden})
-        .with_dtype<bf16_t>()
-        .with_device(device)
-        .verify(input_bias)
-        .verify(gate)
-        .verify(scale)
-        .verify(shift);
+    TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(gate).verify(scale).verify(shift);
+    if (input_bias.has_value()) {
+      TensorMatcher({kHidden}).with_dtype<bf16_t>().with_device(device).verify(input_bias.value());
+    }
     TensorMatcher({N, kHidden / 2}).with_dtype<uint8_t>().with_device(device).verify(quantized);
     TensorMatcher({NP, kThreads}).with_dtype<uint8_t>().with_device(device).verify(quant_scales);
     TensorMatcher({1}).with_dtype<fp32_t>().with_device(device).verify(global_scale);
@@ -550,7 +549,7 @@ struct ScaleResidualNormScaleShiftNvfp4Kernel {
         .quantized = quantized.data_ptr(),
         .quant_scales = quant_scales.data_ptr(),
         .x = x.data_ptr(),
-        .input_bias = input_bias.data_ptr(),
+        .input_bias = input_bias.has_value() ? input_bias.value().data_ptr() : nullptr,
         .residual = residual.data_ptr(),
         .gate = gate.data_ptr(),
         .scale = scale.data_ptr(),
@@ -560,7 +559,9 @@ struct ScaleResidualNormScaleShiftNvfp4Kernel {
         .num_rows = num_rows,
         .eps = static_cast<float>(eps),
     };
-    LaunchKernel(num_rows_padded, kThreads, device.unwrap())(norm_scale_shift_kernel<true, true, false, true>, params);
+    auto kernel = input_bias.has_value() ? norm_scale_shift_kernel<true, true, false, true>
+                                         : norm_scale_shift_kernel<true, false, false, true>;
+    LaunchKernel(num_rows_padded, kThreads, device.unwrap())(kernel, params);
   }
 };
 #endif

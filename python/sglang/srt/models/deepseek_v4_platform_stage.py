@@ -21,11 +21,14 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     apply_mhc_post_pre_boundary,
     apply_moe_mhc,
     attention_mhc_fusion,
+    can_use_mega_mhc,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     hc_boundary as make_amd_hc_boundary,
 )
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
+    mega_hc_boundary_input_norm,
+    mega_hc_boundary_post_attention_norm,
     moe_mhc_fusion,
 )
 from sglang.srt.models.deepseek_common.moe_transport import (
@@ -105,6 +108,7 @@ class NonCudaDecoderMixin:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self._next_layer = None
         self.local_boundary = None
         self.next_boundary = None
@@ -351,6 +355,7 @@ class NonCudaDecoderMixin:
             forward_batch,
             input_ids,
             input_ids_global,
+            boundary_reduction=self.boundary_reduction,
             cp_return_contiguous=self.config.model_type == "deepseek_v41",
         )
         with prepared.scope():
@@ -402,7 +407,7 @@ class NonCudaDecoderMixin:
         state.hidden_states_after_input_norm = hidden_states
         state.attn_x_quant = x_quant
         # mori's op_output slices final_hidden_states[:num_tokens].
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             state.num_tokens = attn_residual.shape[0]
         state.update(
             dict(
@@ -693,18 +698,28 @@ def forward_hc_pre_from_prev_fused_boundary(
     comb); with defer_post this layer's is returned the same way and hidden_states is None."""
     if pending_post is None:
         pending_post = (None, hidden_states, None, None)
-    residual, x, attn_coefficients = make_amd_hc_boundary(
-        layer,
-        *pending_post,
-        prev_pre,
-        layer.hc_attn_fn,
-        layer.hc_attn_scale,
-        layer.hc_attn_base,
-    )
-    # the boundary's reduce + sinkhorn rides in the norm launch
-    x, x_quant = layer._input_norm(
-        x, allow_aiter_quant=False, coefficients=attn_coefficients
-    )
+    if can_use_mega_mhc(layer, pending_post[1], pending_post[0], layer.hc_attn_fn):
+        residual, (x, x_quant), attn_coefficients = mega_hc_boundary_input_norm(
+            layer,
+            *pending_post,
+            prev_pre,
+            layer.hc_attn_fn,
+            layer.hc_attn_scale,
+            layer.hc_attn_base,
+        )
+    else:
+        residual, x, attn_coefficients = make_amd_hc_boundary(
+            layer,
+            *pending_post,
+            prev_pre,
+            layer.hc_attn_fn,
+            layer.hc_attn_scale,
+            layer.hc_attn_base,
+        )
+        # the boundary's reduce + sinkhorn rides in the norm launch
+        x, x_quant = layer._input_norm(
+            x, allow_aiter_quant=False, coefficients=attn_coefficients
+        )
     with layer.self_attn.maybe_use_decode_attn_tp(forward_batch):
         mhc = attention_mhc_fusion(layer, residual, attn_coefficients, forward_batch)
         x = layer.self_attn(
@@ -720,7 +735,7 @@ def forward_hc_pre_from_prev_fused_boundary(
         assert isinstance(x, AttnOutput)
         residual = apply_attention_mhc(x.partial, mhc)
         x = None
-    residual, x, ffn_coefficients = make_amd_hc_boundary(
+    ffn_boundary = (
         layer,
         x,
         residual,
@@ -731,7 +746,13 @@ def forward_hc_pre_from_prev_fused_boundary(
         layer.hc_ffn_scale,
         layer.hc_ffn_base,
     )
-    x = _gfx95_dense_post_attention_norm(layer, x, ffn_coefficients)
+    if can_use_mega_mhc(layer, residual, x, layer.hc_ffn_fn):
+        residual, x, ffn_coefficients = mega_hc_boundary_post_attention_norm(
+            *ffn_boundary
+        )
+    else:
+        residual, x, ffn_coefficients = make_amd_hc_boundary(*ffn_boundary)
+        x = _gfx95_dense_post_attention_norm(layer, x, ffn_coefficients)
     mhc = moe_mhc_fusion(layer, residual, ffn_coefficients, forward_batch)
     x = layer._run_moe_ffn_dp_sync(
         x,
