@@ -20,6 +20,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,8 @@ class TlxAttnBackend(AiterAttnBackend):
             raise ValueError("The tlx attention backend supports MHA/GQA, not MLA")
         # The optional plugin is loaded only when this backend is requested.
         try:
+            import utlx_plugin
+
             from sglang.kernels.ops.attention.tlx.paged import (
                 unified_attention,
                 unsupported_reason,
@@ -49,6 +52,18 @@ class TlxAttnBackend(AiterAttnBackend):
                 "(utlx_plugin from triton-ext extensions/utlx, with tdm_async_load "
                 "and workgroup_barrier)"
             ) from error
+
+        required_ops = (
+            "tdm_async_load",
+            "tdm_async_wait",
+            "workgroup_barrier",
+            "local_reinterpret",
+        )
+        missing = [op for op in required_ops if not hasattr(utlx_plugin, op)]
+        if missing:
+            raise ImportError(
+                f"The tlx attention backend needs uTLX operations {missing}"
+            )
 
         self._tlx_attention = unified_attention
         self._tlx_parameters = frozenset(
@@ -81,49 +96,56 @@ class TlxAttnBackend(AiterAttnBackend):
                 "AITER KV cache layout"
             )
 
-    def _run_unified_attention(self, **kwargs):
-        phase = self._phase(kwargs)
+    def _prefer_unified_attention_override(
+        self, forward_mode: ForwardMode, max_seqlen_q: int, window_left: int
+    ) -> bool:
+        return self._phase(forward_mode, max_seqlen_q, window_left) in self._tlx_phases
+
+    def _run_unified_attention(self, *, forward_mode: ForwardMode, **kwargs):
+        phase = self._phase(
+            forward_mode, kwargs["max_seqlen_q"], kwargs["window_size"][0]
+        )
         if phase not in self._tlx_phases:
             if phase not in self._tlx_routed_phases:
                 logger.info("uTLX attention routes %s to AITER", phase)
                 self._tlx_routed_phases.add(phase)
-            return super()._run_unified_attention(**kwargs)
+            return super()._run_unified_attention(forward_mode=forward_mode, **kwargs)
         # AITER-only tuning arguments have no uTLX equivalent; keep AITER for them.
-        extra = sorted(kwargs.keys() - self._tlx_parameters)
+        # Equal query lengths are an optimization hint, with no effect on the mask.
+        tlx_args = {
+            key: value for key, value in kwargs.items() if key != "equal_seqlen_q"
+        }
+        extra = sorted(tlx_args.keys() - self._tlx_parameters)
         reason = (
             f"AITER-only arguments {extra}"
             if extra
-            else self._tlx_unsupported_reason(**kwargs)
+            else self._tlx_unsupported_reason(**tlx_args)
         )
         if reason is None:
-            self._log_dispatch(kwargs)
-            return self._tlx_attention(**kwargs)
+            result = self._tlx_attention(**tlx_args)
+            self._log_dispatch(forward_mode, tlx_args)
+            return result
         if reason not in self._tlx_fallback_reasons:
             logger.warning("uTLX attention falls back to AITER: %s", reason)
             self._tlx_fallback_reasons.add(reason)
-        return super()._run_unified_attention(**kwargs)
+        return super()._run_unified_attention(forward_mode=forward_mode, **kwargs)
 
     @staticmethod
-    def _phase(kwargs):
-        max_seqlen_q = kwargs["max_seqlen_q"]
-        if max_seqlen_q <= 16:
+    def _phase(forward_mode: ForwardMode, max_seqlen_q: int, window_left: int) -> str:
+        if (
+            forward_mode.is_decode_or_idle()
+            or forward_mode.is_target_verify()
+            or forward_mode.is_draft_extend_v2()
+        ):
             return "decode"
-        if kwargs["window_size"][0] >= 0:
+        if window_left >= 0:
             return "prefill_window"
         return "prefill_long" if max_seqlen_q >= LONG_PREFILL_MIN_Q else "prefill_short"
 
-    def _log_dispatch(self, kwargs):
+    def _log_dispatch(self, forward_mode: ForwardMode, kwargs):
         # Host-side metadata only; under graph capture this runs once per captured shape.
-        max_seqlen_q = kwargs["max_seqlen_q"]
-        mode = (
-            "decode"
-            if max_seqlen_q == 1
-            else "verify"
-            if max_seqlen_q <= 16
-            else "prefill"
-        )
         key = (
-            mode,
+            forward_mode.name.lower(),
             tuple(kwargs["window_size"]),
             kwargs["q"].dtype,
             kwargs["k"].dtype,
@@ -133,7 +155,7 @@ class TlxAttnBackend(AiterAttnBackend):
         if key not in self._tlx_dispatched:
             self._tlx_dispatched.add(key)
             logger.info(
-                "uTLX attention: %s window=%s q=%s%s kv=%s%s",
+                "uTLX attention: kernel=unified mode=%s window=%s q=%s%s kv=%s%s",
                 key[0],
                 key[1],
                 key[2],

@@ -32,6 +32,12 @@ class TensorPool:
     def get_value_buffer(self, layer):
         return self.v
 
+    def set_kv_buffer(self, layer, loc, k, v, k_scale=None, v_scale=None):
+        k = k if k_scale is None else k.float() / k_scale
+        v = v if v_scale is None else v.float() / v_scale
+        self.k[loc] = k.to(self.k.dtype)
+        self.v[loc] = v.to(self.v.dtype)
+
 
 class TestTlxBackend(CustomTestCase):
     @classmethod
@@ -63,7 +69,6 @@ class TestTlxBackend(CustomTestCase):
         backend._use_unified_verify = True
         backend.use_sliding_window_kv_pool = False
         backend.kv_cache_is_vectorized_5d = False
-        # AiterAttnBackend's Muse fast paths are gfx95-only, so gfx1250 runs them disabled.
         backend.use_muse_attention_paths = False
         backend._muse_ck_block_prefill = False
         backend.muse_reuse_extend_metadata = False
@@ -98,7 +103,7 @@ class TestTlxBackend(CustomTestCase):
                 dtype=torch.int32,
             ),
             max_q_len=max(qlens),
-            max_kv_len=max(klens),
+            batch_max_kv_len=max(klens),
         )
         # Use real request metadata and RadixAttention objects. Only the pool
         # allocation and ModelRunner startup are replaced with small fixtures.
@@ -147,13 +152,16 @@ class TestTlxBackend(CustomTestCase):
         for window in (-1, 31, 2047):
             with self.subTest(window=window):
                 backend, batch, layer, args, reference = self.case(
-                    (17, 129), (17, 2063), window
+                    (17, 129), (17, 2048), window
                 )
                 output = backend.forward_extend(
                     args["q"], None, None, layer, batch, save_kv_cache=False
                 )
                 self.assert_accuracy(output, reference)
                 self.assertFalse(backend._tlx_fallback_reasons)
+                self.assertTrue(
+                    any(key[0] == "extend" for key in backend._tlx_dispatched)
+                )
 
     def test_dflash_verify(self):
         for window in (-1, 31, 2047):
@@ -168,18 +176,19 @@ class TestTlxBackend(CustomTestCase):
                 )
                 self.assert_accuracy(output, reference)
                 self.assertFalse(backend._tlx_fallback_reasons)
+                self.assertTrue(
+                    any(key[0] == "target_verify" for key in backend._tlx_dispatched)
+                )
 
-    def test_decode_fp8_query(self):
-        backend, batch, layer, args, _ = self.case((1, 1), (71, 2051), 2047)
+    def test_decode_with_fp8_cache(self):
+        backend, batch, layer, args, reference = self.case((1, 1), (71, 2051), 2047)
         batch.forward_mode = ForwardMode.DECODE
         output = backend.forward_decode(
             args["q"], None, None, layer, batch, save_kv_cache=False
         )
-        args["q"] = (args["q"].float() / backend.q_scale).to(torch.float8_e4m3fn)
-        args["q_descale"] = backend.q_scale
-        reference = paged_reference(args, (1, 1), (71, 2051))
         self.assert_accuracy(output, reference)
         self.assertFalse(backend._tlx_fallback_reasons)
+        self.assertTrue(any(key[0] == "decode" for key in backend._tlx_dispatched))
 
     def test_verify_graph_replay_updates_lengths_and_pages(self):
         backend, batch, layer, args, _ = self.case((8, 8), (71, 2051), 31)
@@ -239,24 +248,22 @@ class TestTlxBackend(CustomTestCase):
         args["q_descale"] = None
         expected = torch.empty_like(args["out"])
         aiter_attention(**(args | {"out": expected, "q_descale": None}))
-        backend._run_unified_attention(**args)
+        backend._run_unified_attention(forward_mode=ForwardMode.EXTEND, **args)
         torch.testing.assert_close(args["out"], expected)
         self.assertTrue(backend._tlx_fallback_reasons)
 
     def test_phase_classification(self):
-        for max_seqlen_q, window, phase in (
-            (1, (-1, -1), "decode"),
-            (8, (2046, 0), "decode"),
-            (17, (-1, -1), "prefill_short"),
-            (1023, (-1, -1), "prefill_short"),
-            (1024, (-1, -1), "prefill_long"),
-            (4096, (2046, 0), "prefill_window"),
+        for mode, max_seqlen_q, window_left, phase in (
+            (ForwardMode.DECODE, 1, -1, "decode"),
+            (ForwardMode.TARGET_VERIFY, 8, 2046, "decode"),
+            (ForwardMode.EXTEND, 8, -1, "prefill_short"),
+            (ForwardMode.EXTEND, 1023, -1, "prefill_short"),
+            (ForwardMode.EXTEND, 1024, -1, "prefill_long"),
+            (ForwardMode.EXTEND, 4096, 2046, "prefill_window"),
         ):
-            with self.subTest(max_seqlen_q=max_seqlen_q, window=window):
+            with self.subTest(mode=mode, max_seqlen_q=max_seqlen_q):
                 self.assertEqual(
-                    TlxAttnBackend._phase(
-                        {"max_seqlen_q": max_seqlen_q, "window_size": window}
-                    ),
+                    TlxAttnBackend._phase(mode, max_seqlen_q, window_left),
                     phase,
                 )
 
@@ -271,7 +278,7 @@ class TestTlxBackend(CustomTestCase):
         args["q_descale"] = None
         expected = torch.empty_like(args["out"])
         aiter_attention(**(args | {"out": expected}))
-        backend._run_unified_attention(**args)
+        backend._run_unified_attention(forward_mode=ForwardMode.EXTEND, **args)
         torch.testing.assert_close(args["out"], expected)
         self.assertEqual(backend._tlx_routed_phases, {"prefill_short"})
         self.assertFalse(backend._tlx_dispatched)

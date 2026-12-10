@@ -1395,8 +1395,14 @@ ARG UTLX_REPO="https://github.com/triton-lang/triton-ext.git"
 # triton-ext main at #185. With uTLX loaded, #177 keeps Gluon kernels (e.g.
 # aiter's) compiling, #183 tl.cat and tensor-returning noinline functions
 # (e.g. MiniMax's sparse-attention indexer), and #185 builds against Triton 3.9.
-ARG UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b"
+ARG UTLX_COMMIT=""
 RUN if [ "${BUILD_UTLX}" = "1" ]; then \
+        if [ -z "${UTLX_COMMIT}" ]; then \
+          case "${GPU_ARCH}" in \
+            gfx1250-rocm1010) UTLX_COMMIT="782a4ba77efc3a95829be70032d455fe37121fb8" ;; \
+            *) UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b" ;; \
+          esac; \
+        fi; \
         echo "[uTLX] building ${UTLX_COMMIT} against /sgl-workspace/triton-custom"; \
         cd /sgl-workspace/triton-custom \
         && if [ ! -d python/triton/include ]; then \
