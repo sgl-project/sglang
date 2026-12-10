@@ -27,7 +27,7 @@ class TestNpuEagleTopKTopP(unittest.TestCase):
         from sglang.srt.speculative import eagle_utils as eu
 
         fake_probs = MagicMock()
-        fake_probs.device = torch.device("npu:0")
+        fake_probs.device = SimpleNamespace(type="npu", index=0)
         fake_probs.dtype = torch.float32
         fake_probs.ndim = 2
         fake_probs.shape = (8, 1024)
