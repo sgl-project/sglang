@@ -145,9 +145,7 @@ class TestDetachedRestoreOnRealCache(UnifiedRadixCacheFixtures, CustomTestCase):
         self.assertEqual(
             (placed.device_prefix_len, placed.host_hit_length), (HEAD, TAIL)
         )
-        self.policy = DetachedHiCachePrefill(
-            cache=self.cache, mode="prefetch", min_tokens=PAGE, max_tokens=HEAD + TAIL
-        )
+        self.policy = DetachedHiCachePrefill(self.cache, min_tokens=PAGE)
 
     def _queued(self, rid, tokens):
         return Req(

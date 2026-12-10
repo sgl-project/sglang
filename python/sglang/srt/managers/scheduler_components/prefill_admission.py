@@ -1402,9 +1402,6 @@ class PrefillAdder:
                         and not has_chunked_req
                         and self.detached_hicache.can_split(req, self.log_input_tokens)
                     )
-                    if split and self.detached_hicache.mode == "split":
-                        req.hicache_split_once = True
-                        return AddReqResult.OTHER
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(

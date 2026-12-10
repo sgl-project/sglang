@@ -606,8 +606,5 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
     "hicache_prefill_admission",
-    "hicache_prefill_min_ready_tokens",
-    "hicache_prefill_min_tokens",
-    "hicache_prefill_max_tokens",
 )
 # fmt: on

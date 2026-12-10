@@ -41,7 +41,7 @@ class TestDetachedHiCachePrefill(CustomTestCase):
             ongoing_load_back={17: object()},
             ready_to_load_host_cache=lambda: 0,
         )
-        policy = DetachedHiCachePrefill(cache, "prefetch", 2, 8)
+        policy = DetachedHiCachePrefill(cache, min_tokens=2)
         owner = _make_req("owner", "", range(9))
         owner.full_untruncated_fill_ids = owner.origin_input_ids
         owner.best_match_node = 17
@@ -69,13 +69,13 @@ class TestDetachedHiCachePrefill(CustomTestCase):
             full_load_back_tokens=lambda node: 8,
             has_free_load_back_slot=lambda: True,
         )
-        policy = DetachedHiCachePrefill(cache, "prefetch", 2, 8, min_ready_tokens=4)
+        policy = DetachedHiCachePrefill(cache, min_tokens=2)
         req = _make_req("owner", "", range(9))
         req.host_hit_length = 8
-        self.assertFalse(policy.can_split(req, ready_tokens=3))
-        self.assertTrue(policy.can_split(req, ready_tokens=4))
+        self.assertFalse(policy.can_split(req, ready_tokens=0))
+        self.assertTrue(policy.can_split(req, ready_tokens=1))
         req.host_hit_length = 1
-        self.assertFalse(policy.can_split(req, ready_tokens=4))
+        self.assertFalse(policy.can_split(req, ready_tokens=1))
 
     def test_rematch_counts_only_the_retained_prefetch_span(self):
         req = _make_req("request", "", range(17))

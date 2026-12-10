@@ -18,20 +18,14 @@ from sglang.srt.runtime_context import (
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
+# Arbitrary; detached restores were measured only from 8K tokens up.
+MIN_DETACHED_HOST_TOKENS = 1024
+
 
 class DetachedHiCachePrefill:
-    def __init__(self, cache, mode, min_tokens, max_tokens, min_ready_tokens=1):
-        if not 0 < min_tokens <= max_tokens:
-            raise ValueError(
-                "Expected 0 < hicache_prefill_min_tokens <= hicache_prefill_max_tokens"
-            )
+    def __init__(self, cache, *, min_tokens: int = MIN_DETACHED_HOST_TOKENS):
         self.cache = cache
-        self.mode = mode
         self.min_tokens = min_tokens
-        self.max_tokens = max_tokens
-        if min_ready_tokens < 1:
-            raise ValueError("hicache_prefill_min_ready_tokens must be positive")
-        self.min_ready_tokens = min_ready_tokens
         self.pending_anchor = None
         self.pending_prefix = None
         self.pending_handle = None
@@ -63,13 +57,7 @@ class DetachedHiCachePrefill:
             raise ValueError(
                 "Detached prefill requires single-GPU dense native HiCache and ordinary FCFS."
             )
-        return cls(
-            cache,
-            memory.hicache_prefill_admission,
-            memory.hicache_prefill_min_tokens,
-            memory.hicache_prefill_max_tokens,
-            memory.hicache_prefill_min_ready_tokens,
-        )
+        return cls(cache)
 
     @staticmethod
     def _ordinary(req):
@@ -110,7 +98,7 @@ class DetachedHiCachePrefill:
             return candidates
         if match is not None:
             match(head)
-        if not self.min_tokens <= head.host_hit_length <= self.max_tokens:
+        if head.host_hit_length < self.min_tokens:
             return candidates
         for index in range(1, min(len(candidates), scan_limit)):
             req = candidates[index]
@@ -153,10 +141,10 @@ class DetachedHiCachePrefill:
     def can_split(self, req, ready_tokens):
         cc = self.cache.cache_controller
         return (
-            ready_tokens >= self.min_ready_tokens
+            ready_tokens > 0
             and self._ordinary(req)
             and not req.hicache_split_once
-            and self.min_tokens <= req.host_hit_length <= self.max_tokens
+            and req.host_hit_length >= self.min_tokens
             and not cc.load_queue
             and not cc.ack_load_queue
             and self.cache.has_free_load_back_slot()
