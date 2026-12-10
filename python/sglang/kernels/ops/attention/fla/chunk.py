@@ -84,11 +84,7 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
-        **(
-            {"inplace_v_new": True}
-            if (release_intermediates and not is_intel)
-            else {}
-        ),
+        **({"inplace_v_new": True} if (release_intermediates and not is_intel) else {}),
     )
     if release_intermediates:
         del w, u

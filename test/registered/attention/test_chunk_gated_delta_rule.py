@@ -616,7 +616,10 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
         torch.manual_seed(7)
         for cu_seqlens, shape in (
             (None, (2, 128, 4, 64, 64)),
-            (torch.tensor([0, 70, 128, 128], dtype=torch.long, device=device), (1, 128, 4, 64, 64)),
+            (
+                torch.tensor([0, 70, 128, 128], dtype=torch.long, device=device),
+                (1, 128, 4, 64, 64),
+            ),
         ):
             B, T, H, K, V = shape
             N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -628,13 +631,25 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             idx = torch.arange(N, dtype=torch.int32, device=device)
             s_ref, s_opt = s0.clone(), s0.clone()
             h_ref, v_ref = triton_chunk_gated_delta_rule_fwd_h(
-                k=k, w=w, u=u, g=g, initial_state=s_ref, initial_state_indices=idx,
-                cu_seqlens=cu_seqlens, inplace_v_new=False,
+                k=k,
+                w=w,
+                u=u,
+                g=g,
+                initial_state=s_ref,
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=False,
             )
             u_in = u.clone()
             h_opt, v_opt = triton_chunk_gated_delta_rule_fwd_h(
-                k=k, w=w, u=u_in, g=g, initial_state=s_opt, initial_state_indices=idx,
-                cu_seqlens=cu_seqlens, inplace_v_new=True,
+                k=k,
+                w=w,
+                u=u_in,
+                g=g,
+                initial_state=s_opt,
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=True,
             )
             self.assertEqual(v_opt.data_ptr(), u_in.data_ptr())
             self.assertTrue(torch.equal(h_opt, h_ref))
@@ -644,16 +659,28 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             u_nc = u.transpose(1, 2).contiguous().transpose(1, 2)
             u_nc_orig = u_nc.clone()
             _, v_nc = triton_chunk_gated_delta_rule_fwd_h(
-                k=k, w=w, u=u_nc, g=g, initial_state=s0.clone(),
-                initial_state_indices=idx, cu_seqlens=cu_seqlens, inplace_v_new=True,
+                k=k,
+                w=w,
+                u=u_nc,
+                g=g,
+                initial_state=s0.clone(),
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=True,
             )
             self.assertNotEqual(v_nc.data_ptr(), u_nc.data_ptr())
             self.assertTrue(torch.equal(u_nc, u_nc_orig))
 
             u_grad = u.clone().requires_grad_(True)
             _, v_grad = triton_chunk_gated_delta_rule_fwd_h(
-                k=k, w=w, u=u_grad, g=g, initial_state=s0.clone(),
-                initial_state_indices=idx, cu_seqlens=cu_seqlens, inplace_v_new=True,
+                k=k,
+                w=w,
+                u=u_grad,
+                g=g,
+                initial_state=s0.clone(),
+                initial_state_indices=idx,
+                cu_seqlens=cu_seqlens,
+                inplace_v_new=True,
             )
             self.assertNotEqual(v_grad.data_ptr(), u_grad.data_ptr())
             self.assertTrue(torch.equal(v_grad, v_ref))
@@ -671,7 +698,9 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             torch.randn(1, T, H, K, dtype=torch.float32, device=device), dim=-1
         ).to(dtype)
         v = torch.randn(1, T, H, V, dtype=dtype, device=device) * 0.1
-        g = torch.nn.functional.logsigmoid(torch.randn(1, T, H, dtype=dtype, device=device))
+        g = torch.nn.functional.logsigmoid(
+            torch.randn(1, T, H, dtype=dtype, device=device)
+        )
         beta = torch.sigmoid(torch.randn(1, T, H, dtype=dtype, device=device))
         s0 = torch.randn(2, H, V, K, dtype=torch.float32, device=device) * 0.05
         scale = K**-0.5
@@ -685,18 +714,38 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
             return torch.cuda.max_memory_allocated() - before, out
 
         chunk_gated_delta_rule_fwd(
-            q, k, v, g, beta, scale, s0.clone(), idx, cu_seqlens=cu, release_intermediates=False
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            s0.clone(),
+            idx,
+            cu_seqlens=cu,
+            release_intermediates=False,
         )
         chunk_gated_delta_rule(q, k, v, g, beta, scale, s0.clone(), idx, cu_seqlens=cu)
 
         s_ref, s_opt = s0.clone(), s0.clone()
         peak_ref, (_, o_ref, _, _, _, _) = measure_peak(
             lambda: chunk_gated_delta_rule_fwd(
-                q, k, v, g, beta, scale, s_ref, idx, cu_seqlens=cu, release_intermediates=False
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale,
+                s_ref,
+                idx,
+                cu_seqlens=cu,
+                release_intermediates=False,
             )
         )
         peak_opt, (o_opt, _, _) = measure_peak(
-            lambda: chunk_gated_delta_rule(q, k, v, g, beta, scale, s_opt, idx, cu_seqlens=cu)
+            lambda: chunk_gated_delta_rule(
+                q, k, v, g, beta, scale, s_opt, idx, cu_seqlens=cu
+            )
         )
         self.assertTrue(torch.equal(o_opt, o_ref.to(dtype)))
         self.assertTrue(torch.equal(s_opt, s_ref))
@@ -704,29 +753,46 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
 
         gk = -torch.rand(1, T, H, K, dtype=dtype, device=device) * 0.5
         ci = prepare_chunk_indices(cu, 64)
-        gk_cs = chunk_local_cumsum(gk, chunk_size=64, scale=kda.RCP_LN2, cu_seqlens=cu, chunk_indices=ci)
+        gk_cs = chunk_local_cumsum(
+            gk, chunk_size=64, scale=kda.RCP_LN2, cu_seqlens=cu, chunk_indices=ci
+        )
         for fuse in (False, True):
             _, u_intra, _, _, _, _ = chunk_kda_fwd_intra(
-                q=q, k=k, v=v, gk=gk_cs, beta=beta, scale=scale, cu_seqlens=cu,
-                chunk_size=64, chunk_indices=ci, safe_gate=False,
-                fuse_diagonal=fuse, fuse_recompute=fuse,
+                q=q,
+                k=k,
+                v=v,
+                gk=gk_cs,
+                beta=beta,
+                scale=scale,
+                cu_seqlens=cu,
+                chunk_size=64,
+                chunk_indices=ci,
+                safe_gate=False,
+                fuse_diagonal=fuse,
+                fuse_recompute=fuse,
             )
             self.assertNotEqual(u_intra.data_ptr(), v.data_ptr())
 
         orig_fwd_h = kda.chunk_gated_delta_rule_fwd_h
         s_kda_ref, s_kda_opt = s0.clone(), s0.clone()
         v_kda_ref, v_kda_opt = v.clone(), v.clone()
-        kda.chunk_kda_fwd(q, k, v.clone(), gk, beta, scale, s0.clone(), idx, cu_seqlens=cu)
+        kda.chunk_kda_fwd(
+            q, k, v.clone(), gk, beta, scale, s0.clone(), idx, cu_seqlens=cu
+        )
         with patch.object(
             kda,
             "chunk_gated_delta_rule_fwd_h",
             lambda *a, **kw: orig_fwd_h(*a, **{**kw, "inplace_v_new": False}),
         ):
             peak_kda_ref, o_kda_ref = measure_peak(
-                lambda: kda.chunk_kda_fwd(q, k, v_kda_ref, gk, beta, scale, s_kda_ref, idx, cu_seqlens=cu)
+                lambda: kda.chunk_kda_fwd(
+                    q, k, v_kda_ref, gk, beta, scale, s_kda_ref, idx, cu_seqlens=cu
+                )
             )
         peak_kda_opt, o_kda_opt = measure_peak(
-            lambda: kda.chunk_kda_fwd(q, k, v_kda_opt, gk, beta, scale, s_kda_opt, idx, cu_seqlens=cu)
+            lambda: kda.chunk_kda_fwd(
+                q, k, v_kda_opt, gk, beta, scale, s_kda_opt, idx, cu_seqlens=cu
+            )
         )
         self.assertTrue(torch.equal(o_kda_opt, o_kda_ref))
         self.assertTrue(torch.equal(s_kda_opt, s_kda_ref))
