@@ -120,9 +120,156 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
             ],
         )
 
+    def test_verify_step_adjust_promotes_native_logits_to_fp32(self):
+        from sglang.srt.sampling.sampling_pipeline import VerifyStep
+
+        seen_dtypes = []
+
+        def fake_run_stages(self_step, logits, **kwargs):
+            seen_dtypes.append(logits.dtype)
+            return logits, self_step.batch.sampling_info
+
+        for dt in (torch.bfloat16, torch.float16):
+            native_logits = torch.randn(4, 16, dtype=dt)
+            logits_output = SimpleNamespace(
+                next_token_logits=native_logits,
+                gather_vocab_shard=lambda t=native_logits: t,
+            )
+            batch_edit = SimpleNamespace(
+                sampling_info=SimpleNamespace(
+                    facts=SimpleNamespace(
+                        grammar=False,
+                        custom_logit_processor=False,
+                        edits_logits=True,
+                    )
+                ),
+                forward_mode=SimpleNamespace(is_idle=lambda: False),
+            )
+            step = VerifyStep(batch=batch_edit, rows=SimpleNamespace(), watermark=None)
+            with mock.patch.object(VerifyStep, "_run_stages", fake_run_stages):
+                out_logits, _ = step.adjust(logits_output, host_tree=None, barrier=None)
+            self.assertEqual(out_logits.dtype, torch.float32)
+
+        self.assertEqual(seen_dtypes, [torch.float32, torch.float32])
+
+        # When no stage edits logits, native BF16 logits pass through unchanged.
+        bf16_logits = torch.randn(4, 16, dtype=torch.bfloat16)
+        logits_output_noop = SimpleNamespace(
+            next_token_logits=bf16_logits,
+            gather_vocab_shard=lambda: bf16_logits,
+        )
+        batch_noop = SimpleNamespace(
+            sampling_info=SimpleNamespace(
+                facts=SimpleNamespace(
+                    grammar=False,
+                    custom_logit_processor=False,
+                    edits_logits=False,
+                )
+            ),
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+        )
+        step_noop = VerifyStep(batch=batch_noop, rows=SimpleNamespace(), watermark=None)
+        out_noop, _ = step_noop.adjust(logits_output_noop, host_tree=None, barrier=None)
+        self.assertIs(out_noop, bf16_logits)
+
+    def test_resolve_e8m0_scale_dtype_compatibility(self):
+        from sglang.srt.hardware_backend.npu.quantization import (
+            dtype_utils,
+            linear_method_npu as lm_mod,
+        )
+
+        with mock.patch.object(
+            dtype_utils, "_require_e8m0_dtype", return_value=293, create=True
+        ):
+            self.assertEqual(lm_mod._resolve_e8m0_scale_dtype(), 293)
+
+        with (
+            mock.patch.object(
+                dtype_utils, "_require_e8m0_dtype", None, create=True
+            ),
+            mock.patch.object(
+                lm_mod, "_get_float8_e8m0fnu_dtype", return_value="fallback_e8m0"
+            ),
+        ):
+            self.assertEqual(lm_mod._resolve_e8m0_scale_dtype(), "fallback_e8m0")
+
+    def test_online_mxfp8_restore_weights_and_divisibility_guards(self):
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_mod,
+        )
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+        from sglang.srt.models import dflash as dflash_mod
+
+        sentinel_loader = lambda param, loaded, shard_id=None: None
+
+        class _DummyLinear(LinearBase):
+            def __init__(self):
+                nn.Module.__init__(self)
+                self.quant_method = UnquantizedLinearMethod()
+                self.weight = nn.Parameter(
+                    torch.randn(128, 64, dtype=torch.bfloat16), requires_grad=False
+                )
+                self.weight.weight_loader = sentinel_loader
+                self.bias = None
+
+        layer = _DummyLinear()
+
+        def fake_process(self_qm, mod):
+            mod.weight = nn.Parameter(
+                torch.zeros(64, 128, dtype=torch.float8_e4m3fn), requires_grad=False
+            )
+            mod.weight_scale_inv = nn.Parameter(
+                torch.zeros(1, 128, 2, dtype=torch.uint8), requires_grad=False
+            )
+
+        with mock.patch.object(
+            lm_mod.NPUMXFP8LinearMethod, "process_weights_after_loading", fake_process
+        ):
+            self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(layer))
+
+        self.assertEqual(tuple(layer.weight.shape), (64, 128))
+        self.assertTrue(hasattr(layer, "weight_scale_inv"))
+
+        layer.quant_method.restore_weights_before_loading(layer)
+        self.assertEqual(tuple(layer.weight.shape), (128, 64))
+        self.assertEqual(layer.weight.dtype, torch.bfloat16)
+        self.assertIs(layer.weight.weight_loader, sentinel_loader)
+        self.assertFalse(hasattr(layer, "weight_scale_inv"))
+
+        # DFlash fusion guards must reject shapes not divisible by MXFP8 block alignment.
+        with mock.patch.object(dflash_mod, "_is_npu", True):
+            fake_mlp = SimpleNamespace(_enable_npu_swiglu_mx_quant=True)
+            self.assertTrue(
+                dflash_mod.DFlashMLP._can_run_npu_swiglu_mx_quant(
+                    fake_mlp, torch.randn(4, 256, dtype=torch.bfloat16)
+                )
+            )
+            self.assertFalse(
+                dflash_mod.DFlashMLP._can_run_npu_swiglu_mx_quant(
+                    fake_mlp, torch.randn(4, 192, dtype=torch.bfloat16)
+                )
+            )
+            fake_dec = SimpleNamespace(
+                _fuse_attn_norm_mxfp8=True,
+                _fuse_ffn_norm_mxfp8=True,
+                self_attn=SimpleNamespace(qkv_proj=None),
+                mlp=SimpleNamespace(gate_up_proj=None),
+            )
+            self.assertTrue(
+                dflash_mod.DFlashDecoderLayer._fuse_norm_ok(
+                    fake_dec, "ffn", torch.randn(4, 128, dtype=torch.bfloat16)
+                )
+            )
+            self.assertFalse(
+                dflash_mod.DFlashDecoderLayer._fuse_norm_ok(
+                    fake_dec, "ffn", torch.randn(4, 96, dtype=torch.bfloat16)
+                )
+            )
+
 
 @unittest.skipUnless(
-    is_npu() and torch.npu.is_available() and is_npu_arch35(),
+    is_npu() and hasattr(torch, "npu") and torch.npu.is_available() and is_npu_arch35(),
     "Requires Ascend 950 (arch35) NPU",
 )
 class TestNpuSpecMxfp8Draft950(unittest.TestCase):

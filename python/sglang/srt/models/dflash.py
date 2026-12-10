@@ -715,6 +715,7 @@ class DFlashMLP(nn.Module):
             self._enable_npu_swiglu_mx_quant
             and gate_up.ndim == 2
             and gate_up.dtype == torch.bfloat16
+            and gate_up.shape[-1] % 128 == 0
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -970,7 +971,12 @@ class DFlashDecoderLayer(nn.Module):
         self._fuse_ffn_norm_mxfp8: Optional[bool] = None
 
     def _fuse_norm_ok(self, kind: str, x: torch.Tensor) -> bool:
-        if not _is_npu or x.ndim != 2 or x.dtype != torch.bfloat16:
+        if (
+            not _is_npu
+            or x.ndim != 2
+            or x.dtype != torch.bfloat16
+            or x.shape[-1] % 64 != 0
+        ):
             return False
         if kind == "attn":
             if self._fuse_attn_norm_mxfp8 is None:
