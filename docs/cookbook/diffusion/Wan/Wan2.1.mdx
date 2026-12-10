@@ -200,6 +200,22 @@ sglang serve --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers --port 30000 \
     --lora-path NIVEDAN/wan2.1-lora
 ```
 
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --transformer-weights-path city96/Wan2.1-T2V-14B-gguf/wan2.1-t2v-14b-Q4_K_M.gguf \
+  --height 480 --width 832 \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+city96's files keep the original Wan tensor names, which SGLang maps on load. Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 480x832, 33 frames: `Q4_K_M` (9.4 GiB) runs with the DiT resident at a 14.5 GB peak, 19.7 dB PSNR against BF16 with the same seed.
+
 ## 5. Reference Benchmark
 
 The following benchmark is a point-in-time reference for one model, hardware platform, SGLang image, and parameter set. It is not a complete hardware support matrix.

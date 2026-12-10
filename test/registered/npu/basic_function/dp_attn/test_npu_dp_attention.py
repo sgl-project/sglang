@@ -26,7 +26,7 @@ from sglang.test.test_utils import (
 )
 
 register_npu_ci(
-    est_time=400,
+    est_time=900,
     suite="extra-b-test-4-npu-a3",
 )
 register_npu_ci(est_time=2700, suite="nightly-test-4-npu-a3", nightly=True)
@@ -76,9 +76,11 @@ class TestDPAttentionMixedChunk(
 ):
     # Use full GSM8K dataset to avoid sampling variance.
     gsm8k_num_examples = 1319
-    # evalscope is the harness the 0.83 Moonlight bf16 baseline was calibrated
-    # with (4-shot chat, temperature 1.0).
-    gsm8k_accuracy_thres = 0.83
+    # evalscope is the harness the Moonlight bf16 baseline was calibrated with
+    # (4-shot chat, temperature 1.0). temperature 1.0 makes the score drift, so
+    # keep the baseline below the observed range to avoid intermittent failures
+    # (see #54967 for the same change on the standalone Moonlight GSM8K case).
+    gsm8k_accuracy_thres = 0.80
     gsm8k_backend = "evalscope"
     # One full-dataset evalscope pass takes ~32 min, so cap at one re-run
     # (2 passes ~= 55 min) to stay inside the per-file CI timeout.

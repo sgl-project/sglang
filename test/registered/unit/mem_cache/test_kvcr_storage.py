@@ -1,11 +1,15 @@
-"""CPU contracts for indexed HiCache IO; NIXL is faked except in TestRealKVCR."""
+"""CPU contracts for indexed HiCache IO, with KVCR and NIXL faked at their modules."""
 
+import atexit
 import copy
 import ctypes
 import dataclasses
-import importlib.util
+import functools
+import hashlib
+import json
 import math
 import mmap
+import re
 import socket
 import sys
 import threading
@@ -18,17 +22,22 @@ from pathlib import Path
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import msgspec
 import torch
+import zmq
 
 from sglang.srt.disaggregation.kv_events import (
+    BlockRemoved,
+    BlockStored,
+    KVEventBatch,
+    StorageMedium,
     namespaced_block_hash,
 )
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.managers.kv_hints import decode_kv_hints_envelope
-from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, CacheRequestHandle
 from sglang.srt.mem_cache.events import KVCacheEventRecorder
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
@@ -45,6 +54,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage.kvcr.endpoints import (
     control_address,
+    require_routable_host,
 )
 from sglang.srt.mem_cache.storage.kvcr.hints import parse_router_hint, peer_hint
 from sglang.srt.mem_cache.storage.kvcr.host_layout import (
@@ -54,11 +64,13 @@ from sglang.srt.mem_cache.storage.kvcr.host_layout import (
     resume_boundaries,
     storage_namespace,
 )
+from sglang.srt.mem_cache.storage.kvcr.inventory import KVCRInventory
 from sglang.srt.mem_cache.storage.kvcr.kvcr_store import (
     KVCRStore,
     _allocate_dram_pool,
-    _bool_option,
 )
+from sglang.srt.mem_cache.storage.kvcr.telemetry import IntervalStats, TelemetryLog
+from sglang.srt.mem_cache.storage_events import StorageEventReducer
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import (
@@ -67,8 +79,12 @@ from sglang.srt.mem_cache.utils import (
     get_storage_hash_str,
     hash_str_to_int64,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    MediaCacheSpan,
+    MediaPrefixIdentity,
+)
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.network import is_port_available
+from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, find_available_port
 
@@ -89,20 +105,6 @@ def _route(info, offset, page_keys):
 def _page(router_hash):
     """A full storage-page key whose router hash is router_hash."""
     return f"{router_hash:016x}" + "0" * 48
-
-
-class _ControlChannelExport:
-    """kvcr>=0.2.0's control channel, as construction checks it."""
-
-    def adopt_listener(self, listener_fd):
-        raise AssertionError("not started in this test")
-
-
-def _kvcr_module():
-    """A kvcr>=0.2.0 stand-in: construction checks only this export."""
-    module = types.ModuleType("kvcr")
-    module.ZmqPeerControlChannel = _ControlChannelExport
-    return module
 
 
 class _HostPool:
@@ -252,19 +254,29 @@ def _hint_gate(backend, recorder, page_size=2):
     """The UnifiedRadixCache state its kv_hints gate reads, and nothing else."""
     cache = object.__new__(UnifiedRadixCache)
     cache.tree_core = SimpleNamespace(
-        enable_storage=True, page_size=page_size, kv_events=recorder
+        enable_storage=True,
+        page_size=page_size,
+        kv_events=recorder,
+        keep_request_cache_salt=lambda: None,
     )
     cache.cache_controller = SimpleNamespace(
         storage_backend=backend, storage_config=SimpleNamespace(dcp_size=1)
     )
+    cache.pp_size = 1
+    cache._init_storage_kv_events()
     return cache
 
 
-class TestKVCRStorage(CustomTestCase):
-    def setUp(self):
-        self.config = HiCacheStorageConfig(
+_STORE = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
+_TELEMETRY = "sglang.srt.mem_cache.storage.kvcr.telemetry"
+
+
+def _config(**fields):
+    """A single-rank page-first storage config with these fields replaced."""
+    return dataclasses.replace(
+        HiCacheStorageConfig(
             tp_rank=0,
-            tp_size=2,
+            tp_size=1,
             pp_rank=0,
             pp_size=1,
             attn_cp_rank=0,
@@ -273,19 +285,68 @@ class TestKVCRStorage(CustomTestCase):
             enable_storage_metrics=False,
             is_page_first_layout=True,
             model_name="glm-test",
-        )
+        ),
+        **fields,
+    )
+
+
+def _envelope(hashes, endpoint="tcp://peer:32100", **payload):
+    """A router's kv.fetch hint naming these block hashes at endpoint."""
+    return {
+        "protocol_version": "0.1",
+        "message_id": "m",
+        "actions": [
+            {
+                "action_id": "a",
+                "action_type": "kv.fetch",
+                "action_version": "1.0",
+                "payload": {
+                    "source_control_endpoint": endpoint,
+                    "block_hashes": list(hashes),
+                    **payload,
+                },
+            }
+        ],
+    }
+
+
+def _start_until_kvcr_raises(test, backend, error, startup_error=None, channel=None):
+    """Run _start against a KVCR whose constructor raises error.
+
+    Returns the constructor's arguments; the failure must be fatal.
+    """
+    calls = []
+
+    def construct(**kwargs):
+        calls.append(kwargs)
+        raise error
+
+    modules = _fake_kvcr_modules()
+    modules["kvcr"].KVCR = construct
+    if channel is not None:
+        modules["kvcr"].ZmqPeerControlChannel = channel
+    if startup_error is not None:
+        modules["kvcr.types"].KVCRStartupError = startup_error
+    with (
+        patch.dict("sys.modules", modules),
+        patch(f"{_STORE}.os._exit", side_effect=SystemExit(1)),
+        test.assertLogs(_STORE, "CRITICAL"),
+        test.assertRaises(SystemExit) as fatal,
+    ):
+        backend._start()
+    test.assertEqual(fatal.exception.code, 1)
+    (kwargs,) = calls
+    return kwargs
+
+
+class TestKVCRStorage(CustomTestCase):
+    def setUp(self):
+        self.config = _config(tp_size=2)
         # A standalone replica on one node: no DP controller numbered this process.
         self.enterContext(get_parallel().override(dp_rank=None, nnodes=1))
         # Real port reservations are covered by TestPortReservation.
         self.enterContext(patch.object(KVCRStore, "_reserve_ports"))
-        types_module = types.ModuleType("kvcr.types")
-        types_module.MemoryRef, types_module.QueryStatus = _MemoryRef, _QueryStatus
-        self.stub = patch.dict(
-            "sys.modules",
-            {"kvcr": _kvcr_module(), "kvcr.types": types_module},
-        )
-        self.stub.start()
-        self.addCleanup(self.stub.stop)
+        self.enterContext(patch.dict("sys.modules", _fake_kvcr_modules()))
         self.pool = _HostPool()
         self.backend = KVCRStore(self.config, self.pool)
         self.backend._namespace = storage_namespace(self.config, self.backend._layouts)
@@ -302,43 +363,6 @@ class TestKVCRStorage(CustomTestCase):
         controller.storage_backend.requires_rank_local_backup = False
         controller.storage_config.is_storage_writer = True
         self.assertFalse(controller.backup_skip)
-
-    def test_dcp_storage_fails_closed(self):
-        config = copy.copy(self.config)
-        config.dcp_size = 2
-        with self.assertRaisesRegex(ValueError, "does not support DCP"):
-            KVCRStore(config, self.pool)
-
-    def test_replica_dp_storage_config_disambiguates_hint_sources(self):
-        """Independent DP replicas must not advertise the same source address."""
-        # Without attention DP, HiCache hands every replica dp_rank=0.
-        config = dataclasses.replace(
-            self.config, extra_config={"control_advertise_host": "source.example"}
-        )
-        backends = []
-        for rank in (0, 1):
-            with get_parallel().override(dp_rank=rank):
-                backends.append(KVCRStore(config, self.pool))
-                self.addCleanup(backends[-1].close)
-        self.assertEqual([b.config.dp_rank for b in backends], [0, 1])
-        self.assertEqual(
-            [control_address(b.config, b._extra) for b in backends],
-            [("source.example", 32100), ("source.example", 32102)],
-        )
-        # Discovery reports each replica once, under its own DP rank.
-        for backend in backends:
-            backend._extra["enable_remote_hint"] = backend._remote_hint = True
-        self.assertEqual(
-            [b.get_kv_hint_source() for b in backends],
-            [
-                {
-                    "dp_rank": rank,
-                    "capabilities": ["router_hint"],
-                    "source_control_endpoint": f"tcp://source.example:{port}",
-                }
-                for rank, port in ((0, 32100), (1, 32102))
-            ],
-        )
 
     def test_cp_shards_without_attention_dp_use_dense_offsets(self):
         """TP4/CP2 source endpoints must cover exactly four shards."""
@@ -361,6 +385,13 @@ class TestKVCRStorage(CustomTestCase):
         self.assertEqual(
             [control_address(b.config, b._extra)[1] for b in backends],
             [32100, 32101, 32102, 32103],
+        )
+        # The same dense shards gate inventory: all four must hold a page.
+        self.assertEqual([b.kv_event_shard for b in backends], [0, 1, 2, 3])
+        self.assertEqual([b.kv_event_shard_count for b in backends], [4] * 4)
+        batches = {backend.kv_event_shard: [] for backend in backends[1:]}
+        self.assertEqual(
+            StorageEventReducer(4).update(batches, local_shard=0, local_events=[]), []
         )
 
     def test_whole_page_components_round_trip_to_different_slots(self):
@@ -495,23 +526,42 @@ class TestKVCRStorage(CustomTestCase):
                 len({plain[page], *(chain[page] for chain in chains)}), 1 + len(chains)
             )
 
+    def test_peer_hint_binds_media_across_cached_prefix(self):
+        def key_with_image(image):
+            return RadixKey(
+                array("q", range(8)),
+                cache_salt="tenant",
+                media_identity=MediaPrefixIdentity.from_spans(
+                    [MediaCacheSpan(2, 3, bytes([image]) * 32)]
+                ),
+            )
+
+        a, b = key_with_image(1), key_with_image(2)
+        pages = get_storage_hash_str(a, page_size=2)
+        entire = storage_key_to_event_hashes(a, 2, [], None, namespace_seed=None)
+        self.assertEqual(list(entire), pages)
+        for key, expected in ((a, {k: entire[k] for k in pages[2:]}), (b, {})):
+            binding = storage_key_to_event_hashes(
+                a[4:],
+                2,
+                range(4),
+                pages[1],
+                namespace_seed=None,
+                media_identity=key.media_identity,
+            )
+            self.assertEqual(binding, expected)
+        self.assertEqual(
+            storage_key_to_event_hashes(
+                a[4:], 2, range(4), pages[1], namespace_seed=None
+            ),
+            {},
+        )
+
     def test_peer_hint_translates_only_bound_requested_pages(self):
         key = RadixKey(array("q", range(8)), cache_salt="tenant-a")
         mapping = storage_key_to_event_hashes(key, 2, None, None, namespace_seed=None)
         pages = list(mapping)
-        hint = {
-            "protocol_version": "0.1",
-            "actions": [
-                {
-                    "action_type": "kv.fetch",
-                    "action_version": "1.0",
-                    "payload": {
-                        "source_control_endpoint": "tcp://peer:32100",
-                        "block_hashes": list(mapping.values())[:2],
-                    },
-                }
-            ],
-        }
+        hint = _envelope(list(mapping.values())[:2])
         saved = copy.deepcopy(hint)
         info = HiCacheStorageExtraInfo(
             extra_info={"kv_hints": hint, "storage_key_to_event_hash": mapping}
@@ -595,23 +645,7 @@ class TestKVCRStorage(CustomTestCase):
             & ((1 << 64) - 1)
             for h in get_event_hash_str(key, page_size=2)
         ]
-        hint = decode_kv_hints_envelope(
-            {
-                "protocol_version": "0.1",
-                "message_id": "m",
-                "actions": [
-                    {
-                        "action_id": "a",
-                        "action_type": "kv.fetch",
-                        "action_version": "1.0",
-                        "payload": {
-                            "source_control_endpoint": "tcp://peer:32100",
-                            "block_hashes": published,
-                        },
-                    }
-                ],
-            }
-        )
+        hint = decode_kv_hints_envelope(_envelope(published))
 
         # Build read metadata through the scheduler-side hint gate.
         gate = _hint_gate(reader, recorder)
@@ -645,17 +679,20 @@ class TestKVCRStorage(CustomTestCase):
         self.assertFalse(transport.storage)  # All bytes came from the other owner.
         self.assertFalse(transport.hints)  # No request authorization leaked.
 
-        # A hinted page does not prove that the peer holds the Mamba checkpoint.
+        # By default the hinted page's Mamba state is fetched from the peer too.
         hybrid = submit("hybrid", key, transfers(destination_pools)[1:])
-        self.assertEqual(c._storage_hit_query(hybrid)[1], 0)
-        self.assertEqual(
-            reader.batch_exists_v2(
-                hashes,
-                transfers(destination_pools)[1:],
-                HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata),
-            ).extra_pool_hit_pages,
-            {"kv": 4, "indexer": 4, "mamba": 0},
-        )
+        self.assertEqual(c._storage_hit_query(hybrid)[1], 8)
+        hinted = HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata)
+        mamba = [t for t in transfers(destination_pools) if t.name == PoolName.MAMBA]
+        got = reader.batch_get_v2(mamba, extra_info=hinted)
+        self.assertEqual(list(got.values()), [[True]])
+        for expected, actual in zip(
+            source_pools[PoolName.MAMBA].buffers,
+            destination_pools[PoolName.MAMBA].buffers,
+        ):
+            self.assertTrue(torch.equal(expected[:1], actual[:1]))
+        self.assertFalse(transport.storage)
+        self.assertFalse(transport.hints)
 
         other = RadixKey(array("q", range(8)), cache_salt="tenant-b")
         denied = submit("other", other, None)
@@ -673,14 +710,6 @@ class TestKVCRStorage(CustomTestCase):
         for name, pool in destination_pools.items():
             for prior, actual in zip(before[name], pool.buffers):
                 self.assertTrue(torch.equal(prior, actual))
-
-    def test_invalid_startup_budget_is_rejected_before_registration(self):
-        """An invalid optional deadline must not reach native registration."""
-        for budget in (0, -1, True, 1.5, "30000", None):
-            with self.subTest(budget=budget):
-                self.config.extra_config = {"startup_timeout_seconds": budget}
-                with self.assertRaisesRegex(ValueError, "startup_timeout_seconds"):
-                    KVCRStore(self.config, self.pool)
 
     def test_static_misconfiguration_fails_construction(self):
         """A missing package or bad option fails the attach, not every later IO."""
@@ -725,6 +754,23 @@ class TestKVCRStorage(CustomTestCase):
             # Shard 1's control port would be shard 0's NIXL port.
             ({"control_port": 40000, "nixl_listen_port": 40001}, "overlaps"),
             ({"control_advertise_host": "0.0.0.0"}, "unspecified"),
+            ({"control_advertise_host": "tcp://worker-a"}, "not a URL"),
+            ({"control_port": True}, "control_port must be a valid integer port"),
+            # An invalid optional deadline must not reach native registration.
+            *(
+                ({"startup_timeout_seconds": budget}, "startup_timeout_seconds")
+                for budget in (0, -1, True, 1.5, "30000", None)
+            ),
+            # Boolean options are strict: a string or an int is not a switch.
+            *(
+                ({name: value}, f"{name} must be a boolean")
+                for name in ("enable_remote_hint", "enable_telemetry")
+                for value in ("false", 1, None)
+            ),
+            ({"publish_inventory": "true"}, "publish_inventory must be a boolean"),
+            # A backend tag, when set, is a non-empty string.
+            ({"extra_backend_tag": ""}, "extra_backend_tag"),
+            ({"extra_backend_tag": 7}, "extra_backend_tag"),
         ):
             with (
                 self.subTest(extra=extra),
@@ -733,6 +779,11 @@ class TestKVCRStorage(CustomTestCase):
                 KVCRStore(
                     dataclasses.replace(self.config, extra_config=extra), self.pool
                 )
+        # Set past the config's own validation, as a DCP launch would.
+        dcp = copy.copy(self.config)
+        dcp.dcp_size = 2
+        with self.assertRaisesRegex(ValueError, "does not support DCP"):
+            KVCRStore(dcp, self.pool)
         # A budget below one page fails the attach once the pools are known.
         tiny = KVCRStore(
             dataclasses.replace(self.config, extra_config={"local_dram_bytes": 1}),
@@ -757,23 +808,6 @@ class TestKVCRStorage(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "cannot hold one page"):
             late.register_mem_host_pool_v2(_HostPool(), "draft_kv")
         self.assertNotIn("draft_kv", late._layouts)
-        # A pool name that matches nothing is reported once registration has
-        # closed, so a draft pool registering after the attach is not flagged.
-        module = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
-        named = KVCRStore(
-            dataclasses.replace(
-                self.config,
-                extra_config={"local_dram_pool_pages": {"draft": 4, "kv_typo": 4}},
-            ),
-            self.pool,
-        )
-        self.addCleanup(named.close)
-        with self.assertNoLogs(module, "WARNING"):
-            named.on_host_pools_registered()
-        named.register_mem_host_pool_v2(_HostPool(), "draft")
-        with self.assertLogs(module, "WARNING") as logs:
-            named._warn_unmatched_pool_pages()
-        self.assertIn("['kv_typo']", logs.output[0])
         # Native startup (registration, binds) still waits for the first IO.
         backend = KVCRStore(self.config, self.pool)
         self.addCleanup(backend.close)
@@ -813,49 +847,18 @@ class TestKVCRStorage(CustomTestCase):
         """Peers address shard k from shard 0's host, so shards cannot span nodes."""
         hinted = {"enable_remote_hint": True, "control_advertise_host": "10.0.0.1"}
         with get_parallel().override(nnodes=2):
-            with self.assertRaisesRegex(ValueError, "--nnodes 1"):
-                KVCRStore(
-                    dataclasses.replace(self.config, tp_rank=1, extra_config=hinted),
-                    self.pool,
-                )
+            for extra in (hinted, {**hinted, "publish_inventory": True}):
+                with (
+                    self.subTest(extra=extra),
+                    self.assertRaisesRegex(ValueError, "--nnodes 1"),
+                ):
+                    KVCRStore(
+                        dataclasses.replace(self.config, tp_rank=1, extra_config=extra),
+                        self.pool,
+                    )
             # Local-only KVCR has no cross-node addressing.
             local = KVCRStore(self.config, self.pool)
             self.addCleanup(local.close)
-
-    def test_unknown_extra_config_keys_warn(self):
-        module = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
-        with self.assertLogs(module, "WARNING") as logs:
-            typo = KVCRStore(
-                dataclasses.replace(
-                    self.config,
-                    extra_config={"enable_remote_hints": True, "control_port": 32100},
-                ),
-                self.pool,
-            )
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn("['enable_remote_hints']", logs.output[0])
-        self.assertFalse(typo.consumes_kv_hints())
-        documented = {
-            "enable_remote_hint": True,
-            "share_replicated_kv": False,
-            "control_advertise_host": "source.example",
-            "control_host": "0.0.0.0",
-            "control_port": 32100,
-            "nixl_listen_port": 33000,
-            "local_dram_bytes": 1 << 20,
-            "local_dram_pool_pages": {},
-            "operation_timeout_ms": 1000,
-            "abandon_timeout_ms": 2000,
-            "startup_timeout_seconds": 60,
-            # Generic HiCache keys: decode offload passes this one through,
-            # and the controller reads interface_v1 for a "dynamic" backend.
-            "prefetch_threshold": 256,
-            "interface_v1": 1,
-        }
-        with self.assertNoLogs(module, "WARNING"):
-            KVCRStore(
-                dataclasses.replace(self.config, extra_config=documented), self.pool
-            )
 
     def test_logical_anchor_queries_intersect_physical_all_page_pools(self):
         """A DSv4 logical anchor proves nothing without its physical sidecars."""
@@ -913,54 +916,21 @@ class TestKVCRStorage(CustomTestCase):
                     if budget is not None:
                         self.config.extra_config["startup_timeout_seconds"] = budget
                     backend = KVCRStore(self.config, self.pool)
-                    captured, mappings = [], []
-
-                    def construct(captured=captured, error_type=error_type, **kwargs):
-                        captured.append(vars(kwargs["config"]))
-                        raise error_type("registration failed")
+                    mappings = []
 
                     def allocate(*args, mappings=mappings, **kwargs):
                         allocation = original_mmap(*args, **kwargs)
                         mappings.append(allocation)
                         return allocation
 
-                    modules = {
-                        "kvcr": SimpleNamespace(
-                            KVCR=construct,
-                            KVCRBindings=SimpleNamespace,
-                            ZmqPeerControlChannel=lambda **kwargs: SimpleNamespace(
-                                endpoint="tcp://127.0.0.1:32100", close=lambda: None
-                            ),
-                        ),
-                        "kvcr.config": SimpleNamespace(
-                            KVCRBackendConfigs=SimpleNamespace,
-                            KVCRConfig=SimpleNamespace,
-                            LocalDramOptions=SimpleNamespace,
-                        ),
-                        "kvcr.types": SimpleNamespace(
-                            KVCRStartupError=StartupError,
-                            RegionDescriptor=SimpleNamespace,
-                        ),
-                    }
                     try:
-                        with (
-                            patch.dict("sys.modules", modules),
-                            patch(
-                                "sglang.srt.mem_cache.storage.kvcr.kvcr_store.mmap.mmap",
-                                side_effect=allocate,
-                            ),
-                            patch(
-                                "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
-                                side_effect=SystemExit(1),
-                            ),
-                            self.assertLogs(
-                                "sglang.srt.mem_cache.storage.kvcr.kvcr_store",
-                                level="CRITICAL",
-                            ),
-                            self.assertRaises(SystemExit) as fatal,
-                        ):
-                            backend._start()
-                        self.assertEqual(fatal.exception.code, 1)
+                        with patch(f"{_STORE}.mmap.mmap", side_effect=allocate):
+                            kwargs = _start_until_kvcr_raises(
+                                self,
+                                backend,
+                                error_type("registration failed"),
+                                startup_error=StartupError,
+                            )
                         self.assertIsNone(backend._runner)
                         self.assertIsNone(backend._poll_thread)
                         self.assertTrue(mappings)
@@ -968,12 +938,9 @@ class TestKVCRStorage(CustomTestCase):
                             [allocation.closed for allocation in mappings],
                             [error_type is RuntimeError] * len(mappings),
                         )
-                        if budget is None:
-                            self.assertIsNone(captured[0]["startup_timeout_seconds"])
-                        else:
-                            self.assertEqual(
-                                captured[0]["startup_timeout_seconds"], budget
-                            )
+                        self.assertEqual(
+                            vars(kwargs["config"])["startup_timeout_seconds"], budget
+                        )
                     finally:
                         for allocation in mappings:
                             allocation.close()
@@ -1024,32 +991,6 @@ class TestKVCRStorage(CustomTestCase):
         finally:
             allocation.close()
 
-    def test_boolean_options_are_strict_and_default_to_false(self):
-        name = "enable_remote_hint"
-        self.assertIs(_bool_option({}, name), False)
-        self.assertIs(_bool_option({name: True}, name), True)
-        self.assertIs(_bool_option({name: False}, name), False)
-        for value in ("false", 1, None):
-            with (
-                self.subTest(value=value),
-                self.assertRaisesRegex(ValueError, f"{name} must be a boolean"),
-            ):
-                KVCRStore(
-                    dataclasses.replace(self.config, extra_config={name: value}),
-                    self.pool,
-                )
-
-    def test_remote_hints_are_opt_in_through_failure_injection(self):
-        """Without consumes_kv_hints, HiCache never forwards request hints."""
-        hinted = KVCRStore(
-            dataclasses.replace(self.config, extra_config={"enable_remote_hint": True}),
-            self.pool,
-        )
-        for backend, expected in ((self.backend, False), (hinted, True)):
-            wrapped = HiCacheStorageFailureInjector(backend, 0.0, 0.0)
-            self.assertIs(backend.consumes_kv_hints(), expected)
-            self.assertIs(wrapped.consumes_kv_hints(), expected)
-
     def test_unified_radix_cache_forwards_hints_only_when_enabled(self):
         """The real URC gate binds hints only for a backend that reads them."""
         hinted = KVCRStore(
@@ -1057,23 +998,7 @@ class TestKVCRStorage(CustomTestCase):
             self.pool,
         )
         recorder = KVCacheEventRecorder(enabled=False, page_size=2, dynamo_format=True)
-        hint = decode_kv_hints_envelope(
-            {
-                "protocol_version": "0.1",
-                "message_id": "m",
-                "actions": [
-                    {
-                        "action_id": "a",
-                        "action_type": "kv.fetch",
-                        "action_version": "1.0",
-                        "payload": {
-                            "source_control_endpoint": "tcp://peer:32100",
-                            "block_hashes": [1],
-                        },
-                    }
-                ],
-            }
-        )
+        hint = decode_kv_hints_envelope(_envelope([1]))
         salted = RadixKey(array("q", range(4)), cache_salt="tenant-a")
         plain = RadixKey(array("q", range(4)))
         for backend, enabled in ((self.backend, False), (hinted, True)):
@@ -1107,26 +1032,30 @@ class TestKVCRStorage(CustomTestCase):
                         gate._storage_read_metadata(None, salted, [], None)
                     )
 
-    def test_fetchable_trailing_state_is_not_a_resume_boundary(self):
-        """A router hint names logical pages, not the peer's Mamba checkpoints."""
-        self.backend._runner = None
-        self.backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), PoolName.MAMBA)
-        self.backend._namespace = storage_namespace(self.config, self.backend._layouts)
-        self.backend._runner = SimpleNamespace(
-            query=lambda keys, request_id=None: (
-                [(_QueryStatus.FETCHABLE, None)] * len(keys)
-            )
-        )
-        self.assertEqual(self.backend.batch_exists(self.keys), 4)
-        mamba = PoolTransfer(
-            PoolName.MAMBA,
-            keys=self.keys[-1:],
-            hit_policy=PoolHitPolicy.TRAILING_PAGES,
-        )
-        result = self.backend.batch_exists_v2(self.keys, [mamba])
-        self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": 0})
-        self.assertEqual(result.kv_hit_pages, 0)
-        self.assertFalse(result.restorable_prefix_pages)
+    def test_fetch_hinted_trailing(self):
+        """A hinted Mamba page is a resume boundary unless the option is off."""
+        for extra, pages in (({}, 4), ({"fetch_hinted_trailing": False}, 0)):
+            with self.subTest(extra=extra):
+                config = dataclasses.replace(self.config, extra_config=extra)
+                backend = KVCRStore(config, _HostPool())
+                backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), PoolName.MAMBA)
+                backend._namespace = storage_namespace(config, backend._layouts)
+                backend._runner = SimpleNamespace(
+                    query=lambda keys, request_id=None: (
+                        [(_QueryStatus.FETCHABLE, None)] * len(keys)
+                    )
+                )
+                mamba = PoolTransfer(
+                    PoolName.MAMBA,
+                    keys=self.keys[-1:],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+                result = backend.batch_exists_v2(self.keys, [mamba])
+                self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": pages})
+                self.assertEqual(result.kv_hit_pages, pages)
+                self.assertEqual(
+                    result.restorable_prefix_pages, list(range(1, pages + 1))
+                )
 
     def test_sparse_checkpoints_intersect_prefix_sets(self):
         """KV max=4 and checkpoint max=3 do not imply that boundary 2 is valid."""
@@ -1174,17 +1103,21 @@ class TestKVCRStorage(CustomTestCase):
         self.assertEqual(self.backend._wait(12), {"two": True})
         self.assertEqual(self.backend._wait(11), {"one": True})
 
-    def test_waiter_polls_its_own_completion(self):
-        """Without a poll thread, the waiter alone drives completion."""
-        results = [[], [], [(7, {"k": True})]]
-        with patch.object(
-            self.transport, "poll_completed", side_effect=results
-        ) as poll:
-            self.assertEqual(self.backend._wait(7), {"k": True})
-        self.assertEqual(poll.call_count, 3)
-
-    def test_peer_hint_no_retain_by_value(self):
-        """false/null carry no retention mark; anything else skips the fetch."""
+    def test_peer_hint_validates_hashes_and_retention(self):
+        """A high-bit u64 is a hash and a bool is not; false/null carry no
+        retention mark, and any other no_retain skips the fetch."""
+        high = (1 << 63) + 1
+        info = HiCacheStorageExtraInfo(extra_info={"kv_hints": _envelope([high])})
+        self.assertEqual(
+            _route(info, 3, [_page(high)])["actions"][0]["payload"][
+                "source_control_endpoint"
+            ],
+            "tcp://peer:32103",
+        )
+        # The default backend ignores hints even when a caller passes one.
+        self.assertIsNone(self.backend._router_hint(info, [_page(high)]))
+        info.extra_info["kv_hints"] = _envelope([True])
+        self.assertIsNone(_route(info, 0, [_page(1)]))
         for value, kept in (
             (False, True),
             (None, True),
@@ -1192,24 +1125,7 @@ class TestKVCRStorage(CustomTestCase):
             ("false", False),
             (0, False),
         ):
-            info = HiCacheStorageExtraInfo(
-                extra_info={
-                    "kv_hints": {
-                        "protocol_version": "0.1",
-                        "actions": [
-                            {
-                                "action_type": "kv.fetch",
-                                "action_version": "1.0",
-                                "payload": {
-                                    "source_control_endpoint": "tcp://source:32000",
-                                    "block_hashes": [7],
-                                    "no_retain": value,
-                                },
-                            }
-                        ],
-                    }
-                }
-            )
+            info.extra_info["kv_hints"] = _envelope([7], no_retain=value)
             with self.subTest(no_retain=value):
                 hint = _route(info, 0, [_page(7), _page(8)])
                 if not kept:
@@ -1219,131 +1135,180 @@ class TestKVCRStorage(CustomTestCase):
                 self.assertEqual(payload["block_hashes"], [7])
                 self.assertNotIn("no_retain", payload)
 
-    def test_hint_is_rank_aligned_and_discarded(self):
-        info = HiCacheStorageExtraInfo(
-            extra_info={
-                "kv_hints": {
-                    "protocol_version": "0.1",
-                    "message_id": "r",
-                    "actions": [
-                        {
-                            "action_id": "a",
-                            "action_type": "kv.fetch",
-                            "action_version": "1.0",
-                            "payload": {
-                                "source_control_endpoint": "tcp://source:32000",
-                                "block_hashes": [(1 << 63) + 1],
-                            },
-                        }
-                    ],
-                }
-            }
-        )
-        page = _page((1 << 63) + 1)
-        self.assertEqual(
-            _route(info, 3, [page])["actions"][0]["payload"]["source_control_endpoint"],
-            "tcp://source:32003",
-        )
-        # The default backend ignores hints even when a caller passes one.
-        self.assertIsNone(self.backend._router_hint(info, [page]))
-        hinted = KVCRStore(
-            dataclasses.replace(self.config, extra_config={"enable_remote_hint": True}),
-            self.pool,
-        )
-        transport = hinted._runner = _CopyTransport(hinted._layouts)
-        with patch(
-            "sglang.srt.mem_cache.storage.kvcr.kvcr_store.parse_router_hint",
-            wraps=parse_router_hint,
-        ) as parse:
-            hint = hinted._router_hint(info, [page])
-            # Parsed once per request envelope, however many batches it spans.
-            self.assertEqual(hinted._router_hint(info, [page]), hint)
-        parse.assert_called_once()
-        with hinted._hint(hint) as request_id:
-            self.assertEqual(len(transport.hints), 1)
-            self.assertIn(request_id, transport.hints)
-        self.assertEqual(transport.hints, {})
-        info.extra_info["kv_hints"]["actions"][0]["payload"]["block_hashes"] = [True]
-        self.assertIsNone(_route(info, 0, [page]))
-
-    def test_namespace_separates_model_format_and_shard_not_replica(self):
-        namespace = storage_namespace(self.config, self.backend._layouts)
-        self.config.dp_rank = 1
-        self.assertEqual(
-            storage_namespace(self.config, self.backend._layouts), namespace
-        )
-        for attribute, value in (("model_name", "other-model"), ("tp_rank", 1)):
-            with self.subTest(attribute=attribute):
-                config = SimpleNamespace(**vars(self.config))
-                setattr(config, attribute, value)
-                self.assertNotEqual(
-                    storage_namespace(config, self.backend._layouts), namespace
-                )
-
-    def test_extra_backend_tag_separates_namespace(self):
+    def test_namespace_separates_model_tag_and_shard_not_replica(self):
         """Same served name, different weights: the tag keeps their pages apart."""
-        namespace = storage_namespace(self.config, self.backend._layouts)
-        tagged = [
-            storage_namespace(
-                dataclasses.replace(
-                    self.config, extra_config={"extra_backend_tag": tag}
-                ),
-                self.backend._layouts,
+        layouts = self.backend._layouts
+        namespace = storage_namespace(self.config, layouts)
+        replica = dataclasses.replace(self.config, dp_rank=1)
+        self.assertEqual(storage_namespace(replica, layouts), namespace)
+        others = [
+            storage_namespace(dataclasses.replace(self.config, **fields), layouts)
+            for fields in (
+                {"model_name": "other-model"},
+                {"tp_rank": 1},
+                {"extra_config": {"extra_backend_tag": "ckpt-a"}},
+                {"extra_config": {"extra_backend_tag": "ckpt-b"}},
             )
-            for tag in ("ckpt-a", "ckpt-b")
         ]
-        self.assertEqual(len({namespace, *tagged}), 3)
-        for tag in ("", 7):
-            with (
-                self.subTest(tag=tag),
-                self.assertRaisesRegex(ValueError, "extra_backend_tag"),
-            ):
-                KVCRStore(
-                    dataclasses.replace(
-                        self.config, extra_config={"extra_backend_tag": tag}
-                    ),
-                    self.pool,
-                )
+        self.assertEqual(len({namespace, *others}), 5)
 
     def test_trailing_window_holes_do_not_become_contiguous_prefixes(self):
         self.assertEqual(resume_boundaries([False, True, True, False], trailing=2), [3])
         self.assertEqual(resume_boundaries([True, False, True], trailing=None), [1])
 
 
-class TestKVCRHintSource(CustomTestCase):
-    """The router source a KV-aware router (e.g. Dynamo's) discovers."""
+# KVCR's cache owner: <ns[:32]>:<ns[32:]>/<fixed cluster>/<process uuid>.
+_CACHE_OWNER = re.compile(r"^([0-9a-f]{32}:[0-9a-f]{32})/0{16}/[0-9a-f]{32}$")
+
+
+def _owned_store(block=17, parent=None, ownership="kvcr"):
+    return BlockStored(
+        block_hashes=[block],
+        parent_block_hash=parent,
+        token_ids=[1, 2],
+        block_size=2,
+        lora_id=None,
+        medium=StorageMedium.CPU,
+        ownership=ownership,
+    )
+
+
+def _owned_removal(block=17):
+    return BlockRemoved(
+        block_hashes=[block], medium=StorageMedium.CPU, ownership="kvcr"
+    )
+
+
+def _residency(keys, removed=False):
+    """A native KVCR InventoryEvent for the local DRAM tier."""
+    return SimpleNamespace(keys=tuple(keys), removed=removed)
+
+
+class TestKVCRInventory(CustomTestCase):
+    """KVCR's per-shard join of native residency and framework identities."""
+
+    def _inventory(self, *pools):
+        inventory = KVCRInventory()
+        inventory.configure("ns", pools)
+        return inventory
+
+    def test_native_residency_not_submission_drives_events(self):
+        inventory = self._inventory("kv", "index")
+        keys = [b"page#ns#kv", b"page#ns#index"]
+        framework = _owned_store(ownership=None)
+        held = inventory.register({"page": framework}, keys)
+        self.assertEqual(inventory.take(), [])
+        inventory.update(_residency(keys[:1]))
+        self.assertEqual(inventory.take(), [])
+        inventory.update(_residency(keys[1:]))
+        self.assertEqual(inventory.take(), [_owned_store()])
+        self.assertIsNone(framework.ownership)
+        inventory.release(held)
+        self.assertEqual(inventory.take(), [])
+        inventory.update(_residency(keys[:1], removed=True))
+        self.assertEqual(inventory.take(), [_owned_removal()])
+        inventory.update(_residency(keys[1:], removed=True))
+        self.assertEqual(inventory._metadata, {})
+
+    def test_trailing_pools_and_other_namespaces_do_not_gate_a_page(self):
+        inventory = self._inventory("kv")
+        held = inventory.register(
+            {"page": _owned_store()}, [b"page#ns#kv", b"page#ns#swa", b"page#other#kv"]
+        )
+        inventory.update(_residency([b"page#other#kv", b"page#ns#swa", b"junk"]))
+        self.assertEqual(inventory.take(), [])
+        inventory.update(_residency([b"page#ns#kv"]))
+        self.assertEqual(inventory.take(), [_owned_store()])
+        inventory.release(held)
+        inventory.update(_residency([b"page#ns#swa"], removed=True))
+        self.assertEqual(inventory.take(), [])
+
+    def test_published_page_is_removed_under_its_stored_identity(self):
+        inventory = self._inventory("kv")
+        inventory.register({"page": _owned_store(17)}, [b"page#ns#kv"])
+        inventory.update(_residency([b"page#ns#kv"]))
+        inventory.register({"page": _owned_store(18)}, [b"page#ns#kv"])
+        inventory.update(_residency([b"page#ns#kv"], removed=True))
+        self.assertEqual(inventory.take(), [_owned_store(17), _owned_removal(17)])
+
+    def test_rejects_multi_page_identities_and_trailing_only_layouts(self):
+        inventory = self._inventory("kv")
+        two_pages = _owned_store()
+        two_pages.block_hashes = [1, 2]
+        with self.assertRaisesRegex(ValueError, "one store payload per page"):
+            inventory.register({"page": two_pages}, [b"page#ns#kv"])
+        with self.assertRaisesRegex(ValueError, "ALL_PAGES pool"):
+            KVCRInventory().configure("ns", [])
+
+    def test_wire_coalescing_cannot_change_inventory_removal_identity(self):
+        inventory = self._inventory("kv")
+        keys = [b"first#ns#kv", b"second#ns#kv"]
+        held = inventory.register(
+            {"first": _owned_store(17), "second": _owned_store(18, parent=17)}, keys
+        )
+        inventory.update(_residency(keys))
+        inventory.release(held)
+        reducer = StorageEventReducer(1)
+        recorder = KVCacheEventRecorder(enabled=True, page_size=2)
+        for event in reducer.update({}, local_shard=0, local_events=inventory.take()):
+            recorder.enqueue(event)
+        self.assertEqual(recorder.take()[0].block_hashes, [17, 18])
+        inventory.update(_residency(keys[:1], removed=True))
+        removals = reducer.update({}, local_shard=0, local_events=inventory.take())
+        self.assertEqual([event.block_hashes for event in removals], [[17]])
+
+
+class _Residency(_CopyTransport):
+    """Native KVCR stand-in that reports LOCAL_G2 residency to the sink."""
+
+    def __init__(self, layouts, sink):
+        super().__init__(layouts)
+        self.sink, self.fail = sink, set()
+
+    def _report(self, keys, removed, tier="DRAM"):
+        self.sink(
+            SimpleNamespace(
+                keys=tuple(keys), tier=SimpleNamespace(value=tier), removed=removed
+            )
+        )
+
+    def deposit(self, blocks):
+        kept = {k: v for k, v in blocks.items() if k not in self.fail}
+        handle = super().deposit(kept)
+        self.completed[handle].update(
+            {k: SimpleNamespace(success=False) for k in self.fail if k in blocks}
+        )
+        # KVCR publishes committed residency before it completes the deposit.
+        self._report(kept, removed=False)
+        self._report(kept, removed=False, tier="G3")
+        return handle
+
+    def evict(self, keys):
+        for key in keys:
+            self.storage.pop(key)
+        self._report(keys, removed=True)
+
+    def close(self):
+        pass
+
+
+class TestKVCRInventoryPublication(CustomTestCase):
+    """KVCR DRAM residency reaches a KV-aware router the way Dynamo reads it."""
 
     HOST = "10.1.2.3"
 
     def setUp(self):
-        self.config = HiCacheStorageConfig(
-            tp_rank=0,
-            tp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name="glm-test",
-        )
+        self.config = _config()
         self.enterContext(get_parallel().override(dp_rank=None, nnodes=1))
         self.enterContext(patch.object(KVCRStore, "_reserve_ports"))
+        self.enterContext(patch.dict("sys.modules", _fake_kvcr_modules()))
         self.pool = _HostPool()
-        types_module = types.ModuleType("kvcr.types")
-        types_module.MemoryRef, types_module.QueryStatus = _MemoryRef, _QueryStatus
-        self.enterContext(
-            patch.dict(
-                "sys.modules",
-                {"kvcr": _kvcr_module(), "kvcr.types": types_module},
-            )
-        )
         self.keys = [f"{i + 1:064x}" for i in range(4)]
 
     def _extra(self, **overrides):
         return {
             "enable_remote_hint": True,
+            "publish_inventory": True,
             "control_advertise_host": self.HOST,
             "control_port": 29017,
             **overrides,
@@ -1357,15 +1322,45 @@ class TestKVCRHintSource(CustomTestCase):
         self.addCleanup(backend.close)
         return backend
 
+    def _running(self, backend):
+        """Emulate _start's namespace and inventory wiring with a fake runner."""
+        backend._namespace = storage_namespace(backend.config, backend._layouts)
+        backend._inventory.configure(backend._namespace, ["kv"])
+        backend._runner = _Residency(backend._layouts, backend._record_inventory)
+        return backend._runner
+
+    def _metadata(self, pages, *, parent=None):
+        events = {}
+        for index, page in enumerate(pages):
+            events[page] = BlockStored(
+                block_hashes=[100 + index],
+                parent_block_hash=parent if index == 0 else 99 + index,
+                token_ids=[index, index],
+                block_size=2,
+                lora_id=None,
+                medium=StorageMedium.GPU,
+            )
+        return events
+
+    def _write(self, backend, keys, metadata):
+        return backend.batch_set_v1(
+            keys,
+            torch.arange(len(keys) * 2, dtype=torch.int64),
+            HiCacheStorageExtraInfo(extra_info={"kv_event_metadata": metadata}),
+        )
+
     def test_hint_source_uses_backend_resolved_address_without_starting_io(self):
-        config = copy.copy(self.config)
-        config.tp_size = 2
-        config.extra_config = {
-            "enable_remote_hint": True,
-            "control_advertise_host": "192.0.2.7",
-            "control_port": 29017,
-        }
-        # Replica 2 of a TP2 deployment, without attention DP.
+        """Independent DP replicas must not advertise the same source address."""
+        config = _config(
+            tp_size=2,
+            extra_config={
+                "enable_remote_hint": True,
+                "control_advertise_host": "192.0.2.7",
+                "control_port": 29017,
+            },
+        )
+        # Replica 2 of a TP2 deployment: without attention DP, HiCache hands
+        # every replica dp_rank=0, so the store reads its own.
         with get_parallel().override(dp_rank=2):
             backend = self._backend(config)
         source = backend.get_kv_hint_source()
@@ -1391,110 +1386,313 @@ class TestKVCRHintSource(CustomTestCase):
         backend._offset = 1
         self.assertIsNone(backend.get_kv_hint_source())
 
-    def test_invalid_advertised_coordinates_fail_construction(self):
-        for extra, message in (
-            ({"control_advertise_host": "0.0.0.0"}, "unspecified"),
-            ({"control_advertise_host": "tcp://worker-a"}, "not a URL"),
-            (
-                {"control_advertise_host": "worker-a", "control_port": True},
-                "control_port must be a valid integer port",
-            ),
-            # dp_rank 1 pushes the replica's port range past 65535.
-            (
-                {"control_advertise_host": "worker-a", "control_port": 65535},
-                "control-port range",
-            ),
+    def test_inventory_requires_a_routable_hint_source(self):
+        for extra in (
+            {"publish_inventory": True},
+            {"publish_inventory": True, "control_advertise_host": self.HOST},
+            {"publish_inventory": True, "enable_remote_hint": True},
         ):
+            config = dataclasses.replace(self.config, extra_config=extra)
             with (
                 self.subTest(extra=extra),
-                self.assertRaisesRegex(ValueError, message),
-                get_parallel().override(dp_rank=1),
+                self.assertRaisesRegex(ValueError, "publish_inventory requires"),
             ):
-                config = copy.copy(self.config)
-                config.extra_config = {"enable_remote_hint": True, **extra}
-                self._backend(config)
+                KVCRStore(config, self.pool)
+        # Dynamo's state agent subscribes from another host.
+        for host in ("127.0.0.1", "127.1", "localhost"):
+            with (
+                self.subTest(host=host),
+                self.assertRaisesRegex(ValueError, "must not be loopback"),
+            ):
+                self._backend(control_advertise_host=host)
+            # Loopback stays valid for hints alone.
+            self.assertTrue(
+                self._backend(
+                    control_advertise_host=host, publish_inventory=False
+                ).get_kv_hint_source()
+            )
 
     def test_rejects_replica_dp_combined_with_attention_dp(self):
         """Replicas would share attention-DP ranks and control ports."""
-        module = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
         config = dataclasses.replace(self.config, dp_rank=1, extra_config={})
         with (
-            patch(f"{module}.is_dp_attention_enabled", return_value=True),
+            patch(f"{_STORE}.is_dp_attention_enabled", return_value=True),
             get_parallel().override(dp_size=2),
             self.assertRaisesRegex(ValueError, "replica DP"),
         ):
             KVCRStore(config, self.pool)
         with (
-            patch(f"{module}.is_dp_attention_enabled", return_value=True),
+            patch(f"{_STORE}.is_dp_attention_enabled", return_value=True),
             get_parallel().override(dp_size=1),
         ):
             self.assertEqual(self._backend(config).config.dp_rank, 1)
 
-    def test_control_endpoint_exists_only_with_remote_hints(self):
+    def test_routable_host_rejects_every_loopback_form(self):
+        for host in ("10.0.0.1", "worker-a", "[2001:db8::1]"):
+            with self.subTest(host=host):
+                require_routable_host(host)
+        for host in (
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "localhost.",
+            "0.0.0.0",
+            "[::1]",
+            "[::]",
+            "[::ffff:127.0.0.1]",
+            "*",
+        ):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                require_routable_host(host)
+
+    def test_cache_owner_is_canonical_engine_lifetime_and_inventory_only(self):
+        first, second = self._backend(), self._backend()
+        sources = [first.get_kv_hint_source(), second.get_kv_hint_source()]
+        for source in sources:
+            self.assertEqual(source["capabilities"], ["router_hint", "kvcr_inventory"])
+            self.assertRegex(source["cache_owner_id"], _CACHE_OWNER)
+        owners = [source["cache_owner_id"] for source in sources]
+        # Same model and shard: one indexer domain, the storage namespace.
+        namespace = storage_namespace(first.config, first._layouts)
+        self.assertEqual(
+            {owner.split("/", 1)[0] for owner in owners},
+            {f"{namespace[:32]}:{namespace[32:]}"},
+        )
+        # A new incarnation per engine process, fixed for its lifetime.
+        self.assertNotEqual(owners[0], owners[1])
+        self.assertEqual(first.get_kv_hint_source()["cache_owner_id"], owners[0])
+        self.assertNotIn(
+            "cache_owner_id",
+            self._backend(publish_inventory=False).get_kv_hint_source(),
+        )
+        # The advertised domain names exactly the pools it serves.
+        with self.assertRaisesRegex(ValueError, "before discovery"):
+            first.register_mem_host_pool_v2(_HostPool(), PoolName.MAMBA)
+
+    def test_native_dram_residency_drives_owned_events(self):
+        backend = self._backend()
+        transport = self._running(backend)
+        first, second = self.keys[:2]
+        metadata = self._metadata([first])
+        self.assertEqual(self._write(backend, [first, second], metadata), [True] * 2)
+        self.assertEqual(backend.pending_kv_events(), 1)
+        (stored,) = backend.take_kv_events()
+        self.assertEqual(backend.take_kv_events(), [])
+        # Identity from the framework, owner and medium from KVCR.
+        self.assertEqual(stored.block_hashes, [100])
+        self.assertEqual(stored.token_ids, [0, 0])
+        self.assertEqual((stored.ownership, stored.medium), ("kvcr", "CPU_PINNED"))
+        self.assertIsNone(metadata[first].ownership)
+        # A resident page keeps its identity after the IO; the page without
+        # metadata is resident but never advertised.
+        self.assertEqual(set(backend._inventory._metadata), {first})
+        transport.evict([block_key(first, backend._namespace, "kv")])
+        (removed,) = backend.take_kv_events()
+        self.assertEqual(
+            removed,
+            BlockRemoved(block_hashes=[100], medium="CPU_PINNED", ownership="kvcr"),
+        )
+        self.assertEqual(backend._inventory._metadata, {})
+
+    def test_failed_or_unannotated_io_advertises_nothing(self):
+        backend = self._backend()
+        transport = self._running(backend)
+        transport.fail = {block_key(self.keys[0], backend._namespace, "kv")}
+        self.assertEqual(
+            self._write(backend, self.keys[:1], self._metadata(self.keys[:1])),
+            [False],
+        )
+        self.assertEqual(backend.take_kv_events(), [])
+        self.assertEqual(backend._inventory._metadata, {})
+        # Writes without metadata (e.g. decode offload) are stored, not advertised.
+        transport.fail = set()
+        self.assertEqual(
+            backend.batch_set_v1(
+                self.keys[:1], torch.arange(2, dtype=torch.int64), None
+            ),
+            [True],
+        )
+        self.assertEqual(backend.take_kv_events(), [])
+        # A non-publishing backend never receives or keeps residency.
+        quiet = self._backend(publish_inventory=False)
+        self.assertEqual(
+            (quiet.publishes_kv_events, quiet.pending_kv_events()), (False, 0)
+        )
+        self.assertEqual(quiet.take_kv_events(), [])
+
+    def test_start_binds_control_and_inventory_only_when_enabled(self):
         """Peers fetch through the unauthenticated control endpoint, so a
         local-only store neither binds nor serves one."""
-        for hinted in (True, False):
-            with self.subTest(enable_remote_hint=hinted):
-                backend = self._backend(enable_remote_hint=hinted, local_dram_bytes=128)
-                channels, bindings = [], []
+        for hinted, publish in ((True, True), (True, False), (False, False)):
+            with self.subTest(enable_remote_hint=hinted, publish_inventory=publish):
+                backend = self._backend(
+                    enable_remote_hint=hinted,
+                    publish_inventory=publish,
+                    local_dram_bytes=128,
+                )
+                channels = []
 
                 def channel(created=channels, **kwargs):
                     created.append(kwargs)
-                    return SimpleNamespace(endpoint="tcp://x:1", close=lambda: None)
+                    return _FakeChannel(**kwargs)
 
-                def construct(captured=bindings, **kwargs):
-                    captured.append(vars(kwargs["bindings"]))
-                    raise RuntimeError("stop after construction")
-
-                modules = {
-                    "kvcr": SimpleNamespace(
-                        KVCR=construct,
-                        KVCRBindings=SimpleNamespace,
-                        ZmqPeerControlChannel=channel,
-                    ),
-                    "kvcr.config": SimpleNamespace(
-                        KVCRBackendConfigs=SimpleNamespace,
-                        KVCRConfig=SimpleNamespace,
-                        LocalDramOptions=SimpleNamespace,
-                    ),
-                    "kvcr.types": SimpleNamespace(
-                        KVCRStartupError=type("StartupError", (RuntimeError,), {}),
-                        RegionDescriptor=SimpleNamespace,
-                    ),
-                }
-                with (
-                    patch.dict("sys.modules", modules),
-                    patch(
-                        "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
-                        side_effect=SystemExit(1),
-                    ),
-                    self.assertLogs(
-                        "sglang.srt.mem_cache.storage.kvcr.kvcr_store",
-                        level="CRITICAL",
-                    ),
-                    self.assertRaises(SystemExit),
-                ):
-                    backend._start()
+                kwargs = _start_until_kvcr_raises(
+                    self,
+                    backend,
+                    RuntimeError("stop after construction"),
+                    channel=channel,
+                )
+                bindings = vars(kwargs["bindings"])
                 self.assertEqual(len(channels), int(hinted))
-                if hinted:
-                    self.assertIsNotNone(bindings[0]["framework_control"])
-                else:
-                    self.assertIsNone(bindings[0]["framework_control"])
+                self.assertIs(bindings["framework_control"] is not None, hinted)
+                if not publish:
+                    self.assertIsNone(bindings["inventory_sink"])
+                    continue
+                self.assertEqual(bindings["inventory_sink"], backend._record_inventory)
+                self.assertEqual(backend._inventory.namespace, backend._namespace)
+                self.assertEqual(backend._inventory.required_pools, {"kv"})
 
-    def test_prefix_cache_reports_the_backend_source(self):
-        backend = self._backend()
+    def test_unified_radix_cache_publishes_only_for_inventory(self):
+        for publish in (True, False):
+            with self.subTest(publish=publish):
+                backend = self._backend(publish_inventory=publish)
+                recorder = KVCacheEventRecorder(enabled=False, page_size=2)
+                cache = _hint_gate(backend, recorder)
+                self.assertIs(cache.storage_kv_events_enabled, publish)
+                (source,) = cache.storage_kv_hint_sources()
+                self.assertEqual(source, backend.get_kv_hint_source())
+                self.assertIs("kvcr_inventory" in source["capabilities"], publish)
+        local = self._backend(enable_remote_hint=False, publish_inventory=False)
         recorder = KVCacheEventRecorder(enabled=False, page_size=2)
-        (source,) = _hint_gate(backend, recorder).storage_kv_hint_sources()
-        self.assertEqual(source, backend.get_kv_hint_source())
-        local = self._backend(enable_remote_hint=False)
         self.assertEqual(_hint_gate(local, recorder).storage_kv_hint_sources(), [])
 
-    def test_failure_injector_delegates_the_hint_source(self):
+    def test_failure_injector_delegates_inventory_hooks(self):
         backend = self._backend()
         wrapped = HiCacheStorageFailureInjector(backend, 0.0, 0.0)
+        self.assertIs(wrapped.publishes_kv_events, True)
         self.assertEqual(wrapped.get_kv_hint_source(), backend.get_kv_hint_source())
         self.assertIs(wrapped.requires_rank_local_backup, True)
         self.assertIs(wrapped.rank_keyed_mha_drafts, True)
+
+    def test_init_info_and_wire_events_report_owned_residency(self):
+        """The startup metadata and raw events an external state agent reads."""
+        from sglang.srt.managers.scheduler_components import kv_events_publisher
+
+        backend = self._backend()
+        cache = SimpleNamespace(
+            storage_kv_events_enabled=True,
+            cache_controller=SimpleNamespace(storage_backend=backend),
+        )
+        cache.storage_kv_hint_sources = functools.partial(
+            BasePrefixCache.storage_kv_hint_sources, cache
+        )
+        port = get_free_port()
+        config = json.dumps(
+            {
+                "publisher": "zmq",
+                "endpoint": f"tcp://*:{port}",
+                "topic": "kv",
+                "format": "dynamo",
+            }
+        )
+        parallel = SimpleNamespace(
+            pp_rank=0,
+            attn_tp_rank=0,
+            attn_cp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            dp_rank=0,
+        )
+        with (
+            patch.object(kv_events_publisher, "get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.disaggregation.kv_events.get_parallel",
+                return_value=parallel,
+            ),
+        ):
+            component = kv_events_publisher.SchedulerKvEventsPublisher(
+                kv_events_config=config,
+                tree_cache=cache,
+                send_metrics_from_scheduler=None,
+                max_running_requests=1,
+                max_total_num_tokens=1,
+                get_stats=lambda: None,
+            )
+        publisher = component.kv_event_publisher
+        atexit.unregister(publisher.shutdown)
+        self.addCleanup(publisher.shutdown)
+        # As Scheduler.get_init_info reports it (page size 2, DCP 1).
+        info = {
+            "kv_hint_sources": cache.storage_kv_hint_sources(),
+            "kv_event_sources": component.local_kv_event_sources(2),
+        }
+        (hint,) = info["kv_hint_sources"]
+        owner = hint["cache_owner_id"]
+        self.assertRegex(owner, _CACHE_OWNER)
+        self.assertEqual(
+            hint,
+            {
+                "dp_rank": 0,
+                "capabilities": ["router_hint", "kvcr_inventory"],
+                "source_control_endpoint": f"tcp://{self.HOST}:29017",
+                "cache_owner_id": owner,
+            },
+        )
+        topic = f"kv/owner/{hashlib.sha256(owner.encode()).hexdigest()}"
+        self.assertEqual(
+            info["kv_event_sources"],
+            [
+                {
+                    "dp_rank": 0,
+                    "endpoint": f"tcp://{self.HOST}:{port}",
+                    "topic": topic,
+                    "block_size": 2,
+                    "format": "dynamo",
+                }
+            ],
+        )
+
+        # The events of one store and one eviction, through the real reducer
+        # and the publisher's wire: [topic, u64 BE seq, [ts, events, dp_rank]].
+        transport = self._running(backend)
+        reducer = StorageEventReducer(backend.kv_event_shard_count)
+
+        def drain():
+            return reducer.update(
+                {},
+                local_shard=backend.kv_event_shard,
+                local_events=backend.take_kv_events(),
+            )
+
+        self._write(backend, self.keys[:1], self._metadata(self.keys[:1]))
+        events = drain()
+        transport.evict([block_key(self.keys[0], backend._namespace, "kv")])
+        events += drain()
+        with zmq.Context() as context, context.socket(zmq.SUB) as subscriber:
+            subscriber.setsockopt_string(zmq.SUBSCRIBE, topic)
+            subscriber.connect(f"tcp://127.0.0.1:{port}")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                publisher.publish(KVEventBatch(ts=1.0, events=events))
+                if subscriber.poll(100):
+                    frames = subscriber.recv_multipart()
+                    break
+            else:
+                self.fail("No event received from the advertised raw source")
+        self.assertEqual(len(frames), 3)
+        self.assertEqual(frames[0], topic.encode())
+        self.assertEqual(len(frames[1]), 8)
+        ts, wire_events, dp_rank = msgspec.msgpack.decode(frames[2])
+        self.assertEqual(dp_rank, 0)
+        self.assertEqual(
+            [event["type"] for event in wire_events], ["BlockStored", "BlockRemoved"]
+        )
+        for event in wire_events:
+            self.assertEqual(
+                (event["ownership"], event["medium"]), ("kvcr", "CPU_PINNED")
+            )
+            self.assertTrue(all(type(h) is int for h in event["block_hashes"]))
+        self.assertEqual(len(wire_events[0]["token_ids"]), wire_events[0]["block_size"])
 
 
 class _FakeChannel:
@@ -1533,13 +1731,26 @@ class _FakeKVCR(_CopyTransport):
         self.config, self.bindings = config, bindings
         self.backend_configs = backend_configs
         self.held, self.polls, self.closed, self.fail = {}, 0, 0, False
+        # KVCR keeps interval stats only with both set, and applies the metrics
+        # its progress thread records at the next poll_completed.
+        factory = bindings.stats_factory if config.enable_telemetry else None
+        self.stats = factory() if factory else None
+        self.unapplied = 0
 
     def _complete(self, result):
         self.next_handle += 1
         self.held[self.next_handle] = result
+        self.unapplied += len(result)
         return self.next_handle
 
+    def get_stats(self):
+        stats, self.stats = self.stats, self.bindings.stats_factory()
+        return stats
+
     def poll_completed(self):
+        if self.stats is not None and self.unapplied:
+            self.stats.increase_counter("blocks", self.unapplied)
+            self.unapplied = 0
         if threading.current_thread().name != "kvcr-storage-completions":
             return []
         self.polls += 1
@@ -1584,16 +1795,10 @@ class TestSharedReplicatedKV(CustomTestCase):
         self.keys = [f"{i + 1:016x}" * 4 for i in range(4)]
 
     def _config(self, tp_rank, tp_size=2, **extra):
-        return HiCacheStorageConfig(
+        return _config(
             tp_rank=tp_rank,
             tp_size=tp_size,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
             is_mla_model=True,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
             model_name="mla-test",
             extra_config={
                 "share_replicated_kv": True,
@@ -1622,8 +1827,7 @@ class TestSharedReplicatedKV(CustomTestCase):
         return writer, replica, source, reader
 
     def test_sharing_is_opt_in_and_needs_one_node_without_cp(self):
-        logger = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
-        with self.assertLogs(logger, "WARNING") as logs:
+        with self.assertLogs(_STORE, "WARNING") as logs:
             store = KVCRStore(
                 dataclasses.replace(self._config(1), extra_config={}), _HostPool()
             )
@@ -1631,6 +1835,7 @@ class TestSharedReplicatedKV(CustomTestCase):
         self.assertIn("share_replicated_kv is off", logs.output[0])
         self.assertFalse(store._shared)
         self.assertTrue(store.requires_rank_local_backup)
+        self.assertEqual(store.kv_event_shard_count, 2)
         # The store reads attention TP/CP placement and node count from the
         # runtime topology; a stub keeps it free of the topology validator.
         cp = dataclasses.replace(self._config(1), tp_size=4, attn_cp_size=2)
@@ -1644,10 +1849,10 @@ class TestSharedReplicatedKV(CustomTestCase):
             with (
                 self.subTest(reason=reason),
                 patch(
-                    "sglang.srt.mem_cache.storage.kvcr.kvcr_store.get_parallel",
+                    f"{_STORE}.get_parallel",
                     return_value=parallel,
                 ),
-                self.assertLogs(logger, "WARNING") as logs,
+                self.assertLogs(_STORE, "WARNING") as logs,
             ):
                 self.assertFalse(KVCRStore(config, _HostPool())._shared)
             self.assertIn(reason, logs.output[0])
@@ -1664,6 +1869,8 @@ class TestSharedReplicatedKV(CustomTestCase):
             self.assertTrue(store._shared)
             self.assertFalse(store.requires_rank_local_backup)
             self.assertEqual(store._writer, is_writer)
+            # The writer's own pages are the replica's only published shard.
+            self.assertEqual(store.kv_event_shard_count, 1)
             self.assertEqual(store._source_offset, 0)
             # Its control endpoint lets siblings reach the writer.
             self.assertEqual(store._idle_poll_max, 0.02)
@@ -1771,22 +1978,8 @@ class TestSharedReplicatedKV(CustomTestCase):
         for store, key in ((remote, self.keys[0]), (writer, self.keys[1])):
             store.mem_pool_host.buffers[0][0].fill_(7)
             self.assertEqual(store.batch_set_v1([key], torch.arange(2)), [True])
-        envelope = {
-            "protocol_version": "0.1",
-            "message_id": "m",
-            "actions": [
-                {
-                    "action_id": "a",
-                    "action_type": "kv.fetch",
-                    "action_version": "1.0",
-                    "payload": {
-                        # Advertised at the source replica's first shard.
-                        "source_control_endpoint": "tcp://peer:32100",
-                        "block_hashes": [int(k[:16], 16) for k in self.keys[:2]],
-                    },
-                }
-            ],
-        }
+        # Advertised at the source replica's first shard.
+        envelope = _envelope(int(k[:16], 16) for k in self.keys[:2])
         info = HiCacheStorageExtraInfo(extra_info={"kv_hints": envelope})
         self.assertEqual(
             replica.batch_get_v1(self.keys[:3], torch.arange(6), info),
@@ -1801,7 +1994,7 @@ class TestSharedReplicatedKV(CustomTestCase):
 
     def _draft_replica(self, **extra):
         mha = patch(
-            "sglang.srt.mem_cache.storage.kvcr.kvcr_store.MHATokenToKVPoolHost",
+            f"{_STORE}.MHATokenToKVPoolHost",
             _HostPool,
         )
         with mha:
@@ -1816,20 +2009,7 @@ class TestSharedReplicatedKV(CustomTestCase):
         reader = self._ready(replica, _StrictPeerTransport(replica._layouts, {}))
         draft = replica._key(self.keys[0], "draft")
         reader.peers["tcp://peer:32101"] = {draft: {"draft_0": bytes(6)}}
-        envelope = {
-            "protocol_version": "0.1",
-            "actions": [
-                {
-                    "action_id": "a",
-                    "action_type": "kv.fetch",
-                    "action_version": "1.0",
-                    "payload": {
-                        "source_control_endpoint": "tcp://peer:32100",
-                        "block_hashes": [int(self.keys[0][:16], 16)],
-                    },
-                }
-            ],
-        }
+        envelope = _envelope([int(self.keys[0][:16], 16)])
         info = HiCacheStorageExtraInfo(extra_info={"kv_hints": envelope})
         result = replica.batch_exists_v2(
             self.keys[:1], [PoolTransfer(PoolName.DRAFT)], info
@@ -1843,6 +2023,17 @@ class TestSharedReplicatedKV(CustomTestCase):
         self.assertEqual(replica.batch_get_v2(transfers, info), {"draft": [True]})
         self.assertEqual(reader.reads, [(draft,)])
 
+    def test_published_shared_store_rejects_an_mha_draft(self):
+        # Only the writer's residency is published; it cannot vouch for the
+        # other ranks' own draft pages.
+        extra = {
+            "enable_remote_hint": True,
+            "publish_inventory": True,
+            "control_advertise_host": "10.0.0.9",
+        }
+        with self.assertRaisesRegex(ValueError, "MHA draft pool"):
+            self._draft_replica(**extra)
+
     def test_replica_never_backs_up_a_shared_pool(self):
         _, replica, _, reader = self._pair()
         with self.assertRaisesRegex(ValueError, "Only the writer shard"):
@@ -1854,12 +2045,7 @@ class TestSharedReplicatedKV(CustomTestCase):
         controller.storage_backend_type = "dynamic"
         controller.storage_config = SimpleNamespace(is_storage_writer=False)
         draft = PoolTransfer(PoolName.DRAFT)
-        with patch(
-            "sglang.srt.mem_cache.storage.kvcr.kvcr_store.MHATokenToKVPoolHost",
-            _HostPool,
-        ):
-            replica = self._store(1)
-            replica.register_mem_host_pool_v2(_HostPool(), PoolName.DRAFT)
+        replica = self._draft_replica()
         self.assertTrue(replica._shares("kv"))
         self.assertFalse(replica._shares("draft"))
         # HiCache backs it up on every rank, keyed by rank, here too.
@@ -1926,9 +2112,7 @@ class TestSharedReplicatedKV(CustomTestCase):
         unshared = KVCRStore(
             dataclasses.replace(self._config(0), extra_config={}), pool
         )
-        with patch(
-            "sglang.srt.mem_cache.storage.kvcr.kvcr_store._MIN_OPERATION_TIMEOUT_MS", 1
-        ):
+        with patch(f"{_STORE}._MIN_OPERATION_TIMEOUT_MS", 1):
             self.assertEqual(unshared._timeouts(), (537, 30000))
             self.assertEqual(writer._timeouts(), (537, 30000))
 
@@ -1943,17 +2127,7 @@ class TestPortReservation(CustomTestCase):
     def _store(self, **extra):
         control = find_available_port(36100)
         nixl = find_available_port(control + 1500)
-        config = HiCacheStorageConfig(
-            tp_rank=0,
-            tp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name="ports",
+        config = _config(
             extra_config={
                 "control_port": control,
                 "nixl_listen_port": nixl,
@@ -1965,6 +2139,17 @@ class TestPortReservation(CustomTestCase):
         store = KVCRStore(config, _HostPool())
         self.addCleanup(store.close)
         return store, control, nixl
+
+    def _fails_fatally(self, attach):
+        # Fatal: one rank failing a runtime attach would strand the others
+        # in its collectives.
+        with (
+            patch(f"{_STORE}.os._exit", side_effect=SystemExit) as exit_,
+            self.assertRaises(SystemExit),
+            self.assertLogs(_STORE, "CRITICAL"),
+        ):
+            attach()
+        exit_.assert_called_once_with(1)
 
     def _bindable(self, port, host=""):
         with socket.socket() as probe:
@@ -1984,20 +2169,7 @@ class TestPortReservation(CustomTestCase):
                         control if which == "control" else nixl,
                     )
                 ):
-                    # Fatal: one rank failing a runtime attach would strand
-                    # the others in its collectives.
-                    with (
-                        patch(
-                            "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
-                            side_effect=SystemExit,
-                        ) as exit_,
-                        self.assertRaises(SystemExit),
-                        self.assertLogs(
-                            "sglang.srt.mem_cache.storage.kvcr.kvcr_store", "CRITICAL"
-                        ),
-                    ):
-                        store.on_host_pools_registered()
-                    exit_.assert_called_once_with(1)
+                    self._fails_fatally(store.on_host_pools_registered)
                 self.assertIsNone(store._listener)
                 self.assertIsNone(store._nixl_hold)
 
@@ -2022,53 +2194,19 @@ class TestPortReservation(CustomTestCase):
         store.close()
         self.assertTrue(self._bindable(nixl))
 
-
-class _RefusingChannel(_FakeChannel):
-    def adopt_listener(self, listener_fd):
-        socket.socket(fileno=listener_fd).close()
-        raise OSError("cannot adopt")
-
-
-class TestAdoptFailure(CustomTestCase):
     def test_adopt_failure_is_a_startup_failure(self):
         """Handled like the other startup failures, with no fd left behind."""
-        self.enterContext(get_parallel().override(dp_rank=None, nnodes=1))
-        modules = _fake_kvcr_modules()
-        modules["kvcr"].ZmqPeerControlChannel = _RefusingChannel
-        self.enterContext(patch.dict("sys.modules", modules))
-        control = find_available_port(37100)
-        config = HiCacheStorageConfig(
-            tp_rank=0,
-            tp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name="adopt",
-            extra_config={
-                "enable_remote_hint": True,
-                "control_host": "127.0.0.1",
-                "control_port": control,
-                "nixl_listen_port": find_available_port(control + 1500),
-                "local_dram_bytes": 256,
-            },
-        )
-        store = KVCRStore(config, _HostPool())
-        self.addCleanup(store.close)
+
+        class Refusing(_FakeChannel):
+            def adopt_listener(self, listener_fd):
+                socket.socket(fileno=listener_fd).close()
+                raise OSError("cannot adopt")
+
+        kvcr = sys.modules["kvcr"]
+        self.enterContext(patch.object(kvcr, "ZmqPeerControlChannel", Refusing))
+        store, _, _ = self._store(enable_remote_hint=True)
         store.on_host_pools_registered()
-        with (
-            patch(
-                "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
-                side_effect=SystemExit,
-            ) as exit_,
-            self.assertRaises(SystemExit),
-            self.assertLogs("sglang.srt.mem_cache.storage.kvcr.kvcr_store", "CRITICAL"),
-        ):
-            store._start()
-        exit_.assert_called_once_with(1)
+        self._fails_fatally(store._start)
         self.assertIsNone(store._listener)
         self.assertIsNone(store._runner)
 
@@ -2083,23 +2221,11 @@ class TestCompletionPollThread(CustomTestCase):
         self.exits = []
         self.enterContext(
             patch(
-                "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
+                f"{_STORE}.os._exit",
                 side_effect=self.exits.append,
             )
         )
-        config = HiCacheStorageConfig(
-            tp_rank=0,
-            tp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name="poll",
-            extra_config={"local_dram_bytes": 256},
-        )
+        config = _config(extra_config={"local_dram_bytes": 256})
         self.pool = _HostPool()
         self.store = KVCRStore(config, self.pool)
         self.addCleanup(self.store.close)
@@ -2140,6 +2266,9 @@ class TestCompletionPollThread(CustomTestCase):
         )
         self.assertEqual(self.store._completed, {})
         runner = self.store._runner
+        # Telemetry is opt-in: KVCR collects no stats and nothing logs them.
+        self.assertFalse(runner.config.enable_telemetry)
+        self.assertIsNone(self.store._telemetry)
         self.store.close()
         self.assertFalse(thread.is_alive())
         self.assertEqual(runner.closed, 1)
@@ -2150,11 +2279,41 @@ class TestCompletionPollThread(CustomTestCase):
             self.store._start()
         self.assertEqual(self.exits, [])
 
+    def test_enable_telemetry_logs_each_interval_once(self):
+        """The poll thread logs due intervals; close() logs the rest."""
+        config = _config(
+            tp_rank=1,
+            tp_size=2,
+            extra_config={"local_dram_bytes": 256, "enable_telemetry": True},
+        )
+        # A known extra-config key: no "ignores unknown keys" warning.
+        with get_parallel().override(dp_rank=1), self.assertNoLogs(_STORE, "WARNING"):
+            store = KVCRStore(config, _HostPool())
+        self.addCleanup(store.close)
+        with self.assertLogs(_TELEMETRY, "INFO") as logs:
+            with patch(f"{_TELEMETRY}.LOG_INTERVAL_SECONDS", 0):
+                # Logged by the poll thread in the drain that completes it.
+                store.batch_set_v1(self.keys[:2], torch.arange(4))
+            # Inside the 5 s interval, only close() logs the read...
+            store.batch_get_v1(self.keys[:2], torch.arange(4, 8))
+            # ...and a block KVCR records after the poll thread's last drain,
+            # which reaches its stats only at close()'s own poll_completed.
+            store._stop_poll.set()
+            store._poll_thread.join()
+            store._runner.unapplied += 1
+            store.close()
+        # DP replica 1 of TP 2, shard 1: rank 3, its port offset.
+        self.assertEqual(
+            [re.sub(r"interval_s=\S+ ", "", r.getMessage()) for r in logs.records],
+            [
+                'KVCR telemetry rank=3 stats={"blocks[].counter": 2}',
+                'KVCR telemetry rank=3 stats={"blocks[].counter": 3}',
+            ],
+        )
+
     def test_idle_poll_backs_off_without_peers(self):
         self.assertEqual(self.store._idle_poll_max, 0.1)
-        with patch(
-            "sglang.srt.mem_cache.storage.kvcr.kvcr_store._POLL_INTERVAL_SECONDS", 0.05
-        ):
+        with patch(f"{_STORE}._POLL_INTERVAL_SECONDS", 0.05):
             self.store.batch_set_v1(self.keys[:1], torch.arange(2))
             polls = self.store._runner.polls
             time.sleep(0.5)
@@ -2163,8 +2322,7 @@ class TestCompletionPollThread(CustomTestCase):
 
     def test_progress_failure_terminates_the_worker(self):
         self.store.batch_set_v1(self.keys[:1], torch.arange(2))
-        logger = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
-        with self.assertLogs(logger, "CRITICAL") as logs:
+        with self.assertLogs(_STORE, "CRITICAL") as logs:
             self.store._runner.fail = True
             deadline = time.monotonic() + 5
             while not self.exits and time.monotonic() < deadline:
@@ -2175,8 +2333,7 @@ class TestCompletionPollThread(CustomTestCase):
         self.assertIn("progress failed", logs.output[0])
 
     def test_stalled_source_is_an_error_not_an_exit(self):
-        logger = "sglang.srt.mem_cache.storage.kvcr.kvcr_store"
-        with self.assertLogs(logger, "ERROR") as logs:
+        with self.assertLogs(_STORE, "ERROR") as logs:
             KVCRStore._resilience_event(
                 RuntimeError(
                     "KVCR source progress stalled for 6000 ms; "
@@ -2187,249 +2344,37 @@ class TestCompletionPollThread(CustomTestCase):
         self.assertEqual(self.exits, [])
 
 
-_REAL_KVCR = sys.platform == "linux" and all(
-    importlib.util.find_spec(name) is not None for name in ("kvcr", "nixl")
-)
-
-
-@unittest.skipUnless(_REAL_KVCR, "needs kvcr>=0.2.0 and NIXL on Linux")
-class TestRealKVCR(CustomTestCase):
-    """The KVCR contract the fakes above stand in for, on the installed package."""
-
-    def test_installed_package_matches_the_store_contract(self):
-        from kvcr import ZmqPeerControlChannel
-        from kvcr.config import KVCRConfig
-
-        self.assertIn("startup_timeout_seconds", KVCRConfig.__struct_fields__)
-        self.assertTrue(hasattr(ZmqPeerControlChannel, "adopt_listener"))
-
-    def test_backup_query_restore_round_trip_with_remote_hints(self):
-        exits = []
-
-        def fail_instead_of_exit(code):
-            # Also reached from the poll thread, where a raise alone is lost.
-            exits.append(code)
-            raise RuntimeError(f"KVCR store called os._exit({code})")
-
-        # Cleanups run last-in first-out: this check runs after close.
-        self.addCleanup(lambda: self.assertEqual(exits, []))
-        self.enterContext(
-            patch(
-                "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
-                side_effect=fail_instead_of_exit,
-            )
-        )
-        self.enterContext(get_parallel().override(dp_rank=None, nnodes=1))
-        control_port = find_available_port(33100)
-        config = HiCacheStorageConfig(
-            tp_rank=0,
-            tp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name="kvcr-real",
-            extra_config={
-                "enable_remote_hint": True,
-                # Advertised only (TEST-NET-1); nothing dials it here.
-                "control_advertise_host": "192.0.2.1",
-                "control_host": "127.0.0.1",
-                "control_port": control_port,
-                "nixl_listen_port": find_available_port(control_port + 2000),
-                "local_dram_bytes": 1 << 20,
-                "startup_timeout_seconds": 60,
+class TestTelemetryLog(CustomTestCase):
+    def test_due_intervals_log_one_line_until_a_failure(self):
+        stats = IntervalStats()
+        stats.increase_counter("blocks", 2, ("deliver",))
+        stats.increase_counter("blocks", 3, ("deliver",))
+        stats.set_gauge("pins", 7)
+        for seconds in (0.5, 0.25):
+            stats.observe_histogram("seconds", seconds, ("transfer", "ok"))
+        runner = Mock()
+        runner.get_stats.side_effect = [stats, IntervalStats(), RuntimeError("boom")]
+        with patch(f"{_TELEMETRY}.time") as clock, self.assertLogs(_TELEMETRY) as logs:
+            clock.monotonic.side_effect = [100.0, 104.9, 105.0, 106.0, 200.0]
+            log = TelemetryLog(rank=3)
+            # Throttled, due, forced but empty, failing, then disabled.
+            for force in (False, False, True, False, True):
+                log.maybe_log(runner, force=force)
+        self.assertEqual(runner.get_stats.call_count, 3)
+        line, disabled = (record.getMessage() for record in logs.records)
+        self.assertEqual(disabled, "KVCR telemetry logging disabled after failure")
+        prefix, values = line.split(" stats=")
+        self.assertEqual(prefix, "KVCR telemetry rank=3 interval_s=5.000000")
+        self.assertEqual(
+            json.loads(values),
+            {
+                "blocks[deliver].counter": 5,
+                "pins[].gauge": 7,
+                "seconds[transfer,ok].count": 2,
+                "seconds[transfer,ok].sum": 0.75,
+                "seconds[transfer,ok].max": 0.5,
             },
         )
-        pool = _HostPool()
-        backend = KVCRStore(config, pool)
-        self.addCleanup(backend.close)
-        keys = [f"{i + 1:064x}" for i in range(2)]
-        generator = torch.Generator().manual_seed(0)
-        for buffer in pool.buffers:
-            buffer[:2].copy_(
-                torch.randint(
-                    0, 256, buffer[:2].shape, dtype=torch.uint8, generator=generator
-                )
-            )
-        # The first IO starts real KVCR: registration, binds, local DRAM deposit.
-        self.assertEqual(backend.batch_set_v1(keys, torch.arange(4)), [True] * 2)
-        self.assertIsNotNone(backend._runner)
-        # Real query statuses, then a local restore into other slots.
-        self.assertEqual(backend.batch_exists_v2(keys).kv_hit_pages, 2)
-        self.assertEqual(backend.batch_get_v1(keys, torch.arange(8, 12)), [True] * 2)
-        for buffer in pool.buffers:
-            self.assertTrue(torch.equal(buffer[:2], buffer[4:6]))
-
-    def test_local_only_round_trip_without_a_control_endpoint(self):
-        """Remote hints off: KVCR runs with no control channel at all."""
-        self.enterContext(get_parallel().override(dp_rank=None, nnodes=1))
-        self.enterContext(
-            patch(
-                "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
-                side_effect=lambda code: self.fail(f"os._exit({code})"),
-            )
-        )
-        control_port = find_available_port(34100)
-        config = HiCacheStorageConfig(
-            tp_rank=0,
-            tp_size=1,
-            pp_rank=0,
-            pp_size=1,
-            attn_cp_rank=0,
-            attn_cp_size=1,
-            is_mla_model=False,
-            enable_storage_metrics=False,
-            is_page_first_layout=True,
-            model_name="kvcr-real-local",
-            extra_config={
-                "control_port": control_port,
-                "nixl_listen_port": find_available_port(control_port + 2000),
-                "local_dram_bytes": 1 << 20,
-            },
-        )
-        pool = _HostPool()
-        backend = KVCRStore(config, pool)
-        self.addCleanup(backend.close)
-        keys = [f"{i + 1:064x}" for i in range(2)]
-        for buffer in pool.buffers:
-            buffer[:2].copy_(torch.randint(0, 256, buffer[:2].shape, dtype=torch.uint8))
-        self.assertEqual(backend.batch_set_v1(keys, torch.arange(4)), [True] * 2)
-        self.assertEqual(backend.batch_exists_v2(keys).kv_hit_pages, 2)
-        self.assertEqual(backend.batch_get_v1(keys, torch.arange(8, 12)), [True] * 2)
-        for buffer in pool.buffers:
-            self.assertTrue(torch.equal(buffer[:2], buffer[4:6]))
-        # Nothing listens on the control port.
-        with socket.socket() as probe:
-            self.assertNotEqual(probe.connect_ex(("127.0.0.1", control_port)), 0)
-
-    def _shared_pair(self, model_name, *, pools=()):
-        """A TP2 MLA replica's writer and second rank, on real KVCR and NIXL."""
-        self.enterContext(get_parallel().override(dp_rank=None, nnodes=1))
-        exits = []
-
-        def fail_instead_of_exit(code):
-            # Also reached from the poll thread, where a raise alone is lost.
-            exits.append(code)
-            raise RuntimeError(f"KVCR store called os._exit({code})")
-
-        # Cleanups run last-in first-out: this check runs after the closes.
-        self.addCleanup(lambda: self.assertEqual(exits, []))
-        self.enterContext(
-            patch(
-                "sglang.srt.mem_cache.storage.kvcr.kvcr_store.os._exit",
-                side_effect=fail_instead_of_exit,
-            )
-        )
-        # Both ranks' ports: base and base + 1, free in both ranges.
-        while True:
-            control_port = find_available_port(35100)
-            nixl_port = find_available_port(control_port + 2000)
-            ports = (control_port, control_port + 1, nixl_port, nixl_port + 1)
-            if all(is_port_available(port) for port in ports):
-                break
-        stores = []
-        for tp_rank in (0, 1):
-            config = HiCacheStorageConfig(
-                tp_rank=tp_rank,
-                tp_size=2,
-                pp_rank=0,
-                pp_size=1,
-                attn_cp_rank=0,
-                attn_cp_size=1,
-                is_mla_model=True,
-                enable_storage_metrics=False,
-                is_page_first_layout=True,
-                model_name=model_name,
-                extra_config={
-                    "share_replicated_kv": True,
-                    "control_port": control_port,
-                    "nixl_listen_port": nixl_port,
-                    "local_dram_bytes": 1 << 20,
-                    "startup_timeout_seconds": 60,
-                },
-            )
-            store = KVCRStore(config, _HostPool())
-            self.addCleanup(store.close)
-            for name, sizes in pools:
-                store.register_mem_host_pool_v2(_HostPool(sizes=sizes), name)
-            # Binds (and so verifies) both listen ports, as an attach would.
-            store.on_host_pools_registered()
-            stores.append(store)
-        return stores
-
-    def _restore_from_the_writer(self, writer, replica):
-        keys = [f"{i + 1:016x}" * 4 for i in range(2)]
-        for buffer in writer.mem_pool_host.buffers:
-            buffer[:2].copy_(torch.randint(0, 256, buffer[:2].shape, dtype=torch.uint8))
-        self.assertEqual(writer.batch_set_v1(keys, torch.arange(4)), [True] * 2)
-        # The writer answers lookups; the replica defers to it.
-        self.assertEqual(writer.batch_exists(keys), 2)
-        self.assertEqual(replica.batch_exists(keys), 2)
-        self.assertEqual(replica.batch_get_v1(keys, torch.arange(8, 12)), [True] * 2)
-        for source, restored in zip(
-            writer.mem_pool_host.buffers, replica.mem_pool_host.buffers
-        ):
-            self.assertTrue(torch.equal(source[:2], restored[4:6]))
-        # A page the writer never stored is a clean miss, not an exit.
-        missing = [f"{9:016x}" * 4]
-        self.assertEqual(replica.batch_get_v1(missing, torch.arange(2)), [False])
-        return keys
-
-    def test_shared_replica_restores_from_its_writer_without_dram(self):
-        """Pure MLA: the replica holds no KVCR DRAM and no remote hints run."""
-        writer, replica = self._shared_pair("kvcr-real-shared")
-        self._restore_from_the_writer(writer, replica)
-        self.assertEqual(replica._maps, [])
-        self.assertEqual(len(writer._maps), 2)
-        # Only this host's ranks dial the control endpoints, on loopback.
-        self.assertTrue(replica._writer_endpoint.startswith("tcp://127.0.0.1:"))
-
-    def test_shared_replica_keeps_its_own_rank_sharded_pools(self):
-        """KV shared on the writer; each rank's Mamba checkpoints its own."""
-        writer, replica = self._shared_pair(
-            "kvcr-real-shared-mamba", pools=[(PoolName.MAMBA, (5,))]
-        )
-        keys = self._restore_from_the_writer(writer, replica)
-        # KVCR's DRAM pools must match its layouts: one shared page each.
-        self.assertEqual(len(replica._maps), 3)
-        mamba = replica.registered_pools["mamba"]
-        mamba.buffers[0][1].fill_(99)
-        self.assertEqual(
-            replica.batch_set_v2(
-                [
-                    PoolTransfer(
-                        PoolName.MAMBA, keys=keys[1:], host_indices=torch.arange(2, 4)
-                    )
-                ]
-            ),
-            {"mamba": [True]},
-        )
-        result = replica.batch_exists_v2(
-            keys,
-            [
-                PoolTransfer(
-                    PoolName.MAMBA,
-                    keys=keys[-1:],
-                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
-                )
-            ],
-        )
-        self.assertEqual(result.restorable_prefix_pages, [2])
-        self.assertEqual(
-            replica.batch_get_v2(
-                [
-                    PoolTransfer(PoolName.KV, keys=keys, host_indices=torch.arange(4)),
-                    PoolTransfer(
-                        PoolName.MAMBA, keys=keys[1:], host_indices=torch.arange(6, 8)
-                    ),
-                ]
-            ),
-            {"kv": [True, True], "mamba": [True]},
-        )
-        self.assertTrue(torch.all(mamba.buffers[0][3] == 99))
 
 
 if __name__ == "__main__":

@@ -23,10 +23,18 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
     USE_AITER_GFX95,
+    USE_AITER_GFX942,
     USE_AITER_GFX1250,
 )
 
 logger = logging.getLogger(__name__)
+
+if USE_AITER_GFX1250:
+    # The BSHD entry point aiter.flash_attn_func itself dispatches to on gfx1250,
+    # called directly for its out= parameter, which flash_attn_func does not
+    # forward. Imported behind the arch gate so no other GPU pays for a FlyDSL
+    # module it never calls, or fails here on an aiter that predates it.
+    from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_batch_fwd
 
 _use_fp8_attn = os.environ.get("SGLANG_DIFFUSION_AITER_FP8_ATTN", "0") == "1"
 _fp8_dtype = torch.float8_e4m3fn
@@ -597,6 +605,40 @@ class AITerImpl(AttentionImpl):
         return self._forward_bf16(query, key, value)
 
     @torch.compiler.disable
+    def forward_into(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_metadata: AttentionMetadata = None,
+    ) -> bool:
+        # The FlyDSL BSHD kernel writes its epilogue through any token stride.
+        # Same arguments as _forward_bf16, which reaches it through
+        # aiter.flash_attn_func, so the result is unchanged.
+        if not USE_AITER_GFX1250 or _use_fp8_attn:
+            return False
+        if query.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if out is None:
+            return True
+        if out.dtype != query.dtype:
+            return False
+        return (
+            flydsl_flash_attn_batch_fwd(
+                query,
+                key,
+                value,
+                causal=self.causal,
+                dropout_p=self.dropout_p,
+                return_lse=False,
+                return_attn_probs=False,
+                out=out,
+            )
+            is not None
+        )
+
+    @torch.compiler.disable
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -608,9 +650,9 @@ class AITerImpl(AttentionImpl):
         cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         used = None
-        # gfx950 only: the batch kernels and the key split were measured there;
-        # other architectures keep the varlen kernel
-        if USE_AITER_GFX95 and cu_seqlens_host is not None:
+        # gfx942 and gfx950 only: the batch kernels and the key split were
+        # measured there; other architectures keep the varlen kernel
+        if (USE_AITER_GFX942 or USE_AITER_GFX95) and cu_seqlens_host is not None:
             if tuple(cu_seqlens_host) == (0, query.shape[0]):
                 used = query.shape[0]
             elif self.packed_trailing_padding:

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 from typing import Any, Collection, Dict, List, Optional
 
@@ -128,6 +127,7 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "ssl_ca_certs",
     "ssl_keyfile_password",
     "enable_ssl_refresh",
+    "allowed_local_media_paths",
     "enable_trace",
     "completion_template",
     "hf_chat_template_name",
@@ -142,11 +142,14 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     # Python's changes the pad values of the items it serves. A model package
     # whose Rust server caches honors it (`rust_server_unsupported_args`).
     "mm_preprocess_cache_size_mb",
-    # The Rust server has no encoder dispatch.
+    # The Rust server has no encoder dispatch; an external router can supply
+    # one (SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF).
     "language_only",
     # The Rust listener reports ready without waiting for weight updates.
     "checkpoint_engine_wait_weights_before_ready",
     "delete_ckpt_after_loading",
+    # The Rust server does not serve the /checkpoint routes.
+    "checkpoint_prepare_on_startup",
     # Chat responses would lack the server-default sglext token ids.
     "return_input_ids",
     "return_output_ids",
@@ -160,18 +163,23 @@ def rust_server_unsupported_args(
     except those a model package's Rust server ``honored`` itself.
 
     An argument counts as set when it differs from its default; where the
-    default is off (``None``, ``False`` or empty), any falsy value is off too.
+    default is off (``None``, ``False`` or empty), a falsy value is normally off too.
     """
     cfg = resolving_view(server_args)
     defaults = {
         field.name: _field_default(field) for field in record_fields(type(server_args))
     }
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        honored = (*honored, "language_only")
     offending = []
     for name in RUST_SERVER_UNSUPPORTED_ARGS:
         if name in honored:
             continue
         value, default = getattr(cfg, name), defaults[name]
-        if default is None or default is False or default == []:
+        if name == "allowed_local_media_paths":
+            # An explicit empty allowlist denies every local media file.
+            is_set = value is not None
+        elif default is None or default is False or default == []:
             is_set = bool(value)
         else:
             is_set = value != default
@@ -195,9 +203,31 @@ def rust_server_refusal(offending: List[str], separator: str = ", ") -> ValueErr
     )
 
 
+def _validate_external_encoder_handoff(cfg: Any) -> None:
+    if not cfg.language_only or not envs.SGLANG_RUST_SERVER.get():
+        raise ValueError(
+            "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF requires --language-only and "
+            "SGLANG_RUST_SERVER=1."
+        )
+    if cfg.pp_size != 1 or num_dp_ranks_of(cfg) != 1:
+        raise ValueError("External encoder handoff requires PP=1 and one DP rank.")
+    if cfg.encoder_transfer_backend not in ("auto", "zmq_to_scheduler"):
+        raise ValueError(
+            "External encoder handoff requires --encoder-transfer-backend "
+            f"zmq_to_scheduler, got {cfg.encoder_transfer_backend}."
+        )
+    if cfg.enable_adaptive_dispatch_to_encoder:
+        raise ValueError(
+            "--enable-adaptive-dispatch-to-encoder is incompatible with external "
+            "encoder handoff."
+        )
+
+
 def validate_rust_server_unsupported_args(server_args: Any) -> None:
     """Refuse, in Rust-server mode, every argument the Rust server would ignore
     (``rust_server_unsupported_args``)."""
+    if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
+        _validate_external_encoder_handoff(resolving_view(server_args))
     if not envs.SGLANG_RUST_SERVER.get():
         return
     offending = rust_server_unsupported_args(server_args)
@@ -336,6 +366,16 @@ def check_server_args(server_args: Any):
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
 
+    if cfg.checkpoint_prepare_on_startup:
+        assert cfg.enable_memory_saver, (
+            "--checkpoint-prepare-on-startup requires --enable-memory-saver"
+        )
+        # /checkpoint/prepare and /checkpoint/restore are ADMIN_FORCE.
+        assert cfg.admin_api_key, (
+            "--checkpoint-prepare-on-startup requires --admin-api-key "
+            "(or SGLANG_ADMIN_API_KEY)"
+        )
+
     assert not (cfg.dp_size > 1 and cfg.nnodes != 1), (
         "multi-node data-parallel replicas are not supported; use attention DP "
         "(--attn-dp-size) across nodes"
@@ -426,8 +466,9 @@ def check_server_args(server_args: Any):
         assert cfg.schedule_policy in [
             "fcfs",
             "lof",
+            "lpm",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs' or 'lof'. '{cfg.schedule_policy}' is not supported."
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof' or 'lpm'. '{cfg.schedule_policy}' is not supported."
         )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
@@ -455,59 +496,6 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
-    halving_chunks = cfg.shortest_prefill_boundary_halving_chunks
-    budget_min_ratio = cfg.shortest_prefill_budget_min_ratio
-    doubling_chunks = cfg.shortest_prefill_budget_doubling_chunks
-    # Unset values derive from halving_chunks and the chunk when the policy is built.
-    explicit_values = [
-        value
-        for value in (
-            cfg.shortest_prefill_boundary_decay_start_chunks,
-            budget_min_ratio,
-            doubling_chunks,
-        )
-        if value is not None
-    ]
-    if not all(
-        math.isfinite(value) and value >= 0
-        for value in (halving_chunks, *explicit_values)
-    ):
-        raise ValueError(
-            "--shortest-prefill-boundary-* and --shortest-prefill-budget-* values "
-            "must be finite and >= 0"
-        )
-    if explicit_values and not halving_chunks:
-        raise ValueError(
-            "--shortest-prefill-boundary-decay-start-chunks and "
-            "--shortest-prefill-budget-* require "
-            "--shortest-prefill-boundary-halving-chunks"
-        )
-    if budget_min_ratio is not None and budget_min_ratio > 1:
-        raise ValueError(
-            f"--shortest-prefill-budget-min-ratio ({budget_min_ratio}) must be at "
-            "most 1, the chunked prefill size"
-        )
-    if doubling_chunks == 0 or (doubling_chunks is not None and budget_min_ratio == 0):
-        raise ValueError(
-            "--shortest-prefill-budget-doubling-chunks must be positive, and the "
-            "budget on (--shortest-prefill-budget-min-ratio not 0)"
-        )
-    if halving_chunks:
-        if cfg.schedule_policy != "shortest-prefill-first":
-            raise ValueError(
-                "--shortest-prefill-boundary-halving-chunks requires "
-                "--schedule-policy shortest-prefill-first"
-            )
-        if cfg.shortest_prefill_aging_factor:
-            raise ValueError(
-                "--shortest-prefill-boundary-halving-chunks and "
-                "--shortest-prefill-aging-factor cannot be combined"
-            )
-        if cfg.dllm_algorithm is not None:
-            raise ValueError(
-                "--shortest-prefill-boundary-halving-chunks is not supported with "
-                "--dllm-algorithm"
-            )
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:
