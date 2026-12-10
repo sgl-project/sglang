@@ -3528,15 +3528,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # PP stages without the draft register empty components.
                 if not src_ptrs or not dst_ptrs:
                     continue
-                if (
-                    st == StateType.DRAFT_RING
-                    and self.kv_args.draft_kv_ring_paged
-                    and self.attn_tp_size != decode_tp_size
-                ):
-                    raise RuntimeError(
-                        "A DFLASH MHA draft KV ring needs the same attention TP size: "
-                        f"prefill={self.attn_tp_size}, decode={decode_tp_size}"
-                    )
+                if st == StateType.DRAFT_RING and self.kv_args.draft_kv_ring_paged:
+                    # Under CP-TP group sharing the registered TP is the CP size.
+                    registered_attn_tp_size = self.attn_tp_size
+                    if registered_attn_tp_size != decode_tp_size:
+                        (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
+                    if registered_attn_tp_size != decode_tp_size:
+                        raise RuntimeError(
+                            "A DFLASH MHA draft KV ring needs the same attention "
+                            f"TP size: prefill={registered_attn_tp_size}, "
+                            f"decode={decode_tp_size}"
+                        )
                 if len(src_indices) != len(dst_indices):
                     raise RuntimeError(
                         f"State index length mismatch at component {i}: "

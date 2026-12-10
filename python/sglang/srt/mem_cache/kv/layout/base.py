@@ -111,3 +111,4 @@ class HostPoolOptions(msgspec.Struct, frozen=True, kw_only=True):
     dcp_size: int = 1
     dcp_rank: int = 0
     pin_memory: bool = True
+    io_backend: str = "kernel"
