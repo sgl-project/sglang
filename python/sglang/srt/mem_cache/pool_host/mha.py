@@ -1496,6 +1496,20 @@ class HiSparseMHATokenToKVPoolHost(HiSparseHostPoolMixin, MHATokenToKVPoolHost):
             raise ValueError(
                 "MiniMax M3 HiSparse host transfers require the kernel backend."
             )
+        if host_indices.numel() == 0 and device_indices.numel() == 0:
+            return
+        if (
+            getattr(device_pool, "layer_transfer_counter", None) is None
+            and device_pool.end_layer - device_pool.start_layer == self.layer_num
+            and self.device_k_data_ptrs is not None
+            and self.device_v_data_ptrs is not None
+            and getattr(device_pool, "k_data_ptrs", None) is self.device_k_data_ptrs
+            and getattr(device_pool, "v_data_ptrs", None) is self.device_v_data_ptrs
+        ):
+            super().backup_from_device_all_layer(
+                device_pool, host_indices, device_indices, io_backend
+            )
+            return
         for layer_id in range(device_pool.start_layer, device_pool.end_layer):
             host_layer = layer_id - device_pool.start_layer
             transfer_kv_per_layer(
