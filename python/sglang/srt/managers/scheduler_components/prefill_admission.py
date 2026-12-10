@@ -48,6 +48,7 @@ from typing import (
     List,
     Mapping,
     Optional,
+    Sequence,
     Union,
 )
 
@@ -1498,6 +1499,51 @@ class PrefillAdder:
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Once loaded, only unallocated state remains pending.
         return total_tokens, self._state_slots_for_req(req, include_host_hit=True)
+
+    @capacity_decision
+    def admits_beside_committed_chunk(
+        self, chunked_req: Req, joiners: Sequence[Req]
+    ) -> bool:
+        """Whether `joiners` would still pass the memory check once
+        `chunked_req`'s whole rest and decode are committed, as a capped
+        continuing chunk commits them. Each is priced as `_prefill_charge`
+        prices it, but in one check, so it estimates admission's one-by-one checks."""
+        rest = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunk_total, state_slots = self._prefill_charge(chunked_req)
+        # The commit pages the rest.
+        extend = self.ceil_paged_tokens(rest)
+        total = chunk_total - rest + extend
+        new_tokens = self._swa_new_tokens(chunked_req)
+        input_tokens = len(chunked_req.full_untruncated_fill_ids)
+        for req in joiners:
+            # A waiting request's fill ids are built only when admission reaches it.
+            prompt = len(req.origin_input_ids) + len(req.output_ids)
+            uncached = prompt - req.prefix_len
+            req_new_tokens = self._swa_new_tokens(req)
+            total += (
+                uncached
+                + req_new_tokens
+                + self.per_req_token_overhead
+                + self._request_slot_reserve_for_req(req, extend_input_len=uncached)
+            )
+            extend += uncached
+            new_tokens += req_new_tokens
+            input_tokens += prompt
+        # A refusal records its verdict on the budget; a probe must not.
+        unschedulable = self.memory_budget.unschedulable
+        # At the pass's chunk limit, as the commit prices the rest's window rows;
+        # admitting at a smaller limit would cut a joiner, so it is a refusal.
+        admitted, _ = self.memory_budget.check_prefill(
+            extend_input_len=extend,
+            total_tokens=total,
+            max_new_tokens=new_tokens,
+            input_tokens=input_tokens,
+            chunk_limit=self.rem_chunk_tokens,
+            state_slots=state_slots,
+            allow_smaller_chunk=False,
+        )
+        self.memory_budget.unschedulable = unschedulable
+        return admitted
 
     def _select_prefill_admission(
         self,

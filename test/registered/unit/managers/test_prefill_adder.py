@@ -288,6 +288,100 @@ class TestPrefillAdder(CustomTestCase):
                 if cap is not None and admitted == ["long"]:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_committed_chunk_probe_agrees_with_admission_beside_a_capped_chunk(self):
+        """Chunk sharing asks, before it caps a chunk, whether a joiner still fits
+        once the capped chunk holds its rest; the answer must match what admission
+        then decides, and asking must change no budget."""
+        self.create_shortest_prefill_adder()
+        # As above: the capped chunk holds 5185 and the 256-token request needs 321.
+        for available, fits in ((5400, False), (5505, False), (5507, True)):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                long_req = self.create_mock_req("long", priority=0, max_new_tokens=1)
+                long_req.full_untruncated_fill_ids = list(range(6100))
+                long_req.prefix_len = 1024
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                # Waiting: its fill ids are built only when admission reaches it.
+                short.origin_input_ids = list(range(256))
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                budget = adder.memory_budget
+                before = (budget.total_offset, budget.current_offset)
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertEqual((budget.total_offset, budget.current_offset), before)
+                adder.chunked_req_limit = 512
+                adder.add_chunked_req(long_req)
+                short.full_untruncated_fill_ids = list(range(256))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
+    def test_committed_chunk_probe_prices_a_window_rest_at_the_pass_limit(self):
+        """A sliding-window pool holds a capped chunk's rest only up to the pass's
+        chunk limit, so the probe must not refuse a joiner by pricing the whole
+        rest's window rows; it must still refuse when the window is short."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.transfers_in_flight.return_value = False
+        # Window 128, pass limit 1024: the capped chunk and its 19.5k rest hold
+        # 513 + 1025 window rows and the 100-token joiner needs 102 more;
+        # priced whole, the rest alone would need 20k.
+        for swa_available, fits in ((4000, True), (1000, False)):
+            with self.subTest(swa_available=swa_available):
+                allocator = self.mock_token_allocator
+                allocator.swa_available_size.return_value = swa_available
+                allocator.full_available_size.return_value = 1_000_000
+                allocator.available_size.return_value = 1_000_000
+                self.mock_tree_cache.sliding_window_size = 128
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=1, rem_chunk_tokens=1024
+                )
+                adder.is_hybrid_swa = True
+                adder.memory_budget = SWAPrefillBudget(allocator, self.mock_tree_cache)
+                long_req = self.create_mock_req("chunked", priority=0, max_new_tokens=1)
+                long_req.prefix_len = 0
+                long_req.full_untruncated_fill_ids = list(range(20000))
+                short = self.create_mock_req("short", priority=0, max_new_tokens=1)
+                short.origin_input_ids = list(range(100))
+                budget = adder.memory_budget
+                before = (budget.total_offset, budget.swa_offset)
+                self.assertEqual(
+                    adder.admits_beside_committed_chunk(long_req, [short]), fits
+                )
+                self.assertEqual((budget.total_offset, budget.swa_offset), before)
+                adder.chunked_req_limit = 512
+                self.assertIs(adder.add_chunked_req(long_req), long_req)
+                short.full_untruncated_fill_ids = list(range(100))
+                adder.add_one_req(
+                    short, has_chunked_req=True, truncation_align_size=None
+                )
+                self.assertEqual(short in adder.can_run_list, fits)
+
+    def test_committed_chunk_probe_on_a_shared_pool_takes_no_smaller_chunk(self):
+        """On a shared pool a request that never fits an empty pool may still be
+        admitted at a smaller chunk; the probe must not count that as room for a
+        joiner, or the chunk is capped and admission then refuses the joiner."""
+        adder = self.create_shared_adder(total_bytes=16384)
+        self.assertIsNotNone(adder.token_to_kv_pool_allocator.alloc(120))
+        long_req = self.create_shared_req("long")
+        long_req.full_untruncated_fill_ids = list(range(300))
+        long_req.prefix_len = 16
+        joiner = self.create_shared_req("joiner")
+        joiner.origin_input_ids = list(range(248))
+        joiner.prefix_len = 240
+        budget = adder.memory_budget
+        fits = adder.admits_beside_committed_chunk(long_req, [joiner])
+        self.assertFalse(budget.unschedulable)
+        adder.chunked_req_limit = 8
+        self.assertIs(adder.add_chunked_req(long_req), long_req)
+        joiner.full_untruncated_fill_ids = list(range(248))
+        adder.add_one_req(joiner, has_chunked_req=True, truncation_align_size=None)
+        self.assertEqual(joiner in adder.can_run_list, fits)
+
     def test_shortest_prefill_limit_leaves_room_for_waiting_requests(self):
         """The continuation's chunk limit leaves room for the shorter waiting
         requests, encoder replay rows of a hit included, so each is admitted

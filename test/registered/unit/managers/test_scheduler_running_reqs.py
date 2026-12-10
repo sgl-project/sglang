@@ -407,6 +407,7 @@ class TestRunningReqsHooks(CustomTestCase):
             bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
+            needs_consensus_clock=False,
         )
         s.disagg_prefill_bootstrap_queue = None
         s.chunked_prefill_size = 8192
