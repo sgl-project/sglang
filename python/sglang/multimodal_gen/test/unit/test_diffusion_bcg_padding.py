@@ -891,6 +891,10 @@ class TestDiffusionBCGPadding(unittest.TestCase):
         self.assertEqual(out["x"].shape, (1, 4, 16))
         self.assertIsInstance(out["attn_mask_meta"], dict)
 
+    @patch.dict(
+        os.environ,
+        {"SGLANG_DIFFUSION_BCG_MAX_ENTRIES": "32"},
+    )
     def test_sana_video_keeps_width64_and_width300_during_serving(self):
         for width in (64, 300):
             kwargs = {
