@@ -40,6 +40,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(super) const MESSAGES_STREAM_HEADER: &str = "x-sgl-messages-stream";
+
 const X_SGL_TTFT_SLO_MS: HeaderName = HeaderName::from_static("x-sgl-ttft-slo-ms");
 const X_SGL_TPS_SLO: HeaderName = HeaderName::from_static("x-sgl-tps-slo");
 
@@ -132,9 +134,10 @@ pub enum Endpoint {
 /// Validate, select workers, and forward a chat-completions request.
 pub async fn chat_completions(
     State(ctx): State<Arc<AppContext>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response<Body>, ApiError> {
+    headers.remove(MESSAGES_STREAM_HEADER);
     serve_http(ctx, Endpoint::Chat, headers, body).await
 }
 
@@ -184,7 +187,7 @@ pub async fn rerank(
     serve_http(ctx, Endpoint::Rerank, headers, body).await
 }
 
-async fn serve_http(
+pub(super) async fn serve_http(
     ctx: Arc<AppContext>,
     endpoint: Endpoint,
     headers: HeaderMap,
