@@ -263,6 +263,7 @@ def _put(
     Table,
     tile,
     NPAGES,
+    valid_pages,
     KH: tl.constexpr,
     PAGE: tl.constexpr,
 ):
@@ -271,11 +272,12 @@ def _put(
     desc = tlx.make_tensor_descriptor(
         None, Cache, [NPAGES * PAGE, 64], [KH * 64, 1], [PAGE, 64]
     )
-    # The table covers whole tiles. IDs past a sequence's pages feed only masked
-    # keys, and TDM zero-fills rows outside the cache; masked loads would branch
-    # and expose each scalar load's latency.
+    # A 64-key tile can straddle the final allocated page, and the pipeline can
+    # prefetch the next tile after the last valid key. Use the descriptor's
+    # out-of-bounds zero fill without reading past the request's page table.
     for i in tl.static_range(64 // PAGE):
-        phys = tl.load(Table + tile * (64 // PAGE) + i)
+        index = tile * (64 // PAGE) + i
+        phys = tl.load(Table + index, index < valid_pages, other=NPAGES)
         tlx.tdm_async_load(
             desc, tlx.local_view(pages_view, slot * (64 // PAGE) + i), [phys * PAGE, 0]
         )
@@ -408,6 +410,7 @@ def _pass(
     Kh = K + kv_head * 64
     Vh = V + kv_head * 64
     Table = Tables + batch * TABLE_STRIDE
+    valid_pages = tl.cdiv(SK, PAGE)
     k_scale = tl.load(KScale) if HAS_SCALE else 1.0
 
     first_q = block * (BM // GROUP) + SK - SQ
@@ -431,8 +434,8 @@ def _pass(
             reference_first = tl.minimum(
                 reference_page, tl.cdiv(tl.maximum(0, last_q - WINDOW), 64)
             )
-        _put(Kh, kp, 0, Table, reference_first, NPAGES, KH, PAGE)
-        _put(Kh, kp, 1, Table, reference_page, NPAGES, KH, PAGE)
+        _put(Kh, kp, 0, Table, reference_first, NPAGES, valid_pages, KH, PAGE)
+        _put(Kh, kp, 1, Table, reference_page, NPAGES, valid_pages, KH, PAGE)
         tlx.tdm_async_wait(2 * SUB)
         q = _load_q(qb, BM, GROUP, k_scale, HAS_SCALE)
         k_first = _get_k(kb, k16, 0, 1, SUB, FP8)
@@ -480,9 +483,9 @@ def _pass(
         denom = tl.zeros([BM], tl.float32)
     acc = tl.zeros([BM, 64], tl.float32)
     if use_deep:
-        _put(Kh, kp, 0, Table, first_page, NPAGES, KH, PAGE)
-        _put(Kh, kp, 1, Table, first_page + 1, NPAGES, KH, PAGE)
-        _put(Vh, vp, 0, Table, first_page, NPAGES, KH, PAGE)
+        _put(Kh, kp, 0, Table, first_page, NPAGES, valid_pages, KH, PAGE)
+        _put(Kh, kp, 1, Table, first_page + 1, NPAGES, valid_pages, KH, PAGE)
+        _put(Vh, vp, 0, Table, first_page, NPAGES, valid_pages, KH, PAGE)
         tlx.tdm_async_wait(3 * SUB)
         q = _load_q(qb, BM, GROUP, k_scale, HAS_SCALE)
         tlx.workgroup_barrier()
@@ -521,7 +524,7 @@ def _pass(
                 reference_k = _get_k(kb, k16, 1, 1, SUB, FP8)
             else:
                 reference_page = tl.maximum(first_page, (first_q + 1) // 64 - 1)
-                _put(Kh, kp, 0, Table, reference_page, NPAGES, KH, PAGE)
+                _put(Kh, kp, 0, Table, reference_page, NPAGES, valid_pages, KH, PAGE)
                 reference_k = _get_k(kb, k16, 0, 0, SUB, FP8)
             if BM // GROUP <= 64:
                 reference_scores = (
@@ -555,8 +558,8 @@ def _pass(
             maximum = tl.minimum(tl.maximum(maximum + 16.0, -64.0), 64.0)
             tlx.workgroup_barrier()
         p, denom = _finish(first_scores, denom, maximum, BM, q.dtype)
-        _put(Kh, kp, 0, Table, first_page + 2, NPAGES, KH, PAGE)
-        _put(Vh, vp, 1, Table, first_page + 1, NPAGES, KH, PAGE)
+        _put(Kh, kp, 0, Table, first_page + 2, NPAGES, valid_pages, KH, PAGE)
+        _put(Vh, vp, 1, Table, first_page + 1, NPAGES, valid_pages, KH, PAGE)
         if not (WINDOW and SAMPLED):
             k = _get_k(kb, k16, 1, 3, SUB, FP8)
         slot = 0
@@ -593,12 +596,12 @@ def _pass(
                         SCORE_SCALE=SCORE_SCALE,
                     )
             v = _get_v(vb, v16, 0, 2, SUB, FP8)
-            _put(Kh, kp, 1, Table, first_page + 3, NPAGES, KH, PAGE)
+            _put(Kh, kp, 1, Table, first_page + 3, NPAGES, valid_pages, KH, PAGE)
             denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom)
             acc = _dot(p, v, acc)
             p, denom = _finish(next_scores, denom, maximum, BM, q.dtype)
             k = _get_k(kb, k16, 0, 2, SUB, FP8)
-            _put(Vh, vp, 0, Table, v_tile, NPAGES, KH, PAGE)
+            _put(Vh, vp, 0, Table, v_tile, NPAGES, valid_pages, KH, PAGE)
             v_tile = first_page + 3
             slot = 1
             body_begin += 1
@@ -629,12 +632,12 @@ def _pass(
                     SCORE_SCALE=SCORE_SCALE,
                 )
             v = _get_v(vb, v16, slot, 2, SUB, FP8)
-            _put(Kh, kp, 1 - slot, Table, page + 3, NPAGES, KH, PAGE)
+            _put(Kh, kp, 1 - slot, Table, page + 3, NPAGES, valid_pages, KH, PAGE)
             denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom)
             acc = _dot(p, v, acc)
             p, denom = _finish(next_scores, denom, maximum, BM, q.dtype)
             k = _get_k(kb, k16, slot, 2, SUB, FP8)
-            _put(Vh, vp, slot, Table, v_tile, NPAGES, KH, PAGE)
+            _put(Vh, vp, slot, Table, v_tile, NPAGES, valid_pages, KH, PAGE)
             v_tile = page + 3
             slot = 1 - slot
         v = _get_v(vb, v16, slot, 2, SUB, FP8)
@@ -657,7 +660,7 @@ def _pass(
             SCORE_SCALE=SCORE_SCALE,
         )
         k = _get_k(kb, k16, slot, 1, SUB, FP8)
-        _put(Vh, vp, slot, Table, v_tile, NPAGES, KH, PAGE)
+        _put(Vh, vp, slot, Table, v_tile, NPAGES, valid_pages, KH, PAGE)
         v = _get_v(vb, v16, 1 - slot, 1, SUB, FP8)
         denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom)
         acc = _dot(p, v, acc)
@@ -683,15 +686,15 @@ def _pass(
         denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom)
         acc = _dot(p, v, acc)
     else:
-        _put(Kh, kp, 0, Table, first_page, NPAGES, KH, PAGE)
-        _put(Vh, vp, 0, Table, first_page, NPAGES, KH, PAGE)
+        _put(Kh, kp, 0, Table, first_page, NPAGES, valid_pages, KH, PAGE)
+        _put(Vh, vp, 0, Table, first_page, NPAGES, valid_pages, KH, PAGE)
         tlx.tdm_async_wait(2 * SUB)
         q = _load_q(qb, BM, GROUP, k_scale, HAS_SCALE)
         tlx.workgroup_barrier()
         for page in range(first_page, end_page):
             slot = (page - first_page) % 2
-            _put(Kh, kp, 1 - slot, Table, page + 1, NPAGES, KH, PAGE)
-            _put(Vh, vp, 1 - slot, Table, page + 1, NPAGES, KH, PAGE)
+            _put(Kh, kp, 1 - slot, Table, page + 1, NPAGES, valid_pages, KH, PAGE)
+            _put(Vh, vp, 1 - slot, Table, page + 1, NPAGES, valid_pages, KH, PAGE)
             tlx.tdm_async_wait(2 * SUB)
             if FP8:
                 _dequant(kb, k16, slot)
@@ -872,8 +875,8 @@ def unsupported_reason(
         return "needs contiguous Q/K/V/output"
     if block_table.dtype != torch.int32 or block_table.stride(1) != 1:
         return "needs an int32 page table with contiguous rows"
-    if block_table.shape[1] * k.shape[1] < triton.cdiv(max_seqlen_k, 64) * 64:
-        return "needs a page table covering whole 64-key tiles"
+    if block_table.shape[1] * k.shape[1] < max_seqlen_k:
+        return "needs a page table covering the longest sequence"
     if any(t.data_ptr() % 16 for t in (q, k, v)):
         return "needs 16-byte-aligned Q/K/V"
     return None

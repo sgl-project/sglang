@@ -31,6 +31,8 @@ class TestGfx1250Prefill(CustomTestCase):
             window=window,
             softmax_scale=softmax_scale,
         )
+        pages = (max(klens) + page - 1) // page
+        args["block_table"] = args["block_table"][:, :pages].contiguous()
         # Large logits push the fixed-center pass into its online-softmax replay.
         args["q"].mul_(q_gain)
         reference = paged_reference(args, qlens, klens)
@@ -100,6 +102,7 @@ class TestGfx1250Prefill(CustomTestCase):
         scale = 5.4730064863875 / 8
         for window in (-1, 2046):
             with self.subTest(window=window):
+                self.run_case(16, True, window, (17,), (31,), softmax_scale=scale)
                 self.run_case(16, True, window, (512,), (2048,), softmax_scale=scale)
                 self.run_case(
                     16,
