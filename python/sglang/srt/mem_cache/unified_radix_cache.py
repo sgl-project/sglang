@@ -5269,6 +5269,14 @@ class UnifiedRadixCache(BasePrefixCache):
         word, no row change, no PP caveat."""
         dead = self.cache_controller.dead_storage_workers()
         if dead:
+            if (
+                self.enable_storage_metrics
+                and self.storage_metrics_collector is not None
+            ):
+                # The raise ends this tick before the end-of-drain gauge
+                # update: publish the dead worker now, or the worker-alive
+                # gauge keeps its last value, 1.
+                self._update_hicache_gauges(force=True)
             raise RuntimeError(
                 "HiCache storage worker thread(s) exited on this rank: "
                 + ", ".join(dead)
@@ -5330,8 +5338,13 @@ class UnifiedRadixCache(BasePrefixCache):
             self.storage_metrics_collector.log_storage_metrics(storage_metrics)
             self._update_hicache_gauges()
 
-    def _update_hicache_gauges(self) -> None:
-        """Publish the write-path queue depths: on change, else once a second."""
+    def _update_hicache_gauges(self, force: bool = False) -> None:
+        """Sample and publish the write-path queue depths at most once a
+        second: the two queue sizes take locks, so the throttle comes first
+        and an idle tick costs one clock read."""
+        now = time.monotonic()
+        if not force and now - self._hicache_gauge_last_ts < 1.0:
+            return
         cc = self.cache_controller
         # Buffer mode tracks its D2H and L3 writes on the pipeline.
         tracker = self.buffer_pipeline if self.buffer_pipeline is not None else self
@@ -5343,14 +5356,10 @@ class UnifiedRadixCache(BasePrefixCache):
             cc.ack_backup_queue.qsize(),
             int(cc.backup_thread is not None and cc.backup_thread.is_alive()),
         )
-        now = time.monotonic()
-        if (
-            state == self._hicache_gauge_last_state
-            and now - self._hicache_gauge_last_ts < 1.0
-        ):
+        self._hicache_gauge_last_ts = now
+        if state == self._hicache_gauge_last_state:
             return
         self._hicache_gauge_last_state = state
-        self._hicache_gauge_last_ts = now
         self.storage_metrics_collector.set_hicache_gauges(*state)
 
     def clear_hicache_gauges(self) -> None:

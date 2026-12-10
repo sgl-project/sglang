@@ -1101,7 +1101,7 @@ def test_worker_callbacks_survive_get_and_backup_failures() -> None:
     )
     put_controller = object.__new__(HiCacheController)
     put_controller.storage_backend = put_store
-    assert put_controller._page_set_zero_copy(["page"], indices) is False
+    assert put_controller._page_set_zero_copy(["page"], indices) == 0
 
 
 def test_controller_tensorcast_factory_and_host_pool_group_use_v1_anchor(

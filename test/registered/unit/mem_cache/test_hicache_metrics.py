@@ -147,17 +147,26 @@ class TestBackupOutcome(CustomTestCase):
         controller.storage_stop_event = threading.Event()
         return controller
 
-    def _hybrid_controller(self, page_set_func=None, is_storage_writer=True):
+    def _hybrid_controller(
+        self,
+        page_set_func=None,
+        is_storage_writer=True,
+        enable_storage_metrics=True,
+    ):
         controller = HybridCacheController.__new__(HybridCacheController)
         controller.page_size = self.page_size
         controller.page_set_func = page_set_func
         controller.storage_config = SimpleNamespace(is_storage_writer=is_storage_writer)
         controller.storage_stop_event = threading.Event()
         controller.storage_backend_type = "file"
+        controller.enable_storage_metrics = enable_storage_metrics
         return controller
 
     def test_successful_backup_is_not_failed(self):
-        controller = self._base_controller(mock.Mock(return_value=True))
+        # page_set_func returns the number of pages written.
+        controller = self._base_controller(
+            mock.Mock(side_effect=lambda h, i, e: len(h))
+        )
         operation = _storage_operation(StorageOperation, 3, self.page_size)
 
         acked = _run_backup_worker(
@@ -170,7 +179,7 @@ class TestBackupOutcome(CustomTestCase):
         self.assertEqual(operation.completed_tokens, 3 * self.page_size)
 
     def test_backend_refusal_records_remaining_pages(self):
-        controller = self._base_controller(mock.Mock(side_effect=[True, False]))
+        controller = self._base_controller(mock.Mock(side_effect=[1, 0]))
         operation = _storage_operation(StorageOperation, 4, self.page_size)
 
         with mock.patch("sglang.srt.managers.cache_controller.STORAGE_BATCH_SIZE", 1):
@@ -180,9 +189,22 @@ class TestBackupOutcome(CustomTestCase):
         self.assertEqual(operation.unwritten_pages, 3)
         self.assertEqual(operation.completed_tokens, self.page_size)
 
+    def test_partial_batch_write_counts_only_unwritten_pages(self):
+        # The backend wrote one of the failed batch's two pages: the written
+        # page is not reported as unwritten.
+        controller = self._base_controller(mock.Mock(side_effect=[2, 1]))
+        operation = _storage_operation(StorageOperation, 4, self.page_size)
+
+        with mock.patch("sglang.srt.managers.cache_controller.STORAGE_BATCH_SIZE", 2):
+            HiCacheController._page_backup(controller, operation)
+
+        self.assertTrue(operation.failed)
+        self.assertEqual(operation.unwritten_pages, 1)
+        self.assertEqual(operation.completed_tokens, 2 * self.page_size)
+
     def test_backend_exception_is_acked_with_remaining_pages(self):
         controller = self._base_controller(
-            mock.Mock(side_effect=[True, RuntimeError("storage I/O error")])
+            mock.Mock(side_effect=[2, RuntimeError("storage I/O error")])
         )
         operation = _storage_operation(StorageOperation, 4, self.page_size)
 
@@ -199,7 +221,7 @@ class TestBackupOutcome(CustomTestCase):
         self.assertEqual(operation.unwritten_pages, 2)
 
     def test_hybrid_kv_refusal_records_remaining_pages(self):
-        controller = self._hybrid_controller(mock.Mock(return_value=False))
+        controller = self._hybrid_controller(mock.Mock(return_value=0))
         operation = _storage_operation(HybridStorageOperation, 2, self.page_size)
 
         controller._page_backup_kv_with_trace(operation)
@@ -259,6 +281,77 @@ class TestBackupOutcome(CustomTestCase):
         self.assertFalse(operation.failed)
         self.assertEqual(operation.sidecar_unwritten_by_pool, {})
         self.assertEqual(operation.completed_tokens, 2 * self.page_size)
+
+    def test_group_exception_keeps_recorded_failures(self):
+        # With prefix keys the sidecar writes go out in chain groups; a
+        # later group's exception must not lose an earlier group's
+        # recorded failure. On a writer rank every transfer backs up, so
+        # mamba (covered 0) and swa (covered 1) land in separate groups.
+        controller = self._hybrid_controller()
+        controller.storage_backend = mock.Mock()
+        controller.storage_backend.batch_set_v2.side_effect = [
+            {PoolName.MAMBA.value: [True, False]},
+            RuntimeError("sidecar I/O error"),
+        ]
+        operation = _storage_operation(
+            HybridStorageOperation,
+            2,
+            self.page_size,
+            prefix_keys=["p0"],
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    host_indices=torch.arange(2),
+                    keys=["m0", "m1"],
+                ),
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    host_indices=torch.arange(1),
+                    keys=["s1"],
+                ),
+            ],
+        )
+
+        with self.assertRaises(RuntimeError):
+            controller._page_backup_with_stable_layout(operation)
+
+        self.assertEqual(operation.sidecar_unwritten_by_pool, {"mamba": 1})
+        self.assertEqual(controller.storage_backend.batch_set_v2.call_count, 2)
+
+    def test_sidecar_scan_runs_only_for_metrics_on_writer_rank(self):
+        def _writer(enable_storage_metrics):
+            controller = self._hybrid_controller(
+                page_set_func=mock.Mock(side_effect=lambda h, i, e: len(h)),
+                enable_storage_metrics=enable_storage_metrics,
+            )
+            controller.storage_backend = mock.Mock()
+            controller.storage_backend.batch_set_v2.return_value = {
+                PoolName.MAMBA.value: [False]
+            }
+            operation = _storage_operation(
+                HybridStorageOperation,
+                1,
+                self.page_size,
+                pool_transfers=[
+                    PoolTransfer(
+                        name=PoolName.MAMBA,
+                        host_indices=torch.arange(1),
+                        keys=["m0"],
+                    )
+                ],
+            )
+            controller._page_backup_with_stable_layout(operation)
+            return operation
+
+        # Metrics off: the write still goes out, the outcome scan does not run.
+        operation = _writer(enable_storage_metrics=False)
+        self.assertEqual(operation.sidecar_unwritten_by_pool, {})
+        self.assertFalse(operation.failed)
+
+        # Metrics on: the same failed page is recorded.
+        operation = _writer(enable_storage_metrics=True)
+        self.assertEqual(operation.sidecar_unwritten_by_pool, {"mamba": 1})
+        self.assertTrue(operation.failed)
 
     def test_exception_on_non_writer_rank_leaves_kv_pages_alone(self):
         controller = self._hybrid_controller(is_storage_writer=False)
@@ -349,23 +442,51 @@ class TestUnifiedRadixCacheHiCacheGauges(CustomTestCase):
 
         self.assertEqual(_gauges(registry)[:3], (1, 0, 2))
 
-    def test_unchanged_state_is_republished_only_after_a_second(self):
+    def test_sampling_is_throttled_to_once_a_second(self):
         cache, _ = _make_cache()
         cache._update_hicache_gauges()
 
         with mock.patch.object(
             cache.storage_metrics_collector, "set_hicache_gauges"
         ) as set_gauges:
+            # Inside the window the state is not even sampled.
+            cache.ongoing_backup = {1: object()}
             cache._update_hicache_gauges()
             set_gauges.assert_not_called()
 
-            cache.ongoing_backup = {1: object()}
+            cache._hicache_gauge_last_ts -= 2.0
             cache._update_hicache_gauges()
             set_gauges.assert_called_once()
 
+            # Past the window with an unchanged state: sampled, not published.
             cache._hicache_gauge_last_ts -= 2.0
             cache._update_hicache_gauges()
-            self.assertEqual(set_gauges.call_count, 2)
+            set_gauges.assert_called_once()
+
+    def test_throttled_tick_takes_no_queue_locks(self):
+        cache, _ = _make_cache()
+        cache._update_hicache_gauges()
+
+        cache.cache_controller.backup_queue = mock.Mock()
+        cache.cache_controller.ack_backup_queue = mock.Mock()
+        cache._update_hicache_gauges()
+
+        cache.cache_controller.backup_queue.qsize.assert_not_called()
+        cache.cache_controller.ack_backup_queue.qsize.assert_not_called()
+
+    def test_dead_worker_publishes_before_raising(self):
+        cache, registry = _make_cache()
+        cache._update_hicache_gauges()
+        self.assertEqual(_gauges(registry)[-1], 1)
+
+        cache.cache_controller.backup_thread = _AliveThread(alive=False)
+        cache.cache_controller.dead_storage_workers = mock.Mock(
+            return_value=["hicache-backup"]
+        )
+        with self.assertRaises(RuntimeError):
+            cache._raise_if_storage_workers_died()
+
+        self.assertEqual(_gauges(registry)[-1], 0)
 
     def test_clear_resets_gauges_and_throttle(self):
         cache, registry = _make_cache()

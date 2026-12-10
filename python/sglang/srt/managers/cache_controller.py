@@ -1780,31 +1780,42 @@ class HiCacheController:
         return operation.id
 
     # todo: deprecate
-    def _generic_page_set(self, hash_values, host_indices, extra_info=None) -> bool:
+    def _generic_page_set(self, hash_values, host_indices, extra_info=None) -> int:
+        """Returns the number of pages written; batch_set is all-or-nothing."""
         data = [
             self.storage_host_pool.get_data_page(host_indices[i * self.page_size])
             for i in range(len(hash_values))
         ]
-        return self.storage_backend.batch_set(hash_values, data)
+        if self.storage_backend.batch_set(hash_values, data):
+            return len(hash_values)
+        return 0
 
     def _kv_sharded_page_set(
         self, hash_values, host_indices, extra_info=None, *, zero_copy=False
-    ) -> bool:
+    ) -> int:
+        """Returns the pages complete for this rank: the owned pages it
+        wrote, plus the pages other ranks own (their writers report those)."""
         positions, rows = self.storage_host_pool.owned_storage_pages(host_indices)
+        unowned = len(hash_values) - len(positions)
         if not positions:
-            return True
+            return len(hash_values)
         keys = [hash_values[i] for i in positions]
         if not zero_copy:
-            return self._generic_page_set(keys, rows)
+            return self._generic_page_set(keys, rows) + unowned
         try:
-            return self._page_set_zero_copy(keys, rows, extra_info)
+            return self._page_set_zero_copy(keys, rows, extra_info) + unowned
         except Exception:
             logger.exception("Sharded storage write failed.")
-            return False
+            return unowned
 
-    def _page_set_zero_copy(self, hash_values, host_indices, extra_info=None) -> bool:
-        return all(
-            self.storage_backend.batch_set_v1(hash_values, host_indices, extra_info)
+    def _page_set_zero_copy(self, hash_values, host_indices, extra_info=None) -> int:
+        """Returns the number of pages the backend reports written, so a
+        batch it split (first page written, second rejected) counts per page."""
+        return sum(
+            bool(ok)
+            for ok in self.storage_backend.batch_set_v1(
+                hash_values, host_indices, extra_info
+            )
         )
 
     # Backup batch by batch
@@ -1822,12 +1833,15 @@ class HiCacheController:
             # Set one batch token, and record if success.
             # todo: allow partial success
             extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
-            success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
-            if not success:
+            written = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
+            if written < len(batch_hashes):
                 operation.failed = True
-                operation.unwritten_pages = len(operation.hash_value) - i
+                # Pages the backend rejected in this batch, plus the tail
+                # never attempted; pages it wrote are not counted.
+                operation.unwritten_pages = len(operation.hash_value) - i - written
                 logger.warning(
-                    f"Write page to storage: {len(batch_hashes)} pages failed."
+                    f"Write page to storage: {len(batch_hashes) - written} of "
+                    f"{len(batch_hashes)} pages failed."
                 )
                 break
 

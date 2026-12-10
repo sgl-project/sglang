@@ -2117,12 +2117,15 @@ class HybridCacheController(BaseHiCacheController):
                 prefix_keys=prefix_keys,
                 extra_info=_storage_write_extra(operation),
             )
-            success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
-            if not success:
+            written = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
+            if written < len(batch_hashes):
                 operation.failed = True
-                operation.unwritten_pages = len(operation.hash_value) - start
+                # Pages the backend rejected in this batch, plus the tail
+                # never attempted; pages it wrote are not counted.
+                operation.unwritten_pages = len(operation.hash_value) - start - written
                 logger.warning(
-                    f"Write page to storage: {len(batch_hashes)} pages failed."
+                    f"Write page to storage: {len(batch_hashes) - written} of "
+                    f"{len(batch_hashes)} pages failed."
                 )
                 break
             if prefix_keys is not None:
@@ -2160,6 +2163,9 @@ class HybridCacheController(BaseHiCacheController):
             # spans correlate to the backup root; no request_id (per-node).
             results = {}
             stopped = False
+            # The failure metrics and the non-writer success check below read
+            # the same per-page scan; skip it when neither does.
+            scan_outcomes = self.enable_storage_metrics or self.backup_skip
             for extra_info, transfers in _trailing_chain_groups(
                 operation.prefix_keys,
                 operation.hash_value,
@@ -2167,62 +2173,78 @@ class HybridCacheController(BaseHiCacheController):
                 extra_info=_storage_write_extra(operation),
             ):
                 if self.storage_stop_event.is_set():
-                    # Stopping: no new backend writes.
+                    # Stopping: no new backend writes. The groups already sent
+                    # keep their recorded outcomes; the skipped ones were
+                    # never sent, so a stop alone is not a failure.
                     stopped = True
                     break
-                results.update(
-                    self.storage_backend.batch_set_v2(transfers, extra_info=extra_info)
+                group_results = self.storage_backend.batch_set_v2(
+                    transfers, extra_info=extra_info
                 )
+                results.update(group_results)
+                if scan_outcomes:
+                    # Record this group's outcome before the next backend
+                    # call: a later group's exception must not lose it.
+                    self._record_sidecar_unwritten(operation, transfers, group_results)
             pool_hits = count_pool_hits(results)
             operation.pool_storage_result.update_extra_pool_hit_pages(pool_hits)
-            # A stop is not a failure: the groups it skipped were never sent.
-            if not stopped:
-                for transfer in backup_transfers:
-                    expected = len(transfer.keys or [])
-                    if expected == 0 and transfer.host_indices is not None:
-                        expected = int(transfer.host_indices.numel())
-                    written = sum(
-                        bool(ok) for ok in results.get(transfer.name, [])[:expected]
-                    )
-                    if written < expected:
-                        operation.sidecar_unwritten_by_pool[transfer.name] = (
-                            expected - written
-                        )
-                if operation.sidecar_unwritten_by_pool:
-                    operation.failed = True
+            if operation.sidecar_unwritten_by_pool:
+                operation.failed = True
 
         if not self.backup_skip:
             self._page_backup_kv_with_trace(operation)
         else:
-            sidecar_ok = bool(backup_transfers)
-            if sidecar_ok:
-                for transfer in backup_transfers:
-                    result = results.get(transfer.name)
-                    expected = len(transfer.keys or [])
-                    if expected == 0 and transfer.host_indices is not None:
-                        expected = int(transfer.host_indices.numel())
-                    if (
-                        not isinstance(result, (list, tuple))
-                        or len(result) != expected
-                        or not all(bool(ok) for ok in result)
-                    ):
-                        sidecar_ok = False
-                        break
-                if not sidecar_ok:
-                    # The ack drain settles the KV span on the writer rank's
-                    # evidence; a rank-sharded sidecar is not retried.
-                    logger.warning(
-                        "Write sidecar pages to storage failed (operation %d, "
-                        "%s); the sidecar span stays un-backed.",
-                        operation.id,
-                        [transfer.name for transfer in backup_transfers],
-                    )
+            # Reuse the per-group scan: every sidecar page written, no group
+            # skipped by a stop, every pool heard from.
+            sidecar_ok = (
+                bool(backup_transfers)
+                and not stopped
+                and not operation.sidecar_unwritten_by_pool
+                and all(transfer.name in results for transfer in backup_transfers)
+            )
+            if backup_transfers and not sidecar_ok:
+                # The ack drain settles the KV span on the writer rank's
+                # evidence; a rank-sharded sidecar is not retried.
+                logger.warning(
+                    "Write sidecar pages to storage failed (operation %d, "
+                    "%s); the sidecar span stays un-backed.",
+                    operation.id,
+                    [transfer.name for transfer in backup_transfers],
+                )
             operation.completed_tokens = (
                 len(operation.hash_value) * self.page_size if sidecar_ok else 0
             )
 
         if needs_backup:
             _finish_op_trace(operation)
+
+    @staticmethod
+    def _transfer_expected_pages(transfer: PoolTransfer) -> int:
+        expected = len(transfer.keys or [])
+        if expected == 0 and transfer.host_indices is not None:
+            expected = int(transfer.host_indices.numel())
+        return expected
+
+    def _record_sidecar_unwritten(
+        self,
+        operation,
+        transfers: list[PoolTransfer],
+        group_results: dict,
+    ) -> None:
+        """Count the pages a chain group's returned results left unwritten.
+
+        A malformed or short per-pool result credits nothing: the pages it
+        does not vouch for are not on storage as far as the ack can tell.
+        """
+        for transfer in transfers:
+            expected = self._transfer_expected_pages(transfer)
+            result = group_results.get(transfer.name)
+            if isinstance(result, (list, tuple)) and len(result) == expected:
+                written = sum(bool(ok) for ok in result)
+            else:
+                written = 0
+            if written < expected:
+                operation.sidecar_unwritten_by_pool[transfer.name] = expected - written
 
     def should_backup(self, transfer: PoolTransfer) -> bool:
         if not self.backup_skip:
