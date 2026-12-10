@@ -4274,21 +4274,26 @@ class UnifiedRadixCache(BasePrefixCache):
 
         buffer_mode = self.host_memory_mode == "buffer_only"
 
-        def _try_alloc_storage_hit(operation) -> bool:
+        def _try_alloc_storage_hit(
+            operation, info: Optional[_OngoingPrefetch] = None
+        ) -> bool:
             """Allocate the hit-sized bounce and launch the transfer.
             Returns False when staging pressure defers the allocation
             (buffer mode parks and retries; cache mode revokes)."""
             request = operation.handle
-            info = self.ongoing_prefetch.get(request)
             hit_tokens = operation.storage_hit_count
-            if info is None or info.operation is not operation:
-                return True  # aborted/cleaned or superseded by retry; nothing to retry
-            if operation.is_terminated():
-                if operation.deadline_expired:
-                    # Cut by the tick vote while parked: same reason as the poll.
-                    self._finish_storage_prefetch(request, 0, reason="deadline")
-                self.revoke_pending_prefetch(request)
-                return True
+            if info is None:
+                info = self.ongoing_prefetch.get(request)
+                if info is None or info.operation is not operation:
+                    return (
+                        True  # aborted/cleaned or superseded by retry; nothing to retry
+                    )
+                if operation.is_terminated():
+                    if operation.deadline_expired:
+                        # Cut by the tick vote while parked: same reason as the poll.
+                        self._finish_storage_prefetch(request, 0, reason="deadline")
+                    self.revoke_pending_prefetch(request)
+                    return True
 
             if buffer_mode and cc.prefetch_rate_limited():
                 # Pool is load-saturated: hold the KNOWN hit until staged
@@ -4455,7 +4460,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 parked_ahead = buffer_mode and bool(
                     self.buffer_pipeline.pending_hit_allocs
                 )
-                if parked_ahead or not _try_alloc_storage_hit(operation):
+                if parked_ahead or not _try_alloc_storage_hit(operation, info):
                     # Counted once at first parking, not per retry tick.
                     self._prefetch_outcome_stats["declined_rate_limited"] += 1
                     self.buffer_pipeline.pending_hit_allocs.append(operation)

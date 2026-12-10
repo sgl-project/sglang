@@ -192,6 +192,44 @@ class TestStalePrefetchHitAllocGuard(CustomTestCase):
 
         cache.discard_storage_prefetch_accounting.assert_called_once_with(handle)
 
+    def test_fresh_hit_checks_ongoing_prefetch_only_once(self):
+        class CountingDict(dict):
+            def __init__(self):
+                super().__init__()
+                self.get_calls = 0
+
+            def get(self, key, default=None):
+                self.get_calls += 1
+                return super().get(key, default)
+
+        cache = _make_minimal_buffer_cache()
+        counting = CountingDict()
+        cache.ongoing_prefetch = counting
+        cache._trim_buffer_prefetch_full_head = Mock(
+            side_effect=lambda _req, info, _op, _full, hit: (info, hit, hit)
+        )
+        handle = CacheRequestHandle("r_fresh", 0)
+        op = PrefetchOperation(handle, [1] * 512)
+        op.storage_hit_count = 512
+        op.stats_requested_tokens = 512
+        info = _OngoingPrefetch(0, RadixKey(array("q", [1] * 512)), None, op, None, {})
+        counting[handle] = info
+        cache.cache_controller.prefetch_hit_queue.put(op)
+
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=1,
+            n_ack_prefetch=0,
+            n_backup=0,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+
+        self.assertEqual(counting.get_calls, 1)
+        cache.buffer_pipeline.allocate_and_queue_prefetch.assert_called_once_with(
+            op, info, 512, 512
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
