@@ -1758,22 +1758,31 @@ class TestPrefillAdder(CustomTestCase):
 
     def test_admitted_chunk_continuation_lets_others_follow(self):
         """A continuation that makes progress leaves the pass open, whether it
-        finishes its prompt or admits one more chunk of it."""
+        finishes its prompt or shares the pass with a held continuation."""
         for case, prefix_len, prompt_len in (("finishes", 11, 12), ("chunk", 8, 48)):
             with self.subTest(case):
                 adder = self.create_shared_adder(total_bytes=16384)
-                adder.chunked_req_limit = 8
                 continuation = self.create_shared_req("continuation")
                 continuation.full_untruncated_fill_ids = list(range(prompt_len))
                 continuation.prefix_len = prefix_len
-                result = adder.add_chunked_req(continuation)
-                self.assertIs(result, continuation if case == "chunk" else None)
-                self.assertEqual(adder.can_run_list, [continuation])
                 waiting = self.create_shared_req("waiting")
                 waiting.full_untruncated_fill_ids = list(range(4))
-                adder.add_one_req(
-                    waiting, has_chunked_req=False, truncation_align_size=None
-                )
+                if case == "chunk":
+                    self.assertTrue(adder.hold_chunked_req(continuation))
+                    adder.add_one_req(
+                        waiting, has_chunked_req=True, truncation_align_size=None
+                    )
+                    adder.release_chunked_req_hold()
+                    result = adder.add_chunked_req(continuation)
+                    self.assertIs(result, continuation)
+                else:
+                    result = adder.add_chunked_req(continuation)
+                    self.assertIsNone(result)
+                    self.assertEqual(adder.can_run_list, [continuation])
+                    adder.add_one_req(
+                        waiting, has_chunked_req=False, truncation_align_size=None
+                    )
+                self.assertFalse(adder.chunked_req_waits)
                 self.assertEqual(adder.can_run_list, [continuation, waiting])
 
     def _pressured_shared_adder(self, *, running, held_tokens):
