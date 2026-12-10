@@ -73,6 +73,9 @@ pub trait TreeComponent<K: ChildKeyType> {
     /// Drop component-owned metadata after the node is removed.
     fn on_node_removed(&self, _node_id: NodeId) {}
 
+    /// React to a leaf leaving `parent`; a no-op unless overridden.
+    fn on_leaf_removed(&self, _tree_core: &mut UnifiedTreeCore<K>, _parent: NodeIdx_) {}
+
     /// Host mamba checkpoints count as a device-prefix match. Default off.
     fn host_only_checkpoint_counts_as_device(&self) -> bool {
         false

@@ -293,26 +293,27 @@ fn spared_members_keep_their_order_behind_the_marker() {
     for node in [a, b, c, other] {
         list.insert_mru(node);
     }
-    assert!(!list.has_spared());
-    // A walk spares from the LRU end toward the head.
+    assert_eq!(list.first_unspared(), Some(a));
+    // A walk carries members behind the marker from the LRU end toward the head.
     list.spare(a);
     list.spare(b);
-    assert!(list.has_spared());
+    assert!(list.is_spared(a) && list.is_spared(b) && !list.is_spared(c));
     assert_eq!(order(&list), vec![other, c, b, a]);
-    assert_eq!(list.get_first_unspared_no_lock(&arena), Some(c));
+    assert_eq!(list.first_unspared(), Some(c));
     assert_eq!(list.get_lru_no_lock(&arena), Some(a));
     assert_eq!(list.get_prev_no_lock(b, &arena), Some(c));
     // A refresh takes a member back out of the spare partition.
     list.reset_node_mru(a);
+    assert!(!list.is_spared(a));
     assert_eq!(list.get_lru_no_lock(&arena), Some(b));
     list.remove_node(b);
-    assert!(!list.has_spared());
+    assert_eq!(list.first_unspared(), Some(c));
     list.validate();
 }
 
 #[test]
 fn unspare_returns_only_spared_members_to_the_unspared_lru_end() {
-    let (arena, _root, a, b, c, other) = arena_chain();
+    let (_arena, _root, a, b, c, other) = arena_chain();
     let mut list = UnifiedLRUList::new(ValueSlotIdx::device(FULL));
     for node in [a, b, c] {
         list.insert_mru(node);
@@ -320,13 +321,14 @@ fn unspare_returns_only_spared_members_to_the_unspared_lru_end() {
     list.spare(a);
     // A split's new node lands beside its child, inside the partition.
     list.insert_after(a, other);
+    assert!(list.is_spared(other));
     list.unspare(c);
     assert_eq!(order(&list), vec![c, b, a, other]);
     list.unspare(other);
     assert_eq!(order(&list), vec![c, b, other, a]);
-    assert_eq!(list.get_first_unspared_no_lock(&arena), Some(other));
+    assert_eq!(list.first_unspared(), Some(other));
     list.unspare(a);
-    assert!(!list.has_spared());
+    assert!(!list.is_spared(a));
     assert_eq!(order(&list), vec![c, b, other, a]);
     list.validate();
 }

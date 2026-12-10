@@ -528,6 +528,8 @@ pub struct ComponentState {
     pub(crate) evict_device_request_cnt: usize,
     /// Whether the SWA walk still passes over branch tails.
     pub(crate) evict_device_spares_tails: bool,
+    /// Spared nodes to recheck once the running walk ends.
+    pub(crate) evict_device_pending_recheck: Vec<NodeIdx_>,
     /// The walk evicts this component alone from device leaves, never collapsing
     /// a leaf with its Full value (a joint walk's SWA side).
     pub(crate) evict_device_strip_only: bool,
@@ -3688,6 +3690,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             "deleting node {node_id} while it is queued for a write-back demote"
         );
         let node_handle = self.arena.node(node_id).id;
+        let parent = self.arena.node(node_id).parent();
         // Arena slots are reused, so discard tracking before freeing the node.
         self.full_coexisting_host_nodes.discard(node_id);
         if let Some(joint_lru) = &mut self.joint_lru {
@@ -3701,6 +3704,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             .expect("remove_leaf_from_parent_: a deletable leaf");
         for component in &self.components {
             component.on_node_removed(node_handle);
+        }
+        for i in 0..self.components.len() {
+            let component = Arc::clone(&self.components[i]);
+            component.on_leaf_removed(self, parent);
         }
     }
 

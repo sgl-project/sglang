@@ -201,9 +201,16 @@ impl UnifiedLRUList {
         }
     }
 
-    /// Whether the spare partition holds any member.
-    pub fn has_spared(&self) -> bool {
-        self.cell_(SPARED).next != TAIL
+    /// Whether a member sits in the spare partition.
+    pub fn is_spared(&self, node_id: NodeIdx_) -> bool {
+        let cell = Self::cell_of_(node_id);
+        self.in_list_(cell) && self.cell_(cell).spared
+    }
+
+    /// The member right after the spare marker toward the head, locked or not.
+    pub fn first_unspared(&self) -> Option<NodeIdx_> {
+        let prev = self.cell_(SPARED).prev;
+        (prev != HEAD).then(|| Self::node_of_(prev))
     }
 
     /// Re-rank the `should_include` nodes from `node_id` up to its root
@@ -312,14 +319,6 @@ impl UnifiedLRUList {
     /// The least-recently-used member satisfying `pred`.
     pub fn get_lru_where(&self, pred: impl FnMut(NodeIdx_) -> bool) -> Option<NodeIdx_> {
         self.get_prev_where_(TAIL, pred)
-    }
-
-    /// The least-recent unlocked member outside the spare partition.
-    pub fn get_first_unspared_no_lock<K: ChildKeyType>(
-        &self,
-        arena: &NodeArena<K>,
-    ) -> Option<NodeIdx_> {
-        self.get_prev_where_(SPARED, |id| arena.node(id).lock_ref_(self.slot) == 0)
     }
 
     /// Number of member cells, excluding the sentinels.

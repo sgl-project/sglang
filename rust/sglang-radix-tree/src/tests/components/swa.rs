@@ -3557,9 +3557,80 @@ fn device_walk_starts_past_the_tails_an_earlier_walk_spared() {
     tc.evict_device_end(SWA);
     assert!(!tc.arena.has_device_value(busy_head, SWA));
     let lru = tc.device_lru_list(SWA);
-    assert!(lru.has_spared());
-    assert_eq!(lru.get_first_unspared_no_lock(&tc.arena), Some(busy_tail));
+    assert!(lru.is_spared(idle_tail));
+    assert_eq!(lru.first_unspared(), Some(busy_tail));
     assert_eq!(lru.get_lru_no_lock(&tc.arena), Some(idle_tail));
+    tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn device_walk_rechecks_a_short_leaf_below_a_freed_window() {
+    let mut tc = swa_core(/* window = */ 4, /* page_size = */ 1);
+    let (mut conv, mut idle) = (vec![], vec![]);
+    let window = swa_extend(&mut tc, &mut conv, &[1, 2, 3, 4]);
+    let short = swa_extend(&mut tc, &mut conv, &[5]);
+    let idle_tail = swa_extend(&mut tc, &mut idle, &[10, 11, 12, 13]);
+    for node in [window, short, idle_tail] {
+        store_swa_device(&mut tc, node);
+    }
+    // Window, idle tail, short leaf from least to most recent.
+    for node in [window, idle_tail, short] {
+        tc.device_lru_list_mut(SWA).reset_node_mru(node);
+    }
+
+    // Every window is a tail, so the walk reclaims the oldest: the window.
+    tc.evict_device_start(SWA, 4);
+    assert_eq!(swa_tombstone_steps(&mut tc), None);
+    tc.evict_device_end(SWA);
+    assert!(!tc.arena.has_device_value(window, SWA));
+    // The short leaf has no full window left, so it goes before the idle tail.
+    tc.evict_device_start(SWA, 1);
+    assert_eq!(swa_tombstone_steps(&mut tc), Some(tc.arena.node(short).id));
+    tc.evict_device_end(SWA);
+    assert!(tc.arena.has_device_value(idle_tail, SWA));
+    tc.sanity_check(&[], &[]);
+}
+
+// Run one SWA walk until it frees `tokens`, evicting the leaves it selects.
+fn swa_walk(tc: &mut UnifiedTreeCore<Vec<i64>>, tokens: usize) {
+    tc.evict_device_start(SWA, tokens);
+    let mut tracker = swa_tracker();
+    loop {
+        let (leaf, step) = tc.evict_device_next_node(SWA, &tracker);
+        let step = match leaf {
+            Some(leaf) => tc.evict_device_leaf(leaf, false).unwrap().1,
+            None if step.tracker.is_empty() => break,
+            None => step,
+        };
+        let freed = step.tracker.get(&SWA).copied().unwrap_or(0);
+        tracker.insert(SWA, tracker[&SWA] + freed);
+    }
+    tc.evict_device_end(SWA);
+}
+
+#[test]
+fn device_walk_rechecks_the_window_above_a_freed_window() {
+    let mut tc = swa_core(/* window = */ 4, /* page_size = */ 1);
+    let (mut conv, mut idle) = (vec![], vec![]);
+    let top = swa_extend(&mut tc, &mut conv, &[1, 2, 3, 4]);
+    let mid = swa_extend(&mut tc, &mut conv, &[5, 6]);
+    let leaf = swa_extend(&mut tc, &mut conv, &[7]);
+    let idle_tail = swa_extend(&mut tc, &mut idle, &[10, 11, 12, 13]);
+    for node in [top, mid, leaf, idle_tail] {
+        store_swa_device(&mut tc, node);
+    }
+    // Mid, idle tail, top, leaf from least to most recent.
+    for node in [mid, idle_tail, top, leaf] {
+        tc.device_lru_list_mut(SWA).reset_node_mru(node);
+    }
+
+    // Every window is a tail, so the walk reclaims the oldest: mid.
+    swa_walk(&mut tc, 2);
+    assert!(!tc.arena.has_device_value(mid, SWA));
+    // Top and the leaf now end no usable branch, so they go before the idle tail.
+    swa_walk(&mut tc, 5);
+    assert!(!tc.arena.has_device_value(top, SWA));
+    assert!(tc.arena.has_device_value(idle_tail, SWA));
     tc.sanity_check(&[], &[]);
 }
 
@@ -3819,7 +3890,7 @@ fn internal_swa_backup_guards_keep_the_existing_inline_tombstone() {
 #[test]
 fn internal_swa_resume_preserves_new_request_and_dma_locks() {
     for pending_backup in [false, true] {
-        let (mut tc, [a, b, _]) = internal_swa_write_back_fixture(2, 1, false);
+        let (mut tc, [a, _, _]) = internal_swa_write_back_fixture(2, 1, false);
         tc.evict_device_start(SWA, 3);
         request_internal_swa_backup(&mut tc, a, 1);
         let idx = tc.arena.resolve(a).unwrap();
@@ -3834,7 +3905,8 @@ fn internal_swa_resume_preserves_new_request_and_dma_locks() {
         assert!(tc.arena.has_device_value(idx, SWA));
         tc.arena.node_mut(idx).write_through_pending_id = None;
         swa.release_component_lock(&mut tc, idx, &lock.to_dec_params(), false);
-        request_internal_swa_backup(&mut tc, b, 2);
+        // The first pass never passed the rescued A, so it offers A again once released.
+        request_internal_swa_backup(&mut tc, a, 1);
         tc.evict_device_end(SWA);
         tc.sanity_check(&[], &[]);
     }

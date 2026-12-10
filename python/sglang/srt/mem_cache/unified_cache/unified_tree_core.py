@@ -359,11 +359,6 @@ class UnifiedLRUList:
             self._remove_node(self.cursor)
         self._add_node_after(self.tail.lru_prev[self._pt], self.cursor)
 
-    def cursor_begin_after_spared(self):
-        if self.cursor.lru_prev[self._pt] is not None:
-            self._remove_node(self.cursor)
-        self._add_node_after(self.spared, self.cursor)
-
     def spare(self, node: UnifiedTreeNode):
         """Move ``node`` to the most recent end of the spare partition."""
         self._remove_node(node)
@@ -376,14 +371,16 @@ class UnifiedLRUList:
             self._remove_node(node)
             self._add_node_after(self.spared.lru_prev[self._pt], node)
 
-    def has_spared(self) -> bool:
-        x = self.spared.lru_next[self._pt]
-        if x is self.cursor:
-            x = x.lru_next[self._pt]
-        return x is not self.tail
+    def is_spared(self, node: UnifiedTreeNode) -> bool:
+        return node.id in self._spared_ids
 
-    def get_first_unspared_no_lock(self):
-        return self.get_prev_no_lock(self.spared, check_id=False)
+    def first_unspared(self) -> Optional[UnifiedTreeNode]:
+        """The member right after the spare marker toward the head, locked or not;
+        None at the head or at the session partition sentinel."""
+        x = self.spared.lru_prev[self._pt]
+        if x is self.cursor:
+            x = x.lru_prev[self._pt]
+        return None if x is self.head or x is self.mid else x
 
     def cursor_next(self, *, host_lock: bool = False):
         pt = self._pt
@@ -2588,11 +2585,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             component.discard_deleted_session_leaf(node)
 
         key = node.key.child_key(self.page_size)
-        v = node.parent.children.pop(key, None)
+        parent = node.parent
+        v = parent.children.pop(key, None)
         assert v == node
         # Deleted nodes must not linger in duplicate tracking as ghosts.
         self.full_host_duplicates.pop(node.id, None)
         self._unregister_node(node)
+        for component in self.components:
+            component.on_leaf_removed(parent)
 
     def _evict_component_and_detach_lru(
         self,

@@ -1030,8 +1030,9 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
 
     @requires_swa_only
     def test_swa_evict_treats_a_window_above_a_tombstone_as_stale(self):
-        """A window right above a freed node ends no branch,
-        so it goes before an older conversation's tail."""
+        """A window right above a freed node ends no branch, and the short leaf below
+        the freed node has no full window; both go before an older conversation's tail.
+        """
         page_size = self.cfg.page_size
         if self.cfg.sliding_window_size <= 2 * page_size:
             self.skipTest("needs a freed page and a live page within one window")
@@ -1049,7 +1050,9 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         params.set_evicted_seqlen(ComponentType.SWA, len(chunk) + page_size)
         cache.insert(params)
 
+        # No match between the evictions: a match refreshes what it reads.
         self._swa_evict(cache, len(chunk))
+        self._swa_evict(cache, page_size)
         self.assertEqual(self._swa_match_len(cache, idle), len(idle))
         self.assertEqual(self._swa_match_len(cache, chunk), 0)
         cache.sanity_check()
@@ -1065,7 +1068,8 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
     @requires_swa_only
     def test_swa_evict_spares_a_finished_prompt_end(self):
         """A follow-up that re-renders the reply resumes at the previous prompt end,
-        so that window outlives an older conversation's while the reply sits below it."""
+        so that window outlives an older conversation's while the reply sits below it.
+        """
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)
         older, prompt, reply = self._swa_window_seqs(
             allocator, (1, 1), (5000, 1), (9000, 1)
@@ -1097,6 +1101,207 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self.assertEqual(self._swa_match_len(cache, prompt), 0)
         follow_up = next_prompt + self._make_seq(7000, 1)
         self.assertEqual(self._swa_match_len(cache, follow_up), len(next_prompt))
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_rechecks_a_fork_that_lost_a_branch(self):
+        """A spared fork whose other branch Full eviction deletes ends no branch any
+        more, so the next walk frees it before an older conversation's tail."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        fork, dropped, idle, kept, chat = self._swa_window_seqs(
+            allocator, (5000, 1), (6000, 1), (1000, 1), (7000, 1), (9000, 2)
+        )
+        # The dropped branch keeps Full KV only, as a request that freed its SWA.
+        value = self._alloc(allocator, len(fork + dropped))
+        params = InsertParams(key=RadixKey(array("q", fork + dropped)), value=value)
+        params.set_evicted_seqlen(ComponentType.SWA, len(fork + dropped))
+        cache.insert(params)
+        for tokens in (fork, idle, fork + kept, chat):
+            self._insert(cache, allocator, req_to_token_pool, tokens)
+        # Spares the fork, the kept branch and the idle tail; frees chat's stale window.
+        self._swa_evict(cache, len(fork))
+        # Deletes the dropped branch, the oldest Full leaf,
+        # with no match, since a match would refresh the fork.
+        cache.evict(EvictParams(num_tokens=len(dropped)))
+
+        self._swa_evict(cache, len(fork))
+        self.assertEqual(self._swa_match_len(cache, idle), len(idle))
+        self.assertEqual(self._swa_match_len(cache, fork), 0)
+        cache.sanity_check()
+
+    def _insert_prompt_end(self, cache, allocator, tokens) -> None:
+        value = self._alloc(allocator, len(tokens))
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", tokens)), value=value, swa_prompt_end=True
+            )
+        )
+
+    @requires_swa_only
+    def test_swa_evict_spares_only_the_deepest_prompt_end_on_a_path(self):
+        """Prompt ends checkpointed at two, one, then three windows: the third runs
+        through both earlier ones, so both go before an older conversation's tail."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        idle, path = self._swa_window_seqs(allocator, (1000, 1), (5000, 3))
+        self._insert(cache, allocator, req_to_token_pool, idle)
+        window = len(path) // 3
+        for end in (2 * window, window, 3 * window):
+            self._insert_prompt_end(cache, allocator, path[:end])
+
+        self._swa_evict(cache, 2 * window)
+        self.assertEqual(self._swa_match_len(cache, idle), len(idle))
+        self.assertEqual(self._swa_match_len(cache, path[:window]), 0)
+        self.assertEqual(self._swa_match_len(cache, path[: 2 * window]), 0)
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_keeps_lru_order_for_a_window_locked_while_passed(self):
+        """A window locked when a walk passes it keeps its LRU place, so after an
+        unlock without an access it still goes before younger tails."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        older, younger, chat = self._swa_window_seqs(
+            allocator, (1000, 1), (2000, 1), (9000, 2)
+        )
+        older_node = self._insert(
+            cache, allocator, req_to_token_pool, older
+        ).last_device_node
+        for tokens in (younger, chat):
+            self._insert(cache, allocator, req_to_token_pool, tokens)
+        lock = cache.inc_lock_ref(older_node)
+        # Passes both conversations' windows and frees chat's stale one.
+        self._swa_evict(cache, len(older))
+        cache.dec_lock_ref(older_node, lock.to_dec_params())
+
+        self._swa_evict(cache, len(older))
+        self.assertEqual(self._swa_match_len(cache, older), 0)
+        self.assertEqual(self._swa_match_len(cache, younger), len(younger))
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_rechecks_a_window_unlocked_after_going_stale(self):
+        """A window that a walk passed while it was locked, and that is stale once
+        unlocked, goes before an older conversation's tail."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        older, chat, other = self._swa_window_seqs(
+            allocator, (1000, 1), (2000, 2), (9000, 2)
+        )
+        self._insert(cache, allocator, req_to_token_pool, older)
+        # From the insert, not a match: a match would refresh chat's windows.
+        tail = self._insert(cache, allocator, req_to_token_pool, chat).last_device_node
+        self._insert(cache, allocator, req_to_token_pool, other)
+        half = len(chat) // 2
+        head = cache.tree_core.get_parent_node_id(tail)
+        lock = cache.inc_lock_ref(head)
+        # Passes older, chat's locked head and its tail; frees other's stale window.
+        self._swa_evict(cache, half)
+        cache.dec_lock_ref(head, lock.to_dec_params())
+
+        self._swa_evict(cache, half)
+        self.assertEqual(self._swa_match_len(cache, older), len(older))
+        self.assertEqual(self._swa_match_len(cache, chat[:half]), 0)
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_rechecks_a_leaf_that_gains_a_child(self):
+        """A spared leaf that a later chunk extends by more than a window is stale,
+        though the insert refreshes only the window behind its new end."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        older, chunk, other, next_chunk = self._swa_window_seqs(
+            allocator, (1000, 1), (2000, 1), (9000, 2), (3000, 2)
+        )
+        for tokens in (older, chunk, other):
+            self._insert(cache, allocator, req_to_token_pool, tokens)
+        self._swa_evict(cache, len(chunk))
+        self._insert(cache, allocator, req_to_token_pool, chunk + next_chunk)
+
+        self._swa_evict(cache, len(chunk))
+        self.assertEqual(self._swa_match_len(cache, older), len(older))
+        self.assertEqual(self._swa_match_len(cache, chunk), 0)
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_rechecks_a_short_leaf_below_a_freed_window(self):
+        """Freeing a window strands the short leaf below it, which then goes before an
+        older conversation's tail."""
+        if self.cfg.sliding_window_size <= self.cfg.page_size:
+            self.skipTest("needs a leaf shorter than one window")
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        if not isinstance(cache.tree_core, UnifiedTreeCore):
+            self.skipTest("orders the Python core's window LRU by hand")
+        window, idle = self._swa_window_seqs(allocator, (5000, 1), (1000, 1))
+        short = self._make_seq(6000, 1)
+        self._insert(cache, allocator, req_to_token_pool, window)
+        leaf = self._insert(
+            cache, allocator, req_to_token_pool, window + short
+        ).last_device_node
+        idle_leaf = self._insert(
+            cache, allocator, req_to_token_pool, idle
+        ).last_device_node
+        # Window, idle tail, short leaf from least to most recent.
+        lru = cache.tree_core.lru_lists[ComponentType.SWA]
+        for node_id in (idle_leaf, leaf):
+            lru.reset_node_mru(cache.tree_core.node_by_id(node_id))
+        # Every window is a tail, so the walk reclaims the oldest: the window.
+        self._swa_evict(cache, len(window))
+        self._swa_evict(cache, len(short))
+        self.assertEqual(self._swa_match_len(cache, idle), len(idle))
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_rechecks_the_window_above_a_freed_window(self):
+        """Freeing a window leaves the spared window above it ending no usable branch,
+        so it goes before an older conversation's tail."""
+        window_pages = -(-self.cfg.sliding_window_size // self.cfg.page_size)
+        if window_pages < 3:
+            self.skipTest("needs a window of three pages or more")
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        if not isinstance(cache.tree_core, UnifiedTreeCore):
+            self.skipTest("orders the Python core's window LRU by hand")
+        top, idle = self._swa_window_seqs(allocator, (5000, 1), (1000, 1))
+        mid = self._make_seq(6000, window_pages // 2)
+        short = self._make_seq(7000, 1)
+        for tokens in (top, top + mid):
+            self._insert(cache, allocator, req_to_token_pool, tokens)
+        leaf_id = self._insert(
+            cache, allocator, req_to_token_pool, top + mid + short
+        ).last_device_node
+        idle_id = self._insert(
+            cache, allocator, req_to_token_pool, idle
+        ).last_device_node
+        leaf = cache.tree_core.node_by_id(leaf_id)
+        # Mid, idle tail, top, short leaf from least to most recent.
+        lru = cache.tree_core.lru_lists[ComponentType.SWA]
+        for node in (
+            leaf.parent,
+            cache.tree_core.node_by_id(idle_id),
+            leaf.parent.parent,
+            leaf,
+        ):
+            lru.reset_node_mru(node)
+
+        # Every window is a tail, so the walk reclaims the oldest: mid.
+        self._swa_evict(cache, len(mid))
+        self._swa_evict(cache, len(top) + len(short))
+        self.assertEqual(self._swa_match_len(cache, idle), len(idle))
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_reclaims_past_a_fork_its_own_walk_made_stale(self):
+        """Freeing one branch of a spared fork mid-walk leaves the fork stale; the walk
+        still reclaims every spared window it needs, in LRU order."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        fork, first, second = self._swa_window_seqs(
+            allocator, (5000, 1), (6000, 1), (7000, 1)
+        )
+        self._insert(cache, allocator, req_to_token_pool, fork + first)
+        # Refresh the fork so the first branch is the least recent window.
+        self._swa_match_len(cache, fork)
+        self._insert(cache, allocator, req_to_token_pool, fork + second)
+
+        name = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        result = cache.evict(EvictParams(window_num_tokens={name: 3 * len(fork)}))
+        self.assertEqual(result.window_num_tokens_evicted[name], 3 * len(fork))
+        self.assertEqual(self._swa_match_len(cache, fork + second), 0)
         cache.sanity_check()
 
     @requires_swa_only
