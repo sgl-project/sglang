@@ -352,8 +352,16 @@ pub fn into_requests(
         None => (0..n)
             .map(|_| Rid::from(policy.new_generation_id("")))
             .collect(),
-        Some(OneOrMany::One(r)) if !is_batch => vec![client_rid(&r)],
+        Some(OneOrMany::One(r)) if !is_batch => {
+            policy
+                .reject_reserved_caller_rid(&r)
+                .map_err(Error::Validation)?;
+            vec![client_rid(&r)]
+        }
         Some(OneOrMany::One(r)) => {
+            policy
+                .reject_reserved_caller_rid(&r)
+                .map_err(Error::Validation)?;
             check_broadcast_budget(r.len(), n, "rid")?;
             // Uniquify AFTER the `_{i}` split, so the split index stays part of
             // the rid the client gets back.
@@ -365,6 +373,11 @@ pub fn into_requests(
                     "rid list length {} does not match batch size {n}",
                     v.len()
                 )));
+            }
+            for r in &v {
+                policy
+                    .reject_reserved_caller_rid(r)
+                    .map_err(Error::Validation)?;
             }
             // Python `_validate_rid_uniqueness`. `from_client` below would make
             // even these unique, so this is parity rather than safety: Python

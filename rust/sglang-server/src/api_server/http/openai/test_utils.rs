@@ -493,6 +493,41 @@ for rid in sys.argv[2:]:
 }
 
 #[tokio::test]
+async fn generate_rejects_reserved_caller_rids_when_score_owner_is_set() {
+    let owner = "acbd1234acbd1234acbd1234acbd1234";
+    let args = Arc::new(ServerArgs {
+        activation_monitor_score_owner: Some(owner.into()),
+        ..(*server_args()).clone()
+    });
+    let formatter =
+        sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
+    let state = answering_app_state_with_item(args, formatter, None, |rid| chunk(rid, "ok", true));
+    let app = crate::api_server::http::native_api::routes().with_state(state);
+
+    for body in [
+        json!({"input_ids": [1], "rid": ""}),
+        json!({"input_ids": [1], "rid": "a"}),
+        json!({"input_ids": [1], "rid": "am1_"}),
+        json!({"input_ids": [1], "rid": "am1_x"}),
+        json!({"input_ids": [1], "rid": "chatcmpl-am1_x"}),
+        json!({"input_ids": [1], "rid": "cmpl-am1_x"}),
+        json!({"input_ids": [[1], [2]], "rid": "a"}),
+        json!({"input_ids": [[1], [2]], "rid": ["ok", "am"]}),
+    ] {
+        let response = post_json(app.clone(), "/generate", body.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    for body in [
+        json!({"input_ids": [1], "rid": "caller-id"}),
+        json!({"input_ids": [[1], [2]], "rid": ["ok-1", "ok-2"]}),
+    ] {
+        let response = post_json(app.clone(), "/generate", body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn dropping_indexed_stream_aborts_its_live_call() {
     use crate::tokenizer_manager::wiring::AbortSource;
 
