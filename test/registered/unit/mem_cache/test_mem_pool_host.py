@@ -993,6 +993,49 @@ class TestHostPoolGroup(CustomTestCase):
         self.assertEqual(group.available_size(PoolName.DRAFT), 2)
         self.assertEqual(group.available_size(PoolName.MAMBA), 0)
 
+    def test_failed_merged_backup_leaves_cached_pages_for_single_node_retries(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        group = self._group(kv=4, mamba=1)
+        cached_pages = list(group.alloc(4).split(1))
+        group.alloc(1, pool=PoolName.MAMBA)
+        state_reclaim = unittest.mock.Mock(return_value=0)
+        group.get_entry(PoolName.MAMBA).host_evict_fn = state_reclaim
+
+        def evict_full(count):
+            group.free(torch.cat([cached_pages.pop() for _ in range(count)]))
+            return count
+
+        controller = HybridCacheController.__new__(HybridCacheController)
+        controller.mem_pool_host = group
+        controller.write_queue = []
+        cache = SimpleNamespace(cache_controller=controller, evict_host=evict_full)
+
+        def backup(nodes):
+            rows = torch.arange(len(nodes))
+            state = PoolTransfer(name=PoolName.MAMBA, device_indices=rows)
+            return UnifiedRadixCache._execute_kv_backup(
+                cache, -1, rows, {ComponentType.MAMBA: [state]}, [], node_ids=nodes
+            )
+
+        self.assertIsNone(backup([1, 2]))
+        self.assertEqual(len(cached_pages), 4)
+        self.assertIsNone(backup([1]))
+        self.assertIsNone(backup([2]))
+        self.assertEqual(len(cached_pages), 3)
+
+        # With enough Full slots the merged allocation reaches the full side pool.
+        evict_full(1)
+        state_reclaim.reset_mock()
+        self.assertIsNone(backup([1, 2]))
+        state_reclaim.assert_not_called()
+        self.assertEqual(group.available_size(), 2)
+        self.assertEqual(controller.write_queue, [])
+
     def test_write_rolls_back_unsubmitted_pools_on_side_allocation_failure(self):
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
             HybridCacheController,

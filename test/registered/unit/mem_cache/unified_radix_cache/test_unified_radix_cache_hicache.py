@@ -136,6 +136,7 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         nodes = [self._insert(cache, allocator, seq) for seq in self.seqs]
         self.assertEqual(list(cache.queued_backups), nodes)
         self.assertEqual(cache.ongoing_write_through, {})
+        self.assertTrue(cache.transfers_in_flight())
         for n in nodes:
             self.assertFalse(cache.tree_core.is_backuped(n))
             self.assertIsNone(cache.tree_core.get_write_through_pending_id(n))
@@ -147,11 +148,17 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         self.assertEqual(cache.queued_backups, {})
         self.assertEqual(cache.cache_controller.ack_write_queue[-1].node_ids, nodes)
         self._assert_all_backed_up(cache, nodes)
+        self.assertFalse(cache.transfers_in_flight())
 
     def test_kv_sharded_batch_breaks_where_the_owner_cycle_restarts(self):
-        for phases, start_owners in (((0, 2, 4), [0]), ((0, 0, 2), [0, 0])):
+        for phases, start_owners in (
+            ((0, 2, 4), [0]),
+            ((0, 0, 2), [0]),
+            ((0, 1, 3), [0, 1]),
+        ):
             with self.subTest(phases=phases):
                 cache, allocator = self._build()
+                cache.kv_shard_size = 2
                 nodes = [self._insert(cache, allocator, seq) for seq in self.seqs]
                 owners = []
                 host_pool = cache.cache_controller.mem_pool_host

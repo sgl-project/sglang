@@ -4815,7 +4815,7 @@ def test_fresh_swa_leaf_forwards_buffer_split_action(backend, window):
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("buffer_only", [False, True])
 @pytest.mark.parametrize("inserted_len", [0, 2])
-def test_buffer_only_insert_lists_each_unbacked_ancestor_once(
+def test_queued_insert_lists_each_unbacked_ancestor_once(
     backend, buffer_only, inserted_len
 ):
     core = _tree_core(backend)
@@ -4839,11 +4839,7 @@ def test_buffer_only_insert_lists_each_unbacked_ancestor_once(
     nodes = [node.node_id for node in path]
     # Nodes the request already inserted are not counted, so the first backup carries them.
     first = inserted_len + 1
-    if buffer_only:
-        # A buffer-only walk lists each node once: later chains stop at the previous tail.
-        assert chains == [nodes[:first]] + [[node] for node in nodes[first:]]
-    else:
-        assert chains == [nodes[:end] for end in range(first, len(nodes) + 1)]
+    assert chains == [nodes[:first]] + [[node] for node in nodes[first:]]
 
 
 def test_python_fresh_swa_leaf_cap_rejects_write_through_ack():

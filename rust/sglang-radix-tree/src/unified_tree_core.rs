@@ -327,7 +327,7 @@ pub(crate) struct InsertWalkState<K: ChildKeyType> {
     result: Option<InsertResult>,
     /// Emitted actions awaiting the next barrier flush (or the final step).
     pub(crate) pending_actions: CacheActions,
-    /// The node the walk's last buffer-only backup ended on; later chains stop there.
+    /// The node the walk's last queued backup ended on; later chains stop there.
     backup_chain_tail: Option<NodeId>,
 }
 
@@ -4950,11 +4950,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.build_backup_kv_action_(self.arena.node(node_id), false))
     }
 
-    /// The walk's write-through backup for a node; buffer-only chains stop where the
-    /// previous one ended.
+    /// Queued backups already hold the ancestors from the previous walk step.
     fn insert_backup_action_(&self, state: &mut InsertWalkState<K>, node_id: NodeIdx_) -> BackupKV {
         let node = self.arena.node(node_id);
-        if !self.is_host_memory_buffer_only {
+        if self.enable_external_cache_linker {
             return self.build_backup_kv_action_(node, /* write_back = */ false);
         }
         let stop_at = state.backup_chain_tail.replace(node.id);

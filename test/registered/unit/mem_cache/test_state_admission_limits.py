@@ -403,6 +403,7 @@ class TestCachedStateHitMakesProgress(unittest.TestCase):
 
         for idle in (True, False):
             cache = SimpleNamespace(
+                queued_backups={},
                 ongoing_write_through={},
                 ongoing_load_back={},
                 ongoing_backup={},

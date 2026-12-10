@@ -372,10 +372,10 @@ class UnifiedRadixCache(BasePrefixCache):
         for component in self.components.values():
             component.tree_core = self.tree_core
 
-        if (
-            page_interleave_shard_size(params.token_to_kv_pool_allocator) > 1
-            and not self.tree_core.supports_rotation_base
-        ):
+        self.kv_shard_size = page_interleave_shard_size(
+            params.token_to_kv_pool_allocator
+        )
+        if self.kv_shard_size > 1 and not self.tree_core.supports_rotation_base:
             # A core that does not model rotation_base would never decline a
             # cross-base graft, and the resulting cached path's page owners are
             # not one cyclic run: later readers take a negative allgather pad or
@@ -2812,9 +2812,10 @@ class UnifiedRadixCache(BasePrefixCache):
         start_owner=None,
     ):
         """Allocate host slots and queue a single-node or batched D->H backup."""
+        allow_reclaim = node_ids is None or len(node_ids) == 1
         kv_tokens = len(device_value)
         anchor_entry = self.cache_controller.mem_pool_host.anchor_entry
-        if (
+        if allow_reclaim and (
             anchor_entry.host_pool.shared_allocation_domain is None
             or anchor_entry.host_evict_fn is None
         ):
@@ -2831,6 +2832,8 @@ class UnifiedRadixCache(BasePrefixCache):
         optional_kwargs = {}
         if node_ids is not None:
             optional_kwargs["node_ids"] = node_ids
+        if not allow_reclaim:
+            optional_kwargs["allow_reclaim"] = False
         if start_owner is not None:
             optional_kwargs["start_owner"] = start_owner
         # Defer submission so the next flush can merge pending node backups.
@@ -5487,7 +5490,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # The buffer-mode pipeline (storage without a host pool) tracks its
         # own device-to-host copies and load-backs.
         return bool(
-            self.ongoing_write_through
+            self.queued_backups
+            or self.ongoing_write_through
             or self.ongoing_load_back
             or self.ongoing_backup
             or self.ongoing_prefetch
@@ -5545,14 +5549,15 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
         self._backup_queued_batch(batch)
 
-    @staticmethod
-    def _continues_rotation(spec: _NodeBackupSpec, next_phase: Optional[int]) -> bool:
+    def _continues_rotation(
+        self, spec: _NodeBackupSpec, next_phase: Optional[int]
+    ) -> bool:
         """Whether a merged host allocation can carry the spec's Full KV: a KV-sharded
         batch draws owners in one cycle from its first page."""
         return (
             spec.rotation_phase is None
             or next_phase is None
-            or spec.rotation_phase == next_phase
+            or (spec.rotation_phase - next_phase) % self.kv_shard_size == 0
         )
 
     def _ancestors_first(

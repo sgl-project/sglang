@@ -3238,7 +3238,7 @@ fn write_back_defers_swa_window_backup_until_eviction() {
 }
 
 #[test]
-fn buffer_only_insert_lists_each_unbacked_ancestor_once() {
+fn queued_insert_lists_each_unbacked_ancestor_once() {
     for (buffer_only, inserted_len) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
         let mut tc = core();
         // One node per token, so the path holds four unbacked nodes.
@@ -3271,16 +3271,9 @@ fn buffer_only_insert_lists_each_unbacked_ancestor_once() {
             .collect();
         // Nodes the request already inserted are not counted, so the first backup carries them.
         let first = inserted_len + 1;
-        let expected: Vec<Vec<NodeId>> = if buffer_only {
-            // Later chains stop at the node the walk's previous backup ended on.
-            std::iter::once(path[..first].to_vec())
-                .chain(path[first..].iter().map(|&node| vec![node]))
-                .collect()
-        } else {
-            (first..=path.len())
-                .map(|len| path[..len].to_vec())
-                .collect()
-        };
+        let expected: Vec<Vec<NodeId>> = std::iter::once(path[..first].to_vec())
+            .chain(path[first..].iter().map(|&node| vec![node]))
+            .collect();
         assert_eq!(
             chains, expected,
             "buffer_only={buffer_only} inserted_len={inserted_len}"

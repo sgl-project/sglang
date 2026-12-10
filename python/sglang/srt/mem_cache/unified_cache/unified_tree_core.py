@@ -474,7 +474,7 @@ class _InsertWalkState(msgspec.Struct):
     overlap_prefix_len: int = 0
     # Emitted actions awaiting the next barrier flush (or the final step).
     pending_actions: list[CacheAction | ComponentAction] = []
-    # The node the walk's last buffer-only backup ended on; later chains stop there.
+    # The node the walk's last queued backup ended on; later chains stop there.
     backup_chain_tail: Optional[NodeId] = None
 
 
@@ -3011,9 +3011,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_backup_action(
         self, state: _InsertWalkState, node: UnifiedTreeNode
     ) -> BackupKV:
-        """The walk's write-through backup for a node; buffer-only chains stop where
-        the previous one ended."""
-        if not self.is_host_memory_buffer_only:
+        """Queued backups already hold the ancestors from the previous walk step."""
+        if self.enable_external_cache_linker:
             return self._build_backup_kv_action(node)
         stop_at, state.backup_chain_tail = state.backup_chain_tail, node.id
         return self._build_backup_kv_action(node, stop_at=stop_at)
