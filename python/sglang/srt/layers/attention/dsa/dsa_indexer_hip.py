@@ -605,12 +605,15 @@ _FILTER_TOPK_MIN_SCORES = 26 << 20
 
 
 def _filter_topk_supported(indexer) -> bool:
-    """The indexer's fixed half of filter_topk_usable: gfx950, fp8 index K of the
-    kernel's shape, and FlyDSL prefill logits, whose scores the filter reproduces."""
+    """The indexer's fixed half of filter_topk_usable: SGLANG_DSA_FUSE_TOPK, gfx950,
+    fp8 index K of the kernel's shape, and FlyDSL prefill logits, whose scores the
+    filter reproduces."""
     from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
+    from sglang.srt.environ import envs
 
     return (
-        _is_gfx95
+        envs.SGLANG_DSA_FUSE_TOPK.get()
+        and _is_gfx95
         and not indexer.fp4_index_k
         and indexer.n_heads == filter_hip.NUM_HEADS
         and indexer.head_dim == filter_hip.HEAD_DIM
@@ -626,13 +629,11 @@ def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -
     gathered index K rows can come from prefill_filter_topk_hip: the top-k of the
     FlyDSL fp8_mqa_logits scores the dense path ranks, without the logits matrix."""
     from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
     if not (
         indexer._filter_topk
         and n_kv <= filter_hip.MAX_KEYS
-        and envs.SGLANG_DSA_FUSE_TOPK.get()
         and metadata.topk_backend.is_sgl_kernel()
         and not metadata.force_unfused_topk
         and metadata.topk_transform_method == TopkTransformMethod.RAGGED

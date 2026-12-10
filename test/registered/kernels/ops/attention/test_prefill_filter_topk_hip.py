@@ -254,16 +254,14 @@ def test_workspace_bytes_per_row_is_what_a_call_allocates(monkeypatch):
     assert sum(allocated) == rows * filter_topk.workspace_bytes_per_row(keys)
 
 
-def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
+def test_mixed_batch_gate_and_chunk_rows():
     """The gate takes a batch whose rows see >= 16K keys on average, even with a
     short request in it, if the rank's rows score >= 20M (row, key) pairs; the
     filter's chunks are sized by its own workspace, not by a [rows, keys] logits row
     it never allocates."""
-    from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
-    monkeypatch.setattr(envs.SGLANG_DSA_FUSE_TOPK, "get", lambda: True)
     indexer = SimpleNamespace(_filter_topk=True)
     metadata = SimpleNamespace(
         topk_backend=SimpleNamespace(is_sgl_kernel=lambda: True),
@@ -297,6 +295,25 @@ def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
     assert filter_rows * filter_topk.workspace_bytes_per_row(n_kv) <= budget
     # a 32K extend onto 1.1M keys under 2 GiB: 3 passes over the index K (68 dense)
     assert -(-rows // filter_rows) == 3
+
+
+def test_fuse_topk_opt_out_skips_the_build(monkeypatch):
+    """With SGLANG_DSA_FUSE_TOPK=0 every batch declines the filter, so a matching
+    indexer must not take it at load, where taking it compiles the JIT modules."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+    indexer = SimpleNamespace(
+        fp4_index_k=False,
+        n_heads=filter_topk.NUM_HEADS,
+        head_dim=filter_topk.HEAD_DIM,
+        index_topk=filter_topk.TOPK,
+        num_init_tokens=0,
+        num_local_tokens=0,
+    )
+    assert dsa_indexer_hip._filter_topk_supported(indexer)
+    monkeypatch.setattr(envs.SGLANG_DSA_FUSE_TOPK, "get", lambda: False)
+    assert not dsa_indexer_hip._filter_topk_supported(indexer)
 
 
 def test_launchers_take_max_keys():
