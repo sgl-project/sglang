@@ -4357,8 +4357,11 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.smem_thr_copy_Q,
             smem_copy_params.smem_thr_copy_K,
         )
-        cute.arch.fence_view_async_shared()
-        cute.arch.sync_warp()
+        # Only TMA-loaded stages need the proxy fence; with cp.async paged K/V
+        # every consumer thread arrives itself.
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_k.consumer_release(consumer_state)
 
         if const_expr(self.has_bias):
@@ -4405,8 +4408,9 @@ class FlashAttentionForwardSm120(FlashAttentionForwardBase):
             smem_copy_params.sV[None, None, consumer_state.index],
             smem_copy_params.smem_thr_copy_V,
         )
-        cute.arch.fence_view_async_shared()
-        cute.arch.sync_warp()
+        if const_expr(not self.paged_kv or self.paged_tma):
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
         pipeline_v.consumer_release(consumer_state)
         consumer_state.advance()
         return consumer_state
