@@ -224,6 +224,36 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     local_files_only=True,
                 )
 
+            # Case 4e: absent referenced draft rotation file is treated as unverified
+            draft_missing_rot_dir = Path(tmp) / "draft_rot_missing_file"
+            draft_missing_rot_dir.mkdir()
+            (draft_missing_rot_dir / "quant_model_description.json").write_text(
+                json.dumps(
+                    {
+                        "is_rot_used": True,
+                        "optional": {
+                            "quarot": {
+                                "rotation_map": {
+                                    "global_rotation": "optional/missing.safetensors"
+                                }
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(
+                build_dflash_quarot_config(
+                    device="npu:0",
+                    mode="auto",
+                    target_model_config=cfg2,
+                    target_model=model2,
+                    draft_model_config=SimpleNamespace(
+                        model_path=str(draft_missing_rot_dir)
+                    ),
+                )
+            )
+
             # Case 5: reject path traversal
             desc_escape = {
                 "is_rot_used": True,

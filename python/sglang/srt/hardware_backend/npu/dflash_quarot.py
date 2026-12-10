@@ -186,7 +186,10 @@ def _inspect_draft_quarot_state(
     if draft_rel is None:
         return "unverified"
 
-    draft_rot_path = _resolve_safe_rotation_path(draft_path, draft_rel)
+    try:
+        draft_rot_path = _resolve_safe_rotation_path(draft_path, draft_rel)
+    except FileNotFoundError:
+        return "unverified"
     if draft_rot_path == target_rotation_path:
         return "aligned"
 
