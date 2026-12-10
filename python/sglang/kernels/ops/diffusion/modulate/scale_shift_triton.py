@@ -362,7 +362,8 @@ def fuse_scale_shift_kernel_blc_opt(
 ):
     pid_l = tl.program_id(0)
     pid_c = tl.program_id(1)
-    pid_b = tl.program_id(2)
+    # int64: B * L * C can exceed 2**31 (e.g. [6, 75600, 5120]).
+    pid_b = tl.program_id(2).to(tl.int64)
 
     l_offsets = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
     c_offsets = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
