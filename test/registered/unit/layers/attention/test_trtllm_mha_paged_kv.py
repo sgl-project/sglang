@@ -32,6 +32,9 @@ from sglang.srt.layers.attention.trtllm_mha_backend import (
     TRTLLMMHAMetadata,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.kv.layout.mha import MHAView
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -67,6 +70,7 @@ def _fake_runner(*, req_to_token_row_width, kv_cache_dtype=torch.bfloat16, model
         ),
         device="cpu",
         is_draft_worker=False,
+        runner_ids=SimpleNamespace(is_translating=False, is_fused_draft=False),
         max_running_requests=4,
         model=torch.nn.Identity() if model is None else model,
     )
@@ -90,7 +94,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         backend.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: access
         )
-        backend.runner_ids = SimpleNamespace(is_translating=False, is_fused_draft=False)
+        backend.runner_ids = model_runner.runner_ids
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(
@@ -186,7 +190,54 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         return TRTLLMHAAttnBackend(runner), initialize
 
 
-class TestTRTLLMHAPagedKV(unittest.TestCase):
+class TestTRTLLMHAPagedKV(CustomTestCase):
+    def test_draft_splits_logical_pages_without_moving_slots(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.token_to_kv_pool = object.__new__(MHATokenToKVPool)
+        runner.token_to_kv_pool.use_hnd = False
+        backend, _ = _construct_backend(runner, xqa=True)
+        layer = SimpleNamespace(tp_k_head_num=2, tp_v_head_num=2)
+        keys = _strided_rows(512, (2, 8), 32)
+        key_pages, _ = backend._reshape_paged_kv_cache(keys, keys, layer, head_dim=8)
+        self.assertEqual(runner.page_size, 256)
+        self.assertEqual(backend.max_num_pages, 8)
+        self.assertEqual(key_pages.shape, (8, 2, 64, 8))
+        torch.testing.assert_close(key_pages.permute(0, 2, 1, 3).flatten(0, 1), keys)
+        # A ring indexes the original 256-token pages, so it cannot use the
+        # 64-token kernel view without translating its page IDs.
+        ring = SimpleNamespace(paged=True, sink_rows=256, pages_per_req=2)
+        with self.assertRaisesRegex(ValueError, "same page size"):
+            backend.set_draft_kv_ring(ring)
+
+    def test_draft_rejects_splitting_unsupported_pools(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        pool = object.__new__(MHATokenToKVPool)
+        pool.use_hnd = True
+        for unsupported_pool in (
+            pool,
+            object.__new__(SWAKVPool),
+            object.__new__(MHAView),
+            SimpleNamespace(),
+        ):
+            with self.subTest(pool_type=type(unsupported_pool).__name__):
+                runner.token_to_kv_pool = unsupported_pool
+                with self.assertRaisesRegex(ValueError, "slot-major"):
+                    _construct_backend(runner, xqa=True)
+
+    def test_draft_rejects_splitting_translated_pages(self):
+        runner = _fake_runner(req_to_token_row_width=512)
+        runner.page_size = 256
+        runner.is_draft_worker = True
+        runner.runner_ids.is_translating = True
+        runner.token_to_kv_pool = object.__new__(MHATokenToKVPool)
+        runner.token_to_kv_pool.use_hnd = False
+        with self.assertRaisesRegex(ValueError, "untranslated page IDs"):
+            _construct_backend(runner, xqa=True)
+
     def test_graph_variants_keep_decode_prefix_sums_and_verify_row_map_alive(self):
         backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
         backend.device = "cpu"

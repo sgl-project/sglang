@@ -1486,16 +1486,33 @@ def _mla_backend_page_constraints(view: Any) -> dict:
                 f"CuteDSL MLA only supports page_size of 32 or 64, changing page_size from {page_size} to 64."
             )
             page_size = 64
-    if (
-        view.attention_backend == "trtllm_mha"
-        or view.decode_attention_backend == "trtllm_mha"
-        or view.prefill_attention_backend == "trtllm_mha"
-        or view.speculative_draft_attention_backend == "trtllm_mha"
+    target_uses_trtllm_mha = "trtllm_mha" in (
+        view.attention_backend,
+        view.decode_attention_backend,
+        view.prefill_attention_backend,
+    )
+    draft_uses_trtllm_mha = view.speculative_draft_attention_backend == "trtllm_mha"
+    # TRT-LLM's 128-token page support is validated in the backend constructor.
+    if (target_uses_trtllm_mha or draft_uses_trtllm_mha) and page_size not in (
+        16,
+        32,
+        64,
+        128,
     ):
-        # 128 runs on trtllm-gen's dynamic tokens-per-page kernels (flashinfer
-        # >= 0.6.12), which require GQA and equal QK/V head dims — validated at
-        # TRTLLMHAAttnBackend init where the model config is known.
-        if page_size not in [16, 32, 64, 128]:
+        keep_target_page = False
+        if not target_uses_trtllm_mha and page_size is not None and page_size > 128:
+            from sglang.srt.configs.model_config import (
+                get_dsa_index_kpool,
+                is_deepseek_dsa,
+            )
+
+            hf_config = model_config_of(view).hf_config
+            # Pooled DSA needs the whole logical page. The MHA draft reads
+            # the same slots through a view with smaller kernel pages.
+            keep_target_page = is_deepseek_dsa(
+                hf_config
+            ) and page_size == 64 * get_dsa_index_kpool(hf_config)
+        if not keep_target_page:
             logger.warning(
                 f"TensorRT-LLM MHA only supports page_size of 16, 32, 64 or 128, changing page_size from {page_size} to 64."
             )
