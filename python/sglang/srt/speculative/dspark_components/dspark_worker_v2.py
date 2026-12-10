@@ -148,18 +148,13 @@ def _configure_target_hidden_projection(
     )
 
 
-def _uncut_accept_lens(accept: BlockAccept) -> torch.Tensor:
-    # Both truncations added back: the cutoff's cap_trim_lens, and the
-    # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
-    return accept.num_correct_drafts + 1 + accept.cap_trim_lens
-
-
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
+    num_relayed_in_graph_steps = 0
     _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
@@ -343,6 +338,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             envs.SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE.get()
         )
         self.num_folded_verify_ids_steps = 0
+        self.num_relayed_in_graph_steps = 0
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=int(self.query_token_num), device=self.device
         )
@@ -477,6 +473,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 tp_sync=self._tp_sync,
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                post_fold=(
+                    static_epilogue_supported
+                    and envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get()
+                ),
                 commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
@@ -485,6 +485,15 @@ class DSparkWorkerV2(BaseSpecWorker):
                         self.model_runner.req_to_token_pool.req_to_token
                     ),
                     kv_injector=self._kv_injector,
+                    resolve_engram_hasher=(
+                        (
+                            lambda: (
+                                self.model_runner.ngram_embedding_manager.engram_hasher
+                            )
+                        )
+                        if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+                        else None
+                    ),
                 ),
             )
 
@@ -1211,11 +1220,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                 accept=accept,
                 layout=layout if run_compact else None,
             )
-        self.model_runner.ngram_embedding_manager.update_after_verify(
-            verify_ids_2d=verify_ids_2d,
-            req_pool_indices=batch.req_pool_indices,
-            accept_lens=accept.accept_lens,
+        engram_in_graph = (
+            folded_accept and not run_compact and epilogue.folds_engram_commit
         )
+        # The static verify graph committed the engram history when it folded the accept.
+        if not engram_in_graph:
+            self.model_runner.ngram_embedding_manager.update_after_verify(
+                verify_ids_2d=verify_ids_2d,
+                req_pool_indices=batch.req_pool_indices,
+                accept_lens=accept.accept_lens,
+            )
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
             sampling_info,
             next_token_logits=logits_output.next_token_logits,
@@ -1229,6 +1243,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 accept_tokens=accept.tokens,
                 accept_lens=accept.accept_lens,
             )
+        relay = self._future_relay_in_graph(
+            run_compact=run_compact, folded_accept=folded_accept
+        )
+        if relay is not None:
+            relay.published_seq_lens = accept.new_seq_lens
         if on_publish is not None:
             if confidence is not None:
                 on_publish(accept.new_seq_lens, confidence=confidence)
@@ -1290,11 +1309,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             bonus_tokens=accept.bonus_tokens,
             new_seq_lens=accept.new_seq_lens,
         )
+        if relay is not None:
+            relay.published_bonus = next_draft_input.bonus_tokens
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=accept.tokens.reshape(-1),
             accept_lens=accept.accept_lens,
-            block_accept_lens=_uncut_accept_lens(accept),
+            block_accept_lens=self._block_accept_lens(
+                accept=accept, folded_accept=folded_accept, bs=bs
+            ),
             cap_lens=(
                 layout.verify_lens.to(torch.int32) if layout is not None else None
             ),
@@ -1303,6 +1326,32 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
         )
+
+    def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
+        """The FutureMap relay this step's static graph already scattered into
+        (SGLANG_OPT_DSV41_DSPARK_POST_FOLD), or None for the host scatter."""
+        epilogue = self._verify_executor.verify_epilogue
+        if epilogue is None or run_compact or not folded_accept:
+            return None
+        relay = epilogue.future_relay
+        if relay is None or not relay.adopted:
+            return None
+        self.num_relayed_in_graph_steps += 1
+        if self.num_relayed_in_graph_steps == 1:
+            logger.info("Seq lens and bonus relayed by the verify graph (first step).")
+        return relay
+
+    def _block_accept_lens(self, *, accept, folded_accept: bool, bs: int):
+        in_graph = (
+            self._verify_epilogue.read_block_accept_lens(bs)
+            if folded_accept and self._verify_epilogue is not None
+            else None
+        )
+        if in_graph is not None:
+            return in_graph
+        # Both truncations added back: the cutoff's cap_trim_lens, and the
+        # first-row-only cut, which shortens accept_lens but not num_correct_drafts.
+        return accept.num_correct_drafts + 1 + accept.cap_trim_lens
 
     def _commit_target_mamba_states_after_verify(
         self,

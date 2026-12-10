@@ -25,10 +25,7 @@ from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.speculative import eagle_utils
-from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
-    DSparkWorkerV2,
-    _uncut_accept_lens,
-)
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.srt.speculative.eagle_worker_common import accept_draft_tree
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -273,7 +270,13 @@ class TestFirstRowOnlyAccept(CustomTestCase):
         self.assertEqual(accept.new_seq_lens.tolist(), [13, 21, 33])
         self.assertEqual(cut.num_correct_drafts.tolist(), [2, 0, 2])
         self.assertEqual(cut.cap_trim_lens.tolist(), [1, 0, 0])
-        self.assertEqual(_uncut_accept_lens(cut).tolist(), [4, 1, 3])
+        block_accept_lens = DSparkWorkerV2._block_accept_lens(
+            SimpleNamespace(_verify_epilogue=None),
+            accept=cut,
+            folded_accept=False,
+            bs=3,
+        )
+        self.assertEqual(block_accept_lens.tolist(), [4, 1, 3])
         estimator = Mock()
         features = torch.zeros(3, 1)
         DSparkWorkerV2._observe_acceptance(

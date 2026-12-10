@@ -655,6 +655,11 @@ class Envs:
     SGLANG_DSPARK_NVLINK_VOCAB_GATHER = EnvBool(True)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
+    # DSpark static verify: the verify graph scatters new seq lens and the bonus into
+    # the FutureMap's slots; the host skips those scatters for folded accepts.
+    SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    )
     # DSpark target verify: a pre-planned replay skips re-copying input_ids / positions
     # the plan-time load already copied from the same tensors.
     SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
@@ -2461,6 +2466,11 @@ class Envs:
     # give every request this many pages of headroom in the same allocation (capped
     # at 8; 0 = off). Skipped when free pages are low and under HiSparse.
     SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES = EnvInt(2)
+    # DSpark static verify: record the post-verify engram history commit in the
+    # target-verify CUDA graph (epilogue) instead of launching it after the replay.
+    SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(
+        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
+    )
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
 
     # ===================================================================
@@ -2989,10 +2999,6 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         note="Only the NVIDIA megakernel plugin runs this path now; the "
         "variable has no effect."
     ),
-    "SGLANG_OPT_DSV41_DSPARK_POST_FOLD": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
     "SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD": _DeprecatedEnv(
         note="Only the NVIDIA megakernel plugin runs this path now; the "
         "variable has no effect."
@@ -3006,10 +3012,6 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         "variable has no effect."
     ),
     "SGLANG_OPT_DSV41_TARGET_METADATA_EARLY": _DeprecatedEnv(
-        note="Only the NVIDIA megakernel plugin runs this path now; the "
-        "variable has no effect."
-    ),
-    "SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH": _DeprecatedEnv(
         note="Only the NVIDIA megakernel plugin runs this path now; the "
         "variable has no effect."
     ),

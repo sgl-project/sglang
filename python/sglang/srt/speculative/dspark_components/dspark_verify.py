@@ -6,6 +6,7 @@ from typing import Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
@@ -33,7 +34,12 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
     simulated_bonus_sample_graph,
 )
 from sglang.srt.configs.model_execution import draft_model_scope
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.overlap_utils import (
+    FutureRelayBuffers,
+    offer_future_relay_buffers,
+)
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
@@ -551,6 +557,9 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_pool: object
     resolve_req_to_token: object
     kv_injector: Optional[TargetHiddenKvInjector] = None
+    # SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH: returns the target's engram hasher
+    # (or None), whose history commit the static epilogue then records in-graph.
+    resolve_engram_hasher: Optional[object] = None
 
 
 class DsparkVerifyEpilogue:
@@ -564,8 +573,13 @@ class DsparkVerifyEpilogue:
         commit_ctx: Optional[CommitInjectCtx] = None,
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
+        post_fold: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
+        # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
+        # and the bonus into the FutureMap's slots; built at the first warmup.
+        self._post_fold = bool(post_fold)
+        self.future_relay: Optional[FutureRelayBuffers] = None
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
         # is drawn at the simulated num_correct_drafts from these buffers, which
         # begin_sim_bonus writes before replay (<= 0 temperature: argmax).
@@ -606,11 +620,18 @@ class DsparkVerifyEpilogue:
         self.out_tokens_buf = torch.zeros(
             (self.max_bs, self.stride), dtype=torch.int64, device=device
         )
+        self.block_accept_lens_buf = (
+            torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
+            if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
+            else None
+        )
         # SGLANG_SIMULATE_ACC_LEN: the step's correct length, filled per step.
         self.simulated_num_correct_drafts = simulated_num_correct_drafts
         self.strided_logits: Optional[torch.Tensor] = None
         self.strided_hidden: Optional[torch.Tensor] = None
         self._static_step_state: Optional[tuple[int, bool]] = None
+        # Set when a captured static epilogue recorded the engram history commit.
+        self.folds_engram_commit = False
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -676,6 +697,19 @@ class DsparkVerifyEpilogue:
             draft_tokens=candidates[:, 1:].contiguous(),
             seq_lens=forward_batch.seq_lens,
         )
+        committed_engram = self._commit_engram_history(
+            candidates,
+            forward_batch.req_pool_indices,
+            accept_lens,
+            self.verify_lens_buf[:bs],
+            self.inject_gate_buf,
+        )
+        if committed_engram and (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ):
+            self.folds_engram_commit = True
+        if self._post_fold:
+            self._scatter_future_relay(forward_batch.req_pool_indices, bs)
         if not self.folds_static_commit:
             return
         gated_commit_lens = (
@@ -709,6 +743,13 @@ class DsparkVerifyEpilogue:
             state_slot=state_slot,
         )
 
+    def engram_history(self) -> Optional[torch.Tensor]:
+        """The engram history the static epilogue commits into, or None."""
+        if self.commit_ctx is None or self.commit_ctx.resolve_engram_hasher is None:
+            return None
+        hasher = self.commit_ctx.resolve_engram_hasher()
+        return None if hasher is None else hasher.history
+
     def _sim_bonus_args(self, logits, bs: int) -> dict:
         return dict(
             target_logits=logits,
@@ -724,6 +765,42 @@ class DsparkVerifyEpilogue:
         """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe."""
         return simulated_bonus_sample_graph(**self._sim_bonus_args(logits, bs))
 
+    def _commit_engram_history(
+        self, candidates, req_pool_indices, accept_lens, verify_lens, gate
+    ) -> bool:
+        """The post-verify engram history commit, gated per row: padded rows
+        (verify_lens 0) and steps the graph does not commit (gate 0) are skipped."""
+        history = self.engram_history()
+        if history is None:
+            return False
+        engram_commit_history(
+            history,
+            candidates,
+            req_pool_indices,
+            accept_lens,
+            live_rows=verify_lens,
+            gate=gate,
+        )
+        return True
+
+    def _scatter_future_relay(self, req_pool_indices: torch.Tensor, bs: int) -> None:
+        """Unconditional: a step that takes another accept publishes and stashes on
+        the host afterwards. Padded rows index slot 0, every pool's dummy row."""
+        if self.commit_ctx is None:
+            return
+        if self.future_relay is None:
+            assert not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            ), "the future relay is built at a warmup, before capture"
+            self.future_relay = FutureRelayBuffers(
+                req_pool_size=self.commit_ctx.resolve_req_to_token().shape[0],
+                device=req_pool_indices.device,
+            )
+            offer_future_relay_buffers(self.future_relay)
+        rows = req_pool_indices[:bs].to(torch.int64)
+        self.future_relay.new_seq_lens[rows] = self.new_seq_lens_buf[:bs]
+        self.future_relay.output_tokens[rows] = self.bonus_buf[:bs]
+
     def read_accept(self, bs: int) -> BlockAccept:
         return BlockAccept(
             num_correct_drafts=self.num_correct_drafts_buf[:bs],
@@ -733,6 +810,12 @@ class DsparkVerifyEpilogue:
             new_seq_lens=self.new_seq_lens_buf[:bs],
             tokens=self.out_tokens_buf[:bs],
         )
+
+    def read_block_accept_lens(self, bs: int) -> Optional[torch.Tensor]:
+        """accept_lens + cap_trim_lens from the in-graph accept, or None."""
+        if self.block_accept_lens_buf is None:
+            return None
+        return self.block_accept_lens_buf[:bs]
 
     @property
     def folds_commit(self) -> bool:
@@ -862,6 +945,7 @@ class DsparkVerifyEpilogue:
             simulated_num_correct_drafts=self.simulated_num_correct_drafts,
             target_logits=None if self.simulate_fold else logits,
             out=self.read_accept(bs),
+            block_accept_lens_out=self.read_block_accept_lens(bs),
         )
         return accept.accept_lens
 
@@ -919,8 +1003,10 @@ def build_block_accept(
     simulate_bonus_sampling_info=None,
     simulated_bonus_seed: Optional[int] = None,
     out: Optional[BlockAccept] = None,
+    block_accept_lens_out: Optional[torch.Tensor] = None,
 ) -> BlockAccept:
     """``out``: static buffers (the in-graph accept's) to copy the results into;
+    ``block_accept_lens_out`` (with ``out``) gets accept_lens + cap_trim_lens.
     ``simulated_bonus_seed`` (with ``simulate_bonus_sampling_info``) seeds the bonus."""
     bs = correct_len.shape[0]
     if simulated_num_correct_drafts is not None:
@@ -978,6 +1064,10 @@ def build_block_accept(
         out.accept_lens.copy_(accept.accept_lens)
         out.new_seq_lens.copy_(accept.new_seq_lens)
         out.tokens.copy_(accept.tokens)
+        if block_accept_lens_out is not None:
+            torch.add(
+                accept.accept_lens, accept.cap_trim_lens, out=block_accept_lens_out
+            )
         return out
     return accept
 
