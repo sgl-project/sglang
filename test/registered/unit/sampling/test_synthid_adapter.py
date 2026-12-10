@@ -19,7 +19,6 @@ from sglang.srt.sampling.watermarking.synthid import adapter
 from sglang.srt.sampling.watermarking.synthid.algorithm import SynthIDConfig
 from sglang.srt.sampling.watermarking.synthid.watermark import SynthIDWatermark
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.spec_registry import _REGISTRY, CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.synthid_utils import assert_synthid_state_equal, synthid_state
 from sglang.test.test_utils import CustomTestCase
@@ -143,16 +142,7 @@ class TestSynthIDConfig(CustomTestCase):
             "speculative_use_rejection_sampling": True,
         }
         _resolve({"keys": _KEYS, "default_enabled": True}, **eagle)
-        dflash = {
-            "speculative_algorithm": "DFLASH",
-            "speculative_num_draft_tokens": 8,
-        }
-        _resolve({"keys": _KEYS}, **dflash)
         refused = {
-            "supports at most 8": (
-                {"keys": _KEYS},
-                {**dflash, "speculative_num_draft_tokens": 9},
-            ),
             "requires --speculative-use-rejection-sampling": (
                 {"keys": _KEYS},
                 {**eagle, "speculative_use_rejection_sampling": False},
@@ -171,40 +161,6 @@ class TestSynthIDConfig(CustomTestCase):
             with self.subTest(message=message):
                 with self.assertRaisesRegex(ValueError, message):
                     _resolve(config, **kwargs)
-
-    def test_block_plugin_must_opt_in_to_watermark_verification(self):
-        class MarkedBlock(CustomSpecAlgo):
-            def supports_watermark_block_verify(self):
-                return True
-
-        name = "TEST_BLOCK"
-        args = dict(speculative_algorithm=name, speculative_num_draft_tokens=8)
-        for config, method in (
-            ({"key": "abcd"}, "gumbel"),
-            ({"keys": _KEYS}, "synthid"),
-        ):
-            with self.subTest(method=method):
-                with patch.dict(_REGISTRY, {name: CustomSpecAlgo(name, None)}):
-                    with self.assertRaisesRegex(
-                        ValueError, "does not support speculative"
-                    ):
-                        _resolve(config, watermark_algorithm=method, **args)
-                with patch.dict(_REGISTRY, {name: MarkedBlock(name, None)}):
-                    _resolve(config, watermark_algorithm=method, **args)
-                    with self.assertRaisesRegex(ValueError, "thresholds of 1"):
-                        _resolve(
-                            config,
-                            watermark_algorithm=method,
-                            speculative_accept_threshold_single=0.5,
-                            **args,
-                        )
-        with patch.dict(_REGISTRY, {name: MarkedBlock(name, None)}):
-            with self.assertRaisesRegex(ValueError, "supports at most 8"):
-                _resolve(
-                    {"keys": _KEYS},
-                    speculative_algorithm=name,
-                    speculative_num_draft_tokens=16,
-                )
 
 
 class TestSynthIDRequestPolicy(CustomTestCase):

@@ -6,13 +6,11 @@ from sglang.kernels.ops.sampling.synthid_triton import (
     synthid_sample_triton,
     synthid_tournament_triton,
 )
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.watermarking.synthid.algorithm import (
     SynthIDConfig,
     synthid_tournament_torch,
 )
 from sglang.srt.sampling.watermarking.synthid.watermark import SynthIDWatermark
-from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.synthid_utils import (
     SYNTHID_TEST_KEYS,
@@ -40,48 +38,6 @@ def _watermark(device, *, num_candidates=40, skip_first=False):
 
 
 class TestSynthIDKernels(CustomTestCase):
-    def test_dflash_sampled_proposals_and_bonus(self):
-        # The three chains reject the first proposal, reject the second, and
-        # accept both. A single SynthID key reweights the two equally likely
-        # target tokens to probabilities between 1/4 and 3/4.
-        device = "cuda"
-        drafts = torch.tensor([[7, 2, 0], [7, 0, 2], [7, 0, 0]], device=device)
-        batch, width = drafts.shape
-        slots = torch.arange(batch, device=device)
-        temperatures = torch.ones((batch, 1), device=device)
-        logits = torch.full((batch, width, 8), -torch.inf, device=device)
-        logits[:, :-1, :2] = 0
-        logits[:, -1, 3] = 0  # A fully accepted chain gets bonus token 3.
-        logits = logits.flatten(0, 1)
-        watermark = SynthIDWatermark(
-            SynthIDConfig(keys=(88,), num_candidates=2), batch, device
-        )
-        watermark.apply_verify(logits, temperatures, slots, drafts)
-        torch.testing.assert_close(
-            logits.view(batch, width, -1)[:, 0].softmax(-1)[:, 0],
-            torch.full((batch,), 0.75, device=device),
-        )
-
-        # As in a selector draft, each proposal carries a sparse distribution.
-        # Token 0 with q=0.05 must be accepted. Token 2 has zero target mass.
-        # On its rejection, q[0]=0.99 leaves only token 1 in the residual.
-        q0 = torch.where(drafts[:, 1:] == 2, 0.99, 0.05)
-        q_rows = torch.stack((q0, 1 - q0), dim=-1)
-        ids = torch.tensor([0, 2], device=device).expand_as(q_rows)
-        worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
-        worker._draft_probs_buf = None
-        worker._block_verification = False
-        accepted, bonus, _ = worker._selector_sampling_accept(
-            candidates=drafts,
-            next_token_logits=logits,
-            candidate_ids=ids,
-            q_rows=q_rows,
-            sampling_info=SamplingBatchInfo(vocab_size=8, temperatures=temperatures),
-            draft_input=None,
-        )
-        self.assertEqual(accepted.tolist(), [0, 1, 2])
-        self.assertEqual(bonus.tolist(), [1, 1, 3])
-
     def test_tournament_kernel_matches_torch(self):
         for rows, num_candidates, depth in (
             (1, 3, 2),

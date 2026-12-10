@@ -608,8 +608,6 @@ def test_chain_crossing_context_budget_matches_ordinary_steps(top_k, max_probabi
     for each in (reference, state):
         each.init_from_prompt(slots, [[5], [7]])
 
-    # Row 0 draws 5 after 5. With the entropy gate this first draw is
-    # unforced, so the next row is still eligible for its one history slot.
     backing = torch.randn(
         2,
         width,
@@ -648,7 +646,6 @@ def test_chain_crossing_context_budget_matches_ordinary_steps(top_k, max_probabi
     assert torch.equal(result.view_as(expected), expected)
     assert torch.equal(backing[:, :, vocab:], original[:, :, vocab:])
 
-    # The second request is unmarked and stops at its first rejection.
     lengths = torch.tensor([width, 1], device="cuda", dtype=torch.int32)
     verify.commit(
         BlockAccept(
