@@ -865,13 +865,13 @@ class TestGqaPdDcpReplicationGuardsAndPp(CustomTestCase):
             requires_dcp_relayout=True,
             dst_kv_layer_ids=[],
             dst_kv_mem_kinds=["VRAM"] * 18,
-            # Target entries (16): kv_tp_P=2 -> kv_tp_D=2 (same per-rank heads,
-            # 16 * 2048). Draft entries (2): uncollapsed DCP2 rows widen page
-            # stride by dst_dcp_size (16 * 2 * 2048).
-            dst_kv_item_lens=[16 * 2048] * 16 + [16 * 2 * 2048] * 2,
+            # Target entries (16): kv_tp_P=2 -> kv_tp_D=1 (2x head expand,
+            # 16 * 2 * 2048). Draft entries (2): matching attn_tp=2 with
+            # uncollapsed DCP2 rows widen page stride by dst_dcp_size.
+            dst_kv_item_lens=[16 * 4096] * 16 + [16 * 2 * 2048] * 2,
             dst_dcp_size=2,
             dst_draft_rows_dcp_collapsed=False,
-            decode_tp_size=4,
+            decode_tp_size=2,
             decode_tp_rank=0,
         )
         nx_mgr._prepare_payload_xfer(peer_info)
@@ -879,6 +879,22 @@ class TestGqaPdDcpReplicationGuardsAndPp(CustomTestCase):
             peer_info.dcp_dst_region_indices,
             [4, 5, 6, 7, 12, 13, 14, 15, 16, 17],
         )
+
+        # Heterogeneous attention TP with non-MLA draft over NIXL must fail at
+        # registration before any target RDMA writes are posted.
+        hetero_peer = SimpleNamespace(
+            unified_layout_error=None,
+            requires_dcp_relayout=True,
+            dst_kv_layer_ids=[],
+            dst_kv_mem_kinds=["VRAM"] * 18,
+            dst_kv_item_lens=[16 * 2048] * 16 + [16 * 2 * 2048] * 2,
+            dst_dcp_size=2,
+            dst_draft_rows_dcp_collapsed=False,
+            decode_tp_size=4,
+            decode_tp_rank=0,
+        )
+        with self.assertRaises(RuntimeError):
+            nx_mgr._prepare_payload_xfer(hetero_peer)
 
 
 if __name__ == "__main__":

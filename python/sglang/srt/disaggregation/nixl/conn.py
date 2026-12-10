@@ -1651,6 +1651,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 dst_attn_tp_size=peer_info.decode_tp_size,
             )
             num_target = n_src - self.kv_args.num_draft_entries
+            if (
+                self.kv_args.num_draft_entries > 0
+                and not (self.is_mla_backend or self.is_hybrid_mla_backend)
+                and peer_info.decode_tp_size not in (None, self.attn_tp_size)
+            ):
+                raise RuntimeError(
+                    "Non-MLA PD DCP draft KV transfer over NIXL requires matching "
+                    f"attention TP sizes (prefill={self.attn_tp_size}, "
+                    f"decode={peer_info.decode_tp_size})"
+                )
             page_size = self.kv_args.page_size
             if (
                 not (self.is_mla_backend or self.is_hybrid_mla_backend)
@@ -2735,6 +2745,30 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 dst_dcp_size=dst_info.dst_dcp_size,
             )
         )
+        send_draft = (
+            num_draft > 0
+            and plan.draft_src_token_indices.size > 0
+            and (
+                self.is_mla_backend
+                or self.is_hybrid_mla_backend
+                or dst_info.decode_tp_size is None
+                or self._is_dcp_draft_peer(
+                    dst_tp_rank=dst_info.decode_tp_rank,
+                    dst_attn_tp_size=dst_info.decode_tp_size,
+                )
+            )
+        )
+        if (
+            send_draft
+            and not self.is_mla_backend
+            and not self.is_hybrid_mla_backend
+            and dst_info.decode_tp_size not in (None, self.attn_tp_size)
+        ):
+            raise RuntimeError(
+                "Non-MLA PD DCP draft KV transfer over NIXL requires matching "
+                f"attention TP sizes (prefill={self.attn_tp_size}, "
+                f"decode={dst_info.decode_tp_size})"
+            )
         handles = []
         if send_target and plan.target_src_token_indices.size:
             if head_slices is None or packed_src is not None:
@@ -2785,30 +2819,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     create_msg="KVSender failed to create transfer",
                     post_msg="KVSender failed to post transfer",
                 )
-        send_draft = (
-            num_draft > 0
-            and plan.draft_src_token_indices.size > 0
-            and (
-                self.is_mla_backend
-                or self.is_hybrid_mla_backend
-                or dst_info.decode_tp_size is None
-                or self._is_dcp_draft_peer(
-                    dst_tp_rank=dst_info.decode_tp_rank,
-                    dst_attn_tp_size=dst_info.decode_tp_size,
-                )
-            )
-        )
         if send_draft:
-            if (
-                not self.is_mla_backend
-                and not self.is_hybrid_mla_backend
-                and dst_info.decode_tp_size not in (None, self.attn_tp_size)
-            ):
-                raise RuntimeError(
-                    "Non-MLA PD DCP draft KV transfer over NIXL requires matching "
-                    f"attention TP sizes (prefill={self.attn_tp_size}, "
-                    f"decode={dst_info.decode_tp_size})"
-                )
             handles += _require_posted(
                 self._transfer_copies(
                     peer_name,
