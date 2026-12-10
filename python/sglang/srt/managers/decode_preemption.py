@@ -181,7 +181,8 @@ def plan_decode_preemption(
             + page_size
         )
     deficit = need + chunked_charge - (have_tokens - sum(reserves))
-    if deficit <= 0:
+    # PrefillBudget requires its charge to be strictly below the budget.
+    if deficit < 0:
         return None
 
     # Least attained service first: the most decoded output; heavy-tailed
@@ -199,7 +200,7 @@ def plan_decode_preemption(
     )
     if (
         sum(reserves[i] + running_reqs[i].kv.kv_allocated_len for i in candidates)
-        < deficit
+        <= deficit
     ):
         return None
 
@@ -208,7 +209,7 @@ def plan_decode_preemption(
     for i in candidates:
         chosen.append(i)
         freed += reserves[i] + budget.release(running_reqs[i])
-        if freed >= deficit:
+        if freed > deficit:
             return DecodePreemptionPlan(
                 target_rid=target.rid,
                 target_wait_s=now_s - target.time_stats.wait_queue_entry_time,

@@ -93,11 +93,11 @@ class TestPlanDecodePreemption(CustomTestCase):
         need = 100_000 - 40_000 + CLIP_MAX_NEW_TOKENS + PAGE
         running = [_running("r", input_len=90_000, output_len=4_000)]
         reserve = min(MAX_NEW - 4_000, CLIP_MAX_NEW_TOKENS) * 0.5
-        self.assertIsNone(_plan([waiter], running, have=int(need + reserve)))
-        plan = _plan([waiter], running, have=int(need + reserve) - 1)
+        self.assertIsNone(_plan([waiter], running, have=int(need + reserve) + 1))
+        plan = _plan([waiter], running, have=int(need + reserve))
         self.assertIsNotNone(plan)
         self.assertEqual(plan.target_rid, "w")
-        self.assertEqual(plan.deficit_tokens, 1)
+        self.assertEqual(plan.deficit_tokens, 0)
 
     def test_ignore_eos_decodes_reserve_their_full_remainder(self):
         # PrefillAdder reserves ratio 1.0 for ignore_eos requests; a planner
@@ -107,7 +107,7 @@ class TestPlanDecodePreemption(CustomTestCase):
         r = _running("r", input_len=20_000, output_len=1_000)
         r.sampling_params.ignore_eos = True
         reserve = min(MAX_NEW - 1_000, CLIP_MAX_NEW_TOKENS)
-        self.assertIsNone(_plan([waiter], [r], have=need + reserve))
+        self.assertIsNone(_plan([waiter], [r], have=need + reserve + 1))
         self.assertIsNotNone(_plan([waiter], [r], have=need + reserve - 1))
 
     def test_victims_are_the_minimal_longest_attained_prefix(self):
@@ -157,8 +157,8 @@ class TestPlanDecodePreemption(CustomTestCase):
         running = _running("r", input_len=PAGE, output_len=1024)
         running.last_node = node
         need = PAGE + CLIP_MAX_NEW_TOKENS + PAGE
-        self.assertIsNone(_plan([waiter], [running], have=need - 1025, tree_cache=tree))
-        plan = _plan([waiter], [running], have=need - 1024, tree_cache=tree)
+        self.assertIsNone(_plan([waiter], [running], have=need - 1024, tree_cache=tree))
+        plan = _plan([waiter], [running], have=need - 1023, tree_cache=tree)
         self.assertEqual(plan.victim_indices, (0,))
         self.assertEqual(node.lock_ref, 1)
 
