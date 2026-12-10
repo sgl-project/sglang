@@ -127,6 +127,7 @@ try:
 except ImportError:
     muse_verify_fly_gfx1250 = None
 
+from sglang.kernels.ops.attention import muse_extend_tlx, muse_verify_tlx
 from sglang.kernels.ops.attention.dcp_kernels import (
     compact_dcp_verify_token_table_to_ragged,
     create_mla_kv_page_table_for_dcp,
@@ -138,6 +139,7 @@ from sglang.kernels.ops.attention.gqa_verify_splitkv_2kv import (
 )
 from sglang.kernels.ops.attention.merge_state import merge_state_triton
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_mha_k_triton
+from sglang.kernels.ops.attention.muse_extend_tlx import muse_extend_attention_tlx
 from sglang.kernels.ops.attention.swa_verify_splitkv import (
     muse_decode_splitkv,
     swa_verify_splitkv,
@@ -488,6 +490,18 @@ def _muse_verify_attention(
         return False
     if sliding_window != 0:
         return False
+    if (
+        "full_tlx" in kernels
+        and muse_verify_tlx.available()
+        and muse_verify_tlx.applies(q, k, v, block_table)
+    ):
+        if ("tlx", num_seqs) not in _muse_verify_v2_logged:
+            _muse_verify_v2_logged.add(("tlx", num_seqs))
+            logger.info("Muse verify TLX full layers: num_seqs=%d", num_seqs)
+        muse_verify_tlx.muse_verify_tlx(
+            q, k, v, out, seqused_k, block_table, softmax_scale, k_descale, v_descale
+        )
+        return True
     if (
         "full_fly" in kernels
         and gqa_verify_flydsl is not None
@@ -1172,6 +1186,7 @@ class AiterAttnBackend(AttentionBackend):
             and envs.SGLANG_ROCM_MUSE_EXTEND_GLUON.get()
         )
         self._muse_extend_fp8_logged = False
+        self._muse_extend_tlx_logged = False
         # sliding-layer extend on the Gluon kernel's window variant (FP8 Q like the full layers)
         self.muse_extend_swa_gluon = (
             bool(self.muse_extend_gluon)
@@ -1195,8 +1210,13 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
-        # gfx950 FlyDSL kernels: on gfx1250 their compile stalls decode graph capture
-        gfx950_only_verify = ("full_fly", "full_fly_bal", "swa_fly")
+        # full layers on the TLX extend kernel (ahead of FlyDSL)
+        self.muse_extend_tlx = (
+            bool(self.muse_extend_gluon) and envs.SGLANG_ROCM_MUSE_EXTEND_TLX.get()
+        )
+        # gfx950-only kernels: on gfx1250 the FlyDSL compiles stall decode graph capture,
+        # and the vendored TLX decode targets gfx950
+        gfx950_only_verify = ("full_fly", "full_tlx", "full_fly_bal", "swa_fly")
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1205,6 +1225,7 @@ class AiterAttnBackend(AttentionBackend):
                 ("full_v2", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_V2),
                 ("full_v2_fp8", envs.SGLANG_ROCM_MUSE_VERIFY_FP8),
                 ("full_fly", envs.SGLANG_ROCM_MUSE_VERIFY_FLYDSL),
+                ("full_tlx", envs.SGLANG_ROCM_MUSE_VERIFY_TLX),
                 ("full_fly_bal", envs.SGLANG_ROCM_MUSE_VERIFY_BALANCED),
                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
                 ("full_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_GQA),
@@ -2181,10 +2202,18 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_applies(q_u, k_paged)
         ):
             extend = (
-                muse_extend_attention_fly
+                muse_extend_attention_tlx
+                if self.muse_extend_tlx and not swa_gluon
+                else muse_extend_attention_fly
                 if self.muse_extend_fly and not swa_gluon
                 else muse_extend_attention
             )
+            if extend is muse_extend_attention_tlx and not self._muse_extend_tlx_logged:
+                self._muse_extend_tlx_logged = True
+                logger.info(
+                    "Muse extend TLX full layers (lazy rescale: %s)",
+                    muse_extend_tlx.WAVE_LOCAL_VOTE,
+                )
             extend(
                 q_u,
                 k_paged,

@@ -2687,6 +2687,13 @@ class Envs:
     # Target verify full layers on the FlyDSL kernel (exact BF16, 4.75 TB/s at TP4 n8) when flydsl is importable;
     # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
     SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
+    # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
+    # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
+    SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
+    # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
+    # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
+    # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
+    SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
     # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
