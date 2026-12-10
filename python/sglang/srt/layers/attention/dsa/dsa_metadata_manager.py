@@ -1,4 +1,4 @@
-"""DSA metadata fusion selection and MTP replay reuse."""
+"""DSA metadata management for PP, kernel fusion and MTP replay."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from sglang.kernels.ops.attention.dsa.metadata import (
 from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.layers.attention.dsa.dsa_backend_mtp_precompute import (
         PrecomputedMetadata,
     )
@@ -36,6 +38,47 @@ def kpool_metadata_fusion_supported(kpool, page_size, topk):
 
 class DSAMetadataManagementMixin:
     experimental_kpool_metadata_fusion = False
+
+    def _uses_dcp_local_topk(self, forward_mode: ForwardMode) -> bool:
+        # Match the sharded paged indexer's supported forward modes.
+        return self.dsa_shards_index_k and (
+            forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+        )
+
+    def pp_topk_is_rank_local(self, forward_mode: ForwardMode) -> bool:
+        metadata = getattr(self, "forward_metadata", None)
+        return self._uses_dcp_local_topk(forward_mode) or (
+            metadata is not None and metadata.shard_q_bounds is not None
+        )
+
+    def get_pp_dcp_topk_length(self, forward_mode: ForwardMode) -> torch.Tensor | None:
+        if self._uses_dcp_local_topk(forward_mode):
+            metadata = getattr(self, "forward_metadata", None)
+            if metadata is not None:
+                return metadata.dcp_topk_length
+        return None
+
+    def copy_pp_dcp_topk_length(
+        self, forward_mode: ForwardMode, lengths: torch.Tensor
+    ) -> None:
+        buffer = self.get_pp_dcp_topk_length(forward_mode)
+        if buffer is not None:
+            # CUDA graph replay reads the metadata buffer at its captured address.
+            rows = min(buffer.shape[0], lengths.shape[0])
+            buffer[:rows].copy_(lengths[:rows])
+            if rows < buffer.shape[0]:
+                buffer[rows:].zero_()
+
+    def _dcp_topk_length_buffer(
+        self, forward_mode: ForwardMode, seqlens_expanded: torch.Tensor
+    ) -> torch.Tensor | None:
+        # The sharded indexer writes each query row's local top-k count here.
+        if not self._uses_dcp_local_topk(forward_mode):
+            return None
+        if forward_mode.is_idle():
+            # An eager idle indexer can return invalid slots without writing counts.
+            return seqlens_expanded.new_zeros(seqlens_expanded.shape[0])
+        return seqlens_expanded.new_empty(seqlens_expanded.shape[0])
 
     def _init_kpool_metadata_fusion(self):
         supported = kpool_metadata_fusion_supported(
