@@ -1,9 +1,11 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.layers.moe import MoeRunnerBackend
+from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.quantization.compressed_tensors import compressed_tensors
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
@@ -195,11 +197,25 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
                 self.assertIsInstance(scheme, CompressedTensorsWNA16MoE)
                 self.assertNotIsInstance(scheme, CompressedTensorsWNA16TritonMoE)
 
-    def _xpu_moe_scheme(self, backend, xe2=True, num_bits=4, **weight_overrides):
+    def _xpu_moe_scheme(
+        self,
+        backend,
+        xe2=True,
+        num_bits=4,
+        runner_overrides=None,
+        enable_lora=False,
+        lora_paths=None,
+        enable_eplb=False,
+        **weight_overrides,
+    ):
         quant_config = CompressedTensorsConfig.from_config(
             _make_wna16_moe_config(
                 ["re:.*mlp.experts.*"], num_bits=num_bits, **weight_overrides
             )
+        )
+        layer = torch.nn.Module()
+        layer.moe_runner_config = MoeRunnerConfig(
+            **{"top_k": 2, **(runner_overrides or {})}
         )
         with (
             mock.patch.object(compressed_tensors, "_is_xpu", True),
@@ -209,10 +225,22 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
             mock.patch.object(
                 XPUCompressedTensorsWNA16MoE, "is_device_supported", return_value=xe2
             ),
+            mock.patch.object(
+                compressed_tensors,
+                "get_lora",
+                return_value=SimpleNamespace(
+                    enable_lora=enable_lora, lora_paths=lora_paths
+                ),
+            ),
+            mock.patch.object(
+                compressed_tensors,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(enable_eplb=enable_eplb)
+                ),
+            ),
         ):
-            return quant_config.get_moe_scheme(
-                torch.nn.Module(), layer_name=EXPERTS_LAYER
-            )
+            return quant_config.get_moe_scheme(layer, layer_name=EXPERTS_LAYER)
 
     def test_xpu_int4_auto_uses_the_native_kernel(self):
         for group_size in (32, 64, 128, 256):
@@ -238,6 +266,39 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
 
                 self.assertIs(type(scheme), CompressedTensorsWNA16TritonMoE)
 
+    def test_xpu_options_the_native_kernel_lacks_use_triton(self):
+        cases = {
+            "gelu_tanh": {"runner_overrides": {"activation": "gelu_tanh"}},
+            "no_combine": {"runner_overrides": {"no_combine": True}},
+            "router_weight_on_input_top_k_2": {
+                "runner_overrides": {"apply_router_weight_on_input": True}
+            },
+            "lora": {"enable_lora": True},
+            "lora_paths": {"lora_paths": ["adapter"]},
+            "eplb": {"enable_eplb": True},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name=name):
+                scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO, **kwargs)
+
+                self.assertIs(type(scheme), CompressedTensorsWNA16TritonMoE)
+
+    def test_xpu_native_kernel_keeps_the_options_it_serves(self):
+        cases = {
+            "gelu": {"activation": "gelu"},
+            "router_weight_on_input_top_k_1": {
+                "apply_router_weight_on_input": True,
+                "top_k": 1,
+            },
+        }
+        for name, overrides in cases.items():
+            with self.subTest(name=name):
+                scheme = self._xpu_moe_scheme(
+                    MoeRunnerBackend.AUTO, runner_overrides=overrides
+                )
+
+                self.assertIsInstance(scheme, XPUCompressedTensorsWNA16MoE)
+
     def test_xpu_native_scheme_refuses_triton_quant_info(self):
         scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO)
 
@@ -249,7 +310,7 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
             "asymmetric": (4, {"symmetric": False}),
             "channel": (4, {"strategy": "channel", "group_size": None}),
             "group16": (4, {"group_size": 16}),
-            "actorder": (4, {"actorder": "group"}),
+            "actorder": (4, {"actorder": "weight"}),
             "int8": (8, {}),
         }
         # The native kernel takes these group sizes; the Triton scheme isn't validated on them.
