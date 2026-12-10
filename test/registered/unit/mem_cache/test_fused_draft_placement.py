@@ -42,13 +42,10 @@ from sglang.srt.mem_cache.kv.decl import (
 )
 from sglang.srt.mem_cache.kv.plan import plan_kv_storage
 from sglang.srt.mem_cache.layout.fused_draft import (
-    FULL_HOST,
-    HOST_KINDS,
     LAYER_FULL,
     LAYER_STATE,
     LAYER_WINDOW,
     DenseDraftRegion,
-    DenseHostKind,
     DraftKVGeometry,
     DraftKVProfile,
     DraftLayerSet,
@@ -60,7 +57,6 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     RunnerLanes,
     draft_kv_profile,
     place_fused_draft,
-    register_host_kind,
 )
 from sglang.srt.runtime_context import get_parallel, override_platform
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -135,10 +131,6 @@ def _place(profile, num_runners=1, host_names=_HOSTS, target_window=None):
         ),
         store_dtype=_DTYPE,
     )
-
-
-def _dense_only_registry():
-    return patch.dict(HOST_KINDS, {"full": FULL_HOST}, clear=True)
 
 
 class TestPlaceFusedDraft(CustomTestCase):
@@ -274,16 +266,6 @@ class TestPlaceFusedDraft(CustomTestCase):
         self.assertIn("checkpoint policy", decision.declined)
         with self.assertRaisesRegex(ValueError, "checkpoint policy"):
             kcc.KVCacheConfigurator._fused_draft_for_pool_factory(None, decision)
-
-    def test_a_layer_kind_with_no_host_kind_declines(self):
-        with _dense_only_registry():
-            for profile, noun in (
-                (_profile(num_layers=2, window_layer_ids=(0,)), "sliding-window"),
-                (_profile(state_layer_ids=(0,)), "recurrent-state"),
-            ):
-                decision = _place(profile)
-                self.assertIsNone(decision.placement)
-                self.assertIn(f"1 {noun} layer(s)", decision.declined)
 
     def test_short_rows_reserve_padding_between_parts(self):
         region = _place(_profile(head_dim=5, v_head_dim=5)).placement.region("full")
@@ -467,20 +449,6 @@ class TestDraftKVProfile(CustomTestCase):
         state = profile.kinds[LAYER_STATE]
         self.assertEqual(state.layer_ids, (0, 1))
         self.assertEqual(state.geometry, _STATE)
-
-
-class TestHostKindRegistry(CustomTestCase):
-    """Registration is the extension point: a silent overwrite or a second
-    primary host would re-route every draft of that kind."""
-
-    def _dense(self, **overrides):
-        fields = dict(name="aux", serves=LAYER_WINDOW, family="dense")
-        fields.update(overrides)
-        return DenseHostKind(**fields)
-
-    def test_one_primary_host_per_layer_kind(self):
-        with _dense_only_registry(), self.assertRaises(AssertionError):
-            register_host_kind(self._dense(serves=LAYER_FULL))
 
 
 class TestFusedDraftPlacement(CustomTestCase):

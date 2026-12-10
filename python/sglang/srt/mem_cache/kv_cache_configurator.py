@@ -1117,13 +1117,15 @@ class KVCacheConfigurator:
                 "The unified target storage plan must declare the draft payload "
                 "before the draft runner binds its KV views."
             )
+        from sglang.srt.mem_cache.kv.decl import StateGeometry
+
         # The draft's resolved dtype must match its region, which can differ
         # from the target's rows. Compare logical KV dtypes, not their storage:
         # every fp8 flavor is stored as uint8.
-        for host in placement.hosts():
-            if placement.host_kind(host).family != "dense":
+        for part in placement.parts.values():
+            if isinstance(part.geometry, StateGeometry):
                 continue
-            region_kv_dtype = placement.region(host).resolved_kv_dtype()
+            region_kv_dtype = part.geometry.kv_cache_dtype
             if self.kv_cache_dtype != region_kv_dtype:
                 raise ValueError(
                     f"Fused draft KV: the draft resolved its KV cache dtype to "
@@ -1797,6 +1799,7 @@ class KVCacheConfigurator:
     def _fused_draft_for_pool_factory(self, decision):
         """The placement a pool factory is handed. It logs the decision it
         returns, so the boot log shows whether fusion engaged or why not."""
+        from sglang.srt.mem_cache.layout.fused_draft import describe_draft_parts
 
         if decision.placement is None:
             if decision.declined is not None:
@@ -1812,9 +1815,10 @@ class KVCacheConfigurator:
         for host in placement.hosts():
             logger.info(
                 "[unified-memory-pool] %s",
-                placement.host_kind(host).describe(
-                    region=placement.region(host),
-                    lanes=[
+                describe_draft_parts(
+                    host,
+                    placement.parts[host],
+                    [
                         tuple(placement.lanes_for(r, host))
                         for r in range(len(placement.runners))
                     ],

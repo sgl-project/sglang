@@ -236,11 +236,7 @@ class RunnerIds:
                 )
             alloc = token_to_kv_pool_allocator
             plan = alloc.plan
-            drafts = (
-                set()
-                if plan is None or plan.fused_draft is None
-                else set(plan.fused_draft.new_bands)
-            )
+            drafts = frozenset() if plan is None else plan.draft_only_names()
             # The window sub-pools this runner's layers read; a backend bound to
             # the runner must serve them all (`bind_and_verify_backends`).
             if is_unified_target and plan is not None:

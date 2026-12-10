@@ -46,6 +46,7 @@ from sglang.srt.mem_cache.layout.fused_draft import (
     DraftStateRegion,
     FusedDraftPlacement,
     PlacementContext,
+    describe_draft_parts,
     place_fused_draft,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -832,6 +833,69 @@ class TestUnifiedLayoutGolden(CustomTestCase):
         check_physical_id_bound(sub_pool="full", n_rows=2**31 - 1)
         with self.assertRaises(AssertionError):
             check_physical_id_bound(sub_pool="full", n_rows=2**31)
+
+
+class TestFusedDraftParts(CustomTestCase):
+    """What readers take from a placement's declared parts."""
+
+    def setUp(self):
+        setup_allocator_context()
+
+    def test_a_draft_only_window_never_becomes_the_primary_window(self):
+        """A band holding only draft layers is not a window the target
+        declares: the target's longest window stays primary even when the
+        draft's is longer, and the draft's band is primary only when the
+        target declares no window."""
+        expected = {
+            # case: (draft-only sub-pools, primary window)
+            "unmatched_window_mha": (["window_64"], "window_32"),
+            "two_windows_draft_unmatched": (["window_64"], "window_128"),
+            "unmatched_window_mla": (["window_128"], "window_128"),
+            "matched_window": ([], "window_32"),
+        }
+        for name, (draft_only, primary) in expected.items():
+            with self.subTest(case=name):
+                bundle, _, _ = build_fused_case(name)
+                plan = bundle.token_to_kv_pool_allocator.plan
+                self.assertEqual(sorted(plan.draft_only_names()), draft_only)
+                self.assertEqual(plan.primary_window().name, primary)
+
+    def test_boot_log_describes_each_part(self):
+        expected = {
+            ("mha_in_mla", "full"): (
+                "fused draft region in 'full': 1 lane(s) x 2 kv head(s) x 8/8 "
+                "k/v head_dim @ torch.bfloat16 = 64 B/token; runner lanes [(0,)]"
+            ),
+            ("fp8_draft_in_bf16", "full"): (
+                "fused draft region in 'full': 1 lane(s) x 2 kv head(s) x 8/8 "
+                "k/v head_dim @ torch.float8_e4m3fn (stored as torch.uint8) "
+                "= 32 B/token; runner lanes [(0,)]"
+            ),
+            ("replicas4_mha_host", "full"): (
+                "fused draft region in 'full': 1 lane(s) x 2 kv head(s) x 8/8 "
+                "k/v head_dim @ torch.bfloat16 x 4 token replicas = 64 B/token; "
+                "runner lanes [(0,)]"
+            ),
+            ("mla_in_mla", "full"): (
+                "fused draft latent region in 'full': 1 lanes of 16+8 elements "
+                "@ torch.bfloat16; 48 B/token; runner lanes [(0,)]"
+            ),
+            ("state_per_depth", "mamba"): (
+                "fused draft state in 'mamba': 2 lane(s) x 3 conv stream(s) @ "
+                "torch.bfloat16 + temporal (2, 8, 8) @ torch.float32 = 1600 "
+                "B/slot; runner lanes [(0,), (1,)]"
+            ),
+        }
+        for (name, host), line in expected.items():
+            with self.subTest(case=name, host=host):
+                placement = _place(*_FUSED[name])
+                lanes = [
+                    tuple(placement.lanes_for(r, host))
+                    for r in range(len(placement.runners))
+                ]
+                self.assertEqual(
+                    describe_draft_parts(host, placement.parts[host], lanes), line
+                )
 
 
 if __name__ == "__main__":
