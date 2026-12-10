@@ -199,6 +199,8 @@ def route_prefill(
     q_chunk: int = 2048,
     out_slots: int | None = None,
     score_buf: torch.Tensor | None = None,
+    cu_seqlens_q_host: Optional[list[int]] = None,
+    score_geom: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ):
     if idx_q.device.type == "mps":
         M = _route._check_out_slots(out_slots, topm, out_idx)
@@ -245,6 +247,8 @@ def route_prefill(
         q_chunk=q_chunk,
         out_slots=out_slots,
         score_buf=score_buf,
+        cu_seqlens_q_host=cu_seqlens_q_host,
+        score_geom=score_geom,
     )
 
 

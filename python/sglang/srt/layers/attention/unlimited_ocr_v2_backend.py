@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.unlimited_ocr_dash.route import (
     kbar_all_plan,
     kbar_tail_plan,
     prefill_row2req,
+    prefill_score_geometry,
 )
 from sglang.srt.configs.model_config import get_unlimited_ocr_v2_sparse_config
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -105,6 +106,7 @@ class UnlimitedOCRV2Metadata:
         # Per-step caches shared by all layers (built lazily on first use).
         "kbar_plan",
         "row2req",
+        "score_geom",
         "image_allow",
         "win",
         # Fixed-address routing storage selected by the graph entry points.
@@ -121,6 +123,7 @@ class UnlimitedOCRV2Metadata:
         self.query_allow = None
         self.kbar_plan = None
         self.row2req = None
+        self.score_geom = None
         self.image_allow = None
         self.win = None
         self.use_decode_twin = False
@@ -1394,6 +1397,18 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             plan=md.kbar_plan,
         )
         img = self._image_allow_prefill(md) if router.image_only else None
+        # The full prefill graph replays kernels that recompute geometry from
+        # pointers, so it must not read tensors built here.
+        if not md.use_prefill_twin and md.score_geom is None:
+            md.score_geom = prefill_score_geometry(
+                row2req=md.row2req,
+                cu_seqlens_q=md.cu_seqlens_q,
+                context_lens=md.context_lens,
+                seq_lens=md.seq_lens,
+                W=min(int(md.max_block), int(md.block_table.shape[1])),
+                block_size=self.block_size,
+                local_blocks=self.local_blocks,
+            )
         width, _, _ = route_prefill(
             idx_q=idx_q,
             k_bar=k_bar,
@@ -1416,6 +1431,8 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
             q_chunk=self.q_chunk,
             out_slots=router.out_slots,
             score_buf=self._prefill_score_scratch(md),
+            cu_seqlens_q_host=md.cu_seqlens_q_host,
+            score_geom=md.score_geom,
         )
         return width
 
