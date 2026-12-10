@@ -12,7 +12,7 @@
 export const config = {
   modelName: "Qwen3.8",
 
-  supportedHardware: ["h200", "b200", "b300", "gb300", "mi300x", "mi350x", "mi355x"],
+  supportedHardware: ["h200", "b200", "b300", "gb300", "mi300x", "mi350x", "mi355x", "a3"],
 
   variants: [
     { id: "default", label: "Default" },
@@ -22,45 +22,78 @@ export const config = {
   // confused with the Playground's "FlashInfer (MXFP4)" MoE runner chip, an
   // unrelated NVIDIA kernel that shares the name.
   quantizations: [
-    { id: "bf16",  label: "BF16"  },
-    { id: "fp8",   label: "FP8"   },
-    { id: "nvfp4", label: "NVFP4" },
-    { id: "mxfp4", label: "MXFP4" },
+    { id: "bf16",  label: "BF16",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Only Modelslim (W4A8) is supported on Atlas 800I A3." : ""),
+    },
+    { id: "fp8",   label: "FP8",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Only Modelslim (W4A8) is supported on Atlas 800I A3." : ""),
+    },
+    { id: "nvfp4", label: "NVFP4",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Only Modelslim (W4A8) is supported on Atlas 800I A3." : ""),
+    },
+    { id: "mxfp4", label: "MXFP4",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Only Modelslim (W4A8) is supported on Atlas 800I A3." : ""),
+    },
+    { id: "modelslim", label: "Modelslim (W4A8)", showWhen: (s) => s.hw === "a3" },
   ],
   // Three operating points on the throughput/latency curve, plus `dspark`, which
   // swaps NEXTN for the trained DSpark draft model. Only GB300/FP8 carries the
   // full ladder; single-recipe hardware parks under `balanced`.
   strategies: [
-    { id: "low-latency",     label: "Low Latency"     },
+    { id: "low-latency",     label: "Low Latency",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Only the Balanced operating point is supported on Atlas 800I A3." : ""),
+    },
     { id: "balanced",        label: "Balanced"        },
-    { id: "high-throughput", label: "High Throughput" },
-    { id: "dspark",          label: "DSpark"          },
+    { id: "high-throughput", label: "High Throughput",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Only the Balanced operating point is supported on Atlas 800I A3." : ""),
+    },
+    { id: "dspark",          label: "DSpark",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "DSpark is not supported on Atlas 800I A3." : ""),
+    },
   ],
   // Node counts a recipe spans. GB300 hosts are 4 GPUs, so its TP16 shapes take
   // 4 nodes; everything else is an 8-GPU host.
   nodesOptions: [
-    { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "2 Nodes"     },
+    { id: "single",  label: "Single Node",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Atlas 800I A3 requires 4 nodes (64 dies) for Qwen3.8-Max." : ""),
+    },
+    { id: "multi-2", label: "2 Nodes",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Atlas 800I A3 requires 4 nodes (64 dies) for Qwen3.8-Max." : ""),
+    },
     { id: "multi-4", label: "4 Nodes"     },
-    { id: "multi-8", label: "8 Nodes"     },
+    { id: "multi-8", label: "8 Nodes",
+      disabled: (s) => s.hw === "a3",
+      disableReason: (s) => (s.hw === "a3" ? "Atlas 800I A3 requires 4 nodes (64 dies) for Qwen3.8-Max." : ""),
+    },
   ],
 
   modelNames: {
-    "default|bf16":  "Qwen/Qwen3.8-2.4T-A95B",
+    "default|bf16":      "Qwen/Qwen3.8-2.4T-A95B",
     // Separate repo, not a revision of the BF16 one.
-    "default|fp8":   "Qwen/Qwen3.8-2.4T-A95B-FP8",
-    "default|nvfp4": "RadixArk/Qwen3.8-2.4T-A95B-NVFP4",
-    "default|mxfp4": "Qwen/Qwen3.8-2.4T-A95B-FP8-MXFP4",
+    "default|fp8":       "Qwen/Qwen3.8-2.4T-A95B-FP8",
+    "default|nvfp4":     "RadixArk/Qwen3.8-2.4T-A95B-NVFP4",
+    "default|mxfp4":     "Qwen/Qwen3.8-2.4T-A95B-FP8-MXFP4",
+    "default|modelslim": "Eco-Tech/Qwen3.8-2.4T-A95B-w4a8",
   },
 
   placeholders: {
-    HOST_IP:   { target: "command", label: "Bind host",        default: "0.0.0.0"        },
-    PORT:      { target: "command", label: "Bind port",        default: "30000"          },
-    NODE0_IP:  { target: "command", label: "Head node IP",     default: "<node0-ip>"     },
-    NODE_RANK: { target: "command", label: "This node rank",   default: "<node-rank>"    },
-    HF_TOKEN:  { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
-    CURL_HOST: { target: "curl",    label: "Server host",      default: "localhost"      },
-    CURL_PORT: { target: "curl",    label: "Server port",      default: "30000"          },
+    HOST_IP:       { target: "command", label: "Bind host",         default: "0.0.0.0"        },
+    PORT:          { target: "command", label: "Bind port",         default: "30000"          },
+    NODE0_IP:      { target: "command", label: "Head node IP",      default: "<node0-ip>"     },
+    NODE_RANK:     { target: "command", label: "This node rank",    default: "<node-rank>"    },
+    NETWORK_IFACE: { target: "command", label: "Cross-node NIC",    default: "<network-interface>" },
+    HF_TOKEN:      { target: "command", label: "HF token (Docker)",  default: "<your-hf-token>" },
+    CURL_HOST:     { target: "curl",    label: "Server host",       default: "localhost"      },
+    CURL_PORT:     { target: "curl",    label: "Server port",       default: "30000"          },
   },
 
   curl: `curl http://{{CURL_HOST}}:{{CURL_PORT}}/v1/chat/completions \\
@@ -73,7 +106,7 @@ export const config = {
   // exactly rather than drawing a range, so runs stay comparable.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -86,16 +119,17 @@ export const config = {
   },
 
   // Per-hardware image for Docker mode. The two ROCm images are not
-  // interchangeable: MI300X (gfx942) takes the mi30x build on ROCm 7.00,
-  // MI350X/MI355X (gfx950) the mi35x build on ROCm 7.20.
+  // interchangeable: MI300X (gfx942) takes the mi30x build, MI350X/MI355X
+  // (gfx950) the mi35x build.
   dockerImages: {
-    h200:   "lmsysorg/sglang:qwen38",
-    b200:   "lmsysorg/sglang:qwen38",
-    b300:   "lmsysorg/sglang:qwen38",
-    gb300:  "lmsysorg/sglang:qwen38",
-    mi300x: "lmsysorg/sglang-rocm:v0.5.17-rocm700-mi30x-20260813",
-    mi350x: "lmsysorg/sglang-rocm:v0.5.17-rocm720-mi35x-20260812",
-    mi355x: "lmsysorg/sglang-rocm:v0.5.17-rocm720-mi35x-20260812",
+    h200:   "lmsysorg/sglang:latest",
+    b200:   "lmsysorg/sglang:latest",
+    b300:   "lmsysorg/sglang:latest",
+    gb300:  "lmsysorg/sglang:latest",
+    mi300x: "lmsysorg/sglang-rocm:v0.5.22-rocm720-mi30x-20261028",
+    mi350x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
+    mi355x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
+    a3:     "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B050",
   },
 
   // Per-hardware notes shown above a multi-node command. Every multi-node recipe
@@ -134,6 +168,14 @@ export const config = {
       "  export GLOO_SOCKET_IFNAME=eno8303",
       "  export NCCL_SOCKET_IFNAME=eno8303",
       "  export RCCL_SOCKET_IFNAME=eno8303",
+    ],
+    a3: [
+      "Run the same command on all four nodes with --node-rank 0/1/2/3.",
+      "NPU collectives use HCCL. Pin the cross-node NIC on EVERY node:",
+      "  export GLOO_SOCKET_IFNAME=<network-interface>   # bootstrap interface",
+      "  export HCCL_SOCKET_IFNAME=<network-interface>   # HCCL transport interface",
+      "  export SGLANG_HOST_IP=<this_node_ip>            # this node's IP on that NIC",
+      "If running outside the official image, source set_env.sh and atb/set_env.sh first.",
     ],
   },
 
@@ -216,8 +258,8 @@ export const config = {
           disable: [
             { when: { dpAttnOn: [true] },
               reason: "DSpark with DP-Attention additionally requires --enable-dp-lm-head, the built-in TP MoE (--moe-a2a-backend none) and no context parallel. Turn DP-Attention off in the Attention card above, or pick a cell that doesn't use it." },
-            { when: { hw: ["h200", "mi300x"] },
-              reason: "DSpark requires pp_size == 1 and this recipe is pipelined (TP x PP across nodes)." },
+            { when: { hw: ["h200", "mi300x", "a3"] },
+              reason: "DSpark requires pp_size == 1 and this recipe is pipelined or unsupported on this architecture." },
             { when: { hw: ["b200", "b300"], quant: ["fp8"] },
               reason: "DSpark requires pp_size == 1 and the B200/B300 FP8 recipes are TP8 x PP2." },
           ] },
@@ -269,20 +311,18 @@ export const config = {
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       // Ports come from the engine's PD_PORTS, not literals — the decode role
       // serves on 30100, so a hardcoded target would not reach it.
-      // In PD mode, --policy is the prefill fallback; keep decode explicit.
+      // In PD mode, --policy picks the prefill worker; decode keeps power_of_two.
       router: {
         port: 8000,
         command:
-`python3 -m sglang_router.launch_router \\
-  --pd-disaggregation \\
-  --prefill http://<prefill-host>:{{PREFILL_PORT}} \\
-  --decode http://<decode-host>:{{DECODE_PORT}} \\
-  --policy round_robin \\
-  --decode-policy round_robin \\
+`sgl-router \\
+  --model-id {{MODEL_NAME}} \\
+  --no-tokenizer \\
+  --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --worker-startup-timeout-secs 7200 \\
   --request-timeout-secs 6900 \\
-  --pool-idle-timeout-secs 4 \\
+  --stream-idle-timeout-secs 6900 \\
+  --stale-request-timeout-secs 6900 \\
   --disable-circuit-breaker`,
       },
     },
@@ -405,7 +445,6 @@ export const config = {
       match: { hw: "gb300", variant: "default", quant: "fp8", strategy: "low-latency", nodes: "multi-4" },
       verified: true,
       env: [
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
         "NCCL_NVLS_ENABLE=1",
       ],
       flags: [
@@ -415,6 +454,7 @@ export const config = {
         "--kv-cache-dtype fp8_e4m3",
         "--attention-backend trtllm_mha",
         "--moe-runner-backend flashinfer_trtllm",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--mamba-ssm-dtype bfloat16",
         "--mamba-radix-cache-strategy extra_buffer",
         "--speculative-algorithm NEXTN",
@@ -481,7 +521,6 @@ export const config = {
       match: { hw: "gb300", variant: "default", quant: "nvfp4", strategy: "low-latency", nodes: "multi-2" },
       verified: true,
       env: [
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
         "NCCL_NVLS_ENABLE=1",
@@ -496,6 +535,7 @@ export const config = {
         "--attention-backend trtllm_mha",
         "--linear-attn-prefill-backend flashinfer",
         "--moe-runner-backend flashinfer_trtllm",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--mamba-radix-cache-strategy extra_buffer",
         "--mamba-ssm-dtype bfloat16",
         "--speculative-algorithm NEXTN",
@@ -517,7 +557,7 @@ export const config = {
     {
       // GB300 / NVFP4, high-throughput — full DP16 attention with EP16 MoE over
       // FlashInfer one-sided A2A, MTP off. flashinfer_trtllm_routed must stay:
-      // with a2a=flashinfer the auto runner resolution aborts at startup.
+      // with a2a=flashinfer_nvlink_one_sided the auto runner resolution aborts at startup.
       // SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK is load-bearing —
       // unset it falls back to 1024 and startup raises once 1024 x ep_size no
       // longer covers the largest CuteDSL MoE forward.
@@ -545,7 +585,7 @@ export const config = {
         "--kv-cache-dtype fp8_e4m3",
         "--linear-attn-prefill-backend flashinfer",
         "--moe-runner-backend flashinfer_trtllm_routed",
-        "--moe-a2a-backend flashinfer",
+        "--moe-a2a-backend flashinfer_nvlink_one_sided",
         "--ep-dispatch-algorithm static",
         "--mamba-radix-cache-strategy extra_buffer",
         "--mamba-ssm-dtype bfloat16",
@@ -571,7 +611,6 @@ export const config = {
       // The sizing is derived, not measured.
       match: { hw: "gb300", variant: "default", quant: "bf16", strategy: "balanced", nodes: "multi-8" },
       env: [
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
         "NCCL_NVLS_ENABLE=1",
       ],
       flags: [
@@ -585,6 +624,7 @@ export const config = {
         "--mem-fraction-static 0.95",
         "--chunked-prefill-size 8192",
         "--max-prefill-tokens 8192",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
         "--host {{HOST_IP}}",
@@ -664,14 +704,13 @@ export const config = {
       // back to Triton.
       match: { hw: "b300", variant: "default", quant: "nvfp4", strategy: "balanced", nodes: "single" },
       verified: true,
-      env: [
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
-      ],
+      env: [],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
         "--tp-size 8",
         "--moe-runner-backend flashinfer_trtllm",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--mamba-radix-cache-strategy extra_buffer",
         "--mamba-ssm-dtype bfloat16",
         "--speculative-algorithm NEXTN",
@@ -810,7 +849,6 @@ export const config = {
       // DeepEP v2 a2a rules DSpark out under DP-attention.
       match: { hw: "gb300", variant: "default", quant: "fp8", strategy: "dspark", nodes: "multi-4" },
       env: [
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
         "NCCL_NVLS_ENABLE=1",
       ],
       flags: [
@@ -824,6 +862,7 @@ export const config = {
         "--mem-fraction-static 0.95",
         "--chunked-prefill-size 8192",
         "--max-prefill-tokens 8192",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
         "--host {{HOST_IP}}",
@@ -835,7 +874,6 @@ export const config = {
       // model in place of NEXTN.
       match: { hw: "gb300", variant: "default", quant: "nvfp4", strategy: "dspark", nodes: "multi-2" },
       env: [
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
         "NCCL_NVLS_ENABLE=1",
@@ -850,6 +888,7 @@ export const config = {
         "--attention-backend trtllm_mha",
         "--linear-attn-prefill-backend flashinfer",
         "--moe-runner-backend flashinfer_trtllm",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--mamba-radix-cache-strategy extra_buffer",
         "--mamba-ssm-dtype bfloat16",
         "--speculative-algorithm DSPARK",
@@ -870,7 +909,6 @@ export const config = {
       // of NEXTN.
       match: { hw: "gb300", variant: "default", quant: "bf16", strategy: "dspark", nodes: "multi-8" },
       env: [
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
         "NCCL_NVLS_ENABLE=1",
       ],
       flags: [
@@ -883,6 +921,7 @@ export const config = {
         "--mem-fraction-static 0.95",
         "--chunked-prefill-size 8192",
         "--max-prefill-tokens 8192",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
         "--host {{HOST_IP}}",
@@ -899,7 +938,6 @@ export const config = {
       verified: true,
       env: [
         "SGLANG_ENABLE_MOE_DEFERRED_FINALIZE=1",
-        "SGLANG_FLASHINFER_MNNVL_CUTEDSL_AR_FUSION=1",
       ],
       flags: [
         "--trust-remote-code",
@@ -912,6 +950,7 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--moe-runner-backend flashinfer_trtllm",
+        "--flashinfer-allreduce-fusion-backend cutedsl",
         "--mamba-radix-cache-strategy extra_buffer",
         "--mamba-ssm-dtype bfloat16",
         "--speculative-algorithm DSPARK",
@@ -926,6 +965,52 @@ export const config = {
         "--cuda-graph-max-bs-decode 128",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      // Atlas 800I A3 (910C) / Modelslim (W4A8), Balanced — 4 nodes × 8 cards (64 dies),
+      // TP64 with DP4 attention, DeepEP in auto mode with INT8 quantization, and overlap schedule.
+      match: { hw: "a3", variant: "default", quant: "modelslim", strategy: "balanced", nodes: "multi-4" },
+      verified: true,
+      env: [
+        "SGLANG_USE_MODELSCOPE=1",
+        "SGLANG_SET_CPU_AFFINITY=1",
+        "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1",
+        "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
+        "STREAMS_PER_DEVICE=32",
+        "DEEP_NORMAL_MODE_USE_INT8_QUANT=1",
+        "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=128",
+        "HCCL_BUFFSIZE=2300",
+        "DEEPEP_NORMAL_LONG_SEQ_ROUND=64",
+        "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=512",
+        "HCCL_OP_EXPANSION_MODE=AIV",
+        "HCCL_SOCKET_IFNAME={{NETWORK_IFACE}}",
+        "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
+        "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
+        "SGLANG_RAGGED_VERIFY_MODE=static",
+      ],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tokenizer-path {{MODEL_NAME}}",
+        "--attention-backend ascend",
+        "--device npu",
+        "--quantization modelslim",
+        "--dtype bfloat16",
+        "--tp-size 64",
+        "--attn-dp-size 4",
+        "--enable-dp-lm-head",
+        "--mem-fraction-static 0.8",
+        "--chunked-prefill-size 8192",
+        "--cuda-graph-bs-decode 16",
+        "--disable-radix-cache",
+        "--max-running-requests 64",
+        "--moe-a2a-backend deepep",
+        "--deepep-mode auto",
+        "--watchdog-timeout 9000",
+        "--model-loader-extra-config '{\"enable_multithread_load\": true}'",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

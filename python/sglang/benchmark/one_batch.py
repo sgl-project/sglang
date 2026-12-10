@@ -48,6 +48,7 @@ I'm going to the park
 """
 
 import argparse
+import contextlib
 import copy
 import dataclasses
 import itertools
@@ -64,24 +65,31 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from sglang.srt.arg_groups.overrides import (
-    declare_resolution,
-    resolution_result,
-    resolving_view,
-)
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_config import ModelConfig
+from sglang.srt.configs.model_execution import (
+    ModelRole,
+    model_role_scope,
+    resolve_model_execution_configs,
+)
 from sglang.srt.distributed import bootstrap
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
 )
 from sglang.srt.entrypoints.engine import _set_envs_and_config
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+from sglang.srt.hf_transformers import get_tokenizer
+from sglang.srt.layers.dp_attention import require_mlp_sync, require_mlp_tp_gather
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
-from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.dp_attn import prepare_mlp_sync_batch_raw
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -96,6 +104,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_model,
     get_schedule,
+    install_model_execution_configs,
     publish,
     spawn_world_rank,
 )
@@ -107,12 +116,12 @@ from sglang.srt.utils import (
     get_bool_env_var,
     kill_process_tree,
     maybe_reindex_device_id,
-    require_mlp_sync,
-    require_mlp_tp_gather,
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
-from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+
+# Selects the benchmarked model for the rest of the process, once loaded.
+_SERVED_MODEL_SCOPE = contextlib.ExitStack()
 
 
 def _init_process_global_configs() -> None:
@@ -123,6 +132,7 @@ def _init_process_global_configs() -> None:
     """
     initialize_moe_config()
     initialize_fp8_gemm_config()
+    initialize_bf16_gemm_config()
     initialize_fp4_gemm_config()
 
 
@@ -160,6 +170,8 @@ def start_profile(
             activities.append(torch.profiler.ProfilerActivity.CUDA)
         if "XPU" in profile_activities:
             activities.append(torch.profiler.ProfilerActivity.XPU)
+        if "MLU" in profile_activities:
+            activities.append(torch.profiler.ProfilerActivity.MLU)
         if activities:
             profiler = torch.profiler.profile(
                 activities=activities,
@@ -276,8 +288,8 @@ class BenchArgs:
             type=str,
             nargs="+",
             default=["CPU", "GPU"],
-            choices=["CPU", "GPU", "CUDA_PROFILER", "XPU"],
-            help="Profiler activities: CPU, GPU, XPU, CUDA_PROFILER. If CPU/GPU/XPU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
+            choices=["CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU"],
+            help="Profiler activities: CPU, GPU, XPU, MLU, CUDA_PROFILER. If CPU/GPU/XPU/MLU, use torch profiler. If CUDA_PROFILER, use CUDA profiler.",
         )
         parser.add_argument(
             "--profile-stage",
@@ -342,6 +354,12 @@ def load_model(server_args, port_args, gpu_id, tp_rank):
         dist_port=port_args.nccl_port,
     )
     bootstrap.init_layer_runtime(model_config=model_config)
+    # bench_one_batch bypasses the Scheduler, which resolves these per process.
+    install_model_execution_configs(
+        resolve_model_execution_configs({ModelRole.TARGET: model_config})
+    )
+    # Its batch preparation around the runner's forwards describes this model.
+    _SERVED_MODEL_SCOPE.enter_context(model_role_scope(ModelRole.TARGET))
 
     _use_mlx = use_mlx()
     if _use_mlx:
@@ -408,7 +426,7 @@ def prepare_inputs_for_correctness_test(bench_args, tokenizer, custom_prompts):
     input_ids = [tokenizer.encode(p) for p in prompts]
     sampling_params = SamplingParams(
         temperature=0,
-        max_new_tokens=BenchArgs.output_len,
+        max_new_tokens=bench_args.output_len[0],
     )
 
     reqs = []
@@ -437,7 +455,6 @@ def prepare_extend_inputs_for_correctness_test(
         req: Req = reqs[i]
         req.full_untruncated_fill_ids.extend(input_ids[i][bench_args.cut_len :])
         if model_runner is not None:
-            # Use req.kv.req_pool_idx instead of i to handle slot 0 padding correctly
             # The cut prefix is already in the request's row from the first extend.
             req.prefix_len = bench_args.cut_len
             req.logprob_start_len = -1
@@ -446,7 +463,7 @@ def prepare_extend_inputs_for_correctness_test(
 
 
 def prepare_synthetic_inputs_for_latency_test(
-    batch_size, input_len, custom_inputs=None
+    batch_size, input_len, custom_inputs=None, output_len=BenchArgs.output_len[0]
 ):
     input_ids = (
         custom_inputs
@@ -455,7 +472,7 @@ def prepare_synthetic_inputs_for_latency_test(
     )
     sampling_params = SamplingParams(
         temperature=0,
-        max_new_tokens=BenchArgs.output_len,
+        max_new_tokens=output_len,
     )
 
     reqs = []
@@ -497,6 +514,7 @@ def extend(reqs, model_runner):
     dummy_tree_cache = TreeCacheNamespace(
         page_size=get_schedule().page_size,
         device=model_runner.device,
+        req_to_token_pool=model_runner.req_to_token_pool,
         token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
     )
 
@@ -506,15 +524,13 @@ def extend(reqs, model_runner):
         token_to_kv_pool_allocator=model_runner.token_to_kv_pool_allocator,
         tree_cache=dummy_tree_cache,
         model_config=model_runner.model_config,
-        enable_overlap=False,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
     batch.prepare_for_extend()
+    model_runner.sampling_params_pool.write(reqs)
+    _set_sampling_launch_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
-    if (
-        batch.input_ids is None
-        and getattr(batch, "prefill_input_ids_cpu", None) is not None
-    ):
+    if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
         batch.input_ids = batch.prefill_input_ids_cpu.to(
             batch.device, non_blocking=True
         )
@@ -534,6 +550,7 @@ def extend(reqs, model_runner):
 def decode(input_token_ids, batch, model_runner):
     batch.input_ids = input_token_ids.to(torch.int64)
     batch.prepare_for_decode()
+    _set_sampling_launch_state(batch, model_runner)
     _maybe_prepare_mlp_sync_batch(batch, model_runner)
     forward_batch = ForwardBatch.init_new(
         batch,
@@ -545,6 +562,17 @@ def decode(input_token_ids, batch, model_runner):
     return next_token_ids, logits_output.next_token_logits
 
 
+def _set_sampling_launch_state(batch: ScheduleBatch, model_runner):
+    """As the scheduler does at each launch."""
+    batch.sampling_info.set_launch_state(
+        batch.reqs,
+        model_runner.sampling_params_pool.gather(
+            batch.req_pool_indices, batch.req_pool_indices_cpu
+        ),
+        num_prefill_rows=batch.num_prefill_rows(),
+    )
+
+
 def _maybe_prepare_mlp_sync_batch(batch: ScheduleBatch, model_runner):
     if require_mlp_sync():
         prepare_mlp_sync_batch_raw(
@@ -553,7 +581,6 @@ def _maybe_prepare_mlp_sync_batch(batch: ScheduleBatch, model_runner):
             get_idle_batch=None,
             disable_cuda_graph=cuda_graph_fully_disabled(),
             require_mlp_tp_gather=require_mlp_tp_gather(),
-            disable_overlap_schedule=get_schedule().disable_overlap_schedule,
             offload_tags=set(),
         )
 
@@ -655,7 +682,7 @@ def _read_prompts_from_file(prompt_file, rank_print):
 
 
 def _get_torch_profiler_output_dir():
-    return os.environ.get("SGLANG_TORCH_PROFILER_DIR", "/tmp")
+    return envs.SGLANG_TORCH_PROFILER_DIR.get()
 
 
 def _create_torch_profiler_filename(
@@ -674,6 +701,8 @@ def _save_profile_trace_results(profiler, profile_activities, filename):
         sort_by = "self_cuda_time_total"
     elif "XPU" in profile_activities:
         sort_by = "self_xpu_time_total"
+    elif "MLU" in profile_activities:
+        sort_by = "self_mlu_time_total"
     else:
         sort_by = "self_cpu_time_total"
     print(profiler.key_averages(group_by_input_shape=True).table(sort_by=sort_by))
@@ -716,7 +745,11 @@ def correctness_test(
         rank_print(f"prefill logits (first half): {next_token_logits} \n")
 
         # Prepare extend inputs
-        torch_runner = getattr(model_runner, "torch_runner", None)
+        torch_runner = (
+            model_runner.torch_runner
+            if isinstance(model_runner, _TorchBenchRunner)
+            else None
+        )
         reqs = prepare_extend_inputs_for_correctness_test(
             bench_args, input_ids, reqs, torch_runner
         )
@@ -920,8 +953,12 @@ def latency_test(
     model_runner, tokenizer = load_model(server_args, port_args, gpu_id, tp_rank)
 
     # Prepare inputs for warm up
+    # Shorter decoding to speed up the warmup.
+    warmup_output_len = min(32, bench_args.output_len[0])
     reqs = prepare_synthetic_inputs_for_latency_test(
-        bench_args.batch_size[0], bench_args.input_len[0]
+        bench_args.batch_size[0],
+        bench_args.input_len[0],
+        output_len=warmup_output_len,
     )
 
     # Warm up
@@ -933,7 +970,7 @@ def latency_test(
         reqs,
         bench_args.batch_size[0],
         bench_args.input_len[0],
-        min(32, bench_args.output_len[0]),  # shorter decoding to speed up the warmup
+        warmup_output_len,
         log_decode_step=0,
         profile=False,
         profile_record_shapes=False,
@@ -976,7 +1013,9 @@ def latency_test(
                     [bs_aligned_inputs[-1]] * (bs - custom_input_len)
                 )
 
-        reqs = prepare_synthetic_inputs_for_latency_test(bs, il, bs_aligned_inputs)
+        reqs = prepare_synthetic_inputs_for_latency_test(
+            bs, il, bs_aligned_inputs, output_len=ol
+        )
         ret = latency_test_run_once(
             bench_args.run_name,
             model_runner,
@@ -1081,8 +1120,6 @@ def main(server_args, bench_args):
 
         for proc in workers:
             proc.join()
-
-        proc.terminate()
 
 
 def cli_main():

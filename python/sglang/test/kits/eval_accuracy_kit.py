@@ -5,7 +5,12 @@ import requests
 
 from sglang.test.run_eval import run_eval
 from sglang.test.sgl_eval_utils import SGL_EVAL_BENCHMARKS, run_sgl_eval
-from sglang.test.test_utils import is_in_amd_ci, is_in_ci, write_github_step_summary
+from sglang.test.test_utils import (
+    dump_metric,
+    is_in_amd_ci,
+    is_in_ci,
+    write_github_step_summary,
+)
 
 _THRESHOLD_NOT_SET = float("nan")
 
@@ -18,6 +23,7 @@ def _check_accept_length(test_case, base_url, threshold=None):
     except (KeyError, IndexError, requests.RequestException):
         return
     print(f"avg_spec_accept_length={val:.4f}")
+    dump_metric("avg_spec_accept_length", val)
     if threshold is not None:
         test_case.assertGreater(val, threshold)
 
@@ -94,6 +100,7 @@ def _run_sgl_eval(
     chat_template_kwargs: Optional[dict] = None,
     max_tokens: Optional[int] = None,
     temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
     accept_length_thres: Optional[float] = None,
 ):
     """Shared sgl-eval driver for the MMLU sanity gate and the GSM8K ``sgl_eval`` backend.
@@ -118,6 +125,7 @@ def _run_sgl_eval(
         num_threads=num_threads,
         max_tokens=max_tokens,
         temperature=temperature,
+        top_p=top_p,
         chat_template_kwargs=(
             chat_template_kwargs
             if chat_template_kwargs is not None
@@ -176,13 +184,15 @@ class GSM8KMixin:
     gsm8k_backend: str = "run_eval"  # "run_eval" | "sgl_eval"
     gsm8k_thinking: bool = False  # sgl_eval backend
     gsm8k_max_tokens: Optional[int] = None  # sgl_eval backend
-    # None keeps run_eval's greedy default; set both to route the run through
+    # None keeps the backend's default; set both to route the run through
     # the sampling path.
     gsm8k_temperature: Optional[float] = None
     gsm8k_top_p: Optional[float] = None
 
+    flush_cache_headers: Optional[dict] = None
+
     def test_gsm8k(self):
-        requests.get(self.base_url + "/flush_cache")
+        requests.get(self.base_url + "/flush_cache", headers=self.flush_cache_headers)
         threshold = self.gsm8k_score_threshold
         if threshold != threshold:  # canonical unset (NaN) -> legacy alias
             threshold = self.gsm8k_accuracy_thres
@@ -200,6 +210,8 @@ class GSM8KMixin:
                 num_threads=self.gsm8k_num_threads,
                 thinking=self.gsm8k_thinking,
                 max_tokens=self.gsm8k_max_tokens,
+                temperature=self.gsm8k_temperature,
+                top_p=self.gsm8k_top_p,
                 accept_length_thres=self.gsm8k_accept_length_thres,
             )
         else:

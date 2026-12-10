@@ -16,6 +16,7 @@
 Using mistral-community/pixtral-12b as reference.
 """
 
+import itertools
 from array import array
 from dataclasses import dataclass, fields
 from typing import Iterable, List, Optional, Set, Tuple, Union
@@ -32,21 +33,27 @@ from transformers.models.pixtral.modeling_pixtral import (
 )
 
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.attention.vision import VisionAttention
+from sglang.srt.layers.attention.vision import (
+    VisionAttention,
+    VisionAttentionMetadata,
+    prepare_vision_attention_metadata,
+)
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import MergedColumnParallelLinear, RowParallelLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
+    pad_mm_tokens,
+    prepare_mm_inputs,
 )
-from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
+from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
 
-USE_XFORMERS_OPS = False
 PATCH_MERGE = "patch_merge"
 
 
@@ -68,25 +75,38 @@ class VisionEncoderArgs:
     mm_projector_id: str = ""
 
 
-class PixtralForConditionalGeneration(nn.Module):
-    merge_by_field_config = True
+def _fused_moe_text_config(hf_config):
+    """Return the nested fusable MoE config, or None for other branches."""
+    text_config = hf_config.text_config
+    if getattr(text_config, "model_type", "") != "deepseek_v3":
+        return None
+    return text_config
 
+
+class PixtralForConditionalGeneration(nn.Module):
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
-        text_config = hf_config.text_config
-        if getattr(text_config, "model_type", "") != "deepseek_v3":
-            # The GQA text config builds the dense Mistral backbone.
+        if getattr(hf_config.text_config, "model_type", "") == "mistral_large_4":
+            return MistralLarge4ForCausalLM.shared_experts_fusion_disable_reason(
+                hf_config.text_config, quant_config
+            )
+        text_config = _fused_moe_text_config(hf_config)
+        if text_config is None:
             return None
         return MistralLarge3ForCausalLM.shared_experts_fusion_disable_reason(
             text_config, quant_config
         )
 
-    @classmethod
-    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
-        if modality.startswith("image"):
-            return None
-
-        raise ValueError("Only image modality is supported")
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        if getattr(hf_config.text_config, "model_type", "") == "mistral_large_4":
+            return MistralLarge4ForCausalLM.num_fusable_shared_experts(
+                hf_config.text_config
+            )
+        text_config = _fused_moe_text_config(hf_config)
+        if text_config is None:
+            return 0
+        return MistralLarge3ForCausalLM.num_fusable_shared_experts(text_config)
 
     def __init__(self, *, config, prefix: str = "", **kwargs):
         super().__init__()
@@ -97,6 +117,14 @@ class PixtralForConditionalGeneration(nn.Module):
             config_dict["rope_theta"] = config_dict["rope_parameters"].get("rope_theta")
             config_dict["rope_scaling"] = config_dict["rope_parameters"]
             config_dict.pop("rope_parameters")
+        # Restore to original values if padded
+        # since VisionTransformers defined in this file does not apply TP
+        original_num_heads = config_dict.get("original_num_attention_heads")
+        if original_num_heads:
+            config_dict["num_attention_heads"] = original_num_heads
+        original_intermediate_size = config_dict.get("original_intermediate_size")
+        if original_intermediate_size:
+            config_dict["intermediate_size"] = original_intermediate_size
         vision_args = {
             key: value for key, value in config_dict.items() if key in dataclass_fields
         }
@@ -108,7 +136,12 @@ class PixtralForConditionalGeneration(nn.Module):
         # GQA text configs use the standard Llama-style Mistral backbone.
         text_config = self.config.text_config
         is_mla = getattr(text_config, "model_type", "") == "deepseek_v3"
-        if is_mla:
+        if text_config.model_type == "mistral_large_4":
+            self.language_model = MistralLarge4ForCausalLM(
+                config=text_config,
+                quant_config=kwargs.get("quant_config"),
+            )
+        elif is_mla:
             self.language_model = MistralLarge3ForCausalLM(
                 config=text_config,
                 quant_config=kwargs.get("quant_config"),
@@ -136,8 +169,7 @@ class PixtralForConditionalGeneration(nn.Module):
         )
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         def is_vision_encoder_weights(weight: tuple[str, torch.Tensor]):
@@ -206,8 +238,9 @@ class PixtralForConditionalGeneration(nn.Module):
         # Now we call the language model load with the generator
         self.language_model.load_weights(llm_weights_generator())
 
-    def get_language_model(self) -> torch.nn.Module:
-        return self.language_model
+    def post_load_weights(self) -> None:
+        if hasattr(self.language_model, "post_load_weights"):
+            self.language_model.post_load_weights()
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         images = [item.feature for item in items]
@@ -229,23 +262,70 @@ class PixtralForConditionalGeneration(nn.Module):
         image_embeds = self.vision_language_adapter(image_features)
         return image_embeds
 
-    def forward(self, input_ids, positions, forward_batch):
+    @property
+    def start_layer(self) -> int:
+        return self.language_model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.language_model.end_layer
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        forward_batch,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ):
         return general_mm_embed_routine(
             input_ids=input_ids,
             forward_batch=forward_batch,
             language_model=self.language_model,
             multimodal_model=self,
             positions=positions,
+            pp_proxy_tensors=pp_proxy_tensors,
         )
-
-    def compute_logits(
-        self,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor | None:
-        return self.language_model.compute_logits(hidden_states)
 
     def get_embed_and_head(self):
         return self.language_model.get_embed_and_head()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.language_model.get_input_embeddings()
+
+    @property
+    def lm_head(self) -> nn.Module:
+        return self.language_model.lm_head
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self.language_model.set_dflash_layers_to_capture(layer_ids)
+
+    @property
+    def capture_aux_hidden_states(self) -> bool:
+        return self.language_model.capture_aux_hidden_states
+
+    @property
+    def pp_group(self):
+        return self.language_model.pp_group
+
+    @property
+    def logits_processor(self) -> nn.Module:
+        return self.language_model.logits_processor
+
+    def get_cp_language_model(self) -> nn.Module:
+        return self.language_model.model
+
+    def prepare_cp_inputs(self, forward_batch, **kwargs):
+        """Embed images over the full sequence before the CP runner shards tokens."""
+        input_embeds = kwargs.pop("input_embeds", None)
+        if input_embeds is None or forward_batch.contains_mm_inputs():
+            input_embeds = prepare_mm_inputs(
+                forward_batch.input_ids,
+                forward_batch,
+                self.language_model,
+                kwargs,
+                multimodal_model=self,
+            )
+        return input_embeds, forward_batch.positions, kwargs
 
 
 class PatchMerger(nn.Module):
@@ -420,20 +500,9 @@ class VisionTransformer(nn.Module):
         freqs_cis = self.freqs_cis[positions[:, 0], positions[:, 1]]
 
         # pass through Transformer with a block diagonal mask delimiting images
-        if USE_XFORMERS_OPS:
-            from xformers import ops as xops
-
-            mask = xops.fmha.attn_bias.BlockDiagonalMask.from_seqlens(
-                [p.shape[-2] * p.shape[-1] for p in patch_embeds_list],
-            )
-        else:
-            from transformers.models.pixtral.modeling_pixtral import (
-                generate_block_attention_mask,
-            )
-
-            mask = generate_block_attention_mask(
-                [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
-            )
+        mask = _get_pixtral_attention_mask(
+            [p.shape[-2] * p.shape[-1] for p in patch_embeds_list], patch_embeds
+        )
         return self.transformer(patch_embeds, mask=mask, freqs_cis=freqs_cis)
 
 
@@ -532,16 +601,28 @@ class PixtralHFTransformerBlock(nn.Module):
         self.layer_id = layer_id
         self.attention_norm = RMSNorm(config.hidden_size, eps=1e-5)
 
+        num_attention_heads = config.num_attention_heads
+        num_dummy_heads = 0
+        projection_size = config.hidden_size
+        # Update input params if padded
+        if hasattr(config, "original_num_attention_heads"):
+            num_attention_heads = config.original_num_attention_heads
+            num_dummy_heads = config.num_attention_heads - num_attention_heads
+            projection_size = (
+                projection_size // num_attention_heads * config.num_attention_heads
+            )
+
         # Use SGLang's VisionAttention instead of vLLM's PixtralHFAttention
         self.attention = VisionAttention(
             embed_dim=config.hidden_size,
-            num_heads=config.num_attention_heads,
-            projection_size=config.hidden_size,
+            num_heads=num_attention_heads,
+            projection_size=projection_size,
             use_qkv_parallel=True,
             quant_config=quant_config,
             dropout=0.0,
             use_context_forward=False,
-            flatten_batch=False,
+            flatten_batch=True,
+            num_dummy_heads=num_dummy_heads,
             qkv_bias=False,
             proj_bias=False,
             prefix=f"{prefix}.attention",
@@ -556,8 +637,9 @@ class PixtralHFTransformerBlock(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: Optional[torch.Tensor],
+        cu_seqlens: torch.Tensor,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
         # Ensure hidden_states has the batch dimension [batch, seq_len, hidden_dim]
         batch_size, seq_len, hidden_dim = hidden_states.shape
@@ -570,9 +652,9 @@ class PixtralHFTransformerBlock(nn.Module):
         # Pass through attention layer
         attention_output = self.attention(
             attn_normalized,
-            attention_mask=attention_mask,
-            cu_seqlens=None,
+            cu_seqlens=cu_seqlens,
             position_embeddings=position_embeddings,
+            forward_metadata=forward_metadata,
         )
 
         # Apply first residual connection
@@ -690,16 +772,11 @@ class Attention(nn.Module):
 
         q, k = apply_rotary_emb_vit(q, k, freqs_cis=freqs_cis)
 
-        if USE_XFORMERS_OPS:
-            from xformers import ops as xops
-
-            out = xops.memory_efficient_attention(q, k, v, attn_bias=mask)
-        else:
-            q = q.transpose(1, 2)
-            k = k.transpose(1, 2)
-            v = v.transpose(1, 2)
-            out = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-            out = out.transpose(1, 2)
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        out = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        out = out.transpose(1, 2)
 
         out = out.reshape(batch, patches, self.n_heads * self.head_dim)
         return self.wo(out)
@@ -780,17 +857,19 @@ class PixtralHFTransformer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        attention_mask: Optional[torch.Tensor],
+        cu_seqlens: torch.Tensor,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
         return_all_hidden_states: bool = False,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> Union[torch.Tensor, List[torch.Tensor]]:
         """Forward pass through transformer layers.
 
         Args:
             x: Input tensor
-            attention_mask: Optional attention mask
+            cu_seqlens: Offsets of each image in the packed patch sequence
             position_embeddings: Optional position embeddings for rotary attention
             return_all_hidden_states: Whether to return all hidden states
+            forward_metadata: Attention metadata shared by all layers
 
         Returns:
             Either the final hidden state, or a list of all hidden states if
@@ -801,7 +880,9 @@ class PixtralHFTransformer(nn.Module):
         all_hidden_states = [hidden_states] if return_all_hidden_states else None
 
         for i, layer in enumerate(self.layers):
-            hidden_states = layer(hidden_states, attention_mask, position_embeddings)
+            hidden_states = layer(
+                hidden_states, cu_seqlens, position_embeddings, forward_metadata
+            )
             if return_all_hidden_states:
                 all_hidden_states.append(hidden_states)
 
@@ -810,54 +891,13 @@ class PixtralHFTransformer(nn.Module):
         return hidden_states
 
 
-def resolve_visual_encoder_outputs(
-    outputs: Union[torch.Tensor, List[torch.Tensor]],
-    feature_sample_layers: Optional[List[int]],
-    post_norm: Optional[nn.Module],
-    num_hidden_layers: int,
-) -> torch.Tensor:
-    """Resolve outputs from visual encoder based on feature_sample_layers."""
-    if feature_sample_layers is None:
-        # Just use the last layer's output
-        if isinstance(outputs, list):
-            outputs = outputs[-1]
-        if post_norm is not None:
-            outputs = post_norm(outputs)
-        return outputs
-
-    # Handle the case where we want to use specific layers
-    if not isinstance(outputs, list):
-        raise ValueError(
-            "Expected outputs to be a list when feature_sample_layers is provided"
-        )
-
-    # Validate layer indices
-    for layer_idx in feature_sample_layers:
-        if layer_idx < 0 or layer_idx > num_hidden_layers:
-            raise ValueError(
-                f"Feature sample layer index {layer_idx} is out of range "
-                f"[0, {num_hidden_layers}]"
-            )
-
-    # Collect outputs from specified layers
-    selected_outputs = [outputs[layer_idx] for layer_idx in feature_sample_layers]
-
-    # Combine the outputs
-    combined_outputs = torch.cat(selected_outputs, dim=-1)
-
-    if post_norm is not None:
-        combined_outputs = post_norm(combined_outputs)
-
-    return combined_outputs
-
-
 class PixtralHFVisionModel(nn.Module):
     """Hugging Face Pixtral Vision Model implemented using SGLang components."""
 
     DEFAULT_IMAGE_TOKEN_ID = 10
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        return self.input_padder.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def __init__(
         self,
@@ -902,7 +942,6 @@ class PixtralHFVisionModel(nn.Module):
 
         # Initialize patch position embedding
         self.patch_positional_embedding = PixtralVisionRotaryEmbedding(config)
-        self.input_padder = MultiModalityDataPaddingPatternMultimodalTokens()
 
     @property
     def dtype(self):
@@ -917,20 +956,16 @@ class PixtralHFVisionModel(nn.Module):
         pixel_values: torch.Tensor,
         image_sizes: list[tuple[int, int]],
         output_hidden_states: bool = False,
-        feature_sample_layers: Optional[list[int]] = None,
     ) -> Union[torch.Tensor, tuple]:
         """
         Args:
             pixel_values: [batch_size, C, H, W], padded if multiple images
             image_sizes: list of (H, W) for each image in the batch
             output_hidden_states: Whether to return all hidden states.
-            feature_sample_layers: Layer indices whose features should be
-                concatenated and used as the visual encoder output. If none
-                are provided, the last layer is used.
 
         Returns:
             A tuple containing:
-              - hidden_states: Final model outputs (or selected layers if feature_sample_layers given)
+              - hidden_states: Final model outputs
               - hidden_states tuple (optional): All hidden states if output_hidden_states=True
         """
         # batch patch images
@@ -954,36 +989,34 @@ class PixtralHFVisionModel(nn.Module):
         position_embedding = self.patch_positional_embedding(
             embeds_featurized, position_ids
         )
-        attention_mask = _get_pixtral_attention_mask(
-            [p.shape[-2] * p.shape[-1] for p in embeds_2d], embeds_featurized
+        # Each image attends only to its own patches. Pass that as varlen
+        # offsets: FA3 and Triton ignore a dense attention_mask. The varlen
+        # backends read the device copy in forward_metadata; SDPA reads the
+        # host offsets, so no layer has to copy them back.
+        patch_counts = [p.shape[-2] * p.shape[-1] for p in embeds_2d]
+        cu_seqlens = torch.tensor(
+            [0, *itertools.accumulate(patch_counts)], dtype=torch.int32
         )
-
-        return_all_hidden_states = (
-            output_hidden_states or feature_sample_layers is not None
+        forward_metadata = prepare_vision_attention_metadata(
+            cu_seqlens,
+            self.device,
+            max_seqlen=max(patch_counts),
+            actual_seq_lengths_cpu=cu_seqlens[1:].tolist(),
         )
 
         transformer_outputs = self.transformer(
             embeds_featurized,  # add batch dimension
-            attention_mask,
+            cu_seqlens,
             position_embedding,
-            return_all_hidden_states=return_all_hidden_states,
+            return_all_hidden_states=output_hidden_states,
+            forward_metadata=forward_metadata,
         )
 
         # Store all hidden states if requested
         all_hidden_states = None
         if isinstance(transformer_outputs, list):
             all_hidden_states = transformer_outputs
-            # Use the last layer by default if feature_sample_layers is not specified
-            if feature_sample_layers is None:
-                out = transformer_outputs[-1]
-            else:
-                # Resolve outputs based on feature sample layers
-                out = resolve_visual_encoder_outputs(
-                    transformer_outputs,
-                    feature_sample_layers,
-                    None,
-                    self.config.num_hidden_layers,
-                )
+            out = transformer_outputs[-1]
         else:
             out = transformer_outputs
 

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Iterator, Optional
 
 from sglang.srt.layers.cp.utils import cp_gather_after_forward, is_cp_active
+from sglang.srt.model_executor.forward_context import get_attn_backend
 
 if TYPE_CHECKING:
     import torch
@@ -51,12 +52,16 @@ class IndexTopKShareState:
         return self._topk_indices
 
     def update(self, topk_indices: Optional[torch.Tensor]) -> None:
-        if (
-            topk_indices is not None
-            and self.should_publish
-            and is_cp_active(self._forward_batch)
-        ):
-            topk_indices = cp_gather_after_forward(topk_indices, self._forward_batch)
+        if topk_indices is not None and self.should_publish:
+            if is_cp_active(self._forward_batch):
+                topk_indices = cp_gather_after_forward(
+                    topk_indices, self._forward_batch
+                )
+            elif getattr(self._forward_batch, "npu_indexer_topk_is_local", False):
+                shard = getattr(self._forward_batch, "npu_indexer_query_shard", None)
+                if shard is not None:
+                    topk_indices = shard.gather(topk_indices, shard.total)
+
         self._topk_indices = topk_indices
 
     def publish(self) -> None:
@@ -66,13 +71,7 @@ class IndexTopKShareState:
             self._forward_batch.spec_info.dsa_topk_indices = self._topk_indices
         seed_buf = self._seed_buf
         if seed_buf is not None:
-            sel = self._forward_batch.spec_info.dsa_seed_topk_select
-            src = (
-                self._topk_indices[: seed_buf.shape[0]]
-                if sel is None
-                else self._topk_indices[sel]
-            )
-            seed_buf[: src.shape[0]].copy_(src)
+            write_mtp_seed(self._forward_batch, seed_buf, self._topk_indices)
 
     @classmethod
     @contextmanager
@@ -95,3 +94,21 @@ class IndexTopKShareState:
         finally:
             spec_info.dsa_topk_indices = None
             forward_batch.reuse_dsa_topk_indices = False
+
+
+def write_mtp_seed(
+    forward_batch: ForwardBatch, seed_buf: torch.Tensor, topk_indices: torch.Tensor
+) -> None:
+    """Copy the selected top-k rows into the MTP seed buffer.
+
+    Both the MHA and sparse-MLA prefill paths export seeds here so the backend
+    can convert prefill-only index representations (e.g. fused RAGGED logical
+    offsets) into what the next draft decode consumes.
+    """
+    select = forward_batch.spec_info.dsa_seed_topk_select
+    src = topk_indices[: seed_buf.shape[0]] if select is None else topk_indices[select]
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
+    prepare_seed = getattr(backend, "prepare_mtp_seed_indices", None)
+    if prepare_seed is not None:
+        src = prepare_seed(src, forward_batch.forward_mode)
+    seed_buf[: src.shape[0]].copy_(src)

@@ -21,7 +21,7 @@ checks instead of branching on version numbers.
   same monorepo checkout.
 - A local model directory containing model configuration files. Tokenizer files
   are also required unless tokenizer initialization is disabled.
-- Predictor data for AIConfigurator, ML, or replay mode.
+- Predictor data for AISimulate, ML, or replay mode.
 
 Use an official SGLang image matching the checkout when validating GPU and
 runtime compatibility.
@@ -38,23 +38,67 @@ The simulator does not install or pin a second `sglang` package. Run it from a
 checkout whose `python/sglang` package is available on `PYTHONPATH`, or from a
 matching official SGLang image.
 
-AIConfigurator is optional. Install it separately when using the
-`aiconfigurator` predictor. The `aic` extra pins AIConfigurator to the exact release
-validated with the simulator so upstream API changes cannot silently alter an
-installation. In a clean virtual environment, install the extra with:
+### Estimator SDK
+
+Install the AISimulate estimator SDK in a compatible environment:
 
 ```bash
-pip install -e "tools/sglang-simulator[aic]"
+pip install -e "tools/sglang-simulator[aisimulate]"
 ```
 
-In an existing SGLang image, install the same pin without dependency resolution
-to avoid replacing its NumPy/CUDA stack:
+The extra pins `aisimulate==0.13.0`. The official wheels require Python
+3.11–3.13 and cover Linux x86_64/aarch64 and macOS arm64. This release exposes
+the modern `aisimulate.sdk` namespace.
+
+AISimulate 0.13.0 requires NumPy>=2.1,<3, replacing the NumPy 1.26.4 pin
+used by standalone AIConfigurator 0.10.0. Use an environment compatible with
+both the SDK and your SGLang runtime. If your existing runtime requires
+NumPy 1.x, prepare a separate compatible environment.
+
+For a new environment, install the SGLang runtime and its dependencies from
+the same checkout before installing the estimator extra above. The extra
+installs the simulator and estimator SDK, not the SGLang runtime dependencies;
+adding source directories to `PYTHONPATH` does not install those dependencies.
+No old-package uninstall is needed in a fresh environment.
+
+Use the `aisimulate` predictor name for the existing static op-level path,
+including phase scale factors.
+The shared memory-estimation path also uses this SDK for ML/replay predictors.
+
+#### Migrating from AIConfigurator
+
+To upgrade an existing compatible environment, activate that environment and
+remove the standalone distributions before installing the pinned SDK extra,
+as required by the AISimulate 0.13.0 migration instructions:
 
 ```bash
-pip install --no-deps "aiconfigurator==0.10.0"
+python3 -m pip uninstall -y aiconfigurator aiconfigurator-core
+python3 -m pip install -e "tools/sglang-simulator[aisimulate]"
 ```
 
-Upgrade this pin only after rerunning the AIC predictor and compatibility tests.
+Replace each AIConfigurator artifact with its AISimulate counterpart:
+
+| Old (AIConfigurator) | New (AISimulate) |
+| --- | --- |
+| Install extra `[aic]` | Install extra `[aisimulate]` |
+| Predictor name `"aiconfigurator"` | Predictor name `"aisimulate"` |
+| `sglang_simulator.time_predictor.aiconfigurator` | `sglang_simulator.time_predictor.aisimulate` |
+| `AIConfiguratorTimePredictor` | `AISimulateTimePredictor` |
+| `examples/sim_configs/aic_sol.json` | `examples/sim_configs/aisimulate_sol.json` |
+| `examples/sim_configs/aic_silicon.json` | `examples/sim_configs/aisimulate_silicon.json` |
+
+There is no compatibility layer: a simulator configuration that still uses the
+`"aiconfigurator"` predictor name fails with an explicit error naming the
+replacement. Update the configuration instead of relying on a fallback.
+
+The migration keeps the SGLang-side parameter construction, uneven-batch
+compensation, and phase scale factors. It does not promise unchanged numerical
+results between AIConfigurator and AISimulate performance databases; re-baseline
+against your own measurements.
+
+The supplied SOL/SILICON examples select backend data version `0.5.10`; this
+is a performance-database slot, not the version of the SGLang checkout running
+the simulator.
 
 ## Quick start
 
@@ -62,14 +106,21 @@ The maintained tests define the supported first-version scope:
 
 - [`test/test_simulation_sglang_runner.py`](test/test_simulation_sglang_runner.py):
   direct Python use of the repository-level
-  [`SGLangBenchmarkRunner`](../../benchmark/simulator/bench_runner.py);
+  [`SGLangBenchmarkRunner`](../../benchmark/simulator/bench_runner.py), including
+  paged decode and device, host, and storage cache hits;
 - [`test/test_simulation_sglang_serving.py`](test/test_simulation_sglang_serving.py):
-  server plus benchmark-client use through the HTTP serving path with AIC, ML,
-  and replay predictors and ShareGPT or timestamped traffic;
+  BLOCKING HTTP serving with Replay for independent DP and multi-node attention DP;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
-  equivalent logical results in `OFFLINE` and `BLOCKING` modes;
+  request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
-  reusable-prefix accounting and cache-tier hit metrics across repeated runs.
+  single-instance HTTP serving with a timestamped trace and prefix-cache reuse
+  across repeated ShareGPT runs;
+- [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
+  batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
+  in SOL and SILICON modes, including uneven and idle ranks.
+- [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
+  1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
+  [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
 
 From `tools/sglang-simulator`:
 
@@ -83,10 +134,18 @@ running a benchmark, starting a simulator server, sending programmatic, ShareGPT
 or timestamped traffic, comparing execution modes, and collecting request,
 latency, throughput, and prefix-cache metrics.
 
+The serving and offline-blocking tests use the AISimulate example
+configurations `aisimulate_sol` and `aisimulate_silicon`, which pin the
+`0.5.10` backend slot that the AISimulate performance databases publish. With
+no estimator SDK installed, the SDK-dependent cases fail at server startup;
+it is not skipped. The CPU CI workflow runs the full suite in a single
+AISimulate environment with the real SDK installed.
+
 ## Serving mode
 
 Choose a fresh output directory and export it in the server terminal before
-starting the server:
+starting the server (`SGLANG_USE_CPU_ENGINE=1` can be omitted when `sglang-cpu`
+is installed):
 
 ```bash
 export SGLANG_USE_CPU_ENGINE=1
@@ -95,6 +154,7 @@ export SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE
 export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
 test ! -e "$SIMULATOR_OUTPUT_DIR"
 export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
+export SGLANG_ADMIN_API_KEY=<key>
 
 python3 -m sglang_simulator.simulation.sglang.launch_server \
   --model-path /absolute/path/to/model \
@@ -102,13 +162,14 @@ python3 -m sglang_simulator.simulation.sglang.launch_server \
   --port 30000
 ```
 
-In the benchmark terminal, export the same output directory before sending
+In the benchmark terminal, export the same output directory and admin key before sending
 timestamped traffic with the simulator-aware benchmark adapter:
 
 ```bash
 cd /path/to/sglang
 export SIMULATOR_OUTPUT_DIR=/tmp/sglang-simulator-serving-001
 export SGLANG_SIMULATOR_OUTPUT_DIR="$SIMULATOR_OUTPUT_DIR"
+export SGLANG_ADMIN_API_KEY=<key>
 
 python3 benchmark/simulator/bench_serving.py \
   --simulator-mode offline \
@@ -131,13 +192,58 @@ table and output file. If the benchmark points at another directory, it may show
 unrelated stale metrics or client wall-clock values. Use the same fresh path in
 both terminals for every run.
 
-The simulator always runs the SGLang runtime with `tp_size=ep_size=dp_size=pp_size=1`
-and both attention/decode context-parallel sizes set to `1`. Parallel CLI options
-accepted by SGLang are therefore ignored by this simulator entry point. This keeps
-simulator-only CPU work single-process; it does not change the modeled deployment.
-Set the real deployment topology under `scheduler` in `--sim-config-path`. That
-topology drives predictor and cache-resource modeling without launching physical
-parallel workers.
+Pass deployment parallelism as ordinary SGLang options, for example
+`--tp-size 4 --ep-size 4`, or use the native `--config deployment.yaml`.
+Python callers can pass the same fields to `SGLangSimulationEngine` or pass
+a `ServerArgs` to `SGLangBenchmarkRunner`, which selects the implementation
+from `SGLANG_SIMULATOR_OUTPUT_MODE`. To select wall-clock benchmarking directly,
+import `SGLangBlockingBenchmarkRunner` from `benchmark.simulator.bench_runner`.
+Single-replica TP/EP uses one
+scheduler process. The runner constructs the checkpoint architecture on the
+meta device with the target rank's group sizes and quantization. The native
+pool configurator budgets against the simulated accelerator, accounts for
+rank-local parameter and buffer storage, and constructs the native KV layout.
+Requests, page allocation, and cache eviction operate on normal scheduler state.
+
+Multiple replicas require `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING`. Set `--dp-size` for
+independent replicas or `--attn-dp-size` for attention replicas within TP.
+For four devices with two attention replicas and four expert shards, pass
+`--tp-size 4 --attn-dp-size 2 --ep-size 4`. Each replica runs its own
+request queue and prefix cache. ModelRunner creates a Gloo group of the attention-TP/CP leaders. At each
+forward they gather their local batches at attention-DP rank 0. Only this process
+loads the predictor. The runner calls `predict_step(batches)` with a tuple of local
+`ScheduleBatch` objects in attention-DP rank order, including idle ranks. With one
+rank, the tuple contains just the local batch. The root
+broadcasts the duration to every worker in the enclosing TP group. The step
+waits for the latest input transfer and preceding forward across those workers.
+Grouped ML bundles use global MoE work and per-rank attention features. Replay and
+legacy ML bundles use the largest local estimate. AISimulate passes one scheduled-request
+descriptor per rank to the SDK's `estimate_forward_pass_time_ms`, including
+empty ranks and each request's extend and past-KV lengths. For attention DP,
+omit `predictor.workload_distribution` to use the SDK's native distribution.
+CPU simulation uses one worker per TP rank and Gloo for coordination. On hosts with fewer NUMA nodes than workers, set
+`SGLANG_CPU_OMP_THREADS_BIND` to one CPU core range per worker, separated by
+`|`, and pass `--max-total-tokens`.
+
+For Attention DP across two NTP-synchronized hosts, start the simulator on both
+with `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING` and the same model and simulator
+configuration. For two TP ranks per host and two attention replicas, pass
+`--tp-size 4 --attn-dp-size 2 --nnodes 2 --dist-init-addr <node-0-ip>:50000`
+on both hosts. Add `--node-rank 0` on the first and `--node-rank 1` on the second.
+Use `--host 0.0.0.0 --port 30000` to make the HTTP endpoint accessible and point
+the serving benchmark at `http://<node-0-ip>:30000`. Workers use system wall
+time for shared forward deadlines and assume each host already runs NTP.
+
+When comparing a CPU simulation with a CUDA deployment, copy the resolved
+KV dtype, page size and placement settings from the real server's
+`/server_info`. In particular, pass `--ple-offload-embedding` when the Qwen
+server enables it. The simulator then excludes the host embedding shard
+from its estimate of resident GPU weights.
+
+ModelRunner predicts a duration from each forward's extend and past-KV lengths.
+The native overlap loop can submit another forward while an earlier result is
+pending. Each result retains its own completion time. Use
+`--disable-overlap-schedule` to select the serial scheduler.
 
 Other server options are normal SGLang command-line arguments. For direct Python
 integration, see
@@ -152,11 +258,15 @@ process/HTTP path, see
 | `OFFLINE` | Advances the simulator's logical clock without sleeping. |
 | `BLOCKING` | Sleeps for predicted forward and visible L2-to-L1 load latency. |
 
-Use server-side simulator metrics for comparisons. Client wall-clock duration is
-not the simulated timeline in `OFFLINE` mode. When using the benchmark adapter,
-make sure its `SGLANG_SIMULATOR_OUTPUT_DIR` matches the server's output directory
-so the printed table and `benchmark.json` are sourced from the current run's
-`metrics.json`.
+In `BLOCKING`, point your usual serving client at the simulator. For example,
+run `python -m sglang.benchmark.serving` with the same arguments used for a real
+server. The client measures TTFT, inter-token latency, throughput and end-to-end
+duration. The simulator keeps no request or iteration history. Profiling, an
+admin key and a shared output directory are unnecessary for these measurements.
+
+In `OFFLINE`, use the simulator benchmark adapter and point its
+`SGLANG_SIMULATOR_OUTPUT_DIR` at the server's output directory. The serving
+table and benchmark file then use the logical-time measurements from `metrics.json`.
 
 ## Configuration
 
@@ -177,12 +287,6 @@ A simulator configuration has three sections:
     "database_path": "/absolute/path/to/replay_table.json"
   },
   "scheduler": {
-    "tp_size": 4,
-    "ep_size": 4,
-    "dp_size": 1,
-    "pp_size": 1,
-    "cp_size": 1,
-    "cp_style": "none",
     "data_type": "BF16",
     "kv_cache_data_type": "BF16",
     "backend_name": "sglang"
@@ -192,34 +296,265 @@ A simulator configuration has three sections:
 
 - `platform` describes the simulated accelerator and storage bandwidth.
 - `predictor` selects forward-latency prediction.
-- `scheduler` describes the real target deployment topology and backend metadata.
-  `tp_size`, `ep_size`, `dp_size`, `pp_size`, and `cp_size` are modeled values;
-  they do not launch physical workers. For AIConfigurator, `tp_size` is converted
-  to attention TP after removing modeled DP and CP, while `cp_size` is passed as
-  AIConfigurator context parallelism. `cp_style` uses the AIConfigurator values
-  such as `none`, `allgather`, `ulysses`, or `ring`. Decode-only `dcp_size` has no
-  separate AIConfigurator field and is not modeled yet.
+- `scheduler` supplies predictor backend metadata and simulator timing options.
+  Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
+  The simulator rejects parallel sizes in this JSON section, including the old
+  `cp_size`. It supports single-node TP/EP and, in BLOCKING mode, DP including attention DP.
+  Multi-node execution requires Attention DP. Enabling PP, MoE DP, DWDP, or
+  context parallelism raises an error at startup.
+  The ML regressor uses batch features. Select a bundle trained for the
+  deployment topology when changing these widths.
 
 ### Prefix-cache accuracy
 
-Prefix-cache hit accuracy is highly sensitive to `max_total_tokens`. It controls
-the simulated device KV-cache capacity and participates in hierarchical host-cache
-sizing, so a mismatch changes eviction timing and device, host, and storage hit
-attribution. For deployment-faithful results, copy `max_total_num_tokens=N` from
-the real SGLang server startup log and launch the simulator with
-`--max-total-tokens N`. Avoid relying on a separately estimated capacity when
-comparing the simulator with production traces.
+The native memory planner estimates KV capacity from the target accelerator's
+HBM capacity, rank-local model storage, and MoE expert location maps. To compare
+eviction and host-cache hits with a deployment, read `max_total_num_tokens`
+from its `/server_info`, pass that value to the simulator's `--max-total-tokens`,
+and verify that the simulator reports the same capacity. Set the host-to-device
+cache size ratio with the native `--hicache-ratio` option.
 
 Supported predictors:
 
 | Predictor | Purpose |
 |---|---|
-| `aiconfigurator` | Operator and module performance-database estimation. |
-| `ml` | A trained sklearn-compatible 18-feature latency model. |
+| `aisimulate` | Operator and module performance-database estimation. |
+| `ml` | A trained sklearn-compatible batch or grouped-step latency model. |
 | `replay` | Exact or nearest-neighbor batch-composition replay. |
 
 Relative predictor paths are resolved from the simulator configuration location.
 Environment variables in paths use `${NAME}` syntax.
+
+## Collect baselines and train an ML predictor
+
+Use [collect_baseline](src/sglang_simulator/tools/collect_baseline/README.md) to capture request traces
+and synchronized batch steps from a real SGLang server. Then use
+[train_ml_time_predictor](src/sglang_simulator/tools/train_ml_time_predictor/README.md) to train a
+batch or grouped-step latency model. Installing the package provides `sglang-simulator-collect`
+and `sglang-simulator-train`, including a small collected training example.
+
+## Prefill-decode disaggregation
+
+[`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py) runs
+one workload on one or more prefill instances and one or more decode instances
+in the same process. All instances go through SGLang's disaggregation queues,
+but no KV cache moves between them: the prefill sender and the decode receiver
+are SGLang's fake implementations, and the transfer time is modelled in between.
+
+```python
+import os
+
+os.environ["SGLANG_SIMULATOR_CONFIG_PATH"] = "/absolute/path/to/simulator.json"
+
+from sglang_simulator.simulation.benchmark import BenchmarkConfig
+from benchmark.simulator.pd_bench_runner import PDDisaggBenchmarkRunner
+from sglang.srt.server_args import ServerArgs
+
+common = dict(model_path="/path/to/model", load_format="dummy",
+              chunked_prefill_size=8192, page_size=256)
+runner = PDDisaggBenchmarkRunner(
+    ServerArgs(**common, disaggregation_mode="prefill",
+               disaggregation_transfer_backend="mooncake"),
+    ServerArgs(**common, disaggregation_mode="decode"),
+    output_dir="/tmp/sglang-simulator-pd",
+)
+try:
+    # `dataset` is any simulator dataset, such as a timestamped trace.
+    metrics = runner.benchmark(
+        BenchmarkConfig(ignore_request_timestamp=False), dataset
+    )
+finally:
+    runner.shutdown()
+```
+
+For several instances, pass a list of `ServerArgs` per role and optionally a
+`PDRouter`. The simulator-side `PyPolicy` binding calls public Rust policy APIs
+from the same checkout, without modifying `sgl-router`, joining its workspace,
+or starting a proxy. Install it first (Rust and protoc are required):
+
+```bash
+uv pip install ./tools/sglang-simulator/bindings/python
+```
+
+Prefill defaults to `round_robin`; it also supports `random`, `power_of_two`
+and `load_based`. Decode defaults to its native `power_of_two` proposal and
+also supports `legacy_host_affinity`. For historical placement experiments,
+Decode may explicitly use the basic `round_robin`, `random` or `load_based`
+policy; these are simulator placement choices, not native Decode configurations.
+Unsupported policies and policy arguments raise instead of silently falling back.
+The binding reuses selection algorithms, not the complete online Router's
+capacity admission, cache-event stream, session expiry or service discovery.
+
+```python
+from benchmark.simulator.pd_bench_runner import PDRouter
+
+runner = PDDisaggBenchmarkRunner(
+    [ServerArgs(**common, disaggregation_mode="prefill",
+                disaggregation_transfer_backend="mooncake",
+                disaggregation_bootstrap_port=8998 + i) for i in range(2)],
+    [ServerArgs(**common, disaggregation_mode="decode") for _ in range(2)],
+    router=PDRouter(prefill_policy="round_robin", decode_policy="power_of_two"),
+)
+```
+
+`end_times` accepts `{rid: seconds}` or
+`{rid: {"prefill": prefill_done, "decode": decode_done}}`, which releases each
+role's load separately. Without completion times, the runner simulates the
+workload twice by default (`routing_rounds=2`) and estimates in-flight requests
+from the previous round; this is an offline iterative estimate, not live routing
+feedback. Policies use Router-local in-flight counts released by those completion
+events, not engine-reported token pressure. `routing_prefix` and
+`routing_engine_loads` are explicitly rejected rather than ignored. The native
+Random and Power-of-Two policies own their RNG. The runner's `seed` controls
+bootstrap IDs; `kv_transfer_config.seed` independently controls KV excursions.
+Neither controls the native policies' draws. Use recorded placement
+for deterministic, measurement-matched comparisons.
+
+`RecordedPDRouter` replays a mapping from request ID to `(prefill_index,
+decode_index)` in one pass. Every input ID must have exactly one valid assignment;
+missing IDs, duplicate requests and out-of-pool indices raise. It does not require
+the binding and does not claim that recorded routes match current native policies:
+
+```python
+from benchmark.simulator.pd_bench_runner import RecordedPDRouter
+
+router = RecordedPDRouter({"pd-0": (0, 0), "pd-1": (1, 2)})
+runner = PDDisaggBenchmarkRunner(prefill_args, decode_args, router=router)
+```
+
+The benchmark supplies position-based IDs (`pd-0`, `pd-1`, ...) when request IDs
+are absent, avoiding collisions with explicit IDs. It does not modify the input
+dataset. Supply unique, stable IDs in `extra_args["rid"]` when replaying externally
+recorded placement.
+
+The run has two passes with a transfer step between them:
+
+1. The prefill pass replays the workload's timestamps, or arrivals generated
+   once from `request_rate` when `ignore_request_timestamp` is set. Each prefill
+   instance runs its own requests, concurrently with the others, and records
+   when each EXTEND chunk of a request finishes.
+2. The runner turns those chunks into the KV sends SGLang makes: one send per
+   chunk after the decode bootstrap completes, page-aligned except for the last.
+   A prefill prefix hit already on the device is sent on its own when its batch
+   starts, ahead of the forward, as SGLang does by default. A send moves whole
+   pages, so a partial last page is charged as a full one. Sends of one request
+   are serial. As in SGLang, each prefill instance shards its sends over
+   `transfer_queues` queues by decode instance, and each queue sends one wave at
+   a time. Queues moving data out of one prefill instance, or into one decode
+   instance, share its bandwidth. Queue admission compares only each request's
+   next eligible wave, which becomes eligible after its predecessor finishes.
+   Cross-request order can therefore differ from strict production enqueue FIFO;
+   this is a timing-model approximation, not a replay of the worker queue.
+3. The decode pass always starts each request at the end of its own prefill and holds
+   it in the transfer queue until the part of the transfer that prefill did not
+   hide has elapsed.
+
+`metrics` reports client-visible TTFT and TPOT across both passes, plus lists of
+per-instance metrics under `prefill` and `decode`; the prefill metrics include
+the `kv_layout` (page size, KV bytes per token per rank, chunked prefill size)
+the waves were built from. Each request statistic also carries
+`prefill_instance`, `decode_instance`, `kv_xfer_send_s` (summed send time),
+`kv_xfer_visible_s` (the wait decode observed), `kv_xfer_n_waves`, and
+`kv_xfer_wave_tokens`. Exported request times stay on the workload's timeline;
+aggregate duration and throughput are measured from the first arrival.
+`prefill_rebased` counts requests passed to Decode with a Prefill end time;
+`paired_requests` requires records from both stages. The result reports
+`missing_prefill_request_ids` and `missing_decode_request_ids` separately.
+Requests without a Prefill end time are not sent to Decode. A failed or cancelled
+pass cancels and drains sibling instance and request tasks before returning the
+original exception, so they cannot continue into a later benchmark.
+
+Requirements:
+
+- PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
+  The paired runner replays workload timestamps and modelled KV deadlines.
+  To benchmark a standalone Decode server with a live client, use
+  `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING`, `--disaggregation-mode decode`
+  and `--disaggregation-transfer-backend fake`. Send each request with
+  `bootstrap_host="2.2.2.2"` and a unique `bootstrap_room`. SGLang's fake
+  receiver completes the handoff locally, including with Attention DP.
+- Prefill `ServerArgs` keep a valid production transfer backend so upstream
+  argument checks still apply. The simulator entry point swaps in no-network
+  managers, senders and receivers inside the simulation process only and never
+  initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
+  GPU drivers.
+- Only the default `disaggregation_decode_allocation_policy="early"` is
+  supported; deferred allocation and bootstrap notification of
+  `prefill_complete` are not modelled and raise an error.
+- The decode instance always uses the `fake` backend, so decode radix cache is
+  unavailable and the whole prompt is transferred.
+
+Configure the transfer model with `kv_transfer_config` in the simulator
+configuration:
+
+```json
+"kv_transfer_config": {
+  "network": "EXAMPLE",
+  "network_profiles": {"EXAMPLE": {"alpha_us": 100, "bandwidth_gbps": 10}},
+  "seed": 0
+}
+```
+
+A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
+
+| Key | Meaning |
+|---|---|
+| `network` | Profile name looked up in `network_profiles`; see below. Explicit keys below override it. |
+| `network_profiles` | Path to a JSON file of profiles by name, or the mapping itself. A relative path is tried from the working directory, then from the configuration file's directory and its parents. Required with `network`. |
+| `alpha_us` | Per-send fixed cost. Default `0`. |
+| `bandwidth_gbps` | Effective bandwidth of one rank's share of a send. Default: the accelerator's nominal inter-node bandwidth. |
+| `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
+| `excursion` | Delays above the alpha-beta line, in the profile format below. |
+| `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
+| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). Decode instance `j` uses queue `j % transfer_queues`. Default `4`. |
+| `visible_scale` | Scales only the wait decode observes; send times are unchanged. Default `1.0`. |
+| `chunked_prefill` | `false` sends each request in one wave. |
+| `seed` | Seed for excursion sampling, derived per request so runs are reproducible. |
+
+Without `kv_transfer_config`, decode starts as soon as prefill finishes. An
+unknown network or an invalid value raises an error.
+
+No fitted profiles are bundled, because they describe the hardware, model
+and parallelism they were measured on. The values above are made up, not an
+accuracy calibration. Supply your own profile mapping or JSON file and predictor
+bundles trained for your deployment. A profile file maps each network name to:
+
+| Key | Meaning |
+|---|---|
+| `alpha_us` | Fixed cost of one send, in microseconds. |
+| `bandwidth_gbps` | Effective bandwidth of one rank's share of a send, in GB/s. |
+| `excursion.bands` | Delay distributions by send size. A send uses the first band, by ascending `max_bytes` (bytes per rank), that it is smaller than; a band without `max_bytes` has no limit. With `probability`, the send is delayed by a draw from `magnitude_s`, a `{seconds: weight}` distribution. |
+| `excursion.later_wave_exc_scale` | Scales the delay of every wave after a request's first. Default `1`. |
+
+To fit a profile, record the bytes per rank and the elapsed time of every KV
+send on the deployment you simulate; a send takes as long as its slowest rank.
+
+1. Send prompts of several fixed lengths one at a time, and fit
+   `elapsed = alpha + bytes / bandwidth` to the median send time of each size.
+2. Replay a representative trace and take each send's excursion, its elapsed
+   time above that line. Per size band, `probability` is the share of sends
+   whose excursion exceeds a small threshold, and `magnitude_s` is the
+   histogram of those excursions.
+3. Set `later_wave_exc_scale` to the mean excursion of later waves divided by
+   that of first waves.
+
+For a DeepSeek-V4 model, the simulator sums the registered PD KV bytes per page
+on the prefill rank and divides by its page size in tokens.
+Other models keep the size derived from the model config.
+
+The `ml` predictor makes two independent choices. By instance role, a prefill
+instance loads `prefill_database_path` when it is set, and every other instance
+loads `database_path`. By batch phase, a bundle with separate `prefill` and
+`decode` regressors runs `decode` for batches whose requests all extend by one
+token and `prefill` for every other batch; `prefill_scale_factor` and
+`decode_scale_factor` scale the two phases, as they do for `aisimulate`.
+Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
+time off the simulated clock. It requires the default `OFFLINE` simulation mode;
+`BLOCKING` times forwards on the wall clock and rejects it.
+OFFLINE excludes feature construction and predictor execution from its logical clock. BLOCKING
+starts the device deadline at forward submission and sleeps only for the
+remaining time. A prediction that overruns that deadline can still delay
+client-visible completion.
 
 ## Workload formats
 
@@ -234,16 +569,33 @@ benchmark paths.
 
 ## Validation
 
-Run the CPU compatibility and unit tests from the repository root:
+Run the CPU compatibility and unit tests from the repository root, with the
+`python/sglang` package importable from the same checkout (see Installation)
+and one estimator extra installed:
 
 ```bash
-pip install -e tools/sglang-simulator
+pip install -e "tools/sglang-simulator[aisimulate]"
+pip install pytest
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_runner.py
 python3 -m pytest -q tools/sglang-simulator/test/test_simulation_sglang_serving.py
+python3 -m pytest -q tools/sglang-simulator/test/test_simulation_cache_hit_ratio.py
+python3 -m pytest -q tools/sglang-simulator/test/test_simulation_offline_blocking.py
+python3 -m pytest -q tools/sglang-simulator/test/test_aisimulate_predictor.py
 ```
 
-Run the two files as separate pytest commands because the runner test installs
-process-global simulator hooks and state.
+Run each file as a separate pytest command because the runner test installs
+process-global simulator hooks and state. PD unit contracts are grouped in one
+module, with actual scheduler handoff checked separately by all five E2E cases:
+
+```bash
+uv pip install ./tools/sglang-simulator/bindings/python
+python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
+python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
+```
+
+Keep the existing offline/blocking compatibility suite enabled as well. These
+software-contract tests do not establish timing accuracy for other deployments
+or equivalence to the complete production Router.
 
 Run repository checks before submitting:
 

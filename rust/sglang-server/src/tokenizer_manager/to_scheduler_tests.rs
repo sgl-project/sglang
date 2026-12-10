@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::message::buffers::{Buffer, BufferData, find};
-use crate::message::request::GenerateRequest;
+use crate::message::config::{HiddenStatesMode, ServerArgs};
+use crate::message::request::{GenerateRequest, GenerationPolicy, TokenizeInput, into_requests};
 use crate::message::response::ResponseSink;
 use crate::message::sampling::SamplingParams;
+use crate::multi_modality::worker::MediaError;
 use crate::tokenizer_manager::channel::{ToSchedulerRx, to_scheduler};
 use crate::utils::fsm::{AfterTokenize, RequestState};
 use crate::utils::shm::{shm_path, unique_name};
@@ -107,11 +109,16 @@ fn ids_len(req: &SchedulerRequest) -> usize {
 /// the same rid could `Register` ahead of the stale abort and be torn down by
 /// it. `Rid::from_client` removes the premise: a retry carries a different
 /// `Rid`, so no abort in flight can name it.
+///
+/// A dropped tokenize or detokenize call (`Local`) never reached the
+/// scheduler, so it only deregisters: thousands of cancelled items must not
+/// queue scheduler aborts ahead of generation requests.
 #[test]
 fn every_abort_source_deregisters_and_stops_the_scheduler() {
-    for source in [
-        AbortSource::Guard("x".into()),
-        AbortSource::Detok("x".into()),
+    for (source, scheduler_aborts) in [
+        (AbortSource::Guard("x".into()), 1),
+        (AbortSource::Detok("x".into()), 1),
+        (AbortSource::Local("x".into()), 0),
     ] {
         let (detok_tx, detok_rx) = flume::unbounded::<DetokMsg>();
         let (to_scheduler_tx, consumer) = to_scheduler(16);
@@ -140,14 +147,58 @@ fn every_abort_source_deregisters_and_stops_the_scheduler() {
         );
         assert_eq!(
             consumer.drain(8).len(),
-            1,
-            "{source:?} must push an AbortReq so the scheduler stops",
+            scheduler_aborts,
+            "{source:?}: AbortReqs pushed to the scheduler",
         );
     }
 }
 
+/// An `/abort_request` for a request the scheduler has keeps its detok entry,
+/// so the scheduler's terminal output still reaches the client, and queues
+/// behind the request on the request ring. On a full ring it falls back to
+/// the reserved lane and drops the entry, like any other abort.
+#[test]
+fn request_abort_keeps_the_sink_and_queues_behind_the_request() {
+    for (cap, keeps_sink) in [(2, true), (1, false)] {
+        let (detok_tx, detok_rx) = flume::unbounded::<DetokMsg>();
+        let (to_scheduler_tx, consumer) = to_scheduler(cap);
+        let request_ring = to_scheduler_tx.clone();
+        let (sd_tx, sd_rx) = flume::unbounded::<()>();
+        std::mem::forget(sd_tx);
+        let mut intake = Intake::new(
+            flume::unbounded().1,
+            flume::unbounded().1,
+            Senders {
+                tok_manager_tx: flume::unbounded().0,
+                abort_tx: flume::unbounded().0,
+                tokenizer_tx: flume::unbounded().0,
+                detokenizer_tx: vec![detok_tx],
+            },
+            to_scheduler_tx,
+            test_limits(),
+            test_mm(flume::unbounded().0, true),
+            sd_rx,
+        );
+        assert!(request_ring.try_push(SchedulerRequest {
+            header: b"request".to_vec().into(),
+            buffers: Vec::new(),
+        }));
+
+        intake.on_abort(AbortSource::Request("x".into()));
+
+        let headers: Vec<_> = consumer.drain(8).into_iter().map(|m| m.header).collect();
+        assert_eq!(headers.len(), 2, "cap {cap}");
+        assert_eq!(
+            headers[usize::from(!keeps_sink)],
+            b"request"[..],
+            "cap {cap}: the abort queues behind the request only on the request ring"
+        );
+        assert_eq!(detok_rx.try_recv().is_err(), keeps_sink, "cap {cap}");
+    }
+}
+
 /// A context ceiling high enough that only a test which sets one on purpose
-/// can reach it. `context_len` is mandatory now, so "no ceiling" has to be a
+/// can reach it. The length limits are mandatory, so "no ceiling" has to be a
 /// large number rather than `None`; kept well below `u64::MAX` so the
 /// `as i64` in the auto-truncate clamp cannot go negative if a future test
 /// does reach this path.
@@ -155,16 +206,17 @@ const NO_CONTEXT_CEILING: u64 = 1 << 40;
 
 /// The default test limits: a real tokenizer, vocab 1000, no context ceiling.
 /// Spelled out rather than `..Default::default()` — `Limits` deliberately has
-/// no `Default`, because a zero `vocab_size`/`context_len` would reject every
+/// no `Default`, because a zero `vocab_size`/`max_req_len` would reject every
 /// request instead of behaving like "unset".
 fn test_limits() -> Limits {
     Limits {
         skip_tokenizer_init: false,
         vocab_size: 1000,
-        context_len: NO_CONTEXT_CEILING,
+        max_req_len: NO_CONTEXT_CEILING,
+        max_req_input_len: NO_CONTEXT_CEILING,
         num_reserved_tokens: 0,
         allow_auto_truncate: false,
-        enable_return_hidden_states: false,
+        return_hidden_states_mode: HiddenStatesMode::Null,
     }
 }
 
@@ -189,7 +241,7 @@ fn generate_req(id: u64, sampling_params: SamplingParams) -> Request {
 #[test]
 fn total_tokens_over_context_is_rejected() {
     let limits = Limits {
-        context_len: 10,
+        max_req_len: 10,
         ..test_limits()
     };
     let mut g = GenerateRequest {
@@ -212,12 +264,49 @@ fn total_tokens_over_context_is_rejected() {
     assert_eq!(g.sampling_params.max_new_tokens, Some(7), "left alone");
 }
 
+/// A launcher whose default for an omitted `max_new_tokens` is `None` (no
+/// limit) under `--context-length` lets a prompt near the window through
+/// untouched; the scheduler clamps the output to the room the window leaves.
+/// A client-sent 128 or context-length value is a 400; the same values marked
+/// defaulted are left to the scheduler's clamp.
+#[test]
+fn omitted_max_new_tokens_under_a_context_length_passes_a_near_limit_prompt() {
+    let limits = Limits {
+        max_req_len: 1000,
+        ..test_limits()
+    };
+    let request = |max_new_tokens| GenerateRequest {
+        input_ids: Some(vec![1; 990]),
+        sampling_params: SamplingParams {
+            max_new_tokens,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut g = request(None);
+    assert!(check_total_tokens(&mut g, &limits).is_ok());
+    assert_eq!(
+        g.sampling_params.max_new_tokens, None,
+        "left to the scheduler"
+    );
+    for max_new_tokens in [Some(128), Some(1000)] {
+        let err = check_total_tokens(&mut request(max_new_tokens), &limits).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{max_new_tokens:?}");
+        let mut g = GenerateRequest {
+            max_new_tokens_defaulted: true,
+            ..request(max_new_tokens)
+        };
+        assert!(check_total_tokens(&mut g, &limits).is_ok());
+        assert_eq!(g.sampling_params.max_new_tokens, max_new_tokens);
+    }
+}
+
 /// The reserved slots (eagle draft tokens) count as input, so a request can be
 /// rejected for them even when the prompt alone would fit.
 #[test]
 fn reserved_tokens_count_toward_the_limit() {
     let limits = Limits {
-        context_len: 10,
+        max_req_len: 10,
         num_reserved_tokens: 5,
         ..test_limits()
     };
@@ -247,7 +336,7 @@ fn auto_truncate_clamps_and_unknowns_skip() {
         ..Default::default()
     };
     let truncating = Limits {
-        context_len: 10,
+        max_req_len: 10,
         allow_auto_truncate: true,
         ..test_limits()
     };
@@ -263,25 +352,64 @@ fn auto_truncate_clamps_and_unknowns_skip() {
     // itself is still checked (see `input_length_is_checked_unconditionally`).
     g.sampling_params = sp(None);
     let roomy = Limits {
-        context_len: 100,
+        max_req_len: 100,
         ..test_limits()
     };
     assert!(check_total_tokens(&mut g, &roomy).is_ok());
 }
 
+/// A `max_new_tokens` the client did not send (a preferred value or the schema
+/// default) is neither rejected nor clamped here, whatever its size: it reaches
+/// the scheduler as is, which clamps it. The input alone is still checked.
+#[test]
+fn defaulted_max_new_tokens_is_left_to_the_scheduler() {
+    for allow_auto_truncate in [false, true] {
+        let limits = Limits {
+            max_req_len: 10,
+            allow_auto_truncate,
+            ..test_limits()
+        };
+        let mut g = GenerateRequest {
+            input_ids: Some(vec![1, 2, 3]),
+            sampling_params: SamplingParams {
+                max_new_tokens: Some(10), // the whole window
+                ..Default::default()
+            },
+            max_new_tokens_defaulted: true,
+            ..Default::default()
+        };
+        assert!(check_total_tokens(&mut g, &limits).is_ok());
+        assert_eq!(g.sampling_params.max_new_tokens, Some(10), "untouched");
+    }
+
+    let mut g = GenerateRequest {
+        input_ids: Some(vec![1; 10]),
+        max_new_tokens_defaulted: true,
+        ..Default::default()
+    };
+    let limits = Limits {
+        max_req_input_len: 9,
+        ..test_limits()
+    };
+    let err = check_total_tokens(&mut g, &limits).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds the maximum allowed length")
+    );
+}
+
 /// `max_new_tokens: null` means "no cap", NOT "skip the checks" — the input
 /// alone must still fit. Gating the whole function on `max_new_tokens` let an
 /// over-long prompt through to the scheduler with no error at all.
-/// Python compares with `>=`: a prompt that exactly fills the window leaves no
-/// room to generate.
+/// The limit is inclusive: a prompt of exactly `max_req_input_len` tokens fits.
 #[test]
 fn input_length_is_checked_unconditionally() {
     let limits = Limits {
-        context_len: 3,
+        max_req_input_len: 2,
         ..test_limits()
     };
     let req = |max_new_tokens| GenerateRequest {
-        input_ids: Some(vec![1, 2, 3]), // exactly fills a 3-token window
+        input_ids: Some(vec![1, 2, 3]), // one past a 2-token limit
         sampling_params: SamplingParams {
             max_new_tokens,
             ..Default::default()
@@ -290,9 +418,15 @@ fn input_length_is_checked_unconditionally() {
     };
     for max_new_tokens in [None, Some(1)] {
         let err = check_total_tokens(&mut req(max_new_tokens), &limits)
-            .expect_err("input == context_len must be rejected (Python uses >=)");
+            .expect_err("input > max_req_input_len must be rejected");
         assert!(matches!(err, Error::Validation(_)));
-        assert!(err.to_string().contains("longer than the model's context"));
+        // Python's `get_input_length_error` text, byte for byte.
+        assert_eq!(
+            err.to_string(),
+            "Input length (3 tokens) exceeds the maximum allowed length (2 tokens). \
+             This model's maximum context length is 2 tokens on this server. \
+             Use a shorter input or enable --allow-auto-truncate."
+        );
     }
     // One token shorter fits, with or without a cap.
     let mut g = GenerateRequest {
@@ -311,9 +445,20 @@ fn input_length_is_checked_unconditionally() {
     assert!(check_total_tokens(&mut g, &truncating).is_ok());
     assert_eq!(
         g.input_ids.as_deref(),
-        Some(&[1, 2, 3][..]),
-        "fits at the cap"
+        Some(&[1, 2][..]),
+        "cut to the limit"
     );
+    let reserving = Limits {
+        num_reserved_tokens: 1,
+        ..truncating
+    };
+    // Reserved slots are already out of `max_req_input_len`.
+    let mut g = GenerateRequest {
+        input_ids: Some(vec![1, 2]),
+        ..Default::default()
+    };
+    assert!(check_total_tokens(&mut g, &reserving).is_ok());
+    assert_eq!(g.input_ids.as_deref(), Some(&[1, 2][..]), "not cut");
 }
 
 /// The clamp runs AFTER `verify` (which happens in `Normalizing`), so lowering
@@ -323,7 +468,7 @@ fn input_length_is_checked_unconditionally() {
 #[test]
 fn auto_truncate_cannot_invert_min_and_max_new_tokens() {
     let limits = Limits {
-        context_len: 10,
+        max_req_len: 10,
         allow_auto_truncate: true,
         ..test_limits()
     };
@@ -348,9 +493,8 @@ fn auto_truncate_cannot_invert_min_and_max_new_tokens() {
     assert_eq!(g.sampling_params.max_new_tokens, Some(7));
 }
 
-/// `return_hidden_states` on a server not launched for it is a 400: the
-/// scheduler never computes them, so the request would otherwise 200 with
-/// `meta_info.hidden_states` silently missing.
+/// A request above the server's hidden-states mode is a 400
+/// (Python `TokenizerManager._validate_one_request`).
 #[test]
 fn hidden_states_gated_on_server_support() {
     let req = |want| {
@@ -364,35 +508,70 @@ fn hidden_states_gated_on_server_support() {
     let err = validate(&mut req(true), &disabled).unwrap_err();
     assert!(matches!(err, Error::Validation(_)));
     assert!(
-        err.to_string().contains("--enable-return-hidden-states"),
-        "message must name the flag: {err}"
+        err.to_string().contains(
+            "not configured to return hidden states. Please set `--return-hidden-states-mode last`"
+        ),
+        "message must name the flags: {err}"
     );
     // Not asking for them (the client sent `false`, or sent nothing and
     // `into_requests` resolved the default), or asking on a server that
     // supports them, is fine.
     assert!(validate(&mut req(false), &disabled).is_ok());
     let enabled = Limits {
-        enable_return_hidden_states: true,
+        return_hidden_states_mode: HiddenStatesMode::Full,
         ..test_limits()
     };
     assert!(validate(&mut req(true), &enabled).is_ok());
+    // `true` asks for `full`, above a server launched with `last`.
+    let last = Limits {
+        return_hidden_states_mode: HiddenStatesMode::Last,
+        ..test_limits()
+    };
+    let err = validate(&mut req(true), &last).unwrap_err();
+    assert!(matches!(err, Error::Validation(_)));
+    assert!(
+        err.to_string()
+            .contains("exceeds the server maximum `last`. Please launch with `--return-hidden-states-mode full`"),
+        "message must name the mode and the flag: {err}"
+    );
+    assert!(validate(&mut req(false), &last).is_ok());
+}
+
+/// The server's hidden-state mode survives the handoff from Python's resolved `server_args`
+/// (Python `get_server_return_hidden_states_mode`).
+#[test]
+fn limits_resolve_the_hidden_states_mode() {
+    let mode = |mode: Option<&str>, enable| {
+        Limits::from(&ServerArgs {
+            return_hidden_states_mode: mode.map(str::to_owned),
+            enable_return_hidden_states: enable,
+            ..Default::default()
+        })
+        .return_hidden_states_mode
+    };
+    assert_eq!(mode(None, false), HiddenStatesMode::Null);
+    assert_eq!(mode(Some("last"), true), HiddenStatesMode::Last);
+    assert_eq!(mode(Some("full"), true), HiddenStatesMode::Full);
+    // The legacy `--enable-return-hidden-states` alone means `full`.
+    assert_eq!(mode(None, true), HiddenStatesMode::Full);
+    // `--enable-return-aux-hidden-states` alone resolves to `full` and leaves the bool unset.
+    assert_eq!(mode(Some("full"), false), HiddenStatesMode::Full);
 }
 
 /// End-to-end through `drive`: an over-context request is rejected on the way
 /// to the channel, after registration -- so it must be deregistered, not leaked.
+/// The same `max_new_tokens` as a default reaches the scheduler unchanged.
 #[test]
-fn over_context_request_deregisters_and_never_reaches_the_channel() {
+fn over_context_request_deregisters_unless_its_cap_is_defaulted() {
     let (mut intake, detok_rx, consumer, _tm_tx, _mm_rx) = make_intake_with(Limits {
-        context_len: 4,
+        max_req_len: 4,
         ..test_limits()
     });
-    intake.drive(generate_req(
-        33,
-        SamplingParams {
-            max_new_tokens: Some(64),
-            ..Default::default()
-        },
-    ));
+    let sampling_params = SamplingParams {
+        max_new_tokens: Some(64),
+        ..Default::default()
+    };
+    intake.drive(generate_req(33, sampling_params.clone()));
     assert!(
         matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { rid, .. }) if rid.as_str() == "33"),
         "registered before the check",
@@ -405,6 +584,18 @@ fn over_context_request_deregisters_and_never_reaches_the_channel() {
         consumer.drain(16).is_empty(),
         "must not reach the scheduler"
     );
+
+    let mut req = generate_req(34, sampling_params);
+    let RequestKind::Generate(g) = &mut req.kind else {
+        unreachable!()
+    };
+    g.max_new_tokens_defaulted = true;
+    intake.drive(req);
+    let pushed = consumer.drain(16);
+    assert_eq!(pushed.len(), 1, "must reach the scheduler");
+    let header = rmpv::decode::read_value(&mut &pushed[0].header[..]).unwrap();
+    let sampling_params = header.as_array().unwrap()[8].as_array().unwrap();
+    assert_eq!(sampling_params[0].as_i64(), Some(64), "max_new_tokens");
 }
 
 /// A `Detokenize` request terminates at the detok stage, and the shard must
@@ -423,6 +614,7 @@ fn detokenize_flows_register_then_decode_and_skips_the_channel() {
         sink: ResponseSink::Local(tx),
         kind: RequestKind::Detokenize {
             token_ids: vec![7, 8, 9],
+            skip_special_tokens: false,
         },
     });
     assert!(
@@ -432,10 +624,10 @@ fn detokenize_flows_register_then_decode_and_skips_the_channel() {
     assert!(
         matches!(
             detok_rx.try_recv(),
-            Ok(DetokMsg::Decode { rid, token_ids })
+            Ok(DetokMsg::Decode { rid, token_ids, skip_special_tokens: false })
                 if rid.as_str() == "41" && token_ids == [7, 8, 9]
         ),
-        "the decode job follows, ids intact",
+        "the decode job follows, ids and flag intact",
     );
     assert!(
         consumer.drain(16).is_empty(),
@@ -461,6 +653,7 @@ fn detokenize_negative_ids_reject_before_registration() {
         sink: ResponseSink::Local(tx),
         kind: RequestKind::Detokenize {
             token_ids: vec![1, -1],
+            skip_special_tokens: true,
         },
     });
     let Ok(ResponseItem::Error(err)) = rx.try_recv() else {
@@ -472,6 +665,71 @@ fn detokenize_negative_ids_reject_before_registration() {
     assert!(consumer.drain(16).is_empty());
 }
 
+/// A `Tokenize` request goes to the tokenizer pool, which answers it through
+/// its own sink: no detok shard hears of it and nothing reaches the
+/// scheduler channel. Without a tokenizer (`skip_tokenizer_init`) it is a
+/// validation error instead.
+#[test]
+fn tokenize_goes_to_the_pool_without_detok_registration() {
+    for skip_tokenizer_init in [false, true] {
+        let (tok_tx, tok_rx) = flume::unbounded();
+        let (detok_tx, detok_rx) = flume::unbounded();
+        let (to_scheduler_tx, consumer) = to_scheduler(16);
+        let (sd_tx, sd_rx) = flume::unbounded::<()>();
+        std::mem::forget(sd_tx);
+        let mut intake = Intake::new(
+            flume::unbounded().1,
+            flume::unbounded().1,
+            Senders {
+                tok_manager_tx: flume::unbounded().0,
+                abort_tx: flume::unbounded().0,
+                tokenizer_tx: tok_tx,
+                detokenizer_tx: vec![detok_tx],
+            },
+            to_scheduler_tx,
+            Limits {
+                skip_tokenizer_init,
+                ..test_limits()
+            },
+            test_mm(flume::unbounded().0, true /* enabled */),
+            sd_rx,
+        );
+        let (tx, mut rx) = mpsc::channel(8);
+        intake.drive(Request {
+            rid: "45".into(),
+            state: RequestState::Received,
+            sink: ResponseSink::Local(tx),
+            kind: RequestKind::Tokenize(TokenizeInput::Text {
+                text: "hi".into(),
+                add_special_tokens: false,
+            }),
+        });
+        if skip_tokenizer_init {
+            let Ok(ResponseItem::Error(err)) = rx.try_recv() else {
+                panic!("sink must receive the validation error");
+            };
+            assert!(matches!(err, Error::Validation(_)));
+            assert!(tok_rx.try_recv().is_err(), "the pool never sees it");
+        } else {
+            let pooled = tok_rx.try_recv().expect("handed to the tokenizer pool");
+            assert_eq!(pooled.rid.as_str(), "45");
+            assert!(matches!(
+                pooled.kind,
+                RequestKind::Tokenize(TokenizeInput::Text {
+                    add_special_tokens: false,
+                    ..
+                })
+            ));
+            assert!(rx.try_recv().is_err(), "no response until the pool answers");
+        }
+        assert!(detok_rx.try_recv().is_err(), "no detok registration");
+        assert!(
+            consumer.drain(16).is_empty(),
+            "must never reach the scheduler"
+        );
+    }
+}
+
 /// A dropped channel push is survivable, and this pins WHY. The channel is bounded,
 /// so under load the scheduler never learns to stop and keeps generating; its
 /// chunks then arrive for a rid the detok table no longer holds and are
@@ -480,9 +738,9 @@ fn detokenize_negative_ids_reject_before_registration() {
 /// The detok entry is dropped either way — that is the half that must not
 /// depend on the channel.
 ///
-/// Channel capacity 1: the first abort pushes, the second finds it full.
+/// Request-ring capacity does not limit the reserved abort lane.
 #[test]
-fn abort_deregisters_even_when_the_channel_push_is_dropped() {
+fn abort_deregisters_and_bypasses_request_ring_capacity() {
     let (tok_tx, _tok_rx) = flume::unbounded();
     let (detok_tx, detok_rx) = flume::unbounded();
     let (abort_tx, abort_rx) = flume::unbounded::<AbortSource>();
@@ -492,7 +750,7 @@ fn abort_deregisters_even_when_the_channel_push_is_dropped() {
         tokenizer_tx: tok_tx,
         detokenizer_tx: vec![detok_tx],
     };
-    let (producer, _consumer) = to_scheduler(1);
+    let (producer, consumer) = to_scheduler(1);
     let (_tm_tx, tm_rx) = flume::unbounded();
     let (sd_tx, sd_rx) = flume::unbounded::<()>();
     std::mem::forget(sd_tx);
@@ -516,6 +774,55 @@ fn abort_deregisters_even_when_the_channel_push_is_dropped() {
             "{expected}: the detok entry must be dropped even when the to_scheduler channel is full",
         );
     }
+    assert_eq!(consumer.drain(8).len(), 2, "both aborts must be delivered");
+}
+
+/// A one-way control message is never retried, so a full request ring must
+/// not drop it: it takes the reserved lane and its sender learns it is queued.
+#[test]
+fn one_way_control_bypasses_request_ring_capacity() {
+    let (producer, consumer) = to_scheduler(1);
+    assert!(producer.try_push(SchedulerRequest {
+        header: bytes::Bytes::from_static(b"filler"),
+        buffers: Vec::new(),
+    }));
+    let (tm_tx, tm_rx) = flume::unbounded();
+    let (sd_tx, sd_rx) = flume::unbounded::<()>();
+    std::mem::forget(sd_tx);
+    let (abort_tx, abort_rx) = flume::unbounded::<AbortSource>();
+    std::mem::forget(abort_tx);
+    let intake = Intake::new(
+        tm_rx,
+        abort_rx,
+        Senders {
+            tok_manager_tx: flume::unbounded().0,
+            abort_tx: flume::unbounded().0,
+            tokenizer_tx: flume::unbounded().0,
+            detokenizer_tx: vec![flume::unbounded().0],
+        },
+        producer,
+        test_limits(),
+        test_mm(flume::unbounded().0, true),
+        sd_rx,
+    );
+    let (queued, queued_rx) = tokio::sync::oneshot::channel();
+    tm_tx
+        .send(TmEvent::OneWay {
+            control: ControlRequest::FreezeGCReq(crate::message::io_struct::FreezeGCReq::new(
+                "freeze".into(),
+                None,
+            )),
+            queued,
+        })
+        .unwrap();
+    drop(tm_tx);
+    intake.run();
+
+    assert!(matches!(queued_rx.blocking_recv(), Ok(Ok(()))));
+    let pushed = consumer.drain(8);
+    assert_eq!(pushed.len(), 2, "the full ring must not drop the message");
+    let header = rmpv::decode::read_value(&mut &pushed[0].header[..]).unwrap();
+    assert_eq!(header[0].as_str(), Some("FreezeGCReq"));
 }
 
 /// The rid keys the detok table and rides on every chunk of every decode step,
@@ -523,7 +830,7 @@ fn abort_deregisters_even_when_the_channel_push_is_dropped() {
 #[test]
 fn oversized_rid_is_rejected() {
     let mut req = generate_req(51, SamplingParams::default());
-    req.rid = "x".repeat(MAX_RID_LEN + 1).into();
+    req.rid = Rid::from_client(&"x".repeat(MAX_RID_LEN + 1));
     let err = validate(&mut req, &test_limits()).expect_err("must be rejected");
     assert!(matches!(err, Error::Validation(_)));
     assert!(err.to_string().contains("over the"), "{err}");
@@ -532,6 +839,47 @@ fn oversized_rid_is_rejected() {
     let mut req = generate_req(52, SamplingParams::default());
     req.rid = "0123456789abcdef0123456789abcdef".into();
     assert!(validate(&mut req, &test_limits()).is_ok());
+}
+
+#[test]
+fn namespaced_rids_are_accepted_without_rewriting() {
+    for byte_len in [32, 128, 129, 200, 257, 279, MAX_RID_LEN] {
+        let public_id = format!("caller_namespace_{}", "x".repeat(byte_len - 17));
+        assert_eq!(public_id.len(), byte_len);
+        let mut req = generate_req(53, SamplingParams::default());
+        req.rid = Rid::from_client(&public_id);
+        assert!(validate(&mut req, &test_limits()).is_ok(), "{byte_len}");
+        assert_eq!(req.rid.client_facing(), public_id);
+    }
+}
+
+#[test]
+fn rid_limit_counts_client_utf8_bytes_not_private_suffix() {
+    let public_id = "é".repeat(MAX_RID_LEN / 2);
+    let mut req = generate_req(54, SamplingParams::default());
+    req.rid = Rid::from_client(&public_id);
+    assert!(req.rid.len() > MAX_RID_LEN);
+    assert!(validate(&mut req, &test_limits()).is_ok());
+    assert_eq!(req.rid.client_facing(), public_id);
+
+    let oversized = format!("{public_id}x");
+    req.rid = Rid::from_client(&oversized);
+    let error = validate(&mut req, &test_limits()).expect_err("one extra byte exceeds the cap");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("rid is {} bytes", MAX_RID_LEN + 1))
+    );
+}
+
+#[test]
+fn oversized_client_rid_never_registers_or_reaches_scheduler() {
+    let (mut intake, detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+    let mut req = generate_req(55, SamplingParams::default());
+    req.rid = Rid::from_client(&"x".repeat(MAX_RID_LEN + 1));
+    intake.drive(req);
+    assert!(detok_rx.try_recv().is_err());
+    assert!(consumer.drain(8).is_empty());
 }
 
 /// A request rejected BEFORE `register_detok` must not send `Deregister`: the
@@ -615,6 +963,49 @@ fn out_of_vocab_input_ids_rejected() {
     }
 }
 
+/// A request refused as the client's fault logs why once, with its rid, as
+/// Python's `[http_server] Error:` line does, and the client reads the bare
+/// message, as Python's `ValueError` text: an intake check, and media the MM
+/// pool refused (which hands the request back failed, unlogged).
+#[test]
+fn client_rejection_logs_its_reason_and_answers_unprefixed() {
+    let (mut intake, _detok_rx, _consumer, _tm_tx, _mm_rx) = make_intake();
+    let mut out_of_vocab = generate_req(23, SamplingParams::default());
+    if let RequestKind::Generate(g) = &mut out_of_vocab.kind {
+        g.input_ids = Some(vec![2_000_000_000]);
+    }
+    let mut refused_media = generate_req(24, SamplingParams::default());
+    refused_media.state =
+        RequestState::Failed(Error::Encode(MediaError::Client("bad media".into())));
+    for (mut req, rid, reason) in [
+        (
+            out_of_vocab,
+            "rid=23",
+            "input_ids contains out-of-vocabulary",
+        ),
+        (refused_media, "rid=24", "bad media"),
+    ] {
+        let (tx, mut rx) = mpsc::channel(8);
+        req.sink = ResponseSink::Local(tx);
+        let logs = crate::utils::logging::capture_logs();
+        intake.drive(req);
+        let Ok(ResponseItem::Error(err)) = rx.try_recv() else {
+            panic!("the client must get the rejection");
+        };
+        let message = err.client_fault_reason().expect("the client's fault");
+        assert!(message.starts_with(reason), "{message}");
+        let rejections = logs.rejections();
+        assert!(
+            matches!(
+                rejections.as_slice(),
+                [line] if line.contains("WARN") && line.contains(rid)
+                    && line.ends_with(&format!("error={message}"))
+            ),
+            "{rejections:?}"
+        );
+    }
+}
+
 /// Same guard for negative ids and for `token_ids_logprob` entries.
 #[test]
 fn negative_and_logprob_token_ids_rejected() {
@@ -639,6 +1030,103 @@ fn negative_and_logprob_token_ids_rejected() {
         Err(_) | Ok(DetokMsg::Deregister { .. }) => {}
         Ok(_) => panic!("out-of-vocab token_ids_logprob must not be admitted"),
     }
+}
+
+fn into_intake(g: GenerateRequest) -> Request {
+    let (tx, _rx) = mpsc::channel(8);
+    Request {
+        rid: g.rid.clone(),
+        state: RequestState::Received,
+        sink: ResponseSink::Local(tx),
+        kind: RequestKind::Generate(Box::new(g)),
+    }
+}
+
+fn logprob_req(id: u64, return_logprob: bool, top_logprobs_num: i64) -> Request {
+    let mut req = generate_req(id, SamplingParams::default());
+    let RequestKind::Generate(g) = &mut req.kind else {
+        unreachable!()
+    };
+    g.return_logprob = return_logprob;
+    g.top_logprobs_num = top_logprobs_num;
+    req
+}
+
+fn top_logprobs_num(req: &Request) -> i64 {
+    let RequestKind::Generate(g) = &req.kind else {
+        unreachable!()
+    };
+    g.top_logprobs_num
+}
+
+/// A logprob request's `top_logprobs_num` must lie in `[0, vocab_size]`: a
+/// negative count corrupts the scheduler's logprob batch, and one past the
+/// vocab fails `torch.topk` (Python `_validate_top_logprobs_num`).
+#[test]
+fn top_logprobs_num_outside_vocab_is_rejected() {
+    let limits = test_limits();
+    let vocab = limits.vocab_size as i64;
+    for k in [-1, i64::MIN, vocab + 1, i64::MAX] {
+        let err = validate(&mut logprob_req(41, true, k), &limits).unwrap_err();
+        assert!(matches!(err, Error::Validation(_)), "{k}: {err}");
+        assert!(
+            err.to_string().contains(&format!(
+                "top_logprobs must be an integer in [0, {vocab}], got {k}."
+            )),
+            "{err}"
+        );
+    }
+    for k in [0, vocab] {
+        let mut req = logprob_req(42, true, k);
+        assert!(validate(&mut req, &limits).is_ok(), "{k}");
+        assert_eq!(top_logprobs_num(&req), k, "an accepted count is sent as is");
+    }
+}
+
+/// Without `return_logprob` the count is not checked, and the scheduler gets 0:
+/// its logprob batch gathers every request's count, disabled ones included.
+#[test]
+fn disabled_logprobs_send_zero_top_logprobs_num() {
+    let (mut intake, _detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+    intake.drive(logprob_req(43, false, -1));
+    intake.drive(logprob_req(44, false, 1001));
+    let pushed = consumer.drain(16);
+    assert_eq!(pushed.len(), 2, "must reach the scheduler");
+    for req in &pushed {
+        let header = rmpv::decode::read_value(&mut &req.header[..]).unwrap();
+        let header = header.as_array().unwrap();
+        assert_eq!(header[9].as_bool(), Some(false), "return_logprob");
+        assert_eq!(header[11].as_i64(), Some(0), "top_logprobs_num");
+    }
+}
+
+/// A batch is checked item by item, after a list splits or a scalar
+/// broadcasts: only the items that request logprobs are bounded.
+#[test]
+fn batch_top_logprobs_num_is_checked_per_item() {
+    let items = |body: &str| -> Vec<Request> {
+        let body = serde_json::from_str(body).unwrap();
+        let (requests, is_batch) = into_requests(body, &GenerationPolicy::default()).unwrap();
+        assert!(is_batch);
+        requests.into_iter().map(into_intake).collect()
+    };
+    let limits = test_limits();
+
+    let mut split = items(
+        r#"{"text": ["a", "b", "c"], "return_logprob": [true, false, true],
+            "top_logprobs_num": [1000, 1001, 1001]}"#,
+    );
+    assert!(validate(&mut split[0], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&split[0]), 1000);
+    assert!(validate(&mut split[1], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&split[1]), 0);
+    assert!(validate(&mut split[2], &limits).is_err());
+
+    let mut broadcast =
+        items(r#"{"text": ["a", "b"], "return_logprob": [false, true], "top_logprobs_num": -1}"#);
+    assert!(validate(&mut broadcast[0], &limits).is_ok());
+    assert_eq!(top_logprobs_num(&broadcast[0]), 0);
+    assert!(validate(&mut broadcast[1], &limits).is_err());
 }
 
 #[test]
@@ -678,6 +1166,38 @@ fn admitted_request_keeps_registration() {
     assert!(
         detok_rx.try_recv().is_err(),
         "admitted request must not be deregistered",
+    );
+}
+
+/// A request's dispatch finish time is stamped once the scheduler channel
+/// takes it, and never for one a full channel refuses.
+#[test]
+fn dispatch_finish_time_is_stamped_when_the_channel_takes_the_request() {
+    let (mut intake, _detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+    let dispatch_finish_time = |req: &Request| match &req.kind {
+        RequestKind::Generate(g) => g.dispatch_finish_time.clone(),
+        other => panic!("not a generate request: {other:?}"),
+    };
+    let before = std::time::SystemTime::now();
+    // The test channel holds 16; the 17th request is refused.
+    let stamps: Vec<_> = (0..17)
+        .map(|id| {
+            let req = generate_req(id, SamplingParams::default());
+            let stamp = dispatch_finish_time(&req);
+            assert_eq!(stamp.get(), None, "unstamped before dispatch");
+            intake.drive(req);
+            stamp
+        })
+        .collect();
+    assert_eq!(consumer.drain(32).len(), 16);
+    for stamp in &stamps[..16] {
+        let stamped = stamp.get().expect("dispatched");
+        assert!(before <= stamped && stamped <= std::time::SystemTime::now());
+    }
+    assert_eq!(
+        stamps[16].get(),
+        None,
+        "a refused request was never dispatched"
     );
 }
 
@@ -766,6 +1286,82 @@ fn tokenize_pool_gone_deregisters() {
     assert!(detok_rx.try_recv().is_err(), "no further shard messages");
 }
 
+/// A full tokenizer pool queue rejects instead of parking intake, as a full
+/// mm pool does: a text generate request (registered, so deregistered) and a
+/// `Tokenize` request (never registered) both fail with `QueueFull`.
+#[test]
+fn full_tokenizer_pool_rejects_without_blocking_intake() {
+    let (tok_tx, tok_rx) = flume::bounded(1);
+    tok_tx
+        .send(generate_req(1, SamplingParams::default()))
+        .unwrap();
+    let (detok_tx, detok_rx) = flume::unbounded();
+    let (to_scheduler_tx, consumer) = to_scheduler(16);
+    let (sd_tx, sd_rx) = flume::unbounded::<()>();
+    std::mem::forget(sd_tx);
+    let mut intake = Intake::new(
+        flume::unbounded().1,
+        flume::unbounded().1,
+        Senders {
+            tok_manager_tx: flume::unbounded().0,
+            abort_tx: flume::unbounded().0,
+            tokenizer_tx: tok_tx,
+            detokenizer_tx: vec![detok_tx],
+        },
+        to_scheduler_tx,
+        test_limits(),
+        test_mm(flume::unbounded().0, true),
+        sd_rx,
+    );
+    let (generate_tx, mut generate_rx) = mpsc::channel(8);
+    let mut generate = generate_req(2, SamplingParams::default());
+    generate.sink = ResponseSink::Local(generate_tx);
+    if let RequestKind::Generate(g) = &mut generate.kind {
+        g.input_ids = None;
+        g.text = Some("hi".into());
+    }
+    let (tokenize_tx, mut tokenize_rx) = mpsc::channel(8);
+    let tokenize = Request {
+        rid: "3".into(),
+        state: RequestState::Received,
+        sink: ResponseSink::Local(tokenize_tx),
+        kind: RequestKind::Tokenize(TokenizeInput::Text {
+            text: "hi".into(),
+            add_special_tokens: false,
+        }),
+    };
+    // On its own thread, so a blocking hand-off fails the test, not hangs it.
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        intake.drive(generate);
+        intake.drive(tokenize);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("intake must not wait on a full tokenizer pool");
+
+    for rx in [&mut generate_rx, &mut tokenize_rx] {
+        let Ok(ResponseItem::Error(err)) = rx.try_recv() else {
+            panic!("expected a terminal error frame");
+        };
+        assert!(
+            matches!(err, Error::QueueFull(QueueStage::Tokenizer)),
+            "{err}"
+        );
+    }
+    assert!(
+        matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { rid, .. }) if rid.as_str() == "2")
+    );
+    assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Deregister { rid }) if rid.as_str() == "2"));
+    assert!(
+        detok_rx.try_recv().is_err(),
+        "the tokenize request was never registered"
+    );
+    assert_eq!(tok_rx.len(), 1, "only the filler reached the pool");
+    assert!(consumer.drain(16).is_empty(), "nothing queued");
+}
+
 /// The mm pool gone (receiver dropped) hands the request back: rejected with
 /// a 500 and deregistered, like the tokenizer pool's edge.
 #[test]
@@ -788,6 +1384,52 @@ fn mm_pool_gone_deregisters() {
         Ok(DetokMsg::Deregister { .. })
     ));
     assert!(consumer.drain(16).is_empty(), "nothing queued");
+}
+
+/// A full mm pool queue and a full request ring each refuse with `QueueFull`
+/// naming their stage, as the tokenizer pool's does.
+#[test]
+fn full_mm_pool_and_request_ring_name_their_stage() {
+    let (detok_tx, _detok_rx) = flume::unbounded();
+    let (to_scheduler_tx, consumer) = to_scheduler(1);
+    // A rendezvous channel with no worker waiting: every hand-off finds it full.
+    let (mm_tx, _mm_rx) = flume::bounded(0);
+    let (sd_tx, sd_rx) = flume::unbounded::<()>();
+    std::mem::forget(sd_tx);
+    let mut intake = Intake::new(
+        flume::unbounded().1,
+        flume::unbounded().1,
+        Senders {
+            tok_manager_tx: flume::unbounded().0,
+            abort_tx: flume::unbounded().0,
+            tokenizer_tx: flume::unbounded().0,
+            detokenizer_tx: vec![detok_tx],
+        },
+        to_scheduler_tx,
+        test_limits(),
+        test_mm(mm_tx, true),
+        sd_rx,
+    );
+    let refused_at = |intake: &mut Intake, mut req: Request| {
+        let (tx, mut rx) = mpsc::channel(8);
+        req.sink = ResponseSink::Local(tx);
+        intake.drive(req);
+        match rx.try_recv() {
+            Ok(ResponseItem::Error(Error::QueueFull(stage))) => Some(stage),
+            _ => None,
+        }
+    };
+    let generate = |id| generate_req(id, SamplingParams::default());
+    assert_eq!(
+        refused_at(&mut intake, mm_pretokenized_req("mm")),
+        Some(QueueStage::Mm)
+    );
+    assert_eq!(refused_at(&mut intake, generate(1)), None);
+    assert_eq!(
+        refused_at(&mut intake, generate(2)),
+        Some(QueueStage::Scheduler)
+    );
+    assert_eq!(consumer.drain(4).len(), 1, "only the first fit the ring");
 }
 
 /// Build a generate request carrying an image and a text prompt.
@@ -869,6 +1511,7 @@ fn encode_like_worker(req: &mut Request, input_ids: Vec<i64>, buffers: Vec<Buffe
         req.state
     );
     if let RequestKind::Generate(g) = &mut req.kind {
+        g.mm = None;
         g.input_ids = Some(input_ids);
         g.mm_buffers = buffers;
     }
@@ -877,11 +1520,14 @@ fn encode_like_worker(req: &mut Request, input_ids: Vec<i64>, buffers: Vec<Buffe
 
 /// An abort while the request is out in the mm pool cancels it: the sink is
 /// deregistered at once, no AbortReq is sent (the scheduler never saw the
-/// rid), and the returning request is dropped instead of pushed -- releasing
-/// the shm its buffers carry -- so no GPU time or KV memory goes to a client
-/// that left.
+/// rid), the request's `MmCancellation` runs its callbacks for the processor,
+/// and the returning request is dropped instead of pushed -- releasing the shm
+/// its buffers carry -- so no GPU time or KV memory goes to a client that left.
 #[test]
 fn abort_while_in_mm_pool_drops_on_return() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let (mut intake, detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
     let (tx, mut rx) = mpsc::channel(8);
     let mut req = mm_pretokenized_req("mm-gone");
@@ -889,8 +1535,26 @@ fn abort_while_in_mm_pool_drops_on_return() {
     intake.drive(req);
     let mut req = mm_rx.try_recv().expect("sent to the mm pool");
     assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+    let RequestKind::Generate(g) = &req.kind else {
+        panic!("a generate request");
+    };
+    let cancellation = g.mm.as_ref().unwrap().cancellation.clone();
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let count = |cancels: &Arc<AtomicUsize>| {
+        let cancels = cancels.clone();
+        move || {
+            cancels.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    cancellation.on_cancel(count(&cancels));
+    assert!(!cancellation.is_cancelled());
 
     intake.on_abort(AbortSource::Guard("mm-gone".to_string().into()));
+    assert!(cancellation.is_cancelled());
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    // A processor that registers after the abort is told at once.
+    cancellation.on_cancel(count(&cancels));
+    assert_eq!(cancels.load(Ordering::SeqCst), 2);
     assert!(
         matches!(detok_rx.try_recv(), Ok(DetokMsg::Deregister { rid }) if rid.as_str() == "mm-gone")
     );
@@ -921,11 +1585,44 @@ fn abort_while_in_mm_pool_drops_on_return() {
     assert!(detok_rx.try_recv().is_err(), "deregistered exactly once");
 }
 
+/// A request whose client left while it was in the mm pool, and whose media
+/// then failed as the server's fault, is dropped on return without a log line:
+/// the client's abort is not a server failure (the worker logs nothing either).
+#[test]
+fn abort_while_in_mm_pool_then_server_fault_is_not_logged() {
+    let (mut intake, detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut req = mm_pretokenized_req("mm-left");
+    req.sink = ResponseSink::Local(tx);
+    intake.drive(req);
+    let mut req = mm_rx.try_recv().expect("sent to the mm pool");
+    assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+    intake.on_abort(AbortSource::Guard("mm-left".to_string().into()));
+    assert!(matches!(
+        detok_rx.try_recv(),
+        Ok(DetokMsg::Deregister { .. })
+    ));
+
+    req.state
+        .apply(Event::Error(Error::Encode(MediaError::Server(
+            "video decode: out of memory".into(),
+        ))))
+        .unwrap();
+    let logs = crate::utils::logging::capture_logs();
+    intake.drive(req);
+    assert_eq!(logs.text(), "");
+    assert!(rx.try_recv().is_err(), "no frame for a client that left");
+    assert!(detok_rx.try_recv().is_err(), "deregistered exactly once");
+    assert!(consumer.drain(16).is_empty());
+}
+
 /// The same for the tokenizer stage: an abort while the request is in the
-/// tokenizer pool drops it on return, before any scheduler submission.
+/// tokenizer pool drops it on return, before any scheduler submission, and
+/// `/v1/loads` never counts it as pushed.
 #[test]
 fn abort_while_in_tokenizer_pool_drops_on_return() {
     let (mut intake, tok_rx, _mm_rx, consumer, detok_rx) = make_intake_with_tokenizer(true);
+    let pushed = intake.to_scheduler_tx.pushed();
     let (tx, mut rx) = mpsc::channel(8);
     let mut req = generate_req(77, SamplingParams::default());
     req.sink = ResponseSink::Local(tx);
@@ -955,6 +1652,7 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
     intake.drive(req);
     assert!(consumer.drain(16).is_empty(), "cancelled: never submitted");
     assert!(rx.try_recv().is_err(), "no frame for a client that left");
+    assert_eq!(pushed.get(), (0, 0), "cancelled: never counted");
 
     // The entry left with the return: a later request is unaffected.
     intake.drive(generate_req(78, SamplingParams::default()));
@@ -963,6 +1661,7 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
         1,
         "an uncancelled request still queues"
     );
+    assert_eq!(pushed.get(), (1, 3), "counted with its three input ids");
 }
 
 /// A pre-tokenized multimodal request goes to the mm worker pool in `Encoding`
@@ -971,6 +1670,7 @@ fn abort_while_in_tokenizer_pool_drops_on_return() {
 #[test]
 fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
     let (mut intake, _detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
+    let queued_after = std::time::Instant::now();
     intake.drive(mm_pretokenized_req("mm-1"));
 
     // The whole request is in the pool, in `Encoding`; nothing on the channel yet.
@@ -994,6 +1694,8 @@ fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
         mm.image_data.first().and_then(|item| item.source()),
         Some("data:image/jpeg;base64,xxxx")
     );
+    // The processor learns when the request queued for a worker.
+    assert!(mm.admission.queued_at.is_some_and(|at| at >= queued_after));
     assert!(consumer.drain(16).is_empty(), "in the pool, not queued");
 
     // The worker returns the final expanded ids -> pushed to the channel.
@@ -1006,6 +1708,85 @@ fn mm_request_goes_to_pool_then_encoded_pushes_to_channel() {
         4,
         "expanded ids ride the input_ids buffer"
     );
+}
+
+/// A request that asks for its prompt ids finds the final (expanded) ids in
+/// its slot once pushed to the scheduler, or once back from the mm pool after
+/// an abort, which then reports them; none are left before, or for a request
+/// that did not ask.
+#[test]
+fn requested_prompt_ids_are_left_once_final() {
+    for (requested, aborted) in [(false, false), (true, false), (true, true)] {
+        let case = format!("requested={requested} aborted={aborted}");
+        let (mut intake, _detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
+        let mut req = mm_pretokenized_req("mm-ids");
+        let slot = requested.then(crate::message::request::PromptTokenIdsSlot::default);
+        if let RequestKind::Generate(g) = &mut req.kind {
+            g.prompt_token_ids = slot.clone();
+        }
+        intake.drive(req);
+        let mut req = mm_rx.try_recv().expect("mm pool must receive the request");
+        assert!(
+            slot.as_ref().is_none_or(|slot| slot.get().is_none()),
+            "{case}"
+        );
+        if aborted {
+            intake.on_abort(AbortSource::Guard("mm-ids".to_string().into()));
+        }
+        encode_like_worker(&mut req, vec![5, 6, 7, 8], Vec::new());
+        intake.drive(req);
+
+        assert_eq!(consumer.drain(16).len(), usize::from(!aborted), "{case}");
+        if let Some(slot) = slot {
+            assert_eq!(
+                slot.get().map(|ids| &ids[..]),
+                Some(&[5, 6, 7, 8][..]),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A text prompt's ids from the tokenizer pool are final once intake has
+/// fitted them to the context: they are left as it pushes the request, or as
+/// it drops one aborted while in the pool, truncated under auto-truncation.
+#[test]
+fn tokenizer_pool_return_leaves_fitted_prompt_ids() {
+    for (aborted, truncating) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("aborted={aborted} truncating={truncating}");
+        let (mut intake, tok_rx, _mm_rx, consumer, _detok_rx) = make_intake_with_tokenizer(false);
+        if truncating {
+            intake.limits.max_req_input_len = 2;
+            intake.limits.allow_auto_truncate = true;
+        }
+        let (tx, _rx) = mpsc::channel(8);
+        let slot = crate::message::request::PromptTokenIdsSlot::default();
+        intake.drive(Request {
+            rid: "text-ids".to_string().into(),
+            state: RequestState::Received,
+            sink: ResponseSink::Local(tx),
+            kind: RequestKind::Generate(Box::new(GenerateRequest {
+                rid: "text-ids".to_string().into(),
+                text: Some("hi".into()),
+                prompt_token_ids: Some(slot.clone()),
+                ..Default::default()
+            })),
+        });
+        let mut req = tok_rx.try_recv().expect("text goes to the tokenizer pool");
+        if aborted {
+            intake.on_abort(AbortSource::Guard("text-ids".to_string().into()));
+        }
+        // The pool fills the ids and advances the FSM, as `TokenizerWorker` does.
+        if let RequestKind::Generate(g) = &mut req.kind {
+            g.input_ids = Some(vec![7, 1, 8]);
+        }
+        req.state.apply(Event::TokenizeDone).unwrap();
+        intake.drive(req);
+
+        assert_eq!(consumer.drain(16).len(), usize::from(!aborted), "{case}");
+        let expected: &[i64] = if truncating { &[7, 1] } else { &[7, 1, 8] };
+        assert_eq!(slot.get().map(|ids| &ids[..]), Some(expected), "{case}");
+    }
 }
 
 /// A multimodal *text* prompt visits the tokenizer pool first
@@ -1087,7 +1868,9 @@ fn mm_failure_rejects_returned_request() {
 
     let mut req = mm_rx.try_recv().expect("sent to the mm pool");
     req.state
-        .apply(Event::Error(Error::Encode("bad image".into())))
+        .apply(Event::Error(Error::Encode(MediaError::Client(
+            "bad image".into(),
+        ))))
         .unwrap();
     intake.drive(req);
     assert!(
@@ -1154,4 +1937,21 @@ fn mm_text_prompt_under_skip_tokenizer_init_is_a_400() {
     intake.drive(req);
     assert!(rx.try_recv().is_err(), "no error frame");
     assert!(mm_rx.try_recv().is_ok(), "submitted to the mm pool");
+}
+
+/// The detok shard learns about stop strings at `Register`, which runs before
+/// `normalize`: both the API aliases and the normalized fields count, and empty
+/// strings do not.
+#[test]
+fn has_stop_strings_reads_aliases_and_normalized_fields() {
+    let parse = |json: &str| serde_json::from_str::<SamplingParams>(json).expect("parses");
+    assert!(!has_stop_strings(&parse("{}")));
+    assert!(!has_stop_strings(&parse(r#"{"stop": [""]}"#)));
+    assert!(has_stop_strings(&parse(r#"{"stop": "STéOP"}"#)));
+    assert!(has_stop_strings(&parse(r#"{"stop": ["", "x"]}"#)));
+    assert!(has_stop_strings(&parse(r#"{"stop_regex": "\\d{3}"}"#)));
+    let mut normalized = parse(r#"{"stop": "x"}"#);
+    normalized.normalize(false, 1000).expect("normalizes");
+    assert!(normalized.stop.is_none());
+    assert!(has_stop_strings(&normalized));
 }
