@@ -7689,6 +7689,7 @@ class TestQwen4Serving(CustomTestCase):
                     has_tool_calls={},
                     created=0,
                     flush=flush,
+                    terminal=finish_reason is not None,
                 )
             ]
 
