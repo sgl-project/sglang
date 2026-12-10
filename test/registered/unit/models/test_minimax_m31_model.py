@@ -378,6 +378,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         class Plan:
             def __init__(self, **kwargs):
                 self.query_length = kwargs["query_length"]
+                self.output_mxfp8 = kwargs.get("output_mxfp8", False)
                 self.fp8_attention = None
                 self.page_table = self.final_seq_lens = None
                 self.refreshes = 0
@@ -401,6 +402,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj.req_to_token = torch.arange(1024).reshape(2, 512)
         obj._msa_v1_attention_workspace = None
         obj._msa_v1_q8kv4_decode_available = True
+        obj._msa_v1_low_batch_attn_out = False
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None
@@ -452,6 +454,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         class Plan:
             def __init__(self, **kwargs):
                 self.max_pages = kwargs["max_pages"]
+                self.output_mxfp8 = kwargs.get("output_mxfp8", False)
                 self.fp8_attention = None
                 self.page_table = self.final_seq_lens = None
 
@@ -464,6 +467,7 @@ class TestMiniMaxM31Nvfp4Backend(CustomTestCase):
         obj.req_to_token = None
         obj._msa_v1_attention_workspace = None
         obj._msa_v1_q8kv4_decode_available = True
+        obj._msa_v1_low_batch_attn_out = False
         obj._msa_v1_num_q_heads, obj._msa_v1_num_kv_heads = 32, 2
         obj._msa_v1_num_index_heads = 2
         obj._msa_v1_index_fp8_scratch = None
