@@ -509,11 +509,14 @@ class TokenizerControlMixin:
         await self.expert_distribution_communicator(req)
 
     def start_token_map_record_dumps(self: TokenizerManager) -> None:
-        """--speculative-token-map-record: dump finished requests from now on (called
-        once the server is Up, so its warm-up request is not dumped)."""
-        from sglang.srt.speculative.token_frequency import record_dump_folder
+        """--speculative-token-map-record: dump finished requests from now on into
+        this run's own folder (called once the server is Up, so its warm-up
+        request is not dumped)."""
+        from sglang.srt.speculative.token_frequency import record_run_dump_folder
 
-        self.dump_requests_folder = record_dump_folder(
+        if self.dump_requests_folder:
+            return
+        self.dump_requests_folder = record_run_dump_folder(
             get_spec().speculative_token_map_record_path
         )
         logger.info(
@@ -522,19 +525,28 @@ class TokenizerControlMixin:
             self.dump_requests_folder,
         )
 
-    def write_token_map_record(self: TokenizerManager) -> None:
-        """Count the profiling run's dumps, plus the batch not yet written, into
-        the --speculative-token-map record."""
-        from sglang.srt.speculative.token_frequency import write_record_from_dumps
-
-        # Reached from both SIGTERM draining and the HTTP server's shutdown (Ctrl-C).
-        if getattr(self, "_token_map_record_written", False):
+    async def finish_token_map_record(self: TokenizerManager) -> None:
+        """Wait for the dump files still being written, then count this run's dumps
+        plus the batch not yet written into the --speculative-token-map record.
+        Reached from SIGTERM draining, the HTTP server's shutdown and
+        ``Engine.shutdown``; the record is written once."""
+        if (
+            getattr(self, "_token_map_record_written", False)
+            or not self.dump_requests_folder
+        ):
             return
         self._token_map_record_written = True
+        await asyncio.gather(*getattr(self, "dump_write_tasks", ()))
+        await asyncio.to_thread(self._write_token_map_record)
+
+    def _write_token_map_record(self: TokenizerManager) -> None:
+        from sglang.srt.speculative.token_frequency import write_record_from_dumps
+
         pending = [(req[0], req[1]) for req in self.dump_request_list]
         self.dump_request_list = []
         write_record_from_dumps(
             get_spec().speculative_token_map_record_path,
+            self.dump_requests_folder,
             pending,
             self.model_config.vocab_size,
             self.tokenizer,

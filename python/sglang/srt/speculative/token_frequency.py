@@ -110,6 +110,17 @@ _LAUNCH_MARK = "server_args="
 _READY_MARK = "The server is fired up and ready to roll"
 
 
+def _strip_log_prefix(line: str) -> str:
+    """The message after the logger's ``[time]`` (and optional ``TP0``-style) tags."""
+    line = line.lstrip()
+    while line.startswith("["):
+        end = line.find("]")
+        if end < 0:
+            break
+        line = line[end + 1 :].lstrip()
+    return line
+
+
 def iter_request_log_outputs(
     paths: Sequence[str], stats: Optional[CountStats] = None
 ) -> Iterator[tuple]:
@@ -121,9 +132,11 @@ def iter_request_log_outputs(
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 if '"request.finished"' not in line:
-                    if _LAUNCH_MARK in line:
+                    # The server's own lines, not request JSON quoting the text.
+                    message = _strip_log_prefix(line)
+                    if message.startswith(_LAUNCH_MARK):
                         warming_up = True
-                    elif _READY_MARK in line:
+                    elif message.startswith(_READY_MARK):
                         warming_up = False
                     continue
                 try:
@@ -192,20 +205,39 @@ def count_outputs(
         stats.requests += 1
         for seq in seqs:
             flat.extend(seq)
-    if flat:
-        ids = torch.tensor(flat, dtype=torch.int64)
-        ids = ids[(ids >= 0) & (ids < vocab_size)]
-        counts += torch.bincount(ids, minlength=vocab_size)
-        stats.tokens += ids.numel()
+        if len(flat) >= _COUNT_CHUNK:
+            _add_ids(counts, flat, stats)
+            flat = []
+    _add_ids(counts, flat, stats)
     return counts, stats
+
+
+# Token ids held before they are folded into the histogram (about 32 MB).
+_COUNT_CHUNK = 1 << 22
+
+
+def _add_ids(counts: torch.Tensor, flat: List[int], stats: CountStats) -> None:
+    if not flat:
+        return
+    ids = torch.tensor(flat, dtype=torch.int64)
+    ids = ids[(ids >= 0) & (ids < counts.numel())]
+    counts += torch.bincount(ids, minlength=counts.numel())
+    stats.tokens += ids.numel()
 
 
 DEFAULT_RECORD_PATH = "speculative_token_map_record.pt"
 
 
 def record_dump_folder(record_path: Optional[str]) -> str:
-    """Where a --speculative-token-map-record run dumps its finished requests."""
+    """Parent of the --speculative-token-map-record runs' dump folders."""
     return os.path.abspath(record_path or DEFAULT_RECORD_PATH) + ".dumps"
+
+
+def record_run_dump_folder(record_path: Optional[str]) -> str:
+    """This profiling run's own dump folder, so a reused record path never counts
+    an earlier run's dumps."""
+    run = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
+    return os.path.join(record_dump_folder(record_path), run)
 
 
 def _load_dump(path: str, retries: int = 10) -> Optional[dict]:
@@ -222,13 +254,15 @@ def _load_dump(path: str, retries: int = 10) -> Optional[dict]:
 
 def write_record_from_dumps(
     record_path: Optional[str],
+    dump_folder: str,
     pending: Sequence[tuple],
     vocab_size: int,
     tokenizer,
     preferred_sampling_params: Optional[dict] = None,
 ) -> Optional[str]:
-    """End of a --speculative-token-map-record run: count its request dumps plus
-    the ``(request, output dict)`` pairs not yet dumped, and write the record."""
+    """End of a --speculative-token-map-record run: count the dumps in its own
+    ``dump_folder`` plus the ``(request, output dict)`` pairs not yet dumped, and
+    write the record."""
     path = os.path.abspath(record_path or DEFAULT_RECORD_PATH)
     special_ids = tokenizer_special_ids(tokenizer)
     if not special_ids:
@@ -240,7 +274,7 @@ def write_record_from_dumps(
     defaults = _params_dict(preferred_sampling_params)
 
     def items():
-        for dump in sorted(glob.glob(os.path.join(record_dump_folder(path), "*.pkl"))):
+        for dump in sorted(glob.glob(os.path.join(dump_folder, "*.pkl"))):
             data = _load_dump(dump)
             for req in (data or {}).get("requests", []):
                 yield req[0], req[1], defaults
@@ -264,6 +298,20 @@ def write_record_from_dumps(
         stats.skipped_partial,
         path,
     )
+    return path
+
+
+def effective_token_map(path: Optional[str], size: int) -> Optional[str]:
+    """``path``, or None when it is a local record whose vocabulary ``size``
+    covers: ``load_token_map`` then drafts without a token map."""
+    if path is None or not os.path.isfile(path):
+        return path
+    try:
+        obj = torch.load(path, weights_only=True, map_location="cpu")
+    except Exception:
+        return path
+    if is_token_frequency_record(obj) and size >= obj["counts"].numel():
+        return None
     return path
 
 
@@ -448,11 +496,11 @@ def load_server_tokenizer():
     )
 
 
-def model_vocab_size(model_path: str) -> int:
+def model_vocab_size(model_path: str, trust_remote_code: bool = False) -> int:
     """The target's ``vocab_size``, the size ``--speculative-token-map`` is checked against."""
     from sglang.srt.hf_transformers.config import get_config
 
-    config = get_config(model_path, trust_remote_code=True)
+    config = get_config(model_path, trust_remote_code=trust_remote_code)
     for cfg in (config, getattr(config, "text_config", None)):
         if isinstance(getattr(cfg, "vocab_size", None), int):
             return cfg.vocab_size
@@ -479,6 +527,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--prior-weight", type=float, default=0.5)
     parser.add_argument("--vocab-size", type=int, help="Defaults to the model config's")
     parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow the model repository's own Python code for its tokenizer and config",
+    )
+    parser.add_argument(
         "--preferred-sampling-params",
         type=json.loads,
         help="The server's --preferred-sampling-params, for request logs (dumps carry them)",
@@ -490,14 +543,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 
-    tokenizer = get_tokenizer(args.model_path, trust_remote_code=True)
+    tokenizer = get_tokenizer(args.model_path, trust_remote_code=args.trust_remote_code)
     special_ids = tokenizer_special_ids(tokenizer)
     if not special_ids:
         raise ValueError(
             f"Cannot read the special tokens of {type(tokenizer).__name__}; "
             "a table built without them could drop stop tokens."
         )
-    vocab_size = args.vocab_size or model_vocab_size(args.model_path)
+    vocab_size = args.vocab_size or model_vocab_size(
+        args.model_path, args.trust_remote_code
+    )
 
     stats = CountStats()
 

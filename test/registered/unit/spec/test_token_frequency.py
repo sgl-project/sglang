@@ -162,13 +162,15 @@ def test_logs_skip_warmup_and_health_checks(tmp_path):
         f"[t] {finished('warm2', [5])}\n"
         "[t] The server is fired up and ready to roll!\n"
         f"[t] {finished('b', [2])}\n"
+        '[t] {"event": "request.received", "obj": {"text": "server_args= in a prompt"}}\n'
+        f"[t] {finished('c', [3])}\n"
     )
     stats = CountStats()
     counts, stats = count_outputs(
         iter_request_log_outputs([str(log)], stats), 8, stats=stats
     )
-    assert counts.tolist() == [0, 1, 1, 0, 0, 0, 0, 0]
-    assert stats.skipped_warmup == 3 and stats.requests == 2
+    assert counts.tolist() == [0, 1, 1, 1, 0, 0, 0, 0]
+    assert stats.skipped_warmup == 3 and stats.requests == 3
 
 
 def test_special_ids_include_added_and_tiktoken_tokens():
@@ -349,34 +351,60 @@ def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
     assert token_map_from_record(record, 3).tolist() == [0, 3, 5]
 
 
-def test_profiling_run_record_counts_dumps_and_the_unwritten_batch(tmp_path):
+def test_profiling_run_record_counts_only_its_own_dumps(tmp_path):
+    import os
+
     from sglang.srt.speculative.token_frequency import (
         record_dump_folder,
+        record_run_dump_folder,
         write_record_from_dumps,
     )
 
     tok = _hf_tokenizer(vocab=("a", "b", "c", "d", "e", "f"), special=(5,))
     path = str(tmp_path / "run1" / "record.pt")
-    folder = record_dump_folder(path)
-    assert folder == path + ".dumps"
-    import os
-
-    os.makedirs(folder)
-    with open(os.path.join(folder, "batch1.pkl"), "wb") as f:
-        pickle.dump({"requests": [(_req(beam_width=1), _out([1, 2, 2], 3), 0, 1)]}, f)
+    run = record_run_dump_folder(path)
+    assert os.path.dirname(run) == record_dump_folder(path) == path + ".dumps"
+    old_run = os.path.join(record_dump_folder(path), "earlier-run")
+    for folder, ids in ((run, [1, 2, 2]), (old_run, [4, 4, 4])):
+        os.makedirs(folder)
+        with open(os.path.join(folder, "batch.pkl"), "wb") as f:
+            pickle.dump({"requests": [(_req(beam_width=1), _out(ids, 3), 0, 1)]}, f)
     pending = [
         (_req(), _out([0, 0], 2)),  # beam_width=2 by server default: placeholders
         (_req(beam_width=1), _out([3], 1)),
     ]
-    assert write_record_from_dumps(path, pending, 6, tok, {"beam_width": 2}) == path
+    assert (
+        write_record_from_dumps(path, run, pending, 6, tok, {"beam_width": 2}) == path
+    )
     record = load_record(path)
+    # The earlier run's dump (three 4s) is not counted.
     assert record["counts"].tolist() == [0, 1, 2, 1, 0, 0]
     assert record["special_ids"].tolist() == [5]
     assert record["tokenizer"] == tokenizer_fingerprint(tok)
-    # No special tokens: no record rather than one that could drop stop tokens.
     other = str(tmp_path / "other.pt")
-    assert write_record_from_dumps(other, [], 6, _hf_tokenizer(special=())) is None
+    assert write_record_from_dumps(other, run, [], 6, _hf_tokenizer(special=())) is None
     assert not os.path.exists(other)
+
+
+def test_counting_folds_ids_in_bounded_chunks(monkeypatch):
+    monkeypatch.setattr(token_frequency, "_COUNT_CHUNK", 3)
+    items = [(_req(), _out([1, 1], 2), None)] * 5
+    counts, stats = count_outputs(items, vocab_size=4)
+    assert counts.tolist() == [0, 10, 0, 0] and stats.tokens == 10
+
+
+def test_effective_token_map_drops_a_whole_vocabulary_record(tmp_path):
+    from sglang.srt.speculative.token_frequency import effective_token_map
+
+    rec = str(tmp_path / "rec.pt")
+    torch.save(make_record(torch.tensor([1, 2, 3, 4]), []), rec)
+    plain = str(tmp_path / "plain.pt")
+    torch.save([1, 2], plain)
+    assert effective_token_map(rec, 65536) is None
+    assert effective_token_map(rec, 2) == rec
+    assert effective_token_map(plain, 65536) == plain
+    assert effective_token_map(None, 65536) is None
+    assert effective_token_map("org/repo/map.pt", 65536) == "org/repo/map.pt"
 
 
 @pytest.mark.parametrize(

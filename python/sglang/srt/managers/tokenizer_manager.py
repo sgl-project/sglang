@@ -4455,7 +4455,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if len(self.dump_request_list) >= self.dump_requests_threshold:
             filename = os.path.join(
                 self.dump_requests_folder,
-                datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".pkl",
+                datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+                + f"_{os.getpid()}_{time.monotonic_ns()}.pkl",
             )
             self._dump_data_to_file(
                 data_list=self.dump_request_list,
@@ -4502,7 +4503,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._server_args_for_dump(),
             self._dump_config_snapshot(),
         )
-        asyncio.create_task(asyncio.to_thread(save_request_dump, filename, data))
+        task = asyncio.create_task(asyncio.to_thread(save_request_dump, filename, data))
+        # Kept so a shutdown that reads the dumps can wait for the last write.
+        self.__dict__.setdefault("dump_write_tasks", set()).add(task)
+        task.add_done_callback(self.dump_write_tasks.discard)
 
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
@@ -4637,7 +4641,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 break
 
         if get_spec().speculative_token_map_record and not forced:
-            await asyncio.to_thread(self.write_token_map_record)
+            await self.finish_token_map_record()
 
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:
