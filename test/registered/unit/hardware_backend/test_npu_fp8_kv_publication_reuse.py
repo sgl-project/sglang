@@ -17,7 +17,7 @@ register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 PACKED_ROW_BYTES = 656
 
 
-def _load_fused_attention(*, cp_enabled=False):
+def _load_fused_attention():
     module_path = (
         Path(__file__).parents[4]
         / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
@@ -32,14 +32,11 @@ def _load_fused_attention(*, cp_enabled=False):
             "sglang.srt.layers",
             "sglang.srt.layers.attention",
             "sglang.srt.layers.attention.dsa",
-            "sglang.srt.layers.attention.dsa.utils",
             "sglang.srt.model_executor",
             "sglang.srt.model_executor.forward_mode",
         )
     }
-    stubs["sglang.srt.layers.attention.dsa.utils"].is_dsa_enable_prefill_cp = lambda: (
-        cp_enabled
-    )
+    stubs["sglang.srt.layers.attention.dsa.utils"] = Mock()
     stubs["sglang.srt.model_executor.forward_mode"].ForwardMode = object
     spec = importlib.util.spec_from_file_location(
         "fp8_fused_attention_test", module_path
@@ -114,61 +111,6 @@ def test_publication_rows_are_built_once_per_target_forward():
     manager.lim_adapter.commit_forward.assert_called_once()
 
 
-def test_fp8_prefill_dispatches_before_the_generic_cp_path():
-    module = _load_fused_attention(cp_enabled=True)
-    fp8_prefill = Mock(return_value=torch.empty((2, 1, 512)))
-    manager = SimpleNamespace(
-        uses_fp8_kv=True,
-        start_layer=0,
-        layer_num=1,
-        prepare_offload_rows=Mock(
-            return_value=tuple(torch.arange(2) for _ in range(4))
-        ),
-        offload_v2=Mock(
-            return_value=(
-                torch.empty((2, PACKED_ROW_BYTES), dtype=torch.int8),
-                torch.arange(2),
-                torch.ones(2, dtype=torch.bool),
-            )
-        ),
-    )
-    metadata = SimpleNamespace(sparse_kv_offload_rows=None)
-    backend = SimpleNamespace(
-        sparse_kv_manager=manager,
-        forward_metadata=metadata,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-        do_cp_balance_attn=Mock(),
-    )
-    batch = SimpleNamespace(
-        batch_size=2,
-        forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True),
-        attn_cp_metadata=object(),
-    )
-    fp8_prefill_attention = SimpleNamespace(forward_fp8_prefill_attention=fp8_prefill)
-    with patch.dict(
-        sys.modules,
-        {
-            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_prefill_attention": fp8_prefill_attention
-        },
-    ):
-        result = module.forward_fused_sparse_kv_offload(
-            backend,
-            q=torch.zeros((2, 1, 512)),
-            k=torch.zeros((2, 1, 512)),
-            v=torch.zeros((2, 1, 512)),
-            q_rope=torch.zeros((2, 1, 64)),
-            k_rope=torch.zeros((2, 1, 64)),
-            topk_indices=torch.zeros((2, 3), dtype=torch.int32),
-            layer=SimpleNamespace(layer_id=0, tp_k_head_num=1),
-            forward_batch=batch,
-        )
-
-    assert result.shape == (2, 1, 512)
-    fp8_prefill.assert_called_once()
-    backend.do_cp_balance_attn.assert_not_called()
-
-
 @pytest.fixture
 def fp8_prefill(monkeypatch):
     module_path = (
@@ -209,7 +151,7 @@ def fp8_prefill(monkeypatch):
             m.setitem(sys.modules, name, stub)
         spec.loader.exec_module(module)
 
-    host_rows = 3 * 256
+    host_rows = 6 * 128
     layer_0 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
     layer_1 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
     row_ids = torch.arange(host_rows, dtype=torch.int64)
@@ -221,9 +163,6 @@ def fp8_prefill(monkeypatch):
         start_layer=0,
         sparse_topk=3,
         host_kv_buffer=[layer_0, layer_1],
-        host_source_indices=Mock(
-            side_effect=lambda rows, positions: rows * 256 + positions
-        ),
     )
     backend = SimpleNamespace(
         graph_mode=False,
@@ -232,7 +171,7 @@ def fp8_prefill(monkeypatch):
         qk_rope_head_dim=64,
         forward_metadata=SimpleNamespace(
             actual_seq_lengths_q=torch.tensor([1, 2, 999]),
-            block_tables=torch.tensor([[7, 8], [9, 10]], dtype=torch.int32),
+            block_tables=torch.tensor([[5, -1], [3, 1]], dtype=torch.int32),
             sparse_kv_fused_prefill_plan=None,
         ),
         _forward_fp8_sparse=Mock(side_effect=lambda q_nope, *_args, **_kwargs: q_nope),
@@ -277,6 +216,7 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
     assert kwargs["block_table"] is plan.block_table
     assert plan.block_table.tolist() == [[0, 0], [1, 2]]
     assert kwargs["block_table"] is not backend.forward_metadata.block_tables
+    assert backend.forward_metadata.block_tables.tolist() == [[5, -1], [3, 1]]
     assert kwargs["tile_size"] == 128
 
 
@@ -331,19 +271,22 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
     q = torch.zeros((2, 1, 512))
     q_rope = torch.zeros((2, 1, 64))
     indices = torch.zeros((2, 3), dtype=torch.int32)
+    module._build_fp8_prefill_plan = Mock(wraps=module._build_fp8_prefill_plan)
+    # Host pages are noncontiguous. Each expected pair is (host page, valid rows).
     cases = [
-        ([1, 2], [1, 129], [[0, 0], [1, 2]]),
-        ([2, 1], [129, 1], [[0, 1], [2, 0]]),
+        ([1, 129], [[5, -1], [3, 1]], [[0, 0], [1, 2]], [(5, 1), (3, 128), (1, 1)]),
+        ([129, 1], [[4, 2], [5, -1]], [[0, 1], [2, 0]], [(4, 128), (2, 1), (5, 1)]),
     ]
 
-    for forward_index, (requests, lengths, expected_table) in enumerate(cases):
+    for forward_count, case in enumerate(cases, start=1):
+        lengths, host_table, expected_table, expected_pages = case
         backend.forward_metadata = SimpleNamespace(
             actual_seq_lengths_q=torch.tensor([1, 2]),
+            block_tables=torch.tensor(host_table, dtype=torch.int32),
             sparse_kv_fused_prefill_plan=None,
         )
         batch = SimpleNamespace(
             batch_size=2,
-            req_pool_indices=torch.tensor(requests),
             seq_lens=torch.tensor(lengths),
             seq_lens_cpu=torch.tensor(lengths),
             extend_seq_lens=torch.tensor([1, 1]),
@@ -359,8 +302,9 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
                 indices,
             )
         builds_per_forward = 1 if reuse else 2
-        assert backend.sparse_kv_manager.host_source_indices.call_count == (
-            (forward_index + 1) * builds_per_forward
+        assert (
+            module._build_fp8_prefill_plan.call_count
+            == forward_count * builds_per_forward
         )
         copies = copy_fp8_kv_rows.call_args_list[-2:]
         calls = backend._forward_fp8_sparse.call_args_list[-2:]
@@ -370,20 +314,15 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
         assert table.dtype == torch.int32
         assert table.tolist() == expected_table
         for layer_id, call in enumerate(calls):
-            expected_segments = []
-            source = backend.sparse_kv_manager.host_kv_buffer[layer_id]
-            for request, length in zip(requests, lengths):
-                padded_length = (length + 127) // 128 * 128
-                expected_segments.append(
-                    source[request * 256 : request * 256 + length, 0]
-                )
-                expected_segments.append(
-                    torch.zeros(padded_length - length, dtype=torch.int8)
-                )
+            host = backend.sparse_kv_manager.host_kv_buffer[layer_id].view(
+                -1, 128, PACKED_ROW_BYTES
+            )
+            expected = torch.zeros((3, 128, PACKED_ROW_BYTES), dtype=torch.int8)
+            for page, (host_page, rows) in enumerate(expected_pages):
+                expected[page, :rows] = host[host_page, :rows]
             packed_kv = call.args[2]
             assert packed_kv.dtype == torch.float8_e4m3fn
-            actual_rows = packed_kv.view(torch.int8).reshape(-1, PACKED_ROW_BYTES)[:, 0]
-            torch.testing.assert_close(actual_rows, torch.cat(expected_segments))
+            torch.testing.assert_close(packed_kv.view(torch.int8).squeeze(2), expected)
 
 
 if __name__ == "__main__":

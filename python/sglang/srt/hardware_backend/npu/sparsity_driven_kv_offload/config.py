@@ -251,6 +251,10 @@ def build_sparse_kv_budget_options(
 ) -> dict[str, Any]:
     """Resolve the initial sparse budget inputs for this worker."""
     if kv_dtype == torch.float8_e4m3fn:
+        if get_parallel().attn_cp_size > 1:
+            raise ValueError(
+                "Fused FP8 sparse KV offload does not support prefill context parallelism."
+            )
         from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
             fp8_ds_mla_row_width,
         )

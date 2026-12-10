@@ -27,32 +27,38 @@ class _FP8PrefillPlan(NamedTuple):
     block_table: torch.Tensor
 
 
-def _build_fp8_prefill_plan(manager, batch) -> _FP8PrefillPlan:
-    page = manager.page_size
+def _build_fp8_prefill_plan(batch, host_block_table, page_size) -> _FP8PrefillPlan:
     batch_size = batch.batch_size
-    requests = batch.req_pool_indices[:batch_size].long()
     lengths = batch.seq_lens[:batch_size]
     lengths_cpu = batch.seq_lens_cpu[:batch_size].tolist()
-    page_counts = [ceil_div(length, page) for length in lengths_cpu]
+    page_counts = [ceil_div(length, page_size) for length in lengths_cpu]
     total_pages = sum(page_counts)
-    device = requests.device
+    device = host_block_table.device
     counts = torch.tensor(page_counts, dtype=torch.int64, device=device)
     starts = counts.cumsum(0) - counts
-    row_sizes = counts * page
-    destinations = torch.arange(total_pages * page, dtype=torch.int64, device=device)
-    offsets = torch.repeat_interleave(
-        starts * page, row_sizes, output_size=total_pages * page
+
+    # Each packed page maps to one request and one logical page in its host table.
+    request_rows = torch.repeat_interleave(
+        torch.arange(batch_size, device=device), counts, output_size=total_pages
     )
-    positions = destinations - offsets
-    rows = torch.repeat_interleave(requests, row_sizes, output_size=total_pages * page)
-    limits = torch.repeat_interleave(lengths, row_sizes, output_size=total_pages * page)
+    logical_pages = torch.arange(total_pages, device=device) - starts[request_rows]
+    host_pages = host_block_table[request_rows, logical_pages].long()
+    offsets = torch.arange(page_size, device=device)
+    source = host_pages[:, None] * page_size + offsets
+    remaining = lengths[request_rows] - logical_pages * page_size
+    valid = offsets < remaining[:, None]
+    destinations = torch.arange(
+        total_pages * page_size, dtype=torch.int64, device=device
+    )
+
+    # Quantized SFA addresses the compact device buffer by its own page numbers.
     pages = torch.arange(max(1, max(page_counts, default=0)), device=device)
     table = torch.where(pages[None, :] < counts[:, None], starts[:, None] + pages, 0)
     return _FP8PrefillPlan(
         total_pages,
-        manager.host_source_indices(rows, positions),
+        source.flatten(),
         destinations,
-        positions < limits,
+        valid.flatten(),
         table.to(torch.int32),
     )
 
@@ -63,7 +69,7 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
     reuse_plan = not backend.graph_mode and batch.forward_mode == ForwardMode.EXTEND
     plan = metadata.sparse_kv_fused_prefill_plan if reuse_plan else None
     if plan is None:
-        plan = _build_fp8_prefill_plan(manager, batch)
+        plan = _build_fp8_prefill_plan(batch, metadata.block_tables, manager.page_size)
         if reuse_plan:
             metadata.sparse_kv_fused_prefill_plan = plan
 
