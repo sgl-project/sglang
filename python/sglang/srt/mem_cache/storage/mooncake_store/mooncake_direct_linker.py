@@ -140,6 +140,7 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
 
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
+    storage_backend = "mooncake"
     supports_batched_lookup = True
 
     def __init__(
@@ -445,6 +446,24 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         restorable = result.restorable_prefix_pages or []
         self._record_lookup(rid, restorable)
         return restorable
+
+    def supports_storage_memory_prefetch(self) -> bool:
+        return self.storage.storage_memory_prefetch_options() is not None
+
+    def prefetch_to_storage_memory(
+        self, transfers: list[PoolTransfer]
+    ) -> list[int] | None:
+        options = self.storage.storage_memory_prefetch_options()
+        if options is None:
+            return None
+        expanded = self.pool_group.resolve_transfers(transfers)
+        if not expanded:
+            return []
+        kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
+        result = self.storage.batch_exists_v2(
+            list(kv.keys), expanded, exist_options=options
+        )
+        return result.restorable_prefix_pages or []
 
     def submit_lookup(
         self, rid: str, transfers: list[PoolTransfer]

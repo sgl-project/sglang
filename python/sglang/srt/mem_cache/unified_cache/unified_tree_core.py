@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     node_component_records,
     windows_stand_alone,
 )
+from sglang.srt.mem_cache.unified_cache.control_state import CacheControlState
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BufferBackupSnapshot,
     BufferBackupState,
@@ -547,6 +548,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             lora_names=params.kv_event_lora_names,
         )
 
+        self.control_state = (
+            CacheControlState(params.kv_control_config)
+            if params.kv_control_config is not None
+            else None
+        )
         self.reset()
 
     # ==== Tree API ====
@@ -559,6 +565,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def reset(self) -> None:
         """Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
         match result."""
+        if self.control_state is not None:
+            self.control_state.reset()
         # End suspended walks while their session-cursor sentinels still
         # belong to the old LRUs, clearing any pending internal victim.
         for component in self.components:
@@ -2511,6 +2519,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return False
 
         cd = node.component_data[comp.component_type]
+        if cd.pin_ref and EvictLayer.DEVICE in target:
+            return False
         # A comp whose TRUE internal priority outranks the trigger is only a
         # candidate because leaf-collapse flattened priorities; a lock on it is
         # a legitimate pin and must be spared. A lock on a strictly-lower-
@@ -2684,7 +2694,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ct = BASE_COMPONENT_TYPE
         if node is self.root_node or node.evicted:
             return False
-        if any(cd.lock_ref > 0 for cd in node.component_data):
+        if node.component_data[ct].pin_ref or any(
+            cd.lock_ref > 0 for cd in node.component_data
+        ):
             return False
         if any(
             child.component_data[ct].value is not None
@@ -2707,6 +2719,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             node is self.root_node
             or node.evicted
             or node.write_back_queued
+            or node.component_data[ct].pin_ref
             or any(cd.lock_ref > 0 for cd in node.component_data)
             or (
                 node.write_through_pending_id is not None
@@ -3631,7 +3644,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 cd = n.component_data[ct]
                 if cd.value is not None:
                     toks = self.components_by_type[ct].reclaimable_value_len(n)
-                    if cd.lock_ref > 0:
+                    if cd.lock_ref > 0 or cd.pin_ref:
                         protected += toks
                     else:
                         evictable += toks

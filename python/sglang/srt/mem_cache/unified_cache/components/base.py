@@ -108,6 +108,7 @@ class ComponentData:
     host_lock_ref: int = 0
     session_ref: int = 0
     session_ids: Optional[set[str]] = None
+    pin_ref: int = 0
 
 
 class _AbsentComponentData(ComponentData):
@@ -614,6 +615,8 @@ class TreeComponent(ABC):
         parent_cd.lock_ref = child_cd.lock_ref
         parent_cd.host_lock_ref = child_cd.host_lock_ref
         parent_cd.session_ref = child_cd.session_ref
+        if child_cd.pin_ref:
+            parent_cd.pin_ref = child_cd.pin_ref
         split_len = len(new_parent.key)
         if child_cd.value is not None:
             parent_cd.value = child_cd.value[:split_len].clone()

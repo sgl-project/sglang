@@ -111,6 +111,10 @@ from sglang.srt.mem_cache.unified_cache.components import (
     SWAComponent,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.control_state import control_owner
+from sglang.srt.mem_cache.unified_cache.kv_control_adapter import (
+    UnifiedCacheExecutor,
+)
 from sglang.srt.mem_cache.unified_cache.linker_attachment import LinkerAttachment
 from sglang.srt.mem_cache.unified_cache.session_ref_tracker import (
     UnifiedSessionRefTracker,
@@ -278,6 +282,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if is_cp_sharded_padded():
             self.logical_page_size *= get_cp_strategy().cp_size
         self.disable = params.disable
+        self._kv_control_owner_thread, self._kv_control_unsupported_reason = (
+            control_owner(params)
+        )
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -337,7 +344,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
-        self._tree_core_backend = select_tree_core_backend(params)
+        # Standalone control uses the Python tree's pin tracking.
+        self._tree_core_backend = (
+            "python"
+            if params.kv_control_config is not None
+            else select_tree_core_backend(params)
+        )
         # A disabled tree holds nothing, so it reports no KV events and never
         # evicts; its eviction policy config is not built or validated.
         tree_params = (
@@ -546,6 +558,12 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         self.linker = UnifiedCacheLinkerWrapper(
             self, cache_linker, pp_offload_store=pp_offload_store
+        )
+
+    def create_kv_control_executor(self, *, engine_id: str, engine_epoch: str):
+        """Bind native control to this opted-in cache on the scheduler owner."""
+        return UnifiedCacheExecutor(
+            self, engine_id=engine_id, engine_epoch=engine_epoch
         )
 
     def reset(self) -> None:

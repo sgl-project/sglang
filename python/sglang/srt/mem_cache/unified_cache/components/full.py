@@ -60,6 +60,8 @@ class FullComponent(TreeComponent):
             if cache.enable_session_radix_cache
             else None
         )
+        self._pin_leaves: dict[tuple[str, str], UnifiedTreeNode] = {}
+        self.pinned_tokens = 0
         # Kept across one eviction walk; without session refs no priority changes mid-walk.
         self._host_eviction_heap: Optional[list] = None
 
@@ -68,6 +70,44 @@ class FullComponent(TreeComponent):
             self.session_ref_eviction_strategy = (
                 self.tree_core.eviction_strategy.get_priority
             )
+
+    def reset_session_state(self):
+        super().reset_session_state()
+        self._pin_leaves.clear()
+        self.pinned_tokens = 0
+
+    def pin_leaf(
+        self, handle: tuple[str, str], leaf: Optional[UnifiedTreeNode]
+    ) -> None:
+        if leaf is None or leaf is self.tree_core.root_node:
+            self.unpin_leaf(handle)
+            return
+        if self._pin_leaves.get(handle) is leaf:
+            return
+        self._change_pin_coverage(leaf, 1)
+        self.unpin_leaf(handle)
+        self._pin_leaves[handle] = leaf
+
+    def unpin_leaf(self, handle: tuple[str, str]) -> None:
+        leaf = self._pin_leaves.pop(handle, None)
+        if leaf is not None:
+            self._change_pin_coverage(leaf, -1)
+
+    def _change_pin_coverage(self, node: UnifiedTreeNode, delta: int) -> None:
+        ct = self.component_type
+        while node is not self.tree_core.root_node:
+            cd = node.component_data[ct]
+            was_pinned = cd.pin_ref > 0
+            cd.pin_ref += delta
+            assert cd.pin_ref >= 0
+            if was_pinned != (cd.pin_ref > 0) and cd.value is not None:
+                self.pinned_tokens += delta * len(cd.value)
+                if cd.lock_ref == 0:
+                    change = delta * self.reclaimable_value_len(node)
+                    self.tree_core.component_evictable_size_[ct] -= change
+                    self.tree_core.component_protected_size_[ct] += change
+                self.tree_core._update_evictable_leaf_sets(node)
+            node = node.parent
 
     def _dec_session_coverage(self, session_id: str, leaf: UnifiedTreeNode) -> None:
         node = leaf
@@ -307,7 +347,7 @@ class FullComponent(TreeComponent):
             assert cd.value is not None, (
                 f"FULL invariant broken: evicted ancestor {cur.id} above device-on segment"
             )
-            if cd.lock_ref == 0:
+            if cd.lock_ref == 0 and not cd.pin_ref:
                 key_len = self.reclaimable_value_len(cur)
                 self.tree_core.component_evictable_size_[ct] -= key_len
                 self.tree_core.component_protected_size_[ct] += key_len
@@ -356,7 +396,7 @@ class FullComponent(TreeComponent):
             assert cd.lock_ref > 0, (
                 f"FULL segment release hit lock_ref=0 on node {cur.id}"
             )
-            if cd.lock_ref == 1 and cd.value is not None:
+            if cd.lock_ref == 1 and not cd.pin_ref and cd.value is not None:
                 key_len = self.reclaimable_value_len(cur)
                 self.tree_core.component_evictable_size_[ct] += key_len
                 self.tree_core.component_protected_size_[ct] -= key_len
