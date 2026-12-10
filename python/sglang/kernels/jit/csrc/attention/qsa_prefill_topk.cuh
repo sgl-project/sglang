@@ -361,7 +361,7 @@ SGL_DEVICE void scan(
     }
     device::ptx::bar_sync(1, kThreads);
     if (issuer) {
-      if (n < mine && lane == 0) {
+      if (n < mine && device::warp::elect_one_lane()) {
         tcgen05::fence_after_thread_sync();
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
