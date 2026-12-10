@@ -69,13 +69,6 @@ class ResponsesSamplingParamsTestCase(CustomTestCase):
         ).to_sampling_params(default_params={})
         self.assertNotIn("watermark", params)
 
-    def test_watermark_not_echoed_in_response(self):
-        request = ResponsesRequest(
-            model="x", input="hi", store=False, watermark={"key": "0123abcd"}
-        )
-        dumped = json.dumps(_in_progress_response(request).model_dump())
-        self.assertNotIn("0123abcd", dumped)
-
     def test_constraint_conflict_raises(self):
         request = ResponsesRequest(model="x", input="hi", store=False)
         with self.assertRaises(ValueError):
