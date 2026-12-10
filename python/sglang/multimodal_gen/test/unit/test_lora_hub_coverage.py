@@ -15,7 +15,8 @@ from functools import lru_cache
 
 import pytest
 import torch
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, get_token
+from huggingface_hub.errors import HfHubHTTPError
 
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2KleinPipelineConfig,
@@ -252,8 +253,15 @@ def _lora_layers(base_model: str, lora_repo: str, lora_file: str) -> set[str]:
     ids=[f"{case[1]}/{case[2]}" for case in CASES],
 )
 def test_hub_lora_reaches_its_layers(base_model, lora_repo, lora_file, expected_layers):
-    layers = _lora_layers(base_model, lora_repo, lora_file)
-    unmatched = sorted(layers - _base_layers(base_model))
+    try:
+        layers = _lora_layers(base_model, lora_repo, lora_file)
+        base_layers = _base_layers(base_model)
+    except HfHubHTTPError as e:
+        # Runs without a token (fork PRs) share the anonymous Hub rate limit.
+        if getattr(e.response, "status_code", None) == 429 and get_token() is None:
+            pytest.skip(f"Hub rate limit without an HF token: {e}")
+        raise
+    unmatched = sorted(layers - base_layers)
     assert layers, f"{lora_repo}/{lora_file} maps to no layer of {base_model}"
     assert not unmatched, (
         f"{len(unmatched)}/{len(layers)} LoRA layers of {lora_repo}/{lora_file} "
