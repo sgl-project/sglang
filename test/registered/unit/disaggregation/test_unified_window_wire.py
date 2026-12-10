@@ -215,16 +215,24 @@ class TestStateEntryAgreement(CustomTestCase):
 
     def test_prefill_sends_the_tail_its_decode_keeps(self):
         kv_args = SimpleNamespace(
-            state_types=[StateType.SWA, StateType.SWA, StateType.SWA],
-            state_sub_pools=["window_16", "window_8", None],
+            state_types=[
+                StateType.SWA,
+                StateType.SWA,
+                StateType.SWA,
+                StateType.BLOCK_SCALE_SWA,
+                StateType.MAMBA,
+            ],
+            state_sub_pools=["window_16", "window_8", None, None, None],
         )
         aligned = align_window_tails(
             kv_args,
-            [[1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11, 12]],
-            [[0, 0, 0, 0], [0, 0, 0], [0, 0]],
+            [[1, 2, 3, 4], [5, 6, 7, 8, 9], [10, 11, 12], [20, 21, 22], [30, 31]],
+            [[0, 0, 0, 0], [0, 0, 0], [0, 0], [0, 0], [0]],
         )
-        # A sub-pool window keeps its newest pages; a static pool's entry is unchanged.
-        self.assertEqual(aligned, [[1, 2, 3, 4], [7, 8, 9], [10, 11, 12]])
+        # Window entries (sub-pool and static) keep their newest pages; non-window entries are unchanged.
+        self.assertEqual(
+            aligned, [[1, 2, 3, 4], [7, 8, 9], [11, 12], [21, 22], [30, 31]]
+        )
 
     def test_bootstrap_compares_each_pipeline_stage(self):
         stage_wires = [
