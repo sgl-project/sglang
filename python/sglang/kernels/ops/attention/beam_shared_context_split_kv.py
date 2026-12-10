@@ -13,7 +13,7 @@
 # ==============================================================================
 """Split-KV shared-context attention for wide beam decoding.
 
-Opt-in with SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV=1. Every beam of a group
+Opt-in with SGLANG_BEAM_SHARED_CONTEXT_KERNEL=split_kv. Every beam of a group
 attends to the group's shared prompt and to its own decode tokens. The prompt
 part runs as tensor-core tiles of BLOCK_M beams of one query head, split along
 the prompt (split-KV) so that a few groups still fill the GPU; the last split

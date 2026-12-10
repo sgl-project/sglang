@@ -195,13 +195,17 @@ class TestStorageEventMetadata(CustomTestCase):
     def test_unverified_prefetch_prefix_describes_nothing(self):
         """A partial page, a last hash without its prefix, or a namespaced
         prefix that does not reproduce last_hash cannot be verified."""
+        from array import array
+
         from sglang.srt.mem_cache import storage_key_binding
+        from sglang.srt.mem_cache.radix_cache import RadixKey
 
         def fake_hash(key, prior_hash=None, page_size=None):
             return ["%02x" % token * 32 for token in key.token_ids[::page_size]]
 
         recorder = KVCacheEventRecorder(enabled=True, page_size=2)
-        plain, salted = _Tokens([3, 4]), _Tokens([3, 4], cache_salt="tenant-a")
+        plain = RadixKey(array("q", [3, 4]))
+        salted = RadixKey(array("q", [3, 4]), cache_salt="tenant-a")
         with patch.object(storage_key_binding, "get_storage_hash_str", fake_hash):
             # The prefix [1, 2] hashes to "01" * 32.
             for tail, prefix, last_hash in (
@@ -384,6 +388,37 @@ class TestKvEventMetadataPlumbing(CustomTestCase):
     @unittest.skipUnless(
         sys.platform == "linux", "HiCache native hasher requires Linux"
     )
+    def test_namespaced_prefetch_continues_a_media_prefix(self):
+        from array import array
+
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.multimodal.cache.prefix_identity import (
+            MediaCacheSpan,
+            MediaPrefixIdentity,
+        )
+
+        identity = MediaPrefixIdentity.from_spans(
+            [MediaCacheSpan(1, 2, bytes(range(32)))]
+        )
+        tokens = array("q", range(8))
+        key = RadixKey(tokens, cache_salt="tenant", media_identity=identity)
+        hashes = get_storage_hash_str(key, page_size=2)
+        recorder = KVCacheEventRecorder(enabled=False, page_size=2, dynamo_format=True)
+        kwargs = dict(storage_keys=hashes[2:])
+        pages = recorder.prefetch_storage_metadata(
+            key[4:], tokens[:4], hashes[1], media_identity=identity, **kwargs
+        )
+        self.assertEqual(list(pages), hashes[2:])
+        self.assertEqual(
+            recorder.prefetch_storage_metadata(
+                key[4:], tokens[:4], hashes[1], **kwargs
+            ),
+            {},
+        )
+
+    @unittest.skipUnless(
+        sys.platform == "linux", "HiCache native hasher requires Linux"
+    )
     def test_hit_prefix_identities_are_the_span_identities_cut_short(self):
         """Building only the hit pages gives the same identities."""
         from array import array
@@ -536,7 +571,8 @@ class TestUnifiedRadixCacheEventPlumbing(CustomTestCase):
                 key, prefix, last_hash = call.args
                 self.assertEqual(list(key.token_ids), [5, 6])
                 self.assertEqual((prefix, last_hash), ([1, 2], "0b" * 32))
-                self.assertEqual(call.kwargs, {"storage_keys": ["k0"]})
+                self.assertEqual(call.kwargs["storage_keys"], ["k0"])
+                self.assertEqual(call.kwargs["media_identity"], key.media_identity)
 
     def _prefetch_cache(self, backend):
         from collections import defaultdict
