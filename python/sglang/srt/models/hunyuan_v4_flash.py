@@ -1119,7 +1119,11 @@ class HYV4FlashAttention(HYV4Attention):
                 self.rotary_emb,
                 _build_mrope(
                     rope_dim=layer_config.qk_rope_head_dim,
-                    max_position=config.max_position_embeddings,
+                    max_position=getattr(
+                        self.rotary_emb,
+                        "max_position_embeddings",
+                        config.max_position_embeddings,
+                    ),
                     theta=layer_config.rope_parameters["rope_theta"],
                     section=rope_store.section,
                     interleaved=config.mrope_interleaved,

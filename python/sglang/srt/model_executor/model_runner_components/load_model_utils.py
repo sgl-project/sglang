@@ -58,38 +58,85 @@ _is_npu = is_npu()
 UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
 
 
-def reserve_rope_cache_for_long_sequences(model, model_config):
-    """Pre-expand RoPE cache for long sequences and speculative decoding.
+# Multimodal towers index small spatial/temporal position grids, never the text
+# context, so they must never be expanded to the served text length. Doing so
+# permanently leaks HBM that belongs to the KV pool (observed 144 MiB/GPU on
+# HYV4VisionTransformer and 18-192 MiB/GPU on the other VLM families).
+_NON_TEXT_ROPE_SUBMODULE_NAMES = frozenset(
+    {
+        "visual",
+        "vision_tower",
+        "vision_model",
+        "vision_encoder",
+        "audio_tower",
+        "audio_model",
+        "audio_encoder",
+    }
+)
 
-    Runs inside `ModelRunner`, past publish, so the three config inputs come
-    from the bags: the context length and the two speculative counts are
-    resolution's answers.
+
+def resolve_rope_cache_reserve_length(
+    default_max_position: int, model_config=None
+) -> int:
+    """Resolved RoPE table length: served context + speculative margin, aligned.
+
+    Single source of truth for both the pre-KV-pool expansion below and the
+    model-local bounded tables. Runs inside `ModelRunner`, past publish, so the
+    three config inputs come from the bags: the context length and the two
+    speculative counts are resolution's answers. Falls back to
+    ``default_max_position`` when the runtime context is unpublished (unit
+    tests, standalone module use).
     """
     from sglang.srt.environ import envs
 
-    SAFETY_FACTOR = envs.SGLANG_SPEC_EXPANSION_SAFETY_FACTOR.get()
-    MARGIN = envs.SGLANG_ROPE_CACHE_SAFETY_MARGIN.get()
-    ALIGN = envs.SGLANG_ROPE_CACHE_ALIGN.get()
+    try:
+        safety_factor = envs.SGLANG_SPEC_EXPANSION_SAFETY_FACTOR.get()
+        margin = envs.SGLANG_ROPE_CACHE_SAFETY_MARGIN.get()
+        align = max(1, int(envs.SGLANG_ROPE_CACHE_ALIGN.get()))
 
-    # 1) Estimate base context upper bound
-    base_ctx = (
-        get_model().context_length
-        or getattr(model_config, "context_len", None)
-        or getattr(model_config.hf_text_config, "max_position_embeddings", None)
-        or 2048
-    )
+        # 1) Estimate base context upper bound
+        base_ctx = (
+            get_model().context_length
+            or getattr(model_config, "context_len", None)
+            or getattr(
+                getattr(model_config, "hf_text_config", None),
+                "max_position_embeddings",
+                None,
+            )
+            or default_max_position
+        )
 
-    # 2) Speculative decoding expansion
-    steps = int(get_spec().speculative_num_steps or 0)
-    draft = int(get_spec().speculative_num_draft_tokens or 0)
-    reserve = base_ctx + steps * draft * SAFETY_FACTOR + MARGIN
+        # 2) Speculative decoding expansion
+        steps = int(get_spec().speculative_num_steps or 0)
+        draft = int(get_spec().speculative_num_draft_tokens or 0)
+    except ValueError:
+        return int(default_max_position)
+
+    reserve = max(1, int(base_ctx + steps * draft * safety_factor + margin))
 
     # 3) Align to reduce reallocation frequency
-    reserve = (reserve + ALIGN - 1) // ALIGN * ALIGN
+    return (reserve + align - 1) // align * align
 
-    # Recursively expand all RoPE layers
+
+def reserve_rope_cache_for_long_sequences(model, model_config):
+    """Pre-expand RoPE cache for long sequences and speculative decoding."""
+    default_max_position = (
+        getattr(
+            getattr(model_config, "hf_text_config", None),
+            "max_position_embeddings",
+            None,
+        )
+        or 2048
+    )
+    reserve = resolve_rope_cache_reserve_length(
+        default_max_position, model_config=model_config
+    )
+
+    # Recursively expand all RoPE layers, never the multimodal towers
     def reserve_rope_cache_recursive(module):
-        for child in module.children():
+        for name, child in module.named_children():
+            if name in _NON_TEXT_ROPE_SUBMODULE_NAMES:
+                continue
             if hasattr(child, "_ensure_cos_sin_cache_length") and hasattr(
                 child, "cos_sin_cache"
             ):
