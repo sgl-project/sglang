@@ -509,6 +509,17 @@ class TestEncoderEmbeddingDimensions(CustomTestCase):
                 )
                 self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 3072)
 
+    def test_audio_preserves_the_projection_width_of_a_mapping_config(self):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(
+                audio_config={"d_model": 1280, "out_hidden_size": 3072},
+            ),
+        )
+
+        self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 3072)
+
 
 class TestEncoderPreprocessorKimiGrid(CustomTestCase):
     @staticmethod

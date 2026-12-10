@@ -8,6 +8,7 @@ import pickle
 import time
 import traceback
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any, Awaitable, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -963,7 +964,11 @@ class MMEncoder:
         # Use the projected audio width. d_model describes the tower's internal
         # width, while Omni and MiMo publish their output width in the config.
         for attr in ("output_dim", "out_hidden_size"):
-            audio_output_dim = getattr(audio_cfg, attr, None)
+            audio_output_dim = (
+                audio_cfg.get(attr)
+                if isinstance(audio_cfg, Mapping)
+                else getattr(audio_cfg, attr, None)
+            )
             if audio_output_dim and int(audio_output_dim) > 0:
                 dims[Modality.AUDIO] = int(audio_output_dim)
                 break
