@@ -1688,7 +1688,7 @@ class KVCacheConfigurator:
         resolves_auto = (
             draft_kv_cache_dtype if draft_kv_cache_dtype is not None else kv_cache_dtype
         ) == "auto"
-        _, region_kv_dtype = configure_kv_cache_dtype(
+        region_kv_label, region_kv_dtype = configure_kv_cache_dtype(
             server_args_kv_cache_dtype=kv_cache_dtype,
             quant_config=(
                 _draft_quant_config(aux.draft_model_config) if resolves_auto else None
@@ -1700,6 +1700,15 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
+        if region_kv_label == "mxfp8":
+            # A draft region stores no block scales, and a draft view reads none.
+            return FusedDraftDecision(
+                declined=(
+                    "the draft would store its KV cache as mxfp8, which a fused draft "
+                    "region does not hold; pass --speculative-draft-kv-cache-dtype "
+                    "bf16 or fp8_e4m3"
+                )
+            )
         ctx = self._placement_context()
         decision = place_fused_draft(
             profile=profile,
