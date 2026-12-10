@@ -358,14 +358,15 @@ def _flashmla_v41_splits_kv(
 
 
 class LowRatioCompressorOps(Protocol):
-    """Plugin overrides for fused decode / static-verify low-ratio compression.
+    """A plugin's kernels for fused decode / static-verify low-ratio compression.
 
-    Each method returns a replacement result (or ``True`` when it handled the
-    store) and falls back to SGLang's stock op when it returns ``None`` /
-    ``False``.
+    A caller passes these ops only for batches they serve, deciding alike on every
+    rank. ``project`` replaces the compressor projection. Where the layer keeps a
+    combined index-K cache, ``fused_compress_and_index_k`` replaces the KV and
+    index-K stores; otherwise SGLang stores the plugin's projection.
     """
 
-    def project(self, layer: Any, x: torch.Tensor) -> Optional[torch.Tensor]: ...
+    def project(self, layer: Any, x: torch.Tensor) -> torch.Tensor: ...
 
     def fused_compress_and_index_k(
         self,
@@ -384,18 +385,7 @@ class LowRatioCompressorOps(Protocol):
         kv_score: Optional[torch.Tensor],
         ring_size: int,
         draft_len: int,
-    ) -> bool: ...
-
-    def fused_index_k(
-        self,
-        *,
-        layer: Any,
-        latent: torch.Tensor,
-        freqs_cis: torch.Tensor,
-        pos: torch.Tensor,
-        out_loc: torch.Tensor,
-        index_k_cache: torch.Tensor,
-    ) -> bool: ...
+    ) -> None: ...
 
 
 def _low_ratio_source_projections(
@@ -4050,7 +4040,7 @@ class DeepseekV4AttnBackend(
         )
         if plugin_ops is not None and index_k_cache is not None:
             assert out_loc is not None
-            if plugin_ops.fused_compress_and_index_k(
+            plugin_ops.fused_compress_and_index_k(
                 layer=layer,
                 projected=proj,
                 freqs_cis=freqs_cis,
@@ -4065,8 +4055,8 @@ class DeepseekV4AttnBackend(
                 kv_score=state.kv_score_buffer.kv_score if state is not None else None,
                 ring_size=state.ring_size if state is not None else 1,
                 draft_len=draft_len,
-            ):
-                return
+            )
+            return
 
         if layer.compress_ratio == 1:
             # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.
@@ -4126,15 +4116,6 @@ class DeepseekV4AttnBackend(
                 return store_index_k_split(
                     pool, layer, indexer, latent, freqs_cis, pos, out_loc, layer_id
                 )
-            if plugin_ops is not None and plugin_ops.fused_index_k(
-                layer=layer,
-                latent=latent,
-                freqs_cis=freqs_cis,
-                pos=pos,
-                out_loc=out_loc,
-                index_k_cache=index_k_cache,
-            ):
-                return
             index_k_norm_rope_pack_store(
                 indexer.forward_wk(latent),
                 indexer.k_norm.weight.data,
