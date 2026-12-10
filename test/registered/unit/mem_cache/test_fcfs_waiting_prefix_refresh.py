@@ -5,7 +5,7 @@ from array import array
 import torch
 
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,

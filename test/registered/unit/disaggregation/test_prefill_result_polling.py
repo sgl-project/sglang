@@ -33,6 +33,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -44,7 +45,6 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
 from sglang.srt.managers.scheduler_pp_mixin import (
     _PP_PD_EARLY_SEND_STATE_TYPES,
     SchedulerPPMixin,

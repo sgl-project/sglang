@@ -1,5 +1,6 @@
 """The interface every ranker implements, the prefix matching it asks
-`SchedulePlanner` to run before ranking, and helpers both share."""
+`SchedulePlanner` to run before ranking, and ``prefill_work``, which the
+work-ranking rankers and the planner's chunk limit share."""
 
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ class NoMatch:
 
 
 @dataclass(frozen=True)
-class FullMatch:
+class QueueMatch:
     """Match every waiting request, then deduplicate shared uncached prefixes:
     of the requests sharing one, the first by ``leader_key`` (or by queue order)
     runs and the rest are temporarily deprioritized."""
@@ -35,10 +36,7 @@ class HeadWindowMatch:
     leader_key: Callable[[Req], float]
 
 
-MatchPlan = Union[NoMatch, FullMatch, HeadWindowMatch]
-
-# Arbitrary; bounds per-round prefix work on the waiting queue.
-WAITING_QUEUE_PREFIX_MATCH_MAX = 128
+MatchPlan = Union[NoMatch, QueueMatch, HeadWindowMatch]
 
 
 def prefill_work(tree_cache: BasePrefixCache, r: Req) -> int:
@@ -60,8 +58,8 @@ class BaseRanker:
     """
 
     match_plan: MatchPlan = NoMatch()
-    # Above WAITING_QUEUE_PREFIX_MATCH_MAX waiting requests, rank as plain FCFS
-    # without matching.
+    # On a long waiting queue (`SchedulePlanner` sets the length), rank as plain
+    # FCFS without matching.
     falls_back_to_fcfs: bool = False
     # Admission order follows uncached prefill work (``prefill_rank``):
     # `SchedulePlanner` polls storage prefetches before ranking and caps the

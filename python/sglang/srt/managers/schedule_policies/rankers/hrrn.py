@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional, Set
 
-from sglang.srt.managers.schedule_policies.base import BaseRanker, FullMatch
+from sglang.srt.managers.schedule_policies.rankers.base import BaseRanker, QueueMatch
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 
 class HrrnRanker(BaseRanker):
-    match_plan = FullMatch()
+    match_plan = QueueMatch()
     falls_back_to_fcfs = True
 
     @staticmethod
@@ -28,20 +28,13 @@ class HrrnRanker(BaseRanker):
         processed_tokens: int = 0,
         running_reqs: Optional[List[Req]] = None,
     ) -> None:
-        """Highest Response Ratio Next, with token-based aging.
+        """Token-based aging: ratio = 1 + (processed_tokens - arrival_processed_tokens)
+        / uncached, which equals classic HRRN's 1 + wait_sec / est_prefill_time
+        when throughput is constant.
 
-        Equivalence with classic HRRN when throughput is constant:
-            ratio = 1 + wait_sec / est_prefill_time
-                  = 1 + (processed_tokens - arrival_processed_tokens) / uncached
-
-        Caller (Scheduler) contract:
-          - Maintain a monotonically increasing counter of prefill tokens processed so far
-            (accumulate batch.extend_num_tokens per forward). Pass it in as `processed_tokens`.
-          - Snapshot `req.arrival_processed_tokens = counter` when the req enters waiting_queue
-            (move_bootstrapped for disagg prefill, _add_request_to_queue for unified).
-
-        Call sites that omit `processed_tokens` (dllm, disagg decode)
-        degrade to rid-lexicographic order; those queues carry no prefill work.
+        ``processed_tokens`` is the scheduler's running count of prefilled tokens,
+        snapshotted into ``arrival_processed_tokens`` when a request enters the
+        waiting queue. A queue without prefill work omits it and gets rid order.
         """
 
         def _key(r: Req):

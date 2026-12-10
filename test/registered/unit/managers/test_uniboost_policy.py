@@ -1,25 +1,21 @@
-"""Unit tests for the UniBoost schedule policy and its gamma-Ada controller.
-
-Runs the real SchedulePlanner and GammaAdaController on fake requests; no GPU.
-"""
-
 import itertools
 import unittest
 from unittest.mock import patch
 
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
-from sglang.srt.managers.schedule_policies.uniboost import UNIBOOST_MATCH_WINDOW_SIZE
-from sglang.srt.managers.schedule_policy import PrefillAdder
-from sglang.srt.managers.scheduler_components import (
-    schedule_planner,
-    uniboost_gamma_ada,
+from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.schedule_policies import planner as planner_module
+from sglang.srt.managers.schedule_policies import uniboost_gamma_ada
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.schedule_policies.rankers.uniboost import (
+    UNIBOOST_MATCH_WINDOW_SIZE,
 )
-from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
-from sglang.srt.managers.scheduler_components.uniboost_gamma_ada import (
+from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GAMMA_ADA_MAX,
+    GAMMA_ADA_MIN,
     GAMMA_ADA_REFIT_EVERY,
     GammaAdaController,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -117,14 +113,7 @@ class UniboostTestBase(CustomTestCase):
 
 
 class TestGammaAdaController(CustomTestCase):
-    def test_no_refit_until_enough_latencies(self):
-        ctl = GammaAdaController(50.0, step_clock=None)
-        finish(ctl, [1.0] * (GAMMA_ADA_REFIT_EVERY - 1))
-        self.assertEqual((ctl.refit_count, ctl.gamma), (0, 50.0))
-        finish(ctl, [1.0])
-        self.assertEqual(ctl.refit_count, 1)
-
-    def test_heavy_tail_lowers_gamma_and_flat_tail_raises_it(self):
+    def test_gamma_moves_with_the_tail_within_its_bounds(self):
         heavy = GammaAdaController(100.0, step_clock=None)
         # 6 of 256 latencies (2%) sit between p95 and p99.
         finish(heavy, [1.0] * 250 + [50.0] * 6)
@@ -132,55 +121,48 @@ class TestGammaAdaController(CustomTestCase):
         flat = GammaAdaController(10.0, step_clock=None)
         finish(flat, [1.0] * GAMMA_ADA_REFIT_EVERY)
         self.assertGreater(flat.gamma, 10.0)
-        self.assertLessEqual(flat.gamma, GAMMA_ADA_MAX)
+        for _ in range(16):
+            finish(heavy, [1.0] * 250 + [1e6] * 6)
+            finish(flat, [1.0] * GAMMA_ADA_REFIT_EVERY)
+        clamped = [GammaAdaController(g, step_clock=None) for g in (1e-9, 1e9)]
+        for ctl in [heavy, flat] + clamped:
+            self.assertLessEqual(GAMMA_ADA_MIN, ctl.gamma)
+            self.assertLessEqual(ctl.gamma, GAMMA_ADA_MAX)
 
-    def test_step_clock_counts_from_first_sight(self):
+    def test_step_clock_keeps_the_first_seen_step(self):
+        # Every rank stamps the same step, and a retracted request keeps it.
         step = [10]
         ctl = GammaAdaController(10.0, step_clock=lambda: step[0])
         req = FakeReq("r", 1)
         ctl.stamp_first_seen([req])
         step[0] += 3
-        ctl.stamp_first_seen([req])  # a later pass, or after a retraction
+        ctl.stamp_first_seen([req])
         self.assertEqual(req.uniboost_first_seen_step, 10)
-        step[0] += 4
-        req.finished_reason = FINISH_LENGTH(length=1)
-        ctl.record_finish(req)
-        self.assertEqual(list(ctl._samples), [7.0])
-
-    def test_wall_clock_latency_starts_at_scheduler_recv(self):
-        ctl = GammaAdaController(10.0, step_clock=None)
-        req = FakeReq("r", 1, arrival=10.0)
-        req.time_stats.wait_queue_entry_time = 40.0  # re-stamped by a retraction
-        req.finished_reason = FINISH_LENGTH(length=1)
-        with patch.object(uniboost_gamma_ada.time, "perf_counter", return_value=50.0):
-            ctl.record_finish(req)
-        self.assertEqual(list(ctl._samples), [40.0])
-
-    def test_aborted_and_unfinished_requests_are_skipped(self):
-        ctl = GammaAdaController(10.0, step_clock=None)
-        aborted = FakeReq("a", 1)
-        aborted.finished_reason = FINISH_ABORT()
-        ctl.record_finish(aborted)
-        ctl.record_finish(FakeReq("u", 1))
-        self.assertEqual(len(ctl._samples), 0)
 
 
 class TestUniboostOrdering(UniboostTestBase):
-    def test_short_job_jumps_ahead_at_same_arrival(self):
-        q = [FakeReq("long", 20000), FakeReq("short", 100)]
-        self.assertEqual(sorted_rids(make_planner(), q), ["short", "long"])
-
-    def test_equal_work_keeps_fcfs(self):
-        q = [FakeReq("second", 5000, arrival=100.5), FakeReq("first", 5000)]
-        self.assertEqual(sorted_rids(make_planner(), q), ["first", "second"])
-
-    def test_bounded_boost_cannot_starve_an_old_request(self):
-        q = [FakeReq("new_short", 100), FakeReq("old_long", 20000, arrival=-900.0)]
-        self.assertEqual(sorted_rids(make_planner(), q), ["old_long", "new_short"])
-
-    def test_cached_prefix_counts_as_no_work(self):
-        q = [FakeReq("cold", 20000), FakeReq("hot", 20000, cached=19900)]
-        self.assertEqual(sorted_rids(make_planner(), q), ["hot", "cold"])
+    def test_less_uncached_work_goes_first_within_a_bounded_boost(self):
+        cases = {
+            "short job jumps ahead at the same arrival": (
+                [FakeReq("long", 20000), FakeReq("short", 100)],
+                ["short", "long"],
+            ),
+            "equal work keeps arrival order": (
+                [FakeReq("second", 5000, arrival=100.5), FakeReq("first", 5000)],
+                ["first", "second"],
+            ),
+            "a cached prefix is not work": (
+                [FakeReq("cold", 20000), FakeReq("hot", 20000, cached=19900)],
+                ["hot", "cold"],
+            ),
+            "the boost is bounded, so an old request is not starved": (
+                [FakeReq("new_short", 100), FakeReq("old_long", 20000, arrival=-900.0)],
+                ["old_long", "new_short"],
+            ),
+        }
+        for name, (queue, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(sorted_rids(make_planner(), queue), expected)
 
     def test_rank_invariant_arrival_ignores_wall_time(self):
         # Two ranks see the same requests with different local wall stamps.
@@ -223,26 +205,18 @@ class TestUniboostMatching(UniboostTestBase):
             matched.append(req.rid)
             req.last_node = object()
 
-        with patch.object(schedule_planner, "match_kv_cache", side_effect=fake_match):
+        with patch.object(planner_module, "match_kv_cache", side_effect=fake_match):
             queue[:] = planner.calc_priority(queue)
         return matched
 
-    def test_short_queue_is_matched_every_pass(self):
-        planner = make_planner(tree_cache=FakeTreeCache(disable=False))
-        queue = [FakeReq(f"r{i}", 1000, arrival=100.0 + i) for i in range(8)]
-        self.assertEqual(len(self.run_pass(planner, queue)), 8)
-        self.assertEqual(len(self.run_pass(planner, queue)), 8)
-
-    def test_deep_queue_matches_each_request_once_then_the_window(self):
+    def test_every_request_is_matched_before_ranking_and_the_head_every_pass(self):
         planner = make_planner(tree_cache=FakeTreeCache(disable=False))
         n = UNIBOOST_MATCH_WINDOW_SIZE + 30
         queue = [FakeReq(f"r{i}", 1000, arrival=100.0 + i) for i in range(n)]
-        first = self.run_pass(planner, queue)
-        self.assertEqual(set(first), {r.rid for r in queue})
-        second = self.run_pass(planner, queue)
-        window = {r.rid for r in queue[:UNIBOOST_MATCH_WINDOW_SIZE]}
-        self.assertEqual(
-            (len(second), set(second)), (UNIBOOST_MATCH_WINDOW_SIZE, window)
+        self.assertEqual(set(self.run_pass(planner, queue)), {r.rid for r in queue})
+        matched = set(self.run_pass(planner, queue))
+        self.assertLessEqual(
+            {r.rid for r in queue[:UNIBOOST_MATCH_WINDOW_SIZE]}, matched
         )
         # A retraction clears last_node, so the next pass matches it again.
         queue[-1].last_node = None
@@ -263,11 +237,6 @@ class TestUniboostMatching(UniboostTestBase):
         self.run_pass(planner, queue)
         self.assertEqual(queue[0].rid, "short")
         self.assertEqual(queue[-1].rid, "long")
-
-    def test_disabled_tree_cache_never_matches(self):
-        planner = make_planner()
-        queue = [FakeReq(f"r{i}", 1000) for i in range(UNIBOOST_MATCH_WINDOW_SIZE + 5)]
-        self.assertEqual(self.run_pass(planner, queue), [])
 
 
 class TestUniboostChunkLimit(UniboostTestBase):

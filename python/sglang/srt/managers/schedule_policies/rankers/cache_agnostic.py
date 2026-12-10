@@ -7,7 +7,7 @@ import random
 from collections import Counter
 from typing import TYPE_CHECKING, List, Optional, Set
 
-from sglang.srt.managers.schedule_policies.base import BaseRanker
+from sglang.srt.managers.schedule_policies.rankers.base import BaseRanker
 from sglang.srt.utils import get_bool_env_var
 
 if TYPE_CHECKING:
@@ -68,8 +68,6 @@ class LofRanker(BaseRanker):
 
 
 class RandomRanker(BaseRanker):
-    """Random order."""
-
     def sort(
         self,
         waiting_queue: List[Req],

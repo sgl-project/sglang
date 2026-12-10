@@ -5,18 +5,18 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-import sglang.srt.managers.schedule_policy as schedule_policy
+import sglang.srt.managers.scheduler_components.prefill_admission as schedule_policy
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
-from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
@@ -922,7 +922,7 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(result3, AddReqResult.OTHER)
 
     @patch(
-        "sglang.srt.managers.schedule_policy.page_interleave_shard_size",
+        "sglang.srt.managers.scheduler_components.prefill_admission.page_interleave_shard_size",
         return_value=4,
     )
     def test_ignore_eos_reserves_all_shard_class_pages(self, _shard_size):

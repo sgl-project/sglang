@@ -6,9 +6,9 @@ import logging
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Set
 
-from sglang.srt.managers.schedule_policies.base import (
+from sglang.srt.managers.schedule_policies.rankers.base import (
     BaseRanker,
-    FullMatch,
+    QueueMatch,
     prefill_work,
 )
 
@@ -28,7 +28,7 @@ class ShortestPrefillFirstRanker(BaseRanker):
         self._sort_calls = 0
         # The first of a shared-prefix group runs: make it the shortest, or a
         # short request waits behind a long one that SPF defers.
-        self.match_plan = FullMatch(leader_key=partial(prefill_work, tree_cache))
+        self.match_plan = QueueMatch(leader_key=partial(prefill_work, tree_cache))
 
     def prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
         # Aging lowers the rank by the prefill work done while the request

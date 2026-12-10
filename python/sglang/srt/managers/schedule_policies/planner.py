@@ -9,32 +9,31 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
-from sglang.srt.managers.schedule_policies.base import (
-    WAITING_QUEUE_PREFIX_MATCH_MAX,
+from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
+from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
+from sglang.srt.managers.schedule_policies.rankers.base import (
     BaseRanker,
-    FullMatch,
     NoMatch,
+    QueueMatch,
     prefill_work,
 )
-from sglang.srt.managers.schedule_policies.cache_agnostic import (
+from sglang.srt.managers.schedule_policies.rankers.cache_agnostic import (
     FcfsRanker,
     LofRanker,
     RandomRanker,
     RoutingKeyRanker,
 )
-from sglang.srt.managers.schedule_policies.dfs_weight import DfsWeightRanker
-from sglang.srt.managers.schedule_policies.hrrn import HrrnRanker
-from sglang.srt.managers.schedule_policies.lpm import LpmRanker
-from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
-from sglang.srt.managers.schedule_policies.shortest_prefill import (
+from sglang.srt.managers.schedule_policies.rankers.dfs_weight import DfsWeightRanker
+from sglang.srt.managers.schedule_policies.rankers.hrrn import HrrnRanker
+from sglang.srt.managers.schedule_policies.rankers.lpm import LpmRanker
+from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
     ShortestPrefillFirstRanker,
 )
-from sglang.srt.managers.schedule_policies.uniboost import UniBoostRanker
-from sglang.srt.managers.schedule_policy import PrefillAdder
-from sglang.srt.managers.scheduler_components.bounded_lpm import BoundedLpmAdmission
-from sglang.srt.managers.scheduler_components.uniboost_gamma_ada import (
+from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanker
+from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InsertParams,
@@ -51,20 +50,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Threshold for in-batch prefix cache.
-# If a request has a matched prefix length (against existing cache) less than this value,
-# the scheduler runs the in-batch prefix caching check for this request.
-# If we set it to -1, it means we disable in-batch prefix caching.
+# Requests with at most this many cached tokens are checked for prefixes shared
+# within the waiting queue; -1 disables the check.
 IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD = int(
     os.environ.get("IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD", "32")
 )
 
-# Threshold for in-batch prefix cache.
-# If a request has a matched prefix length (within the waiting queue) larger than this value,
-# the scheduler deprioritizes this request
+# A checked request sharing at least this many tokens with one ahead of it in
+# the waiting queue is deprioritized.
 IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD = int(
     os.environ.get("IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD", "32")
 )
+
+# Arbitrary; bounds per-round prefix work on the waiting queue.
+WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
@@ -165,7 +164,7 @@ class SchedulePlanner:
         # A ranker that matches every waiting request falls back to FCFS without
         # a prefix cache. UniBoost matches only a head window and still works
         # without one: every prompt token counts as uncached work.
-        if isinstance(self.ranker.match_plan, FullMatch) and tree_cache.disable:
+        if isinstance(self.ranker.match_plan, QueueMatch) and tree_cache.disable:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
         self._lpm_with_priority = (
@@ -181,20 +180,19 @@ class SchedulePlanner:
             bounded_lpm_enabled = False
         self._bounded: Optional[BoundedLpmAdmission] = (
             BoundedLpmAdmission(
-                tree_cache, enable_hierarchical_cache, self._rank_bounded_batch
+                tree_cache,
+                enable_hierarchical_cache,
+                self._rank_bounded_batch,
+                WAITING_QUEUE_PREFIX_MATCH_MAX,
             )
             if policy_enum == SchedulePolicy.LPM and bounded_lpm_enabled
             else None
         )
-        # Ranks long queues for a ranker that falls_back_to_fcfs.
         self._fcfs_fallback = FcfsRanker()
-        # Orders the whole queue before lpm with priority matches its head.
         self._priority_fcfs = FcfsRanker(priority_sign)
         self._waiting_prefix_refresh_calls = 0
 
-        # A simulated tree that finds prefixes shared by waiting requests, for
-        # in-batch prefix caching.
-        self.waiting_queue_radix_tree = RadixCache.create_simulated()
+        self._in_batch_prefix_tree = RadixCache.create_simulated()
 
     def calc_priority(
         self,
@@ -239,7 +237,7 @@ class SchedulePlanner:
                 processed_tokens=processed_tokens,
                 running_reqs=running_reqs,
             )
-        elif isinstance(plan, FullMatch):
+        elif isinstance(plan, QueueMatch):
             temporary_deprioritized = self._compute_prefix_matches(
                 waiting_queue, plan.leader_key
             )
@@ -254,8 +252,8 @@ class SchedulePlanner:
                 waiting_queue, ranker, processed_tokens, running_reqs
             )
 
-        # A full match already touched every request while matching.
-        if not isinstance(plan, FullMatch):
+        # A queue match already touched every request while matching.
+        if not isinstance(plan, QueueMatch):
             self._touch_waiting_prefixes(waiting_queue, bootstrap_queue)
         return waiting_queue
 
@@ -362,7 +360,6 @@ class SchedulePlanner:
             self.ranker.falls_back_to_fcfs
             and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
         ):
-            # Turn off the expensive prefix matching and sorting when the #queue is large.
             return self._fcfs_fallback
         return self.ranker
 
@@ -387,7 +384,7 @@ class SchedulePlanner:
         leader_key: Optional[Callable[[Req], float]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
-        self.waiting_queue_radix_tree.reset()
+        self._in_batch_prefix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
@@ -409,18 +406,18 @@ class SchedulePlanner:
 
         for r, key_ids, threshold in candidates:
             key = RadixKey.from_req(r, key_ids)
-            match_result = self.waiting_queue_radix_tree.match_prefix(
+            match_result = self._in_batch_prefix_tree.match_prefix(
                 MatchPrefixParams(key=key)
             )
             if envs.SGLANG_RADIX_FORCE_MISS.get():
                 match_result = zero_match_result(
-                    self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
+                    self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
                 )
             if match_result.device_prefix_len >= threshold:
                 temporary_deprioritized.add(r.rid)
             else:
                 # Insert with a dummy value; only the keys are matched.
-                self.waiting_queue_radix_tree.insert(
+                self._in_batch_prefix_tree.insert(
                     InsertParams(
                         key=key,
                         value=torch.empty(len(key_ids), dtype=torch.bool),

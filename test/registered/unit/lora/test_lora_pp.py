@@ -28,18 +28,18 @@ from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import EMPTY_SLOT, LoRAMemoryPool
 from sglang.srt.lora.utils import LoRAType
-from sglang.srt.managers.schedule_policy import AddReqResult
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
+from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
     ListKind,
     move,
 )
-from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.scheduler_test_utils import FakeReq
 

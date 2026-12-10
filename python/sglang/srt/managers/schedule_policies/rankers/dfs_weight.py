@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional, Set
 
-from sglang.srt.managers.schedule_policies.base import BaseRanker, FullMatch
+from sglang.srt.managers.schedule_policies.rankers.base import BaseRanker, QueueMatch
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
 
 class DfsWeightRanker(BaseRanker):
-    match_plan = FullMatch()
+    match_plan = QueueMatch()
 
     def __init__(self, tree_cache: BasePrefixCache):
         self.tree_cache = tree_cache

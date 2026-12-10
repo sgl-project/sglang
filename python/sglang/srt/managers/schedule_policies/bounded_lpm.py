@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, List, Optional
 
-from sglang.srt.managers.schedule_policies.base import WAITING_QUEUE_PREFIX_MATCH_MAX
-from sglang.srt.managers.scheduler_components.lpm_opportunity import (
+from sglang.srt.managers.schedule_policies.lpm_opportunity import (
     RECHECK_PASSES,
     competition_opportunity,
 )
@@ -29,11 +28,14 @@ class BoundedLpmAdmission:
         tree_cache: BasePrefixCache,
         enable_hierarchical_cache: bool,
         rank: Callable[[List[Req]], None],
+        long_queue_len: int,
     ):
-        """``rank`` sorts a batch in place into the order it admits in."""
+        """``rank`` sorts a batch in place into the order it admits in; bounded
+        LPM engages only on a queue longer than ``long_queue_len``."""
         self.tree_cache = tree_cache
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self._rank = rank
+        self._long_queue_len = long_queue_len
         self._gate_calls = 0
         self._gate_competition: Optional[dict] = None
         self.active = False
@@ -46,7 +48,7 @@ class BoundedLpmAdmission:
         """Prune departed members and pick the next batch; returns whether
         bounded LPM engaged or released."""
         was_active = self.active
-        if not was_active and len(waiting_queue) <= WAITING_QUEUE_PREFIX_MATCH_MAX:
+        if not was_active and len(waiting_queue) <= self._long_queue_len:
             return False
         if was_active:
             live = {id(req) for req in waiting_queue}
@@ -59,24 +61,23 @@ class BoundedLpmAdmission:
             if not self.members:
                 self.members = (
                     waiting_queue[:BOUNDED_LPM_WINDOW_SIZE]
-                    if len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+                    if len(waiting_queue) > self._long_queue_len
                     and self._should_start_batch(waiting_queue)
                     else []
                 )
-        # Finish committed batches even after the queue shrinks to
-        # WAITING_QUEUE_PREFIX_MATCH_MAX or fewer.
+        # Finish committed batches even after the queue shrinks back.
         self.active = bool(self.members)
         return self.active != was_active
 
     def _should_start_batch(self, waiting_queue: List[Req]) -> bool:
-        # Ranks sharing a queue execute the same eligible scheduling passes.
-        # Wall-clock deadlines can disagree across TP ranks and split admission.
+        # Counted in scheduling passes, which agree across TP ranks; a wall-clock
+        # retry deadline could disagree and split admission.
         self._gate_calls += 1
         if (self._gate_calls - 1) % RECHECK_PASSES:
             return False
         self._gate_competition = None
         cache = self.tree_cache
-        # Fail closed for cache modes not represented in the observation study.
+        # Fail closed for cache types the gate was not measured on.
         if type(cache) not in (RadixCache, UnifiedRadixCache):
             return False
         if (
@@ -99,13 +100,10 @@ class BoundedLpmAdmission:
         return self._gate_competition["allowed"]
 
     def outside_members(self, waiting_queue: Iterable[Req]) -> List[Req]:
-        """The waiting requests outside the current batch."""
         members = {id(req) for req in self.members}
         return [r for r in waiting_queue if id(r) not in members]
 
     def order(self, tail: List[Req]) -> List[Req]:
-        """Rank the current batch, then return it, the fallback batch, and the
-        rest of ``tail``."""
         self._rank(self.members)
         next_ids = {id(r) for r in self._next_members}
         return (
@@ -115,7 +113,6 @@ class BoundedLpmAdmission:
         )
 
     def reset_skipped(self) -> None:
-        """Start a pass with no current member skipped."""
         self._skipped.clear()
 
     def candidates(self, waiting: Iterable[Req]) -> Iterator[Req]:

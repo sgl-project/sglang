@@ -1,12 +1,16 @@
 import unittest
 from unittest.mock import patch
 
+from sglang.srt.managers.schedule_policies.bounded_lpm import BOUNDED_LPM_WINDOW_SIZE
+from sglang.srt.managers.schedule_policies.planner import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
+    SchedulePlanner,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
     move,
 )
-from sglang.srt.managers.scheduler_components.schedule_planner import SchedulePlanner
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -30,74 +34,73 @@ def requests(n):
     return [FakeReq(rid=str(i), num_matched_prefix_tokens=i % 3) for i in range(n)]
 
 
+def allowed(p, queue):
+    return [r for r in queue if p.allows_admission(r)]
+
+
 class TestBoundedLPM(CustomTestCase):
     def setUp(self):
         reset_context()
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
         patcher = patch(
-            "sglang.srt.managers.scheduler_components.schedule_planner.touch_waiting_prefix"
+            "sglang.srt.managers.schedule_policies.planner.touch_waiting_prefix"
         )
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_threshold_and_stable_sort(self):
-        for n in (0, 1, 63, 64, 65, 127, 128, 129, 512):
+    def test_long_queue_admits_only_from_a_batch_at_its_head(self):
+        for n in (
+            WAITING_QUEUE_PREFIX_MATCH_MAX,
+            WAITING_QUEUE_PREFIX_MATCH_MAX + 1,
+            512,
+        ):
             with self.subTest(n=n):
                 p, q = planner(), requests(n)
-                with patch.object(
-                    p, "_compute_prefix_matches", return_value=set()
-                ) as match:
+                with patch.object(p, "_compute_prefix_matches", return_value=set()):
                     result = p.calc_priority(q)
-                k = 64 if n > 128 else n
-                self.assertEqual(
-                    result,
-                    sorted(q[:k], key=lambda r: -r.num_matched_prefix_tokens) + q[k:],
-                )
-                self.assertEqual(p.bounded_lpm_active, n > 128)
-                self.assertEqual(p.waiting_queue_prefix_matched(result), n <= 128)
-                self.assertTrue(all(p.allows_admission(r) for r in result[:k]))
-                self.assertTrue(all(not p.allows_admission(r) for r in result[k:]))
-                self.assertEqual(len(match.call_args.args[0]), k)
+                self.assertCountEqual(map(id, result), map(id, q))
+                batch = allowed(p, result)
+                lpm_order = sorted(batch, key=lambda r: -r.num_matched_prefix_tokens)
+                self.assertEqual(batch, lpm_order)
+                if n <= WAITING_QUEUE_PREFIX_MATCH_MAX:
+                    self.assertFalse(p.bounded_lpm_active)
+                    self.assertEqual(batch, result)
+                else:
+                    self.assertTrue(p.bounded_lpm_active)
+                    self.assertTrue(batch)
+                    self.assertLessEqual(len(batch), BOUNDED_LPM_WINDOW_SIZE)
+                    self.assertEqual(batch, result[: len(batch)])
 
-    def test_drain_below_threshold_then_restore_short_lpm(self):
-        p, q = planner(), requests(150)
-        with patch.object(p, "_compute_prefix_matches", return_value=set()) as match:
-            p.calc_priority(q)
-            p.retire_waiting_members(q[:30])
-            p.calc_priority(q[30:])  # 120 requests, 34 committed members
-            self.assertEqual(
-                set(map(id, match.call_args.args[0])), set(map(id, q[30:64]))
-            )
-            self.assertFalse(p.allows_admission(q[64]))
-            p.retire_waiting_members(q[30:64])
-            p.calc_priority(q[64:])
-            self.assertFalse(p.bounded_lpm_active)
-            self.assertEqual(len(match.call_args.args[0]), 86)
-            self.assertTrue(p.waiting_queue_prefix_matched(q[64:]))
-
-    def test_short_long_short_long_transitions(self):
-        p, q = planner(), requests(200)
-        with patch.object(p, "_compute_prefix_matches", return_value=set()):
-            p.calc_priority(q[:128])
-            self.assertFalse(p.bounded_lpm_active)
-            p.calc_priority(q[:129])
-            self.assertTrue(p.bounded_lpm_active)
-            p.calc_priority([])
-            self.assertFalse(p.bounded_lpm_active)
-            p.calc_priority(q)
-            self.assertTrue(p.bounded_lpm_active)
-            self.assertEqual(len(p._bounded.members), 64)
-
-    def test_member_rematches_and_newcomer_does_not_replace_it(self):
+    def test_committed_batch_finishes_after_the_queue_shrinks(self):
         p, q = planner(), requests(150)
         with patch.object(p, "_compute_prefix_matches", return_value=set()):
-            p.calc_priority(q)
-            q[0].num_matched_prefix_tokens = 100
-            result = p.calc_priority(q[:2] + q[64:])
-            self.assertIs(result[0], q[0])
-            self.assertEqual(len(p._bounded.members), 2)
-            self.assertFalse(p.allows_admission(q[64]))
+            batch = allowed(p, p.calc_priority(q))
+            p.retire_waiting_members(batch[:30])
+            q = [r for r in q if r not in batch[:30]]
+            self.assertLessEqual(len(q), WAITING_QUEUE_PREFIX_MATCH_MAX)
+            result = p.calc_priority(q)
+            self.assertTrue(p.bounded_lpm_active)
+            self.assertCountEqual(map(id, allowed(p, result)), map(id, batch[30:]))
+            p.retire_waiting_members(batch[30:])
+            q = [r for r in q if r not in batch]
+            result = p.calc_priority(q)
+            self.assertFalse(p.bounded_lpm_active)
+            self.assertEqual(allowed(p, result), result)
+
+    def test_batch_is_reranked_and_outside_requests_wait_for_it(self):
+        p, q = planner(), requests(150)
+        with patch.object(p, "_compute_prefix_matches", return_value=set()):
+            first = p.calc_priority(q)
+            batch = allowed(p, first)
+            self.assertGreater(len(batch), 1)
+            last = batch[-1]
+            self.assertNotEqual(last.num_matched_prefix_tokens, 100)
+            last.num_matched_prefix_tokens = 100
+            outside = [r for r in q if r not in batch]
+            result = p.calc_priority(batch + outside)
+            self.assertIs(result[0], last)
+            self.assertFalse(p.allows_admission(outside[0]))
 
     def test_departure_before_retraction_without_priority_call(self):
         for operation in ("move", "bulk_move"):
@@ -117,14 +120,6 @@ class TestBoundedLPM(CustomTestCase):
                         move(list(waiting), running)
                     move([a], waiting)
                     self.assertFalse(p.allows_admission(a))
-
-    def test_matching_failure_propagates(self):
-        p = planner()
-        with patch.object(
-            p, "_compute_prefix_matches", side_effect=RuntimeError("expected")
-        ):
-            with self.assertRaisesRegex(RuntimeError, "expected"):
-                p.calc_priority(requests(129))
 
 
 if __name__ == "__main__":

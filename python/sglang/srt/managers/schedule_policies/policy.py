@@ -1,11 +1,8 @@
-"""The --schedule-policy choices."""
-
 from enum import Enum
 
 
 class SchedulePolicy(Enum):
-    """A scheduling policy. Its ranker's match plan says whether it ranks with
-    prefix matches."""
+    """Whether a policy ranks with prefix matches is its ranker's ``match_plan``."""
 
     LPM = "lpm"  # longest prefix match
     DFS_WEIGHT = "dfs-weight"  # depth-first search weighting

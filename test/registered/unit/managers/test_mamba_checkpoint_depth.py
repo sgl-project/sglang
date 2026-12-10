@@ -25,11 +25,11 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     _MambaRadixCacheV2TrackEntry,
 )
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
     mamba_prefill_chunk_grid,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import (
@@ -259,11 +259,11 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         runtime limits (here a shortest-prefill reservation) must not cut a
         continuing request below the checkpoint grid, nor starve it there."""
         from sglang.srt.managers.schedule_batch import prefill_checkpoint_boundary
-        from sglang.srt.managers.schedule_policies.shortest_prefill import (
-            ShortestPrefillFirstRanker,
-        )
-        from sglang.srt.managers.scheduler_components.schedule_planner import (
+        from sglang.srt.managers.schedule_policies.planner import (
             SchedulePlanner,
+        )
+        from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+            ShortestPrefillFirstRanker,
         )
 
         # The chunk reservation reads the encoder replay flag.

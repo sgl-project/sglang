@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, List, Optional, Set
 
-from sglang.srt.managers.schedule_policies.base import BaseRanker, FullMatch
+from sglang.srt.managers.schedule_policies.rankers.base import BaseRanker, QueueMatch
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 
 class LpmRanker(BaseRanker):
-    match_plan = FullMatch()
+    match_plan = QueueMatch()
     falls_back_to_fcfs = True
 
     def __init__(self, priority_sign: Optional[int] = None):
