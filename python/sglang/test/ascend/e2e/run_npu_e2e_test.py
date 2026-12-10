@@ -518,7 +518,12 @@ def monitor_pod_logs(
         streamed_metrics = {}
     if streamed_labels is None:
         streamed_labels = {}
-    metric_pattern = re.compile(r"^\[METRIC\] (\S+)=(\S+)(?: labels=(.*))?$")
+    # ``dump_metric`` may append a ``test=<class.method>`` field between the
+    # value and the labels, so accept it explicitly; matching only
+    # ``value labels=...`` silently dropped every metric emitted by tests.
+    metric_pattern = re.compile(
+        r"^\[METRIC\] (\S+)=(\S+)(?: test=\S+)?(?: labels=(.*))?$"
+    )
 
     process = None
     try:
