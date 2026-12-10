@@ -238,8 +238,10 @@ def target_lifetimes(decls: Iterable[KVLayerDecl]) -> Tuple[KVLifetime, ...]:
 def shared_lifetime(
     lifetimes: Iterable[KVLifetime], lifetime: KVLifetime
 ) -> Optional[KVLifetime]:
-    """Of ``lifetimes``, the one whose parts a draft's ``lifetime`` shares a
-    sub-pool with: equal retention is one plan group. None when none matches."""
+    """The target lifetime whose retention matches the draft ``lifetime``, for
+    fused-draft sharing; the draft takes that lifetime's sub-pool and its
+    policy (a state draft inherits the target's checkpoint interval). None
+    when none matches."""
     if isinstance(lifetime, WindowLifetime) and (
         lifetime.window is None or lifetime.window <= 0
     ):
