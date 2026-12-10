@@ -184,9 +184,11 @@ class DepInputNorm(GemmaRMSNorm):
         if not DepInputNorm._announced:
             DepInputNorm._announced = True
             logger.info(
-                "MiniMax-M3 DEP input norm writes MXFP8 (first: layer %s, %d rows)",
+                "MiniMax-M3 DEP input norm writes MXFP8 (first: layer %s, %d rows; "
+                "early release %s)",
                 layer.layer_id,
                 x.shape[0],
+                "on" if _early_release() else "off",
             )
         compare = (
             envs.SGLANG_MINIMAX_M3_DEP_NORM_MXFP8_COMPARE.get()

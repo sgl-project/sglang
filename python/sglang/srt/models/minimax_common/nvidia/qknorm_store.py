@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 MAX_ROWS = 128
 _declined: set = set()
 _compare_calls = 0
+_announced = False
 _pool = None
 
 
@@ -147,6 +148,15 @@ def try_run(attn, fused_out, groups, positions, forward_batch, fp8_q, fp8_idx_q)
         early_release=envs.SGLANG_MINIMAX_M3_QKNORM_ROPE_STORE_EARLY_RELEASE.get(),
     )
     attn._mark_sparse_kv_cached_by_fusion(forward_batch, layer_id)
+    global _announced
+    if not _announced:
+        _announced = True
+        logger.info(
+            "MiniMax-M3 QK norm + RoPE + KV store runs in one launch "
+            "(first: layer %s, %d rows)",
+            layer_id,
+            rows,
+        )
     if compare:
         _log_compare(
             attn,
