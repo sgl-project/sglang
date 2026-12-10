@@ -1,7 +1,19 @@
 import functools
 import json
-from typing import List, Sequence, Tuple
+from typing import List, Mapping, Sequence, Tuple
 
+from sglang.srt.function_call.muse_glimmer_format import (
+    ANSWER_RECIPIENT,
+    COMMENTARY_RECIPIENT,
+    END_OF_TEXT,
+    EOM,
+    EOT,
+    MESSAGE,
+    MUSE_SPECIAL_TOKEN_IDS,
+    REASONING_RECIPIENT,
+    ROLE_RECIPIENTS,
+    START,
+)
 from sglang.srt.parser.inkling_tokenizer import (
     CONTENT_MODEL_END_SAMPLING,
     CONTENT_TEXT,
@@ -20,6 +32,11 @@ class AnswerFrame:
     """
 
     framed_key_types: Tuple[str, ...] = ()
+    # The frame constrains only the answer, so the model learns the requested
+    # format from the chat template, which must read ``response_format``. The
+    # serving layer passes it to the template, and leaves a request unframed when
+    # the template does not read it.
+    reads_format_from_template: bool = False
 
     def framing_token_ids(self) -> List[int]:
         """Token IDs that may only match as frame tokens, never as content text."""
@@ -58,8 +75,19 @@ def _canonical_inkling_auto_tool_schema() -> dict:
     )
 
 
-def _token(name: str) -> dict:
-    return {"type": "token", "token": INKLING_SPECIAL_TOKEN_IDS[name]}
+def _token(name: str, token_ids: Mapping[str, int] = INKLING_SPECIAL_TOKEN_IDS) -> dict:
+    return {"type": "token", "token": token_ids[name]}
+
+
+def _const(value: str) -> dict:
+    return {"type": "const_string", "value": value}
+
+
+def _structural_tag(elements: list) -> dict:
+    return {
+        "type": "structural_tag",
+        "format": {"type": "sequence", "elements": elements},
+    }
 
 
 class InklingAnswerFrame(AnswerFrame):
@@ -99,10 +127,7 @@ class InklingAnswerFrame(AnswerFrame):
     ) -> dict:
         elements = [content, _token(END_MESSAGE)]
         if in_answer_block:
-            return {
-                "type": "structural_tag",
-                "format": {"type": "sequence", "elements": elements},
-            }
+            return _structural_tag(elements)
         thinking = {
             "type": "any_tokens",
             "exclude_tokens": [INKLING_SPECIAL_TOKEN_IDS[END_MESSAGE]],
@@ -124,10 +149,7 @@ class InklingAnswerFrame(AnswerFrame):
             _token(CONTENT_TEXT),
             *elements,
         ]
-        return {
-            "type": "structural_tag",
-            "format": {"type": "sequence", "elements": elements},
-        }
+        return _structural_tag(elements)
 
     def owns_turn(self, structural_tag: str) -> bool:
         # Only the canonical auto-tool schema owns the full turn; user restrictions may not.
@@ -136,27 +158,23 @@ class InklingAnswerFrame(AnswerFrame):
 
 # Muse Glimmer / Muse Spark Open (shared tokenizer). The generation prompt ends at
 # "<|start|>assistant"; the model writes " to=<recipient><|message|>" itself.
-_MUSE_EOS, _MUSE_EOM, _MUSE_EOT, _MUSE_START, _MUSE_MESSAGE = (
-    200001,
-    200007,
-    200008,
-    200022,
-    200023,
-)
+_MUSE_ASSISTANT = "assistant"
 # <|start|>assistant to=user<|message|>
-_MUSE_OPEN_ANSWER = [_MUSE_START, 140680, 328, 76976, _MUSE_MESSAGE]
+_MUSE_OPEN_ANSWER = [
+    MUSE_SPECIAL_TOKEN_IDS[START],
+    140680,
+    328,
+    76976,
+    MUSE_SPECIAL_TOKEN_IDS[MESSAGE],
+]
 
 
-def _muse_const(value: str) -> dict:
-    return {"type": "const_string", "value": value}
+def _muse_token(name: str) -> dict:
+    return _token(name, MUSE_SPECIAL_TOKEN_IDS)
 
 
-def _muse_token(token_id: int) -> dict:
-    return {"type": "token", "token": token_id}
-
-
-# Recipients the frame handles itself; any other recipient is a tool.
-_MUSE_ROLES = ("user", "self", "commentary")
+def _muse_recipient(name: str) -> dict:
+    return _const(f" to={name}")
 
 
 def _muse_tool_recipient_ebnf() -> str:
@@ -168,13 +186,13 @@ def _muse_tool_recipient_ebnf() -> str:
         nexts = sorted(
             {
                 w[len(prefix)]
-                for w in _MUSE_ROLES
+                for w in ROLE_RECIPIENTS
                 if w.startswith(prefix) and w != prefix
             }
         )
         literal = json.dumps(prefix) + " " if prefix else ""
         alts.append(f"{literal}[^{''.join(nexts)} \\t\\n\\r<] rest")
-        if prefix and prefix not in _MUSE_ROLES:
+        if prefix and prefix not in ROLE_RECIPIENTS:
             alts.append(json.dumps(prefix))
         for c in nexts:
             walk(prefix + c)
@@ -192,9 +210,12 @@ class MuseAnswerFrame(AnswerFrame):
     token and closes the turn."""
 
     framed_key_types = ("json", "regex", "ebnf")
+    reads_format_from_template = True
 
     def framing_token_ids(self) -> List[int]:
-        return [_MUSE_START, _MUSE_MESSAGE, _MUSE_EOM, _MUSE_EOT, _MUSE_EOS]
+        return [
+            MUSE_SPECIAL_TOKEN_IDS[t] for t in (START, MESSAGE, EOM, EOT, END_OF_TEXT)
+        ]
 
     def ends_in_open_answer_block(self, input_ids: Sequence[int]) -> bool:
         return list(input_ids[-len(_MUSE_OPEN_ANSWER) :]) == _MUSE_OPEN_ANSWER
@@ -208,76 +229,77 @@ class MuseAnswerFrame(AnswerFrame):
         allows_tools: bool = False,
     ) -> dict:
         if in_answer_block:
-            elements = [content]
-        else:
-            body = {
-                "type": "any_tokens",
-                "exclude_tokens": [_MUSE_START, _MUSE_MESSAGE, _MUSE_EOM, _MUSE_EOT],
-            }
-            if max_think_tokens >= 0:
-                body["max_tokens"] = max_think_tokens
-            private = {
-                "type": "or",
-                "elements": [_muse_const(" to=self"), _muse_const(" to=commentary")],
-            }
-            tool = {"type": "grammar", "grammar": _muse_tool_recipient_ebnf()}
-            tool_body = {
-                "type": "any_tokens",
-                "exclude_tokens": [_MUSE_START, _MUSE_MESSAGE, _MUSE_EOM, _MUSE_EOT],
-            }
+            return _structural_tag([content])
 
-            def message(recipient: dict, message_body: dict) -> list:
-                return [recipient, _muse_token(_MUSE_MESSAGE), message_body]
-
-            next_message = [
-                _muse_token(_MUSE_EOM),
-                _muse_token(_MUSE_START),
-                _muse_const("assistant"),
-            ]
-            answer = {
-                "type": "sequence",
-                "elements": [
-                    _muse_const(" to=user"),
-                    _muse_token(_MUSE_MESSAGE),
-                    content,
+        def body(max_tokens: int = -1) -> dict:
+            tokens = {
+                "type": "any_tokens",
+                "exclude_tokens": [
+                    MUSE_SPECIAL_TOKEN_IDS[t] for t in (START, MESSAGE, EOM, EOT)
                 ],
             }
-            # A turn that calls tools ends in tool calls, with reasoning or
-            # commentary allowed between them; only the answer is constrained.
-            tool_calls = {
-                "type": "sequence",
-                "elements": [
-                    *message(tool, tool_body),
-                    {
-                        "type": "star",
-                        "content": {
-                            "type": "sequence",
-                            "elements": [
-                                *next_message,
-                                {"type": "or", "elements": [tool, private]},
-                                _muse_token(_MUSE_MESSAGE),
-                                tool_body,
-                            ],
-                        },
-                    },
-                ],
-            }
-            elements = [
+            if max_tokens >= 0:
+                tokens["max_tokens"] = max_tokens
+            return tokens
+
+        private = {
+            "type": "or",
+            "elements": [
+                _muse_recipient(REASONING_RECIPIENT),
+                _muse_recipient(COMMENTARY_RECIPIENT),
+            ],
+        }
+        tool = {"type": "grammar", "grammar": _muse_tool_recipient_ebnf()}
+        next_message = [_muse_token(EOM), _muse_token(START), _const(_MUSE_ASSISTANT)]
+        answer = {
+            "type": "sequence",
+            "elements": [
+                _muse_recipient(ANSWER_RECIPIENT),
+                _muse_token(MESSAGE),
+                content,
+            ],
+        }
+        # A turn that calls tools ends in tool calls, with reasoning or
+        # commentary allowed between them; only the answer is constrained.
+        tool_calls = {
+            "type": "sequence",
+            "elements": [
+                tool,
+                _muse_token(MESSAGE),
+                body(),
                 {
                     "type": "star",
                     "content": {
                         "type": "sequence",
-                        "elements": [*message(private, body), *next_message],
+                        "elements": [
+                            *next_message,
+                            {"type": "or", "elements": [tool, private]},
+                            _muse_token(MESSAGE),
+                            body(),
+                        ],
                     },
                 },
-                {"type": "or", "elements": [answer, tool_calls]}
-                if allows_tools
-                else answer,
-            ]
-        return {
-            "type": "structural_tag",
-            "format": {"type": "sequence", "elements": elements},
+            ],
         }
+        private_message = {
+            "type": "sequence",
+            "elements": [
+                private,
+                _muse_token(MESSAGE),
+                body(max_think_tokens),
+                *next_message,
+            ],
+        }
+        return _structural_tag(
+            [
+                {"type": "star", "content": private_message},
+                (
+                    {"type": "or", "elements": [answer, tool_calls]}
+                    if allows_tools
+                    else answer
+                ),
+            ]
+        )
 
     def owns_turn(self, structural_tag: str) -> bool:
         return False
