@@ -1109,6 +1109,15 @@ class MuseSpark1xMoE(nn.Module):
                 None, router_logits, self.top_k, True, want_packed=True
             )
         if use_side_stream:
+            if (
+                not early_norm
+                and not sp_active
+                and not self.nvfp4_checkpoint
+                and self.pre_expert_norm is not None
+            ):
+                # The projection is ready on this stream, independently of routing.
+                expert_input = self.pre_expert_norm(expert_input)
+                early_norm = True
             main_stream.wait_stream(side_stream)
         if use_side_stream and not torch.cuda.is_current_stream_capturing():
             cross_stream_tensors = (
