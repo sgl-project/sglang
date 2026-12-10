@@ -9,10 +9,10 @@ import torch
 
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 
 def _make_pool():
