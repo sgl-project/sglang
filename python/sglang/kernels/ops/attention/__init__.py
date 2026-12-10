@@ -246,6 +246,23 @@ for _mod, _fn in [
     )
 del _mod, _fn
 
+# Ascend NPU DCP all-to-all pack/merge Triton kernels.
+for _mod, _fn in [
+    ("npu_dcp.sfa_exchange", "pack_sfa_dcp_exchange"),
+    ("npu_dcp.sfa_exchange", "merge_sfa_dcp_exchange"),
+    ("npu_dcp.a2a_combine", "pack_npu_dcp_output_lse"),
+    ("npu_dcp.a2a_combine", "combine_npu_dcp_lse"),
+]:
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.{_mod}:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.NPU}),
+        )
+    )
+del _mod, _fn
+
 # RoPE / QK-norm fusion kernels migrated from srt/layers top-level strays
 # (RFC #29630, Phase 2.5); registered for inventory.
 for _mod, _fn in [

@@ -31,8 +31,15 @@ _real_utils_is_npu = _utils.is_npu
 _device_utils.is_npu = lambda: False
 _utils.is_npu = _device_utils.is_npu
 try:
+    from sglang.kernels.ops.attention.npu_dcp import can_sfa_dcp_exchange
     from sglang.srt import runtime_context as rc
+    from sglang.srt.environ import envs
+    from sglang.srt.hardware_backend.npu.attention import dcp as _npu_dcp
     from sglang.srt.hardware_backend.npu.attention import dsa_dcp as _dsa_dcp
+    from sglang.srt.hardware_backend.npu.attention.dcp import (
+        dcp_a2a_reduce_npu_triton,
+        forward_mla_attention_npu,
+    )
     from sglang.srt.hardware_backend.npu.attention.dsa_dcp import (
         forward_dcp_sparse_attention,
     )
@@ -422,6 +429,59 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
             )
         self.assertEqual(self.calls, [])
 
+    def test_return_raw_lse_stats_preserves_zero_copy_views_for_both_layouts(self):
+        q, rope, k_nope, k_rope, topk = self._inputs(rows=2)
+        metadata = self._metadata(rows=2)
+        batch = SimpleNamespace(forward_mode=_Mode(False))
+        raw_max_ht1 = torch.arange(4, dtype=torch.float32).view(2, 2, 1)
+        raw_sum_ht1 = torch.full((2, 2, 1), 2.0, dtype=torch.float32)
+
+        def fake_unquant(**kwargs):
+            return kwargs["query"].clone(), raw_max_ht1, raw_sum_ht1
+
+        with patch.object(_dsa_dcp, "sparse_flash_attention", fake_unquant):
+            out, max_view, sum_view = forward_dcp_sparse_attention(
+                q_nope=q,
+                q_rope=rope,
+                k_nope=k_nope,
+                k_rope=k_rope,
+                topk_indices=topk,
+                actual_seq_lengths_query=torch.tensor([1, 2], dtype=torch.int32),
+                forward_metadata=metadata,
+                forward_batch=batch,
+                speculative_num_draft_tokens=None,
+                scaling=0.25,
+                return_raw_lse_stats=True,
+            )
+        self.assertEqual(out.shape, q.shape)
+        self.assertEqual(max_view.shape, (2, 2, 1))
+        self.assertEqual(sum_view.shape, (2, 2, 1))
+        self.assertEqual(max_view.data_ptr(), raw_max_ht1.data_ptr())
+        self.assertEqual(sum_view.data_ptr(), raw_sum_ht1.data_ptr())
+        torch.testing.assert_close(max_view, raw_max_ht1.permute(1, 0, 2))
+
+        raw_max_1th = torch.arange(4, dtype=torch.float32).view(1, 2, 2)
+        raw_sum_1th = torch.full((1, 2, 2), 3.0, dtype=torch.float32)
+        mock_fp8 = MagicMock(return_value=(q.clone(), raw_max_1th, raw_sum_1th))
+        _, fp8_max_view, fp8_sum_view = forward_dcp_sparse_attention(
+            q_nope=q,
+            q_rope=rope,
+            k_nope=k_nope,
+            k_rope=k_rope,
+            topk_indices=topk,
+            actual_seq_lengths_query=torch.tensor([1, 2], dtype=torch.int32),
+            forward_metadata=metadata,
+            forward_batch=batch,
+            speculative_num_draft_tokens=None,
+            scaling=0.25,
+            fp8_attention=mock_fp8,
+            return_raw_lse_stats=True,
+        )
+        self.assertEqual(fp8_max_view.shape, (2, 2, 1))
+        self.assertEqual(fp8_max_view.data_ptr(), raw_max_1th.data_ptr())
+        self.assertEqual(fp8_sum_view.data_ptr(), raw_sum_1th.data_ptr())
+        torch.testing.assert_close(fp8_max_view, raw_max_1th.permute(1, 2, 0))
+
 
 class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
     def test_retraction_indices_map_target_kv_to_rank_local_slots(self):
@@ -511,6 +571,164 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
         self.assertEqual(group.calls[0][0], group.calls[0][1])
         self.assertEqual(got.shape, (2, 2, 3))
         self.assertEqual(got.dtype, out.dtype)
+
+    def test_can_sfa_dcp_exchange_boundaries(self):
+        bf16_out = torch.empty(4, 32, 512, dtype=torch.bfloat16)
+        fp32_lse = torch.empty(4, 32, 1, dtype=torch.float32)
+        self.assertTrue(can_sfa_dcp_exchange(bf16_out, fp32_lse, ranks=4))
+        self.assertFalse(can_sfa_dcp_exchange(bf16_out, fp32_lse, ranks=1))
+        self.assertFalse(
+            can_sfa_dcp_exchange(
+                torch.empty(4, 32, 512, dtype=torch.float16), fp32_lse, ranks=4
+            )
+        )
+        self.assertFalse(
+            can_sfa_dcp_exchange(
+                torch.empty(4, 24, 512, dtype=torch.bfloat16),
+                torch.empty(4, 24, 1, dtype=torch.float32),
+                ranks=3,
+            )
+        )
+        self.assertFalse(
+            can_sfa_dcp_exchange(
+                torch.empty(4, 48, 512, dtype=torch.bfloat16),
+                torch.empty(4, 48, 1, dtype=torch.float32),
+                ranks=4,
+            )
+        )
+        self.assertFalse(
+            can_sfa_dcp_exchange(
+                torch.empty(4, 32, 384, dtype=torch.bfloat16), fp32_lse, ranks=4
+            )
+        )
+        self.assertFalse(
+            can_sfa_dcp_exchange(bf16_out, fp32_lse.squeeze(-1), ranks=4)
+        )
+
+    def test_dcp_a2a_reduce_npu_triton_routes_fast_and_fallback_paths(self):
+        group1 = _FakeGroup(world_size=1)
+        out1 = torch.randn(2, 8, 512, dtype=torch.bfloat16)
+        lse1 = torch.zeros(2, 8, 1, dtype=torch.float32)
+        self.assertIs(dcp_a2a_reduce_npu_triton(out1, lse1, group1), out1)
+
+        group4 = _FakeGroup(world_size=4)
+        bf16_out = torch.randn(2, 32, 512, dtype=torch.bfloat16)
+        raw_max = torch.zeros(2, 32, 1, dtype=torch.float32)
+        raw_sum = torch.ones(2, 32, 1, dtype=torch.float32)
+        fast_pack = MagicMock(
+            return_value=(torch.empty(4, 2 * (8 * 256 + 8), dtype=torch.int32), 1)
+        )
+        fast_merge = MagicMock(return_value=torch.zeros(2, 8, 512, dtype=torch.bfloat16))
+        with (
+            patch.object(_npu_dcp, "pack_sfa_dcp_exchange", fast_pack),
+            patch.object(_npu_dcp, "merge_sfa_dcp_exchange", fast_merge),
+        ):
+            got = dcp_a2a_reduce_npu_triton(
+                bf16_out, raw_max, group4, softmax_sum=raw_sum
+            )
+        self.assertEqual(got.shape, (2, 8, 512))
+        self.assertEqual(got.dtype, torch.bfloat16)
+        self.assertIs(fast_pack.call_args.kwargs["softmax_sum"], raw_sum)
+        self.assertEqual(fast_merge.call_args.kwargs["out_dtype"], torch.bfloat16)
+
+        group3 = _FakeGroup(world_size=3)
+        fp16_out = torch.randn(2, 12, 512, dtype=torch.float16)
+        lse3 = torch.zeros(2, 12, dtype=torch.float32)
+        gen_pack = MagicMock(
+            return_value=torch.empty(3, 4, 2, 516, dtype=torch.float16)
+        )
+        gen_combine = MagicMock(return_value=torch.zeros(2, 4, 512, dtype=torch.float16))
+        with (
+            patch.object(_npu_dcp, "pack_npu_dcp_output_lse", gen_pack),
+            patch.object(_npu_dcp, "combine_npu_dcp_lse", gen_combine),
+        ):
+            got_gen = dcp_a2a_reduce_npu_triton(fp16_out, lse3, group3)
+        self.assertEqual(got_gen.shape, (2, 4, 512))
+        self.assertEqual(got_gen.dtype, torch.float16)
+        self.assertEqual(gen_pack.call_args.args[1].shape, (2, 12, 1))
+        gen_combine.assert_called_once()
+
+    def test_forward_mla_attention_npu_switch_and_dense_isolation(self):
+        group = _FakeGroup(world_size=2)
+        q = torch.zeros(2, 8, 512, dtype=torch.bfloat16)
+        k = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
+        q_pe = torch.zeros(2, 8, 64, dtype=torch.bfloat16)
+        k_pe = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
+        seen_kwargs = []
+
+        def fake_attn(*_args, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+            if kwargs.get("return_raw_lse_stats"):
+                return (
+                    torch.zeros(2, 8, 512, dtype=torch.bfloat16),
+                    torch.zeros(2, 8, 1, dtype=torch.float32),
+                    torch.ones(2, 8, 1, dtype=torch.float32),
+                )
+            return (
+                torch.zeros(2, 8, 512, dtype=torch.bfloat16),
+                torch.zeros(2, 8, dtype=torch.float32),
+            )
+
+        module = SimpleNamespace(
+            attn_mqa_for_dcp_decode=fake_attn,
+            attn_mqa=fake_attn,
+            num_local_heads=4,
+            kv_lora_rank=512,
+        )
+        dsa_backend = SimpleNamespace(
+            uses_dcp_partial_attention=lambda _fb: True,
+            use_dsa=True,
+            dcp_size=2,
+        )
+        dense_backend = SimpleNamespace(
+            uses_dcp_partial_attention=lambda _fb: True,
+            use_dsa=False,
+            dcp_size=2,
+        )
+        merged = torch.zeros(2, 4, 512, dtype=torch.bfloat16)
+
+        with rc.get_parallel().override(dcp_group=group):
+            with (
+                envs.SGLANG_ENABLE_NPU_DCP_TRITON_A2A.override(True),
+                patch.object(_npu_dcp, "is_triton_ascend_available", return_value=True),
+                patch.object(
+                    _npu_dcp, "dcp_a2a_reduce_npu_triton", return_value=merged
+                ) as mock_triton,
+                patch.object(_npu_dcp, "cp_lse_ag_out_rs_mla_npu") as mock_legacy,
+            ):
+                out = forward_mla_attention_npu(
+                    module, dsa_backend, None, q, k, q_pe, k_pe
+                )
+                self.assertEqual(out.shape, (2, 4, 512))
+                self.assertTrue(seen_kwargs[-1].get("return_raw_lse_stats"))
+                mock_triton.assert_called_once()
+                mock_legacy.assert_not_called()
+
+            with (
+                envs.SGLANG_ENABLE_NPU_DCP_TRITON_A2A.override(False),
+                patch.object(_npu_dcp, "is_triton_ascend_available", return_value=True),
+                patch.object(_npu_dcp, "dcp_a2a_reduce_npu_triton") as mock_triton,
+                patch.object(
+                    _npu_dcp, "cp_lse_ag_out_rs_mla_npu", return_value=merged
+                ) as mock_legacy,
+            ):
+                forward_mla_attention_npu(module, dsa_backend, None, q, k, q_pe, k_pe)
+                self.assertNotIn("return_raw_lse_stats", seen_kwargs[-1])
+                mock_triton.assert_not_called()
+                mock_legacy.assert_called_once()
+
+            with (
+                envs.SGLANG_ENABLE_NPU_DCP_TRITON_A2A.override(True),
+                patch.object(_npu_dcp, "is_triton_ascend_available", return_value=True),
+                patch.object(_npu_dcp, "dcp_a2a_reduce_npu_triton") as mock_triton,
+                patch.object(
+                    _npu_dcp, "dcp_a2a_lse_reduce", return_value=merged
+                ) as mock_dense,
+            ):
+                forward_mla_attention_npu(module, dense_backend, None, q, k, q_pe, k_pe)
+                self.assertNotIn("return_raw_lse_stats", seen_kwargs[-1])
+                mock_triton.assert_not_called()
+                mock_dense.assert_called_once()
 
 
 if __name__ == "__main__":

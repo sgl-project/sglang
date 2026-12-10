@@ -463,6 +463,15 @@ class AscendAttnBackend(AttentionBackend):
 
             # The DCP read (dsa_dcp) passes no tile_size.
             self.dcp_fp8_sparse_attention = kv_quant_sparse_flash_attention
+        if self.dsa_dcp_target and envs.SGLANG_ENABLE_NPU_DCP_TRITON_A2A.get():
+            from sglang.kernels.ops.attention.npu_dcp import (
+                init_npu_triton_device_properties,
+                is_triton_ascend_available,
+            )
+            from sglang.srt.utils.device import is_npu
+
+            if is_npu() and is_triton_ascend_available():
+                init_npu_triton_device_properties()
         self.graph_mode = False
         self.use_fa = get_bool_env_var("ASCEND_USE_FA", "False")
         offload_mode = get_sparse_kv_offload_mode(
@@ -2220,6 +2229,7 @@ class AscendAttnBackend(AttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: torch.Tensor = None,
+        return_raw_lse_stats: bool = False,
     ):
 
         is_prefill = (
@@ -2383,6 +2393,7 @@ class AscendAttnBackend(AttentionBackend):
                     speculative_num_draft_tokens=self.speculative_num_draft_tokens,
                     scaling=layer.scaling,
                     fp8_attention=self.dcp_fp8_sparse_attention,
+                    return_raw_lse_stats=return_raw_lse_stats,
                 )
             # The pool decides the layout: k_nope is then the packed record.
             if self.token_to_kv_pool.dsa_kv_cache_store_fp8:
@@ -2507,6 +2518,7 @@ class AscendAttnBackend(AttentionBackend):
                 q_rope,
                 k_rope,
                 topk_indices,
+                return_raw_lse_stats=kwargs.get("return_raw_lse_stats", False),
             )
         if (
             forward_batch.forward_mode.is_target_verify()
@@ -4408,6 +4420,7 @@ class AscendAttnBackend(AttentionBackend):
                 q_rope,
                 k_rope,
                 topk_indices,
+                return_raw_lse_stats=kwargs.get("return_raw_lse_stats", False),
             )
 
         if (
@@ -4809,6 +4822,7 @@ class AscendAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
+        **kwargs,
     ):
         # A mixed batch is a varlen extend batch (decode rows are 1-token
         # extends), so reuse the extend path
@@ -4823,6 +4837,7 @@ class AscendAttnBackend(AttentionBackend):
             k_rope=k_rope,
             topk_indices=topk_indices,
             sinks=sinks,
+            **kwargs,
         )
 
 
