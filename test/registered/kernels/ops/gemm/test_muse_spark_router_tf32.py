@@ -100,7 +100,10 @@ def test_router_tf32_logits(tf32, tokens, dist):
     assert torch.equal(before[0], x) and torch.equal(before[1], w)
 
 
-@pytest.mark.parametrize("hidden,experts", [(5120, 160), (4096, 128)])
+# Includes hidden sizes the tuned tactics' K split does not divide (1536, 2560).
+@pytest.mark.parametrize(
+    "hidden,experts", [(5120, 160), (4096, 128), (1536, 256), (2560, 256)]
+)
 def test_router_tf32_other_shapes(tf32, hidden, experts):
     if not _supported():
         pytest.skip("flashinfer.mm_tf32 needs an SM100-family GPU and CuTe DSL")

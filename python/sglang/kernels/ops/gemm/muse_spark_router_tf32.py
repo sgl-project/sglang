@@ -17,9 +17,11 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 # Up to 512 tokens (DFlash decode c <= 64): from 1024 cuBLAS split-K was faster in SM107 serving.
 MAX_TOKENS = 512
 
-# Tactics (mma_m, mma_n, split_k, ab_stages, cta_k) by max tokens, tuned at each captured decode size (TP4 and
-# TP8) beside the main stream's gathered pre-expert projection, then routing on this stream: the default grid is
-# sized for the kernel alone, so it waits for the projection's CTAs or slows them. None keeps the default.
+# Tactics (mma_m, mma_n, split_k, ab_stages, cta_k) by max tokens for the MuseSpark router (E 256, K 8192),
+# tuned at each captured decode size (TP4 and TP8) beside the main stream's gathered pre-expert projection, then
+# routing on this stream: the default grid is sized for the kernel alone, so it waits for the projection's CTAs
+# or slows them. None leaves the tactic to FlashInfer (its autotuner when tuning is on).
+_TUNED_SHAPE = (256, 8192)
 _SM107_TACTICS = (
     (8, None),
     (16, (64, 16, 16, 8, 64)),
@@ -73,7 +75,9 @@ def router_tf32_eligible(x: torch.Tensor, w: torch.Tensor) -> bool:
         and 2 <= x.shape[0] <= MAX_TOKENS
         and torch.get_float32_matmul_precision() != "highest"
         and x.shape[1] == w.shape[1]
+        and x.shape[1] > 0
         and x.shape[1] % 64 == 0
+        and w.shape[0] > 0
         and w.shape[0] % 2 == 0
         and x.device == w.device
         and x.is_contiguous()
@@ -91,9 +95,12 @@ def router_tf32(
     """``x @ w.T`` as a contiguous FP32 ``[T, E]`` tensor (TF32 MMA, FP32 accumulate)."""
     if use_pdl is None:
         use_pdl = is_arch_support_pdl()
-    tactic = None
-    if current_arch().is_sm(10, 7):
-        tactic = next((t for m, t in _SM107_TACTICS if x.shape[0] <= m), None)
-    elif current_arch().is_sm(10, 3):
-        tactic = next((t for m, t in _SM103_TACTICS if x.shape[0] <= m), None)
+    table = ()
+    # Other shapes take FlashInfer's choice: a tuned tactic's split may not divide their K.
+    if (w.shape[0], x.shape[1]) == _TUNED_SHAPE:
+        if current_arch().is_sm(10, 7):
+            table = _SM107_TACTICS
+        elif current_arch().is_sm(10, 3):
+            table = _SM103_TACTICS
+    tactic = next((t for m, t in table if x.shape[0] <= m), None)
     return _mm_tf32()(x, w.t(), pdl=bool(use_pdl), backend="cute-dsl", tactic=tactic)
