@@ -11,6 +11,7 @@ import json
 import struct
 from typing import Callable, List, Optional, Sequence, Union
 
+import msgspec
 import numpy as np
 import numpy.typing as npt
 
@@ -36,8 +37,10 @@ from sglang.srt.disaggregation.common.messages import (
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo,
+    ShmDescriptor,
     TransferInfo,
     normalize_kv_mem_kinds,
+    validate_shm_regions,
 )
 
 # Frame 0 of every REGISTER and TRANSFER.
@@ -112,10 +115,15 @@ def encode_register(info: KVArgsRegisterInfo, *, has_staging: bool) -> List[byte
     # Sent only by a unified-memory decode; its absence marks the other kind.
     if info.dst_unified_layout is not None:
         frames.append(json.dumps(info.dst_unified_layout).encode("ascii"))
-    if info.dst_dsa_kv_format is not None:
+    if info.shm_descriptor is not None or info.dst_dsa_kv_format is not None:
         if info.dst_unified_layout is None:
             frames.append(b"")  # Reserve the unified-layout frame.
-        frames.append(b"")  # Frame 27 is reserved.
+        frames.append(
+            json.dumps(info.shm_descriptor).encode("ascii")
+            if info.shm_descriptor is not None
+            else b""
+        )
+    if info.dst_dsa_kv_format is not None:
         frames.append(info.dst_dsa_kv_format.encode("ascii"))
     return frames
 
@@ -133,6 +141,13 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
             "dst_kv_item_lens length mismatch: "
             f"got {len(dst_kv_item_lens)}, expected {len(dst_kv_ptrs)}"
         )
+    shm_descriptor = None
+    if _has(msg, 27):
+        try:
+            shm_descriptor = msgspec.json.decode(msg[27], type=ShmDescriptor)
+        except msgspec.DecodeError as exc:
+            raise WireError("Invalid SHM descriptor") from exc
+        validate_shm_regions(shm_descriptor, dst_kv_item_lens)
     return KVArgsRegisterInfo(
         room=msg[0].decode("ascii"),
         endpoint=msg[1].decode("ascii"),
@@ -162,6 +177,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         dst_dcp_rank=int(msg[23].decode("ascii")) if _has(msg, 23) else 0,
         dst_draft_rows_dcp_collapsed=len(msg) > 25 and msg[25] == b"1",
         dst_unified_layout=json.loads(msg[26]) if _has(msg, 26) else None,
+        shm_descriptor=shm_descriptor,
         dst_dsa_kv_format=msg[28].decode("ascii") if _has(msg, 28) else None,
         dst_num_slots=int(msg[17].decode("ascii")) if _has(msg, 17) else None,
         dst_state_item_lens=unpack_int_lists(msg[13], "I") if _has(msg, 13) else [],

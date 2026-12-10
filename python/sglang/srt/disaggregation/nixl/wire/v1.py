@@ -20,14 +20,20 @@ from sglang.srt.disaggregation.common.messages import (
 )
 from sglang.srt.disaggregation.nixl.peer_info import (
     KVArgsRegisterInfo,
+    ShmDescriptor,
     TransferInfo,
     normalize_kv_mem_kinds,
+    validate_shm_regions,
 )
 
 # TV2 adds the DSA KV format to the REGISTER export. All message bodies
-# and the TV1 export remain byte-compatible with their original versions.
+# remain unchanged. TV3 adds the optional intra-node SHM descriptor.
 TRANSPORT_VER = 1
-BODIES = {**common_v1.shared_bodies(TRANSPORT_VER), **common_v1.shared_bodies(2)}
+BODIES = {
+    **common_v1.shared_bodies(TRANSPORT_VER),
+    **common_v1.shared_bodies(2),
+    **common_v1.shared_bodies(3),
+}
 
 # The only unified-memory layout version tv1 carries; another needs a new
 # Transport Ver.
@@ -76,9 +82,15 @@ class NixlExportV2(NixlExport):
     dsa_kv_format: Optional[str] = None
 
 
+class NixlExportV3(NixlExportV2):
+    shm_descriptor: Optional[ShmDescriptor] = None
+
+
+_EXPORT_TYPES = {1: NixlExport, 2: NixlExportV2, 3: NixlExportV3}
 _export_encoder = msgspec.msgpack.Encoder()
-_export_decoder = msgspec.msgpack.Decoder(NixlExport)
-_export_v2_decoder = msgspec.msgpack.Decoder(NixlExportV2)
+_export_decoders = {
+    version: msgspec.msgpack.Decoder(cls) for version, cls in _EXPORT_TYPES.items()
+}
 
 
 def encode_export(export: NixlExport) -> bytes:
@@ -87,8 +99,7 @@ def encode_export(export: NixlExport) -> bytes:
 
 def decode_export(buf: bytes, transport_ver: int = 1) -> NixlExport:
     try:
-        decoder = _export_v2_decoder if transport_ver == 2 else _export_decoder
-        return decoder.decode(buf)
+        return _export_decoders[transport_ver].decode(buf)
     except ValueError as e:
         raise WireError(f"REGISTER export does not decode: {e}") from e
 
@@ -131,8 +142,12 @@ def encode_register(
         bases.extend(ptrs)
     if has_staging:
         bases.append(info.staging_base_ptr)
-    export_type = NixlExportV2 if transport_ver == 2 else NixlExport
-    export = export_type(
+    extra = {}
+    if transport_ver >= 2:
+        extra["dsa_kv_format"] = info.dst_dsa_kv_format
+    if transport_ver >= 3:
+        extra["shm_descriptor"] = info.shm_descriptor
+    export = _EXPORT_TYPES[transport_ver](
         agent_name=info.agent_name,
         agent_metadata=info.agent_metadata,
         gpu_id=info.gpu_id,
@@ -141,7 +156,7 @@ def encode_register(
         num_slots=info.dst_num_slots,
         state_data_lens=[list(lens) for lens in info.dst_state_data_lens],
         unified_layout=_encode_unified_layout(info.dst_unified_layout),
-        **({"dsa_kv_format": info.dst_dsa_kv_format} if transport_ver == 2 else {}),
+        **extra,
     )
     register = WireRegister(
         host=info.endpoint,
@@ -199,6 +214,9 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
     export = decode_export(inbound.blob(register.export), inbound.version.transport_ver)
     bases = common_v1.split_register_bases(register, export.bases)
     _check_counts(register, export)
+    shm_descriptor = export.shm_descriptor if isinstance(export, NixlExportV3) else None
+    if shm_descriptor is not None:
+        validate_shm_regions(shm_descriptor, list(register.kv_item_lens))
     try:
         kv_mem_kinds = normalize_kv_mem_kinds(
             export.kv_mem_kinds, register.num_kv_buffers
@@ -235,6 +253,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
             None if register.aux_item_lens is None else list(register.aux_item_lens)
         ),
         dst_unified_layout=_decode_unified_layout(export.unified_layout),
+        shm_descriptor=shm_descriptor,
         dst_dsa_kv_format=export.dsa_kv_format
         if isinstance(export, NixlExportV2)
         else None,

@@ -965,6 +965,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if self.transfer_backend == TransferBackend.NIXL:
             kv_args.kv_data_mem_kinds = kv_data_mem_kinds
+            if (
+                envs.SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM.get()
+                and self.scheduler.enable_hisparse
+            ):
+                kv_args.shm_pool = transfer_kv_pool
         setup_page_row_kv_args(
             kv_args,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -4037,13 +4042,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.num_host_staged_landed = num_host_staged_landed
         return transferred_reqs, outcomes
 
+    def _release_deadline(self, decode_req: DecodeRequest, start: float) -> float:
+        # A prefill mapping can still DMA into the shared pages after a timeout.
+        # Only drain ACKs permit reuse of an exported HiSparse pool.
+        if getattr(decode_req.kv_receiver.kv_mgr, "shm_enabled", False) is True:
+            return float("inf")
+        return start + self.deferred_kv_release_timeout
+
     def _defer_release(self, decode_req: DecodeRequest) -> None:
         # The timeout runs from the first sight of the failure, so a page move
         # that saw it before this hold keeps the same deadline.
         start_time = decode_req.receive_failed_at
         if start_time is None:
             start_time = time.monotonic()
-        deadline = start_time + self.deferred_kv_release_timeout
+        deadline = self._release_deadline(decode_req, start_time)
         # Host-capable receivers own their drain tracking. Device destinations
         # snapshot the number of prefill acknowledgements required by the manager.
         # A rank that only holds for a peer has no local acknowledgements to await.
@@ -4117,7 +4129,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             required_acks = len(getattr(receiver, "bootstrap_infos", None) or ())
             if decode_req.receive_failed_at is None:
                 decode_req.receive_failed_at = time.monotonic()
-            deadline = decode_req.receive_failed_at + self.deferred_kv_release_timeout
+            deadline = self._release_deadline(decode_req, decode_req.receive_failed_at)
         # Once the deadline passes the answer stays true, so ranks that saw
         # the failure at different times still agree in the waiter's reduction.
         return (

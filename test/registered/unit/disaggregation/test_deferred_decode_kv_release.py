@@ -596,6 +596,21 @@ class TestResolveDeferredReleases(CustomTestCase):
             outcome="drained",
         )
 
+    def test_shm_waits_for_drain_even_after_timeout(self):
+        mgr = _make_manager()
+        mgr.shm_enabled = True
+        q = _make_queue(timeout=-1)
+        dreq = _make_decode_req(301, 3, mgr)
+        generation = mgr.register_deferred_abort_room(301)
+        move([dreq], q.queue)
+        self.assertFalse(q._failed_receive_quiescent(dreq))
+        q._defer_release(dreq)
+        q.resolve_deferred_releases()
+        q.request_retirer.release.assert_not_called()
+        mgr.note_abort_ack(301, 0, generation)
+        q.resolve_deferred_releases()
+        q.request_retirer.release.assert_called_once_with(dreq.req, checkpoint=False)
+
     def test_releases_on_timeout_without_ack(self):
         mgr = _make_manager()
         room, idx = 300, 3

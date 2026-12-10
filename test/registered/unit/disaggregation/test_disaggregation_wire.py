@@ -3322,6 +3322,7 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         manager.transport = SimpleNamespace(
             agent_name="decode-agent", agent_metadata=b"\x00agent-metadata"
         )
+        manager.decode_kv_args_table = {}
         manager._peer_agents = {}
         manager.wire_codec = WireCodec(
             transport=TransportId.NIXL,
@@ -3360,7 +3361,22 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                 )
 
         manager.kv_args.dsa_kv_format = "raw_fp8:512:64"
-        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+        manager.shm_descriptor = dict(
+            version=1,
+            host=["boot", "net"],
+            endpoint="peer",
+            token="ab" * 32,
+            size=8192,
+            offsets=[0, 4096],
+            lengths=[4096, 4096],
+            items=[64, 64],
+        )
+        for version in (
+            LEGACY_WIRE,
+            self.HV1_TV1,
+            WireVersion(1, 2),
+            WireVersion(1, 3),
+        ):
             with self.subTest(version=version):
                 info = manager._parse_prefill_inbound(
                     manager.build_registration_frames(version=version)
@@ -3369,6 +3385,19 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                     info.dst_dsa_kv_format,
                     None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
+                self.assertEqual(
+                    info.shm_descriptor,
+                    manager.shm_descriptor
+                    if version in (LEGACY_WIRE, WireVersion(1, 3))
+                    else None,
+                )
+        for version, offset in product((LEGACY_WIRE, WireVersion(1, 3)), (2048, 8192)):
+            with self.subTest(version=version, offset=offset):
+                manager.shm_descriptor["offsets"][1] = offset
+                with self.assertRaisesRegex(ValueError, "Invalid SHM"):
+                    manager._parse_prefill_inbound(
+                        manager.build_registration_frames(version=version)
+                    )
 
     def test_transfer_is_the_same_in_both_versions(self):
         manager = self._manager()
@@ -3534,7 +3563,11 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         export. Change either with a new Transport Ver."""
         self.assertEqual(
             NixlKVManager.wire_bodies,
-            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+            {
+                **common_v1.shared_bodies(1),
+                **common_v1.shared_bodies(2),
+                **common_v1.shared_bodies(3),
+            },
         )
         self.assertEqual(
             {
