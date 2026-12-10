@@ -408,5 +408,52 @@ def cpu_host_allocation(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("rc,alias", [(1, 0), (0, 0), (0, 16384)])
+def test_hip_page_row_tables_require_device_accessible_host_memory(
+    monkeypatch, rc, alias
+):
+    from sglang.kernels.ops.kvcache import nvfp4_hicache
+    from sglang.srt.mem_cache.pool_host import minimax_m3_nvfp4 as module
+
+    class GetDevicePointer:
+        def __call__(self, result, pointer, flags):
+            assert pointer == 4096 and flags == 0
+            result._obj.value = alias
+            return rc
+
+    monkeypatch.setattr(module, "_is_hip", True)
+    monkeypatch.setattr(
+        module,
+        "_hip_runtime",
+        lambda: SimpleNamespace(hipHostGetDevicePointer=GetDevicePointer()),
+    )
+    warmups = []
+    monkeypatch.setattr(
+        nvfp4_hicache, "warmup_page_row_transfer", lambda: warmups.append(True)
+    )
+    tensor = torch.tensor
+    monkeypatch.setattr(
+        module.torch, "tensor", lambda data, *, dtype, device: tensor(data, dtype=dtype)
+    )
+    pool = object.__new__(MiniMaxM3Nvfp4IndexKPoolHost)
+    pool.pin_memory = True
+    pool.layer_num = 2
+    pool.kv_buffer = SimpleNamespace(data_ptr=lambda: 4096)
+    pool.device_rows = [
+        SimpleNamespace(device=torch.device("cuda"), data_ptr=lambda: 32768)
+    ] * 2
+    pool._host_layer_pages = lambda i: SimpleNamespace(
+        data_ptr=lambda: 4096 + i * 128, stride=lambda _: 128
+    )
+    if rc or not alias:
+        with pytest.raises(RuntimeError, match="HSA_USERPTR_FOR_PAGED_MEM=0"):
+            pool._init_page_row_transfer()
+        assert not warmups
+    else:
+        pool._init_page_row_transfer()
+        assert pool._page_row_tables[0].tolist() == [alias, alias + 128]
+        assert warmups == [True]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

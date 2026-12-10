@@ -28,6 +28,7 @@ from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import (
     linear,
     linear_k_group_partials,
+    use_native_k_group_stages,
     uses_k_groups,
 )
 from sglang.kernels.ops.gemm.inkling2_moe_gemm_lowm_sm120 import (
@@ -134,11 +135,21 @@ class Inkling2Gate(nn.Module):
         self.register_buffer(
             "_one", torch.ones((), dtype=torch.float32), persistent=False
         )
+        self._native_k_group_stages = use_native_k_group_stages(self.weight.device)
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse)
+        self._native_k_group_stages = use_native_k_group_stages(self.weight.device)
+        return result
 
     def partials(self, x):
         """FP32 router split-K partials, [groups, tokens, experts]."""
         if uses_k_groups(x, self.weight):
-            return linear_k_group_partials(x.contiguous(), self.weight)
+            return linear_k_group_partials(
+                x.contiguous(),
+                self.weight,
+                native_stages=self._native_k_group_stages,
+            )
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
     def forward(self, x):
