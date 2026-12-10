@@ -120,6 +120,14 @@ def aiter_paged_mqa_logits(
         device=q_fp8.device,
         dtype=torch.float32,
     )
+    # older aiter pins (the gfx1151 image's) have no PersistentSchedule
+    schedule_kwargs = (
+        {}
+        if persistent_schedule is None
+        else {"PersistentSchedule": persistent_schedule}
+    )
+    if chunk_k is not None:
+        schedule_kwargs.update(ChunkK=chunk_k, WavePerEU=waves_per_eu)
     deepgemm_fp8_paged_mqa_logits(
         q_fp8,
         kv_cache_fp8,
@@ -130,14 +138,7 @@ def aiter_paged_mqa_logits(
         max_seq_len,
         Preshuffle=preshuffle,
         KVBlockSize=kv_block_size,
-        # older aiter pins (the gfx1151 image's) have no PersistentSchedule
-        **(
-            {}
-            if persistent_schedule is None
-            else {"PersistentSchedule": persistent_schedule}
-        ),
-        **({} if chunk_k is None else {"ChunkK": chunk_k}),
-        **({} if waves_per_eu is None else {"WavePerEU": waves_per_eu}),
+        **schedule_kwargs,
     )
     return logits
 
@@ -155,13 +156,17 @@ def aiter_paged_mqa_logits_persistent_schedule(
         deepgemm_fp8_paged_mqa_logits_persistent_schedule,
     )
 
+    if chunk_k is None:
+        return deepgemm_fp8_paged_mqa_logits_persistent_schedule(
+            seq_lens.shape[0], 1, seq_lens, max_seq_len
+        )
     return deepgemm_fp8_paged_mqa_logits_persistent_schedule(
         seq_lens.shape[0],
         1,
         seq_lens,
         max_seq_len,
-        **({} if chunk_k is None else {"ChunkK": chunk_k}),
-        **({} if waves_per_eu is None else {"WavePerEU": waves_per_eu}),
+        ChunkK=chunk_k,
+        WavePerEU=waves_per_eu,
     )
 
 

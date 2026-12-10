@@ -99,9 +99,8 @@ class TestDSAIndexerHip(CustomTestCase):
         )
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
-        grid = dsa_indexer_hip.dcp_paged_logits_grid(8, 72)
-        self.assertTrue(grid)
-        self.assertEqual(dsa_indexer_hip.dcp_paged_logits_grid(1, 72), {})
+        self.assertTrue(dsa_indexer_hip.uses_dcp_paged_logits_grid(8, 72))
+        self.assertFalse(dsa_indexer_hip.uses_dcp_paged_logits_grid(1, 72))
         gen = torch.Generator(device="cuda").manual_seed(0)
         rows, pages = 72, 40
         lens = torch.randint(1, pages * PAGE, (rows,), generator=gen, device="cuda")
@@ -119,18 +118,21 @@ class TestDSAIndexerHip(CustomTestCase):
         q = q.to(torch.float8_e4m3fn)
         weights = torch.randn(rows, HEADS, generator=gen, device="cuda")
 
-        def paged_logits(chunk_k=None, waves_per_eu=None):
-            schedule = dsa_indexer_hip.paged_logits_persistent_schedule(
-                SimpleNamespace(), 0, lens, pages * PAGE, chunk_k, waves_per_eu
-            )
+        def paged_logits(**schedule_kwargs):
             return aiter_paged_mqa_logits(
                 q, cache, weights, lens, table, pages * PAGE, preshuffle=True,
-                kv_block_size=PAGE, persistent_schedule=schedule, chunk_k=chunk_k,
-                waves_per_eu=waves_per_eu,
-            )  # fmt: skip
+                kv_block_size=PAGE, **schedule_kwargs,
+            ).view(torch.int32)  # fmt: skip
 
-        ref = paged_logits().view(torch.int32)
-        got = paged_logits(**grid).view(torch.int32)
+        default_schedule = dsa_indexer_hip.paged_logits_persistent_schedule(
+            SimpleNamespace(), 0, lens, pages * PAGE
+        )
+        ref = paged_logits(persistent_schedule=default_schedule)
+        got = paged_logits(
+            **dsa_indexer_hip.dcp_paged_logits_kwargs(
+                SimpleNamespace(), 0, lens, pages * PAGE
+            )
+        )
         for row in range(rows):
             row_len = int(lens[row])
             self.assertTrue(

@@ -91,12 +91,9 @@ def store_fp4_index_k(
     )
 
 
-def dcp_paged_logits_grid(dcp_size: int, rows: int) -> dict[str, int]:
-    """chunk_k / waves_per_eu of the DCP decode / verify paged logits on gfx950, {} for
-    AITER's defaults; a key's score never spans chunks, so the logits keep their bits."""
-    if dcp_size > 1 and rows <= 128:
-        return {"chunk_k": 128, "waves_per_eu": 8}
-    return {}
+def uses_dcp_paged_logits_grid(dcp_size: int, rows: int) -> bool:
+    """Whether the decode / verify paged logits take dcp_paged_logits_kwargs' grid."""
+    return dcp_size > 1 and rows <= 128
 
 
 def paged_logits_persistent_schedule(
@@ -123,6 +120,22 @@ def paged_logits_persistent_schedule(
             lens, max_seq_len, chunk_k=chunk_k, waves_per_eu=waves_per_eu
         ),
     )
+
+
+def dcp_paged_logits_kwargs(
+    forward_batch, layer_id: int, lens: torch.Tensor, max_seq_len: int
+) -> dict[str, Any]:
+    """aiter_paged_mqa_logits' schedule and grid for DCP decode / verify on gfx950: four
+    times the resident workgroups on half the chunk. A key's score never spans chunks,
+    so the logits keep their bits."""
+    chunk_k, waves_per_eu = 128, 8
+    return {
+        "persistent_schedule": paged_logits_persistent_schedule(
+            forward_batch, layer_id, lens, max_seq_len, chunk_k, waves_per_eu
+        ),
+        "chunk_k": chunk_k,
+        "waves_per_eu": waves_per_eu,
+    }
 
 
 def verify_shares_index_k(

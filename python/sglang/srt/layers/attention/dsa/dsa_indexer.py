@@ -1721,13 +1721,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             schedule_kwargs = {}
             # gfx950: balance the grid over each row's real length, not a fixed split
             if _use_aiter_preshuffle and _is_gfx95_supported:
-                grid = dsa_indexer_hip.dcp_paged_logits_grid(dcp_size, q_offset)
-                schedule_kwargs["persistent_schedule"] = (
-                    dsa_indexer_hip.paged_logits_persistent_schedule(
-                        forward_batch, layer_id, row_lens, max_seq_len, **grid
+                if dsa_indexer_hip.uses_dcp_paged_logits_grid(dcp_size, q_offset):
+                    schedule_kwargs = dsa_indexer_hip.dcp_paged_logits_kwargs(
+                        forward_batch, layer_id, row_lens, max_seq_len
                     )
-                )
-                schedule_kwargs.update(grid)
+                else:
+                    schedule_kwargs["persistent_schedule"] = (
+                        dsa_indexer_hip.paged_logits_persistent_schedule(
+                            forward_batch, layer_id, row_lens, max_seq_len
+                        )
+                    )
             # DP-attention can pad q/weights beyond the real metadata rows.
             # Aiter has no q_offset argument, so trim its inputs explicitly;
             # top-k padding is restored below for the downstream consumer.
