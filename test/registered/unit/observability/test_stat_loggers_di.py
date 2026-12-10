@@ -17,26 +17,21 @@ GPU-backed metrics tests.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import prometheus_client
-
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
+from sglang.srt.managers.scheduler_components.request_list import ListKind
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import (
-    STAT_LOGGER_ROLE_EXPERT_DISPATCH,
-    STAT_LOGGER_ROLE_RADIX_CACHE,
-    STAT_LOGGER_ROLE_SCHEDULER,
-    STAT_LOGGER_ROLE_STORAGE,
-    STAT_LOGGER_ROLE_TOKENIZER,
-    RadixCacheMetricsCollector,
     SchedulerMetricsCollector,
     SchedulerStats,
     StorageMetricsCollector,
@@ -44,7 +39,7 @@ from sglang.srt.observability.metrics_collector import (
     radix_cache_metric_labels,
     resolve_collector_class,
 )
-from sglang.srt.runtime_context import get_context, reset_context
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -99,32 +94,6 @@ class TestResolveCollectorClass(unittest.TestCase):
         with get_context().override_server_args(**fields):
             return resolve_collector_class(role, default_cls)
 
-    def test_returns_default_when_nothing_is_published(self):
-        reset_context()
-        self.assertIs(
-            resolve_collector_class("scheduler", SchedulerMetricsCollector),
-            SchedulerMetricsCollector,
-        )
-
-    def test_returns_default_when_stat_loggers_none(self):
-        cls = self._resolve("scheduler", SchedulerMetricsCollector, stat_loggers=None)
-        self.assertIs(cls, SchedulerMetricsCollector)
-
-    def test_returns_default_when_stat_loggers_empty(self):
-        cls = self._resolve("scheduler", SchedulerMetricsCollector, stat_loggers={})
-        self.assertIs(cls, SchedulerMetricsCollector)
-
-    def test_returns_default_when_role_missing(self):
-        class MyTokenizer(TokenizerMetricsCollector):
-            pass
-
-        cls = self._resolve(
-            "scheduler",
-            SchedulerMetricsCollector,
-            stat_loggers={"tokenizer": MyTokenizer},
-        )
-        self.assertIs(cls, SchedulerMetricsCollector)
-
     def test_returns_subclass_when_role_registered(self):
         class MyScheduler(SchedulerMetricsCollector):
             pass
@@ -135,28 +104,6 @@ class TestResolveCollectorClass(unittest.TestCase):
             stat_loggers={"scheduler": MyScheduler},
         )
         self.assertIs(cls, MyScheduler)
-
-    def test_role_constants_match_collector_keys(self):
-        """The exported role constants must be the exact strings the
-        instantiation sites use to look up subclasses."""
-        self.assertEqual(STAT_LOGGER_ROLE_SCHEDULER, "scheduler")
-        self.assertEqual(STAT_LOGGER_ROLE_TOKENIZER, "tokenizer")
-        self.assertEqual(STAT_LOGGER_ROLE_STORAGE, "storage")
-        self.assertEqual(STAT_LOGGER_ROLE_RADIX_CACHE, "radix_cache")
-        self.assertEqual(STAT_LOGGER_ROLE_EXPERT_DISPATCH, "expert_dispatch")
-
-
-class TestDefaultBackend(unittest.TestCase):
-    """Without any subclass override, collectors instantiate the real
-    prometheus_client classes; the existing behavior is unchanged."""
-
-    def test_default_path_uses_prometheus_client(self):
-        labels = {"cache_type": "test_default"}
-        collector = RadixCacheMetricsCollector(labels=labels)
-        self.assertIsInstance(collector.eviction_num_tokens, prometheus_client.Counter)
-        self.assertIsInstance(
-            collector.eviction_duration_seconds, prometheus_client.Histogram
-        )
 
 
 class TestRadixCacheMetricLabels(unittest.TestCase):
@@ -183,34 +130,6 @@ class TestRadixCacheMetricLabels(unittest.TestCase):
 
 
 class TestHiCacheMetrics(unittest.TestCase):
-    def test_cached_tokens_uses_literal_storage_source(self):
-        labels = {"model_name": "test"}
-        with get_context().override_server_args(
-            prompt_tokens_buckets=None, generation_tokens_buckets=None
-        ):
-            collector = _RecordingTokenizerMetricsCollector(labels=labels)
-
-        collector.observe_one_finished_request(
-            labels=labels,
-            prompt_tokens=20,
-            generation_tokens=2,
-            cached_tokens=12,
-            e2e_latency=0.1,
-            has_grammar=False,
-            cached_tokens_details={
-                "device": 3,
-                "host": 4,
-                "storage": 5,
-                "storage_backend": "BackendShim",
-            },
-        )
-
-        by_source = {
-            metric_labels["cache_source"]: value
-            for metric_labels, value in collector.cached_tokens_total.increments
-        }
-        self.assertEqual(by_source, {"device": 3, "host": 4, "storage": 5})
-
     def test_storage_prefetch_lifecycle_metrics(self):
         labels = {"model_name": "test"}
         collector = _RecordingStorageMetricsCollector(labels=labels)
@@ -281,17 +200,28 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         queue.queue = []
         queue._deferred_releases = [object(), object(), object()]
         reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.scheduler_status_logger = None
         reporter.scheduler = SimpleNamespace(
+            enable_hierarchical_cache=False,
             disaggregation_mode=DisaggregationMode.DECODE,
             disagg_decode_transfer_queue=queue,
-            disagg_decode_prealloc_queue=SimpleNamespace(queue=[]),
+            disagg_decode_prealloc_queue=SimpleNamespace(
+                queue=[],
+                num_tokens_pending_prealloc=0,
+                pre_allocated_token_counts=lambda windows: (0, {}),
+            ),
+            max_total_num_tokens=1,
             running_batch=SimpleNamespace(reqs=[]),
-            waiting_queue=[],
-            grammar_manager=[],
+            request_lists=lambda: {kind: [] for kind in ListKind},
+            enable_fpm=False,
             enable_priority_scheduling=False,
+            kv_events_publisher=SimpleNamespace(emit_kv_metrics=MagicMock()),
             pool_stats_observer=SimpleNamespace(
                 get_pool_stats=lambda: SimpleNamespace(
                     update_scheduler_stats=lambda stats: None,
+                    full_capacity=1,
+                    windows=(),
+                    target_window_stats=lambda: None,
                 ),
                 streaming_session_count=lambda: 0,
                 session_held_tokens=lambda: 0,
@@ -355,14 +285,19 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         )
         reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
         reporter.scheduler = SimpleNamespace(
+            enable_hierarchical_cache=False,
             disaggregation_mode=DisaggregationMode.DECODE,
             disagg_decode_transfer_queue=queue,
             disagg_decode_prealloc_queue=SimpleNamespace(
-                queue=[], retracted_queue=[], num_tokens_pre_allocated=0
+                queue=[],
+                retracted_queue=[],
+                num_tokens_pre_allocated=0,
+                num_tokens_pending_prealloc=0,
+                pre_allocated_token_counts=lambda windows: (0, {}),
             ),
             running_batch=batch,
             waiting_queue=[],
-            grammar_manager=[],
+            request_lists=lambda: {kind: [] for kind in ListKind},
             enable_priority_scheduling=False,
             max_total_num_tokens=1,
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
@@ -370,6 +305,9 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
                 get_pool_stats=lambda: SimpleNamespace(
                     get_decode_usage_msg_parts=lambda: [],
                     update_scheduler_stats=lambda stats: None,
+                    full_capacity=1,
+                    windows=(),
+                    target_window_stats=lambda: None,
                 ),
                 streaming_session_count=lambda: 0,
                 session_held_tokens=lambda: 0,
@@ -479,6 +417,124 @@ class TestRequestTimePerOutputToken(CustomTestCase):
         self.assertEqual(
             collector.histogram_request_time_per_output_token.observations, []
         )
+
+
+class TestHiCacheHostMambaStats(CustomTestCase):
+    """The host Mamba pool of a hybrid-SSM model must be exported next to host KV,
+    and only for models that have one: it fills long before host KV, and its
+    unexported misses looked like a radix-tree bug."""
+
+    def setUp(self):
+        self.labels = {"model_name": "test"}
+
+    def _reporter(self, entry_map):
+        reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.scheduler_status_logger = None
+        tree_cache = MagicMock(spec=UnifiedRadixCache)
+        tree_cache.full_kv_pool_host = SimpleNamespace(
+            logical_size=1000, available_size=lambda: 400
+        )
+        tree_cache.host_pool_group = SimpleNamespace(entry_map=entry_map)
+        reporter.scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree_cache,
+            kv_events_publisher=SimpleNamespace(emit_kv_metrics=MagicMock()),
+        )
+        reporter.stats = SchedulerStats()
+        return reporter
+
+    def _collector(self):
+        collector = MagicMock()
+        collector.labels = self.labels
+        collector.enable_hierarchical_cache = True
+        collector.hicache_host_mamba_used_states = _RecordingMetric(
+            name="sglang:hicache_host_mamba_used_states",
+            labelnames=self.labels.keys(),
+        )
+        collector.hicache_host_mamba_total_states = _RecordingMetric(
+            name="sglang:hicache_host_mamba_total_states",
+            labelnames=self.labels.keys(),
+        )
+        collector._log_gauge.side_effect = lambda gauge, data: (
+            SchedulerMetricsCollector._log_gauge(collector, gauge, data)
+        )
+        return collector
+
+    def test_reports_host_mamba_pool_next_to_host_kv(self):
+        mamba_pool = SimpleNamespace(logical_size=138, available_size=lambda: 10)
+        reporter = self._reporter(
+            {PoolName.MAMBA: SimpleNamespace(host_pool=mamba_pool)}
+        )
+
+        reporter._log_hicache_stats()
+
+        self.assertEqual(reporter.stats.hicache_host_used_tokens, 600)
+        self.assertEqual(reporter.stats.hicache_host_total_tokens, 1000)
+        self.assertEqual(reporter.stats.hicache_host_mamba_used_states, 128)
+        self.assertEqual(reporter.stats.hicache_host_mamba_total_states, 138)
+
+        collector = self._collector()
+        SchedulerMetricsCollector.log_stats(collector, reporter.stats)
+        self.assertEqual(
+            collector.hicache_host_mamba_used_states.sets, [(self.labels, 128)]
+        )
+        self.assertEqual(
+            collector.hicache_host_mamba_total_states.sets, [(self.labels, 138)]
+        )
+
+    def test_models_without_a_host_mamba_pool_export_no_series(self):
+        reporter = self._reporter({PoolName.KV: SimpleNamespace(host_pool=None)})
+
+        reporter._log_hicache_stats()
+
+        self.assertEqual(reporter.stats.hicache_host_used_tokens, 600)
+        self.assertEqual(reporter.stats.hicache_host_mamba_used_states, 0)
+        self.assertEqual(reporter.stats.hicache_host_mamba_total_states, 0)
+
+        collector = self._collector()
+        SchedulerMetricsCollector.log_stats(collector, reporter.stats)
+        self.assertEqual(collector.hicache_host_mamba_used_states.sets, [])
+        self.assertEqual(collector.hicache_host_mamba_total_states.sets, [])
+
+    def test_idle_report_refreshes_the_host_pools(self):
+        # /flush_cache empties the host pools while no batch runs; the idle
+        # publisher must re-read them, not republish the last batch's values.
+        mamba_pool = SimpleNamespace(logical_size=138, available_size=lambda: 138)
+        reporter = self._reporter(
+            {PoolName.MAMBA: SimpleNamespace(host_pool=mamba_pool)}
+        )
+        reporter.scheduler.tree_cache.full_kv_pool_host = SimpleNamespace(
+            logical_size=1000, available_size=lambda: 1000
+        )
+        reporter.scheduler.disaggregation_mode = DisaggregationMode.NULL
+        reporter.scheduler.running_batch = SimpleNamespace(reqs=[])
+        reporter.scheduler.request_lists = lambda: {kind: [] for kind in ListKind}
+        reporter.scheduler.enable_fpm = False
+        reporter.scheduler.enable_priority_scheduling = False
+        reporter.scheduler.pool_stats_observer = SimpleNamespace(
+            get_pool_stats=lambda: SimpleNamespace(
+                update_scheduler_stats=lambda stats: None
+            ),
+            streaming_session_count=lambda: 0,
+            session_held_tokens=lambda: 0,
+        )
+        reporter.current_scheduler_metrics_enabled = True
+        reporter.stats.hicache_host_used_tokens = 600  # the last batch's report
+        reporter.stats.hicache_host_mamba_used_states = 128
+        collector = MagicMock()
+        collector.last_log_time = -1e9  # past the 30 s window
+        reporter.metrics_collector = collector
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.metrics_reporter.ENABLE_METRICS_DEVICE_TIMER",
+            False,
+        ):
+            reporter._maybe_log_idle_metrics()
+
+        self.assertEqual(reporter.stats.hicache_host_used_tokens, 0)
+        self.assertEqual(reporter.stats.hicache_host_mamba_used_states, 0)
+        self.assertEqual(reporter.stats.hicache_host_mamba_total_states, 138)
+        collector.log_stats.assert_called_once_with(reporter.stats)
 
 
 if __name__ == "__main__":

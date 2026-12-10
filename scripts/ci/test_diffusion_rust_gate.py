@@ -16,22 +16,24 @@ class TestDiffusionRustGate(unittest.TestCase):
             "jobs"
         ]
         for name in ("rust-ext-build", "rust-ext-build-aarch64"):
-            for event in ("pull_request", "schedule", "workflow_dispatch"):
-                for main, jit, kernel, diffusion in (
-                    (False, False, False, True),
-                    (True, False, False, True),
-                    (False, True, False, True),
-                    (False, False, True, True),
-                    (False, False, False, False),
+            for event in ("pull_request_target", "schedule", "workflow_dispatch"):
+                for main, jit, kernel, diffusion, vlm in (
+                    (False, False, False, True, False),
+                    (True, False, False, True, False),
+                    (False, True, False, True, False),
+                    (False, False, True, True, False),
+                    (False, False, False, True, True),
+                    (False, False, False, False, False),
                 ):
                     with self.subTest(
-                        job=name, event=event, flags=(main, jit, kernel, diffusion)
+                        job=name, event=event, flags=(main, jit, kernel, diffusion, vlm)
                     ):
                         expression = jobs[name]["if"]
                         values = {
                             "github.event_name": event,
                             "needs.check-changes.result": "success",
                             "needs.call-gate.result": "success",
+                            "needs.call-gate.outputs.opted-in": "true",
                             "needs.check-changes.outputs.main_package": str(
                                 main
                             ).lower(),
@@ -42,6 +44,7 @@ class TestDiffusionRustGate(unittest.TestCase):
                             "needs.check-changes.outputs.multimodal_gen": str(
                                 diffusion
                             ).lower(),
+                            "needs.check-changes.outputs.vlm": str(vlm).lower(),
                         }
                         for key, value in values.items():
                             expression = expression.replace(key, repr(value))
@@ -53,20 +56,23 @@ class TestDiffusionRustGate(unittest.TestCase):
                             " ".join(expression.split()), {"__builtins__": {}}
                         )
                         expected = (
-                            event != "pull_request"
+                            event != "pull_request_target"
                             or not diffusion
                             or main
                             or jit
                             or kernel
+                            or vlm
                         )
                         self.assertEqual(actual, expected)
 
         caller = jobs["call-multimodal-gen-tests"]
         self.assertNotIn("rust-ext-build", caller["needs"])
         self.assertNotIn("rust_ext_artifact", caller["with"])
-        callee = (ROOT / ".github/workflows/pr-test-multimodal-gen.yml").read_text()
-        self.assertNotIn("download-rust-ext", callee)
-        self.assertNotIn("rust_ext_artifact", callee)
+        for workflow in ("pr-test-multimodal-gen.yml", "_diffusion-pr-test-stage.yml"):
+            with self.subTest(workflow=workflow):
+                callee = (ROOT / ".github/workflows" / workflow).read_text()
+                self.assertNotIn("download-rust-ext", callee)
+                self.assertNotIn("rust_ext_artifact", callee)
 
     def test_installer_preserves_srt_fallback(self):
         source = (ROOT / "scripts/ci/cuda/ci_install_dependency.sh").read_text()
@@ -107,10 +113,12 @@ rm -rf "$UV_VENV"
                 )
                 env = dict(
                     os.environ,
+                    GITHUB_EVENT_NAME="pull_request_target",
                     GITHUB_ENV=f"{tmp}/env",
                     GITHUB_PATH=f"{tmp}/path",
-                    # The per-job venv lives under /tmp; the persistent one is the
-                    # runner's real /opt/sglang-ci-py*, which this test must not touch.
+                    RUNNER_TEMP=tmp,
+                    CU_VERSION="cu130",  # inherited from the pre-upgrade CI image
+                    # Never let a failing test touch the runner's real /opt venv.
                     USE_VENV="1",
                     SGLANG_BUILD_RUST_EXTS="none",
                     SGLANG_RUST_BUILD_MODE="never",
@@ -124,11 +132,11 @@ rm -rf "$UV_VENV"
                     check=True,
                 )
                 self.assertIn(f"RESULT={expected}", result.stdout)
+                job_env = Path(env["GITHUB_ENV"]).read_text()
+                self.assertIn("CU_VERSION=cu134\n", job_env)
+                self.assertIn(f"SGLANG_CI_VENV_PATH={tmp}/sglang-ci-", job_env)
                 if extra == "diffusion":
-                    self.assertIn(
-                        "SGLANG_BUILD_RUST_EXTS=none",
-                        Path(env["GITHUB_ENV"]).read_text(),
-                    )
+                    self.assertIn("SGLANG_BUILD_RUST_EXTS=none", job_env)
 
 
 if __name__ == "__main__":

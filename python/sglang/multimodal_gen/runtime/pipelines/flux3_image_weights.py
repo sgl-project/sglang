@@ -56,10 +56,8 @@ def resolve_flux3_image_dit_quant_config(
     ignored_layers: list[str] | None = None,
 ) -> QuantizationConfig | None:
     from sglang.multimodal_gen.runtime.layers.quantization import (
+        ONLINE_QUANTIZATIONS,
         get_quantization_config,
-    )
-    from sglang.multimodal_gen.runtime.layers.quantization.method_names import (
-        canonical_quantization_method,
     )
     from sglang.multimodal_gen.runtime.utils.quantization_utils import (
         get_quant_config_from_safetensors_metadata,
@@ -73,9 +71,8 @@ def resolve_flux3_image_dit_quant_config(
             "FLUX.3 checkpoint already has quantization metadata; "
             "do not also set --quantization"
         )
-    quantization = canonical_quantization_method(quantization)
     quant_cls = get_quantization_config(quantization)
-    if quantization in {"fp8", "mxfp4", "convrot_int8"}:
+    if quantization in ONLINE_QUANTIZATIONS:
         return quant_cls(ignored_layers=ignored_layers)
     return quant_cls()
 

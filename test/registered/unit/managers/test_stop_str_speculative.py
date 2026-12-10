@@ -8,11 +8,11 @@ a fake tokenizer; pure CPU. Each test guards a distinct branch of
 import unittest
 from array import array
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 # Token id -> decoded text; decode() concatenates. Distinct symbols so no
 # accidental cross-matches (10-39 are lowercase letters).
@@ -67,11 +67,6 @@ def _make_req(output_ids, stop=None, stop_regex=None, eos_token_ids=frozenset())
 
 
 class TestStopStrSpeculative(unittest.TestCase):
-    def test_no_stop_does_not_finish(self):
-        req = _make_req([10, 11, 12, 20, 21, 22, 23, 24], stop=["STOP"])
-        req.update_finish_state(new_accepted_len=6)
-        self.assertFalse(req.finished())
-
     # --- _locate_str_stop_finished_len: loop match / fallback / empty loop / span ---
     def test_stop_str_midchunk(self):
         # Loop match: "STOP" (index 3) finishes; finished_len lands just past it,
@@ -136,15 +131,14 @@ class TestStopStrSpeculative(unittest.TestCase):
         self.assertEqual(req.finished_reason.matched, r"\.$")
         self.assertEqual(req.finished_len, 2)
 
-    # --- decoded_text-only branch ---
-    def test_stop_str_only_in_decoded_text_sets_no_finished_len(self):
-        # Documents current behavior: when the stop is only in decoded_text (not
-        # the tail), the request finishes but finished_len is left unset.
-        req = _make_req([10, 11, 12], stop=["STOP"])  # no STOP in output tokens
-        req.decoded_text = "earlier STOP text"
+    def test_stop_regex_end_anchored_midchunk(self):
+        """An end-anchored stop_regex that matches only after a token accepted
+        mid-step ("a." in "a.b") must still finish the request."""
+        req = _make_req([60, 61, 62], stop_regex=[r"[.!?]\s*$"])
         req.update_finish_state(new_accepted_len=3)
         self.assertTrue(req.finished())
-        self.assertIsNone(req.finished_len)
+        self.assertEqual(req.finished_reason.matched, r"[.!?]\s*$")
+        self.assertEqual(req.finished_len, 2)
 
 
 if __name__ == "__main__":

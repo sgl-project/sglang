@@ -19,7 +19,7 @@ MLP layers.
 """
 
 import logging
-from typing import Any, Dict, Optional, Tuple, cast
+from typing import Any, Dict, Optional, cast
 
 import torch
 from torch import nn
@@ -32,6 +32,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding, get_rope
@@ -39,23 +40,19 @@ from sglang.srt.layers.rotary_embedding.yarn import (
     yarn_find_correction_range,
     yarn_get_mscale,
 )
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.models.qwen2_moe import Qwen2MoeMLP as Qwen3MoeMLP
 from sglang.srt.models.qwen3_moe import (
     Qwen3MoeAttention,
     Qwen3MoeDecoderLayer,
     Qwen3MoeForCausalLM,
-    Qwen3MoeMLP,
     Qwen3MoeModel,
     Qwen3MoeSparseMoeBlock,
 )
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import add_prefix, is_cuda
+from sglang.srt.utils import is_cuda
 
 _is_cuda = is_cuda()
 
@@ -214,9 +211,6 @@ class MellumAttention(Qwen3MoeAttention):
             base=self.rope_theta,
             rope_scaling=rope_scaling,
         )
-        self.compatible_with_fused_kv_buffer = not isinstance(
-            self.rotary_emb, MRotaryEmbedding
-        )
         self.compatible_with_fused_qk_norm_rope = not isinstance(
             self.rotary_emb, MRotaryEmbedding
         ) and self.head_dim in (64, 128, 256)
@@ -239,7 +233,6 @@ class MellumAttention(Qwen3MoeAttention):
                 _yarn_factor != 1.0,
             )
         )
-        self._used_fused_qk_norm_rope_last_call = False
 
         self.attn = RadixAttention(
             self.num_heads,
@@ -249,6 +242,7 @@ class MellumAttention(Qwen3MoeAttention):
             layer_id=layer_id,
             sliding_window_size=sliding_window_size,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
@@ -284,7 +278,7 @@ class MellumAttention(Qwen3MoeAttention):
                 self._yarn_params["attention_factor"],
             )
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            self._used_fused_qk_norm_rope_last_call = True
+            rope_positions = None
         else:
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             q, k = apply_qk_norm(
@@ -295,23 +289,8 @@ class MellumAttention(Qwen3MoeAttention):
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
             )
-            q, k = self.rotary_emb(
-                positions,
-                q,
-                k,
-                fused_set_kv_buffer_arg=(
-                    create_fused_set_kv_buffer_arg(
-                        value=v,
-                        layer=self.attn,
-                        forward_batch=forward_batch,
-                    )
-                    if enable_fused_set_kv_buffer(forward_batch)
-                    and self.compatible_with_fused_kv_buffer
-                    else None
-                ),
-            )
-            self._used_fused_qk_norm_rope_last_call = False
-        return q, k, v
+            rope_positions = positions
+        return q, k, v, rope_positions
 
 
 class MellumDecoderLayer(Qwen3MoeDecoderLayer):
@@ -562,27 +541,6 @@ class MellumForCausalLM(Qwen3MoeForCausalLM):
             forward_batch,
             input_embeds,
             pp_proxy_tensors=pp_proxy_tensors,
-        )
-
-    @torch.no_grad()
-    def forward_split_prefill(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        forward_batch: ForwardBatch,
-        split_interval: Tuple[int, int],
-        input_embeds: Optional[torch.Tensor] = None,
-    ):
-        positions_device = (
-            input_embeds.device if input_embeds is not None else input_ids.device
-        )
-        positions = self._prepare_positions(positions, positions_device)
-        return super().forward_split_prefill(
-            input_ids,
-            positions,
-            forward_batch,
-            split_interval,
-            input_embeds,
         )
 
     def get_attention_sliding_window_size(self) -> Optional[int]:

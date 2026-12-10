@@ -1,15 +1,15 @@
 import logging
-import warnings
 from typing import TYPE_CHECKING
 
-from sglang.srt.arg_groups.overrides import (
+import torch
+
+from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     resolved_view,
 )
 from sglang.srt.configs.hybrid_arch import (
     glm5_next_config,
     hybrid_gdn_config,
-    hybrid_kda_config,
     hybrid_lightning_config,
     kimi_linear_config,
     mamba2_config,
@@ -20,15 +20,17 @@ from sglang.srt.configs.linear_attn_model_registry import (
     import_backend_class,
 )
 from sglang.srt.runtime_context import (
+    get_exec,
     get_parallel,
     get_platform,
     get_spec,
 )
-from sglang.srt.utils import get_device_capability, is_hip, is_musa, is_npu
+from sglang.srt.utils import get_device_capability, is_hip, is_musa, is_npu, is_sail
 
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_hip = is_hip()
+_is_sail = is_sail()
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 ATTENTION_BACKENDS = {}
+OOT_LINEAR_ATTENTION_BACKENDS = {}
 HYBRID_GDN_SM100_BACKENDS = {"triton", "trtllm_mha", "fa4", "flashinfer"}
 
 
@@ -50,23 +53,95 @@ def register_attention_backend(name):
     return decorator
 
 
+def register_oot_linear_attention_backend(backend_class_name, factory, platform_key):
+    """Register a platform factory for a linear-attention backend class."""
+    OOT_LINEAR_ATTENTION_BACKENDS.setdefault(platform_key, {})[backend_class_name] = (
+        factory
+    )
+
+
+def _check_runner_linear_attn_facts(runner) -> None:
+    """Fail unless this runner's model, and the recurrent state it binds, are
+    the ones its role's linear-attention kernels were resolved for."""
+    from sglang.srt.configs.model_execution import model_execution_config
+    from sglang.srt.layers.attention.linear.selection import (
+        LinearAttnFamily,
+        linear_attn_model_facts,
+    )
+    from sglang.srt.mem_cache.kv.decl import STATE_PART
+    from sglang.srt.utils import is_cuda
+
+    role = runner.model_role.value
+    entry = model_execution_config(runner.model_role)
+    if entry is None or entry.linear_attn_backends is None:
+        raise RuntimeError(
+            f"No linear-attention kernel choice was resolved for the {role} "
+            "model before its runner was built."
+        )
+    resolved = entry.linear_attn_facts
+
+    def bound_state_dtype():
+        # The state this runner's GDN kernels read: a draft's is the target's.
+        if not is_cuda():
+            return resolved.state_dtype
+        part = runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
+        return part.mamba_cache.temporal.dtype
+
+    facts = linear_attn_model_facts(
+        runner.model_config, state_dtype_of=bound_state_dtype
+    )
+    if facts == resolved:
+        return
+    if (
+        facts.family is LinearAttnFamily.GDN
+        and resolved.family is LinearAttnFamily.GDN
+        and facts.state_dtype != resolved.state_dtype
+    ):
+        raise RuntimeError(
+            f"The {role} runner's SSM state pool holds {facts.state_dtype}, but "
+            f"its linear-attention kernels were resolved for {resolved.state_dtype}."
+        )
+    raise RuntimeError(
+        f"The {role} runner's model ({facts}) differs from the one its "
+        f"linear-attention kernels were resolved for ({resolved})."
+    )
+
+
+def oot_linear_attention_backend_factory(backend_class_name):
+    """The current platform's replacement for a backend class, or None."""
+    from sglang.srt.platforms import current_platform
+
+    if not current_platform.is_out_of_tree():
+        return None
+    return OOT_LINEAR_ATTENTION_BACKENDS.get(
+        current_platform.get_dispatch_key_name(), {}
+    ).get(backend_class_name)
+
+
+def _create_linear_attention_backend(runner, fallback):
+    factory = (
+        oot_linear_attention_backend_factory(
+            f"{fallback.__module__}.{fallback.__qualname__}"
+        )
+        or fallback
+    )
+    backend = factory(runner)
+    if factory is not fallback:
+        logger.info("Using OOT linear attention backend: %s", type(backend).__name__)
+    return backend
+
+
 @register_attention_backend("flashinfer")
 def create_flashinfer_backend(runner):
-    import torch
-
     if not runner.use_mla_backend:
+        from sglang.srt.beam_search.shared_context_backend import (
+            flashinfer_backend_cls,
+        )
         from sglang.srt.layers.attention.flashinfer_backend import (
             FlashInferAttnBackend,
         )
 
-        # Init streams
-        if get_spec().speculative_algorithm == "EAGLE":
-            if (
-                not hasattr(runner, "plan_stream_for_flashinfer")
-                or not runner.plan_stream_for_flashinfer
-            ):
-                runner.plan_stream_for_flashinfer = torch.cuda.Stream()
-        return FlashInferAttnBackend(
+        return flashinfer_backend_cls(FlashInferAttnBackend)(
             runner, init_new_workspace=runner.init_new_workspace
         )
     else:
@@ -95,29 +170,24 @@ def create_llada2_cfg_flashinfer_backend(runner):
 def create_trtllm_mla_backend(runner):
     if not runner.use_mla_backend:
         raise ValueError("trtllm_mla backend can only be used with MLA models.")
+    _, decode_backend = attention_backends_of(resolved_view(runner.server_args))
     if get_parallel().dcp_enabled and get_spec().speculative_algorithm is not None:
-        _, decode_backend = attention_backends_of(resolved_view(runner.server_args))
         if decode_backend == "trtllm_mla":
             raise ValueError(
                 "trtllm_mla cannot serve decode context parallelism with speculative "
                 "decoding: it does not forward the cyclic DCP metadata to its decode "
                 "kernel and returns no rank-local LSE for the cross-rank merge. "
-                "Select cutedsl_mla or tokenspeed_mla."
+                "Select cutedsl_mla."
             )
+    if decode_backend == "cutedsl_mla" and runner.kv_cache_dtype == torch.float8_e4m3fn:
+        from sglang.srt.layers.attention.cutedsl_mla_backend import (
+            CuteDslMLAPrefillBackend,
+        )
+
+        return CuteDslMLAPrefillBackend(runner)
     from sglang.srt.layers.attention.trtllm_mla_backend import TRTLLMMLABackend
 
     return TRTLLMMLABackend(runner)
-
-
-@register_attention_backend("tokenspeed_mla")
-def create_tokenspeed_mla_backend(runner):
-    if not runner.use_mla_backend:
-        raise ValueError("tokenspeed_mla backend can only be used with MLA models.")
-    from sglang.srt.layers.attention.tokenspeed_mla_backend import (
-        TokenspeedMLABackend,
-    )
-
-    return TokenspeedMLABackend(runner)
 
 
 @register_attention_backend("cutedsl_mla")
@@ -145,15 +215,42 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_kpool,
+        is_deepseek_dsa,
+        is_llada_image_text_encoder,
+    )
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
     )
+
+    config = runner.model_config.hf_config
+    if is_deepseek_dsa(config) and get_dsa_index_kpool(config) > 1:
+        from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
+            AscendDSAAttnBackend,
+        )
+
+        return AscendDSAAttnBackend(runner)
+
+    if is_llada_image_text_encoder(config):
+        from sglang.srt.hardware_backend.npu.attention.ascend_llada2_cfg_backend import (
+            AscendLLaDA2CFGAttnBackend,
+        )
+
+        return AscendLLaDA2CFGAttnBackend(runner)
 
     return AscendAttnBackend(runner)
 
 
 @register_attention_backend("dsa")
 def create_dsa_backend(runner):
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+            SailDeepseekSparseAttnBackend,
+        )
+
+        return SailDeepseekSparseAttnBackend(runner)
+
     from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
     return DeepseekSparseAttnBackend(runner)
@@ -168,19 +265,13 @@ def create_qsa_backend(runner):
     return QwenSparseAttnBackend(runner)
 
 
-@register_attention_backend("nsa")
-def _create_nsa_compat(runner):
-    warnings.warn(
-        "attention-backend='nsa' is deprecated; use 'dsa' instead. "
-        "The alias will be removed in a future release.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return create_dsa_backend(runner)
-
-
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
+    if (_is_hip or _is_npu) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
+        platform = "HIP" if _is_hip else "NPU"
+        raise ValueError(
+            f"DeepSeek-V4 cutedsl_h16 prefill requires CUDA SM90, not {platform}."
+        )
     if _is_npu:
         from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
             DeepseekV4AscendAttnBackend,
@@ -208,6 +299,13 @@ def create_dsv4_backend(runner):
         return backend
 
 
+@register_attention_backend("ernie55")
+def create_ernie55_backend(runner):
+    from sglang.srt.layers.attention.ernie55_backend import Ernie5_5AttnBackend
+
+    return Ernie5_5AttnBackend(runner)
+
+
 @register_attention_backend("triton")
 def create_triton_backend(runner):
     assert not runner.model_config.is_encoder_decoder, (
@@ -217,6 +315,16 @@ def create_triton_backend(runner):
     from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
     return TritonAttnBackend(runner)
+
+
+@register_attention_backend("unlimited_ocr_v2")
+def create_unlimited_ocr_v2_backend(runner):
+    """Build the DASH block-sparse attention backend for Unlimited-OCR v2."""
+    from sglang.srt.layers.attention.unlimited_ocr_v2_backend import (
+        UnlimitedOCRV2AttnBackend,
+    )
+
+    return UnlimitedOCRV2AttnBackend(runner)
 
 
 @register_attention_backend("torch_native")
@@ -235,6 +343,13 @@ def create_flex_attention_backend(runner):
 
 @register_attention_backend("flashmla")
 def create_flashmla_backend(runner):
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.attention.flashmla_backend import (
+            SailFlashMLABackend,
+        )
+
+        return SailFlashMLABackend(runner)
+
     from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
 
     return FlashMLABackend(runner)
@@ -245,10 +360,19 @@ def create_flashattention_v3_backend(runner):
 
     major, minor = get_device_capability()
     if not _is_musa:
-        assert (major == 8 and not runner.use_mla_backend) or major == 9, (
+        assert (
+            major == 8 and (_is_sail or not runner.use_mla_backend)
+        ) or major == 9, (
             "FlashAttention v3 Backend requires SM>=80 and SM<=90. "
             "Please use `--attention-backend flashinfer`."
         )
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.attention.flashattention_backend import (
+                SailFlashAttentionBackend,
+            )
+
+            return SailFlashAttentionBackend(runner)
+
         from sglang.srt.layers.attention.flashattention_backend import (
             FlashAttentionBackend,
         )
@@ -268,10 +392,20 @@ def create_flashattention_v3_backend(runner):
 
 @register_attention_backend("fa4")
 def create_flashattention_v4_backend(runner):
-    if "DiffusionGemmaForBlockDiffusion" in runner.model_config.hf_config.architectures:
+    architectures = runner.model_config.hf_config.architectures or []
+    if "DiffusionGemmaForBlockDiffusion" in architectures:
         from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
 
         return TritonAttnBackend(runner, dllm_fa4=True)
+    if (
+        "NemotronLabsDiffusionModel" in architectures
+        and get_exec().dllm.dllm_algorithm is not None
+    ):
+        from sglang.srt.layers.attention.nemotron_labs_diffusion_backend import (
+            NemotronLabsDiffusionAttentionBackend,
+        )
+
+        return NemotronLabsDiffusionAttentionBackend(runner)
     from sglang.srt.layers.attention.flashattention_backend import (
         FlashAttentionBackend,
     )
@@ -368,22 +502,19 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
 
     from sglang.srt.configs.dots3 import Dots3Config
     from sglang.srt.configs.model_config import is_minimax_sparse
+    from sglang.srt.configs.step5 import Step5Config
 
-    if isinstance(runner.model_config.hf_text_config, Dots3Config):
+    if isinstance(runner.model_config.hf_text_config, (Dots3Config, Step5Config)):
         return runner.model_config.hf_text_config.wrap_attention_backend(
             runner, full_attn_backend
         )
 
     if is_minimax_sparse(runner.model_config.hf_config):
-        from sglang.srt.layers.attention.minimax_sparse_backend import (
-            MiniMaxHybridAttnBackend,
-            MiniMaxSparseAttnBackend,
+        from sglang.srt.layers.attention.minimax_sparse import (
+            build_minimax_attn_backend,
         )
 
-        sparse_backend = MiniMaxSparseAttnBackend(runner)
-        return MiniMaxHybridAttnBackend(
-            full_attn_backend, sparse_backend, sparse_backend.sparse_layer_ids
-        )
+        return build_minimax_attn_backend(runner, full_attn_backend)
 
     if cfg := mambaish_config(runner.model_config):
         from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
@@ -403,20 +534,13 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             )
 
         from sglang.kernels.ops.attention.fla.utils import check_environments
-        from sglang.srt.layers.attention.linear.kda_backend import (
-            KDAAttnBackend,
-            flashinfer_kda_prefill_default,
-        )
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
         from sglang.srt.layers.attention.linear.lightning_backend import (
             LightningAttentionBackend,
-        )
-        from sglang.srt.layers.attention.linear.utils import (
-            resolve_linear_attn_backends,
         )
         from sglang.srt.utils import (
             is_blackwell,
             is_npu,
-            is_xpu,
         )
 
         if not is_npu():
@@ -426,13 +550,8 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             )
             from sglang.srt.layers.attention.linear.gdn_backend import (
                 GDNAttnBackend,
-                flashinfer_gdn_prefill_default,
             )
 
-            if is_xpu():
-                from sglang.srt.hardware_backend.xpu.attention.xpu_gdn_backend import (
-                    XpuGDNAttnBackend as GDNAttnBackend,
-                )
         else:
             from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
                 AscendGDNAttnBackend as GDNAttnBackend,
@@ -445,14 +564,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             )
 
         check_environments()
-        prefill_default = None
-        if hybrid_gdn_config(runner.model_config) is not None and not is_npu():
-            prefill_default = flashinfer_gdn_prefill_default(runner)
-        elif hybrid_kda_config(runner.model_config) is not None and not is_npu():
-            prefill_default = flashinfer_kda_prefill_default(runner)
-        runner.linear_attn_backends = resolve_linear_attn_backends(
-            prefill_default=prefill_default
-        )
+        _check_runner_linear_attn_facts(runner)
         hybrid_backend_cls = HybridLinearAttnBackend
         if hybrid_gdn_config(runner.model_config) is not None:
             if is_blackwell():
@@ -478,7 +590,9 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     "ascend backend is the only supported backend on NPU for hybrid GDN models, use --attention-backend ascend to specify the backend."
                 )
             logger.info(f"Using hybrid linear attention backend for hybrid GDN models.")
-            linear_attn_backend = GDNAttnBackend(runner)
+            linear_attn_backend = _create_linear_attention_backend(
+                runner, GDNAttnBackend
+            )
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
             if is_qwen_qsa(runner.model_config.hf_config):
@@ -536,12 +650,29 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     AscendKDAHybridLinearAttnBackend,
                 )
 
-                linear_attn_backend = AscendKDAAttnBackend(runner)
+                linear_attn_backend = _create_linear_attention_backend(
+                    runner, AscendKDAAttnBackend
+                )
                 hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
             else:
-                linear_attn_backend = KDAAttnBackend(runner)
+                linear_attn_backend = _create_linear_attention_backend(
+                    runner, KDAAttnBackend
+                )
         elif glm5_next_config(runner.model_config) is not None:
-            linear_attn_backend = KDAAttnBackend(runner)
+            if _is_npu:
+                from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
+                    AscendKDAAttnBackend,
+                    AscendKDAHybridLinearAttnBackend,
+                )
+
+                linear_attn_backend = _create_linear_attention_backend(
+                    runner, AscendKDAAttnBackend
+                )
+                hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
+            else:
+                linear_attn_backend = _create_linear_attention_backend(
+                    runner, KDAAttnBackend
+                )
         elif hybrid_lightning_config(runner.model_config) is not None:
             linear_attn_backend = LightningAttentionBackend(runner)
         else:
@@ -549,7 +680,9 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             if spec_result is not None:
                 spec, cfg = spec_result
                 BackendClass = import_backend_class(spec.backend_class_name)
-                linear_attn_backend = BackendClass(runner)
+                linear_attn_backend = _create_linear_attention_backend(
+                    runner, BackendClass
+                )
                 if spec.hybrid_backend_class_name is not None:
                     hybrid_backend_cls = import_backend_class(
                         spec.hybrid_backend_class_name
@@ -577,3 +710,16 @@ def create_intel_xpu_backend(runner):
     from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
     return XPUAttentionBackend(runner)
+
+
+@register_attention_backend("mlu")
+def create_mlu_backend(runner):
+    if runner.use_mla_backend:
+        from sglang.srt.hardware_backend.mlu.attention.mla_backend import (
+            MLUMLABackend,
+        )
+
+        return MLUMLABackend(runner)
+    from sglang.srt.hardware_backend.mlu.attention.mha_backend import MLUMHABackend
+
+    return MLUMHABackend(runner)

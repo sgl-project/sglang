@@ -2,6 +2,7 @@
 title: DeepSeek-OCR
 metatags:
     description: "Deploy DeepSeek-OCR with SGLang - high-accuracy text extraction from images and documents for OCR tasks."
+modalities: [text]
 ---
 
 ## 1. Model Introduction
@@ -25,8 +26,6 @@ For more details, please refer to the [official DeepSeek-OCR repository](https:/
 ## 2. SGLang Installation
 
 Please refer to the [official SGLang installation guide](../../../docs/get-started/install) for installation instructions.
-
-For SGLang CPU installation, please refer to the [CPU version installation guide](../../../docs/hardware-platforms/cpu_server#installation).
 
 ## 3. Model Deployment
 
@@ -123,7 +122,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --host 127.0.0.1 \
   --port 8000 \
@@ -192,7 +191,7 @@ python3 -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --host 127.0.0.1 \
   --port 8000 \

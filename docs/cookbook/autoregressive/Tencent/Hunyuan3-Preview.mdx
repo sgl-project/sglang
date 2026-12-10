@@ -2,6 +2,7 @@
 title: Hy3 preview
 metatags:
     description: "Deploy Tencent Hy3 preview BF16 (~276B / ~20B active MoE) on NVIDIA GPUs with SGLang — hybrid thinking, native tool calling, 256K context, and built-in MTP speculative decoding."
+modalities: [text]
 ---
 
 ## 1. Model Introduction
@@ -83,9 +84,59 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, quantization, and feature capabilities.
 
-import { Hunyuan3PreviewDeployment } from '/src/snippets/autoregressive/hunyuan3-preview-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config as previewConfig } from "/src/snippets/configs/tencent/hy3-preview.jsx";
 
-<Hunyuan3PreviewDeployment />
+<Deployment config={previewConfig} />
+
+<a id="ascend-setup" />
+
+<Accordion title="Ascend A3 setup">
+
+Use a Linux Atlas 800I A3 server with an installed Ascend driver and firmware. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) for the CANN, TorchNPU, and SGLang component versions.
+
+For Docker, pull the image used by the Ascend Hy3 deployment tutorial:
+
+```bash
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+```
+
+Set `MODEL_PATH` to the model directory on the host and open a container shell. The command exposes all 16 logical devices, mounts the driver and model directory, and allocates 64 GiB of shared memory:
+
+```bash
+MODEL_PATH="/path/to/Hy3-preview"
+
+docker run --rm -it --privileged --network host --shm-size=64g \
+  --device=/dev/davinci0 --device=/dev/davinci1 --device=/dev/davinci2 --device=/dev/davinci3 \
+  --device=/dev/davinci4 --device=/dev/davinci5 --device=/dev/davinci6 --device=/dev/davinci7 \
+  --device=/dev/davinci8 --device=/dev/davinci9 --device=/dev/davinci10 --device=/dev/davinci11 \
+  --device=/dev/davinci12 --device=/dev/davinci13 --device=/dev/davinci14 --device=/dev/davinci15 \
+  --device=/dev/davinci_manager --device=/dev/hisi_hdc \
+  -v /etc/ascend_install.info:/etc/ascend_install.info \
+  -v /usr/local/sbin:/usr/local/sbin \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+  -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+  -v /var/queue_schedule:/var/queue_schedule \
+  -v "$MODEL_PATH:$MODEL_PATH:ro" \
+  --entrypoint bash \
+  swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051
+```
+
+Initialize the CANN and Ascend Transformer Boost environments inside the container, then run the **Python** output from the command panel:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+npu-smi info
+```
+
+Adjust the installation paths to your environment. Confirm that all 16 logical devices are available before starting the server.
+
+Download the complete [Hy3 preview BF16 checkpoint](https://huggingface.co/tencent/Hy3-preview) to a local directory. This example uses one Atlas 800I A3 server with 16 logical devices.
+
+In the deployment panel, open **Env** and set **MODEL_PATH** to the mounted directory. Run the generated **Python** command inside the container, then send the **cURL** request once the server is ready.
+
+</Accordion>
 
 ### 3.2 Configuration Tips
 
@@ -495,7 +546,7 @@ TODO — replace with real tool-call accuracy after benchmark run on Hy3-preview
 - Benchmark Command:
 
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model tencent/Hy3-preview \
   --dataset-name random \
@@ -516,7 +567,7 @@ TODO — replace with real low-concurrency output on Hy3-preview (BF16).
 - Benchmark Command:
 
 ```bash Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.serving \
   --backend sglang \
   --model tencent/Hy3-preview \
   --dataset-name random \

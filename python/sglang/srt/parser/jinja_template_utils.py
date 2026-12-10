@@ -7,9 +7,10 @@ including content format detection and message processing.
 import logging
 
 import jinja2
+import jinja2.meta
 import transformers.utils.chat_template_utils as hf_chat_utils
 
-from sglang.srt.utils import GLM_MEDIA_CONFIG_KEYS, ImageData, VideoData
+from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS, ImageData, VideoData
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +181,48 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
     return False
 
 
+def jinja_template_reads_variable(chat_template: str, name: str) -> bool:
+    """Whether the template reads the top-level render variable ``name``."""
+    if not isinstance(chat_template, str):
+        return False
+    jinja_ast = _try_extract_ast(chat_template)
+    return jinja_ast is not None and name in jinja2.meta.find_undeclared_variables(
+        jinja_ast
+    )
+
+
+def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
+    if not isinstance(chat_template, str):
+        return False
+
+    jinja_ast = _try_extract_ast(chat_template)
+    if jinja_ast is None:
+        return False
+
+    def is_reasoning_content(node: jinja2.nodes.Node) -> bool:
+        return (
+            isinstance(node, jinja2.nodes.Const) and node.value == "reasoning_content"
+        )
+
+    return (
+        any(
+            node.attr == "reasoning_content"
+            for node in jinja_ast.find_all(jinja2.nodes.Getattr)
+        )
+        or any(
+            is_reasoning_content(node.arg)
+            for node in jinja_ast.find_all(jinja2.nodes.Getitem)
+        )
+        or any(
+            isinstance(call.node, jinja2.nodes.Getattr)
+            and call.node.attr == "get"
+            and call.args
+            and is_reasoning_content(call.args[0])
+            for call in jinja_ast.find_all(jinja2.nodes.Call)
+        )
+    )
+
+
 def process_content_for_template_format(
     msg_dict: dict,
     content_format: str,
@@ -208,6 +251,21 @@ def process_content_for_template_format(
         # Already a string or None, no processing needed
         return {k: v for k, v in msg_dict.items() if v is not None}
 
+    # Templates read prior-turn reasoning from reasoning_content, not from content
+    # parts, so fold assistant thinking parts into it unless it is set, even to "".
+    if (
+        msg_dict.get("role") == "assistant"
+        and msg_dict.get("reasoning_content") is None
+    ):
+        thinking = [
+            chunk["thinking"] if chunk.get("thinking") is not None else chunk["text"]
+            for chunk in msg_dict["content"]
+            if isinstance(chunk, dict)
+            and chunk.get("type") in ("thinking", "reasoning")
+        ]
+        if thinking:
+            msg_dict = {**msg_dict, "reasoning_content": "".join(thinking)}
+
     if content_format == "openai" or use_dpsk_v32_encoding:
         # OpenAI format: preserve structured content list, normalize types
         # V32 encoding: extract multimodal data but convert content to string
@@ -229,6 +287,7 @@ def process_content_for_template_format(
                             detail=image_obj.get("detail") or "auto",
                             max_dynamic_patch=mdp,
                             content_hash=image_obj.get("content_hash"),
+                            max_long_side_pixel=image_obj.get("max_long_side_pixel"),
                         )
                     )
 
@@ -246,7 +305,8 @@ def process_content_for_template_format(
                     }
                     if mdp is not None:
                         preprocess_kwargs["max_dynamic_patch"] = mdp
-                    if not preprocess_kwargs:
+                    max_long_side_pixel = video_obj.get("max_long_side_pixel")
+                    if not preprocess_kwargs and max_long_side_pixel is None:
                         video_data.append(chunk["video_url"]["url"])
                     else:
                         # VideoData survives load_video on every processor; a
@@ -254,7 +314,8 @@ def process_content_for_template_format(
                         video_data.append(
                             VideoData(
                                 url=video_obj["url"],
-                                preprocess_kwargs=preprocess_kwargs,
+                                preprocess_kwargs=preprocess_kwargs or None,
+                                max_long_side_pixel=max_long_side_pixel,
                             )
                         )
                     if chunk.get("modalities"):

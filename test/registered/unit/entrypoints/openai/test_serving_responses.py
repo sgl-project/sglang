@@ -1,19 +1,19 @@
-import argparse
 import asyncio
 import sys
-import unittest
-from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, Mock, patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import orjson
 import pytest
+from fastapi.responses import ORJSONResponse
 from openai.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
     ResponseReasoningItem,
 )
-from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
-from openai_harmony import Conversation, Message, Role, ToolNamespaceConfig
+from openai_harmony import Author, Conversation, Message, Role
+from pydantic import ValidationError
+from transformers.utils.chat_template_utils import _compile_jinja_template
 from utils import (
     MockTemplateManager,
     MockTokenizerManager,
@@ -22,13 +22,17 @@ from utils import (
     event_payloads,
     make_serving,
 )
+from xgrammar import Grammar
+from xgrammar.testing import _is_grammar_accept_string
 
 from sglang.srt.entrypoints.context import (
     HarmonyContext,
     SimpleContext,
+    StreamingHarmonyContext,
 )
-from sglang.srt.entrypoints.harmony_utils import get_encoding
+from sglang.srt.entrypoints.harmony_utils import get_encoding, parse_remaining_state
 from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionMessageGenericParam,
     MessageProcessingResult,
     RequestResponseMetadata,
     ResponsesRequest,
@@ -36,23 +40,253 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
-    _build_output_text_logprobs,
-    _should_emit_normal_text_as_message,
+    _MediaInputValidationError,
 )
-from sglang.srt.function_call.core_types import ToolCallItem
+from sglang.srt.parser.jinja_template_utils import (
+    detect_jinja_template_content_format,
+    process_content_for_template_format,
+)
+from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_detection import ReasoningToggleConfig
-from sglang.srt.runtime_context import get_serving, publish, reset_context
-from sglang.srt.sampling.sampling_params import (
-    REQUEST_REASONING_END_TOKEN_IDS_KEY,
+from sglang.srt.runtime_context import (
+    get_context,
+    publish,
+    reset_context,
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_override
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class InputMessageConstructionTestCase(CustomTestCase):
+    @staticmethod
+    def _history_call(arguments, **extra):
+        return {
+            "type": "function_call",
+            "call_id": "call_weather",
+            "name": "weather",
+            "arguments": arguments,
+            **extra,
+        }
+
+    def test_fresh_invalid_function_arguments_return_input_error(self):
+        for arguments in (
+            '{"city": "Beij',
+            "[]",
+            '"city"',
+            "1",
+            "true",
+            "null",
+            [],
+            1,
+            False,
+        ):
+            for stream, use_harmony in ((False, False), (True, False), (False, True)):
+                with self.subTest(
+                    arguments=arguments, stream=stream, use_harmony=use_harmony
+                ):
+                    serving = make_serving()
+                    serving.use_harmony = use_harmony
+                    status = (
+                        {} if isinstance(arguments, str) else {"status": "incomplete"}
+                    )
+                    request = ResponsesRequest(
+                        model="x",
+                        input=[
+                            {"role": "user", "content": "weather?"},
+                            self._history_call(arguments, **status),
+                        ],
+                        stream=stream,
+                        store=False,
+                    )
+                    response = asyncio.run(serving.create_responses(request))
+                    self.assertIsInstance(response, ORJSONResponse)
+                    self.assertEqual(response.status_code, 400)
+                    error = orjson.loads(response.body)["error"]
+                    self.assertEqual(error["type"], "invalid_request_error")
+                    self.assertEqual(error["param"], "input")
+                    self.assertEqual(
+                        error["message"],
+                        "input[1] (call_id='call_weather'): function_call "
+                        "arguments must be a valid JSON object",
+                    )
+                    serving.tokenizer_manager.generate_request.assert_not_called()
+
+    def test_accepted_function_arguments_reach_rendering(self):
+        class Rendered(Exception):
+            pass
+
+        for arguments, extra, expected in (
+            ('{ "city": "Beijing" }', {}, '{ "city": "Beijing" }'),
+            ("{}", {}, "{}"),
+            ("", {}, "{}"),
+            ("  ", {}, "{}"),
+            (None, {}, "{}"),
+            ({"city": "Beijing"}, {}, '{"city":"Beijing"}'),
+            # A truncated call this server emitted, echoed back by a stateless client.
+            ('{"city": "Beij', {"status": "incomplete"}, "{}"),
+            ('{"city": "Beij', {"status": "in_progress"}, "{}"),
+        ):
+            for use_harmony in (False, True):
+                with self.subTest(arguments=arguments, use_harmony=use_harmony):
+                    serving = make_serving()
+                    serving.use_harmony = use_harmony
+                    request = ResponsesRequest(
+                        model="x",
+                        input=[self._history_call(arguments, **extra)],
+                        store=False,
+                    )
+                    target = (
+                        "_make_request_with_harmony" if use_harmony else "_make_request"
+                    )
+                    with patch.object(serving, target, side_effect=Rendered):
+                        with self.assertRaises(Rendered):
+                            asyncio.run(serving.create_responses(request))
+                    if not use_harmony:
+                        messages = serving._construct_input_messages(request)
+                        self.assertEqual(
+                            messages[0]["tool_calls"][0]["function"]["arguments"],
+                            expected,
+                        )
+
+    def test_harmony_truncated_call_echo_reaches_rendering(self):
+        class Rendered(Exception):
+            pass
+
+        parser = Mock(
+            current_content='{"city": "Beij',
+            current_role=Role.ASSISTANT,
+            current_recipient="functions.weather",
+            current_channel="commentary",
+        )
+        (item,) = parse_remaining_state(parser)
+        serving = make_serving()
+        serving.use_harmony = True
+        request = ResponsesRequest(model="x", input=[item.model_dump()], store=False)
+        with patch.object(serving, "_make_request_with_harmony", side_effect=Rendered):
+            with self.assertRaises(Rendered):
+                asyncio.run(serving.create_responses(request))
+
+    def test_harmony_malformed_call_is_marked_incomplete(self):
+        for arguments, status in (('{"city": "Beij', "incomplete"), ("{}", None)):
+            with self.subTest(arguments=arguments):
+                message = (
+                    Message.from_role_and_content(Role.ASSISTANT, arguments)
+                    .with_channel("commentary")
+                    .with_recipient("functions.weather")
+                )
+                context = Mock(
+                    messages=[message],
+                    num_init_messages=0,
+                    parser=Mock(current_content=""),
+                )
+                (item,) = make_serving()._make_response_output_items_with_harmony(
+                    context
+                )
+                self.assertEqual(item.status, status)
+
+    @staticmethod
+    def _streamed_calls(parser, text, finish, tools):
+        serving = make_serving()
+        serving.reasoning_parser = None
+        serving.tool_call_parser = parser
+        request = ResponsesRequest(
+            model="x", input="weather?", tools=tools, stream=True, store=False
+        )
+        last = engine_chunk(text, finish=True)
+        last["meta_info"]["finish_reason"] = {"type": finish}
+        events = StreamFixture(serving, request).run_seq(
+            [engine_chunk(text[: len(text) // 2]), last]
+        )
+        calls = [
+            payload["item"]
+            for kind, payload in events
+            if kind == "response.output_item.done"
+            and payload["item"]["type"] == "function_call"
+        ]
+        return serving, calls
+
+    def test_streamed_malformed_call_echo_reaches_rendering(self):
+        class Rendered(Exception):
+            pass
+
+        text = (
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.weather:0"
+            '<|tool_call_argument_begin|>{"city": "Beij'
+        )
+        tools = [{"type": "function", "name": "weather"}]
+        # Cut off by the token limit, or malformed JSON the model ended normally.
+        for finish in ("length", "stop"):
+            with self.subTest(finish=finish):
+                serving, (call,) = self._streamed_calls("kimi_k2", text, finish, tools)
+                self.assertEqual(call["arguments"], '{"city": "Beij')
+                self.assertEqual(call["status"], "incomplete")
+
+                # A stateless client replays the streamed call with its result.
+                replay = ResponsesRequest(
+                    model="x",
+                    input=[
+                        {"role": "user", "content": "weather?"},
+                        call,
+                        {
+                            "type": "function_call_output",
+                            "call_id": call["call_id"],
+                            "output": "Error: arguments are not valid JSON",
+                        },
+                    ],
+                    tools=tools,
+                    store=False,
+                )
+                with patch.object(serving, "_make_request", side_effect=Rendered):
+                    with self.assertRaises(Rendered):
+                        asyncio.run(serving.create_responses(replay))
+
+    def test_streamed_finished_call_stays_completed_when_next_is_cut_off(self):
+        # The parser still holds the second call when the token limit hits.
+        text = (
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.weather:0"
+            '<|tool_call_argument_begin|>{"city": "Paris"}<|tool_call_end|>'
+            "<|tool_call_begin|>functions.weather:1"
+        )
+        tools = [{"type": "function", "name": "weather"}]
+        _, (call,) = self._streamed_calls("kimi_k2", text, "length", tools)
+        self.assertEqual(call["arguments"], '{"city": "Paris"}')
+        self.assertEqual(call["status"], "completed")
+
+    def test_streamed_call_closed_before_length_stays_completed(self):
+        text = (
+            '<|open|>tools<|sep|><|open|>call tool="weather" index="1"<|sep|>'
+            '<|open|>argument key="city" type="string"<|sep|>Beijing'
+            "<|close|>argument<|sep|><|close|>call<|sep|>"
+        )
+        tools = [{"type": "function", "name": "weather"}]
+        _, (call,) = self._streamed_calls("kimi_k3", text, "length", tools)
+        self.assertEqual(call["arguments"], '{"city": "Beijing"}')
+        self.assertEqual(call["status"], "completed")
+
+    def test_stored_invalid_arguments_keep_legacy_fallback(self):
+        class Rendered(Exception):
+            pass
+
+        for arguments in ('{"city": "Beij', "[]", "null", [], False):
+            with self.subTest(arguments=arguments):
+                serving = make_serving()
+                serving.enable_response_store = True
+                serving.response_store["resp_prev"] = Mock(id="resp_prev", output=[])
+                serving.msg_store["resp_prev"] = [self._history_call(arguments)]
+                request = ResponsesRequest(
+                    model="x", previous_response_id="resp_prev", input="continue"
+                )
+                with patch.object(serving, "_make_request", side_effect=Rendered):
+                    with self.assertRaises(Rendered):
+                        asyncio.run(serving.create_responses(request))
+                messages = serving._construct_input_messages(request)
+                self.assertEqual(
+                    messages[0]["tool_calls"][0]["function"]["arguments"], "{}"
+                )
+
     def test_previous_response_replays_assistant_text_not_instructions(self):
         serving = make_serving()
         prev_response = Mock(id="resp_prev")
@@ -214,382 +448,228 @@ class InputMessageConstructionTestCase(CustomTestCase):
             self.assertEqual(actual[:2], expected[:2])
             self.assertEqual(actual[2:], messages[2:] + expected[2:])
 
-    def test_harmony_replays_output_text_and_encoded_reasoning(self):
-        from sglang.srt.entrypoints.harmony_utils import parse_response_input
-        from sglang.srt.entrypoints.openai.responses_adapters import (
-            encode_reasoning_state,
-        )
-
-        message = parse_response_input(
-            {
-                "type": "message",
-                "role": "assistant",
-                "content": [
-                    {"type": "output_text", "text": "assistant-only secret 42"},
-                ],
-                "phase": "final_answer",
-            },
-            [],
-        )
-        self.assertEqual(message.content[0].text, "assistant-only secret 42")
-        reasoning = parse_response_input(
-            {
-                "type": "reasoning",
-                "encrypted_content": encode_reasoning_state("private plan"),
-            },
-            [],
-        )
-        self.assertEqual(reasoning.content[0].text, "private plan")
-        self.assertEqual(reasoning.channel, "analysis")
-
-    def test_harmony_replays_dict_tool_calls_and_results_in_one_input(self):
-        serving = make_serving()
-        request = ResponsesRequest(
-            model="x",
-            input=[
-                {
-                    "type": "function_call",
-                    "name": "lookup",
-                    "call_id": "call_1",
-                    "arguments": "{}",
-                },
-                {
-                    "type": "function_call_output",
-                    "call_id": "call_1",
-                    "output": [{"type": "output_text", "text": "result"}],
-                },
-            ],
-            store=False,
-        )
-        messages = serving._construct_input_messages_with_harmony(request, None)
-        self.assertEqual(messages[-1].author.name, "functions.lookup")
-        self.assertEqual(messages[-1].content[0].text, "result")
-
-    def test_harmony_message_channels_map_to_phases(self):
-        from sglang.srt.entrypoints.harmony_utils import (
-            parse_output_message,
-            parse_response_input,
-        )
-
-        for phase in ("commentary", "final_answer"):
-            message = parse_response_input(
-                {
-                    "role": "assistant",
-                    "content": "answer",
-                    "phase": phase,
-                },
-                [],
-            )
-            (item,) = parse_output_message(message)
-            self.assertEqual(item.phase, phase)
-            self.assertEqual(item.content[0].text, "answer")
-
-    def test_replay_preserves_different_assistant_phases(self):
-        serving = make_serving()
-        request = ResponsesRequest(
-            model="x",
-            input=[
-                {"role": "assistant", "content": "working", "phase": "commentary"},
-                {"role": "assistant", "content": "answer", "phase": "final_answer"},
-            ],
-            store=False,
-        )
-        messages = serving._construct_input_messages(request)
-        self.assertEqual([m["phase"] for m in messages], ["commentary", "final_answer"])
-        self.assertEqual([m["content"] for m in messages], ["working", "answer"])
-
-    def test_input_parts_normalized_for_chat_templates(self):
-        serving = make_serving()
-        request = ResponsesRequest(
-            model="x",
-            input=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "what is this?"},
+    def test_replay_keeps_commentary_with_ordered_tool_calls(self):
+        """Splitting commentary from its calls inserts an assistant sampling
+        boundary before those calls, so replay must preserve one logical turn."""
+        for call_count in (1, 2):
+            with self.subTest(call_count=call_count):
+                serving = make_serving()
+                calls = [
+                    {
+                        "type": "function_call",
+                        "call_id": f"call_{index}",
+                        "name": f"tool_{index}",
+                        "arguments": f'{{"index":{index}}}',
+                    }
+                    for index in range(call_count)
+                ]
+                outputs = [
+                    {
+                        "type": "function_call_output",
+                        "call_id": f"call_{index}",
+                        "output": f"result {index}",
+                    }
+                    for index in range(call_count)
+                ]
+                request = ResponsesRequest(
+                    model="x",
+                    input=[
                         {
-                            "type": "input_image",
-                            "image_url": "http://example.com/cat.png",
+                            "type": "reasoning",
+                            "summary": [{"type": "summary_text", "text": "plan"}],
+                        },
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": "working",
+                            "phase": "commentary",
+                        },
+                        *calls,
+                        *outputs,
+                        {
+                            "type": "reasoning",
+                            "summary": [{"type": "summary_text", "text": "conclusion"}],
+                        },
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": "answer",
+                            "phase": "final_answer",
                         },
                     ],
-                }
+                    store=False,
+                )
+
+                messages = serving._construct_input_messages(request)
+
+                self.assertEqual(
+                    messages,
+                    [
+                        {
+                            "role": "assistant",
+                            "reasoning_content": "plan",
+                            "phase": "commentary",
+                            "content": "working",
+                            "tool_calls": [
+                                {
+                                    "id": f"call_{index}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": f"tool_{index}",
+                                        "arguments": f'{{"index":{index}}}',
+                                    },
+                                }
+                                for index in range(call_count)
+                            ],
+                        },
+                        *[
+                            {
+                                "role": "tool",
+                                "tool_call_id": f"call_{index}",
+                                "content": f"result {index}",
+                            }
+                            for index in range(call_count)
+                        ],
+                        {
+                            "role": "assistant",
+                            "reasoning_content": "conclusion",
+                            "phase": "final_answer",
+                            "content": "answer",
+                        },
+                    ],
+                )
+
+        boundary_request = ResponsesRequest(
+            model="x",
+            input=[
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "intermediate",
+                    "phase": "commentary",
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "done",
+                    "phase": "final_answer",
+                },
             ],
             store=False,
         )
-
-        messages = serving._construct_input_messages(request)
-
         self.assertEqual(
-            messages,
+            serving._construct_input_messages(boundary_request),
             [
                 {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "what is this?"},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": "http://example.com/cat.png",
-                                "detail": "auto",
-                            },
-                        },
-                    ],
-                }
+                    "role": "assistant",
+                    "content": "intermediate",
+                    "phase": "commentary",
+                },
+                {"role": "assistant", "content": "done", "phase": "final_answer"},
             ],
         )
 
-    def test_previous_response_id_input_list_does_not_call_copy_module(self):
-        serving = make_serving()
-        serving.use_harmony = True
-        prev = Mock(id="resp_prev")
-        prev.output = [
-            ResponseFunctionToolCall(
-                arguments="{}",
-                call_id="call_x",
-                name="t",
-                type="function_call",
-                id="fc_x",
-                status="completed",
-            )
-        ]
-        request = ResponsesRequest(
-            model="x",
-            input=[{"role": "user", "content": "hi"}],
-            previous_response_id="resp_prev",
-            store=False,
-        )
-        try:
-            serving._construct_input_messages_with_harmony(request, prev)
-        except TypeError as exc:
-            self.fail(f"copy() module-call regression: {exc}")
-        except Exception:
-            pass
 
-
-class ChatToolForwardingTestCase(CustomTestCase):
-    def test_make_request_passes_function_tools_to_chat_processing(self):
-        serving = make_serving()
-        seen = {}
-
-        def fake_process(chat_request, is_multimodal):
-            seen["tools"] = chat_request.tools
-            seen["tool_choice"] = chat_request.tool_choice
-            seen["parallel_tool_calls"] = chat_request.parallel_tool_calls
-            return MessageProcessingResult(
-                prompt="prompt",
-                prompt_ids=[1, 2, 3],
-                image_data=None,
-                audio_data=None,
-                video_data=None,
-                modalities=[],
-                stop=["</s>"],
-                tool_call_constraint=("json_schema", {"type": "object"}),
-            )
-
-        serving._process_messages = Mock(side_effect=fake_process)
-        request = ResponsesRequest(
-            model="x",
-            input="call the tool",
-            tools=[
-                {
+class ResponseTemplateRequiredToolTestCase(CustomTestCase):
+    # Every field is delimited, so the template gives no field to the JSON.
+    TEMPLATE = {
+        "start_anchor": "<assistant>",
+        "fields": {
+            "thinking": {"open": "<think>", "close": "</think>"},
+            "content": {"open": "<answer>", "close": "</answer>"},
+            "tool_calls": {
+                "open_pattern": r"<call:(?P<name>\w+)>",
+                "close": "</call>",
+                "content": "json",
+                "repeats": True,
+                "transform": {
                     "type": "function",
-                    "name": "lookup",
-                    "parameters": {"type": "object"},
-                }
-            ],
-            tool_choice="required",
-            parallel_tool_calls=False,
-            store=False,
-        )
+                    "function": {"name": "{name}", "arguments": "{content}"},
+                },
+            },
+        },
+    }
 
-        messages, request_prompts, engine_prompts, processed = asyncio.run(
-            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
-        )
+    # A call after the reasoning, closed by the tool closer detokenization keeps.
+    _CALL = (
+        '<think>Check the forecast.</think><call:get_weather>{"city": "Paris"}</call>'
+    )
+    _BEAM = {"reasoning_parser": "beam", "tool_call_parser": "beam"}
 
-        self.assertEqual(messages, [{"role": "user", "content": "call the tool"}])
-        self.assertEqual(request_prompts, [[1, 2, 3]])
-        self.assertEqual(engine_prompts, [[1, 2, 3]])
-        self.assertEqual(seen["tools"][0].function.name, "lookup")
-        self.assertEqual(seen["tool_choice"], "required")
-        self.assertFalse(seen["parallel_tool_calls"])
-        self.assertEqual(processed.tool_call_constraint[0], "json_schema")
+    @staticmethod
+    def _output(text, matched):
+        return {
+            "text": text,
+            "meta_info": {
+                "prompt_tokens": 3,
+                "completion_tokens": 9,
+                "cached_tokens": 0,
+                "finish_reason": {"type": "stop", "matched": matched},
+            },
+        }
 
-    def test_harmony_forced_choices_explain_missing_routing_constraints(self):
+    def _respond(
+        self,
+        stream,
+        *,
+        output,
+        reasoning_parser="response_template",
+        tool_call_parser="response_template",
+        **request_fields,
+    ):
         serving = make_serving()
-        serving.use_harmony = True
-        for choice in ("none", "required", {"type": "function", "name": "lookup"}):
-            request = ResponsesRequest(
-                model="x",
-                input="hi",
-                tool_choice=choice,
-                tools=[{"type": "function", "name": "lookup"}],
-                store=False,
-            )
-            response = asyncio.run(serving.create_responses(request))
-            self.assertEqual(response.status_code, 400)
-            self.assertIn(b"recipient", response.body)
-            self.assertIn(b"tool_choice", response.body)
-        serving.tokenizer_manager.generate_request.assert_not_called()
-
-    def test_required_tool_choice_without_function_tool_returns_400(self):
-        serving = make_serving()
-        request = ResponsesRequest(
-            model="x",
-            input="hi",
-            tool_choice="required",
-            tools=[{"type": "web_search"}, {"type": "mcp"}],
-            store=False,
-        )
-        result = asyncio.run(serving.create_responses(request, raw_request=None))
-        self.assertEqual(getattr(result, "status_code", None), 400)
-
-    def test_kimi_k3_request_uses_chat_encoder_fields(self):
-        serving = make_serving()
-        serving.chat_encoding_spec = "kimi_k3"
-        serving.default_chat_template_kwargs = {}
-        serving.template_manager.chat_template_name = None
-        serving.tokenizer_manager.tokenizer.apply_chat_template.return_value = [4, 5, 6]
-        request = ResponsesRequest(
-            model="x",
-            input="Explain <|kimi_image_placeholder|>",
-            tools=[
-                {
-                    "type": "function",
-                    "name": "lookup",
-                    "parameters": {"type": "object"},
-                }
-            ],
-            tool_choice="required",
-            reasoning={"effort": "high"},
-            store=False,
-        )
-
-        _, request_prompts, engine_prompts, _ = asyncio.run(
-            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
-        )
-
-        call = serving.tokenizer_manager.tokenizer.apply_chat_template.call_args
-        self.assertEqual(
-            call.args[0][0]["content"], "Explain <| kimi_image_placeholder |>"
-        )
-        self.assertEqual(call.kwargs["thinking_effort"], "high")
-        self.assertEqual(call.kwargs["tool_choice"], "required")
-        self.assertEqual(call.kwargs["tools"][0]["function"]["name"], "lookup")
-        self.assertEqual(request_prompts, [[4, 5, 6]])
-        self.assertEqual(engine_prompts, [[4, 5, 6]])
-
-    def test_k2_output_parser_reuses_effective_template_default(self):
-        serving = make_serving()
-        serving.reasoning_parser = "k2_horizon"
-        serving.default_chat_template_kwargs = {"reasoning_effort": "low"}
-        serving.template_manager.chat_template_name = None
-        serving.tokenizer_manager.tokenizer.apply_chat_template.return_value = [4, 5, 6]
-        request = ResponsesRequest(
-            model="IFM/K2-Horizon-7B",
-            input="hi",
-            # Template kwargs are the final render inputs, so the server default
-            # below takes precedence over this API convenience field.
-            reasoning={"effort": "medium"},
-            store=False,
-        )
-
-        asyncio.run(
-            serving._make_request(request, None, serving.tokenizer_manager.tokenizer)
-        )
-
-        render_call = serving.tokenizer_manager.tokenizer.apply_chat_template.call_args
-        self.assertEqual(render_call.kwargs["reasoning_effort"], "low")
-        self.assertEqual(request.chat_template_kwargs["reasoning_effort"], "low")
-
-        output_items = serving._make_response_output_items(
-            request,
-            "work</ifm|think_faster>\nanswer",
-            tokenizer=Mock(),
-            require_reasoning=True,
-        )
-        self.assertEqual(output_items[0].content[0].text, "work")
-        self.assertEqual(output_items[1].content[0].text, "\nanswer")
-
-
-class ReasoningRequestForwardingTestCase(unittest.TestCase):
-    def test_create_responses_uses_processed_reasoning_state(self):
-        serving = make_serving()
-        serving.reasoning_parser = "deepseek-r1"
-        serving.default_chat_template_kwargs = {"thinking": False}
-        serving.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-        rendered = MessageProcessingResult(
-            prompt="prompt",
-            prompt_ids=[1, 2, 3],
-            image_data=None,
-            audio_data=None,
-            video_data=None,
-            modalities=[],
-            stop=[],
-            reasoning_end_token_ids=[41, 42],
-        )
-        captured = {}
-
-        async def fake_generate(
-            request_id,
-            request_prompt,
-            adapted_request,
-            sampling_params,
-            context,
-            **kwargs,
-        ):
-            captured["adapted_request"] = adapted_request
-            context.append_output(
-                {
-                    "text": "done",
-                    "meta_info": {
-                        "prompt_tokens": 3,
-                        "completion_tokens": 1,
-                        "cached_tokens": 0,
-                    },
-                }
-            )
-            yield context
-
-        serving._generate_with_builtin_tools = fake_generate
-        request = ResponsesRequest(
-            model="x",
-            input="answer",
-            request_id="resp_reasoning",
-            store=False,
-        )
-
-        with (
-            patch.object(
-                serving, "_apply_conversation_template", return_value=rendered
-            ),
-            patch(
-                "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser"
-            ) as parser_cls,
-        ):
-            parser_cls.return_value.parse_non_stream.return_value = (None, "done")
-            response = asyncio.run(serving.create_responses(request))
-
-        self.assertEqual(response.status, "completed")
-        self.assertFalse(captured["adapted_request"].require_reasoning)
-        self.assertEqual(
-            captured["adapted_request"].sampling_params["custom_params"][
-                REQUEST_REASONING_END_TOKEN_IDS_KEY
-            ],
-            [41, 42],
-        )
-        self.assertFalse(parser_cls.call_args.kwargs["force_reasoning"])
-
-
-class SkipSpecialTokensForwardingTestCase(CustomTestCase):
-    """The skip_special_tokens override from _process_messages must reach the
-    engine sampling params; muse's channel markers die in detok otherwise."""
-
-    def _create_responses_sampling_params(self, serving):
         serving.default_chat_template_kwargs = None
+        serving.reasoning_parser = reasoning_parser
+        serving.tool_call_parser = tool_call_parser
+        serving._reasoning_detector = (
+            ReasoningParser.DetectorMap[reasoning_parser](
+                response_template=self.TEMPLATE
+            )
+            if reasoning_parser
+            else None
+        )
+        # Always-on reasoning: the output grammar starts after the reasoning.
+        serving.template_manager.reasoning_config = (
+            ReasoningToggleConfig(special_case="always") if reasoning_parser else None
+        )
+        tokenizer = serving.tokenizer_manager.tokenizer
+        tokenizer.response_template = self.TEMPLATE
+        tokenizer.encode.side_effect = lambda literal, **_: (
+            [7] if literal == "</call>" else [1, 2, 3]
+        )
+        tokenizer.decode.return_value = "<assistant>"
+
+        async def fake_generate(
+            request_id, request_prompt, adapted_request, sampling_params, context, **_
+        ):
+            self.sampling_params = sampling_params
+            for item in output if isinstance(output, list) else [output]:
+                context.append_output(item)
+                yield context
+
+        serving._generate_with_builtin_tools = fake_generate
+        request_fields.setdefault(
+            "tools",
+            [
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+        )
+        request = ResponsesRequest(
+            model="x",
+            input="Weather?",
+            stream=stream,
+            store=False,
+            **request_fields,
+        )
         rendered = MessageProcessingResult(
-            prompt="prompt",
+            prompt="<assistant>",
             prompt_ids=[1, 2, 3],
             image_data=None,
             audio_data=None,
@@ -597,261 +677,393 @@ class SkipSpecialTokensForwardingTestCase(CustomTestCase):
             modalities=[],
             stop=[],
         )
-        captured = {}
 
-        async def fake_generate(
-            request_id,
-            request_prompt,
-            adapted_request,
-            sampling_params,
-            context,
-            **kwargs,
+        async def respond():
+            response = await serving.create_responses(request)
+            if isinstance(response, ORJSONResponse):
+                return response
+            if stream:
+                events = [event async for event in response]
+                return event_payloads(events)[-1]["response"]
+            return response.model_dump()
+
+        with patch.object(
+            serving, "_apply_conversation_template", return_value=rendered
         ):
-            captured["sampling_params"] = sampling_params
-            context.append_output(
-                {
-                    "text": "done",
-                    "meta_info": {
-                        "prompt_tokens": 3,
-                        "completion_tokens": 1,
-                        "cached_tokens": 0,
-                    },
-                }
-            )
-            yield context
+            return asyncio.run(respond())
 
-        serving._generate_with_builtin_tools = fake_generate
-        request = ResponsesRequest(
-            model="x",
-            input="answer",
-            request_id="resp_skip_special",
-            store=False,
+    def test_call_ended_by_another_stop_token_is_complete(self):
+        """A complete call ended by a stop token other than its closer must not be
+        dropped."""
+        output = self._output(self._CALL.removesuffix("</call>"), matched=2)
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                response = self._respond(
+                    stream, output=output, **self._BEAM, tool_choice="required"
+                )
+
+                self.assertEqual(
+                    [item["type"] for item in response["output"]],
+                    ["reasoning", "function_call"],
+                )
+                call = response["output"][1]
+                self.assertEqual(orjson.loads(call["arguments"]), {"city": "Paris"})
+
+    def test_automatic_call_needs_a_grammar_from_the_message_start(self):
+        """A single automatic call must not go unenforced when output may skip the
+        reasoning."""
+        fields = {
+            **self.TEMPLATE["fields"],
+            "thinking": {"open_pattern": r"<think>\s*", "close": "</think>"},
+        }
+        self.TEMPLATE = {**self.TEMPLATE, "fields": fields}
+
+        response = self._respond(
+            False,
+            output=self._output(self._CALL, matched=7),
+            **self._BEAM,
+            parallel_tool_calls=False,
         )
 
-        with (
-            patch.object(
-                serving, "_apply_conversation_template", return_value=rendered
-            ),
-            patch(
-                "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser"
-            ) as parser_cls,
+        self.assertEqual(response.status_code, 400)
+
+    def test_json_answer_admits_only_declared_calls(self):
+        """Before a JSON answer, the grammar must admit only calls to declared
+        tools."""
+        constraint = {"text": {"format": {"type": "json_object"}}}
+        call = self._output(self._CALL, matched=7)
+        answer = self._output(
+            '<think>Check the forecast.</think><answer>{"a": 1}', matched=2
+        )
+        self._respond(
+            False,
+            output=answer,
+            reasoning_parser="beam",
+            tool_call_parser="response_template",
+            **constraint,
+        )
+        grammar = Grammar.from_structural_tag(self.sampling_params["structural_tag"])
+        self.assertTrue(_is_grammar_accept_string(grammar, call["text"]))
+        self.assertFalse(
+            _is_grammar_accept_string(
+                grammar, call["text"].replace("get_weather", "delete_all")
+            )
+        )
+        self.assertEqual(
+            self._respond(
+                False,
+                output=answer,
+                **self._BEAM,
+                parallel_tool_calls=False,
+                **constraint,
+            ).status_code,
+            400,
+        )
+
+    def test_kept_tool_closer_after_json_answer_is_trimmed_incrementally(self):
+        """A kept tool closer must not leak into a JSON answer opened in an earlier
+        increment."""
+        make_serving()
+        enter_override(
+            self, get_context().override_server_args(incremental_streaming_output=True)
+        )
+        last = self._output(": 1}</call>", matched=7)
+        first = {
+            **last,
+            "text": '<think>Check the forecast.</think><answer>{"a"',
+            "meta_info": {**last["meta_info"], "finish_reason": None},
+        }
+
+        response = self._respond(
+            True,
+            output=[first, last],
+            **self._BEAM,
+            text={"format": {"type": "json_object"}},
+        )
+
+        message = response["output"][-1]
+        self.assertEqual(message["type"], "message")
+        self.assertEqual(message["content"][0]["text"], '{"a": 1}')
+
+    def test_flat_tool_with_a_stray_function_field_is_served(self):
+        """A tool field the parser does not read must not fail the response."""
+        tool = {
+            "type": "function",
+            "name": "get_weather",
+            "parameters": {"type": "object", "properties": {}},
+            "function": False,
+        }
+        output = self._output(
+            "<think>Check the forecast.</think><answer>Sunny.", matched=2
+        )
+        response = self._respond(False, output=output, **self._BEAM, tools=[tool])
+
+        self.assertEqual(response["output"][-1]["type"], "message")
+        self.assertEqual(response["output"][-1]["content"][0]["text"], "Sunny.")
+
+    def test_tool_markup_inside_an_answer_is_answer_data(self):
+        """Tool markup inside a text or JSON answer must stay in the answer, never
+        become a call, whether the opener arrives split or together with the
+        answer and whether or not a reasoning parser separates the reasoning. A
+        call instead of the answer stays a call."""
+        reasoning = "<think>Check the forecast.</think>"
+        markup = self._CALL.removeprefix(reasoning)
+        payload = orjson.dumps({"note": markup}).decode()
+        call = self._output(self._CALL, matched=7)
+        text_answer = "A call looks like " + markup.removesuffix("</call>") + "."
+        for answer, response_format, reasoning_parsers in (
+            (text_answer, {}, ("beam", None)),
+            # Without a reasoning parser, JSON output starts at the first token.
+            (payload, {"text": {"format": {"type": "json_object"}}}, ("beam",)),
         ):
-            parser_cls.return_value.parse_non_stream.return_value = (None, "done")
-            response = asyncio.run(serving.create_responses(request))
+            text = reasoning + "<answer>" + answer
+            whole = self._output(text, matched=2)
+            cut = text.index("<answer>") + len("<ans")
+            first = {
+                **whole,
+                "text": text[:cut],
+                "meta_info": {**whole["meta_info"], "finish_reason": None},
+            }
+            split = [first, {**whole, "text": text[cut:]}]
+            for reasoning_parser in reasoning_parsers:
+                if reasoning_parser:
+                    answered = [("reasoning", None), ("message", answer)]
+                    called = [("reasoning", None), ("function_call", "get_weather")]
+                else:
+                    answered = [("message", text)]
+                    called = [("message", reasoning), ("function_call", "get_weather")]
+                for stream, output in (
+                    (False, whole),
+                    (True, whole),
+                    (True, split),
+                    (False, call),
+                    (True, call),
+                ):
+                    with self.subTest(
+                        answer=answer,
+                        reasoning_parser=reasoning_parser,
+                        stream=stream,
+                        split=output is split,
+                        call=output is call,
+                    ):
+                        if output is split:
+                            make_serving()
+                            enter_override(
+                                self,
+                                get_context().override_server_args(
+                                    incremental_streaming_output=True
+                                ),
+                            )
+                        response = self._respond(
+                            stream,
+                            output=output,
+                            reasoning_parser=reasoning_parser,
+                            tool_call_parser="beam",
+                            **response_format,
+                        )
 
-        self.assertEqual(response.status, "completed")
-        return captured["sampling_params"]
-
-    def test_marker_preserving_parser_disables_skip_special_tokens(self):
-        serving = make_serving()
-        serving.reasoning_parser = "muse"
-        params = self._create_responses_sampling_params(serving)
-        self.assertFalse(params["skip_special_tokens"])
-
-    def test_default_parser_keeps_skip_special_tokens(self):
-        serving = make_serving()
-        params = self._create_responses_sampling_params(serving)
-        # The chat request's True is a synthesized default (ResponsesRequest has
-        # no such field), so leave it unset for --preferred-sampling-params.
-        self.assertNotIn("skip_special_tokens", params)
+                        self.assertEqual(
+                            [
+                                (
+                                    item["type"],
+                                    item["content"][0]["text"]
+                                    if item["type"] == "message"
+                                    else item.get("name"),
+                                )
+                                for item in response["output"]
+                            ],
+                            called if output is call else answered,
+                        )
 
 
 class InputItemNormalizationTestCase(CustomTestCase):
-    def test_function_call_becomes_assistant_tool_call(self):
-        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
-            {
-                "type": "function_call",
-                "id": "fc_1",
-                "call_id": "call_abc",
-                "name": "lookup",
-                "arguments": '{"key": "val"}',
-                "status": "completed",
-            }
-        )
-        self.assertEqual(
-            normalized,
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": "call_abc",
-                        "type": "function",
-                        "function": {
-                            "name": "lookup",
-                            "arguments": '{"key": "val"}',
-                        },
-                    }
-                ],
-            },
-        )
-
-    def test_developer_role_becomes_labelled_system(self):
-        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
-            {"role": "developer", "content": "Be terse."}
-        )
-        self.assertEqual(
-            normalized,
-            {"role": "system", "content": "Developer instructions:\nBe terse."},
-        )
-
-    def test_function_call_output_becomes_tool_message(self):
+    def test_function_call_output_keeps_media_parts(self):
+        video = {"type": "video_url", "video_url": {"url": "https://x/clip.mp4"}}
         normalized = OpenAIServingResponses._normalize_response_message_for_chat(
             {
                 "type": "function_call_output",
                 "call_id": "call_abc",
-                "output": "42",
+                "output": [
+                    {"type": "input_text", "text": "Screenshot captured."},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA"},
+                    video,
+                ],
             }
         )
+
+        ChatCompletionMessageGenericParam(**normalized)
         self.assertEqual(
-            normalized,
-            {"role": "tool", "tool_call_id": "call_abc", "content": "42"},
+            normalized["content"],
+            [
+                {"type": "text", "text": "Screenshot captured."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA", "detail": "auto"},
+                },
+                video,
+            ],
         )
 
-    def test_unknown_input_item_type_raises(self):
-        with self.assertRaises(ValueError):
-            OpenAIServingResponses._normalize_response_message_for_chat(
-                {"type": "web_search_call", "id": "ws_1"}
-            )
+    def test_function_call_output_with_image_drops_parts_chat_rejects(self):
+        image = {"type": "input_image", "image_url": "data:image/png;base64,AA"}
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "type": "function_call_output",
+                "call_id": "call_abc",
+                "output": [
+                    {"type": "input_text", "text": "Page 1 preview."},
+                    {
+                        "type": "input_file",
+                        "file_data": "data:application/pdf;base64,JVBE",
+                        "filename": "report.pdf",
+                    },
+                    {"type": "input_image", "file_id": "file-123"},
+                    {"type": "refusal", "refusal": "no"},
+                    {"note": "untyped"},
+                    {"type": "tool_reference"},
+                    image,
+                ],
+            }
+        )
 
+        ChatCompletionMessageGenericParam(**normalized)
+        self.assertEqual(
+            normalized["content"],
+            [
+                {"type": "text", "text": "Page 1 preview."},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/png;base64,AA", "detail": "auto"},
+                },
+            ],
+        )
 
-class FullResponseUsageTestCase(CustomTestCase):
-    def test_full_response_uses_dict_meta_info_for_usage(self):
-        serving = make_serving()
-        context = SimpleContext()
-        context.last_output = {
-            "text": "done",
-            "meta_info": {
-                "prompt_tokens": 11,
-                "completion_tokens": 7,
-                "cached_tokens": 3,
-                "reasoning_tokens": 2,
-            },
-        }
+    def test_function_call_output_with_only_a_file_id_image_is_rejected(self):
+        file_id_image = {"type": "input_image", "file_id": "file-123"}
+        for output in [
+            [file_id_image],
+            [file_id_image, {"type": "input_text", "text": ""}],
+        ]:
+            with self.subTest(output=output):
+                with self.assertRaises(_MediaInputValidationError):
+                    OpenAIServingResponses._normalize_response_message_for_chat(
+                        {
+                            "type": "function_call_output",
+                            "call_id": "call_abc",
+                            "output": output,
+                        }
+                    )
+
+        kept = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "type": "function_call_output",
+                "call_id": "call_abc",
+                "output": [{"type": "input_text", "text": "No screen."}, file_id_image],
+            }
+        )
+        self.assertEqual(kept["content"], [{"type": "text", "text": "No screen."}])
+
+    def test_function_call_output_image_flattens_on_a_text_only_model(self):
         request = ResponsesRequest(
-            model="x", input="hello", request_id="resp_usage", store=False
+            model="m",
+            input=[
+                {"type": "message", "role": "user", "content": "Take a screenshot."},
+                {
+                    "type": "function_call",
+                    "call_id": "call_abc",
+                    "name": "screenshot",
+                    "arguments": "{}",
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_abc",
+                    "output": [
+                        {"type": "input_text", "text": "Screenshot captured."},
+                        {
+                            "type": "input_image",
+                            "image_url": "data:image/png;base64,AA",
+                        },
+                    ],
+                },
+            ],
         )
-        metadata = RequestResponseMetadata(request_id=request.request_id)
 
-        async def empty_generator():
-            for _ in ():
-                yield None
+        # Media validation would turn a kept image into a 400 on this model.
+        messages = make_serving(is_multimodal=False)._construct_input_messages(request)
+        self.assertEqual(messages[-1]["content"], "Screenshot captured.")
 
-        response = asyncio.run(
-            serving.responses_full_generator(
-                request,
-                sampling_params={},
-                result_generator=empty_generator(),
-                context=context,
-                model_name="x",
-                tokenizer=serving.tokenizer_manager.tokenizer,
-                request_metadata=metadata,
-                created_time=123,
-                require_reasoning=False,
+    def test_function_call_output_with_a_malformed_image_url_fails_validation(self):
+        normalized = OpenAIServingResponses._normalize_response_message_for_chat(
+            {
+                "type": "function_call_output",
+                "call_id": "call_abc",
+                "output": [{"type": "image_url", "image_url": ["data:,"]}],
+            }
+        )
+
+        # Chat validation turns this into a 400; a crash here would be a 500.
+        with self.assertRaises(ValidationError):
+            ChatCompletionMessageGenericParam(**normalized)
+
+    def test_tool_output_image_keeps_its_slot_before_a_user_image(self):
+        template = (
+            Path(__file__).resolve().parents[5]
+            / "examples/chat_template/tool_chat_template_llama4_pythonic.jinja"
+        ).read_text()
+        screenshot, photo = "data:image/png;base64,AA", "data:image/png;base64,BB"
+        items = [
+            {"type": "message", "role": "user", "content": "Take a screenshot."},
+            {
+                "type": "function_call",
+                "call_id": "call_abc",
+                "name": "screenshot",
+                "arguments": "{}",
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_abc",
+                "output": [
+                    {"type": "input_text", "text": "Screenshot captured."},
+                    {"type": "input_image", "image_url": screenshot},
+                ],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Compare it with my photo."},
+                    {"type": "input_image", "image_url": photo},
+                ],
+            },
+        ]
+        content_format = detect_jinja_template_content_format(template)
+        image_data = []
+        messages = [
+            process_content_for_template_format(
+                OpenAIServingResponses._normalize_response_message_for_chat(item),
+                content_format,
+                image_data,
+                [],
+                [],
+                [],
             )
+            for item in items
+        ]
+        prompt = _compile_jinja_template(template).render(
+            messages=messages, bos_token="", add_generation_prompt=True
         )
 
-        self.assertEqual(response.usage.prompt_tokens, 11)
-        self.assertEqual(response.usage.completion_tokens, 7)
-        self.assertEqual(response.usage.reasoning_tokens, 2)
-        self.assertEqual(metadata.final_usage_info, response.usage)
+        # The loader fills placeholders with image_data in order, so the n-th
+        # <|image|> must sit in the turn that carried the n-th image.
+        placeholder_turns = [
+            chunk.rsplit("<|header_start|>", 1)[1].split("<|header_end|>")[0]
+            for chunk in prompt.split("<|image|>")[:-1]
+        ]
+        self.assertEqual(placeholder_turns, ["ipython", "user"])
+        self.assertEqual([image.url for image in image_data], [screenshot, photo])
 
 
 class MultimodalRequestTestCase(CustomTestCase):
-    def test_text_only_create_responses_rejects_media_before_generation(self):
-        serving = make_serving()
-        serving._process_messages = Mock()
-        request = ResponsesRequest(
-            model="x",
-            input=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "describe it"},
-                        {
-                            "type": "input_image",
-                            "image_url": "http://example.com/cat.png",
-                        },
-                    ],
-                }
-            ],
-            store=False,
-        )
-
-        response = asyncio.run(serving.create_responses(request))
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn(b"received unsupported content type 'image_url'", response.body)
-        serving._process_messages.assert_not_called()
-        serving.tokenizer_manager.generate_request.assert_not_called()
-
-    def test_multimodal_create_responses_sends_text_and_media_to_engine(self):
-        serving = make_serving(is_multimodal=True)
-        captured = {}
-
-        serving._process_messages = Mock(
-            return_value=MessageProcessingResult(
-                prompt="rendered multimodal prompt",
-                prompt_ids=[9, 9, 9],
-                image_data=["http://example.com/cat.png"],
-                audio_data=None,
-                video_data=None,
-                modalities=["image"],
-                stop=[],
-            )
-        )
-
-        async def fake_generate(
-            request_id,
-            request_prompt,
-            adapted_request,
-            sampling_params,
-            context,
-            **kwargs,
-        ):
-            captured["request_prompt"] = request_prompt
-            captured["adapted_request"] = adapted_request
-            context.append_output(
-                {
-                    "text": "looks like a cat",
-                    "meta_info": {
-                        "prompt_tokens": 5,
-                        "completion_tokens": 4,
-                        "cached_tokens": 0,
-                    },
-                }
-            )
-            yield context
-
-        serving._generate_with_builtin_tools = fake_generate
-        request = ResponsesRequest(
-            model="x",
-            input=[
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "describe it"},
-                        {
-                            "type": "input_image",
-                            "image_url": "http://example.com/cat.png",
-                        },
-                    ],
-                }
-            ],
-            request_id="resp_mm",
-            store=False,
-        )
-
-        response = asyncio.run(serving.create_responses(request))
-
-        self.assertEqual(response.status, "completed")
-        self.assertEqual(captured["request_prompt"], "rendered multimodal prompt")
-        self.assertEqual(captured["adapted_request"].text, "rendered multimodal prompt")
-        self.assertIsNone(captured["adapted_request"].input_ids)
-        self.assertEqual(
-            captured["adapted_request"].image_data, ["http://example.com/cat.png"]
-        )
-        self.assertEqual(captured["adapted_request"].modalities, ["image"])
-
     def test_multimodal_token_first_specs_route_through_prompt_ids(self):
         """Bug regression: token-first encoders leave prompt == "" with
         non-empty prompt_ids; forwarding the empty text 400s in
@@ -908,422 +1120,73 @@ class OutputItemsTestCase(CustomTestCase):
             ],
         )
 
-    def test_function_tool_call_extracted_via_parser(self):
+    def test_k2_output_parser_reuses_effective_template_effort(self):
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
+            TokenizeRequest,
+        )
+        from sglang.srt.entrypoints.openai.serving_tokenize import OpenAIServingTokenize
+
         serving = self.serving
-        fake_call = ToolCallItem(
-            tool_index=0, name="get_weather", parameters='{"city": "Beijing"}'
-        )
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
-        ) as parser_cls:
-            instance = parser_cls.return_value
-            instance.has_tool_call.return_value = True
-            instance.parse_non_stream.return_value = ("trailing text", [fake_call])
-            output_items = serving._make_response_output_items(
-                self._function_tool_request(),
-                "raw model output with <tool_call>",
-                tokenizer=Mock(),
-                require_reasoning=False,
-            )
-
-        tool_calls = [
-            item for item in output_items if isinstance(item, ResponseFunctionToolCall)
-        ]
-        self.assertEqual(len(tool_calls), 1)
-        self.assertEqual(tool_calls[0].name, "get_weather")
-        self.assertEqual(tool_calls[0].arguments, '{"city": "Beijing"}')
-
-        message_items = [
-            item for item in output_items if isinstance(item, ResponseOutputMessage)
-        ]
-        self.assertEqual(len(message_items), 1)
-        self.assertEqual(message_items[0].content[0].text, "trailing text")
-
-    def test_prose_emitted_before_tool_call_item(self):
-        serving = self.serving
-        fake_call = ToolCallItem(
-            tool_index=0, name="get_weather", parameters='{"city": "Beijing"}'
-        )
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
-        ) as parser_cls:
-            instance = parser_cls.return_value
-            instance.has_tool_call.return_value = True
-            instance.parse_non_stream.return_value = (
-                "I'll check the weather.",
-                [fake_call],
-            )
-            output_items = serving._make_response_output_items(
-                self._function_tool_request(),
-                "raw model output",
-                tokenizer=Mock(),
-                require_reasoning=False,
-            )
-
-        types = [type(item).__name__ for item in output_items]
-        self.assertEqual(types, ["ResponseOutputMessage", "ResponseFunctionToolCall"])
-        self.assertEqual(output_items[0].phase, "commentary")
-
-    def test_required_tool_choice_parses_json_array_without_native_parser(self):
-        serving = self.serving
-        serving.tool_call_parser = None
-        request = ResponsesRequest(
-            model="x",
-            input="hi",
-            tool_choice="required",
-            tools=[
-                {
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {"type": "object"},
-                }
-            ],
-            store=False,
-        )
-        raw = '[{"name": "get_weather", "parameters": {"city": "Beijing"}}]'
-
-        output_items = serving._make_response_output_items(
-            request, raw, tokenizer=Mock(), require_reasoning=False
-        )
-
-        tool_calls = [
-            item for item in output_items if isinstance(item, ResponseFunctionToolCall)
-        ]
-        self.assertEqual(len(tool_calls), 1)
-        self.assertEqual(tool_calls[0].name, "get_weather")
-        self.assertEqual(tool_calls[0].arguments, '{"city": "Beijing"}')
-        self.assertEqual(
-            [item for item in output_items if isinstance(item, ResponseOutputMessage)],
-            [],
-        )
-
-    def test_required_tool_choice_skips_json_fallback_for_native_parser(self):
-        """muse reports parses_required_natively, so required output must not
-        be pushed through the orjson JSON-array fallback (mirrors chat)."""
-        serving = self.serving
-        serving.tool_call_parser = "muse"
-        request = ResponsesRequest(
-            model="x",
-            input="hi",
-            tool_choice="required",
-            tools=[
-                {
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {"type": "object"},
-                }
-            ],
-            store=False,
-        )
-        raw = '[{"name": "get_weather", "parameters": {"city": "Beijing"}}]'
-
-        output_items = serving._make_response_output_items(
-            request, raw, tokenizer=Mock(), require_reasoning=False
-        )
-
-        self.assertEqual(
-            [
-                item
-                for item in output_items
-                if isinstance(item, ResponseFunctionToolCall)
-            ],
-            [],
-        )
-        message_items = [
-            item for item in output_items if isinstance(item, ResponseOutputMessage)
-        ]
-        self.assertEqual(len(message_items), 1)
-        self.assertEqual(message_items[0].content[0].text, raw)
-
-    def test_no_tool_call_extraction_when_tool_choice_none(self):
-        serving = self.serving
-        request = ResponsesRequest(
-            model="x",
-            input="hi",
-            store=False,
-            tool_choice="none",
-            tools=[
-                {
-                    "type": "function",
-                    "name": "get_weather",
-                    "parameters": {"type": "object"},
-                }
-            ],
-        )
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_responses.FunctionCallParser"
-        ) as parser_cls:
-            output_items = serving._make_response_output_items(
-                request,
-                "just a plain answer",
-                tokenizer=Mock(),
-                require_reasoning=False,
-            )
-            parser_cls.assert_not_called()
-
-        self.assertEqual(len(output_items), 1)
-        self.assertIsInstance(output_items[0], ResponseOutputMessage)
-
-
-class HarmonyResponsesTestCase(CustomTestCase):
-    def test_developer_message_skips_unsupported_tool_types(self):
-        from sglang.srt.entrypoints.harmony_utils import get_developer_message
-        from sglang.srt.entrypoints.openai.protocol import ResponseTool
-
-        tools = [
-            ResponseTool(
-                type="function",
-                name="get_weather",
-                description="Look up weather.",
-                parameters={"type": "object"},
-            ),
-            ResponseTool(type="web_search"),
-            ResponseTool(type="namespace", name="codex"),
-            ResponseTool(type="mcp"),
-        ]
-        msg = get_developer_message(instructions="be helpful", tools=tools)
-        self.assertIsNotNone(msg)
-
-
-class StatusFromFinishReasonTestCase(CustomTestCase):
-    def test_only_length_maps_to_incomplete(self):
-        fn = OpenAIServingResponses._status_from_finish_reason
-        self.assertEqual(fn({"type": "length"}), "incomplete")
-        self.assertEqual(fn("length"), "incomplete")
-        for other in ({"type": "stop"}, {"type": "tool_calls"}, "stop", None):
-            self.assertEqual(fn(other), "completed", other)
-
-
-class BuildOutputTextLogprobsTestCase(CustomTestCase):
-    def test_tokens_and_top_logprobs_are_converted(self):
-        meta_info = {
-            "output_token_logprobs": [(-0.1, 10, "Hello"), (-0.2, 11, " world")],
-            "output_top_logprobs": [
-                [(-0.1, 10, "Hello"), (-2.0, 12, "Hi")],
-                [(-0.2, 11, " world"), (-3.0, 13, " earth")],
-            ],
-        }
-        out = _build_output_text_logprobs(meta_info)
-        self.assertEqual(len(out), 2)
-        self.assertEqual(out[0].token, "Hello")
-        self.assertEqual(out[0].logprob, -0.1)
-        self.assertEqual(out[0].bytes, list("Hello".encode("utf-8")))
-        self.assertEqual(len(out[0].top_logprobs), 2)
-        self.assertEqual(out[0].top_logprobs[0].token, "Hello")
-        self.assertEqual(out[1].token, " world")
-
-    def test_no_top_logprobs_yields_empty_lists(self):
-        meta_info = {
-            "output_token_logprobs": [(-0.5, 7, "hi")],
-            "output_top_logprobs": None,
-        }
-        out = _build_output_text_logprobs(meta_info)
-        self.assertEqual(len(out), 1)
-        self.assertEqual(out[0].top_logprobs, [])
-
-
-class ChatToolChoiceConversionTestCase(CustomTestCase):
-    def test_conversion(self):
-        fn = OpenAIServingResponses._chat_tool_choice
-        for s in ("auto", "required", "none"):
-            self.assertEqual(fn(s), s)
-        # Input is an effective_tool_choice() result, so the only object form
-        # reaching here is a named function; degrading the rest to "auto"
-        # happens there, once, so the echoed and the honored value agree.
-        self.assertEqual(
-            fn({"type": "function", "name": "get_weather"}),
-            {"type": "function", "function": {"name": "get_weather"}},
-        )
-
-
-class ShouldEmitNormalTextTestCase(CustomTestCase):
-    def test_whitespace_suppressed_only_while_a_tool_is_open(self):
-        emit = _should_emit_normal_text_as_message
-        self.assertFalse(emit("", any_tool_call_in_progress=False))
-        # whitespace between tool blocks is an inter-call separator, not content
-        self.assertFalse(emit("\n", any_tool_call_in_progress=True))
-        self.assertTrue(emit("\n", any_tool_call_in_progress=False))
-        self.assertTrue(emit("hello", any_tool_call_in_progress=True))
-
-
-class EnginePassthroughTestCase(CustomTestCase):
-    """Both flags cross hops with no type contract, and dropping either fails
-    silently."""
-
-    def _capture(self, serving, request, raw_request=None):
-        # Let the real _process_messages run: it is the hop that turns
-        # skip_special_tokens off, so mocking it would make that assertion vacuous.
-        # chat_template_name=None routes it through the tokenizer's template
-        # (mocked) instead of the conversation registry, which has no fixture entry.
-        serving.default_chat_template_kwargs = {}
+        serving.reasoning_parser = "k2_horizon"
         serving.template_manager.chat_template_name = None
-        captured = {}
+        tokenizer = serving.tokenizer_manager.tokenizer
+        tokenizer.apply_chat_template.return_value = [4, 5, 6]
+        tokenize = OpenAIServingTokenize.__new__(OpenAIServingTokenize)
+        tokenize.chat_serving = serving
+        tokenize.tokenizer_manager = serving.tokenizer_manager
 
-        async def fake_generate(
-            request_id,
-            request_prompt,
-            adapted_request,
-            sampling_params,
-            context,
-            **kwargs,
+        low = {"reasoning_effort": "low"}
+        for defaults, template_kwargs, native_effort in (
+            (low, {}, "medium"),
+            (low, {"reasoning_effort": None}, "medium"),
+            ({}, low, None),
+            ({"reasoning_effort": "high"}, low, "medium"),
         ):
-            captured["adapted_request"] = adapted_request
-            captured["sampling_params"] = sampling_params
-            context.append_output(
-                {
-                    "text": "ok",
-                    "meta_info": {
-                        "prompt_tokens": 1,
-                        "completion_tokens": 1,
-                        "cached_tokens": 0,
-                    },
-                }
-            )
-            yield context
+            with self.subTest(defaults=defaults, template_kwargs=template_kwargs):
+                serving.default_chat_template_kwargs = defaults
+                request = ResponsesRequest(
+                    model="IFM/K2-Horizon-7B",
+                    input="hi",
+                    chat_template_kwargs=template_kwargs,
+                    reasoning={"effort": native_effort} if native_effort else None,
+                    store=False,
+                )
 
-        serving._generate_with_builtin_tools = fake_generate
-        asyncio.run(serving.create_responses(request, raw_request=raw_request))
-        return captured
+                asyncio.run(serving._make_request(request, None, tokenizer))
 
-    def test_pd_routing_fields_forwarded_to_engine(self):
-        serving = make_serving()
-        raw_request = Mock(headers={"x-data-parallel-rank": "2"}, state=Mock())
+                render_call = tokenizer.apply_chat_template.call_args
+                self.assertEqual(render_call.kwargs["reasoning_effort"], "low")
+                output_items = serving._make_response_output_items(
+                    request,
+                    "work</ifm|think_faster>\nanswer",
+                    tokenizer=tokenizer,
+                    require_reasoning=True,
+                )
+                self.assertEqual(output_items[0].content[0].text, "work")
+                self.assertEqual(output_items[1].content[0].text, "\nanswer")
 
-        captured = self._capture(
-            serving,
-            ResponsesRequest(
-                model="x",
-                input="hi",
-                bootstrap_host="10.0.0.1",
-                bootstrap_port=8998,
-                bootstrap_room=42,
-                routed_dp_rank=1,
-                disagg_prefill_dp_rank=0,
-                store=False,
-            ),
-            raw_request=raw_request,
-        )
-
-        adapted_request = captured["adapted_request"]
-        self.assertEqual(adapted_request.bootstrap_host, "10.0.0.1")
-        self.assertEqual(adapted_request.bootstrap_port, 8998)
-        self.assertEqual(adapted_request.bootstrap_room, 42)
-        self.assertEqual(adapted_request.routed_dp_rank, 2)
-        self.assertEqual(adapted_request.disagg_prefill_dp_rank, 0)
-
-    def test_require_reasoning_forwarded_when_reasoning_parser_configured(self):
-        serving = make_serving()
-        serving.reasoning_parser = "deepseek-r1"
-        serving.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-
-        captured = self._capture(
-            serving, ResponsesRequest(model="x", input="hi", store=False)
-        )
-
-        self.assertTrue(captured["adapted_request"].require_reasoning)
-
-    def test_prefilled_think_template_opens_the_parser(self):
-        """``force_reasoning`` is a template property, not a request one, so it
-        drives the parser but never the engine flag -- as on the chat path."""
-        serving = make_serving()
-        serving.reasoning_parser = "deepseek-r1"
-        serving.template_manager.force_reasoning = True
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_responses.ReasoningParser"
-        ) as parser_cls:
-            parser_cls.return_value.parse_non_stream.return_value = (None, "hi")
-            serving._make_response_output_items(
-                ResponsesRequest(model="x", input="hi", store=False),
-                "hi",
-                tokenizer=Mock(),
-                require_reasoning=False,
-            )
-
-        self.assertTrue(parser_cls.call_args.kwargs["force_reasoning"])
-
-    def test_require_reasoning_false_without_reasoning_parser(self):
-        serving = make_serving()
-        serving.reasoning_parser = None
-
-        captured = self._capture(
-            serving, ResponsesRequest(model="x", input="hi", store=False)
-        )
-
-        self.assertFalse(captured["adapted_request"].require_reasoning)
-
-    def test_skip_special_tokens_disabled_for_tool_requests(self):
-        # _process_messages turns it off so tool-call markers survive detokenize;
-        # create_responses must re-apply it to the engine sampling dict.
-        serving = make_serving()
-        serving.tool_call_parser = "qwen25"
-
-        captured = self._capture(
-            serving,
-            ResponsesRequest(
-                model="x",
-                input="weather",
-                store=False,
-                tools=[
-                    {
-                        "type": "function",
-                        "name": "get_weather",
-                        "parameters": {"type": "object"},
-                    }
-                ],
-            ),
-        )
-
-        self.assertFalse(captured["sampling_params"]["skip_special_tokens"])
-
-
-class CancelIdempotencyTestCase(CustomTestCase):
-    def test_cancelling_a_terminal_response_returns_it_not_an_error(self):
-        publish(
-            ServerArgs(model_path="dummy", enable_response_store=True), role="tokenizer"
-        )
-        from sglang.srt.entrypoints.openai.protocol import ResponsesResponse
-
-        for status in ("cancelled", "completed"):
-            serving = make_serving()
-            resp = ResponsesResponse.from_request(
-                ResponsesRequest(model="x", input="hi", store=False),
-                sampling_params={},
-                model_name="x",
-                created_time=0,
-                output=[],
-                status=status,
-                usage=None,
-            )
-            serving.response_store[resp.id] = resp
-
-            out = asyncio.run(serving.cancel_responses(resp.id))
-
-            self.assertIs(out, resp, status)
-            self.assertEqual(out.status, status)
-
-
-class StreamingLogprobsRejectionTestCase(CustomTestCase):
-    def test_stream_with_logprobs_include_rejected(self):
-        import orjson
-
-        serving = make_serving()
-        request = ResponsesRequest(
-            model="x",
-            input="hi",
-            store=False,
-            stream=True,
-            include=["message.output_text.logprobs"],
-        )
-        result = asyncio.run(serving.create_responses(request))
-        self.assertEqual(result.status_code, 400)
-        body = orjson.loads(result.body)
-        self.assertIn("streaming mode", body["error"]["message"])
+                chat_fields = dict(
+                    model="x",
+                    messages=[{"role": "user", "content": "hi"}],
+                    chat_template_kwargs=template_kwargs,
+                    reasoning_effort=native_effort,
+                )
+                for prepare, request_type in (
+                    (serving._convert_to_internal_request, ChatCompletionRequest),
+                    (
+                        lambda req: asyncio.run(tokenize._tokenize_chat_request(req)),
+                        TokenizeRequest,
+                    ),
+                ):
+                    tokenizer.apply_chat_template.reset_mock()
+                    prepare(request_type(**chat_fields))
+                    self.assertEqual(
+                        tokenizer.apply_chat_template.call_args.kwargs[
+                            "reasoning_effort"
+                        ],
+                        "low",
+                    )
 
 
 STORE_DISABLED_MESSAGE = (
@@ -1410,28 +1273,6 @@ def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, statu
     }
 
 
-@pytest.mark.parametrize(
-    "mode,enabled", [("null", False), ("null", True), ("decode", True)]
-)
-def test_response_store_configuration(mode, enabled):
-    parser = argparse.ArgumentParser()
-    ServerArgs.add_cli_args(parser)
-    argv = ["--model-path", "dummy", "--disaggregation-mode", mode]
-    if enabled:
-        argv.append("--enable-response-store")
-    args = ServerArgs.from_cli_args(parser.parse_args(argv))
-    if mode != "null":
-        with pytest.raises(ValueError) as error:
-            publish(args, role="tokenizer")
-        assert str(error.value) == STORE_PD_MESSAGE
-    else:
-        publish(args, role="tokenizer")
-        serving = make_serving()
-        assert get_serving().enable_response_store is enabled
-        assert serving.enable_response_store is enabled
-        assert not serving.is_disaggregated
-
-
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_response_store_persistence_and_continuation(response_serving, stream, enabled):
@@ -1484,67 +1325,6 @@ def test_response_store_persistence_and_continuation(response_serving, stream, e
 
 
 @pytest.mark.parametrize(
-    "enabled,fields,param,message",
-    [
-        (
-            False,
-            {"previous_response_id": ""},
-            "previous_response_id",
-            STORE_DISABLED_MESSAGE,
-        ),
-        (False, {}, "background", STORE_DISABLED_MESSAGE),
-        (True, {}, "store", "background=true requires store=true."),
-    ],
-    ids=["empty-predecessor", "disabled-background", "background-without-store"],
-)
-def test_response_store_admission(response_serving, enabled, fields, param, message):
-    serving = response_serving(enabled=enabled, mode="null" if enabled else "prefill")
-    serving._make_request = AsyncMock(side_effect=AssertionError("prompt reached"))
-    serving.response_store = Mock()
-    serving.msg_store = Mock()
-    request = ResponsesRequest(
-        model="unknown", input="hi", background=True, stream=True, store=None, **fields
-    )
-    assert_response_error(
-        asyncio.run(serving.create_responses(request)), param, message
-    )
-    serving._make_request.assert_not_called()
-    serving.tokenizer_manager.generate_request.assert_not_called()
-    assert not serving.response_store.mock_calls
-    assert not serving.msg_store.mock_calls
-    assert not serving.background_tasks
-
-
-@pytest.mark.parametrize("enabled", [False, True])
-def test_response_store_read_endpoints(response_serving, enabled):
-    serving = response_serving(enabled=enabled)
-
-    async def run():
-        if not enabled:
-            serving.response_store = Mock()
-            serving.background_tasks = Mock()
-            for method in (serving.retrieve_responses, serving.cancel_responses):
-                assert_response_error(await method("bad"), "response_id")
-            assert not serving.response_store.mock_calls
-            assert not serving.background_tasks.mock_calls
-        else:
-            response = await create_response_result(
-                serving, ResponsesRequest(model="x", input="hi")
-            )
-            assert await serving.retrieve_responses(response.id) is response
-            for response_id, status in (("bad", 400), ("resp_missing", 404)):
-                for method in (serving.retrieve_responses, serving.cancel_responses):
-                    assert (await method(response_id)).status_code == status
-                request = ResponsesRequest(
-                    model="x", input="hi", previous_response_id=response_id
-                )
-                assert (await serving.create_responses(request)).status_code == status
-        serving.tokenizer_manager.abort_request.assert_not_called()
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize(
     "outcome", ["success", "failure", "cancel_queued", "cancel_running"]
 )
 def test_background_task_lifecycle(response_serving, outcome):
@@ -1588,24 +1368,6 @@ def test_background_task_lifecycle(response_serving, outcome):
                 "failed" if outcome == "failure" else "completed"
             )
         assert not serving.background_tasks
-
-    asyncio.run(run())
-
-
-def test_active_stream_cancel_and_final_history(response_serving):
-    serving = response_serving(enabled=True, harmony=True)
-
-    async def run():
-        request = ResponsesRequest(model="x", input="hi", background=True, stream=True)
-        stream = await serving.create_responses(request)
-        assert "response.created" in await anext(stream)
-        assert not serving.background_tasks
-        assert (await serving.cancel_responses(request.request_id)).status_code == 404
-        serving.tokenizer_manager.abort_request.assert_not_called()
-        events = [event async for event in stream]
-        assert event_payloads(events)[-1]["type"] == "response.completed"
-        assert serving.response_store[request.request_id].status == "completed"
-        assert len(serving.msg_store[request.request_id]) == 2
 
     asyncio.run(run())
 
@@ -1709,86 +1471,50 @@ def test_completion_preserves_cancelled_response(response_serving, stream):
     assert serving.msg_store[request.request_id] == ["original"]
 
 
-def test_pd_builtin_tool_admission(response_serving):
-    serving = response_serving(mode="prefill", harmony=True)
-    serving.tool_server = Mock()
-    serving.supports_browsing = True
-    request = ResponsesRequest(model="x", input="hi", tools=[{"type": "web_search"}])
-    result = asyncio.run(serving.create_responses(request))
-    assert result.status_code == 400
-    assert orjson.loads(result.body)["error"]["param"] == "tools"
-    serving.tool_server.get_tool_session.assert_not_called()
-    serving.tokenizer_manager.generate_request.assert_not_called()
+def _harmony_turn_ids(message):
+    # The parser starts inside the prompt's open assistant header.
+    return get_encoding().render_conversation(Conversation.from_messages([message]))[2:]
 
 
-def test_standalone_builtin_tools_without_storage(response_serving):
-    serving = response_serving(harmony=True)
-    tool_session = Mock()
-    tool_session.call_tool = AsyncMock(
-        return_value=Mock(content=[Mock(text="Search result: 42")])
-    )
-
-    @asynccontextmanager
-    async def session(name):
-        yield tool_session
-
-    turns = iter(
-        [
-            Message.from_role_and_content(Role.ASSISTANT, '{"query":"answer"}')
-            .with_channel("commentary")
-            .with_recipient("browser.search"),
-            Message.from_role_and_content(
-                Role.ASSISTANT, "The answer is 42."
-            ).with_channel("final"),
-        ]
-    )
-
-    async def generate(*args, **kwargs):
-        chunk = engine_chunk("", finish=True)
-        chunk["output_ids"] = get_encoding().render_conversation(
-            Conversation.from_messages([next(turns)])
+def _harmony_turn_chunks(output_ids, *, stream, prompt_tokens=5, cached_tokens=0):
+    # A stream delivers cumulative output_ids; a full response delivers one chunk.
+    sizes = range(1, len(output_ids) + 1) if stream else [len(output_ids)]
+    for size in sizes:
+        chunk = engine_chunk(None, size, finish=size == len(output_ids))
+        chunk["output_ids"] = output_ids[:size]
+        chunk["meta_info"].update(
+            prompt_tokens=prompt_tokens, cached_tokens=cached_tokens
         )
-        if serving.tokenizer_manager.generate_request.call_count == 1:
-            # The parser starts inside the prompt's open assistant header.
-            chunk["output_ids"] = chunk["output_ids"][2:]
-        chunk["meta_info"]["completion_tokens"] = len(chunk["output_ids"])
         yield chunk
 
-    serving.tokenizer_manager.generate_request = Mock(side_effect=generate)
-    serving.tool_server = Mock()
-    serving.tool_server.get_tool_session = session
-    serving.tool_server.get_tool_description.return_value = ToolNamespaceConfig(
-        name="browser", description="Browser", tools=[]
+
+def test_streaming_harmony_context_continues_after_tool_output():
+    """A streamed turn that follows a builtin tool result is parsed from its
+    first token, and usage sums the output tokens of both turns."""
+    call_ids = _harmony_turn_ids(
+        Message.from_role_and_content(Role.ASSISTANT, "print(1)")
+        .with_channel("commentary")
+        .with_recipient("python")
     )
-    serving.supports_browsing = True
-    request = ResponsesRequest(model="x", input="hi", tools=[{"type": "web_search"}])
-    response = asyncio.run(create_response_result(serving, request))
-    assert isinstance(response, ResponsesResponse), response.body
-    tool_session.call_tool.assert_awaited_once_with("search", {"query": "answer"})
-    assert response.status == "completed"
-    assert response.output[-1].content[0].text == "The answer is 42."
-    assert serving.tokenizer_manager.generate_request.call_count == 2
-    continuation = serving.tokenizer_manager.generate_request.call_args_list[1].args[0]
-    assert "Search result: 42" in get_encoding().decode(continuation.input_ids)
-    assert not serving.msg_store and not serving.response_store
+    final_ids = _harmony_turn_ids(
+        Message.from_role_and_content(Role.ASSISTANT, "ok").with_channel("final")
+    )
+    tool_output = Message.from_author_and_content(
+        Author.new(Role.TOOL, "python"), "1"
+    ).with_recipient("assistant")
 
+    context = StreamingHarmonyContext([], {})
+    for chunk in _harmony_turn_chunks(call_ids, stream=True):
+        context.append_output(chunk)
+    context.append_output([tool_output])
+    context.render_for_completion()
+    for chunk in _harmony_turn_chunks(final_ids, stream=True):
+        context.append_output(chunk)
 
-def test_pd_tool_continuation_stops_before_side_effect(response_serving):
-    serving = response_serving(mode="decode")
-    context = Mock()
-    context.need_builtin_tool_call.return_value = True
-    context.call_tool = AsyncMock()
-
-    async def run():
-        async for _ in serving._generate_with_builtin_tools(
-            "resp_tool", "hi", Mock(), {}, context
-        ):
-            pass
-
-    with pytest.raises(ValueError, match="disaggregation"):
-        asyncio.run(run())
-    context.call_tool.assert_not_awaited()
-    assert serving.tokenizer_manager.generate_request.call_count == 1
+    final = context.messages[-1]
+    assert final.channel == "final"
+    assert final.content[0].text == "ok"
+    assert context.num_output_tokens == len(call_ids) + len(final_ids)
 
 
 if __name__ == "__main__":

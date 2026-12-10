@@ -2,6 +2,7 @@ import asyncio
 import base64
 import io
 import json
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -219,6 +220,100 @@ def test_tasks_override_prompt_template_image_order_and_sampling(tmp_path):
     }
 
 
+def test_ideogram46_magic_prompt_rewrites_brief_and_reads_ordered_references(tmp_path):
+    adapter = tmp_path / "magic_prompt_lora"
+    adapter.mkdir()
+    (adapter / "system_prompts.json").write_text(
+        json.dumps(
+            {
+                key: {"description": key, "text": text}
+                for key, text in [
+                    ("text_to_image_brief", "brief"),
+                    ("text_to_image_caption", "caption"),
+                    ("image_to_image", "edit"),
+                ]
+            }
+        )
+    )
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (1280, 640)).save(reference)
+    calls = []
+    answers = iter(
+        [
+            {"prompt": "expanded brief"},
+            {
+                "aspect_ratio": "2:1",
+                "compositional_deconstruction": {
+                    "elements": [{"bbox": [], "desc": "a mug", "type": "object"}]
+                },
+            },
+            {
+                "instruction_caption": {
+                    "target_canvas": {},
+                    "high_level_instruction": "turn it blue",
+                }
+            },
+        ]
+    )
+
+    def reply(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json=completion(json.dumps(next(answers))))
+
+    async def run():
+        enhancer = PromptEnhancer(
+            PromptEnhancerConfig(
+                base_url="http://localhost/v1",
+                model="magic",
+                protocol="ideogram46-magic-prompt",
+                protocol_source=str(tmp_path),
+            )
+        )
+        await enhancer.client.aclose()
+        enhancer.client = httpx.AsyncClient(
+            base_url="http://localhost/v1/", transport=httpx.MockTransport(reply)
+        )
+        try:
+            generated = await enhancer.enhance(
+                "{blue} mug", task="image", image_paths=[], canvas=(512, 256)
+            )
+            edited = await enhancer.enhance(
+                "turn it blue", task="image_edit", image_paths=[str(reference)]
+            )
+            assert (
+                await enhancer.enhance(
+                    edited, task="image_edit", image_paths=[str(reference)]
+                )
+                == edited
+            )
+        finally:
+            await enhancer.close()
+        return generated, edited
+
+    generated, edited = asyncio.run(run())
+    assert (
+        generated
+        == '{"compositional_deconstruction":{"elements":[{"type":"object","desc":"a mug"}]}}'
+    )
+    assert edited == '{"instruction_caption":{"high_level_instruction":"turn it blue"}}'
+    assert [c["messages"][0]["content"] for c in calls] == ["brief", "caption", "edit"]
+    assert calls[0]["messages"][1]["content"][0]["text"].endswith("Prompt: {blue} mug")
+    assert (
+        calls[1]["messages"][1]["content"][0]["text"]
+        == "Aspect ratio: 2:1\nPrompt: expanded brief"
+    )
+    image, text = calls[2]["messages"][1]["content"]
+    assert "image 1: 2:1" in text["text"]
+    assert Image.open(
+        io.BytesIO(base64.b64decode(image["image_url"]["url"].split(",")[1]))
+    ).size == (1024, 512)
+    assert all(
+        (c["temperature"], c["top_p"], c["top_k"], c["max_tokens"])
+        == (0.7, 0.8, 20, 2048)
+        for c in calls
+    )
+
+
 def test_flux3_pup_protocol_follows_the_reference_upsampler(tmp_path):
     (tmp_path / "system_prompts.json").write_text(
         json.dumps({"t2i": "T2I", "i2i": "I2I", "t2i_bbox": "-", "i2i_bbox": "-"})
@@ -369,7 +464,8 @@ def server(monkeypatch, tmp_path):
             path = tmp_path / f"{batch.request_id}_{idx}.png"
             Image.new("RGB", (16, 16), "red").save(path)
             paths.append(str(path))
-        return OutputBatch(output_file_paths=paths)
+        image_bytes = [open(path, "rb").read() for path in paths]
+        return OutputBatch(output_file_paths=paths, output_image_bytes=image_bytes)
 
     monkeypatch.setattr(async_scheduler_client, "forward", forward)
     app = http_server.create_app(args)
@@ -595,7 +691,7 @@ def test_enhancer_failure_does_not_queue_video_or_leak_uploads(
     server.args.pipeline_config = WanT2V480PConfig()
     server.args.input_save_path = None
     server.args.output_path = None
-    monkeypatch.setattr(video_api.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     async def fail(request):
         return httpx.Response(503, text="upstream secret")

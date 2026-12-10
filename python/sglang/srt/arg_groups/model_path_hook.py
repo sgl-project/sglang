@@ -3,20 +3,20 @@
 
 from __future__ import annotations
 
-import glob
 import importlib
 import logging
 import os
 from typing import Any, Optional
 
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import (
     _gguf_quantization,
     declare_resolution,
-    resolving_view,
     run_post_process_pass,
 )
-from sglang.srt.utils.common import find_local_repo_dir, is_remote_url
-from sglang.srt.utils.hf_transformers_utils import check_gguf_file
+from sglang.srt.hf_transformers import check_gguf_file
+from sglang.srt.hf_transformers.mistral_utils import is_mistral_native_checkpoint
+from sglang.srt.utils.common import is_remote_url
 from sglang.srt.utils.runai_utils import ObjectStorageModel, is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -45,7 +45,7 @@ def handle_model_source_paths(server_args: Any):
 def resolve_hf_gguf_model_path(server_args: Any):
     """Turn a Hub reference to a .gguf into a local file path."""
     cfg = resolving_view(server_args)
-    from sglang.srt.utils.hf_transformers_utils import resolve_hf_gguf_reference
+    from sglang.srt.hf_transformers import resolve_hf_gguf_reference
 
     resolved = resolve_hf_gguf_reference(cfg.model_path, revision=cfg.revision)
     if resolved is not None:
@@ -160,6 +160,17 @@ def handle_modelscope_paths(server_args: Any):
         )
 
 
+def load_format_forced_by_path(model_path: Any) -> Optional[str]:
+    """The load format forced by ``model_path``, if any."""
+    if model_path is None:
+        return None
+    if is_runai_obj_uri(model_path):
+        return "runai_streamer"
+    if is_remote_url(model_path):
+        return "remote"
+    return None
+
+
 def handle_load_format(server_args: Any):
     # The quantization side of the gguf coupling moved to the pipeline
     # (arg_groups/overrides.py: _gguf_quantization); load_format itself is
@@ -186,17 +197,29 @@ def handle_load_format(server_args: Any):
             "Detected Mistral native format checkpoint, setting load_format='mistral'"
         )
 
-    if is_runai_obj_uri(cfg.model_path):
+    forced = load_format_forced_by_path(cfg.model_path)
+    if forced is not None:
         declare_resolution(
             server_args,
             "_handle_load_format",
-            load_format="runai_streamer",
+            load_format=forced,
         )
-    elif is_remote_url(cfg.model_path):
+
+    # The draft inherits the target's load format unless it has its own; an
+    # HF-layout draft for a Mistral-native target must not look for consolidated files.
+    if (
+        cfg.speculative_draft_model_path is not None
+        and cfg.speculative_draft_load_format is None
+        and cfg.load_format == "mistral"
+        and not is_runai_obj_uri(cfg.speculative_draft_model_path)
+        and not is_mistral_native_checkpoint(
+            cfg.speculative_draft_model_path, cfg.speculative_draft_model_revision
+        )
+    ):
         declare_resolution(
             server_args,
             "_handle_load_format",
-            load_format="remote",
+            speculative_draft_load_format="auto",
         )
 
     if (
@@ -286,6 +309,30 @@ def handle_load_format(server_args: Any):
             "(--weight-cache-mode off) for this configuration."
         )
 
+    # Elastic EP moves a rank's expert shard when it recovers or joins (an
+    # expert-rank offset the daemon of its GPU does not hold) and rearms EPLB
+    # rebalancing, which would rewrite the weights the daemon shares.
+    if cfg.weight_cache_mode != "off" and cfg.elastic_ep_backend is not None:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with elastic EP "
+            "(--elastic-ep-backend): a recovering or joining rank serves another "
+            "expert shard than the weight cache daemon of its GPU holds, and "
+            "elastic EP rebalancing would rewrite the weights the daemon shares. "
+            "Disable one of them (--weight-cache-mode off) for this configuration."
+        )
+
+    # EPLB rebalancing moves experts between ranks in place, in the weights the
+    # daemon shares with every engine attached to it.
+    if cfg.weight_cache_mode != "off" and cfg.enable_eplb:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with --enable-eplb: "
+            "EPLB rebalancing moves experts in place, which would rewrite the "
+            "expert weights the weight cache daemon shares. A static expert "
+            "layout (--init-expert-location, --ep-num-redundant-experts) needs no "
+            "--enable-eplb. Disable one of them (--weight-cache-mode off) for "
+            "this configuration."
+        )
+
 
 def validate_transfer_engine(server_args: Any):
     cfg = resolving_view(server_args)
@@ -308,62 +355,5 @@ def validate_transfer_engine(server_args: Any):
 
 
 def is_mistral_native_format(server_args: Any) -> bool:
-    """True iff the checkpoint requires load_format=mistral.
-
-    Looks for consolidated*.safetensors with no competing
-    model*.safetensors; when both weight formats ship in the
-    same checkpoint (e.g. Mistral-7B-Instruct-v0.3) the HF path is
-    preferred to avoid loading Mistral-named weights into an
-    HF-named architecture.
-
-    Name override: mistral-large-3 / mistral-small-4 /
-    leanstral always treat as Mistral-native when params.json
-    is present -- those families need Mistral weight loading
-    regardless of which weight files happen to be present.
-    """
     cfg = resolving_view(server_args)
-    _MISTRAL_NATIVE_PATTERNS = (
-        "mistral-large-3",
-        "mistral-small-4",
-        "leanstral",
-    )
-    name_matches = any(
-        p in str(cfg.model_path).lower() for p in _MISTRAL_NATIVE_PATTERNS
-    )
-
-    def _check_format(has_params, has_consolidated, has_hf_weights) -> bool:
-        if has_params and name_matches:
-            return True
-        return has_consolidated and not has_hf_weights
-
-    if os.path.isdir(cfg.model_path):
-        return _check_format(
-            has_params=os.path.exists(os.path.join(cfg.model_path, "params.json")),
-            has_consolidated=bool(
-                glob.glob(os.path.join(cfg.model_path, "consolidated*.safetensors"))
-            ),
-            has_hf_weights=bool(
-                glob.glob(os.path.join(cfg.model_path, "model*.safetensors"))
-            ),
-        )
-
-    try:
-        from huggingface_hub import HfApi
-
-        files = {s.rfilename for s in HfApi().model_info(cfg.model_path).siblings}
-    except Exception:
-        # Hub unreachable (offline, rate-limited): judge from the local snapshot.
-        snapshot_dir = find_local_repo_dir(cfg.model_path, cfg.revision)
-        if snapshot_dir is None:
-            return False
-        files = set(os.listdir(snapshot_dir))
-    return _check_format(
-        has_params="params.json" in files,
-        has_consolidated=any(
-            f.startswith("consolidated") and f.endswith(".safetensors") for f in files
-        ),
-        has_hf_weights=any(
-            f.startswith("model") and f.endswith(".safetensors") and "/" not in f
-            for f in files
-        ),
-    )
+    return is_mistral_native_checkpoint(cfg.model_path, cfg.revision)

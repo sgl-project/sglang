@@ -2,9 +2,7 @@
 
 from sglang.kernels.jit.utils.arch import (
     get_activation_cuda_cflags,
-    get_jit_cuda_arch,
     is_arch_support_pdl,
-    override_jit_cuda_arch,
 )
 from sglang.kernels.jit.utils.common import (
     aligned_new_empty,
@@ -19,7 +17,6 @@ from sglang.kernels.jit.utils.common import (
 )
 from sglang.kernels.jit.utils.compile import (
     KERNEL_PATH,
-    cuda_stubs_dir,
     load_jit,
     make_cpp_args,
     parallel_compile,
@@ -38,10 +35,7 @@ __all__ = [
     "make_cpp_args",
     "load_jit",
     "parallel_compile",
-    "cuda_stubs_dir",
-    "override_jit_cuda_arch",
     "get_activation_cuda_cflags",
-    "get_jit_cuda_arch",
     "is_arch_support_pdl",
     "KERNEL_PATH",
 ]

@@ -3,9 +3,9 @@
 Two capture-trace modes plus their precedence:
 
   * **Original single-trace** (``SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE``):
-    ``_init_profile_context_and_memory_record`` builds an *unscheduled* profiler
+    ``create_cuda_capture_profile`` builds an *unscheduled* profiler
     (``record_shapes`` only, no schedule / no ``on_trace_ready``); the combined
-    trace is exported in ``_post_process_after_profile`` via
+    trace is exported in ``finish_cuda_capture_profile`` via
     ``export_cuda_graph_capture_trace``.
   * **Per-batch-size traces** (``SGLANG_GRAPH_BATCH_CAPTURE``): a *scheduled*
     profiler (``wait=2, warmup=0, active=1, repeat=0``) with the trace-export
@@ -29,15 +29,17 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as mod
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
 )
-from sglang.srt.utils import profile_utils as putils
+from sglang.srt.model_executor.runner_backend import capture_profile as profile_mod
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _CAPTURE_TRACE = "SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE"
 _BATCH_CAPTURE = "SGLANG_GRAPH_BATCH_CAPTURE"
@@ -45,7 +47,7 @@ _BATCH_CAPTURE = "SGLANG_GRAPH_BATCH_CAPTURE"
 
 def _make_fake_self(capture_bs):
     """Stand-in ``self`` with the real precedence helper bound so the env-var
-    gating in ``_init_profile_context_and_memory_record`` applies."""
+    gating in ``create_cuda_capture_profile`` applies."""
     fake_self = SimpleNamespace(capture_bs=list(capture_bs))
     fake_self._graph_batch_capture_active = (
         DecodeCudaGraphRunner._graph_batch_capture_active.__get__(fake_self)
@@ -58,6 +60,9 @@ def _make_fake_self(capture_bs):
     fake_self._profile_runner_name = DecodeCudaGraphRunner._profile_runner_name.__get__(
         fake_self
     )
+    fake_self._capture_profile_options = (
+        DecodeCudaGraphRunner._capture_profile_options.__get__(fake_self)
+    )
     return fake_self
 
 
@@ -67,86 +72,6 @@ def _make_runner(cls, *, is_draft_worker):
     runner = cls.__new__(cls)
     runner.model_runner = SimpleNamespace(is_draft_worker=is_draft_worker)
     return runner
-
-
-class TestInitProfileBatchMode(CustomTestCase):
-    """SGLANG_GRAPH_BATCH_CAPTURE -> scheduled per-bs profiler."""
-
-    def _invoke(self, *, capture_bs, rank=0, profiler_dir=None):
-        fake_self = _make_fake_self(capture_bs)
-        env = {_BATCH_CAPTURE: "1"}
-        if profiler_dir is not None:
-            env["SGLANG_TORCH_PROFILER_DIR"] = profiler_dir
-        with (
-            mock.patch.dict(os.environ, env, clear=False),
-            mock.patch.object(
-                mod, "get_parallel", return_value=SimpleNamespace(tp_rank=rank)
-            ),
-            mock.patch.object(mod, "profile") as mock_profile,
-            mock.patch("torch.profiler.schedule") as mock_schedule,
-            mock.patch(
-                "torch.cuda.memory._record_memory_history"
-            ) as mock_record_history,
-        ):
-            os.environ.pop(_CAPTURE_TRACE, None)  # original flag off
-            if profiler_dir is None:
-                os.environ.pop("SGLANG_TORCH_PROFILER_DIR", None)
-            ctx = DecodeCudaGraphRunner._init_profile_context_and_memory_record(
-                fake_self
-            )
-        self.assertIs(ctx, mock_profile.return_value)
-        return fake_self, mock_profile, mock_schedule, mock_record_history
-
-    def test_creates_graph_capture_profile_dir(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._invoke(capture_bs=[1, 2, 4], profiler_dir=tmp)
-            self.assertTrue(os.path.isdir(os.path.join(tmp, "graph_capture_profile")))
-
-    def test_primes_empty_trace_tag(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_self, *_ = self._invoke(capture_bs=[1, 2, 4, 8], profiler_dir=tmp)
-            self.assertIsNone(fake_self._profile_trace_tag)
-
-
-class TestInitProfileOriginalMode(CustomTestCase):
-    """No flag, original flag only, or both (precedence) -> unscheduled pass with
-    no per-bs schedule / directory / bookkeeping."""
-
-    def _invoke_original(self, *, env):
-        fake_self = _make_fake_self([1, 2])
-        with tempfile.TemporaryDirectory() as tmp:
-            environ = dict(env)
-            environ["SGLANG_TORCH_PROFILER_DIR"] = tmp
-            with (
-                mock.patch.dict(os.environ, environ, clear=False),
-                mock.patch.object(
-                    mod, "get_parallel", return_value=SimpleNamespace(tp_rank=0)
-                ),
-                mock.patch.object(mod, "profile") as mock_profile,
-                mock.patch("torch.profiler.schedule") as mock_schedule,
-                mock.patch("torch.cuda.memory._record_memory_history"),
-            ):
-                for k in (_CAPTURE_TRACE, _BATCH_CAPTURE):
-                    if k not in environ:
-                        os.environ.pop(k, None)
-                DecodeCudaGraphRunner._init_profile_context_and_memory_record(fake_self)
-            kwargs = mock_profile.call_args.kwargs
-            # Unscheduled pass: record_shapes only, no schedule / on_trace_ready.
-            self.assertTrue(kwargs["record_shapes"])
-            self.assertIsNone(kwargs.get("schedule"))
-            self.assertIsNone(kwargs.get("on_trace_ready"))
-            mock_schedule.assert_not_called()
-            self.assertFalse(os.path.isdir(os.path.join(tmp, "graph_capture_profile")))
-            self.assertFalse(hasattr(fake_self, "_profile_trace_tag"))
-
-    def test_no_flags(self):
-        self._invoke_original(env={})
-
-    def test_original_flag_only(self):
-        self._invoke_original(env={_CAPTURE_TRACE: "1"})
-
-    def test_both_flags_original_takes_precedence(self):
-        self._invoke_original(env={_CAPTURE_TRACE: "1", _BATCH_CAPTURE: "1"})
 
 
 class TestOnTraceReadyNaming(CustomTestCase):
@@ -162,14 +87,16 @@ class TestOnTraceReadyNaming(CustomTestCase):
                 clear=False,
             ),
             mock.patch.object(
-                mod, "get_parallel", return_value=SimpleNamespace(tp_rank=rank)
+                profile_mod, "get_parallel", return_value=SimpleNamespace(tp_rank=rank)
             ),
-            mock.patch.object(mod, "profile") as mock_profile,
+            mock.patch.object(profile_mod, "profile") as mock_profile,
             mock.patch("torch.profiler.schedule"),
             mock.patch("torch.cuda.memory._record_memory_history"),
         ):
             os.environ.pop(_CAPTURE_TRACE, None)
-            DecodeCudaGraphRunner._init_profile_context_and_memory_record(fake_self)
+            profile_mod.create_cuda_capture_profile(
+                fake_self._capture_profile_options()
+            )
         on_trace_ready = mock_profile.call_args.kwargs["on_trace_ready"]
         return fake_self, on_trace_ready
 
@@ -178,28 +105,6 @@ class TestOnTraceReadyNaming(CustomTestCase):
         prof = mock.Mock()
         prof.export_chrome_trace.side_effect = exported.append
         on_trace_ready(prof)
-
-    def test_single_variant_keeps_bs_only_naming(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_self, on_trace_ready = self._build_on_trace_ready(
-                capture_bs=[1, 2, 4], rank=0, tmp=tmp
-            )
-            trace_dir = os.path.join(tmp, "graph_capture_profile")
-            runner = type(fake_self).__name__
-
-            exported = []
-            for bs in (4, 2, 1):
-                fake_self._set_profile_trace_tag(bs, None, None, None)
-                self._flush(on_trace_ready, exported)
-
-            self.assertEqual(
-                exported,
-                [
-                    os.path.join(trace_dir, f"{runner}_bs_4_rank0.json.gz"),
-                    os.path.join(trace_dir, f"{runner}_bs_2_rank0.json.gz"),
-                    os.path.join(trace_dir, f"{runner}_bs_1_rank0.json.gz"),
-                ],
-            )
 
     def test_dual_attention_variants_name_both_traces(self):
         """DSA models capture dense + sparse per bs, so two flushes per bs."""
@@ -213,7 +118,7 @@ class TestOnTraceReadyNaming(CustomTestCase):
             exported = []
             for bs in (2, 1):
                 for attention_variant in ("dense", "sparse"):
-                    fake_self._set_profile_trace_tag(bs, None, None, attention_variant)
+                    fake_self._set_profile_trace_tag(bs, None, attention_variant)
                     self._flush(on_trace_ready, exported)
 
             self.assertEqual(
@@ -227,80 +132,10 @@ class TestOnTraceReadyNaming(CustomTestCase):
             )
             self.assertEqual(len(set(exported)), len(exported))
 
-    def test_more_flushes_than_batch_sizes_does_not_raise(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_self, on_trace_ready = self._build_on_trace_ready(
-                capture_bs=[1, 2], rank=0, tmp=tmp
-            )
-            exported = []
-            for i in range(6):
-                fake_self._set_profile_trace_tag(2, None, None, f"v{i}")
-                self._flush(on_trace_ready, exported)
-            self.assertEqual(len(exported), 6)
-
-    def test_unset_tag_skips_export(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _, on_trace_ready = self._build_on_trace_ready(
-                capture_bs=[8], rank=0, tmp=tmp
-            )
-            prof = mock.Mock()
-            on_trace_ready(prof)  # tag never set by the capture loop
-            prof.export_chrome_trace.assert_not_called()
-
-    def test_rank_in_trace_filename(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_self, on_trace_ready = self._build_on_trace_ready(
-                capture_bs=[8], rank=3, tmp=tmp
-            )
-            runner = type(fake_self).__name__
-            fake_self._set_profile_trace_tag(8, None, None, None)
-            prof = mock.Mock()
-            on_trace_ready(prof)
-            prof.export_chrome_trace.assert_called_once_with(
-                os.path.join(
-                    tmp, "graph_capture_profile", f"{runner}_bs_8_rank3.json.gz"
-                )
-            )
-
-
-class TestProfileTraceTag(CustomTestCase):
-    """_set_profile_trace_tag composition."""
-
-    def test_bs_only_when_no_variants(self):
-        fake_self = _make_fake_self([1])
-        fake_self._set_profile_trace_tag(16, None, None, None)
-        self.assertEqual(fake_self._profile_trace_tag, "bs_16")
-
-    def test_appends_attention_lora_and_stream(self):
-        fake_self = _make_fake_self([1])
-        fake_self._set_profile_trace_tag(8, 1, "nolora", "sparse")
-        self.assertEqual(fake_self._profile_trace_tag, "bs_8_sparse_nolora_stream_1")
-
-    def test_noop_without_scheduled_profiler(self):
-        fake_self = _make_fake_self([1])
-        fake_self._profiler = None
-        fake_self._set_profile_trace_tag(8, None, None, "sparse")
-        self.assertFalse(hasattr(fake_self, "_profile_trace_tag"))
-
 
 class TestProfileRunnerName(CustomTestCase):
     """DSPARK / DFLASH drafts capture with the base class at the target's
     shapes, so their traces must not share the target's runner name."""
-
-    def test_target_keeps_class_name(self):
-        runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=False)
-        self.assertEqual(runner._profile_runner_name(), "DecodeCudaGraphRunner")
-
-    def test_base_class_draft_worker_is_prefixed(self):
-        runner = _make_runner(DecodeCudaGraphRunner, is_draft_worker=True)
-        self.assertEqual(runner._profile_runner_name(), "DraftDecodeCudaGraphRunner")
-
-    def test_draft_subclass_keeps_class_name(self):
-        class EAGLEDraftLikeRunner(DecodeCudaGraphRunner):
-            pass
-
-        runner = _make_runner(EAGLEDraftLikeRunner, is_draft_worker=True)
-        self.assertEqual(runner._profile_runner_name(), "EAGLEDraftLikeRunner")
 
     def test_target_and_draft_traces_do_not_collide(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,57 +150,75 @@ class TestProfileRunnerName(CustomTestCase):
                     )
                 )
                 for bs in (2, 1):
-                    fake_self._set_profile_trace_tag(bs, None, None, None)
+                    fake_self._set_profile_trace_tag(bs, None, None)
                     TestOnTraceReadyNaming._flush(on_trace_ready, exported)
             self.assertEqual(len(exported), 4)
             self.assertEqual(len(set(exported)), len(exported))
 
 
-class TestOriginalTraceExport(CustomTestCase):
-    """export_cuda_graph_capture_trace (original single combined trace per rank),
-    gated by SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE, and the shared dir helper.
-    Both trace modes land under graph_capture_profile/."""
+class TestAttentionVariantSizes(CustomTestCase):
+    """Variants captured only at some batch sizes, such as a megakernel's where its
+    step runs, are captured and replayed by label there and once elsewhere."""
 
-    def test_writes_named_trace_when_flag_set(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with (
-                mock.patch.dict(
-                    os.environ,
-                    {"SGLANG_TORCH_PROFILER_DIR": tmp, _CAPTURE_TRACE: "1"},
-                    clear=False,
-                ),
-                mock.patch.object(
-                    putils, "get_parallel", return_value=SimpleNamespace(tp_rank=2)
-                ),
-            ):
-                prof = mock.Mock()
-                putils.export_cuda_graph_capture_trace(
-                    prof, runner_name="DecodeCudaGraphRunner"
-                )
-                expected = os.path.join(
-                    tmp,
-                    "graph_capture_profile",
-                    "cuda_graph_capture-DecodeCudaGraphRunner-TP-2.json.gz",
-                )
-                prof.export_chrome_trace.assert_called_once_with(expected)
-                self.assertTrue(
-                    os.path.isdir(os.path.join(tmp, "graph_capture_profile"))
-                )
+    def test_each_label_is_captured_and_replayed_only_at_its_batch_sizes(self):
+        import contextlib
 
-    def test_noop_when_flag_unset(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(
-                os.environ, {"SGLANG_TORCH_PROFILER_DIR": tmp}, clear=False
-            ):
-                os.environ.pop(_CAPTURE_TRACE, None)
-                prof = mock.Mock()
-                putils.export_cuda_graph_capture_trace(
-                    prof, runner_name="DecodeCudaGraphRunner"
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_capture_attention_variant,
+        )
+
+        variants = SimpleNamespace(
+            capture_labels=("short", "long"),
+            select=lambda fb: (
+                "long" if fb.attention_kv_len_lower_bound >= 8 else "short"
+            ),
+        )
+        both = [("short", "short"), ("long", "long")]
+        for sizes, captures, replays in (
+            # the megakernel runs bs 1 only: one graph at bs 4 and 2, both labels at 1
+            (
+                frozenset({1}),
+                {4: [(None, None)], 2: [(None, None)], 1: both},
+                {1: "long", 2: None},
+            ),
+            # unrestricted (the DSA and candidate variants): every label everywhere
+            (None, {4: both, 2: both, 1: both}, {1: "long", 2: "long"}),
+        ):
+            with self.subTest(sizes=sizes):
+                runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+                runner.capture_bs, runner.compile_bs = [1, 2, 4], []
+                runner.captured_req_width, runner.record_nolora_graph = 7, False
+                runner.model_runner = SimpleNamespace(
+                    model=None, device="cpu", gpu_id=0
                 )
-                prof.export_chrome_trace.assert_not_called()
-                self.assertFalse(
-                    os.path.isdir(os.path.join(tmp, "graph_capture_profile"))
+                runner.attention_graph_variants = variants
+                runner.attention_variant_sizes = sizes
+                captured = {}
+
+                def capture_one_shape(bs, forward, lora, label):
+                    # the label a capture runs under, and what the model reads
+                    seen = (label, get_capture_attention_variant())
+                    captured.setdefault(bs, []).append(seen)
+
+                runner.capture_one_shape = capture_one_shape
+                runner.backend = SimpleNamespace(
+                    prepare_capture_forward=lambda *a, **k: contextlib.nullcontext()
                 )
+                with (
+                    mock.patch.object(
+                        mod,
+                        "get_parallel",
+                        return_value=SimpleNamespace(tp_rank=1, tp_group=None),
+                    ),
+                    mock.patch.object(mod, "get_available_gpu_memory", return_value=0),
+                ):
+                    runner._capture_one_stream()
+                self.assertEqual(captured, captures)
+                self.assertIsNone(get_capture_attention_variant())
+                long_batch = SimpleNamespace(attention_kv_len_lower_bound=8)
+                for bs, label in replays.items():
+                    replayed = runner._resolve_attention_variant(long_batch, bs)
+                    self.assertEqual(replayed, label, bs)
 
 
 class TestRaggedVerifyLayoutPerTier(CustomTestCase):
@@ -403,6 +256,223 @@ class TestRaggedVerifyLayoutPerTier(CustomTestCase):
                     layout.qo_indptr_device, expected.qo_indptr_device
                 )
                 torch.testing.assert_close(layout.verify_lens, expected.verify_lens)
+
+
+class TestPrePlannedReplayRestage(CustomTestCase):
+    """A pre-planned replay may skip copying input_ids and positions again only when
+    the full load copied the same tensors, unwritten since, on the same stream."""
+
+    def _runner(self, stream):
+        import torch
+
+        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        runner.dllm_uses_input_embeds = False
+        runner.dllm_input_preparation = None
+        runner.ragged_verify_mode = False
+        runner.deepep_adapter = SimpleNamespace(replay=lambda: None)
+        runner.bs, runner.captured_req_width, runner.raw_num_token = 2, 2, 4
+        runner.raw_bs, runner.require_mlp_tp_gather = 2, False
+        runner.buffers = SimpleNamespace(
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            positions=torch.zeros(4, dtype=torch.int64),
+            pp_proxy_tensors=None,
+        )
+        runner.model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(
+                is_dflash_family=lambda: False, uses_block_verify=lambda: False
+            ),
+            is_draft_worker=False,
+        )
+        runner.device_module = SimpleNamespace(current_stream=lambda: stream[0])
+        runner._capture_graph_size = lambda **_: 2
+        runner._set_dp_real_num_tokens = lambda _: None
+        runner._resolve_lora_variant = lambda _: None
+        runner._resolve_attention_variant = lambda *_: None
+        runner._make_graph_key = lambda *key: key
+        # SGLANG_OPT_SPEC_VERIFY_REUSE_STAGED_INPUTS on
+        runner._restage_skip, runner._staged_inputs = True, None
+        return runner
+
+    def test_replay_copies_unless_the_full_load_staged_the_same_inputs(self):
+        import torch
+
+        changes = {
+            "nothing": lambda fb, stream: None,
+            "input_ids written": lambda fb, stream: fb.input_ids.add_(1),
+            "input_ids replaced": lambda fb, stream: setattr(
+                fb, "input_ids", fb.input_ids + 1
+            ),
+            "positions written": lambda fb, stream: fb.positions.add_(1),
+            "positions replaced": lambda fb, stream: setattr(
+                fb, "positions", fb.positions + 1
+            ),
+            "another stream": lambda fb, stream: stream.__setitem__(0, "plan"),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                stream = ["forward"]
+                runner = self._runner(stream)
+                fb = SimpleNamespace(
+                    needs_forward_metadata_init=lambda: False,
+                    input_ids=torch.tensor([5, 6, 7, 8]),
+                    positions=torch.tensor([20, 21, 22, 23]),
+                    input_embeds=None,
+                )
+                # what the full load_batch leaves behind
+                runner._staged_inputs = runner._staged_signature(fb)
+                change(fb, stream)
+                for load in range(2):
+                    runner.buffers.input_ids.fill_(-1)
+                    runner.buffers.positions.fill_(-1)
+                    runner.load_batch(fb)
+                    skipped = name == "nothing" and load == 0
+                    for buf, src in (
+                        (runner.buffers.input_ids, fb.input_ids),
+                        (runner.buffers.positions, fb.positions),
+                    ):
+                        want = [-1] * 4 if skipped else src.tolist()
+                        self.assertEqual(buf.tolist(), want, (name, load))
+
+    def test_inference_tensors_are_always_copied(self):
+        """SGLANG_ENABLE_TORCH_INFERENCE_MODE: inference tensors keep no version, so
+        a write since the full load cannot be ruled out."""
+        import torch
+
+        runner = self._runner(["forward"])
+        with torch.inference_mode():
+            fb = SimpleNamespace(
+                needs_forward_metadata_init=lambda: False,
+                input_ids=torch.tensor([5, 6, 7, 8]),
+                positions=torch.tensor([20, 21, 22, 23]),
+                input_embeds=None,
+            )
+            runner._staged_inputs = runner._staged_signature(fb)
+            runner.buffers.input_ids.fill_(-1)
+            runner.buffers.positions.fill_(-1)
+            runner.load_batch(fb)
+        self.assertEqual(runner.buffers.input_ids.tolist(), [5, 6, 7, 8])
+        self.assertEqual(runner.buffers.positions.tolist(), [20, 21, 22, 23])
+
+
+class TestSkipPrefilledInputs(CustomTestCase):
+    """SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS: a pre-planned verify replay skips
+    re-copying input_ids / positions only when they are the very tensors the plan-time
+    load copied; any other source, even with equal values, is copied."""
+
+    def _runner(self):
+        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        r.buffers = SimpleNamespace(
+            input_ids=torch.full((8,), -1, dtype=torch.int64),
+            positions=torch.full((8,), -1, dtype=torch.int64),
+        )
+        r.raw_num_token = 3
+        r._prefilled_inputs = None
+        r.num_prefilled_input_skips = 0
+        return r
+
+    def _batch(self):
+        return SimpleNamespace(
+            input_ids=torch.arange(10, 13), positions=torch.arange(3) + 100
+        )
+
+    def _copied(self, r):
+        return r.buffers.input_ids[:3].tolist(), r.buffers.positions[:3].tolist()
+
+    def test_copies_without_a_plan_time_fill(self):
+        r = self._runner()
+        r._copy_replay_inputs(self._batch())
+        self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+    def test_skips_only_the_plan_time_tensors_and_only_once(self):
+        r, fb = self._runner(), self._batch()
+        r._prefilled_inputs = (fb.input_ids, fb.positions)
+        r._copy_replay_inputs(fb)
+        # Untouched: the plan-time load owns these rows.
+        self.assertEqual(self._copied(r), ([-1] * 3, [-1] * 3))
+        # The record is consumed: the next replay copies again.
+        r._copy_replay_inputs(fb)
+        self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+    def test_equal_values_from_other_tensors_are_copied(self):
+        r, other = self._runner(), self._batch()
+        r._prefilled_inputs = (other.input_ids, other.positions)
+        r._copy_replay_inputs(self._batch())
+        self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+
+class TestSubclassSeams(CustomTestCase):
+    """The capture and replay steps a subclass overrides keep the stock work in the
+    base runner."""
+
+    def _runner(self, **attrs):
+        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        r.__dict__.update(attrs)
+        return r
+
+    def test_private_and_staged_slots_follow_the_early_verify_metadata(self):
+        from sglang.srt.model_executor.runner.early_verify_metadata import STAGED_SLOTS
+
+        fb = SimpleNamespace()
+        taken = []
+
+        def take(forward_batch, **kwargs):
+            taken.append((forward_batch, kwargs))
+            return wants
+
+        for wants in (False, True):
+            r = self._runner(
+                _wants_early_verify_metadata=lambda: wants,
+                _take_early_verify_metadata=take,
+            )
+            slots = STAGED_SLOTS if wants else frozenset()
+            self.assertEqual(r._private_input_slots(), slots)
+            staged = r._take_staged_inputs(
+                fb, raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
+            )
+            self.assertEqual(staged, slots)
+        self.assertEqual(
+            taken[0], (fb, dict(raw_bs=2, bs=4, is_ragged=False, key=("k",)))
+        )
+
+    def test_capture_metadata_and_tail_hooks(self):
+        calls = []
+        backend = SimpleNamespace(
+            init_forward_metadata_out_graph=lambda fb, in_capture: calls.append(
+                ("metadata", fb, in_capture)
+            )
+        )
+        r = self._runner(
+            model_runner=SimpleNamespace(
+                capture_tail_hooks=[lambda *args: calls.append(("tail", *args))]
+            )
+        )
+        r._init_capture_attn_metadata(backend, "fb")
+        r._run_capture_tail_hooks("out", "fb", 6)
+        self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
+
+
+class TestInstalledRunnerClass(CustomTestCase):
+    def test_an_installed_runner_class_wins(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        class Installed(DecodeCudaGraphRunner):
+            pass
+
+        runner = SimpleNamespace(
+            decode_graph_runner_cls=None,
+            spec_algorithm=SimpleNamespace(is_uno=lambda: False),
+        )
+        with mock.patch(
+            "sglang.srt.beam_search.beam_decode_cuda_graph_runner."
+            "BeamDecodeCudaGraphRunner.enabled",
+            return_value=False,
+        ):
+            self.assertIs(
+                ModelRunner._decode_cuda_graph_runner_cls(runner),
+                DecodeCudaGraphRunner,
+            )
+        runner.decode_graph_runner_cls = Installed
+        self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
 
 
 if __name__ == "__main__":

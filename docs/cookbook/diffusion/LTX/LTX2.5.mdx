@@ -3,6 +3,7 @@ title: LTX2.5
 description: Run LTX-2.5 video + audio generation with SGLang Diffusion.
 metatags:
     description: "Deploy and use the LTX-2.5 video and audio generation model with SGLang Diffusion, including one-stage, two-stage, image-to-video, auto-duration, and diffusion-decoder examples."
+modalities: [video, audio]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -129,6 +130,12 @@ Selecting weights:
 
 - `--model-variant dev` serves the full / SFT DiT from `transformer_full/`; the
   default is the distilled one. See [section 4.5](#4-5-the-dev-transformer).
+
+On GPUs with at least 130 GiB, `LTX2TwoStagePipeline` serving turns on breakable
+CUDA graphs by default, as for LTX-2 / LTX-2.3. Graphs are captured per shape at
+warmup, so pass the shape you serve (for example `--warmup-resolutions 1920x1088
+--warmup-num-frames 121`); other shapes run eager. Pass
+`--enable-breakable-cuda-graph false` to run eager throughout.
 
 ### 3.3 Multi-GPU presets
 

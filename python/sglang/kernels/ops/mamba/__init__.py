@@ -6,7 +6,12 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
+from sglang.kernels.spec import (
+    CUDA_ONLY,
+    CapabilityRequirement,
+    KernelBackend,
+    KernelSpec,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -30,6 +35,51 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.mamba.causal_conv1d:causal_conv1d_update",
         capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.mamba2_replayssm_verify",
+        backend=KernelBackend.FLASHINFER,
+        target=(
+            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
+            "verify_mamba2_replayssm_spec"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.mamba2_replayssm_commit",
+        backend=KernelBackend.FLASHINFER,
+        target=(
+            "sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
+            "commit_mamba2_replayssm_after_verify"
+        ),
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.causal_conv1d_fn",
+        backend=KernelBackend.TRITON,
+        target=(
+            "sglang.kernels.ops.mamba.causal_conv1d_triton:"
+            "_CAUSAL_CONV1D_OP.forward_triton"
+        ),
+    )
+)
+# AITER FlyDSL on gfx950 under SGLANG_USE_AITER; CausalConv1dOp falls back to
+# Triton where it is unavailable or declines the batch.
+register_kernel(
+    KernelSpec(
+        op="mamba.causal_conv1d_fn",
+        backend=KernelBackend.FLYDSL,
+        target=(
+            "sglang.kernels.ops.mamba.causal_conv1d_triton:"
+            "_CAUSAL_CONV1D_OP.forward_flydsl"
+        ),
+        capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
 
@@ -89,7 +139,6 @@ __all__ = ["causal_conv1d_fwd", "causal_conv1d_update"]
 for _mod, _fn in [
     ("triton_ops.ssd_combined", "mamba_chunk_scan_combined"),
     ("triton_ops.mamba_ssm", "selective_state_update"),
-    ("causal_conv1d_triton", "causal_conv1d_fn"),
     ("mamba_state_scatter_triton", "fused_mamba_state_scatter_with_mask"),
 ]:
     register_kernel(
@@ -108,6 +157,14 @@ register_kernel(
         op="mamba.fused_qwen4_short_conv_state",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.mamba.qwen4_short_conv:fused_qwen4_short_conv_state",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="mamba.fused_qwen4_varlen_conv",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.mamba.qwen4_short_conv:fused_qwen4_varlen_conv",
         capabilities=CUDA_ONLY,
     )
 )
@@ -144,3 +201,13 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
+for _fn in ("kda_track_conv_window", "kda_track_ssm_state"):
+    register_kernel(
+        KernelSpec(
+            op=f"mamba.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.mamba.kda_prefill_track:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn

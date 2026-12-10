@@ -1,15 +1,12 @@
 import unittest
 from unittest.mock import Mock, patch
 
-import torch
-
 from sglang.srt.observability.scheduler_stage_metrics import (
     FORWARD_OVERLAP_FULL,
     FORWARD_OVERLAP_NONE,
     FORWARD_OVERLAP_PARTIAL,
     SCHEDULER_STAGE_GET_NEXT_BATCH,
     SCHEDULER_STAGE_PROCESS_QUEUE,
-    SCHEDULER_STAGE_PROCESS_REQUESTS,
     SCHEDULER_STAGE_RUN_BATCH,
     SchedulerStageMetricsRecorder,
     scheduler_stage_method,
@@ -18,7 +15,7 @@ from sglang.srt.utils.device_timer import DeviceTimer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestSchedulerStageMetricsRecorder(CustomTestCase):
@@ -50,6 +47,22 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
             },
         )
         self.assertEqual(sum(wall_ns.values()), 100)
+
+    def test_backwards_clock_span_is_dropped(self):
+        """A monotonic clock reset after restore must not drain negative wall time."""
+        recorder = SchedulerStageMetricsRecorder(enabled=True)
+        recorder.start(wall_ns=0)
+
+        with patch(
+            "sglang.srt.observability.scheduler_stage_metrics.time.monotonic_ns",
+            side_effect=[100, 10],
+        ):
+            previous_stage = recorder.enter(SCHEDULER_STAGE_RUN_BATCH)
+            recorder.exit(previous_stage)
+
+        self.assertEqual(
+            recorder.drain(wall_ns=30), {("other", FORWARD_OVERLAP_NONE): 120}
+        )
 
     def test_decorator_restores_stage_after_exception(self):
         recorder = SchedulerStageMetricsRecorder(enabled=True)
@@ -101,33 +114,6 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
             },
         )
 
-    def test_trace_spans_do_not_require_python_stacks(self):
-        recorder = SchedulerStageMetricsRecorder(enabled=False)
-
-        class SchedulerLike:
-            scheduler_stage_metrics = recorder
-
-            @scheduler_stage_method(SCHEDULER_STAGE_RUN_BATCH)
-            def run(self):
-                with self.scheduler_stage_metrics.record(SCHEDULER_STAGE_PROCESS_QUEUE):
-                    pass
-
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CPU],
-            with_stack=False,
-            acc_events=True,
-        ) as profiler:
-            SchedulerLike().run()
-
-        stage_events = [
-            event for event in profiler.events() if event.key.startswith("scheduler.")
-        ]
-        self.assertEqual(
-            [event.key for event in stage_events],
-            ["scheduler.run_batch", "scheduler.process_queue"],
-        )
-        self.assertTrue(all(not event.stack for event in stage_events))
-
     def test_forward_query_distinguishes_queued_active_and_completed_intervals(self):
         samples = []
         timer = DeviceTimer(lambda **sample: samples.append(sample))
@@ -164,40 +150,6 @@ class TestSchedulerStageMetricsRecorder(CustomTestCase):
             [
                 {"category": "extend", "t": 0.002},
                 {"category": "decode", "t": 0.003},
-            ],
-        )
-
-    def test_decorator_preserves_existing_trace_names(self):
-        recorder = SchedulerStageMetricsRecorder(enabled=False)
-
-        class SchedulerLike:
-            scheduler_stage_metrics = recorder
-
-            @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
-            def process_input_requests(self):
-                pass
-
-            @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
-            def get_next_batch_to_run(self):
-                pass
-
-        with torch.profiler.profile(
-            activities=[torch.profiler.ProfilerActivity.CPU],
-            with_stack=False,
-            acc_events=True,
-        ) as profiler:
-            scheduler = SchedulerLike()
-            scheduler.process_input_requests()
-            scheduler.get_next_batch_to_run()
-
-        stage_events = [
-            event for event in profiler.events() if event.key.startswith("scheduler.")
-        ]
-        self.assertEqual(
-            [event.key for event in stage_events],
-            [
-                "scheduler.process_input_requests",
-                "scheduler.get_next_batch_to_run",
             ],
         )
 

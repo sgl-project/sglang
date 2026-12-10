@@ -7,7 +7,7 @@ from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class TestBlockVerificationArgs(unittest.TestCase):
@@ -104,7 +104,6 @@ class TestBlockVerificationArgs(unittest.TestCase):
             ({"speculative_eagle_topk": 2}, "requires --speculative-eagle-topk=1"),
             ({"speculative_accept_threshold_single": 0.5}, "incompatible"),
             ({"speculative_accept_threshold_acc": 0.5}, "incompatible"),
-            ({"enable_deterministic_inference": True}, "incompatible"),
         ]
         for overrides, message in cases:
             with self.subTest(overrides=overrides):

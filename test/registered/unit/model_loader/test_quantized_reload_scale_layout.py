@@ -1,9 +1,10 @@
 """Quantized reload scales follow their destination projection's layout."""
 
 import math
-import socket
+import tempfile
 import unittest
 from contextlib import nullcontext
+from pathlib import Path
 from unittest.mock import patch
 
 import torch
@@ -26,7 +27,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=19, stage="base-b", runner_config="1-gpu-small")
 
 
 def values(shape, version=0):
@@ -192,14 +193,13 @@ class TestQuantizedReloadScaleLayout(CustomTestCase):
         server = ServerArgs(model_path="dummy", device="cuda", tp_size=1)
         publish(server, role="test", ranks=SpawnRanks(world_rank=0, gpu_id=0))
         torch.cuda.set_device(0)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
+        rendezvous = tempfile.TemporaryDirectory()
+        self.addCleanup(rendezvous.cleanup)
         init_distributed_environment(
             world_size=1,
             rank=0,
             local_rank=0,
-            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            distributed_init_method=(Path(rendezvous.name) / "store").as_uri(),
         )
         self.addCleanup(destroy_distributed_environment)
         initialize_model_parallel()

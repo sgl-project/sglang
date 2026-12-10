@@ -1,30 +1,13 @@
-"""Regression test: LoRA MoE layers must never run their runner in-place.
+"""LoRA MoE must not overwrite inputs shared experts read on another stream.
 
-The LoRA MoE runner cores write their final reduction into ``output =
-hidden_states if inplace else torch.empty_like(hidden_states)``. Dual-stream
-MoE forwards (e.g. ``DeepseekV2MoE.forward_normal_dual_stream``) read
-``hidden_states`` for the shared experts on the alt stream with no ordering
-edge against that write — with ``inplace=True`` this is a write-after-read
-race inside the decode cuda graph that intermittently corrupts long LoRA
-generations (fixed by forcing ``inplace=False`` at ``FusedMoEWithLoRA``
-construction).
-
-These tests execute the real ``FusedMoEWithLoRA.__init__`` against a config
-that was explicitly constructed with ``inplace=True`` — exactly how
-``FusedMoE.__init__`` builds it from its own signature default — and assert
-the constructor forces it off. Asserting on the *shared config object* (not a
-copy) also guards the historical footgun where flipping the
-``MoeRunnerConfig`` dataclass default silently changed nothing because
-``FusedMoE.__init__`` passes ``inplace`` explicitly.
-
-Usage:
-    python -m pytest test/registered/unit/lora/test_lora_moe_inplace_unit.py -v
+In-place reduction races with that read during decode graph replay. FusedMoE passes
+``inplace=True`` explicitly, so changing the config default does not fix it:
+the real LoRA wrapper must disable it on the shared runner config object.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-# CPU-only unit test; no CUDA/distributed dependencies.
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import types
 import unittest
@@ -33,9 +16,10 @@ import unittest.mock as mock
 import torch
 
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.test.test_utils import CustomTestCase
 
 
-def _make_base_layer(quant_method=None) -> types.SimpleNamespace:
+def _make_base_layer() -> types.SimpleNamespace:
     """The attribute surface FusedMoEWithLoRA.__init__ reads off its base FusedMoE."""
     config = MoeRunnerConfig(
         num_experts=8,
@@ -47,15 +31,11 @@ def _make_base_layer(quant_method=None) -> types.SimpleNamespace:
         num_fused_shared_experts=0,
         params_dtype=torch.bfloat16,
         activation="silu",
-        # FusedMoE.__init__ passes its own `inplace: bool = True` signature
-        # default into the config explicitly; mirror that here.
         inplace=True,
     )
-    if quant_method is None:
-        # `.runner = None` -> AUTO backend falls back to triton; quant-info
-        # getters auto-mock.
-        quant_method = mock.MagicMock()
-        quant_method.runner = None
+    # Let AUTO use Triton; quant-info getters remain mocked.
+    quant_method = mock.MagicMock()
+    quant_method.runner = None
     return types.SimpleNamespace(
         quant_method=quant_method,
         moe_runner_config=config,
@@ -69,47 +49,62 @@ def _make_base_layer(quant_method=None) -> types.SimpleNamespace:
     )
 
 
-class FusedMoEWithLoRAInplaceTest(unittest.TestCase):
-    def _construct(self, quant_method=None):
+class FusedMoEWithLoRAInplaceTest(CustomTestCase):
+    def test_constructor_forces_inplace_off(self):
         from sglang.srt.lora.layers import FusedMoEWithLoRA
 
-        base_layer = _make_base_layer(quant_method)
-        lora_backend = types.SimpleNamespace()
+        base_layer = _make_base_layer()
+        lora_backend = types.SimpleNamespace(name="triton")
         self.assertTrue(base_layer.moe_runner_config.inplace)
         layer = FusedMoEWithLoRA(base_layer, lora_backend)
-        return layer, base_layer
-
-    def test_constructor_forces_inplace_off(self):
-        layer, base_layer = self._construct()
-        # The wrapper and the base layer share one config object; both views
-        # (and therefore the MoeRunner built from it) must see inplace=False.
         self.assertIs(layer.moe_runner_config, base_layer.moe_runner_config)
         self.assertFalse(layer.moe_runner_config.inplace)
 
-    def test_marlin_lora_runner_core_sees_non_inplace_config(self):
-        # The marlin LoRA runner core is the code that aliases its output onto
-        # hidden_states when inplace=True; make sure the core the layer builds
-        # is wired to the (now non-inplace) shared config.
-        from sglang.srt.layers.moe import MoeRunnerBackend
-        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
-            CompressedTensorsFusedMoEMethod,
+    def test_online_weight_updates_follow_the_provider_cache(self):
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.lora.layers import FusedMoEWithLoRA
+        from sglang.srt.lora.moe.base_gemm_provider import select_provider_cls
+        from sglang.srt.lora.moe.runner import MoeLoraRunner
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
         )
 
-        with mock.patch(
-            "sglang.srt.layers.moe.utils.get_moe_runner_backend",
-            return_value=MoeRunnerBackend.MARLIN,
+        for family, vendor, backend, has_cache in (
+            ("nvfp4", "cutedsl", MoeRunnerBackend.LORA_CUTEDSL, True),
+            ("nvfp4", "cutedsl_w4a16", MoeRunnerBackend.LORA_CUTEDSL, True),
+            ("fp8", "marlin", MoeRunnerBackend.LORA_MARLIN, True),
+            ("fp8", "cutedsl", MoeRunnerBackend.LORA_CUTEDSL, False),
+            ("bf16", "triton", MoeRunnerBackend.LORA_TRITON, False),
         ):
-            layer, base_layer = self._construct(
-                quant_method=mock.MagicMock(spec=CompressedTensorsFusedMoEMethod)
-            )
-        core = getattr(layer._lora_runner, "runner_core", None)
-        self.assertIsNotNone(core)
-        core_config = getattr(core, "config", None) or getattr(
-            core, "runner_config", None
-        )
-        self.assertIsNotNone(core_config)
-        self.assertIs(core_config, base_layer.moe_runner_config)
-        self.assertFalse(core_config.inplace)
+            with self.subTest(family=family, vendor=vendor):
+                runner = object.__new__(MoeLoraRunner)
+                provider_cls = select_provider_cls("expert_major", family, vendor)
+                runner.providers = {"expert_major": object.__new__(provider_cls)}
+                base = _make_base_layer()
+                base.run_moe_core = mock.Mock()
+                with (
+                    mock.patch(
+                        "sglang.srt.layers.moe.utils.get_moe_runner_backend",
+                        return_value=backend,
+                    ),
+                    mock.patch.object(MoeLoraRunner, "from_layer", return_value=runner),
+                    mock.patch(
+                        "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+                        return_value=False,
+                    ),
+                ):
+                    layer = FusedMoEWithLoRA(
+                        base,
+                        types.SimpleNamespace(
+                            name="triton_v2", lora_workspace=object()
+                        ),
+                        max_lora_rank=16,
+                    )
+                    error = _unsupported_derived_weight_cache_error(layer)
+                if has_cache:
+                    self.assertIn("Online weight updates are not supported", error)
+                else:
+                    self.assertIsNone(error)
 
 
 if __name__ == "__main__":

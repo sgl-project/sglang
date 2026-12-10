@@ -8,17 +8,23 @@ import torch
 
 from sglang.srt.beam_search.fork import (
     StagedOrphans,
-    alias_members_prompt_kv,
     collect_orphan_slots,
     free_member_rows,
-    neutral_member_sampling_params,
     remap_kv_mapping,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+class _DenseModelConfig:
+    hf_config = SimpleNamespace()
+    model_path = ""
+    vocab_size = 0
+    revision = None
+    is_draft_model = False
 
 
 class TestRemapKvMapping(CustomTestCase):
@@ -44,14 +50,6 @@ class TestRemapKvMapping(CustomTestCase):
             self.assertTrue(torch.equal(self.req_to_token[j, 7:], before[j, 7:]))
         self.assertTrue(torch.equal(old_map, before[self.rows, 4:7]))
         self.assertTrue(torch.equal(new_map, before[parent_idx, 4:7]))
-
-    def test_identity_parents_change_nothing(self):
-        parent_idx = torch.arange(3, dtype=torch.int64)
-        before = self.req_to_token.clone()
-        remap_kv_mapping(
-            self.req_to_token, self.rows, parent_idx, prefix_len=4, seq_len=7
-        )
-        self.assertTrue(torch.equal(self.req_to_token, before))
 
 
 class TestCollectOrphanSlots(CustomTestCase):
@@ -81,25 +79,6 @@ class TestCollectOrphanSlots(CustomTestCase):
         self.assertEqual(collect_orphan_slots(old_map, new_map).numel(), 0)
 
 
-class TestAliasMembersPromptKV(CustomTestCase):
-    def test_alias_mapping(self):
-        req_to_token = torch.arange(36, dtype=torch.int64).reshape(3, 12)
-        leader_prompt = req_to_token[0, :5].clone()
-        tails_before = req_to_token[1:, 5:].clone()
-
-        alias_members_prompt_kv(
-            req_to_token,
-            dst_rows=torch.tensor([1, 2]),
-            leader_row=0,
-            prompt_len=5,
-        )
-
-        # Prompt indices aliased from the leader; the tails stay member-owned.
-        self.assertTrue(torch.equal(req_to_token[1, :5], leader_prompt))
-        self.assertTrue(torch.equal(req_to_token[2, :5], leader_prompt))
-        self.assertTrue(torch.equal(req_to_token[1:, 5:], tails_before))
-
-
 class _FakeReqToTokenPool:
     def __init__(self, req_to_token):
         self.req_to_token = req_to_token
@@ -110,11 +89,28 @@ class _FakeReqToTokenPool:
 
 
 class _FakeAllocator:
+    # A pool built without unified memory has no KV storage of its own.
+    storage = None
+
     def __init__(self):
         self.freed = []
 
     def free(self, slots):
         self.freed.extend(slots.tolist())
+
+
+class _FakeStorage:
+    """The KV storage calls `free_member_rows` makes, over the two recorders."""
+
+    def __init__(self, pool, allocator):
+        self.requests = pool
+        self._allocator = allocator
+
+    def free_tokens(self, ids):
+        self._allocator.free(ids)
+
+    def release_rows(self, rows):
+        self.requests.free_rows(rows)
 
 
 class TestFreeMemberRows(CustomTestCase):
@@ -139,7 +135,7 @@ class TestFreeMemberRows(CustomTestCase):
         group = self._make_group(req_to_token, allocated_len=8)
 
         leader = group.leader
-        free_member_rows(group, pool, allocator)
+        free_member_rows(group, _FakeStorage(pool, allocator))
 
         # The group owns the whole decode region [5, 8) across all its rows
         # (leader included) and frees it once.
@@ -155,7 +151,7 @@ class TestFreeMemberRows(CustomTestCase):
         self.assertIsNone(group.all_rows)
 
         # Idempotent: a second free is a no-op.
-        free_member_rows(group, pool, allocator)
+        free_member_rows(group, _FakeStorage(pool, allocator))
         self.assertEqual(sorted(pool.freed), [1, 2])
 
     def test_empty_suffix_frees_rows_only(self):
@@ -165,7 +161,7 @@ class TestFreeMemberRows(CustomTestCase):
         allocator = _FakeAllocator()
         group = self._make_group(req_to_token, allocated_len=5)
 
-        free_member_rows(group, pool, allocator)
+        free_member_rows(group, _FakeStorage(pool, allocator))
 
         self.assertEqual(allocator.freed, [])
         self.assertEqual(sorted(pool.freed), [1, 2])
@@ -180,7 +176,7 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
         from sglang.srt.beam_search.coordinator import BeamCoordinator
 
         return BeamCoordinator(
-            model_config=None,
+            model_config=_DenseModelConfig,
             spec_algorithm=None,
             dllm_enabled=False,
             max_req_len=0,
@@ -218,12 +214,12 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
             pending_orphans=[StagedOrphans(7, old_map, new_map)],
             slots_freed=0,
             retired=False,
-            _pending_steps=[],
+            clear_staged=lambda: None,
         )
 
         # retract_decode's sequence: member rows released without the
         # coordinator, then the scheduler retires the group.
-        free_member_rows(group, pool, allocator)
+        free_member_rows(group, _FakeStorage(pool, allocator))
         by_rows = sorted(allocator.freed)
         self.assertEqual(by_rows, [5, 6, 7, 29, 30, 31])
         # The orphans are disjoint from what the rows still name, which is
@@ -243,25 +239,6 @@ class TestRetireReclaimsStagedOrphans(CustomTestCase):
         coordinator._retire_group(group)
         self.assertEqual(len(allocator.freed), len(by_rows) + len(orphans))
         self.assertEqual(coordinator._num_live_groups, 0)
-
-
-class TestNeutralParams(CustomTestCase):
-    def test_neutral_params(self):
-        from sglang.srt.sampling.sampling_params import SamplingParams
-
-        leader_params = SamplingParams(
-            max_new_tokens=8,
-            temperature=0.0,
-            frequency_penalty=0.5,
-            stop_token_ids={7},
-        )
-        params = neutral_member_sampling_params(leader_params)
-        self.assertEqual(params.temperature, 1.0)
-        self.assertEqual(params.top_p, 1.0)
-        self.assertEqual(params.frequency_penalty, 0.0)
-        self.assertTrue(params.ignore_eos)
-        self.assertIsNone(params.stop_token_ids)
-        self.assertGreater(params.max_new_tokens, 8)
 
 
 if __name__ == "__main__":

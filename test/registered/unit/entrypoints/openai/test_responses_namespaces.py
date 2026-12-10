@@ -1,0 +1,371 @@
+"""Namespace request/output contracts, using existing CPU serving fixtures."""
+
+import asyncio
+import json
+import sys
+from unittest.mock import patch
+
+import pytest
+from utils import engine_chunk, event_payloads, make_serving
+
+from sglang.srt.entrypoints.openai.protocol import (
+    MessageProcessingResult,
+    ResponsesRequest,
+    ResponseTool,
+)
+from sglang.srt.entrypoints.openai.responses_tools.beam import flatten_response_tools
+from sglang.srt.parser.beam import BeamReasoningDetector
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def namespace(kind="function", name="weather", namespace="office"):
+    return {
+        "type": "namespace",
+        "name": namespace,
+        "description": "Office tools",
+        "tools": [
+            {
+                "type": kind,
+                "name": name,
+                "description": "Forecast",
+                **(
+                    {
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                        }
+                    }
+                    if kind == "function"
+                    else {}
+                ),
+            }
+        ],
+    }
+
+
+def flatten(tools):
+    return flatten_response_tools([ResponseTool.model_validate(t) for t in tools])
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        [namespace(), namespace()],
+        [namespace(), {"type": "function", "name": "office__weather"}],
+        [namespace(name="c", namespace="a__b"), namespace(name="b__c", namespace="a")],
+        [
+            {
+                **namespace(),
+                "tools": [{"type": "namespace", "name": "nested", "tools": []}],
+            }
+        ],
+    ],
+)
+def test_ambiguous_or_unsupported_namespace_rejected(tools):
+    with pytest.raises(ValueError):
+        flatten(tools)
+
+
+@pytest.mark.parametrize(
+    "tools,choice",
+    [
+        (
+            [{"type": "function", "name": "office__weather"}],
+            {"type": "function", "namespace": "office", "name": "weather"},
+        ),
+        ([namespace()], {"type": "function", "name": "office__weather"}),
+    ],
+)
+def test_named_choice_matches_public_namespace(tools, choice):
+    response = asyncio.run(
+        make_serving(model_type="beam").create_responses(
+            ResponsesRequest(input="hi", tools=tools, tool_choice=choice)
+        )
+    )
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["param"] == "tool_choice"
+
+
+@pytest.mark.parametrize("name", [None, "", 1])
+def test_replayed_call_requires_name(name):
+    call = {"type": "function_call", "call_id": "call_x"}
+    if name is not None:
+        call["name"] = name
+    response = asyncio.run(
+        make_serving(model_type="beam").create_responses(
+            ResponsesRequest(model="x", input=[call])
+        )
+    )
+    assert response.status_code == 400
+    assert "require a name" in json.loads(response.body)["error"]["message"]
+
+
+def test_namespace_mapping_preserves_extra_tool_options():
+    tool = namespace()
+    tool["tools"][0]["vendor_option"] = "kept"
+    flat, _ = flatten([tool])
+    assert flat[0]["vendor_option"] == "kept"
+    assert flat[0]["description"] == "Namespace office: Office tools\n\nForecast"
+
+
+@pytest.mark.parametrize(
+    "stream,kind,choice",
+    [
+        (False, "function", "auto"),
+        (False, "custom", "named"),
+        (True, "function", "named"),
+        (True, "custom", "auto"),
+    ],
+)
+def test_namespace_beam_generation_and_continuation(stream, kind, choice):
+    nsname = "n" * 128
+    serving = make_serving(model_type="beam")
+    serving.enable_response_store = True
+    serving.reasoning_parser = serving.tool_call_parser = "beam"
+    serving._reasoning_detector = BeamReasoningDetector()
+    tokenizer = serving.tokenizer_manager.tokenizer
+    tokenizer.response_template = None
+    tokenizer.init_kwargs = {}
+    tokenizer.decode.return_value = "<|start|>assistant"
+    captured = []
+    field, value = ("city", "Paris") if kind == "function" else ("input", "hello")
+    raw = (
+        "<|channel|>analysis<|message|>Check.<|end|>"
+        f"<|start|>assistant to={nsname}__weather<|channel|>analysis <|constrain|>xml<|message|>"
+        f'<rfl:parameter name="{field}">{value}</rfl:parameter><|call|>'
+    )
+
+    async def generate(adapted, raw_request):
+        for index in range(1, len(raw) + 1) if stream else [len(raw)]:
+            yield engine_chunk(raw[:index], index, finish=index == len(raw))
+
+    def render(chat_request, is_multimodal):
+        captured.append(chat_request)
+        return MessageProcessingResult(
+            prompt="<|start|>assistant",
+            prompt_ids=[1, 2, 3],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+        )
+
+    serving.tokenizer_manager.generate_request = generate
+
+    async def run():
+        tool_choice = (
+            {"type": kind, "name": "weather", "namespace": nsname}
+            if choice == "named"
+            else "auto"
+        )
+        request = ResponsesRequest(
+            model="x",
+            stream=stream,
+            store=True,
+            input="Check weather",
+            tools=[namespace(kind, namespace=nsname)],
+            tool_choice=tool_choice,
+        )
+        response = await serving.create_responses(request)
+        if stream:
+            events = event_payloads([e async for e in response])
+            assert all(
+                e["response"]["tool_choice"] == tool_choice
+                for e in events
+                if "response" in e
+            )
+            response = next(
+                e["response"] for e in events if e["type"] == "response.completed"
+            )
+            calls = [
+                e["item"]
+                for e in events
+                if e["type"]
+                in ("response.output_item.added", "response.output_item.done")
+                and e["item"]["type"] in ("function_call", "custom_tool_call")
+            ]
+            assert all(
+                c["name"] == "weather" and c["namespace"] == nsname for c in calls
+            )
+        else:
+            assert response.output[-1].name == "weather"
+            assert response.output[-1].namespace == nsname
+            response = response.model_dump()
+        call = response["output"][-1]
+        assert response["tool_choice"] == tool_choice
+        assert call["name"] == "weather" and call["namespace"] == nsname
+        assert call["type"] == (
+            "function_call" if kind == "function" else "custom_tool_call"
+        )
+        assert response["tools"][0]["type"] == "namespace"
+        output = {
+            "type": f"{call['type']}_output",
+            "call_id": call["call_id"],
+            "output": "Sunny",
+        }
+        # Stored response objects expose public names; replay works without tools.
+        stored = await serving.retrieve_responses(response["id"])
+        assert stored.tool_choice == tool_choice
+        assert stored.output[-1].namespace == nsname
+        assert stored.output[-1].name == "weather"
+        for continuation in (
+            {"previous_response_id": response["id"], "input": [output]},
+            {"input": [call, output]},
+        ):
+            result = await serving.create_responses(
+                ResponsesRequest(model="x", store=False, **continuation)
+            )
+            assert result.status == "completed"
+            messages = captured[-1].messages
+            replay = next(m for m in messages if getattr(m, "tool_calls", None))
+            assert replay.tool_calls[0].function.name == f"{nsname}__weather"
+            assert messages[-1].content == "Sunny"
+
+    with patch.object(serving, "_apply_conversation_template", side_effect=render):
+        asyncio.run(run())
+
+
+@pytest.fixture
+def minicpm_serving(monkeypatch):
+    serving = make_serving(model_type="minicpm5_moe")
+    serving.tool_call_parser = "minicpm5"
+    serving.enable_response_store = True
+    offered = []
+
+    async def generate(adapted, raw_request):
+        yield engine_chunk("Hello", finish=True)
+
+    def render(chat_request, is_multimodal):
+        offered.append([t.function.name for t in chat_request.tools or []])
+        return MessageProcessingResult(
+            prompt="hi",
+            prompt_ids=[1],
+            image_data=None,
+            video_data=None,
+            audio_data=None,
+            modalities=[],
+            stop=[],
+        )
+
+    monkeypatch.setattr(serving, "_apply_conversation_template", render)
+    monkeypatch.setattr(serving.tokenizer_manager, "generate_request", generate)
+    return serving, offered
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_minicpm_search_only_exposes_loaded_members(minicpm_serving, stored):
+    """A named choice can use a deferred member only after search has returned it."""
+    serving, offered = minicpm_serving
+    weather, clock = namespace(), namespace(name="clock")
+    declared = {
+        **weather,
+        "tools": weather["tools"] + clock["tools"],
+        "defer_loading": True,
+    }
+    choice = {"type": "function", "name": "clock", "namespace": "office"}
+
+    def search(result):
+        return {
+            "type": "tool_search_output",
+            "call_id": "find_" + result["tools"][0]["name"],
+            "tools": [result],
+        }
+
+    user = {"role": "user", "content": "Hi"}
+    first_input = [search(weather), user]
+
+    async def run():
+        first = await serving.create_responses(
+            ResponsesRequest(model="x", tools=[declared], input=first_input, store=True)
+        )
+        assert offered[-1] == ["office__weather"]
+        assert len(first.model_dump()["tools"][0]["tools"]) == 2
+        previous = first.id if stored else None
+        history = [] if stored else first_input
+
+        async def named(items):
+            return await serving.create_responses(
+                ResponsesRequest(
+                    model="x",
+                    tools=[declared],
+                    input=history + items,
+                    previous_response_id=previous,
+                    tool_choice=choice,
+                    store=False,
+                )
+            )
+
+        missing = await named([user])
+        assert missing.status_code == 400
+        assert json.loads(missing.body)["error"]["param"] == "tool_choice"
+        response = await named([search(clock), user])
+        assert response.status == "completed"
+        assert offered[-1] == ["office__weather", "office__clock"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"type": "function", "name": "f"},
+        1,
+        [42],
+        [{"type": "namespace", "name": "n", "tools": [42]}],
+    ],
+)
+def test_minicpm_invalid_search_tools_returns_400(invalid):
+    """Malformed search output is a request error, even if no tools were declared."""
+    serving = make_serving(model_type="minicpm5_moe")
+    response = asyncio.run(
+        serving.create_responses(
+            ResponsesRequest(
+                model="x",
+                input=[
+                    {"type": "tool_search_output", "call_id": "find", "tools": invalid},
+                    {"role": "user", "content": "Hi"},
+                ],
+            )
+        )
+    )
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["param"] == "tools"
+
+
+def test_minicpm_text_stream_skips_tool_event_translation(minicpm_serving, monkeypatch):
+    """Pure text streams preserve the SSE lifecycle without visiting the tools hook."""
+    from sglang.srt.entrypoints.openai.responses_tools.beam import BeamToolAdapter
+
+    serving, _ = minicpm_serving
+
+    def unexpected(*args):
+        pytest.fail("pure text SSE should not invoke the built-in tool translator")
+
+    monkeypatch.setattr(BeamToolAdapter, "event", unexpected)
+
+    async def run():
+        stream = await serving.create_responses(
+            ResponsesRequest(model="x", stream=True, input="Hi")
+        )
+        events = event_payloads([event async for event in stream])
+        assert (
+            "".join(
+                event["delta"]
+                for event in events
+                if event["type"] == "response.output_text.delta"
+            )
+            == "Hello"
+        )
+        assert events[-1]["type"] == "response.completed"
+        assert [event["sequence_number"] for event in events] == list(
+            range(len(events))
+        )
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__]))

@@ -61,15 +61,6 @@ class NotNaN(Property):
         return ~torch.isnan(value)
 
 
-class NotInf(Property):
-    """Not +-Inf (e.g. fp16 overflow), tolerating NaN."""
-
-    name = "not_inf"
-
-    def ok(self, value: torch.Tensor) -> torch.Tensor:
-        return ~torch.isinf(value)
-
-
 class Finite(Property):
     """Neither NaN nor Inf -- use when inf is also a bug for this tensor."""
 
@@ -101,15 +92,6 @@ class InClosedRange(Property):
 
     def ok(self, value: torch.Tensor) -> torch.Tensor:
         return (value >= self.lo) & (value <= self.hi)
-
-
-class PageAligned(Property):
-    def __init__(self, page_size: int):
-        self.page_size = page_size
-        self.name = f"page_aligned[{page_size}]"
-
-    def ok(self, value: torch.Tensor) -> torch.Tensor:
-        return value % self.page_size == 0
 
 
 class IsTrue(Property):
@@ -224,6 +206,31 @@ def _signal(ok: torch.Tensor, *, inv: Invariant, level: InvariantCheckLevel, msg
         torch._assert_async(ok.all(), f"invariant-check FAILED [{inv.name}]: {msg}")
         return
     _reporter.record(f"{inv.name}@rank{_get_rank()}", inv.bucket, (~ok).sum(), msg)
+
+
+def expect_host(
+    inv: Invariant,
+    ok: bool,
+    *,
+    msg: str = "",
+    level: Optional[InvariantCheckLevel] = None,
+) -> None:
+    """Check a host-side condition per the (bucket x level) matrix, as `expect`
+    does for a tensor: raise where the bucket crashes at the current level,
+    count and log otherwise, nothing at OFF. ``level`` defaults to
+    `resolve_level()`."""
+    if level is None:
+        level = resolve_level()
+    if ok or level < InvariantCheckLevel.WARN:
+        return
+    if _crashes(inv.bucket, level):
+        raise AssertionError(f"invariant-check FAILED [{inv.name}]: {msg}")
+    _reporter.record(
+        f"{inv.name}@rank{_get_rank()}",
+        inv.bucket,
+        torch.ones(1, dtype=torch.int64),
+        msg,
+    )
 
 
 def expect(

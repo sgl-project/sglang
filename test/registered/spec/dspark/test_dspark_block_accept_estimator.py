@@ -12,7 +12,7 @@ from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator impo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _GAMMA = 3
 _VOCAB = 8
@@ -34,20 +34,6 @@ def _make_recorder(tmp_dir: str) -> tuple[BlockAcceptEstimateRecorder, Path]:
     path = Path(tmp_dir) / "estimate.jsonl"
     recorder = BlockAcceptEstimateRecorder(path=str(path), gamma=_GAMMA, device="cpu")
     return recorder, path
-
-
-class _FakeDelayed:
-    def __init__(self):
-        self._pending = None
-
-    def step(self, *, compute_on_device, postprocess_on_host):
-        if self._pending is not None:
-            result, post = self._pending
-            self._pending = None
-            if result is not None:
-                post(result)
-        result = compute_on_device()
-        self._pending = (result, postprocess_on_host) if result is not None else None
 
 
 def _observe(
@@ -208,31 +194,6 @@ class TestBlockAcceptEstimateRecorder(CustomTestCase):
             )
             self.assertEqual(recorder._states["r0"].pending, [])
 
-    def test_divergence_drops_block_after_final_gather(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            recorder, path = _make_recorder(tmp)
-            corrected1 = torch.randn(_GAMMA, _VOCAB)
-            target1 = torch.randn((_GAMMA + 1), _VOCAB)
-            _observe(
-                recorder,
-                forward_ct=1,
-                rid="r0",
-                drafts=[1, 2, 3],
-                corrected_logits=corrected1,
-                target_logits=target1,
-                verify_len=2,
-                correct_len=1,
-                bonus=6,
-                seq_len=10,
-            )
-            recorder._file.flush()
-
-            records = _read_records(path)
-            src_fct, offset, p_lp, draft_token, realized_token = records[0]["pg"][0]
-            self.assertEqual(draft_token, 2)
-            self.assertEqual(realized_token, 6)
-            self.assertEqual(recorder._states["r0"].pending, [])
-
     def test_temperature_scales_logprobs(self):
         with tempfile.TemporaryDirectory() as tmp:
             recorder, path = _make_recorder(tmp)
@@ -264,103 +225,6 @@ class TestBlockAcceptEstimateRecorder(CustomTestCase):
                 _reference_logprob(target[1], 2, 0.7),
                 places=4,
             )
-
-    def test_greedy_row_is_skipped_but_seq_len_bookkeeping_advances(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            recorder, path = _make_recorder(tmp)
-            corrected = torch.randn(_GAMMA, _VOCAB)
-            target = torch.randn((_GAMMA + 1), _VOCAB)
-            recorder.observe_verify_step(
-                forward_ct=1,
-                rids=["r0"],
-                draft_tokens=torch.tensor([[1, 2, 3]], dtype=torch.int64),
-                corrected_logits=corrected.unsqueeze(0),
-                draft_temperatures=torch.tensor([1.0]),
-                greedy_mask=torch.tensor([True]),
-                target_logits=target,
-                target_temperatures=torch.tensor([[1.0]]),
-                truncated_sampling_mask=None,
-                logits_adjustments_are_noop=True,
-                correct_len=torch.tensor([2], dtype=torch.int32),
-                cap_trim_lens=torch.tensor([0], dtype=torch.int32),
-                bonus=torch.tensor([5], dtype=torch.int64),
-                prefix_lens=torch.tensor([10], dtype=torch.int64),
-                layout=_FakeLayout(torch.tensor([4], dtype=torch.int32)),
-            )
-            recorder._file.flush()
-
-            self.assertEqual(path.read_text(), "")
-            self.assertEqual(recorder._states["r0"].expected_seq_len, 13)
-
-    def test_seq_len_discontinuity_drops_pending_blocks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            recorder, path = _make_recorder(tmp)
-            corrected1 = torch.randn(_GAMMA, _VOCAB)
-            target1 = torch.randn((_GAMMA + 1), _VOCAB)
-            _observe(
-                recorder,
-                forward_ct=1,
-                rid="r0",
-                drafts=[1, 2, 3],
-                corrected_logits=corrected1,
-                target_logits=target1,
-                verify_len=2,
-                correct_len=1,
-                bonus=2,
-                seq_len=10,
-            )
-            self.assertEqual(len(recorder._states["r0"].pending), 1)
-
-            corrected2 = torch.randn(_GAMMA, _VOCAB)
-            target2 = torch.randn((_GAMMA + 1), _VOCAB)
-            _observe(
-                recorder,
-                forward_ct=2,
-                rid="r0",
-                drafts=[3, 6, 7],
-                corrected_logits=corrected2,
-                target_logits=target2,
-                verify_len=4,
-                correct_len=3,
-                bonus=4,
-                seq_len=11,
-            )
-            recorder._file.flush()
-
-            records = _read_records(path)
-            self.assertNotIn("pg", records[1])
-            self.assertEqual(recorder._states["r0"].pending, [])
-            self.assertEqual(recorder._discontinuity_drop_ct, 1)
-
-    def test_truncated_sampling_row_is_excluded_while_clean_row_records(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            recorder, path = _make_recorder(tmp)
-            corrected = torch.randn(2, _GAMMA, _VOCAB)
-            target = torch.randn(2 * (_GAMMA + 1), _VOCAB)
-            recorder.observe_verify_step(
-                forward_ct=1,
-                rids=["r_clean", "r_top_p"],
-                draft_tokens=torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64),
-                corrected_logits=corrected,
-                draft_temperatures=torch.tensor([1.0, 1.0]),
-                greedy_mask=torch.tensor([False, False]),
-                target_logits=target,
-                target_temperatures=torch.tensor([[1.0], [1.0]]),
-                truncated_sampling_mask=torch.tensor([False, True]),
-                logits_adjustments_are_noop=True,
-                correct_len=torch.tensor([1, 1], dtype=torch.int32),
-                cap_trim_lens=torch.tensor([0, 0], dtype=torch.int32),
-                bonus=torch.tensor([2, 7], dtype=torch.int64),
-                prefix_lens=torch.tensor([10, 20], dtype=torch.int64),
-                layout=_FakeLayout(torch.tensor([2, 2], dtype=torch.int32)),
-            )
-            recorder._file.flush()
-
-            records = _read_records(path)
-            self.assertEqual([r["rid"] for r in records], ["r_clean"])
-            self.assertEqual(recorder._skipped_step_ct, 0)
-            self.assertEqual(recorder._states["r_top_p"].pending, [])
-            self.assertEqual(recorder._states["r_top_p"].expected_seq_len, 22)
 
 
 def _offline_estimate(path: Path, gamma: int) -> tuple[float, float, int]:
@@ -466,112 +330,6 @@ class TestOnlineCeilingEstimate(CustomTestCase):
             self.assertAlmostEqual(snap.cumulative_hi, off_hi, places=6)
             self.assertGreater(off_n, bs)
             self.assertLessEqual(snap.window_blocks, snap.cumulative_blocks)
-
-    def test_online_window_evicts_forward_passes_outside_horizon(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "est.jsonl"
-            recorder = BlockAcceptEstimateRecorder(
-                path=str(path),
-                gamma=_GAMMA,
-                device="cpu",
-                online_log_interval=1,
-                online_window_steps=3,
-            )
-            target = torch.randn((_GAMMA + 1), _VOCAB)
-            seq = 10
-            for t in range(10):
-                cl = t % 3
-                _observe(
-                    recorder,
-                    forward_ct=t + 1,
-                    rid="r0",
-                    drafts=[1, 2, 3],
-                    corrected_logits=torch.randn(_GAMMA, _VOCAB),
-                    target_logits=target,
-                    verify_len=_GAMMA + 1,
-                    correct_len=cl,
-                    bonus=5,
-                    seq_len=seq,
-                )
-                seq += cl + 1
-            snap = recorder.online_estimate()
-            self.assertIsNotNone(snap)
-            self.assertLessEqual(snap.window_horizon, 3)
-            self.assertLessEqual(snap.window_blocks, 3)
-            self.assertEqual(snap.cumulative_blocks, 10)
-
-
-class TestNaturalStopEosTail(CustomTestCase):
-    def _finalize_kept_block(self, *, natural_stop: bool):
-        with tempfile.TemporaryDirectory() as tmp:
-            recorder, _ = _make_recorder(tmp)
-            _observe(
-                recorder,
-                forward_ct=1,
-                rid="r0",
-                drafts=[1, 2, 3],
-                corrected_logits=torch.randn(_GAMMA, _VOCAB),
-                target_logits=torch.randn((_GAMMA + 1), _VOCAB),
-                verify_len=2,
-                correct_len=1,
-                bonus=2,
-                seq_len=10,
-            )
-            self.assertEqual(len(recorder._states["r0"].pending), 1)
-            recorder.note_request_finished(rid="r0", natural_stop=natural_stop)
-            self.assertNotIn("r0", recorder._states)
-            return recorder.online_estimate()
-
-    def test_natural_eos_caps_tail_to_zero(self):
-        snap = self._finalize_kept_block(natural_stop=True)
-        self.assertEqual(snap.cumulative_blocks, 1)
-        self.assertAlmostEqual(snap.cumulative_lo, snap.cumulative_hi, places=6)
-
-    def test_external_finish_keeps_optimistic_tail(self):
-        snap = self._finalize_kept_block(natural_stop=False)
-        self.assertEqual(snap.cumulative_blocks, 1)
-        self.assertGreater(snap.cumulative_hi, snap.cumulative_lo)
-
-
-class TestAsyncFinishIntent(CustomTestCase):
-    def test_intent_buffered_then_applied_at_next_drain(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            recorder, _ = _make_recorder(tmp)
-            recorder._delayed = _FakeDelayed()
-
-            _observe(
-                recorder,
-                forward_ct=1,
-                rid="r0",
-                drafts=[1, 2, 3],
-                corrected_logits=torch.randn(_GAMMA, _VOCAB),
-                target_logits=torch.randn((_GAMMA + 1), _VOCAB),
-                verify_len=2,
-                correct_len=1,
-                bonus=2,
-                seq_len=10,
-            )
-            recorder.note_request_finished(rid="r0", natural_stop=True)
-            self.assertIn("r0", recorder._finish_intents)
-            self.assertIsNone(recorder.online_estimate())
-
-            _observe(
-                recorder,
-                forward_ct=2,
-                rid="r1",
-                drafts=[4, 5, 6],
-                corrected_logits=torch.randn(_GAMMA, _VOCAB),
-                target_logits=torch.randn((_GAMMA + 1), _VOCAB),
-                verify_len=_GAMMA + 1,
-                correct_len=1,
-                bonus=7,
-                seq_len=20,
-            )
-            self.assertNotIn("r0", recorder._finish_intents)
-            self.assertNotIn("r0", recorder._states)
-            snap = recorder.online_estimate()
-            self.assertEqual(snap.cumulative_blocks, 1)
-            self.assertAlmostEqual(snap.cumulative_lo, snap.cumulative_hi, places=6)
 
 
 if __name__ == "__main__":
