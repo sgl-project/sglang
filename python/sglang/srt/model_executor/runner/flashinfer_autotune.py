@@ -360,11 +360,6 @@ def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
     return resources.flashinfer_autotune_root or None
 
 
-def _managed_store_has_entries(root: Path) -> bool:
-    """Return True if the managed FlashInfer autotune directory has any stored files."""
-    return root.is_dir() and any(p.is_file() for p in root.rglob("*"))
-
-
 def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     """Attach before anything tunes; serving reads only the attached store."""
     mr = model_runner
@@ -375,46 +370,25 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
         mr
     ) or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
     replay_only = is_flashinfer_autotune_replay_only()
-    if replay_only and wants_tactics and get_parallel().max_world_size > 1:
-        log_info_on_rank0(
-            logger,
-            "FlashInfer autotune replay mode skips cross-rank cache agreement "
-            "checks; ensure all ranks share an identical warmed store.",
-        )
     if root is None:
-        if (
-            replay_only
-            and wants_tactics
-            and envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
-        ):
-            autotune_cache = flashinfer_autotune_cache_path(mr)
-            if autotune_cache.is_file():
-                from flashinfer.autotuner import AutoTuner
-
-                tuner = AutoTuner.get()
-                tuner.load_configs(str(autotune_cache))
-                num_entries = len(getattr(tuner, "_file_configs", ()))
-                logger.info(
-                    "FlashInfer autotune replay mode: loaded %d entries from JSON cache %s.",
-                    num_entries,
-                    autotune_cache,
-                )
-                if num_entries == 0:
-                    logger.warning(
-                        "FlashInfer autotune replay mode: JSON cache %s is empty; "
-                        "serving will fall back to default heuristics.",
-                        autotune_cache,
-                    )
-            else:
-                logger.warning(
-                    "FlashInfer autotune replay mode: JSON cache %s not found; "
-                    "serving will fall back to default heuristics.",
-                    autotune_cache,
-                )
+        if replay_only and wants_tactics:
+            raise RuntimeError(
+                "--flashinfer-autotune-mode replay requires FlashInfer's managed "
+                "autotune store, which is unavailable for this layout or GPU "
+                "(supported on SM90/SM100 single-node deployments without PP or "
+                "elastic EP). Use --flashinfer-autotune-mode tune or off."
+            )
         return
     # Else the store would serve tuned tactics to a process that declines them.
     if not wants_tactics:
         return
+    if replay_only and get_parallel().max_world_size > 1:
+        log_info_on_rank0(
+            logger,
+            "FlashInfer autotune replay mode skips cross-rank cache agreement "
+            "checks; every rank's store must be warm from a 'tune' run with "
+            "the same model and parallel layout.",
+        )
     from flashinfer import autotune_v2
 
     # Replay mode tunes nothing; the process scope leaves the store attached,
@@ -422,18 +396,29 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     with autotune_v2(mode="replay", cache_root=root):
         pass
     if replay_only:
-        if _managed_store_has_entries(root):
-            logger.info(
-                "FlashInfer autotune replay mode attached managed store: %s",
-                root,
-            )
-        else:
-            logger.warning(
-                "FlashInfer autotune replay mode: managed store %s is empty "
-                "(cold cache or environment hash changed); serving will fall back "
-                "to default heuristics.",
-                root,
-            )
+        logger.info(
+            "FlashInfer autotune replay mode attached managed store: %s",
+            root,
+        )
+
+
+def log_flashinfer_replay_no_lookups(model_runner: ModelRunner) -> None:
+    """Warn when replay mode observed zero lookups across startup capture."""
+    mr = model_runner
+    if not is_flashinfer_autotune_replay_only() or mr.device != "cuda":
+        return
+    root = _process_managed_cache_root(mr)
+    if root is None or not (
+        should_run_flashinfer_autotune(mr)
+        or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+    ):
+        return
+    logger.warning(
+        "FlashInfer autotune replay mode: no lookups were observed during "
+        "startup CUDA graph capture (e.g. CUDA graphs disabled); replay cache "
+        "coverage is unknown (store=%s).",
+        root,
+    )
 
 
 @contextlib.contextmanager

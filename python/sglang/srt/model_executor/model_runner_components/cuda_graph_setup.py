@@ -466,16 +466,22 @@ def capture_cuda_graphs(
 
     from sglang.srt.model_executor.runner.flashinfer_autotune import (
         flashinfer_replay_coverage_context,
+        log_flashinfer_replay_no_lookups,
     )
 
     # cuda-graph capture: prefill before decode, so both coalesce onto the
     # eager buffer allocated above. (capture_prefill_graph routes prefill
     # to the eager runner when the prefill graph is disabled.)
     prefill_phase = "draft_prefill" if model_runner.is_draft_worker else "prefill"
-    with flashinfer_replay_coverage_context(model_runner, phase=prefill_phase):
+    replay_lookups = 0
+    with flashinfer_replay_coverage_context(
+        model_runner, phase=prefill_phase
+    ) as prefill_report:
         prefill = capture_prefill_graph(
             model_runner=model_runner, eager_runner=eager_runner
         )
+    if prefill_report is not None:
+        replay_lookups += prefill_report.hits + prefill_report.misses
 
     decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
     decode = GraphCapture(
@@ -487,10 +493,14 @@ def capture_cuda_graphs(
     if capture_decode_cuda_graph:
         model_runner.maybe_init_uocr_greedy_graph()
         if current_platform.capabilities.graph_capture:
-            with flashinfer_replay_coverage_context(model_runner, phase=decode_phase):
+            with flashinfer_replay_coverage_context(
+                model_runner, phase=decode_phase
+            ) as decode_report:
                 decode = capture_decode_graph(
                     model_runner=model_runner, prefill_runner=prefill.runner
                 )
+            if decode_report is not None:
+                replay_lookups += decode_report.hits + decode_report.misses
     else:
         decode = GraphCapture(
             runner=eager_runner,
@@ -498,6 +508,9 @@ def capture_cuda_graphs(
             memory_usage_gb=0,
             capture_time=0,
         )
+
+    if replay_lookups == 0:
+        log_flashinfer_replay_no_lookups(model_runner)
 
     if finalize:
         finalize_cuda_graph_capture(model_runner)

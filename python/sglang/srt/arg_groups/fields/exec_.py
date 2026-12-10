@@ -482,10 +482,10 @@ class ExecKernel(msgspec.Struct):
             help=(
                 "FlashInfer startup autotune mode: 'tune' (default; runs the startup "
                 "tuning pass and persists winners), 'replay' (attaches the persisted "
-                "autotune store and skips the startup tuning pass; skips cross-rank "
-                "cache agreement checks, so multi-rank deployments must share an "
-                "identical warmed store), or 'off' (disables FlashInfer autotuning "
-                "and ignores stored tactics)."
+                "managed autotune store and skips the startup tuning pass; skips "
+                "cross-rank cache agreement checks, so every rank's store must be "
+                "warm from a 'tune' run with the same model and parallel layout), "
+                "or 'off' (disables FlashInfer autotuning and ignores stored tactics)."
             ),
             choices=["tune", "replay", "off"],
             resolvable=True,
