@@ -336,6 +336,14 @@ class XPUAttentionBackend(AttentionBackend):
             self.page_size = 1
         self.max_kv_len = self.req_to_token_pool.row_width
         self.max_num_pages = (self.max_kv_len + self.page_size - 1) // self.page_size
+        if self.use_mla:
+            # Always present: hybrid / tbo wrappers skip init_*cuda_graph_state, which only grows these.
+            self.workspace_decode = torch.empty(
+                0, device=self.device, dtype=torch.uint8
+            )
+            self.workspace_prefill = torch.empty(
+                0, device=self.device, dtype=torch.uint8
+            )
 
         # Gemma-3 multimodal: per-token image-block id over whole sequences, set by
         # prepare_attn_masks each image EXTEND forward, consumed by forward_extend.
@@ -455,14 +463,28 @@ class XPUAttentionBackend(AttentionBackend):
         self.forward_metadata = metadata
         self.dcp_metadata = dcp_metadata
 
+    # Must match what forward_decode passes; the default -1 overflows the kernel's int32
+    # size computation at large request pools.
+    _MLA_DECODE_NUM_KV_SPLITS = 1
+
     def _mla_workspace_kwargs(self, batch_size: int) -> dict:
         return dict(
             max_seq_len=self.max_kv_len,
             num_batches=batch_size,
             num_heads=self.num_local_heads,
             page_size=self.page_size,
-            num_kv_splits=-1,
+            num_kv_splits=self._MLA_DECODE_NUM_KV_SPLITS,
         )
+
+    def _check_mla_workspace_size(self, kind: str, size: int, batch_size: int) -> None:
+        # The kernel computes the size in int32; overflow shows up as a negative count.
+        if size < 0:
+            raise RuntimeError(
+                f"flash_mla {kind} workspace size overflowed ({size} bytes) for "
+                f"num_batches={batch_size}, num_heads={self.num_local_heads}, "
+                f"max_seq_len={self.max_kv_len}, page_size={self.page_size}, "
+                f"num_kv_splits={self._MLA_DECODE_NUM_KV_SPLITS}"
+            )
 
     def _ensure_mla_decode_workspace(self, batch_size: int) -> None:
         """Lazily (re)allocate flash_mla's decode scratch workspace.
@@ -483,10 +505,8 @@ class XPUAttentionBackend(AttentionBackend):
         size = flash_mla_decode_get_workspace_size(
             **self._mla_workspace_kwargs(batch_size)
         )
-        if (
-            not hasattr(self, "workspace_decode")
-            or self.workspace_decode.numel() < size
-        ):
+        self._check_mla_workspace_size(kind="decode", size=size, batch_size=batch_size)
+        if self.workspace_decode.numel() < size:
             self.workspace_decode = torch.empty(
                 size, device=self.device, dtype=torch.uint8
             )
@@ -503,10 +523,8 @@ class XPUAttentionBackend(AttentionBackend):
         size = flash_mla_prefill_get_workspace_size(
             **self._mla_workspace_kwargs(batch_size)
         )
-        if (
-            not hasattr(self, "workspace_prefill")
-            or self.workspace_prefill.numel() < size
-        ):
+        self._check_mla_workspace_size(kind="prefill", size=size, batch_size=batch_size)
+        if self.workspace_prefill.numel() < size:
             self.workspace_prefill = torch.empty(
                 size, device=self.device, dtype=torch.uint8
             )
@@ -1794,7 +1812,7 @@ class XPUAttentionBackend(AttentionBackend):
                 # seq_len_kv, which is not batch-invariant. Pin it to 1 (the
                 # kernel's current default) so the reduction order stays fixed
                 # regardless of upstream default changes.
-                num_kv_splits=1,
+                num_kv_splits=self._MLA_DECODE_NUM_KV_SPLITS,
             )
 
         out = o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
@@ -1877,13 +1895,11 @@ class XPUAttentionBackend(AttentionBackend):
         else:
             self.encoder_metadata = {}
 
-        # Must run before ANY decode capture (see
-        # _ensure_mla_decode_workspace's docstring). The eager decode path
-        # (init_forward_metadata) runs for any batch the scheduler can form, which
-        # can exceed max_bs (the largest captured batch size), so size for the
-        # request-slot count as well: after this call no decode-path call ever
-        # needs to grow/reassign workspace_decode while a graph holds its pointer.
+        # Must run before any decode capture; sized for the request-slot count because
+        # eager batches can exceed max_bs.
         self._ensure_mla_decode_workspace(max(max_bs, self.req_to_token.shape[0]))
+        # TARGET_VERIFY / DRAFT_EXTEND_V2 graphs run flash_mla_prefill but call only this hook.
+        self._ensure_mla_prefill_workspace(max(max_bs, self.req_to_token.shape[0]))
 
     def init_prefill_cuda_graph_state(
         self, *, max_num_tokens: int, max_req_slots: int
@@ -1894,9 +1910,7 @@ class XPUAttentionBackend(AttentionBackend):
         graphs are captured BEFORE decode graphs -- this must not rely on
         init_cuda_graph_state having already run).
 
-        Size for the request-slot count too: full_prefill_max_req can be smaller
-        than the request pool, and eager prefill can run a larger batch. A later
-        growth would reassign workspace_prefill while prefill graphs hold its pointer.
+        Sized for the request-slot count, which can exceed full_prefill_max_req.
         """
         self._ensure_mla_prefill_workspace(
             max(max_req_slots, self.req_to_token.shape[0])
