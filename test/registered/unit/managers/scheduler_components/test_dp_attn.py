@@ -443,6 +443,7 @@ class TestPrefillCudaGraphVote(CustomTestCase):
                         prefix_lens=[1, 1],
                         return_logprob=False,
                         has_grammar=False,
+                        has_bidir_reqs=False,
                         reqs=[SimpleNamespace(beam_group=None)],
                         multimodal_inputs=None,
                         batch_size=lambda: 2,
