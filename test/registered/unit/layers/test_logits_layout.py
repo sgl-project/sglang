@@ -72,6 +72,18 @@ class TestLogitsLayout(CustomTestCase):
         self.assertEqual(got.dtype, torch.float32)
         torch.testing.assert_close(got, want)
 
+        # valid_vocab_size masks padded columns to -inf on to_full.
+        masked_layout = LogitsLayout(
+            kind="vocab",
+            group="tp",
+            vocab=VocabSlice(start=0, valid=6, vocab_size=12),
+            valid_vocab_size=9,
+        )
+        got_masked = masked_layout.to_full(shard0, group=_FakeGroup([shard0, shard1]))
+        self.assertEqual(got_masked.shape, (3, 12))
+        self.assertTrue(torch.isneginf(got_masked[:, 9:]).all().item())
+        self.assertTrue(torch.equal(got_masked[:, :9], raw_full[:, :9].float()))
+
         # Rows layout with odd batch (bs=3, block=2 -> 6 tokens; 2 ranks with cap 2 reqs = 4 rows each).
         r0 = torch.randn(4, 10, dtype=torch.float32)
         r1_trimmed = torch.randn(2, 10, dtype=torch.float32)

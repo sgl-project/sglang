@@ -664,6 +664,9 @@ class LogitsProcessor(nn.Module):
         super().__init__()
         self.config = config
         self.vocab_size = config.vocab_size
+        # Optional column cutoff below vocab_size; columns at [valid_vocab_size:]
+        # are masked to -inf on full logits and excluded from VocabSlice.valid.
+        self.valid_vocab_size: Optional[int] = None
         self.logit_scale = logit_scale
         self._lm_head_vp_group = lm_head_vp_group()
         self._lm_head_vp_spans_replicas = (
@@ -987,7 +990,10 @@ class LogitsProcessor(nn.Module):
                     ),
                     next_token_logits_vocab_shard=vocab_shard,
                     next_token_logits_layout=LogitsLayout(
-                        kind="vocab", group="tp", vocab=vocab_shard
+                        kind="vocab",
+                        group="tp",
+                        vocab=vocab_shard,
+                        valid_vocab_size=self.valid_vocab_size,
                     ),
                     hidden_states=hidden_states_to_store,
                     last_hidden_states=last_hidden_states_to_store,
@@ -1071,9 +1077,16 @@ class LogitsProcessor(nn.Module):
         from sglang.srt.speculative.sharded_verify import VocabShard
 
         indices = lm_head.shard_indices
+        start = indices.org_vocab_start_index
+        valid_limit = (
+            self.valid_vocab_size
+            if self.valid_vocab_size is not None
+            else self.vocab_size
+        )
+        valid = max(0, min(indices.num_org_elements, valid_limit - start))
         return VocabShard(
-            start=indices.org_vocab_start_index,
-            valid=indices.num_org_elements,
+            start=start,
+            valid=valid,
             vocab_size=self.vocab_size,
         )
 
@@ -1504,13 +1517,27 @@ class LogitsProcessor(nn.Module):
         group = get_parallel().tp_group
         shard_width = logits.shape[1]
         start = group.rank_in_group * shard_width
-        valid = max(0, min(shard_width, self.vocab_size - start))
+        valid_limit = (
+            self.valid_vocab_size
+            if self.valid_vocab_size is not None
+            else self.vocab_size
+        )
+        valid = max(0, min(shard_width, valid_limit - start))
         return LogitsLayout(
             kind="vocab",
             group="tp",
             vocab=VocabSlice(start=start, valid=valid, vocab_size=self.vocab_size),
             softcap=self.final_logit_softcapping,
+            valid_vocab_size=self.valid_vocab_size,
         )
+
+    def _mask_invalid_vocab_columns(self, logits: torch.Tensor) -> torch.Tensor:
+        if (
+            self.valid_vocab_size is not None
+            and self.valid_vocab_size < logits.shape[-1]
+        ):
+            logits[..., self.valid_vocab_size :] = float("-inf")
+        return logits
 
     def _get_logits(
         self,
@@ -1541,12 +1568,14 @@ class LogitsProcessor(nn.Module):
         """Get logits from hidden_states along with any non-full LogitsLayout."""
         if self._is_lm_head_vp(lm_head):
             return (
-                self._get_lm_head_vp_logits(
-                    hidden_states,
-                    lm_head,
-                    logits_metadata,
-                    embedding_bias=embedding_bias,
-                    use_logits_buffer=use_logits_buffer,
+                self._mask_invalid_vocab_columns(
+                    self._get_lm_head_vp_logits(
+                        hidden_states,
+                        lm_head,
+                        logits_metadata,
+                        embedding_bias=embedding_bias,
+                        use_logits_buffer=use_logits_buffer,
+                    )
                 ),
                 None,
             )
@@ -1638,7 +1667,11 @@ class LogitsProcessor(nn.Module):
             ):
                 return logits, self._deferred_vocab_layout(logits)
             return (
-                self._gather_softcap_fused(logits, logits_metadata, use_logits_buffer),
+                self._mask_invalid_vocab_columns(
+                    self._gather_softcap_fused(
+                        logits, logits_metadata, use_logits_buffer
+                    )
+                ),
                 None,
             )
         if (
@@ -1680,7 +1713,7 @@ class LogitsProcessor(nn.Module):
             )
 
         if keeps_lm_head_dtype:
-            return logits[:, : self.vocab_size], None
+            return self._mask_invalid_vocab_columns(logits[:, : self.vocab_size]), None
         return self._finish_logits(logits, logits_metadata, use_logits_buffer), None
 
     def _finish_logits(
@@ -1710,7 +1743,7 @@ class LogitsProcessor(nn.Module):
                     logits / self.final_logit_softcapping
                 )
 
-        return logits
+        return self._mask_invalid_vocab_columns(logits)
 
     def _can_gather_softcap_fused(
         self,
