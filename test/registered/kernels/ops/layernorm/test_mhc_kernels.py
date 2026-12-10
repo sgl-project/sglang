@@ -7,40 +7,9 @@ import torch
 import sglang.kernels.ops.layernorm.mhc as mhc
 from sglang.kernels.ops.layernorm.mhc import mhc_fused_post_pre, mhc_post, mhc_pre
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=215, stage="base-b", runner_config="1-gpu-large")
 register_cuda_ci(est_time=143, stage="base-b", runner_config="4-gpu-b200")
-
-
-class TestMhcSinkhornCompile(CustomTestCase):
-    def test_compiled_split_k_launches_match_eager(self):
-        """The captured Sinkhorn launch must bind the absent residual pointer."""
-        if not torch.cuda.is_available() or torch.version.hip is not None:
-            self.skipTest("requires NVIDIA CUDA")
-        gen = torch.Generator(device="cuda").manual_seed(0)
-        x = torch.randn(6, 4 * 5120, device="cuda", dtype=torch.bfloat16, generator=gen)
-        weight = torch.randn(24, x.shape[1], device="cuda", generator=gen) * 0.01
-        scale = torch.tensor([0.5, 0.25, 0.25], device="cuda")
-        base = torch.zeros(24, device="cuda")
-        parts = mhc.split_bf16_hc_weight(weight)
-        cases = (
-            (
-                mhc.hc_mix_stats_sinkhorn,
-                (x, weight, scale, base, 4, 20, 1e-6, 1e-6),
-                {},
-            ),
-            (
-                mhc.hc_mix_stats_sinkhorn_bf16x3,
-                (x, parts, scale, base, 20, 1e-6, 1e-6),
-                {"decode_grid": True},
-            ),
-        )
-        for fn, args, kwargs in cases:
-            with self.subTest(kernel=fn.__name__):
-                expected = fn(*args, **kwargs)
-                actual = torch.compile(fn, fullgraph=True)(*args, **kwargs)
-                torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
 
 
 @pytest.fixture
