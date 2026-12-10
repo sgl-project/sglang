@@ -35,9 +35,16 @@ def topk_v2_jit_flags(
     deterministic: bool = False,
     bf16_scores: bool = False,
     trigger_at_entry: bool = False,
+    *,
+    discard_scores: bool = False,
 ) -> tuple[int, list[str], CPPArgList]:
     """The top-k v2 build of this process: its mode, nvcc flags and kernel template
-    arguments. A kernel built from the same source with these runs as SGLang's."""
+    arguments. A kernel built from the same source with these runs as SGLang's.
+
+    ``discard_scores`` builds paged kernels that drop each row's scores from L2
+    after their last read, for a caller whose scores are dead after the call (they
+    read back undefined); it selects and writes the same output. SGLang's own
+    module does not set it."""
     from sglang.kernels.jit.utils.occupancy import (
         NoSchedulableClustersError,
         get_max_active_clusters,
@@ -52,6 +59,8 @@ def topk_v2_jit_flags(
         extra_cuda_cflags.append("-DSGL_TOPK_SCORE_BF16")
     if trigger_at_entry:
         extra_cuda_cflags.append("-DSGL_TOPK_TRIGGER_AT_ENTRY")
+    if discard_scores:
+        extra_cuda_cflags.append("-DSGL_TOPK_V2_DISCARD_SCORES=1")
     arch = current_arch()
     # on CUDA, ptxas schedules kernels in parallel to speed up compilation
     if arch.cuda is not None:

@@ -29,6 +29,7 @@
 #include <climits>
 #include <cstdint>
 #include <iterator>
+#include <utility>
 
 #ifdef USE_ROCM
 #include <mutex>
@@ -36,9 +37,16 @@
 #include <utility>
 #endif
 
+// SGL_TOPK_V2_DISCARD_SCORES=1 builds a separate module whose paged kernels discard each row's scores from L2
+// once nothing reads them again (the caller passes scores that are dead after this call).
+#ifndef SGL_TOPK_V2_DISCARD_SCORES
+#define SGL_TOPK_V2_DISCARD_SCORES 0
+#endif
+
 namespace sglang {
 
 inline namespace SGL_TOPK_MODE_NAMESPACE {
+inline namespace SGL_TOPK_CONCAT(score_discard_, SGL_TOPK_V2_DISCARD_SCORES) {
 
 namespace impl = device::topk;
 using impl::score_t;
@@ -51,6 +59,27 @@ enum class TopKMode {
   DUAL_OUTPUT,  ///< page-table-transformed indices into `out` and raw indices into `raw_indices`
   KPOOL,
 };
+
+// The module's scores are dead after this call; the paged modes drop them from L2 (KPOOL keeps them).
+template <TopKMode kMode>
+inline constexpr bool kDiscardScores = SGL_TOPK_V2_DISCARD_SCORES != 0 && kMode != TopKMode::KPOOL;
+
+/// `discard.global.L2` of part `part` (of `parts` contiguous line ranges) of the whole 128-B lines inside a row's
+/// scores [in, in + len), so they are dropped without a write-back. A discarded line reads back undefined: call
+/// only after every read of the row. Lines shared with the neighbouring rows stay.
+SGL_DEVICE void discard_score_lines(const score_t* in, uint32_t len, uint32_t part = 0, uint32_t parts = 1) {
+  constexpr uint64_t kLine = 128;
+  const auto begin = reinterpret_cast<uint64_t>(in);
+  const auto first = (begin + kLine - 1) / kLine * kLine;
+  const auto last = (begin + static_cast<uint64_t>(len) * sizeof(score_t)) / kLine * kLine;
+  if (last <= first) return;
+  const auto lines = (last - first) / kLine;
+  const auto per_part = (lines + parts - 1) / parts;
+  const auto end = std::min<uint64_t>(lines, (part + 1) * per_part);
+  for (uint64_t i = part * per_part + threadIdx.x; i < end; i += blockDim.x) {
+    asm volatile("discard.global.L2 [%0], 128;" ::"l"(first + i * kLine) : "memory");
+  }
+}
 
 using Register2 = impl::TopKRegister<2>;  // <= 8192, register-resident, 1 read
 using Register4 = impl::TopKRegister<4>;  // <= 16384, register-resident, 1 read
@@ -642,7 +671,10 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
           problem.out = s_topk_indices;
           return paged_transform<kMode>(problem, out, params.get_transform<kMode>(bx));
         }
-        return paged_transform<kMode>(problem, problem.out, params.get_transform<kMode>(bx));
+        paged_transform<kMode>(problem, problem.out, params.get_transform<kMode>(bx));
+        // After the wait above the cluster kernel, the row's only reader, has retired.
+        if constexpr (kDiscardScores<kMode>) discard_score_lines(problem.in, problem.seq_len);
+        return;
       } else {
         return device::PDLTriggerSecondary<kPDL>();
       }
@@ -653,6 +685,10 @@ TOPK_KERNEL void topk_main_kernel(const __grid_constant__ TopKPagedParams params
   if constexpr (kNeedStaging) {
     __syncthreads();
     paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
+  }
+  if constexpr (kDiscardScores<kMode>) {
+    if constexpr (!kNeedStaging) __syncthreads();  // every warp of the row's one block is done reading
+    discard_score_lines(problem.in, problem.seq_len);
   }
 }
 
@@ -753,7 +789,16 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     Cluster::init(&smem);
     Cluster::forward<kPDL>(problem, &smem);
     device::PDLTriggerSecondary<kPDL>();
-    if constexpr (kOwnTransform) {
+    if constexpr (kOwnTransform && kDiscardScores<kMode>) {
+      // Every rank reads its own interleaved chunks of the row: once all ranks arrive (each thread after
+      // its last load, with release order), each rank drops one contiguous 1/kClusterSize of the row's lines.
+      // The transform overlaps the barrier.
+      auto read_done = cluster.barrier_arrive();
+      __syncthreads();
+      paged_transform_owned<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
+      cluster.barrier_wait(std::move(read_done));
+      return discard_score_lines(problem.in, problem.seq_len, by, kClusterSize);
+    } else if constexpr (kOwnTransform) {
       __syncthreads();
       return paged_transform_owned<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
     } else if constexpr (kNeedStaging) {
@@ -770,6 +815,10 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
   if constexpr (kNeedStaging) {
     __syncthreads();
     paged_transform<kMode>(problem, params.get_output_ptr(bx), params.get_transform<kMode>(bx));
+  }
+  if constexpr (kDiscardScores<kMode>) {
+    if constexpr (!kNeedStaging) __syncthreads();  // the worker rank is the row's only reader
+    discard_score_lines(problem.in, problem.seq_len);
   }
 }
 
@@ -2169,6 +2218,7 @@ struct TopKKernel {
   }
 };
 
+}  // namespace SGL_TOPK_CONCAT(score_discard_,SGL_TOPK_V2_DISCARD_SCORES)
 }  // namespace SGL_TOPK_MODE_NAMESPACE
 
 }  // namespace sglang
