@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import torch
 
-from sglang.srt.layers.moe.utils import select_marlin_block_size_m
+from sglang.srt.layers.moe.utils import (
+    select_marlin_block_size_m,
+    select_marlin_block_size_m_for_pairs,
+)
 from sglang.srt.lora.moe.base_gemm_provider.base import (
     MoeBaseProviderContract,
     prepare_buffer,
@@ -223,7 +226,7 @@ class MarlinFp8PairProvider(MarlinPairProvider):
             return 16
         if self._blocks_of_48 and 128 <= pairs_per_expert <= 512:
             return 48
-        return super()._block_size_m(num_tokens, top_k, num_experts)
+        return select_marlin_block_size_m_for_pairs(pairs_per_expert)
 
 
 class MarlinMxfp4PairProvider(MarlinPairProvider):

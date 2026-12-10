@@ -181,6 +181,7 @@ def fused_marlin_moe(
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
     apply_router_weight_on_input: bool = False,
+    tile_num_experts: Optional[int] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -216,6 +217,8 @@ def fused_marlin_moe(
     - apply_router_weight_on_input (bool): Weight each expert's input by its
         router weight instead of its output, for any top-k. Not supported with
         a w1 bias.
+    - tile_num_experts (Optional[int]): Global expert count for block_size_m
+        selection when the dispatcher localized topk_ids without an expert_map.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -281,11 +284,9 @@ def fused_marlin_moe(
 
     # M block size selection logic
     # TODO: tune this further for specific models
-    block_size_m = select_marlin_block_size_m(
-        M,
-        topk,
-        global_num_experts if expert_map is not None else E,
-    )
+    if tile_num_experts is None or tile_num_experts <= 0:
+        tile_num_experts = global_num_experts if expert_map is not None else E
+    block_size_m = select_marlin_block_size_m(M, topk, tile_num_experts)
     if (
         M == 1
         and topk <= 32

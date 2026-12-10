@@ -93,7 +93,10 @@ class MarlinLoraRunnerCore(DispatchMoeRunnerCore):
             if quant_info.expert_map is not None and quant_info.global_num_experts > 0
             else E
         )
-        block_size_m = select_marlin_block_size_m(M, topk, align_num_experts)
+        # Ids can be localized without an expert_map, so tile by the global count.
+        block_size_m = select_marlin_block_size_m(
+            M, topk, runner_config.num_experts or align_num_experts
+        )
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids,
             block_size_m,

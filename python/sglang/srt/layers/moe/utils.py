@@ -1297,7 +1297,12 @@ def select_marlin_block_size_m(
     """
     if num_experts <= 0:
         raise ValueError(f"num_experts must be positive, got {num_experts}")
+    return select_marlin_block_size_m_for_pairs(num_tokens * topk / num_experts)
+
+
+def select_marlin_block_size_m_for_pairs(pairs_per_expert: float) -> int:
+    """Select Marlin MoE M-dimension block size from precomputed pairs per expert."""
     for block_size_m in (8, 16, 32, 48, 64):
-        if num_tokens * topk / num_experts / block_size_m < 0.9:
+        if pairs_per_expert / block_size_m < 0.9:
             break
     return block_size_m
