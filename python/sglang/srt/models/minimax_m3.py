@@ -76,11 +76,17 @@ from sglang.srt.layers.moe.utils import (
     get_num_fused_shared_experts,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
 from sglang.srt.layers.quantization.minimax_m3_nvfp4 import MiniMaxM3Nvfp4MoE
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     accepts_mxfp8_deepgemm_input,
     accepts_mxfp8_swizzled_input,
+    deepgemm_mxfp8_linear_input,
+    deepgemm_pair_takes_flashinfer,
+    zero_deepgemm_mxfp8_scale_rows,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -108,6 +114,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -117,10 +124,10 @@ from sglang.srt.models.minimax_common.minimax_weight_loader import (
     remap_llm_compressor_nvfp4_expert,
 )
 from sglang.srt.models.minimax_m2 import MiniMaxM2RMSNormTP
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
+    get_lora,
     get_parallel,
     get_platform,
     get_stream,
@@ -133,6 +140,7 @@ from sglang.srt.utils import (
     is_npu,
     log_info_on_rank0,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -191,7 +199,7 @@ if _is_npu:
 
 _aiter = None
 _has_aiter_fused_qknorm = False
-if _is_hip and envs.SGLANG_USE_AITER.get():
+if use_aiter():
     try:
         import aiter as _aiter
 
@@ -370,7 +378,11 @@ class MiniMaxM3MLP(nn.Module):
             and can_use_silu_mul_mxfp8(gate_up)
         ):
             return None
-        if accepts_mxfp8_swizzled_input(self.down_proj):
+        # The deterministic mode quantizes in down_proj (FlashInfer's
+        # batch-invariant kernel), not in the fused activation kernel.
+        if accepts_mxfp8_swizzled_input(
+            self.down_proj
+        ) and not use_flashinfer_bi_quantizers(gate_up.device):
             return Mxfp8SwizzledInput(
                 *swiglu_oai_mxfp8(gate_up, self.swiglu_alpha, self.swiglu_limit)
             )
@@ -544,14 +556,21 @@ class MiniMaxM3MoE(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         if self.moe_a2a_backend.is_megamoe():
-            return self.forward_mega_moe(hidden_states, forward_batch)
+            out, _ = self.forward_mega_moe(hidden_states, forward_batch)
+            return out
         if self.moe_a2a_backend.is_deepep() or self.moe_a2a_backend.is_ascend_ops():
             return self.forward_deepep(hidden_states, forward_batch)
         else:
             return self.forward_normal(hidden_states)
 
     def forward_mega_moe(
-        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        residual: Optional[torch.Tensor] = None,
+        next_norm: Optional[nn.Module] = None,
+        next_attn_mxfp8_layout: Optional[str] = None,
     ):
         from sglang.srt.layers.moe.mega_moe import (
             is_mega_moe_experts_ready,
@@ -563,8 +582,8 @@ class MiniMaxM3MoE(nn.Module):
                 "M3.1 NVFP4 MegaMoE weights are not ready on this device"
             )
         num_tokens = hidden_states.shape[0]
-        # Overlap with the router and MegaMoE in any capture. Breakable capture
-        # joins forked streams before each segment ends, so a break stays correct.
+        # Overlap with the router and MegaMoE in capture. Breakable capture
+        # joins forked streams before each segment ends.
         capture_overlap = (
             self.alt_stream is not None
             and self.shared_experts is not None
@@ -595,9 +614,29 @@ class MiniMaxM3MoE(nn.Module):
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
         if self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode():
             if not num_tokens:
-                return hidden_states
+                return hidden_states, None
             output = self._forward_trtllm_decode(hidden_states, topk_ids, topk_weights)
-            return self._add_shared(output, shared, fork_shared)
+            return self._add_shared(output, shared, fork_shared), None
+
+        # Skip combine epilogue fusion when shared_experts is overlapped on
+        # alt_stream during graph capture: waiting for alt_stream before MegaMoE
+        # serializes shared_experts onto the critical path and regresses decode
+        # latency.
+        combine_epilogue = y_sf = None
+        if (
+            not capture_overlap
+            and num_tokens > 0
+            and residual is not None
+            and next_norm is not None
+        ):
+            combine_epilogue, y_sf = self._build_combine_epilogue(
+                hidden_states=hidden_states,
+                residual=residual,
+                shared=shared,
+                next_norm=next_norm,
+                next_attn_mxfp8_layout=next_attn_mxfp8_layout,
+            )
+
         output = run_mega_routed_experts(
             self.experts,
             hidden_states,
@@ -612,8 +651,78 @@ class MiniMaxM3MoE(nn.Module):
             min_reserved_num_sms=(
                 _SHARED_OVERLAP_RESERVED_SMS if reserve_shared_sms else 0
             ),
+            combine_epilogue=combine_epilogue,
         )
-        return self._add_shared(output, shared, fork_shared)
+        if combine_epilogue is not None:
+            if y_sf is not None:
+                output = deepgemm_mxfp8_linear_input(output, y_sf)
+            return output, residual
+        return self._add_shared(output, shared, fork_shared), None
+
+    def _build_combine_epilogue(
+        self,
+        *,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        shared: Optional[torch.Tensor],
+        next_norm: Optional[nn.Module],
+        next_attn_mxfp8_layout: Optional[str],
+    ):
+        num_tokens = hidden_states.shape[0]
+        if num_tokens == 0 or residual is None or next_norm is None:
+            return None, None
+
+        def _aligned_bf16(t: torch.Tensor, shape: tuple[int, ...]) -> bool:
+            return (
+                t.dtype == torch.bfloat16
+                and t.is_contiguous()
+                and t.data_ptr() % 16 == 0
+                and t.shape == shape
+            )
+
+        rms_w = next_norm.weight
+        if not (
+            _aligned_bf16(residual, hidden_states.shape)
+            and _aligned_bf16(rms_w, (self.config.hidden_size,))
+            and (shared is None or _aligned_bf16(shared, hidden_states.shape))
+        ):
+            return None, None
+
+        import deep_gemm
+
+        y_sf = None
+        if next_attn_mxfp8_layout == "swizzled" and self.config.hidden_size % 128 == 0:
+            y_sf = torch.empty(
+                (
+                    (num_tokens + 127) // 128,
+                    self.config.hidden_size // 128,
+                    32,
+                    4,
+                ),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            )
+            zero_deepgemm_mxfp8_scale_rows(y_sf, num_tokens)
+        elif (
+            next_attn_mxfp8_layout == "deepgemm" and self.config.hidden_size % 128 == 0
+        ):
+            aligned_mn = ((num_tokens + 3) // 4) * 4
+            y_sf = torch.empty(
+                (self.config.hidden_size // 128, aligned_mn),
+                dtype=torch.int32,
+                device=hidden_states.device,
+            ).transpose(0, 1)[:num_tokens]
+
+        epilogue = deep_gemm.MegaMoECombineEpilogue(
+            rms_weights=rms_w,
+            rms_eps=float(next_norm.variance_epsilon),
+            rms_weight_offset=(1.0 if isinstance(next_norm, GemmaRMSNorm) else 0.0),
+            residual=residual,
+            extra_residual=shared,
+            residual_out=residual,
+            y_sf=y_sf,
+        )
+        return epilogue, y_sf
 
     def _add_shared(
         self,
@@ -1859,6 +1968,73 @@ class MiniMaxM3DecoderLayer(nn.Module):
             (attn, self.input_layernorm, options),
             (ffn, self.post_attention_layernorm, options),
         )
+        self._mega_moe_next: tuple[
+            Optional[nn.Module], Optional[MiniMaxM3Attention]
+        ] = (None, None)
+        self._mega_epilogue_fusable: Optional[bool] = None
+        self._cached_next_attn_mxfp8_layout: Optional[tuple[Optional[str]]] = None
+
+    def bind_next_for_mega_moe(
+        self,
+        next_norm: Optional[nn.Module],
+        next_attn: Optional[MiniMaxM3Attention] = None,
+    ) -> None:
+        self._mega_moe_next = (next_norm, next_attn)
+        self._mega_epilogue_fusable = None
+        self._cached_next_attn_mxfp8_layout = None
+
+    def _can_fuse_mega_moe_epilogue(self) -> bool:
+        if self._mega_epilogue_fusable is not None:
+            return self._mega_epilogue_fusable
+        from sglang.srt.layers.moe.mega_moe import mega_moe_uses_fp8_combine
+
+        parallel = get_parallel()
+        self._mega_epilogue_fusable = bool(
+            self.is_layer_sparse
+            and self._mega_moe_next[0] is not None
+            and get_platform().is_blackwell
+            and self.mlp.moe_a2a_backend.is_megamoe()
+            and not self.mlp.trtllm_decode_with_mega_moe
+            and not mega_moe_uses_fp8_combine()
+            and parallel.attn_tp_size == 1
+            and parallel.attn_cp_size == 1
+            and self.ffn_boundary.declaration.row_transport is None
+            and not get_lora().enable_lora
+        )
+        return self._mega_epilogue_fusable
+
+    def _next_attn_mxfp8_layout(self) -> Optional[str]:
+        if self._cached_next_attn_mxfp8_layout is not None:
+            return self._cached_next_attn_mxfp8_layout[0]
+        attn = self._mega_moe_next[1]
+        if attn is None:
+            self._cached_next_attn_mxfp8_layout = (None,)
+            return None
+
+        def _layout_for_linear(linear, qm=None) -> Optional[str]:
+            if (
+                accepts_mxfp8_swizzled_input(linear, qm=qm)
+                and deepgemm_pair_takes_flashinfer()
+            ):
+                return "swizzled"
+            if accepts_mxfp8_deepgemm_input(linear, qm=qm):
+                return "deepgemm"
+            return None
+
+        if attn._fused_qkv_index is not None:
+            layout = _layout_for_linear(
+                attn._fused_qkv_index, attn._fused_qkv_index._qm
+            )
+        else:
+            layout = _layout_for_linear(attn.qkv_proj)
+            if (
+                layout is not None
+                and attn.is_sparse_attention_layer
+                and _layout_for_linear(attn.index_qkv_proj) != layout
+            ):
+                layout = None
+        self._cached_next_attn_mxfp8_layout = (layout,)
+        return layout
 
     @classmethod
     def stage_facts(cls, config: PretrainedConfig, layer_id: int):
@@ -1894,18 +2070,24 @@ class MiniMaxM3DecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
+        *,
+        fused_attn_input=None,
+        allow_mega_moe_epilogue_fusion: bool = False,
         **kwargs,
-    ) -> torch.Tensor:
-        if self._norm_quant is not None:
-            kwargs["quant_format"] = self._norm_quant.attn_quant_format(
-                positions.shape[-1]
+    ):
+        if fused_attn_input is not None:
+            hidden_states = fused_attn_input
+        else:
+            if self._norm_quant is not None:
+                kwargs["quant_format"] = self._norm_quant.attn_quant_format(
+                    positions.shape[-1]
+                )
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                capture_gathered=captured_last_layer_outputs,
+                **kwargs,
             )
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
-            **kwargs,
-        )
 
         if _input_rows(hidden_states) != 0:
             hidden_states = self.self_attn(
@@ -1916,6 +2098,20 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+        if allow_mega_moe_epilogue_fusion and self._can_fuse_mega_moe_epilogue():
+            residual = forward_batch.residual_stream.residual
+            out, residual_out = self.mlp.forward_mega_moe(
+                hidden_states,
+                forward_batch=forward_batch,
+                residual=residual,
+                next_norm=self._mega_moe_next[0],
+                next_attn_mxfp8_layout=self._next_attn_mxfp8_layout(),
+            )
+            if residual_out is not None:
+                forward_batch.residual_stream.write(residual_out)
+                return out, True
+            return self.ffn_boundary.finish(out, forward_batch)
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if self.is_layer_sparse or _input_rows(hidden_states) != 0:
@@ -1983,6 +2179,16 @@ class MiniMaxM3Model(nn.Module):
 
             self.finalize_norm = install_terminal_finalize(self.layers, self.norm)
 
+        for i in range(self.start_layer, self.end_layer):
+            layer = self.layers[i]
+            if i + 1 < self.end_layer:
+                next_layer = self.layers[i + 1]
+                layer.bind_next_for_mega_moe(
+                    next_layer.input_layernorm, next_layer.self_attn
+                )
+            elif self.pp_group.is_last_rank:
+                layer.bind_next_for_mega_moe(self.norm, None)
+
         self.layers_to_capture = []
 
     def get_input_embeddings(self) -> torch.Tensor:
@@ -2010,6 +2216,7 @@ class MiniMaxM3Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
+        fused_next_input = None
         if forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
@@ -2031,28 +2238,51 @@ class MiniMaxM3Model(nn.Module):
                 )
                 with ctx:
                     layer = self.layers[i]
-                    hidden_states = layer(
+                    next_captures_aux = (
+                        getattr(self.layers[i + 1], "_is_layer_to_capture", False)
+                        if i + 1 < self.end_layer
+                        else self.end_layer in self.layers_to_capture
+                    )
+                    allow_fusion = not next_captures_aux
+                    layer_out = layer(
                         positions=positions,
                         forward_batch=forward_batch,
                         hidden_states=hidden_states,
-                        captured_last_layer_outputs=aux_hidden_states
-                        if getattr(layer, "_is_layer_to_capture", False)
-                        else None,
+                        captured_last_layer_outputs=(
+                            aux_hidden_states
+                            if getattr(layer, "_is_layer_to_capture", False)
+                            else None
+                        ),
+                        fused_attn_input=fused_next_input,
+                        allow_mega_moe_epilogue_fusion=allow_fusion,
                     )
+                    # A layer returns (next_input, True) only when it fused the next norm.
+                    if isinstance(layer_out, tuple):
+                        hidden_states, _ = layer_out
+                        fused_next_input = hidden_states
+                    else:
+                        hidden_states = layer_out
+                        fused_next_input = None
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
-        hidden_states = residual_batch.final_norm(
-            hidden_states,
-            forward_batch,
-            self.norm,
-            finalize_norm=self.finalize_norm,
-            # The DSpark draft reads the last layer's updated residual.
-            capture=aux_hidden_states.capture
-            if self.end_layer in self.layers_to_capture
-            else None,
-            skip_empty=True,
-        )
+        if fused_next_input is not None:
+            residual_batch.clear(forward_batch)
+            hidden_states = fused_next_input
+        else:
+            hidden_states = residual_batch.final_norm(
+                hidden_states,
+                forward_batch,
+                self.norm,
+                finalize_norm=self.finalize_norm,
+                # The DSpark draft reads the last layer's updated residual.
+                capture=(
+                    aux_hidden_states.capture
+                    if self.end_layer in self.layers_to_capture
+                    else None
+                ),
+                skip_empty=True,
+            )
 
         if len(aux_hidden_states) == 0:
             return hidden_states

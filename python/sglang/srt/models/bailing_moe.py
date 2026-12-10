@@ -30,10 +30,6 @@ from transformers import PretrainedConfig
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.attention.fused_set_kv_buffer import (
-    create_fused_set_kv_buffer_arg,
-    enable_fused_set_kv_buffer,
-)
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateList,
 )
@@ -564,7 +560,6 @@ class BailingMoEAttention(nn.Module):
             base=config.rope_parameters["rope_theta"],
             rope_scaling=config.rope_parameters,
         )
-        self.is_mrope_enabled = "mrope_section" in config.rope_parameters
 
         self.attn = RadixAttention(
             self.num_heads,
@@ -573,6 +568,7 @@ class BailingMoEAttention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
+            rotary_emb=self.rotary_emb,
         )
 
         self.alt_stream = alt_stream
@@ -596,32 +592,7 @@ class BailingMoEAttention(nn.Module):
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
             )
-        can_fuse_set_kv = (
-            self.head_dim == self.rotary_emb.rotary_dim
-            and enable_fused_set_kv_buffer(forward_batch)
-            and not self.is_mrope_enabled
-        )
-        q, k = self.rotary_emb(
-            positions,
-            q,
-            k,
-            fused_set_kv_buffer_arg=(
-                create_fused_set_kv_buffer_arg(
-                    value=v,
-                    layer=self.attn,
-                    forward_batch=forward_batch,
-                )
-                if can_fuse_set_kv
-                else None
-            ),
-        )
-        context_layer = self.attn(
-            q,
-            k,
-            v,
-            forward_batch,
-            save_kv_cache=not can_fuse_set_kv,
-        )
+        context_layer = self.attn(q, k, v, forward_batch, positions=positions)
         attn_output, _ = self.dense(context_layer)
         return attn_output
 

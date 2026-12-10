@@ -86,7 +86,6 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import (
-    cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
     is_hip,
@@ -94,14 +93,14 @@ from sglang.srt.utils import (
     is_sail,
     round_up,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
 _is_sail = is_sail()
-_is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 # Log the deferred-finalize config at most once per process (rank). Different MoE
 # layers can resolve to different quant methods, so print_info_once (keyed on the

@@ -22,8 +22,6 @@ from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_device_sm,
-    get_hip_version,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
@@ -44,19 +42,15 @@ _is_npu = is_npu()
 _is_musa = is_musa()
 _is_sail = is_sail()
 _is_fp8_fnuz = is_fp8_fnuz()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
-_device_sm = get_device_sm()
 _is_gfx95_supported = is_gfx95_supported()
 # gfx1250 reuses the gfx95 (CDNA4) code paths for MXFP4 q/k-norm kernels, but it
 # runs sglang's rope modules, which lack the separate cos_cache/sin_cache buffers
 # the gfx95 fused-rope decode path expects. This flag lets gfx1250 carve out of
 # that fused-rope path.
 _is_gfx1250_supported = is_gfx1250_supported()
-_use_aiter_gfx95 = _use_aiter and _is_gfx95_supported
-_use_aiter_bpreshuffle_gfx95 = _use_aiter_gfx95 and get_hip_version() >= (7, 2, 0)
 
 _is_cublas_ge_129 = is_nvidia_cublas_version_ge_12_9()
 
