@@ -216,6 +216,7 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
                 forward_batch.req_pool_indices,
                 lambda: cache_indices >= 0,
                 self.req_to_token_pool.size,
+                md.verify_scratch_rows,
             )
 
         # Slot indices are cached ONCE per step in init_forward_metadata /
