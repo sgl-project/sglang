@@ -715,7 +715,7 @@ class TestDraftKVRingTailCaptureAndProjection(CustomTestCase):
             size=4, row_width=8, device="cpu", enable_memory_saver=False
         )
         slot = pool.alloc_rows(1)[0]
-        ring = _ring(1, req_to_token_rows=4)
+        ring = _ring(1, req_to_token_rows=pool.req_to_token.shape[0])
         span = ring.span
 
         # 1. Intermediate chunk (0..2000 of 6000) -> NULL capture on both PP ranks,
