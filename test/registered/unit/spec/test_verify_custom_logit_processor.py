@@ -330,6 +330,7 @@ class TestTreeVerifyCustomLogitProcessor(CustomTestCase):
         spec = SimpleNamespace(
             speculative_use_rejection_sampling=False,
             speculative_use_block_verification=False,
+            speculative_use_chain_top_p_sampling=False,
             speculative_accept_threshold_single=1.0,
             speculative_accept_threshold_acc=1.0,
         )
