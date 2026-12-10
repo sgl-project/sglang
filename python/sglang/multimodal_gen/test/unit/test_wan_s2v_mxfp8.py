@@ -99,7 +99,7 @@ _PUBLISHED_CONFIG = {
     "quant_method": "auto-round",
     "packing_format": "auto_round:llm_compressor",
 }
-# The same file with the five act_* keys the W8A8 override adds (exp6 quant_config.json).
+# The same file with the five act_* keys of AutoRound's dynamic W8A8 MXFP8 scheme added.
 _COMPLETED_CONFIG = {
     **_PUBLISHED_CONFIG,
     "act_bits": 8,
@@ -141,7 +141,7 @@ def test_completed_config_is_discovered_from_the_transformer_config():
 
 def test_published_config_without_act_keys_is_refused():
     """Without the act_* keys AutoRound means weight-only (W8A16); the W8A8 loader must
-    refuse it, so the completed config is the only way in (plan 2, the W8A8 override)."""
+    refuse it, so only the completed config loads."""
     from sglang.multimodal_gen.runtime.layers.quantization.auto_round_mxfp8 import (
         AutoRoundMXFP8Config,
     )

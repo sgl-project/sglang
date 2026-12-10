@@ -42,7 +42,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
 )
-from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
@@ -51,6 +50,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
+from sglang.multimodal_gen.runtime.models.dits.wanvideo import _WanGELUMLP
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.utils import add_prefix
@@ -379,13 +379,11 @@ class WanAttentionBlock(nn.Module):
         self.norm2 = LayerNormScaleShift(
             dim, eps=eps, elementwise_affine=False, dtype=torch.float32
         )
-        self.ffn = MLP(
+        self.ffn = _WanGELUMLP(
             dim,
             ffn_dim,
-            dim,
-            act_type="gelu_pytorch_tanh",
-            quant_config=quant_config,
             prefix=add_prefix("ffn", prefix),
+            quant_config=quant_config,
         )
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
         self.self_attn_residual = MulAdd()
