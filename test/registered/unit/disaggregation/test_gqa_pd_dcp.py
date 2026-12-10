@@ -865,7 +865,10 @@ class TestGqaPdDcpReplicationGuardsAndPp(CustomTestCase):
             requires_dcp_relayout=True,
             dst_kv_layer_ids=[],
             dst_kv_mem_kinds=["VRAM"] * 18,
-            dst_kv_item_lens=[16 * 2048] * 18,
+            # Target entries (16): kv_tp_P=2 -> kv_tp_D=2 (same per-rank heads,
+            # 16 * 2048). Draft entries (2): uncollapsed DCP2 rows widen page
+            # stride by dst_dcp_size (16 * 2 * 2048).
+            dst_kv_item_lens=[16 * 2048] * 16 + [16 * 2 * 2048] * 2,
             dst_dcp_size=2,
             dst_draft_rows_dcp_collapsed=False,
             decode_tp_size=4,
