@@ -602,12 +602,13 @@ FROM scratch AS mega_source_0
 WORKDIR /src
 
 FROM scratch AS mega_source_1
+# muse-spark-agentx: this branch always builds the Muse Spark megakernel line
+# (sgl-nvidia-mega branch muse-spark-agentx/consolidated) at the commit in
+# docker/mega-release-ref.txt. The release workflows' SGL_NVIDIA_MEGA_REF /
+# SGL_NVIDIA_MEGA_COMMIT (Mega main) are ignored.
 ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-# Keep the legacy commit argument as a fallback for existing build scripts.
-ARG SGL_NVIDIA_MEGA_COMMIT
-# Explicit REF takes precedence; otherwise use the legacy commit or main.
-ARG SGL_NVIDIA_MEGA_REF=${SGL_NVIDIA_MEGA_COMMIT:-main}
-ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
+ARG MUSE_SPARK_AGENTX_MEGA_COMMIT=2d499235ed8d8bb16ce619d47370ca05bf8be265
+ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${MUSE_SPARK_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
 
