@@ -73,7 +73,7 @@ class LogitsLayout(msgspec.Struct, frozen=True):
     """Describes how ``LogitsProcessorOutput.next_token_logits`` is partitioned."""
 
     kind: LayoutKind
-    group: str = "tp"  # "tp" | "attn_tp" (VP group added once #55025 lands)
+    group: str = "tp"  # "tp" | "attn_tp" | "lm_head_vp"
     distinct_batches: bool = False
     vocab: Optional[VocabSlice] = None
     rows: Optional[RowSlice] = None
@@ -87,6 +87,8 @@ class LogitsLayout(msgspec.Struct, frozen=True):
             return parallel.tp_group
         if self.group == "attn_tp":
             return parallel.attn_tp_group
+        if self.group == "lm_head_vp":
+            return parallel.lm_head_vp_group
         raise ValueError(f"Unknown LogitsLayout group: {self.group!r}")
 
     def trim_to_batch(self, logits: torch.Tensor, raw_num_tokens: int) -> torch.Tensor:

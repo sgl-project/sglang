@@ -159,6 +159,8 @@ class TestLogitsLayout(CustomTestCase):
         lp.defer_verify_gather = False
         lp.verify_lm_head = None
         lp._verify_exchange = None
+        lp._lm_head_vp_group = None
+        lp.valid_vocab_size = None
         lp._gather_dp_attn_hidden_states = lambda h, m: (h, h)
         lp._compute_lm_head = lambda h, lm_head, bias, out=None: h[:, :8]
 
