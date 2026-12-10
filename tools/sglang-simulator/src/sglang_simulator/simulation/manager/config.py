@@ -225,9 +225,7 @@ class ConfigManager:
             prefill_scale_factor = predictor_config.get("prefill_scale_factor", 1)
             decode_scale_factor = predictor_config.get("decode_scale_factor", 1)
             prefill_min_latency = predictor_config.get("prefill_min_latency", 0)
-            workload_distribution = predictor_config.get(
-                "workload_distribution", "balanced"
-            )
+            workload_distribution = predictor_config.get("workload_distribution")
             enable_oom_check = predictor_config.get("enable_oom_check", False)
 
             return AISimulateTimePredictor(
