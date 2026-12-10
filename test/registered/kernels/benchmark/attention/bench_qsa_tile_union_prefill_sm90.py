@@ -3,8 +3,8 @@
 ``tile_union`` (``qsa_prefill.tile_union_sm90``) attends per 8-row tile over the union
 of the tile's selected blocks and reads prefix K / V from the pool in place.
 ``triton`` is the path the QSA backend runs today: ``_sparse_gqa_prefill`` for a fresh
-prompt, and for an extend over a prefix a bf16 copy of each request's context
-(``pack_qsa_prefill_kv``) followed by ``_sparse_gqa_chunk_prefill``.
+prompt, ``sparse_gqa_paged_prefill_triton`` (the pool read in place) for an extend over
+a prefix.
 
 Indices follow the QSA layout (``sglang.test.kernels.qsa_tile_union``). With the
 default row noise an 8-row tile's union of blocks is 1.1x / 1.7x / 2.5x / 4.1x one
