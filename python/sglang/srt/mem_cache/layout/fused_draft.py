@@ -209,7 +209,7 @@ class DraftStateRegion(msgspec.Struct, frozen=True, kw_only=True):
         """Draft state bytes per slot, before the host entry's alignment."""
         return self.entry_layout().entry_bytes
 
-    def entry_layout(self):
+    def entry_layout(self, address_granule: int = 1):
         from sglang.srt.mem_cache.kv.decl import TensorPartDecl
         from sglang.srt.mem_cache.kv.layout.state import state_entry_layout
 
@@ -231,7 +231,8 @@ class DraftStateRegion(msgspec.Struct, frozen=True, kw_only=True):
                     dtype=self.state.temporal_dtype,
                     layer_ids=layers,
                 ),
-            )
+            ),
+            address_granule=address_granule,
         )
 
 
@@ -266,14 +267,12 @@ class DraftKVProfile(msgspec.Struct, frozen=True, kw_only=True):
 
 class PlacementContext(msgspec.Struct, frozen=True, kw_only=True):
     """Target-side facts a host kind consults when placing a layer set: the
-    sub-pools the host builds and the target's window. No attention backend
-    is among them: a fused draft's layers are parts of the host sub-pools,
-    read through the same views and id spaces as the target's."""
+    sub-pools the host builds and the windows its layers declare. No attention
+    backend is among them: a fused draft's layers are parts of the host
+    sub-pools, read through the same views and id spaces as the target's."""
 
     host_names: Tuple[str, ...]
-    target_window: Optional[int] = None
-    # The sub-pool the target's window layers store in, by name.
-    target_window_sub_pool: Optional[str] = None
+    target_windows: Tuple[Optional[int], ...] = ()
     dcp_size: int = 1
 
 
@@ -395,27 +394,28 @@ FULL_HOST = register_host_kind(
 
 
 class WindowHostKind(DenseHostKind):
-    """The target's window sub-pool: a draft window layer rides there when its
-    window fits the target's; eviction keeps any further reach the draft worker
-    declares."""
+    """A target window sub-pool: a draft window layer rides in the one whose
+    window equals its own, whichever of the target's windows that is;
+    eviction keeps any further reach the draft worker declares."""
 
     def admits(self, *, layers: DraftLayerSet, ctx: PlacementContext) -> Optional[str]:
         if layers.window is None:
             return "the draft declares no sliding window size"
-        if ctx.target_window is None:
+        if not ctx.target_windows:
             return "the target declares no sliding window size"
-        if layers.window != ctx.target_window:
-            return f"its window {layers.window} differs from the target's window {ctx.target_window}"
+        if layers.window not in ctx.target_windows:
+            return (
+                f"its window {layers.window} differs from the target's windows "
+                f"{list(ctx.target_windows)}"
+            )
         return super().admits(layers=layers, ctx=ctx)
 
     def host_name(self, *, layers: DraftLayerSet, ctx: PlacementContext) -> str:
-        if ctx.target_window_sub_pool is not None:
-            return ctx.target_window_sub_pool
         return window_sub_pool_name(layers.window)
 
 
-SWA_HOST = register_host_kind(
-    WindowHostKind(name="swa", serves=LAYER_WINDOW, family="dense")
+WINDOW_HOST = register_host_kind(
+    WindowHostKind(name="window", serves=LAYER_WINDOW, family="dense")
 )
 
 
@@ -594,11 +594,17 @@ def draft_kv_profile(
     attn_tp_size: int,
     dcp_size: int = 1,
     num_depths: Optional[int] = None,
+    window: Optional[int] = None,
+    window_layer_ids: Optional[Tuple[int, ...]] = None,
 ) -> DraftKVProfile:
     """The draft's layer geometry and execution width, before storage placement.
 
     ``dcp_size`` is the resolved attention execution width.
     ``num_depths`` overrides the checkpoint depth.
+    ``window`` is the window the draft's sliding-window layers attend over, as
+    its runner will resolve it, so a window equal to a target's shares its sub-pool.
+    ``window_layer_ids`` lists window layers the config cannot: an all-sliding
+    DFLASH draft is not hybrid-SWA, so ``draft_swa_layer_ids`` returns none.
     """
     from sglang.srt.configs.hybrid_arch import mambaish_config
     from sglang.srt.configs.model_config import AttentionArch
@@ -608,7 +614,9 @@ def draft_kv_profile(
         num_depths = mc.num_nextn_predict_layers
     num_depths = 1 if num_depths is None else int(num_depths)
     num_layers = int(num_layers)
-    window_ids = draft_swa_layer_ids(mc)
+    window_ids = (
+        draft_swa_layer_ids(mc) if window_layer_ids is None else window_layer_ids
+    )
     assert set(window_ids) <= set(range(num_layers)), (
         f"draft window layer ids {window_ids} outside range({num_layers})"
     )
@@ -643,9 +651,7 @@ def draft_kv_profile(
                 head_dim=int(mc.swa_head_dim),
                 v_head_dim=int(mc.swa_v_head_dim),
             ),
-            window=(
-                None if mc.sliding_window_size is None else int(mc.sliding_window_size)
-            ),
+            window=None if window is None else int(window),
         )
     state_ids = draft_state_layer_ids(mc, num_depths=num_depths)
     if state_ids:
@@ -672,6 +678,62 @@ class FusedDraftDecision(msgspec.Struct, frozen=True, kw_only=True):
     placement: Optional[FusedDraftPlacement] = None
     declined: Optional[str] = None
     note: Optional[str] = None
+
+
+class WindowMiss(msgspec.Struct, frozen=True, kw_only=True):
+    reason: str
+    fixable_by_draft: bool = False
+
+
+def window_sharing_refusal(
+    *,
+    placement: FusedDraftPlacement,
+    profile: DraftKVProfile,
+    ctx: PlacementContext,
+    window_miss: Optional[WindowMiss],
+) -> Optional[str]:
+    hosts = placement.hosts()
+    if not placement.new_bands and all(
+        placement.host_kind(h) is WINDOW_HOST for h in hosts
+    ):
+        return None
+    reasons = []
+    fixable_by_draft = False
+    full = profile.kinds.get(LAYER_FULL)
+    if full is not None:
+        what = f"{len(full.layer_ids)} draft layer(s)"
+        if window_miss is None:
+            reasons.append(f"{what} are full-attention layers")
+            fixable_by_draft = True
+        else:
+            reasons.append(f"{what} use full-attention storage: {window_miss.reason}")
+            fixable_by_draft = window_miss.fixable_by_draft
+    for kind, layers in profile.kinds.items():
+        why = host_for(kind).admits(layers=layers, ctx=ctx)
+        if why is not None:
+            reasons.append(
+                f"{len(layers.layer_ids)} {_LAYER_KIND_NOUN[kind]} draft layer(s) "
+                f"need a band of their own: {why}"
+            )
+            fixable_by_draft |= kind == LAYER_WINDOW and (
+                layers.window not in ctx.target_windows
+            )
+    if LAYER_STATE in profile.kinds:
+        reasons.append("the draft carries recurrent state")
+    target_has_window = any(
+        window_sub_pool_name(w) in ctx.host_names
+        for w in ctx.target_windows
+        if w is not None and w > 0
+    )
+    bands = (
+        f" (draft-only: {sorted(placement.new_bands)})" if placement.new_bands else ""
+    )
+    text = f"this draft would use {list(hosts)}{bands} because {'; '.join(reasons)}."
+    if fixable_by_draft and target_has_window:
+        text += (
+            " Use an all-sliding-window DFLASH draft whose window matches the target's."
+        )
+    return text
 
 
 def _runner_layer_counts(

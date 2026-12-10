@@ -31,10 +31,13 @@ class TransferKVChunk:
     # Set when the staging worker first counts this chunk toward the per-room
     # outstanding count; stays set across re-enqueue on a watermark defer.
     staging_counted: bool = False
-    # Early-send: GPU event to synchronize before reading KV (optional).
+    # GPU event to synchronize before reading KV a forward may still write (optional).
     wait_event: Optional[object] = None
     # Must complete before reading asynchronously copied host indices.
     indices_event: Optional[object] = None
+    # The room's send record this chunk was counted in when queued (a
+    # `SendRecord`); the worker reports the chunk finished to it only.
+    send_record: Optional[object] = None
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
@@ -125,7 +128,10 @@ class AuxDataCodec:
         item_len = kv_args.aux_item_lens[buffer_index]
         dst_addr = dst_aux_ptr + item_len * aux_index
         buffer = (ctypes.c_byte * len(data)).from_address(dst_addr)
-        buffer[:] = data
+        # One memcpy through the buffer protocol. Assigning a ctypes slice converts every
+        # byte to a Python int while holding the GIL (~14 ms per MiB), which stalls the
+        # scheduler thread of the receiving decode rank.
+        memoryview(buffer).cast("B")[:] = data
         return
 
 
@@ -154,6 +160,26 @@ def group_concurrent_contiguous(
     dst_groups = [g.tolist() for g in dst_groups]
 
     return src_groups, dst_groups
+
+
+def contiguous_runs(
+    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The runs of group_concurrent_contiguous as (src starts, dst starts,
+    lengths) arrays, without one Python list per run."""
+    src = np.asarray(src_indices, dtype=np.int64)
+    dst = np.asarray(dst_indices, dtype=np.int64)
+    if src.size == 0 or dst.size == 0:
+        return (np.empty((0,), dtype=np.int64),) * 3
+    if src.size != dst.size:
+        raise ValueError(
+            "contiguous_runs requires equal-length src/dst index arrays, "
+            f"got {src.size} and {dst.size}"
+        )
+    brk = np.flatnonzero((np.diff(src) != 1) | (np.diff(dst) != 1)) + 1
+    starts = np.concatenate(([0], brk))
+    lengths = np.diff(np.concatenate((starts, [src.size])))
+    return src[starts], dst[starts], lengths
 
 
 @dataclasses.dataclass(frozen=True)
@@ -221,3 +247,26 @@ def build_dcp_token_transfer_plan(
         )
     draft_src, draft_dst = rows(draft_offsets, virtual_page_size, draft_local)
     return DCPTokenTransferPlan(target_src, target_dst, draft_src, draft_dst)
+
+
+def dcp_pack_windows(
+    src_page_offset: int,
+    num_kv_tokens: int,
+    *,
+    page_size: int,
+    max_tokens: Optional[int],
+) -> List[Tuple[slice, int, int]]:
+    """Split a chunk's KV into windows of max_tokens (page aligned) from its
+    first token; None means one window. Each window is its slice of the
+    chunk's pages, its src_page_offset, and its num_kv_tokens."""
+    if max_tokens is None or num_kv_tokens <= max_tokens:
+        return [(slice(None), src_page_offset, num_kv_tokens)]
+    windows = []
+    for start in range(0, num_kv_tokens, max_tokens):
+        first_page = start // page_size
+        num_tokens = min(max_tokens, num_kv_tokens - start)
+        end_page = first_page + -(-num_tokens // page_size)
+        windows.append(
+            (slice(first_page, end_page), src_page_offset + first_page, num_tokens)
+        )
+    return windows

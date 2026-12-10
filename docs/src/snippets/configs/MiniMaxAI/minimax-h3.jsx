@@ -202,6 +202,7 @@ return {
     "rtx5070",
     "rtx4070",
     "rtx3060",
+    "b70",
   ],
   hardware: [
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
@@ -217,6 +218,7 @@ return {
     { id: "rtx5070", label: "RTX 5070", vram: "12GB", vendor: "consumer" },
     { id: "rtx4070", label: "RTX 4070", vram: "12GB", vendor: "consumer" },
     { id: "rtx3060", label: "RTX 3060", vram: "12GB", vendor: "consumer" },
+    { id: "b70", label: "Arc Pro B70", vram: "32GB", vendor: "intel" },
   ],
   groupHardware: false,
 
@@ -324,7 +326,7 @@ return {
       docsHref: "/docs/sglang-diffusion/api/cli#component-residency",
       description: "Keep weights resident for latency; shard or offload only when capacity requires it.",
       quality: "Memory policy",
-      learnMore: "#7-feature-contracts-and-advanced-recipes",
+      learnMore: "#9-feature-contracts-and-advanced-recipes",
       default: "resident",
       options: [
         {
@@ -335,7 +337,7 @@ return {
             const recipe = config.commandBuilder.resource.verifiedRecipes.find((entry) =>
               entry.hw === s.hw && entry.nodes === Number(s.nodes)
               && entry.gpus_per_node === Number(s.gpus_per_node));
-            const placement = recipe?.placement || (s.hw === "rtx5090" ? "offload" : "resident");
+            const placement = recipe?.placement || (s.hw === "b70" || CONSUMER_SINGLE.includes(s.hw) ? "offload" : "resident");
             if (placement === "fsdp") return ["--performance-mode speed", "--use-fsdp-inference true"];
             return placement === "offload" ? [
                 "--performance-mode memory",
@@ -350,9 +352,9 @@ return {
           id: "resident",
           label: "Resident",
           flags: ["--performance-mode speed"],
-          disabled: (s) => CONSUMER_SINGLE.includes(s.hw),
+          disabled: (s) => CONSUMER_SINGLE.includes(s.hw) || (s.hw === "b70"),
           disableReason: "The 61.7 GB DiT cannot be resident on a single consumer card.",
-          recommendedWhen: (s) => s.hw !== "rtx5090" && !CONSUMER_SINGLE.includes(s.hw),
+          recommendedWhen: (s) => s.hw !== "b70" && !CONSUMER_SINGLE.includes(s.hw),
           description: "Lowest-latency path when the full pipeline fits in aggregate GPU memory.",
         },
         {
@@ -375,9 +377,9 @@ return {
             ];
           },
           hints: (s) => (consumerSingleCard(s) ? consumerHints(s) : []),
-          soft: (s) => s.hw !== "rtx5090" && !CONSUMER_SINGLE.includes(s.hw),
+          soft: (s) => s.hw !== "b70" && !CONSUMER_SINGLE.includes(s.hw),
           softReason: "Tuned and verified on the consumer cards. It runs on the datacenter GPUs too, where a resident recipe is simply faster.",
-          recommendedWhen: (s) => s.hw === "rtx5090" || CONSUMER_SINGLE.includes(s.hw),
+          recommendedWhen: (s) => s.hw === "b70" || CONSUMER_SINGLE.includes(s.hw),
           description: "Capacity-first PCIe path. It is substantially slower than a resident datacenter recipe.",
         },
       ],
@@ -389,7 +391,7 @@ return {
       docsHref: "/docs/sglang-diffusion/attention_backends",
       description: "Select the packed-attention kernel used by H3 transformer modules.",
       quality: "Kernel policy",
-      learnMore: "#7-feature-contracts-and-advanced-recipes",
+      learnMore: "#9-feature-contracts-and-advanced-recipes",
       default: "platform",
       options: [
         {
@@ -412,8 +414,8 @@ return {
           id: "sage",
           label: "SageAttention",
           flags: ["--attention-backend sage_attn"],
-          disabled: (s) => ["mi300x", "mi355x"].includes(s.hw),
-          disableReason: "SageAttention is not exposed for the AMD recipes.",
+          disabled: (s) => ["mi300x", "mi355x", "b70"].includes(s.hw),
+          disableReason: "SageAttention is not exposed for the AMD recipes, and the XPU backend does not implement it (see Attention Backends support matrix).",
           description: "Approximate attention math. Install its packed-varlen dependency and inspect video and audio quality.",
         },
       ],
@@ -425,7 +427,7 @@ return {
       docsHref: "/docs/sglang-diffusion/quantization",
       description: "Choose native mixed precision or a validated online weight quantization path.",
       quality: "Weight precision",
-      learnMore: "#7-feature-contracts-and-advanced-recipes",
+      learnMore: "#9-feature-contracts-and-advanced-recipes",
       default: "native",
       options: [
         {
@@ -453,7 +455,7 @@ return {
       docsHref: "/docs/sglang-diffusion/encoder_parallel",
       description: "Control text-encoder work placement independently from DiT topology.",
       quality: "Parallel policy",
-      learnMore: "#7-feature-contracts-and-advanced-recipes",
+      learnMore: "#9-feature-contracts-and-advanced-recipes",
       default: "auto",
       options: [
         {
@@ -500,7 +502,7 @@ return {
       scope: "serve",
       description: "Choose eager execution or the measured breakable CUDA graph path.",
       quality: "Graph policy",
-      learnMore: "#7-feature-contracts-and-advanced-recipes",
+      learnMore: "#9-feature-contracts-and-advanced-recipes",
       default: "eager",
       options: [
         {
@@ -551,8 +553,8 @@ return {
           disableReason: "BCG supersedes Cache-DiT, so the preset would have no effect — switch Execution to Eager to use it.",
           soft: (s) => !(s.hw === "h200" && s.nodes === 1 && s.gpus_per_node === 4
             && ["auto", "resident"].includes(s.placement)),
-          softReason: "The 1.40× / SSIM 0.931 audit covers the resident eager 4× H200 workload; elsewhere the preset runs but its quality figures are unaudited.",
-          description: "Measured 1.40× with SSIM 0.931 and PSNR 28.16 dB on the audited workload.",
+          softReason: "The 1.99× / SSIM 0.911 audit covers the resident eager 4× H200 workload; elsewhere the preset runs but its quality figures are unaudited.",
+          description: "Measured 1.99× with SSIM 0.911 and PSNR 29.09 dB against lossless on the audited workload.",
         },
       ],
     },
@@ -651,6 +653,8 @@ return {
         { id: "rtx5070-offload-1", hw: "rtx5070", nodes: 1, gpus_per_node: 1, placement: "offload", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", default: true },
         { id: "rtx3060-offload-1", hw: "rtx3060", nodes: 1, gpus_per_node: 1, placement: "offload", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", default: true },
         { id: "rtx4070-offload-1", hw: "rtx4070", nodes: 1, gpus_per_node: 1, placement: "offload", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", default: true },
+        { id: "b70-offload-4", hw: "b70", nodes: 1, gpus_per_node: 4, placement: "offload", tp_size: 4, ulysses_degree: 1, ring_degree: 1, encoder: "auto", default: true },
+        { id: "b70-offload-8", hw: "b70", nodes: 1, gpus_per_node: 8, placement: "offload", tp_size: 4, ulysses_degree: 2, ring_degree: 1, encoder: "auto" },
       ],
       autoTopology: (s) => {
         const recipes = config.commandBuilder.resource.verifiedRecipes;
@@ -727,10 +731,10 @@ return {
         && entry.ring_degree === topology.ring_degree);
       const resolvedPlacement = s.placement === "auto"
         ? (automaticRecipe?.placement
-          || (s.hw === "rtx5090" || CONSUMER_SINGLE.includes(s.hw) ? "offload" : "resident"))
+          || (s.hw === "b70" || CONSUMER_SINGLE.includes(s.hw) ? "offload" : "resident"))
         : s.placement;
       const coverageWarnings = [];
-      if (resolvedPlacement === "offload" && s.hw !== "rtx5090"
+      if (resolvedPlacement === "offload" && s.hw !== "b70"
         && !CONSUMER_SINGLE.includes(s.hw)) {
         coverageWarnings.push("Layerwise offload is tuned and verified on consumer cards; on this hardware it runs unverified and a resident recipe is faster.");
       }
@@ -749,7 +753,7 @@ return {
       if (s.quality === "high" && s.execution !== "eager") {
         coverageWarnings.push("BCG supersedes Cache-DiT, so the high preset has no effect under this execution mode.");
       } else if (s.quality === "high" && !highAudited) {
-        coverageWarnings.push("The high preset's 1.40× / SSIM 0.931 figures were audited on resident eager 4× H200; this workload is unaudited.");
+        coverageWarnings.push("The high preset's 1.99× / SSIM 0.911 figures were audited on resident eager 4× H200; this workload is unaudited.");
       }
 
       const recipe = resource.verifiedRecipes.find((entry) => entry.hw === s.hw
@@ -1072,6 +1076,7 @@ return {
     b300: "lmsysorg/sglang:dev",
     h200: "lmsysorg/sglang:dev",
     h100: "lmsysorg/sglang:dev",
+    b70: "lmsysorg/sglang:v1.0.0-xpu",
   },
 
   showPlaygroundLink: false,
