@@ -19,7 +19,7 @@ import logging
 import os
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -39,6 +39,7 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
@@ -289,6 +290,8 @@ class LogitsProcessorOutput:
     # The logprobs of input tokens.        shape: [#token]
     input_token_logprobs: Optional[torch.Tensor] = None
     # The logprobs and ids of the top-k tokens in input positions.  shape: [#seq, #token, k]
+    # The chunked input logprob path gives each sequence [rows, k] CPU spans
+    # until finalize_input_logprobs turns them into rows.
     input_top_logprobs_val: Optional[List] = None
     input_top_logprobs_idx: Optional[List] = None
     # Per sequence, the [rows, k] float32 host spans of its input candidate
@@ -357,21 +360,41 @@ class LogitsProcessorOutput:
             self.next_token_logits_vocab_shard = None
         return self.next_token_logits
 
-    def finalize_input_logprobs(self) -> None:
-        if self.input_logprobs_copy_done is None:
-            return
-        self.input_logprobs_copy_done.synchronize()
-        self.input_logprobs_copy_done = None
-        # Only borrowed results contain spans within each sequence. Other
-        # producers (including multi-item scoring) keep their existing layout.
-        for sequences in (
-            self.input_top_logprobs_val,
-            self.input_top_logprobs_idx,
-            self.input_token_ids_logprobs_val,
-        ):
-            if sequences is not None:
-                for i, spans in enumerate(sequences):
-                    sequences[i] = [row for span in spans for row in span.tolist()]
+    def finalize_input_logprobs(
+        self, keep_top_logprob_spans: Optional[Sequence[bool]] = None
+    ) -> None:
+        """Wait for the input logprob copies, then turn each sequence's CPU
+        spans into rows. A sequence whose ``keep_top_logprob_spans`` entry is
+        set keeps its top-logprob spans: the scheduler assembles them into
+        flat arrays (``return_flat_raw_top_logprobs``) with no list per row."""
+        borrowed = self.input_logprobs_copy_done is not None
+        if borrowed:
+            self.input_logprobs_copy_done.synchronize()
+            self.input_logprobs_copy_done = None
+            # Only borrowed results contain token-id spans within each
+            # sequence. Other producers (including multi-item scoring) keep
+            # their existing layout.
+            if self.input_token_ids_logprobs_val is not None:
+                for i, spans in enumerate(self.input_token_ids_logprobs_val):
+                    self.input_token_ids_logprobs_val[i] = [
+                        row for span in spans for row in span.tolist()
+                    ]
+        keep = keep_top_logprob_spans
+        for sequences in (self.input_top_logprobs_val, self.input_top_logprobs_idx):
+            if sequences is None:
+                continue
+            assert keep is None or len(keep) == len(sequences)
+            for i, spans in enumerate(sequences):
+                # Rows already: another producer's layout, or finalized.
+                if not (
+                    isinstance(spans, list)
+                    and spans
+                    and isinstance(spans[0], torch.Tensor)
+                ):
+                    continue
+                if keep is not None and keep[i]:
+                    continue
+                sequences[i] = [row for span in spans for row in span.tolist()]
 
 
 def extend_reads_input_logprobs(forward_batch: ForwardBatch) -> bool:
@@ -865,6 +888,7 @@ class LogitsProcessor(nn.Module):
             get_logits_fn=self._get_logits,
             logits_metadata=logits_metadata,
             skip_chunking_for_dp_attn=self.do_tensor_parallel_all_gather_dp_attn,
+            lm_head_scratch_bytes=self.lm_head_scratch_bytes(pruned_states, lm_head),
         )
 
         logits_output = LogitsProcessorOutput(
@@ -1480,6 +1504,46 @@ class LogitsProcessor(nn.Module):
         assert output.dtype == torch.float32
         return gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
 
+    def lm_head_scratch_bytes(
+        self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding
+    ) -> Tuple[int, int]:
+        """(per call, per row) bytes ``_compute_lm_head`` allocates beside its
+        logits on the path it takes for these hidden states. A subclass that
+        overrides ``_compute_lm_head`` with other copies overrides this too."""
+        quant_method = getattr(lm_head, "quant_method", None)
+        if (
+            (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+            or should_apply_lm_head_quant_method(lm_head, quant_method)
+            or not hasattr(lm_head, "weight")
+        ):
+            return 0, 0
+        weight = lm_head.weight
+        # The batch-invariant aten::mm.dtype override copies the transposed weight
+        # (_mm_dtype_compat). Reserve it too for an override of _compute_lm_head
+        # that does not report its own copies.
+        mm_dtype_copy = weight.nbytes if is_batch_invariant_mode_enabled() else 0
+        if type(self)._compute_lm_head is not LogitsProcessor._compute_lm_head:
+            return mm_dtype_copy, 0
+        if _lm_head_uses_mm_out_dtype(hidden_states, weight) and (
+            self.use_fp32_lm_head or self.use_fp32_lm_head_output
+        ):
+            return mm_dtype_copy, 0
+        if self.use_fp32_lm_head:
+            cast_dtype = torch.float32
+        elif self.rl_on_policy_target is not None:
+            cast_dtype = torch.bfloat16
+        else:
+            return 0, 0
+        # An explicit cast copies the weight and each hidden row.
+        return (
+            0 if weight.dtype == cast_dtype else weight.numel() * cast_dtype.itemsize,
+            (
+                0
+                if hidden_states.dtype == cast_dtype
+                else hidden_states.shape[-1] * cast_dtype.itemsize
+            ),
+        )
+
     def _compute_lm_head(
         self,
         hidden_states: torch.Tensor,
@@ -1501,11 +1565,7 @@ class LogitsProcessor(nn.Module):
                 lm_head.weight.shape[0],
             ):
                 out = None
-            use_mm_out_dtype = (
-                hidden_states.is_cuda
-                and hidden_states.dtype == lm_head.weight.dtype
-                and hidden_states.dtype in (torch.float16, torch.bfloat16)
-            )
+            use_mm_out_dtype = _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight)
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
             if use_mm_out_dtype and (
@@ -1954,6 +2014,16 @@ def _reassemble_tp_lm_head_all_to_all_output(
 
 def _has_lm_head_runtime_attrs(lm_head, attr_names: Tuple[str, ...]) -> bool:
     return all(hasattr(lm_head, attr_name) for attr_name in attr_names)
+
+
+def _lm_head_uses_mm_out_dtype(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> bool:
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dtype == weight.dtype
+        and hidden_states.dtype in (torch.float16, torch.bfloat16)
+    )
 
 
 def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:

@@ -119,7 +119,7 @@ class PrefillBudget:
 
         self.allocator = allocator
         self.tree_cache = tree_cache
-        self._state = getattr(allocator, "state", None)
+        self._state = allocator.state
         # Fixed pools only need admission-time state-slot accounting when an
         # external linker can pin and defer releasing evicted state slots.
         self.has_state_slots = (
@@ -624,6 +624,7 @@ class ChainPrefillBudget(PrefillBudget):
     # between them (`_one_memory_state`), and the evictable credit it read.
     _one_state = False
     _held_evictable: Optional[Dict[str, int]] = None
+    reprefill_tail_tokens: int = 0
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
         super().__init__(
@@ -645,6 +646,9 @@ class ChainPrefillBudget(PrefillBudget):
         )
         # The window decode keeps behind the latest state checkpoint.
         self.checkpoint_interval = tree_cache.window_checkpoint_interval()
+        # Trailing tokens excluded from prefix matching that retirement keeps
+        # a full window behind (`retire_window_rows`).
+        self.reprefill_tail_tokens = tree_cache.window_reprefill_tail_tokens()
         # A mixed decode token writes one row in every window too.
         self.window_offsets = {
             name: num_mixed_decode_tokens for name, _ in self.windows
@@ -712,6 +716,7 @@ class ChainPrefillBudget(PrefillBudget):
                 decode_retire_lag=self.retirement.decode_retire_lag,
                 eviction_interval=self.retirement.eviction_interval,
                 checkpoint_interval=self.checkpoint_interval,
+                reprefill_tail_tokens=self.reprefill_tail_tokens,
                 state_slots=state_slots,
                 request_rows=request_rows if self.has_request_rows else 0,
                 cached_tokens=cached_tokens,
@@ -780,7 +785,7 @@ class ChainPrefillBudget(PrefillBudget):
             or self.pending_request_rows > 0
         ):
             return True
-        steps = getattr(self.allocator, "forward_steps", None)
+        steps = self.allocator.forward_steps
         if steps is not None and steps.in_flight():
             return True
         if self.tree_cache.transfers_in_flight():
@@ -1302,6 +1307,7 @@ class ChainPrefillBudget(PrefillBudget):
             eviction_interval=self.retirement.eviction_interval,
             checkpoint_interval=self.checkpoint_interval,
             decode_retire_lag=self.retirement.decode_retire_lag,
+            reprefill_tail_tokens=self.reprefill_tail_tokens,
             shares_prefixes=self.retirement.shares_prefixes,
         )
 
