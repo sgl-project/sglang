@@ -5,11 +5,12 @@ import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, AbstractSet, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
 
+from sglang.srt.configs.model_config import dsa_draft_shards_under_dcp
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
@@ -23,6 +24,7 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.io_struct import (
     CheckpointReqInput,
@@ -1340,13 +1342,29 @@ class SchedulerPPMixin:
             tensor_dict[PP_ROUTED_EXPERTS_KEY] = result.routed_experts_output.topk
         return tensor_dict
 
+    def _pp_output_no_all_gather_keys(
+        self: Scheduler, tensor_dict: Dict[str, torch.Tensor]
+    ) -> Optional[AbstractSet[str]]:
+        # A sharded draft seed addresses KV slots owned by this DCP rank.
+        if "draft_dsa_topk_indices" in tensor_dict and (
+            dsa_shards_index_k()
+            or dsa_draft_shards_under_dcp(
+                self.model_config.hf_text_config, get_parallel().attn_dcp_size
+            )
+        ):
+            return {"draft_dsa_topk_indices"}
+        return None
+
     def _pp_send_dict_to_next_stage(
         self: Scheduler,
         tensor_dict: Dict[str, torch.Tensor],
         async_send: bool = True,
         msg_type: str = "default",
         ready_event: Optional[torch.Event] = None,
+        no_all_gather_keys: Optional[AbstractSet[str]] = None,
     ):
+        if msg_type == "output":
+            no_all_gather_keys = self._pp_output_no_all_gather_keys(tensor_dict)
         # Warn once if using default untyped messages
         if msg_type == "default":
             logger.warning_once(
@@ -1373,6 +1391,7 @@ class SchedulerPPMixin:
                         else self.attn_tp_group
                     ),
                     async_send=async_send,
+                    no_all_gather_keys=no_all_gather_keys,
                 )
             )
         return p2p_work
@@ -1380,12 +1399,14 @@ class SchedulerPPMixin:
     def _pp_send_proxy_to_next_stage(
         self: Scheduler, result: GenerationBatchResult
     ) -> None:
+        proxy = result.pp_hidden_states_proxy_tensors
         with torch.profiler.record_function("send_proxy_dict_to_next_stage"):
             self.send_proxy_work = self._pp_send_dict_to_next_stage(
-                result.pp_hidden_states_proxy_tensors.tensors,
+                proxy.tensors,
                 async_send=True,
                 msg_type="proxy",
                 ready_event=self.launch_event,
+                no_all_gather_keys=proxy.no_all_gather_keys,
             )
         self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
 
@@ -2206,6 +2227,7 @@ class SchedulerPPMixin:
                     recv_all_gather_group=(
                         None if self.pp_group.is_first_rank else all_gather_group
                     ),
+                    no_all_gather_keys=self._pp_output_no_all_gather_keys(send_dict),
                 )
             _handle_recv_dict(recv_dict)
         elif send_dict is not None:
@@ -2343,7 +2365,7 @@ class SchedulerPPMixin:
             # Attach to a private wrapper, never the graph's cached output.
             proxy = result.pp_hidden_states_proxy_tensors
             result.pp_hidden_states_proxy_tensors = PPProxyTensors(
-                {**proxy.tensors, **metadata}
+                {**proxy.tensors, **metadata}, proxy.no_all_gather_keys
             )
 
     def get_rids(

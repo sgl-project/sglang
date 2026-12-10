@@ -37,7 +37,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
 from multiprocessing import shared_memory
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest.mock import patch
 
 import msgspec
@@ -93,7 +93,9 @@ _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
 
-TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
+TensorMetadata = namedtuple(
+    "TensorMetadata", ["device", "dtype", "size", "allow_all_gather"], defaults=(True,)
+)
 
 # use int value instead of ReduceOp.SUM to support torch compile
 REDUCE_OP_SUM = int(torch.distributed.ReduceOp.SUM)
@@ -159,6 +161,7 @@ class P2PWork:
 
 def _split_tensor_dict(
     tensor_dict: Dict[str, Union[torch.Tensor, Any]],
+    no_all_gather_keys: Optional[AbstractSet[str]] = None,
 ) -> Tuple[List[Tuple[str, Any]], List[torch.Tensor]]:
     """Split the tensor dictionary into two parts:
     1. A list of (key, value) pairs. If the value is a tensor, it is replaced
@@ -174,8 +177,14 @@ def _split_tensor_dict(
             # index (e.g. "cuda:0"). We only need the device type.
             # receiving side will set the device index.
             device = value.device.type
+            allow_all_gather = (
+                no_all_gather_keys is None or key not in no_all_gather_keys
+            )
             metadata_list.append(
-                (key, TensorMetadata(device, value.dtype, value.size()))
+                (
+                    key,
+                    TensorMetadata(device, value.dtype, value.size(), allow_all_gather),
+                )
             )
             tensor_list.append(value)
         else:
@@ -190,7 +199,8 @@ def _is_send_allgather_slice(
     this rank's slice."""
     numel = value.size.numel()
     return (
-        all_gather_group is not None
+        value.allow_all_gather
+        and all_gather_group is not None
         and numel > 0
         and numel % all_gather_group.world_size == 0
     )
@@ -1975,18 +1985,16 @@ class GroupCoordinator:
         dst: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
         async_send: bool = False,
+        no_all_gather_keys: Optional[AbstractSet[str]] = None,
     ) -> Optional[List[P2PWork]]:
         """Send the input tensor dictionary.
+
+        Keys in no_all_gather_keys are sent in full to the corresponding peer.
         NOTE: `dst` is the local rank of the source rank.
         """
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return tensor_dict
-
-        all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
-        all_gather_rank = (
-            0 if all_gather_group is None else all_gather_group.rank_in_group
-        )
 
         group = self.device_group
         metadata_group = self.cpu_group
@@ -1998,7 +2006,7 @@ class GroupCoordinator:
         assert isinstance(tensor_dict, dict), (
             f"Expecting a dictionary, got {type(tensor_dict)}"
         )
-        metadata_list, tensor_list = _split_tensor_dict(tensor_dict)
+        metadata_list, _ = _split_tensor_dict(tensor_dict, no_all_gather_keys)
         # Note: While switching to Device-to-Device (D2D) would introduce an extra
         # Device-to-Host (D2H) memory copy overhead for serialization, our benchmarks
         # show better overall transmission performance with D2D due to:
@@ -2009,14 +2017,15 @@ class GroupCoordinator:
         send_func = torch.distributed.isend if async_send else torch.distributed.send
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
-        for tensor in tensor_list:
-            if tensor.numel() == 0:
-                # Skip sending empty tensors.
+        for key, value in metadata_list:
+            if not isinstance(value, TensorMetadata) or value.size.numel() == 0:
                 continue
 
-            # send-allgather: send only a slice, then do allgather.
-            if all_gather_group is not None and tensor.numel() % all_gather_size == 0:
-                tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
+            tensor = tensor_dict[key]
+            if _is_send_allgather_slice(value, all_gather_group):
+                tensor = tensor.reshape(all_gather_group.world_size, -1)[
+                    all_gather_group.rank_in_group
+                ]
 
             comm_group = metadata_group if tensor.is_cpu else group
             work = send_func(tensor, self.ranks[dst], group=comm_group)
@@ -2108,6 +2117,7 @@ class GroupCoordinator:
         recv_src: Optional[int] = None,
         send_all_gather_group: Optional["GroupCoordinator"] = None,
         recv_all_gather_group: Optional["GroupCoordinator"] = None,
+        no_all_gather_keys: Optional[AbstractSet[str]] = None,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Send tensor dict to *send_dst* and simultaneously recv from *recv_src*.
 
@@ -2132,7 +2142,7 @@ class GroupCoordinator:
         metadata_group = self.cpu_group
 
         # ---- 1. Exchange metadata via batch_isend_irecv on CPU group ----
-        send_metadata_list, send_tensor_list = _split_tensor_dict(send_tensor_dict)
+        send_metadata_list, _ = _split_tensor_dict(send_tensor_dict, no_all_gather_keys)
 
         send_meta_bytes = pickle.dumps(send_metadata_list)
         send_meta_size = torch.tensor([len(send_meta_bytes)], dtype=torch.long)
@@ -2184,27 +2194,14 @@ class GroupCoordinator:
         # ---- 2. Prepare recv buffers and collect all tensor ops ----
         recv_tensor_dict: Dict[str, Any] = {}
         tensor_ops: List[torch.distributed.P2POp] = []
-        recv_tensor_info: List[
-            Tuple[str, torch.Tensor, bool, Optional[torch.Size]]
-        ] = []
+        recv_tensor_info: List[Tuple[str, torch.Tensor, TensorMetadata]] = []
 
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
-                tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
+                tensor = _recv_buffer(value, recv_all_gather_group)
                 if tensor.numel() == 0:
                     recv_tensor_dict[key] = tensor
                     continue
-
-                use_all_gather = (
-                    recv_all_gather_group is not None
-                    and tensor.numel() % recv_all_gather_group.world_size == 0
-                )
-                orig_shape = None
-                if use_all_gather:
-                    orig_shape = tensor.shape
-                    tensor = tensor.reshape(recv_all_gather_group.world_size, -1)[
-                        recv_all_gather_group.rank_in_group
-                    ]
 
                 comm_group = metadata_group if tensor.is_cpu else group
                 tensor_ops.append(
@@ -2215,19 +2212,16 @@ class GroupCoordinator:
                         group=comm_group,
                     )
                 )
-                recv_tensor_info.append((key, tensor, use_all_gather, orig_shape))
+                recv_tensor_info.append((key, tensor, value))
             else:
                 recv_tensor_dict[key] = value
 
         # Add send ops
-        for tensor in send_tensor_list:
-            if tensor.numel() == 0:
+        for key, value in send_metadata_list:
+            if not isinstance(value, TensorMetadata) or value.size.numel() == 0:
                 continue
-            send_t = tensor
-            if (
-                send_all_gather_group is not None
-                and send_t.numel() % send_all_gather_group.world_size == 0
-            ):
+            send_t = send_tensor_dict[key]
+            if _is_send_allgather_slice(value, send_all_gather_group):
                 send_t = send_t.reshape(send_all_gather_group.world_size, -1)[
                     send_all_gather_group.rank_in_group
                 ]
@@ -2248,10 +2242,10 @@ class GroupCoordinator:
                 req.wait()
 
         # ---- 4. Post-process received tensors (all_gather if needed) ----
-        for key, tensor, use_all_gather, orig_shape in recv_tensor_info:
-            if use_all_gather:
+        for key, tensor, value in recv_tensor_info:
+            if _is_send_allgather_slice(value, recv_all_gather_group):
                 tensor = recv_all_gather_group.all_gather(tensor, dim=0)
-                tensor = tensor.reshape(orig_shape)
+                tensor = tensor.reshape(value.size)
             recv_tensor_dict[key] = tensor
 
         return recv_tensor_dict

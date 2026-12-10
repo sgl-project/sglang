@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.configs import model_config
 from sglang.srt.distributed.parallel_state import GroupCoordinator, _split_tensor_dict
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers import scheduler_pp_mixin as pp_mod
@@ -61,7 +62,9 @@ class TestPPCommOverlap(CustomTestCase):
         sent and the order of host waits and sends."""
         ops, sent = [], []
 
-        def send_tensor_dict(tensor_dict, all_gather_group, async_send):
+        def send_tensor_dict(
+            tensor_dict, all_gather_group, async_send, no_all_gather_keys
+        ):
             ops.append("send")
             sent.append(dict(tensor_dict))
             return []
@@ -441,6 +444,67 @@ class TestPPCommOverlap(CustomTestCase):
             split["seq_lens"], torch.arange(4 // tp_size).repeat(tp_size)
         )
         torch.testing.assert_close(split["odd"], torch.arange(10, 13))
+
+
+class TestPPDraftDSAOutput(CustomTestCase):
+    def test_rank_local_mtp_seed_is_sent_in_full(self):
+        scheduler = SchedulerPPMixin()
+        scheduler._pp_spec_relay = False
+        scheduler.attn_tp_group = object()
+        scheduler.pp_comm_stream_ctx = nullcontext()
+        scheduler.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                architectures=["GlmMoeDsaForCausalLM"], index_topk=4
+            )
+        )
+        seed = torch.arange(8, dtype=torch.int32).view(2, 4)
+        sent = []
+
+        def send_tensor_dict(tensor_dict, *, no_all_gather_keys, **kwargs):
+            metadata, _ = _split_tensor_dict(tensor_dict, no_all_gather_keys)
+            sent.append(dict(metadata))
+            torch.testing.assert_close(tensor_dict["draft_dsa_topk_indices"], seed)
+            return []
+
+        scheduler.pp_group = SimpleNamespace(send_tensor_dict=send_tensor_dict)
+        result = SimpleNamespace(
+            next_token_ids=torch.ones(2, dtype=torch.long),
+            pp_failed_load_rids=(),
+            next_draft_input=SimpleNamespace(
+                topk_p=torch.ones(2, 1),
+                topk_index=torch.ones(2, 1, dtype=torch.long),
+                hidden_states=torch.ones(2, 4),
+                dsa_topk_indices=seed,
+            ),
+            logits_output=None,
+            routed_experts_output=None,
+        )
+        batch = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dspark=lambda: False),
+            return_logprob=False,
+        )
+        for sharded_index_k, hip in ((True, False), (False, True), (False, False)):
+            replicated = not (sharded_index_k or hip)
+            with (
+                self.subTest(sharded_index_k=sharded_index_k, hip=hip),
+                patch.object(
+                    pp_mod, "dsa_shards_index_k", return_value=sharded_index_k
+                ),
+                patch.object(
+                    pp_mod,
+                    "get_parallel",
+                    return_value=SimpleNamespace(attn_dcp_size=2),
+                ),
+                patch.object(model_config, "is_hip", return_value=hip),
+            ):
+                tensor_dict = scheduler._pp_prepare_tensor_dict(result, batch)
+                scheduler._pp_send_dict_to_next_stage(tensor_dict, msg_type="output")
+                self.assertEqual(len(sent), 1)
+                entry = sent.pop()
+                self.assertEqual(
+                    entry["draft_dsa_topk_indices"].allow_all_gather, replicated
+                )
+                self.assertTrue(entry["draft_hidden_states"].allow_all_gather)
 
 
 if __name__ == "__main__":

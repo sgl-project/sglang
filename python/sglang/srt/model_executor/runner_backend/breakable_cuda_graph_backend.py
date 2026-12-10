@@ -233,7 +233,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 {
                     key: t.new_empty((size, *t.shape[1:]))
                     for key, t in output.tensors.items()
-                }
+                },
+                output.no_all_gather_keys,
             )
         if isinstance(output, tuple):
             return tuple(self._alloc_full_buffer(o, size) for o in output)

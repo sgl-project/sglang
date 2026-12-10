@@ -158,6 +158,9 @@ def _allocate_decode_buffers(
                 pp_proxy_tensors["topk_indices"] = torch.zeros(
                     (max_num_token, pp_proxy_topk_size), dtype=torch.int32
                 )
+                pp_proxy_tensors["dcp_topk_length"] = torch.zeros(
+                    max_num_token, dtype=torch.int32
+                )
         else:
             pp_proxy_tensors = None
 

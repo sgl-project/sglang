@@ -2313,12 +2313,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             # Slice in token rows, not request rows: under speculative verify
             # each request carries captured_req_width tokens (identical for
             # plain decode, where captured_req_width == 1).
-            return PPProxyTensors(
-                {
-                    k: v[: self.bs * self.captured_req_width]
-                    for k, v in output.tensors.items()
-                }
-            )
+            return output[: self.bs * self.captured_req_width]
 
     def _process_output_after_replay(self, output, forward_batch: ForwardBatch):
         """Optional eager tail executed after graph replay and inside its timer."""

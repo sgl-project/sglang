@@ -97,6 +97,9 @@ def allocate_pp_proxy_tensors(
         pp_proxy_tensors["topk_indices"] = torch.zeros(
             (max_num_tokens, pp_proxy_topk_size), dtype=torch.int32
         )
+        pp_proxy_tensors["dcp_topk_length"] = torch.zeros(
+            max_num_tokens, dtype=torch.int32
+        )
     if pp_proxy_dspark_hidden_size:
         pp_proxy_tensors["dspark_hidden_states"] = torch.zeros(
             (max_num_tokens, pp_proxy_dspark_hidden_size), dtype=dtype

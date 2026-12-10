@@ -37,8 +37,11 @@ not the per-rank group membership logic.
 
 from __future__ import annotations
 
+import pickle
 import sys
 from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -50,7 +53,7 @@ import torch.multiprocessing as mp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, publish_build_topology
 
-register_cpu_ci(est_time=35, suite="base-a-test-cpu")
+register_cpu_ci(est_time=50, suite="base-a-test-cpu")
 
 # Import the actual parallel_state module
 parallel_state = pytest.importorskip("sglang.srt.distributed.parallel_state")
@@ -680,6 +683,130 @@ def test_variable_collectives_on_gloo(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def _run_pp_tensor_dict_gloo(rank, init_method):
+    dist.init_process_group(
+        backend="gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=4,
+        timeout=timedelta(seconds=30),
+    )
+    pp, tp = None, None
+    try:
+
+        def make_group(ranks):
+            return parallel_state.init_model_parallel_group(
+                group_ranks=ranks,
+                local_rank=rank,
+                backend="gloo",
+                use_pynccl=False,
+                use_custom_allreduce=False,
+                use_mscclpp=False,
+                use_torch_symm_mem_allreduce=False,
+            )
+
+        pp = make_group([[0, 2], [1, 3]])
+        tp = make_group([[0, 1], [2, 3]])
+        tp_rank = tp.rank_in_group
+        local_keys = {"topk_indices", "dcp_topk_length", "empty"}
+
+        def message(stage, rank_local):
+            offset = 100 * stage + (10 * tp_rank if rank_local else 0)
+            return {
+                "hidden_states": torch.arange(8).view(2, 4) + stage,
+                "topk_indices": torch.arange(8, dtype=torch.int32).view(2, 4) + offset,
+                "dcp_topk_length": torch.arange(2, dtype=torch.int32) + offset,
+                "empty": torch.empty((0, 4), dtype=torch.int32),
+                "odd": torch.arange(3) + stage,
+            }
+
+        def check_message(received, stage, rank_local, gathered):
+            expected = message(stage, rank_local)
+            assert received.keys() == expected.keys()
+            for key, tensor in expected.items():
+                torch.testing.assert_close(received[key], tensor, rtol=0, atol=0)
+
+            # Check the actual input to the TP collective: hidden_states still
+            # travels as one slice, and only replicated divisible tensors gather.
+            keys = (
+                ["hidden_states"]
+                if rank_local
+                else ["hidden_states", "topk_indices", "dcp_topk_length"]
+            )
+            assert len(gathered.call_args_list) == len(keys)
+            for key, call in zip(keys, gathered.call_args_list):
+                torch.testing.assert_close(
+                    call.args[0], expected[key].reshape(2, -1)[tp_rank]
+                )
+
+        with patch.object(parallel_state, "is_shm_available", return_value=False):
+            for rank_local, split_host_recv in (
+                (True, False),
+                (False, False),
+                (True, True),
+            ):
+                if pp.is_first_rank:
+                    opts = {"no_all_gather_keys": local_keys} if rank_local else {}
+                    pp.send_tensor_dict(
+                        message(0, rank_local), all_gather_group=tp, **opts
+                    )
+                else:
+                    with patch.object(tp, "all_gather", wraps=tp.all_gather) as gather:
+                        host_part = (
+                            pp.recv_tensor_dict_host_part(all_gather_group=tp)
+                            if split_host_recv
+                            else None
+                        )
+                        received = pp.recv_tensor_dict(
+                            all_gather_group=tp, host_part=host_part
+                        )
+                        check_message(received, 0, rank_local, gather)
+
+            # The directions intentionally use different policies for the same
+            # keys. Each receiver must obey the metadata from its peer.
+            stage = pp.rank_in_group
+            for local_stage in (0, 1):
+                rank_local = stage == local_stage
+                with patch.object(tp, "all_gather", wraps=tp.all_gather) as gather:
+                    received = pp.send_recv_tensor_dict(
+                        message(stage, rank_local),
+                        send_all_gather_group=tp,
+                        recv_all_gather_group=tp,
+                        no_all_gather_keys=local_keys if rank_local else None,
+                    )
+                    check_message(received, 1 - stage, not rank_local, gather)
+    finally:
+        if tp is not None:
+            tp.destroy()
+        if pp is not None:
+            pp.destroy()
+        dist.destroy_process_group()
+
+
+class TestPPTensorDict(CustomTestCase):
+    def test_rank_local_tensors_do_not_mix_tp_slots(self):
+        """Mixing two DCP ranks' physical slot IDs corrupts the PP payload."""
+        with TemporaryDirectory() as temp_dir:
+            mp.spawn(
+                _run_pp_tensor_dict_gloo,
+                args=((Path(temp_dir) / "rendezvous").as_uri(),),
+                nprocs=4,
+                join=True,
+            )
+
+    def test_three_field_metadata_can_still_be_unpickled(self):
+        class LegacyMetadata:
+            def __reduce__(self):
+                return parallel_state.TensorMetadata, (
+                    "cpu",
+                    torch.int32,
+                    torch.Size([2]),
+                )
+
+        metadata = pickle.loads(pickle.dumps(LegacyMetadata()))
+        self.assertTrue(metadata.allow_all_gather)
 
 
 if __name__ == "__main__":
