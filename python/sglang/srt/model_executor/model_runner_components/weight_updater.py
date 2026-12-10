@@ -52,6 +52,46 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _gfx942_group32_fp8_local_reason(model: torch.nn.Module) -> Optional[str]:
+    """This rank's local gfx942 group32 FP8 rejection, if its shard sets it.
+
+    See ``Fp8LinearMethod.process_weights_after_loading_block_quant``.
+    """
+    for module in model.modules():
+        if getattr(module, "_gfx942_group32_fp8_requires_pp_broadcast", False):
+            return module._derived_weight_cache_error
+    return None
+
+
+def _broadcast_gfx942_group32_fp8_rejection(
+    local_reason: Optional[str],
+) -> Optional[str]:
+    """Share the gfx942 group32 FP8 rejection with every PP rank.
+
+    Unlike the other derived-weight-cache constraints below, this one is not
+    rank-uniform on its own: a PP stage whose linears are all
+    ``ignored_layers`` never instantiates a group32 FP8 layer and never sees
+    the restriction locally, while a sibling stage that does hold one
+    correctly rejects. Left unchecked, that stage would accept and write an
+    online update while the others keep their old weights. Every caller must
+    run this collective on every weight-update attempt, with no conditional
+    skip, so it cannot deadlock.
+    """
+    try:
+        pp_group = get_parallel().pp_group
+    except Exception:
+        # No PP context is published (e.g. a unit test exercising this
+        # layer in isolation, outside a served model): nothing to
+        # broadcast to, so this rank's local reason is already final.
+        return local_reason
+    if pp_group.world_size == 1:
+        return local_reason
+    for reason in pp_group.all_gather_object(local_reason):
+        if reason is not None:
+            return reason
+    return None
+
+
 def _unsupported_derived_weight_cache_error(
     model: Optional[torch.nn.Module] = None,
 ) -> Optional[str]:
@@ -63,7 +103,19 @@ def _unsupported_derived_weight_cache_error(
     Reject before writing weights to avoid serving stale cached values,
     including references retained by captured CUDA graphs. These constraints
     must be startup-determined and rank-uniform so all workers reject together.
+
+    The gfx942 group32 FP8 reason is the one exception to "rank-uniform": it
+    is broadcast across PP ranks below before anything else runs, so every
+    caller reaches that collective identically regardless of what else this
+    rank finds locally.
     """
+    if model is not None:
+        gfx942_reason = _broadcast_gfx942_group32_fp8_rejection(
+            _gfx942_group32_fp8_local_reason(model)
+        )
+        if gfx942_reason is not None:
+            return gfx942_reason
+
     if model is not None and any(
         getattr(module, "_hc_attn_tf32_parts", None) is not None
         or getattr(module, "_hc_ffn_tf32_parts", None) is not None

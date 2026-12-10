@@ -9,6 +9,7 @@ import torch
 from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
@@ -148,6 +149,87 @@ class TestGfx942Block32Bf16Linear(CustomTestCase):
         self.assertIsNone(getattr(layer, "_block_fp8_bf16_weight", None))
         self.assertIn("gfx942", layer._derived_weight_cache_error)
         self.assertTrue(fake_matmul.called)
+
+
+class TestGfx942Group32Fp8PpBroadcast(CustomTestCase):
+    """The gfx942 group32 FP8 rejection is set from the config alone, but only
+    on the PP rank(s) that actually instantiate an eligible layer: a PP stage
+    whose linears are all ``ignored_layers`` never sees it locally. These
+    exercise the cross-PP-rank sharing directly (see
+    weight_updater._broadcast_gfx942_group32_fp8_rejection), without needing a
+    multi-process PP harness or gfx942 hardware."""
+
+    @staticmethod
+    def _fake_pp_group(world_size: int, gathered):
+        group = mock.Mock()
+        group.world_size = world_size
+        group.all_gather_object = mock.Mock(return_value=gathered)
+        return group
+
+    @classmethod
+    def _patch_pp_group(cls, group):
+        """``_broadcast_gfx942_group32_fp8_rejection`` reads the PP group
+        through ``get_parallel().pp_group`` (see the "deprecated getter"
+        note next to ``get_pp_group`` in ``distributed/parallel_state.py``)."""
+        parallel = mock.Mock()
+        parallel.pp_group = group
+        return mock.patch.object(weight_updater, "get_parallel", return_value=parallel)
+
+    def test_single_pp_rank_is_a_noop(self):
+        with self._patch_pp_group(self._fake_pp_group(1, None)):
+            self.assertIsNone(
+                weight_updater._broadcast_gfx942_group32_fp8_rejection(None)
+            )
+            self.assertEqual(
+                weight_updater._broadcast_gfx942_group32_fp8_rejection("local"),
+                "local",
+            )
+
+    def test_sibling_pp_rank_rejection_overrides_local_accept(self):
+        # This rank's shard holds no eligible layer, but a sibling PP stage's
+        # does: the shared reason must win even though it is not local.
+        group = self._fake_pp_group(2, [None, "gfx942: sibling stage rejects"])
+        with self._patch_pp_group(group):
+            reason = weight_updater._broadcast_gfx942_group32_fp8_rejection(None)
+        self.assertEqual(reason, "gfx942: sibling stage rejects")
+
+    def test_local_rejection_survives_broadcast(self):
+        group = self._fake_pp_group(2, ["gfx942: this stage rejects", None])
+        with self._patch_pp_group(group):
+            reason = weight_updater._broadcast_gfx942_group32_fp8_rejection(
+                "gfx942: this stage rejects"
+            )
+        self.assertEqual(reason, "gfx942: this stage rejects")
+
+    def test_no_pp_context_falls_back_to_local_reason(self):
+        # A unit test (or any caller) exercising this helper with no parallel
+        # context published must not crash; there is nothing to broadcast to.
+        with mock.patch.object(
+            weight_updater, "get_parallel", side_effect=RuntimeError("no pp group")
+        ):
+            self.assertEqual(
+                weight_updater._broadcast_gfx942_group32_fp8_rejection("local"),
+                "local",
+            )
+            self.assertIsNone(
+                weight_updater._broadcast_gfx942_group32_fp8_rejection(None)
+            )
+
+    def test_load_rejection_rejects_even_without_a_local_eligible_layer(self):
+        """Reproduces the bug end to end: this rank's shard (a plain Linear,
+        no group32 FP8 layer) has nothing to reject locally, but a sibling PP
+        stage does, so load_rejection must still reject here."""
+        updater = _weight_updater(torch.nn.Sequential(torch.nn.Linear(4, 4)))
+        group = self._fake_pp_group(2, [None, "gfx942: sibling stage rejects"])
+        with (
+            mock.patch(
+                "sglang.srt.weight_cache.utils.get_model",
+                return_value=mock.Mock(weight_cache_mode="off"),
+            ),
+            self._patch_pp_group(group),
+        ):
+            rejection = updater.load_rejection("begin_weight_update")
+        self.assertEqual(rejection, "gfx942: sibling stage rejects")
 
 
 def _weight_updater(model: torch.nn.Module) -> WeightUpdater:
