@@ -1,10 +1,10 @@
 """Benchmark: QSA sparse decode attention on gfx950.
 
 ``fused_flydsl`` (``aiter.ops.flydsl.qsa_sparse_decode``) reads the selected KV
-straight from the pool and splits each row across CTAs. ``gather_triton`` is the ROCm path it replaces in
-``QwenSparseAttnBackend._forward_paged_attention``: a Triton gather into packed
-scratch, then ``sparse_gqa_packed_decode_triton`` with one program per row and
-KV head.
+straight from the pool and splits each row across CTAs. ``paged_triton`` is the ROCm path it replaces in
+``QwenSparseAttnBackend._forward_paged_attention``: a Triton kernel that resolves
+the selected slots and reads each row's K/V in place, splitting the row's
+reduction across CTAs the same way.
 
 Cold cache: each captured call reads a different random slice of a pool that is
 several times larger than MI355X's 256 MB last-level cache.
@@ -56,44 +56,28 @@ def _fused_flydsl(q, k, v, req_to_token, row_req, indices, seq_lens, splits, ws)
     )
 
 
-def _gather_triton(q, k, v, req_to_token, row_req, indices, seq_lens, splits, ws):
+def _paged_triton(q, k, v, req_to_token, row_req, indices, seq_lens, splits, ws):
     from sglang.srt.layers.attention.qsa.sparse_attn import (
-        qwen_sparse_fa2_cu_seqlens_triton,
-        qwen_sparse_kv_extraction_compact_triton,
-        sparse_gqa_packed_decode_triton,
+        qwen_sparse_valid_counts_triton,
+        sparse_gqa_paged_decode_triton,
     )
 
     batch, topk = indices.shape
-    counts, cu_q, cu_k, packed_k, packed_v = ws
-    qwen_sparse_fa2_cu_seqlens_triton(seq_lens, indices, counts, cu_k, batch, topk)
-    qwen_sparse_kv_extraction_compact_triton(
-        k,
-        v,
-        req_to_token,
-        row_req,
-        indices,
-        seq_lens,
-        cu_k,
-        packed_k,
-        packed_v,
-        batch,
-        topk,
-    )
-    relative = torch.arange(topk, dtype=torch.int32, device=q.device).expand(batch, -1)
-    relative = relative.masked_fill(relative >= counts[:, None], -1).contiguous()
-    return sparse_gqa_packed_decode_triton(
-        q, packed_k, packed_v, relative, cu_q, cu_k, counts, DIM**-0.5
+    counts = ws
+    qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk)
+    return sparse_gqa_paged_decode_triton(
+        q, k, v, req_to_token, row_req, indices, counts, DIM**-0.5
     )
 
 
-FN_MAP = {"fused_flydsl": _fused_flydsl, "gather_triton": _gather_triton}
+FN_MAP = {"fused_flydsl": _fused_flydsl, "paged_triton": _paged_triton}
 
 
 @marker.parametrize(
     "num_kv_heads,group", [(2, 12), (1, 3)], [(2, 12)]
 )  # TP1 and the cookbook's TP8 per-rank shape
 @marker.parametrize("batch", [1, 4, 16, 64, 128], [1, 64])
-@marker.benchmark("impl", ["fused_flydsl", "gather_triton"])
+@marker.benchmark("impl", ["fused_flydsl", "paged_triton"])
 def benchmark(num_kv_heads: int, group: int, batch: int, impl: str):
     if impl == "fused_flydsl" and not _flydsl_available():
         marker.skip("gfx950 and aiter.ops.flydsl.qsa_sparse_decode required")
@@ -138,17 +122,8 @@ def benchmark(num_kv_heads: int, group: int, batch: int, impl: str):
             torch.empty(partials * DIM, device="cuda"),
         )
     else:
-        # Serving prebuilds these as CUDA graph metadata and FA2 scratch.
-        packed = torch.empty(
-            batch * TOPK, num_kv_heads, DIM, dtype=q.dtype, device="cuda"
-        )
-        workspace = (
-            torch.empty(batch, dtype=torch.int32, device="cuda"),
-            torch.arange(batch + 1, dtype=torch.int32, device="cuda"),
-            torch.empty(batch + 1, dtype=torch.int32, device="cuda"),
-            packed,
-            torch.empty_like(packed),
-        )
+        # Serving prebuilds this as CUDA graph metadata.
+        workspace = torch.empty(batch, dtype=torch.int32, device="cuda")
     fn = FN_MAP[impl]
     rotation = itertools.cycle(row_reqs)
 
