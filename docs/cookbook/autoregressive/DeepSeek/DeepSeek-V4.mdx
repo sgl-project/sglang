@@ -733,6 +733,8 @@ For AMD devices,
 
 The Write policy knob defaults to `write_through` (the upstream default); switch to `write_back` / `write_through_selective` to trade durability for write speed when the storage tier is slow.
 
+For PD disaggregation, enable HiCache on the prefill role. The Playground hides the HiCache card on the decode role because decode-side radix caching does not support HiCache on this model's sliding-window KV layout.
+
 For more details, see the [HiCache documentation](../../../docs/advanced_features/hicache). For the alternative that skips the host tier entirely, see [§3.8 UMBP](#3-8-unified-cache-external-linker-umbp) — it is a sibling of HiCache, not a storage backend for it, and the two cannot be enabled together.
 
 ### 3.4 DSpark (Speculative Decoding)

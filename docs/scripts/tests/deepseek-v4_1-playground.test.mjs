@@ -221,6 +221,26 @@ test("HiCache configs without a role exclusion can still emit decode radix flags
   assert.ok(h.hasFlag(flags, "--disaggregation-decode-enable-radix-cache"));
 });
 
+test("DeepSeek-V4 decode commands omit HiCache even when enabled", () => {
+  const v4Source = readFileSync(
+    new URL("src/snippets/configs/deepseek-ai/deepseek-v4.jsx", root),
+    "utf8",
+  );
+  const v4Config = new Function(`return (${v4Source
+    .slice(v4Source.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "")});`)();
+  const recipe = v4Config.cells.find(({ match }) =>
+    match.hw === "b200" && match.variant === "flash" && match.strategy === "low-latency"
+  );
+  assert.ok(recipe, "Missing DeepSeek-V4 B200 Flash low-latency recipe");
+  const decode = applyHiCacheForRole(recipe, "decode", true, recipe.flags, v4Config.playgroundFeatures.hicache);
+  assert.doesNotMatch(decode.join("\n"),
+    /--enable-hierarchical-cache|--hicache-|--disaggregation-decode-enable-radix-cache/);
+  const prefill = applyHiCacheForRole(recipe, "prefill", true, recipe.flags, v4Config.playgroundFeatures.hicache);
+  assert.ok(h.hasFlag(prefill, "--enable-hierarchical-cache"));
+});
+
 test("Vera Rubin recipe uses the Hugging Face checkpoint and model context default", () => {
   const selection = { hw: "vera-rubin", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" };
   const source = readFileSync(new URL("src/snippets/_deployment.jsx", root), "utf8");
