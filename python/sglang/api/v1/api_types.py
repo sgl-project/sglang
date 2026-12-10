@@ -4090,7 +4090,6 @@ class EncodeRequest(msgspec.Struct, kw_only=True, frozen=True):
     """sglang.api.v1.EncodeRequest: JSON object (unknown keys ignored)."""
 
     rid: str = ""
-    image_data: List[str] = []
     num_parts: Optional[int] = None
     part_idx: int = 0
     media: Optional[EncoderMediaPart] = None
@@ -12001,8 +12000,6 @@ def decode_EncodeRequest(value: Any) -> EncodeRequest:
     for key, x in m.items():
         if key == "rid":
             kw["rid"] = _expect_str(x, expected="a string")
-        elif key == "image_data":
-            kw["image_data"] = [] if x is None else [_expect_str(e, expected="a string") for e in _expect_seq(x, expected="a sequence")]
         elif key == "num_parts":
             kw["num_parts"] = None if x is None else _expect_uint(x, expected="u32")
         elif key == "part_idx":
@@ -12015,8 +12012,6 @@ def decode_EncodeRequest(value: Any) -> EncodeRequest:
 def encode_EncodeRequest(v: EncodeRequest) -> Dict[str, Any]:
     d: Dict[str, Any] = {}
     d["rid"] = v.rid
-    if v.image_data:
-        d["image_data"] = list(v.image_data)
     if v.num_parts is not None:
         d["num_parts"] = v.num_parts
     d["part_idx"] = v.part_idx

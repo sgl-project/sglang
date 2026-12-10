@@ -188,6 +188,7 @@ test = [
   "diff-cover",
   "expecttest",
   "granian>=2.6.0",
+  "grpcio-tools>=1.81.1",
   "instanttensor>=0.1.9",
   "jsonlines",
   "lm-eval[api]>=0.4.9.2",

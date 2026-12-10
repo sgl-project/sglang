@@ -2,16 +2,42 @@
 //! encoder runtime, GPU workers and transfer state; only request control crosses
 //! this boundary. The HTTP receive-registration route stays on the same replica.
 
-use std::{net::TcpListener, thread};
+use std::{io, net::ToSocketAddrs, sync::Arc, thread};
 
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use sglang_api_types::api::v1::{
     EncodeRequest, EncodeResponse,
     encoder_service_server::{EncoderService, EncoderServiceServer},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Code, Request, Response, Status};
+
+use crate::utils::sock::bind_tcp_listener;
+
+const MAX_PENDING_HANDOFFS: usize = 32;
+
+#[pyclass]
+struct EncodePart {
+    #[pyo3(get)]
+    rid: String,
+    #[pyo3(get)]
+    modality: String,
+    #[pyo3(get)]
+    num_parts: u32,
+    #[pyo3(get)]
+    part_idx: u32,
+    sources: Vec<String>,
+    pending: Option<OwnedSemaphorePermit>,
+}
+
+#[pymethods]
+impl EncodePart {
+    fn take_sources(&mut self) -> Vec<String> {
+        drop(self.pending.take());
+        std::mem::take(&mut self.sources)
+    }
+}
 
 #[pyclass]
 struct Completion(Option<oneshot::Sender<Result<(), Status>>>);
@@ -38,7 +64,10 @@ impl Completion {
     }
 }
 
-struct Encoder(Py<PyAny>);
+struct Encoder {
+    submit: Arc<Py<PyAny>>,
+    pending: Arc<Semaphore>,
+}
 
 #[tonic::async_trait]
 impl EncoderService for Encoder {
@@ -48,19 +77,18 @@ impl EncoderService for Encoder {
     ) -> Result<Response<EncodeResponse>, Status> {
         let req = req.into_inner();
         let count = req.num_parts.unwrap_or(1);
-        let (modality, sources) = match req.media {
-            None => ("image".to_owned(), req.image_data),
-            Some(media) if req.image_data.is_empty() => {
-                if !matches!(media.modality.as_str(), "image" | "video" | "audio") {
-                    return Err(Status::invalid_argument(
-                        "media.modality must be image, video, or audio",
-                    ));
-                }
-                (media.modality, media.sources)
-            }
-            Some(_) => return Err(Status::invalid_argument("set either image_data or media")),
-        };
-        if req.rid.is_empty() || sources.is_empty() || sources.iter().any(String::is_empty) {
+        let media = req
+            .media
+            .ok_or_else(|| Status::invalid_argument("media is required"))?;
+        if !matches!(media.modality.as_str(), "image" | "video" | "audio") {
+            return Err(Status::invalid_argument(
+                "media.modality must be image, video, or audio",
+            ));
+        }
+        if req.rid.is_empty()
+            || media.sources.is_empty()
+            || media.sources.iter().any(String::is_empty)
+        {
             return Err(Status::invalid_argument(
                 "rid and nonempty media sources are required",
             ));
@@ -70,21 +98,29 @@ impl EncoderService for Encoder {
                 "part_idx must be less than num_parts",
             ));
         }
+        // Keep pending inputs bounded while the single submission thread waits
+        // for Python. The reactor can keep serving other connections.
+        let pending = self
+            .pending
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("too many pending encoder requests"))?;
+        let part = EncodePart {
+            rid: req.rid,
+            modality: media.modality,
+            num_parts: count,
+            part_idx: req.part_idx,
+            sources: media.sources,
+            pending: Some(pending),
+        };
         let (tx, rx) = oneshot::channel();
-        Python::attach(|py| {
-            self.0.call1(
-                py,
-                (
-                    req.rid,
-                    modality,
-                    sources,
-                    count,
-                    req.part_idx,
-                    Completion(Some(tx)),
-                ),
-            )
+        let submit = self.submit.clone();
+        tokio::task::spawn_blocking(move || {
+            Python::attach(|py| submit.call1(py, (part, Completion(Some(tx)))).map(|_| ()))
+                .map_err(|e| Status::unavailable(format!("encoder loop unavailable: {e}")))
         })
-        .map_err(|e| Status::unavailable(format!("encoder loop unavailable: {e}")))?;
+        .await
+        .map_err(|_| Status::internal("encoder submission task failed"))??;
         rx.await
             .map_err(|_| Status::unavailable("encoder stopped"))??;
         Ok(Response::new(EncodeResponse {}))
@@ -103,10 +139,20 @@ pub(crate) struct EncoderGrpcListener {
 impl EncoderGrpcListener {
     #[new]
     fn new(address: &str, submit: Py<PyAny>) -> PyResult<Self> {
-        let listener = TcpListener::bind(address)?;
-        listener.set_nonblocking(true)?;
+        let mut listener = Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no encoder bind address",
+        ));
+        for addr in address.to_socket_addrs()? {
+            listener = bind_tcp_listener(addr);
+            if listener.is_ok() {
+                break;
+            }
+        }
+        let listener = listener?;
         let port = listener.local_addr()?.port();
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
             .enable_all()
             .build()?;
         let listener = {
@@ -119,17 +165,20 @@ impl EncoderGrpcListener {
             .spawn(move || {
                 runtime.block_on(async move {
                     let limit = super::app::max_message_size();
-                    let service = EncoderServiceServer::new(Encoder(submit))
-                        .max_decoding_message_size(limit)
-                        .max_encoding_message_size(limit);
-                    let server = tonic::transport::Server::builder()
+                    let service = EncoderServiceServer::new(Encoder {
+                        submit: Arc::new(submit),
+                        pending: Arc::new(Semaphore::new(MAX_PENDING_HANDOFFS)),
+                    })
+                    .max_decoding_message_size(limit)
+                    .max_encoding_message_size(limit);
+                    if let Err(error) = tonic::transport::Server::builder()
                         .add_service(service)
-                        .serve_with_incoming(TcpListenerStream::new(listener));
-                    tokio::select! {
-                        _ = rx => {},
-                        result = server => if let Err(error) = result {
-                            tracing::error!(%error, "encoder gRPC service exited");
-                        }
+                        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                            let _ = rx.await;
+                        })
+                        .await
+                    {
+                        tracing::error!(%error, "encoder gRPC service exited");
                     }
                 });
             })?;

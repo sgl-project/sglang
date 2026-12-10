@@ -227,7 +227,7 @@ def validate_rust_server_unsupported_args(server_args: Any) -> None:
     (``rust_server_unsupported_args``)."""
     if envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get():
         _validate_external_encoder_handoff(resolving_view(server_args))
-    if not envs.SGLANG_RUST_SERVER.get():
+    if not envs.SGLANG_RUST_SERVER.get() or resolving_view(server_args).encoder_only:
         return
     offending = rust_server_unsupported_args(server_args)
     if offending:

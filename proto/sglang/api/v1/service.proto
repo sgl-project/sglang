@@ -1,8 +1,6 @@
-// The native SGLang gRPC service served by rust/sglang-server's tonic
-// transport, over the same api_core the HTTP endpoints use. Covers exactly the
-// surface the native server implements (the legacy sglang.runtime.v1 bridge's
-// embed/classify/tokenize RPCs have no native backend here and are not
-// carried over).
+// Native SGLang gRPC services. SglangService uses the Rust language server's
+// API core. EncoderService uses the existing encoder runtime alongside the
+// encoder-only HTTP server.
 
 syntax = "proto3";
 
@@ -192,14 +190,15 @@ message EncoderMediaPart {
 }
 
 message EncodeRequest {
+  reserved 2;
+  reserved "image_data";
+
   // Logical request ID shared with Prefill. Do not append a part suffix.
   string rid = 1;
-  // Shorthand for an image part. Set either image_data or media.
-  repeated string image_data = 2;
   // Defaults to one part. The index is zero-based.
   optional uint32 num_parts = 3;
   uint32 part_idx = 4;
-  // An explicit modality and its ordered sources. The index matches the
+  // Required. The modality and sources describe one part. The index matches the
   // position of this modality in Generate's encoder_handoff.parts.
   EncoderMediaPart media = 5;
 }

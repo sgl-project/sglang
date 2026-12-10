@@ -3826,15 +3826,12 @@ pub struct EncodeRequest {
     /// Logical request ID shared with Prefill. Do not append a part suffix.
     #[prost(string, tag = "1")]
     pub rid: ::prost::alloc::string::String,
-    /// Shorthand for an image part. Set either image_data or media.
-    #[prost(string, repeated, tag = "2")]
-    pub image_data: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Defaults to one part. The index is zero-based.
     #[prost(uint32, optional, tag = "3")]
     pub num_parts: ::core::option::Option<u32>,
     #[prost(uint32, tag = "4")]
     pub part_idx: u32,
-    /// An explicit modality and its ordered sources. The index matches the
+    /// Required. The modality and sources describe one part. The index matches the
     /// position of this modality in Generate's encoder_handoff.parts.
     #[prost(message, optional, tag = "5")]
     pub media: ::core::option::Option<EncoderMediaPart>,

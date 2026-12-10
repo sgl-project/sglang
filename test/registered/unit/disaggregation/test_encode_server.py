@@ -1,8 +1,10 @@
 import asyncio
 import concurrent.futures
+import json
 import pickle
 import threading
 import unittest
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -157,7 +159,7 @@ class TestEncodeRequestInputEdges(CustomTestCase):
                 calls.append(request["req_id"])
                 entered.set()
                 await release.wait()
-                return "done"
+                return http_server.EncodeResult(content="done")
 
             first = dict(
                 req_id="r_local_part_0",
@@ -169,10 +171,19 @@ class TestEncodeRequestInputEdges(CustomTestCase):
             other = dict(first, req_id="r_local_part_1", part_idx=1)
             with patch.object(http_server, "_dispatch_encode_part", dispatch):
                 original = asyncio.create_task(http_server.handle_encode_request(first))
-                await entered.wait()
                 try:
-                    retry = await http_server.handle_encode_request(first)
+                    await asyncio.wait_for(entered.wait(), 3)
+                    retry = await asyncio.wait_for(
+                        http_server.handle_encode_request(first), 3
+                    )
                     self.assertEqual(retry.status_code, 409)
+                    self.assertEqual(json.loads(retry.body)["status"], "error")
+                    take_sources = Mock(side_effect=AssertionError("copied a retry"))
+                    retry = await asyncio.wait_for(
+                        http_server._encode_part(first, take_sources=take_sources), 3
+                    )
+                    self.assertEqual(retry.status_code, 409)
+                    take_sources.assert_not_called()
                     second = asyncio.create_task(
                         http_server.handle_encode_request(other)
                     )
@@ -180,9 +191,10 @@ class TestEncodeRequestInputEdges(CustomTestCase):
                     self.assertEqual(calls, [first["req_id"], other["req_id"]])
                 finally:
                     release.set()
-                self.assertEqual(await original, "done")
-                self.assertEqual(await second, "done")
-                self.assertEqual(await http_server.handle_encode_request(first), "done")
+                self.assertEqual(json.loads((await original).body), "done")
+                self.assertEqual(json.loads((await second).body), "done")
+                accepted = await http_server.handle_encode_request(first)
+                self.assertEqual(json.loads(accepted.body), "done")
 
         asyncio.run(run())
 
@@ -206,6 +218,59 @@ class TestEncodeRequestInputEdges(CustomTestCase):
             "part_idx": 0,
         }
         self.assertIsNotNone(validate_encode_request(request))
+
+
+class TestEncoderLifespan(CustomTestCase):
+    def test_grpc_listener_drains_before_local_runtime_stops(self):
+        from sglang.srt.disaggregation.encoder import http_server
+
+        async def run(dp_mode, grpc_port):
+            events = []
+            listener_cls = object()
+            app = SimpleNamespace(state=SimpleNamespace(grpc_listener=listener_cls))
+
+            @asynccontextmanager
+            async def listener(address, encode, constructor):
+                self.assertEqual(address, "127.0.0.1:50051")
+                self.assertIs(encode, http_server._encode_part)
+                self.assertIs(constructor, listener_cls)
+                events.append("listen")
+                yield
+                events.append("drain")
+
+            async def stop():
+                events.append("stop local")
+
+            local = SimpleNamespace(
+                start=lambda: events.append("start local"), stop=stop
+            )
+            dispatcher = SimpleNamespace(start=lambda: events.append("start DP"))
+            with (
+                patch.object(http_server, "serve_encoder_grpc", listener),
+                patch.object(http_server, "local_runtime", local),
+                patch.object(
+                    http_server, "dp_dispatcher", dispatcher if dp_mode else None
+                ),
+                patch.object(
+                    http_server,
+                    "get_serving",
+                    return_value=SimpleNamespace(host="127.0.0.1", grpc_port=grpc_port),
+                ),
+            ):
+                async with http_server._lifespan(app):
+                    events.append("serving")
+            return events
+
+        self.assertEqual(
+            asyncio.run(run(False, 50051)),
+            ["start local", "listen", "serving", "drain", "stop local"],
+        )
+        self.assertEqual(
+            asyncio.run(run(True, 50051)), ["start DP", "listen", "serving", "drain"]
+        )
+        self.assertEqual(
+            asyncio.run(run(False, None)), ["start local", "serving", "stop local"]
+        )
 
 
 class TestGrpcSend(CustomTestCase):
@@ -432,16 +497,17 @@ class TestEncoderEmbeddingDimensions(CustomTestCase):
 
     def test_audio_preserves_an_explicit_output_dimension(self):
         encoder = MMEncoder.__new__(MMEncoder)
-        encoder.model_config = SimpleNamespace(
-            hidden_size=4096,
-            hf_config=SimpleNamespace(
-                thinker_config=SimpleNamespace(
-                    audio_config=SimpleNamespace(d_model=1280, output_dim=3072)
+        for field in ("output_dim", "out_hidden_size"):
+            with self.subTest(field=field):
+                encoder.model_config = SimpleNamespace(
+                    hidden_size=4096,
+                    hf_config=SimpleNamespace(
+                        thinker_config=SimpleNamespace(
+                            audio_config=SimpleNamespace(d_model=1280, **{field: 3072})
+                        )
+                    ),
                 )
-            ),
-        )
-
-        self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 3072)
+                self.assertEqual(encoder._infer_embedding_dims()[Modality.AUDIO], 3072)
 
 
 class TestEncoderPreprocessorKimiGrid(CustomTestCase):

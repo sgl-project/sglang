@@ -14,8 +14,9 @@ import logging
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from http import HTTPStatus
-from typing import Annotated, List, Optional
+from typing import Annotated, List, NamedTuple, Optional
 
 import requests as http_requests
 import uvicorn
@@ -25,6 +26,10 @@ from fastapi.responses import ORJSONResponse, Response
 
 import sglang.srt.disaggregation.encoder.server as server_module
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.disaggregation.encoder.native_grpc import (
+    load_encoder_grpc_listener,
+    serve_encoder_grpc,
+)
 from sglang.srt.disaggregation.encoder.runtime import (
     MINIMUM_PNG_PICTURE_BASE64,
     DPDispatcher,
@@ -88,13 +93,13 @@ async def _lifespan(app: FastAPI):
     try:
         async with contextlib.AsyncExitStack() as stack:
             if get_serving().grpc_port is not None:
-                from sglang.srt.disaggregation.encoder.native_grpc import (
-                    serve_encoder_grpc,
-                )
-
                 address = NetworkAddress(get_serving().host, get_serving().grpc_port)
                 await stack.enter_async_context(
-                    serve_encoder_grpc(address.to_host_port_str(), handle_encode_request)
+                    serve_encoder_grpc(
+                        address.to_host_port_str(),
+                        _encode_part,
+                        app.state.grpc_listener,
+                    )
                 )
             yield
     finally:
@@ -213,6 +218,8 @@ def launch_server(server_args: ServerArgs):
 
     configure_logger(server_args, prefix=" encode_server")
     publish(server_args, role="encoder")
+    if get_serving().grpc_port is not None:
+        app.state.grpc_listener = load_encoder_grpc_listener()
     if get_parallel().num_dp_ranks > 1:
         dp_dispatcher = launch_dp_runtime(server_args)
         # runtime initializes multiprocess metrics before spawning;
@@ -287,32 +294,48 @@ async def _drain_health_encode(
     return None if cleanup_failed else result
 
 
+class EncodeResult(NamedTuple):
+    status_code: int = HTTPStatus.OK
+    content: object = None
+    error: str | None = None
+
+
 @app.post("/encode")
 async def handle_encode_request(request: dict):
-    if err := validate_encode_request(request):
-        return ORJSONResponse(
-            status_code=HTTPStatus.BAD_REQUEST,
-            content={
-                "status": "error",
-                "message": err,
-                "req_id": request.get("req_id"),
-            },
-        )
+    if error := validate_encode_request(request):
+        result = EncodeResult(HTTPStatus.BAD_REQUEST, error=error)
+    else:
+        result = await _encode_part(request)
+    content = result.content
+    if result.error is not None:
+        content = {
+            "status": "error",
+            "message": result.error,
+            "req_id": request.get("req_id"),
+        }
+    return ORJSONResponse(status_code=result.status_code, content=content)
+
+
+async def _encode_part(
+    request: dict, *, take_sources: Callable[[], list[str]] | None = None
+) -> EncodeResult:
+    """Reserve a validated encoder part before materializing native media sources."""
     req_id = request["req_id"]
     # Both ingresses dispatch on this event loop. Reserve before the first await.
     if req_id in _active_encode_parts:
-        return ORJSONResponse(
-            status_code=HTTPStatus.CONFLICT,
-            content={"message": "encoder part is already in flight", "req_id": req_id},
+        return EncodeResult(
+            HTTPStatus.CONFLICT, error="encoder part is already in flight"
         )
     _active_encode_parts.add(req_id)
     try:
+        if take_sources is not None:
+            request["mm_items"] = take_sources()
         return await _dispatch_encode_part(request)
     finally:
         _active_encode_parts.remove(req_id)
 
 
-async def _dispatch_encode_part(request: dict):
+async def _dispatch_encode_part(request: dict) -> EncodeResult:
     req_id = request["req_id"]
     start_time = time.monotonic()
     time_stats_json = request.pop("time_stats_json", None)
@@ -326,10 +349,7 @@ async def _dispatch_encode_part(request: dict):
             # Surface MMError.code (503 when all workers dead) instead of
             # FastAPI's default 500.
             logger.error(f"DP dispatch refused req_id={req_id}: {e}")
-            return ORJSONResponse(
-                status_code=int(e.code),
-                content={"status": "error", "message": str(e), "req_id": req_id},
-            )
+            return EncodeResult(int(e.code), error=str(e))
         if result.get("_error"):
             error_type = result.get("_error_type", "")
             # `or` (not `dict.get(key, default)`) so explicit None falls back too.
@@ -339,21 +359,14 @@ async def _dispatch_encode_part(request: dict):
                 else HTTPStatus.INTERNAL_SERVER_ERROR
             )
             logger.error(f"DP worker error for req_id={req_id}: {result['_error']}")
-            return ORJSONResponse(
-                status_code=status_code,
-                content={
-                    "status": "error",
-                    "message": result["_error"],
-                    "req_id": req_id,
-                },
-            )
+            return EncodeResult(status_code, error=result["_error"])
         elapsed = time.monotonic() - start_time
         logger.info(
             f"[{req_id}] /encode completed in {elapsed:.3f}s, "
             f"modality={request.get('modality', 'image')}"
         )
         content = result.get("content")
-        return ORJSONResponse(content=content)
+        return EncodeResult(content=content)
 
     try:
         if time_stats_json:
@@ -369,32 +382,15 @@ async def _dispatch_encode_part(request: dict):
             f"[{req_id}] /encode completed in {elapsed:.3f}s, "
             f"modality={request.get('modality', 'image')}"
         )
-        return ORJSONResponse(content=content)
+        return EncodeResult(content=content)
     except asyncio.TimeoutError:
-        return ORJSONResponse(
-            status_code=HTTPStatus.GATEWAY_TIMEOUT,
-            content={
-                "status": "error",
-                "message": "encoder batch timed out",
-                "req_id": req_id,
-            },
-        )
+        return EncodeResult(HTTPStatus.GATEWAY_TIMEOUT, error="encoder batch timed out")
     except MMError as e:
-        return ORJSONResponse(
-            status_code=int(e.code),
-            content={"status": "error", "message": str(e), "req_id": req_id},
-        )
+        return EncodeResult(int(e.code), error=str(e))
     except Exception as e:
         error_msg = str(e)
         logger.error(f"Unexpected error in encoder logic for {req_id}: {error_msg}")
-        return ORJSONResponse(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-            content={
-                "status": "error",
-                "message": error_msg,
-                "req_id": req_id,
-            },
-        )
+        return EncodeResult(HTTPStatus.INTERNAL_SERVER_ERROR, error=error_msg)
 
 
 @app.post("/send")

@@ -50,25 +50,36 @@ worker registers its receive address with that encoder and receives the
 embeddings over the existing ZMQ path. The router must use a unique `rid` per
 request, because the encoder keys its work by it.
 
-To use native `api.v1` gRPC for the encoder calls, start the HTTP encoder
-with `--encoder-only --grpc-port <port>` and call `EncoderService.Encode`
-on that port. Keep the same replica's HTTP address in `encoder_handoff`
-for receive registration. Send the original `rid` and the same part
-count and indices. Each part's `media` names an image, video, or audio
-modality supported by the model and lists its sources in prompt order
-within that modality. A picture-only part can also use `image_data` in
-place of `media`. Send the encoder calls and Generate concurrently.
-
-For a prompt with image A, video B, and image C, send one image part
-with sources A and C and one video part with source B. Put the matching
-counts in `encoder_handoff.parts` and keep the prompt's placeholders in
-image, video, image order.
-
 If `--encoder-urls` is set on the language worker, `encoder_handoff` may only
 name an encoder from that list. Without it, any address is accepted, so expose
 this listener to the router only. Requests with raw media are rejected with
 400. A request whose prompt holds media placeholders but no `encoder_handoff`
 is treated as text.
+
+### Send media to a selected encoder over native gRPC
+
+On Linux with a CUDA GPU, start a TP1 encoder with separate HTTP and native
+gRPC ports. This example uses Qwen2.5-VL for image and video inputs.
+
+```bash
+python -m sglang.launch_server \
+  --model-path Qwen/Qwen2.5-VL-3B-Instruct \
+  --encoder-only --encoder-transfer-backend zmq_to_scheduler \
+  --host 0.0.0.0 --port 30000 --grpc-port 30001
+```
+
+Send `sglang.api.v1.EncoderService/Encode` to the selected replica's gRPC port.
+Keep that replica's HTTP address in `encoder_handoff` for receive registration.
+Send Encode and Generate concurrently with the same `rid`. Each Encode part's
+`media` specifies one modality supported by the model (`image`, `video`, or
+`audio`) and lists its sources in prompt order within that modality. Use the
+matching `num_parts` and zero-based `part_idx` from `encoder_handoff.parts`.
+
+For a prompt with image A, video B, and image C, send one image part with A and
+C and one video part with B. Preserve the image, video, image placeholder order
+in Generate. Prefill receives the embeddings over ZMQ and the gRPC reply
+confirms transfer completion. A duplicate in-flight part receives `ALREADY_EXISTS`
+over gRPC or HTTP 409 from `/encode`.
 
 ### Encoder transfer with Mooncake
 
@@ -290,18 +301,3 @@ sgl-router \
   --worker-urls http://$PREFILL_HOST:30002 http://$DECODE_HOST:30003 \
   --port 8000
 ```
-
-### Dispatch images directly to a selected encoder over native gRPC
-
-Start the encoder with `SGLANG_RUST_SERVER=1`, `--encoder-only`,
-`--encoder-transfer-backend zmq_to_scheduler`, and distinct `--port` (HTTP)
-and `--grpc-port` (native gRPC). On the selected replica, call
-`sglang.api.v1.EncoderService/Encode` with the same logical `rid` used for
-Prefill and the ordered `image_data` sources. A single part defaults to index
-zero. For a split request, specify `num_parts` and the zero-based `part_idx`.
-The encoder derives the same part request ID used by the scheduler receiver.
-
-Start the matching Prefill receive operation concurrently with this call.
-The RPC follows the existing encoder's transfer completion and error semantics.
-Prefill registers its receive address on the encoder's HTTP port; the
-embedding follows the existing ZMQ path. The gRPC reply contains no tensor.

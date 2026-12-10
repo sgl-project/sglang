@@ -385,6 +385,15 @@ def handle_encoder_disaggregation(server_args: Any):
                 model_arch,
                 cfg.tp_size,
             )
+    if (
+        cfg.encoder_only
+        and cfg.grpc_port is not None
+        and cfg.encoder_transfer_backend != "zmq_to_scheduler"
+    ):
+        raise ValueError(
+            "--encoder-only with --grpc-port requires "
+            "--encoder-transfer-backend zmq_to_scheduler."
+        )
     if (cfg.encoder_only or cfg.language_only) and model_arch not in [
         "Qwen2VLForConditionalGeneration",
         "Qwen3VLForConditionalGeneration",

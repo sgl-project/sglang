@@ -81,9 +81,9 @@ class Serving(msgspec.Struct):
     ] = False
     grpc_port: A[
         Optional[int],
-        "Port for the native gRPC server (sglang.api.v1), served by the Rust "
-        "server alongside HTTP; requires SGLANG_RUST_SERVER=1. Setting this "
-        "(or SGLANG_GRPC_PORT) enables it; it is off by default.",
+        "Port for the native sglang.api.v1 gRPC listener alongside HTTP. "
+        "Encoder-only mode serves EncoderService. Other modes require "
+        "SGLANG_RUST_SERVER=1. Set this or SGLANG_GRPC_PORT to enable it.",
     ] = None
     grpc_response_timeout_secs: A[
         int,

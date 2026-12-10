@@ -320,19 +320,14 @@ def handle_grpc_args(server_args: Any):
                     "--encoder-only with --grpc-port serves native gRPC alongside HTTP; "
                     "--grpc-mode and managed --sidecar are unsupported in this mode."
                 )
-            if cfg.encoder_transfer_backend != "zmq_to_scheduler":
-                raise ValueError(
-                    "--encoder-only with --grpc-port requires "
-                    "--encoder-transfer-backend zmq_to_scheduler."
-                )
+            return
         if cfg.api_key or cfg.admin_api_key:
             raise ValueError(
                 "--grpc-port is incompatible with --api-key/--admin-api-key "
                 "(or SGLANG_ADMIN_API_KEY): "
                 "the native gRPC listener bypasses HTTP auth middleware."
             )
-        # Only the Rust server serves native gRPC (sglang.api.v1); the Python
-        # server's sglang.runtime.v1 bridge was removed.
+        # The language server needs native serving for api.v1 gRPC.
         if not envs.SGLANG_RUST_SERVER.get():
             raise ValueError(
                 "--grpc-port / SGLANG_GRPC_PORT requires the Rust server: set "
