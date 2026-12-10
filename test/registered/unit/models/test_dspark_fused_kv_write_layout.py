@@ -14,6 +14,9 @@ import torch
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPoolMXFP8
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.models import dspark
 from sglang.srt.models.dspark import (
     DSparkDraftMixin,
@@ -397,6 +400,57 @@ class TestLoadWeightsClearsFusedCaches(CustomTestCase):
         self.assertIsNone(draft._fused_kv_write_cache)
         # False (not None) makes _stacked_ctx_kv_params decide again.
         self.assertIs(draft._stacked_ctx_kv_cache, False)
+
+
+class _ModuleBackbone(torch.nn.Module):
+    is_nemotron_35_draft = False
+    block_size = 4
+
+    def __init__(self, config, quant_config=None, prefix=""):
+        super().__init__()
+        self.proj = torch.nn.Linear(2, 2, bias=False)
+
+
+class _ModuleDraft(DSparkDraftMixin, _ModuleBackbone):
+    pass
+
+
+class TestDirectWeightUpdateIsRejected(CustomTestCase):
+    def test_direct_update_is_rejected_before_copying(self):
+        dspark_config = SimpleNamespace(
+            require_markov=lambda: True, resolve_gamma=lambda default: default
+        )
+        with mock.patch.multiple(
+            dspark,
+            parse_dspark_draft_config=lambda **kwargs: dspark_config,
+            get_dspark_sample_from_anchor=lambda config: False,
+            build_markov_head=lambda config: None,
+            build_confidence_head=lambda config: None,
+        ):
+            draft = _ModuleDraft(SimpleNamespace(num_hidden_layers=1))
+        original = draft.proj.weight.detach().clone()
+        updater = WeightUpdater(
+            tp_rank=0,
+            device="cpu",
+            gpu_id=0,
+            model_config=None,
+            custom_weight_loaders={},
+            get_model=lambda: draft,
+            update_model_fields=lambda *args, **kwargs: None,
+            recapture_cuda_graph=lambda: None,
+            get_model_runner=lambda: None,
+        )
+        with mock.patch(
+            "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        ):
+            ok, message = updater.update_weights_from_tensor(
+                [("proj.weight", torch.ones_like(original))], load_format="direct"
+            )
+        self.assertFalse(ok)
+        self.assertIn("load_format='direct'", message)
+        self.assertIn("default load format", message)
+        self.assertTrue(torch.equal(draft.proj.weight, original))
 
 
 if __name__ == "__main__":

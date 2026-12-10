@@ -657,6 +657,13 @@ class DSparkDraftMixin:
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
         self._fused_kv_write_cache = None
+        # The fused KV-write bundle and the stacked context-KV projection are
+        # built from the projection weights and captured by CUDA graphs; only
+        # load_weights rebuilds them, which a direct update skips.
+        self._direct_weight_update_error = (
+            "load_format='direct' does not refresh the DSpark draft's fused "
+            "KV-write weights; update weights with the default load format."
+        )
         self._base_logits_gatherer: Optional[MultimemAllGatherer] = None
         self.logits_mup_width_multiplier = None
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
