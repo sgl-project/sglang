@@ -9,6 +9,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import numpy as np
 import requests
 
@@ -843,8 +844,10 @@ class TestNixlTransferWorker(CustomTestCase):
 
     def _make_staging_manager(self, room):
         mgr = self._make_manager(room)
-        req = TransferInfo(**vars(mgr.transfer_infos[room]["agent"]))
-        req.dst_kv_indices = np.array([100, 101], dtype=np.int32)
+        req = msgspec.structs.replace(
+            mgr.transfer_infos[room]["agent"],
+            dst_kv_indices=np.array([100, 101], dtype=np.int32),
+        )
         mgr.transfer_infos[room] = {"agent": req}
         peer = SimpleNamespace(**vars(mgr.decode_kv_args_table["agent"]))
         peer.decode_tp_size = 2
@@ -1651,8 +1654,9 @@ class TestNixlLegacyControlMessages(CustomTestCase):
             return msg
 
         handled = []
+        mgr = object.__new__(NixlKVManager)
         with self.assertRaises(_StopServing):
-            NixlKVManager._serve_control_messages(
+            mgr._serve_control_messages(
                 recv,
                 lambda msg: nixl_legacy.parse_to_prefill(msg, accept_staging=True),
                 handled.append,

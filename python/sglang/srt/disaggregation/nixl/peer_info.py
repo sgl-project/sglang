@@ -5,14 +5,13 @@ produce and consume these; handlers never see frames."""
 from __future__ import annotations
 
 import dataclasses
-from typing import TYPE_CHECKING, List, Optional
+from typing import List, Optional
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 
-if TYPE_CHECKING:
-    from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
+from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
 KV_MEM_KINDS = {"VRAM", "DRAM"}
 
@@ -40,8 +39,7 @@ class KVXferPreparedSegment(msgspec.Struct, frozen=True):
     dst_num_slots: int
 
 
-@dataclasses.dataclass
-class TransferInfo:
+class TransferInfo(msgspec.Struct):
     """Where a decode rank wants one request's KV written, from its TRANSFER."""
 
     room: int

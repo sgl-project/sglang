@@ -3562,23 +3562,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self.register_deferred_ack_target(room_to_be_aborted, ack_target)
         self._maybe_ack_drained_abort(room_to_be_aborted)
 
-    @staticmethod
-    def _serve_control_messages(recv, parse, handle) -> None:
-        """Parse and handle each control message, dropping the ones that do not
-        parse."""
-        while True:
-            msg = recv()
-            if msg is None:
-                continue
-            try:
-                parsed = parse(msg)
-            except ValueError as e:
-                # WireError for an unknown tag, or a frame that does not parse.
-                logger.error("Dropping a PD control message: %s", e)
-                continue
-            if parsed is not None:
-                handle(parsed)
-
     def _parse_prefill_inbound(
         self, msg: List[bytes]
     ) -> Optional[nixl_legacy.PrefillInbound]:
