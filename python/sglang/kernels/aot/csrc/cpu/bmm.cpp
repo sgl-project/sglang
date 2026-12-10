@@ -202,3 +202,129 @@ void bmm_cpu(
         scale_val);
   }
 }
+
+// Batched blockwise FP8 GEMM for grouped projections:
+//   mat1   : [M, G, K] bfloat16/float16 (contiguous)
+//   mat2   : [G, N, K] float8_e4m3fn (if is_vnni, each [N, K] group is VNNI-packed)
+//   scales2: [G, N / block_N, K / block_K] float32 (contiguous)
+//   out    : [M, G, N] out_dtype (contiguous)
+at::Tensor fp8_scaled_bmm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    std::vector<int64_t> block_size,
+    at::ScalarType out_dtype,
+    bool is_vnni) {
+  CHECK_INPUT(mat1);
+  CHECK_INPUT(mat2);
+  CHECK_INPUT(scales2);
+  CHECK_DIM(3, mat1);
+  CHECK_DIM(3, mat2);
+  CHECK_DIM(3, scales2);
+
+  const int64_t M = mat1.size(0);
+  const int64_t G = mat1.size(1);
+  const int64_t K = mat1.size(2);
+  const int64_t N = mat2.size(1);
+
+  CHECK_EQ(mat2.size(0), G);
+  CHECK_EQ(mat2.size(2), K);
+  CHECK_EQ(block_size.size(), 2);
+  const int64_t block_size_N = block_size[0];
+  const int64_t block_size_K = block_size[1];
+
+  constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
+  TORCH_CHECK(block_size_N % BLOCK_N == 0, "fp8_scaled_bmm_cpu: expect block_size_N to be a multiple of BLOCK_N.");
+  TORCH_CHECK(
+      block_size_K > 0 && block_size_K % 32 == 0,
+      "fp8_scaled_bmm_cpu: expect block_size_K to be a positive multiple of 32.");
+  TORCH_CHECK(N % BLOCK_N == 0, "fp8_scaled_bmm_cpu: expect N to be a multiple of BLOCK_N.");
+
+  const int64_t scale_size_N = div_up(N, block_size_N);
+  const int64_t scale_size_K = div_up(K, block_size_K);
+  CHECK_EQ(scales2.size(0), G);
+  CHECK_EQ(scales2.size(1), scale_size_N);
+  CHECK_EQ(scales2.size(2), scale_size_K);
+
+  const auto st = mat1.scalar_type();
+  TORCH_CHECK(st == at::kBFloat16 || st == at::kHalf, "fp8_scaled_bmm_cpu: expect mat1 to be bfloat16 or half.");
+  TORCH_CHECK(st == out_dtype, "fp8_scaled_bmm_cpu: expect mat1 dtype == out_dtype.");
+  TORCH_CHECK(mat2.scalar_type() == at::kFloat8_e4m3fn, "fp8_scaled_bmm_cpu: expect mat2 to be fp8_e4m3.");
+  TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_scaled_bmm_cpu: expect scales2 to be float32.");
+
+  at::Tensor packed_w = mat2;
+  if (!is_vnni) {
+    at::Tensor flat_w = mat2.reshape({G * N, K});
+    packed_w = convert_weight_packed(flat_w).view({G, N, K});
+  }
+  auto out = at::empty({M, G, N}, mat1.options().dtype(out_dtype));
+  if (M == 0 || G == 0 || N == 0) {
+    return out;
+  }
+
+  const bool use_brgemm = can_use_brgemm<at::Float8_e4m3fn>(M);
+  at::Tensor buffer;
+  if (use_brgemm) {
+    const int num_threads = at::get_num_threads();
+    const int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
+    buffer = at::empty({num_threads, size_per_thread}, mat1.options());
+  }
+  const int64_t buffer_size_per_thread = buffer.defined() ? buffer.size(-1) : 0;
+
+  const int64_t MB = div_up(M, BLOCK_M);
+  const int64_t NB = div_up(N, BLOCK_N);
+  const int64_t total_NB = G * NB;
+  const int64_t blocks_n_per_group = block_size_N / BLOCK_N;
+  const int64_t lda = G * K;
+  const int64_t ldc = G * N;
+
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_bmm_kernel_impl", [&] {
+    scalar_t* __restrict__ out_ptr = out.data_ptr<scalar_t>();
+    const scalar_t* __restrict__ mat1_ptr = mat1.data_ptr<scalar_t>();
+    const at::Float8_e4m3fn* __restrict__ w_ptr = packed_w.data_ptr<at::Float8_e4m3fn>();
+    const float* __restrict__ s_ptr = scales2.data_ptr<float>();
+    scalar_t* __restrict__ buf_ptr = buffer.defined() ? buffer.data_ptr<scalar_t>() : nullptr;
+
+    parallel_2d(MB, total_NB, [&](int64_t mb0, int64_t mb1, int64_t gnb0, int64_t gnb1) {
+      int tid = get_thread_num();
+      scalar_t* __restrict__ Btmp = buf_ptr ? buf_ptr + tid * buffer_size_per_thread : nullptr;
+      float* __restrict__ Ctmp = Btmp ? (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K)) : nullptr;
+
+      loop_2d<at::Float8_e4m3fn>(mb0, mb1, gnb0, gnb1, BLOCK_N * K, [&](int64_t mb, int64_t gnb, int64_t nb_offset) {
+        const int64_t g = gnb / NB;
+        const int64_t nb = gnb - g * NB;
+        const int64_t mb_start = mb * BLOCK_M;
+        const int64_t mb_size = std::min(M - mb_start, BLOCK_M);
+        const int64_t nb_start = nb * BLOCK_N;
+        const int64_t nb_size = std::min(N - nb_start, BLOCK_N);
+        const float* scale_ptr = s_ptr + (g * scale_size_N + nb / blocks_n_per_group) * scale_size_K;
+        const bool do_unpack = (mb == mb0);
+
+        tinygemm_kernel<scalar_t>(
+            /*   A            */ mat1_ptr + mb_start * lda + g * K,
+            /*   B            */ w_ptr + (g * N + nb_start) * K,
+            /*   C            */ out_ptr + mb_start * ldc + g * N + nb_start,
+            /*   Btmp         */ Btmp ? Btmp + nb_offset * BLOCK_N * K : nullptr,
+            /*   Ctmp         */ Ctmp,
+            /*   Bbias        */ nullptr,
+            /*   scale        */ scale_ptr,
+            /*   M            */ mb_size,
+            /*   N            */ nb_size,
+            /*   K            */ K,
+            /*   lda          */ lda,
+            /*   ldb          */ nb_size,
+            /*   ldc          */ ldc,
+            /*   brg          */ use_brgemm,
+            /*   block_size_K */ block_size_K,
+            /*   do_unpack    */ do_unpack);
+      });
+
+      if (use_brgemm) {
+        at::native::cpublas::brgemm_release();
+      }
+    });
+  });
+
+  return out;
+}
