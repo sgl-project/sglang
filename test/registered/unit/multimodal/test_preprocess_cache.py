@@ -22,7 +22,7 @@ from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-small")
 
 
@@ -396,6 +396,28 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
             self.assertEqual(cache.stats()["singleflight_joins"], 0)
 
         asyncio.run(run())
+
+    def test_reclaims_past_a_flush_or_without_joining_are_private(self):
+        cache = MultimodalPreprocessCache[str, bytes](max_size_bytes=1024)
+        (owner,) = cache.lookup_or_claim_many(["key"])
+        (waiter,) = cache.lookup_or_claim_many(["key"], join=False)
+        self.assertTrue(waiter.should_compute)
+        self.assertIsNot(waiter.future, owner.future)
+        cache.complete_miss(waiter, b"private")
+        self.assertEqual(cache.get("key"), b"private")
+
+        old_generation = owner.generation
+        cache.clear()
+        (reclaim,) = cache.lookup_or_claim_many(
+            ["key"], abandoned_generation=old_generation
+        )
+        self.assertTrue(reclaim.should_compute)
+        self.assertEqual(reclaim.generation, old_generation)
+        cache.complete_miss(reclaim, b"pre-flush")
+        self.assertNotIn("key", cache)
+        (fresh,) = cache.lookup_or_claim_many(["key"])
+        self.assertTrue(fresh.should_compute)
+        self.assertNotEqual(fresh.generation, old_generation)
 
     def test_clear_starts_a_new_singleflight_generation(self):
         async def run():
