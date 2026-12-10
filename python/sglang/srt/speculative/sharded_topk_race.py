@@ -1,0 +1,337 @@
+"""Top-k (<= 20) / top-p / temperature race sampler on vocabulary shards (GB300 TEP verify; e.g. the model
+defaults T 1.0 / top_k 20 / top_p 0.95). Three pieces:
+  shard_top20: exact per-row top-20 of a [rows, S] shard (grid rows x chunks; a chunk keeps its elements >= the
+               20th largest lane maximum, sorts them, and the last chunk of a row merges the chunk lists).
+  gather_keys: the rows' 32-slot key lists of every rank in one launch (epoch-tagged peer stores, TEP4).
+  final:       per row the global top-20, softmax(x / T) over the row's top_k, the top-p cut (the compact sampler's
+               rule: drop a token when the mass before it exceeds top_p), Gumbel-max (log1p noise) over the
+               survivors, then the linear chain accept of every request; one program, seed = device counter.
+A key is (order-preserving FP32 bits << 32) | (0xFFFFFFFF - token id): larger value first, smaller id on ties."""
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra import libdevice
+
+KP = 32  # key slots per row list (top-20 + floor padding)
+FLOOR = -(2**63)
+
+
+@triton.jit
+def _key(x, gid):
+    x = x + 0.0
+    bits = x.to(tl.int32, bitcast=True)
+    hi = tl.where(bits < 0, bits ^ 0x7FFFFFFF, bits).to(tl.int64)
+    return (hi << 32) | (4294967295 - gid.to(tl.int64))
+
+
+@triton.jit
+def _key_val(k):
+    hb = (k >> 32).to(tl.int32)
+    return tl.where(hb < 0, hb ^ 0x7FFFFFFF, hb).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _first(sorted_keys, N: tl.constexpr, M: tl.constexpr):
+    # the first M of a length-N tensor (N a multiple of M)
+    r = tl.reshape(sorted_keys, [N // M, M])
+    sel = tl.arange(0, N // M)[:, None] == 0
+    return tl.sum(tl.where(sel, r, 0), axis=0)
+
+
+@triton.jit
+def _shard_top20_kernel(
+    x_ptr, stride, S, start, scr_ptr, part_ptr, ticket_ptr, out_ptr, val_ptr, idx_ptr, span,
+    K: tl.constexpr, KP: tl.constexpr, BLOCK: tl.constexpr, CAP: tl.constexpr, CP: tl.constexpr,
+    FLOOR: tl.constexpr, VALIDX: tl.constexpr, NB: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(1)
+    nc = tl.num_programs(1)
+    lo = c * span
+    hi = tl.minimum(lo + span, S)
+    lanes = tl.arange(0, BLOCK)
+    rp = x_ptr + row * stride
+    lm = tl.full([BLOCK], float("-inf"), tl.float32)
+    for off in range(lo, hi, BLOCK):
+        cols = off + lanes
+        lm = tl.maximum(lm, tl.load(rp + cols, mask=cols < hi, other=float("-inf")).to(tl.float32))
+    # tau: the K-th largest of NB bucket maxima; >= K elements of the chunk are >= tau, and so is each of its top K
+    bm = tl.max(tl.reshape(lm, [BLOCK // NB, NB]), axis=0)
+    ls = tl.sort(bm, descending=True)
+    tau = tl.max(tl.where(tl.arange(0, NB) == K - 1, ls, float("-inf")), axis=0)
+    scr = scr_ptr + (row * nc + c) * CAP
+    cnt = 0
+    for off in range(lo, hi, BLOCK):
+        cols = off + lanes
+        x = tl.load(rp + cols, mask=cols < hi, other=float("-inf")).to(tl.float32)
+        m = (x >= tau) & (cols < hi)
+        pos = cnt + tl.cumsum(m.to(tl.int32), axis=0) - 1
+        tl.store(scr + pos, _key(x, start + cols), mask=m & (pos < CAP))
+        cnt += tl.sum(m.to(tl.int32), axis=0)
+    tl.debug_barrier()
+    ci = tl.arange(0, CAP)
+    if cnt <= CAP:
+        ks = tl.sort(tl.load(scr + ci, mask=ci < cnt, other=FLOOR), descending=True)
+        top = _first(ks, CAP, KP)
+    else:
+        # rare (many ties at tau): exact running top-KP over sorted blocks
+        top = tl.full([KP], FLOOR, tl.int64)
+        for off in range(lo, hi, BLOCK):
+            cols = off + lanes
+            x = tl.load(rp + cols, mask=cols < hi, other=float("-inf")).to(tl.float32)
+            kb = tl.where(cols < hi, _key(x, start + cols), FLOOR)
+            bt = _first(tl.sort(kb, descending=True), BLOCK, KP)
+            both = tl.reshape(tl.join(top, bt), [2 * KP])
+            top = _first(tl.sort(both, descending=True), 2 * KP, KP)
+    kk = tl.arange(0, KP)
+    top = tl.where(kk < K, top, FLOOR)
+    tl.store(part_ptr + (row * nc + c) * KP + kk, top)
+    tl.debug_barrier()
+    t = tl.atomic_add(ticket_ptr + row, 1, sem="acq_rel", scope="gpu")
+    if t == nc - 1:
+        tl.store(ticket_ptr + row, 0)
+        pi = tl.arange(0, CP)
+        pk = tl.load(part_ptr + row * nc * KP + pi, mask=pi < nc * KP, other=FLOOR, volatile=True)
+        rt = _first(tl.sort(pk, descending=True), CP, KP)
+        rt = tl.where(kk < K, rt, FLOOR)
+        tl.store(out_ptr + row * KP + kk, rt)
+        if VALIDX:
+            tl.store(val_ptr + row * K + kk, _key_val(rt), mask=kk < K)
+            tl.store(idx_ptr + row * K + kk, (4294967295 - (rt & 4294967295)).to(tl.int32), mask=kk < K)
+
+
+def shard_top20(x, start, state, validx=None, chunks=None, block=1024, cap=128, nb=128):
+    """x [rows, S] (fp32 or bf16) -> keys [rows, KP] int64 (top 20 sorted, then floor). validx=(val [rows,20] f32,
+    idx [rows,20] int32) also writes the per-rank candidate layout (ids start + column)."""
+    rows, S = x.shape
+    sms = state["sms"]
+    chunks = chunks or max(1, min(triton.cdiv(S, 2 * block), max(8, triton.cdiv(4 * sms, rows))))
+    span = triton.cdiv(triton.cdiv(S, chunks), block) * block
+    chunks = triton.cdiv(S, span)
+    need = rows * chunks
+    if state["scr"].numel() < need * cap:
+        state["scr"] = torch.empty(need * cap, dtype=torch.int64, device=x.device)
+        state["part"] = torch.empty(need * KP, dtype=torch.int64, device=x.device)
+        state["ticket"] = torch.zeros(max(rows, state["ticket"].numel()), dtype=torch.int32, device=x.device)
+    if state["ticket"].numel() < rows:
+        state["ticket"] = torch.zeros(rows, dtype=torch.int32, device=x.device)
+    out = torch.empty((rows, KP), dtype=torch.int64, device=x.device)
+    v, i = validx if validx is not None else (out, out)
+    _shard_top20_kernel[(rows, chunks)](
+        x, x.stride(0), S, start, state["scr"], state["part"], state["ticket"], out, v, i, span,
+        K=20, KP=KP, BLOCK=block, CAP=cap, CP=triton.next_power_of_2(chunks * KP), FLOOR=FLOOR,
+        VALIDX=validx is not None, NB=nb, num_warps=4,
+    )
+    return out
+
+
+def new_state(device, max_rows=0, max_chunks=64):
+    # sized up front: a buffer grown under a CUDA graph capture would be freed into the graph's pool
+    need = max_rows * max_chunks
+    return {
+        "sms": torch.cuda.get_device_properties(device).multi_processor_count,
+        "scr": torch.empty(need * 128, dtype=torch.int64, device=device),
+        "part": torch.empty(need * KP, dtype=torch.int64, device=device),
+        "ticket": torch.zeros(max(1024, max_rows), dtype=torch.int32, device=device),
+        "seed": torch.zeros(1, dtype=torch.int64, device=device),
+        "fticket": torch.zeros(1, dtype=torch.int32, device=device),
+    }
+
+
+@triton.jit
+def _gather_keys_kernel(keys_ptr, out_ptr, state_ptr, pv_ptr, rank, M,
+                        NRANKS: tl.constexpr, WORDS: tl.constexpr, BLOCK_M: tl.constexpr):
+    # race_kernels._ll_exchange_words, keeping every rank's word: out[m, s] = rank s's key m
+    pv = tl.load(pv_ptr + tl.arange(0, NRANKS))
+    epoch = tl.load(state_ptr, volatile=True)
+    slot = (epoch & 1).to(tl.int64) * (NRANKS * WORDS)
+    tag = epoch.to(tl.uint32, bitcast=True).to(tl.uint64) << 32
+    rows = tl.arange(0, BLOCK_M)
+    ok = rows < M
+    lo_mask = tl.full([BLOCK_M], 0xFFFFFFFF, tl.int64)
+    k = tl.load(keys_ptr + rows, mask=ok, other=0)
+    pk_lo = (tag | (k & lo_mask).to(tl.uint64, bitcast=True)).to(tl.int64, bitcast=True)
+    pk_hi = (tag | ((k >> 32) & lo_mask).to(tl.uint64, bitcast=True)).to(tl.int64, bitcast=True)
+    mine_off = slot + rank * WORDS + 2 * rows
+    ar = tl.arange(0, NRANKS)
+    for peer in tl.static_range(NRANKS):
+        dst = tl.sum(tl.where(ar == peer, pv, 0)).to(tl.uint64).to(tl.pointer_type(tl.int64))
+        tl.store(dst + mine_off, pk_lo, mask=ok)
+        tl.store(dst + mine_off + 1, pk_hi, mask=ok)
+    mine = tl.sum(tl.where(ar == rank, pv, 0)).to(tl.uint64).to(tl.pointer_type(tl.int64))
+    offs = slot + ar[:, None] * WORDS + 2 * rows[None, :]
+    mask = (ar[:, None] < NRANKS) & ok[None, :]
+    g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
+    g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
+    stale = ((g_lo >> 32).to(tl.int32) != epoch) | ((g_hi >> 32).to(tl.int32) != epoch)
+    waiting = tl.sum((stale & mask).to(tl.int32))
+    while waiting > 0:
+        g_lo = tl.load(mine + offs, mask=mask, other=0, volatile=True)
+        g_hi = tl.load(mine + offs + 1, mask=mask, other=0, volatile=True)
+        stale = ((g_lo >> 32).to(tl.int32) != epoch) | ((g_hi >> 32).to(tl.int32) != epoch)
+        waiting = tl.sum((stale & mask).to(tl.int32))
+    keys = ((g_hi & lo_mask[None, :]) << 32) | (g_lo & lo_mask[None, :])
+    # out [M // KP rows][NRANKS * KP]: row r, slot s * KP + k  <-  word m = r * KP + k of rank s
+    r = rows // 32
+    kk = rows % 32
+    tl.store(out_ptr + r[None, :] * (NRANKS * 32) + ar[:, None] * 32 + kk[None, :], keys, mask=mask)
+    nxt = epoch + 1
+    nxt = tl.where(nxt == 0, 2, nxt)
+    tl.store(state_ptr, nxt)
+
+
+class KeyGather:
+    """Peer buffers (2 slots x nranks x 2 * max_words int64) for gather_keys; max_words = 32 * max_rows."""
+
+    def __init__(self, rank, nranks, max_rows, group, device, barrier_group=None):
+        import torch.distributed as dist
+        import torch.distributed._symmetric_memory as symm_mem
+
+        self.nranks = nranks
+        self.words = 2 * KP * triton.next_power_of_2(max_rows)
+        with torch.inference_mode(False), torch.no_grad():
+            self.buf = symm_mem.empty((2 * nranks * self.words,), dtype=torch.int64, device=device)
+        self.hdl = symm_mem.rendezvous(self.buf, group=group)
+        self.rank = self.hdl.rank
+        self.buf.zero_()
+        torch.cuda.synchronize()
+        dist.barrier(group=barrier_group if barrier_group is not None else group)
+        self.peers = torch.tensor(list(self.hdl.buffer_ptrs), dtype=torch.int64, device=device)
+        self.state = torch.ones(1, dtype=torch.int32, device=device)
+
+    def __call__(self, keys):
+        rows = keys.shape[0]
+        out = torch.empty((rows, self.nranks * KP), dtype=torch.int64, device=keys.device)
+        _gather_keys_kernel[(1,)](keys, out, self.state, self.peers, self.rank, rows * KP,
+                                  NRANKS=self.nranks, WORDS=self.words, BLOCK_M=triton.next_power_of_2(rows * KP),
+                                  num_warps=8)
+        return out
+
+
+@triton.jit
+def _final_kernel(
+    keys_ptr, cval_ptr, cid_ptr, rows, temp_ptr, topk_ptr, topp_ptr, seed_ptr, target_ptr,
+    cand_ptr, predict_ptr, accept_ptr, num_ptr, alen_ptr, bs,
+    G: tl.constexpr, NK: tl.constexpr, K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr,
+    BR: tl.constexpr, BB: tl.constexpr, VALIDX: tl.constexpr, ACCEPT: tl.constexpr, FLOOR: tl.constexpr,
+    fticket_ptr,
+):
+    seed = tl.load(seed_ptr)
+    pos = tl.arange(0, NK)
+    if True:
+        r = tl.program_id(0) * BR + tl.arange(0, BR)
+        rm = r < rows
+        if VALIDX:
+            # per-rank candidates [G, rows, K] (value f32, global id int32)
+            s_ = pos // K
+            k_ = pos % K
+            ok = rm[:, None] & (pos[None, :] < G * K)
+            off = (s_[None, :] * rows + r[:, None]) * K + k_[None, :]
+            cv = tl.load(cval_ptr + off, mask=ok, other=float("-inf"))
+            cid = tl.load(cid_ptr + off, mask=ok, other=0)
+            kk = tl.where(ok, _key(cv, cid), FLOOR)
+        else:
+            kk = tl.load(keys_ptr + r[:, None] * NK + pos[None, :], mask=rm[:, None], other=FLOOR)
+        ks = tl.sort(kk, dim=1, descending=True)
+        v = _key_val(ks)
+        tid = 4294967295 - (ks & 4294967295)
+        t = tl.load(temp_ptr + r // W, mask=rm, other=1.0)
+        tk = tl.minimum(tl.load(topk_ptr + r // W, mask=rm, other=K), K)
+        tp = tl.load(topp_ptr + r // W, mask=rm, other=1.0)
+        valid = pos[None, :] < tk[:, None]
+        sx = tl.where(valid, v / tl.maximum(t, 1e-20)[:, None], float("-inf"))
+        mx = tl.max(sx, axis=1)
+        e = tl.where(valid, tl.exp(sx - mx[:, None]), 0.0)
+        p = e / tl.sum(e, axis=1)[:, None]
+        cdf = tl.cumsum(p, axis=1)
+        keep = valid & ((cdf - p) <= tp[:, None])
+        u = tl.rand(seed, (r[:, None] * NK + pos[None, :]).to(tl.int32))
+        gs = tl.where(keep, sx - tl.log(-libdevice.log1p(-tl.maximum(u, 1e-10))), float("-inf"))
+        gs = tl.where((t > 0.0)[:, None], gs, tl.where(pos[None, :] == 0, 0.0, float("-inf")))
+        gm = tl.max(gs, axis=1)
+        pick = tl.min(tl.where(gs == gm[:, None], pos[None, :], NK), axis=1)
+        tgt = tl.sum(tl.where(pos[None, :] == pick[:, None], tid, 0), axis=1)
+        tl.store(target_ptr + r, tgt, mask=rm)
+    tl.debug_barrier()
+    ft = tl.atomic_add(fticket_ptr, 1, sem="acq_rel", scope="gpu")
+    if ft == tl.num_programs(0) - 1:
+        tl.store(fticket_ptr, 0)
+        tl.store(seed_ptr, seed + 1)
+    if ACCEPT and ft == tl.num_programs(0) - 1:
+        cols = tl.arange(0, WB)
+        for b0 in range(0, bs, BB):
+            b = b0 + tl.arange(0, BB)
+            bm = b < bs
+            base = b.to(tl.int64) * W
+            tg = tl.load(target_ptr + base[:, None] + cols[None, :], mask=bm[:, None] & (cols[None, :] < W), other=0, volatile=True)
+            dr = tl.load(cand_ptr + base[:, None] + cols[None, :] + 1, mask=bm[:, None] & (cols[None, :] < W - 1), other=0)
+            hit = (cols[None, :] < W - 1) & (dr.to(tl.int64) == tg)
+            num = tl.min(tl.where(hit, W - 1, cols[None, :]), axis=1).to(tl.int64)
+            acc = tl.where(cols[None, :] <= num[:, None], base[:, None] + cols[None, :], -1)
+            pred = tl.where(cols[None, :] <= num[:, None], tg, 0)
+            om = bm[:, None] & (cols[None, :] < W)
+            tl.store(accept_ptr + base[:, None] + cols[None, :], acc.to(tl.int32), mask=om)
+            tl.store(predict_ptr + base[:, None] + cols[None, :], pred.to(tl.int32), mask=om)
+            tl.store(num_ptr + b, num.to(tl.int32), mask=bm)
+            tl.store(alen_ptr + b, (num + 1).to(tl.int32), mask=bm)
+
+
+def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4, cand=None, outs=None, W=4):
+    """Per row: the global top-20 of keys [rows, G*KP] (or per-rank candidates cval/cid [G, rows, 20]), the
+    top-k/top-p/T sample; with cand [bs, W] and outs (predict, accept_index, num, accept_lens) the linear
+    chain accept. temps/topks/topps are per request ([rows // W])."""
+    dev = temps.device
+    target = torch.empty(rows, dtype=torch.int64, device=dev)
+    validx = keys is None
+    nk = triton.next_power_of_2(G * (20 if validx else KP))
+    acc = cand is not None
+    bs = rows // W
+    z = target
+    p, a, n, al = outs if acc else (z, z, z, z)
+    br = 8 if nk >= 128 else 16
+    if "fticket" not in state:
+        state["fticket"] = torch.zeros(1, dtype=torch.int32, device=dev)
+    _final_kernel[(triton.cdiv(rows, br),)](
+        z if validx else keys, cval if validx else z, cid if validx else z, rows, temps, topks, topps,
+        state["seed"], target, cand if acc else z, p, a, n, al, bs,
+        G=G, NK=nk, K=20, W=W, WB=triton.next_power_of_2(W), BR=br, BB=16,
+        VALIDX=validx, ACCEPT=acc, FLOOR=FLOOR, fticket_ptr=state["fticket"], num_warps=4,
+    )
+    return target
+
+
+# ---- server glue ----
+MAX_ROWS = 64
+_gather = None  # KeyGather; False when unavailable
+_state = None
+
+
+def race_target_tokens(logits, shard, sampling_info, width, tp_group):
+    """[rows] target tokens sampled with every request's T / top_k (<= 20) / top_p from the vocabulary
+    shards, the same on every rank (exchanged top-20 keys, one shared device seed); None when the
+    exchange is unavailable (first call under a graph capture, no symmetric memory)."""
+    global _gather, _state
+    rows, world = logits.shape[0], tp_group.world_size
+    if not 0 < rows <= MAX_ROWS or world & (world - 1):
+        return None
+    capturing = torch.cuda.is_current_stream_capturing()
+    if _gather is None:
+        if capturing:  # the gathered path would be baked into this graph
+            from sglang.srt.utils.common import print_warning_once
+
+            print_warning_once(f"Sharded top-k race sampling: first call under a graph capture (rows {rows}); gathered path captured")
+            return None
+        try:
+            _gather = KeyGather(tp_group.rank_in_group, tp_group.world_size, MAX_ROWS,
+                                tp_group.device_group, logits.device, barrier_group=tp_group.cpu_group)
+            _state = new_state(logits.device, MAX_ROWS)
+        except Exception as e:  # no symmetric memory: the gathered path
+            from sglang.srt.utils.common import print_info_once
+
+            print_info_once(f"Sharded top-k race sampling: key exchange unavailable ({e}); not used")
+            _gather = False
+    if _gather is False:
+        return None
+    keys = shard_top20(logits[:, : shard.valid], shard.start, _state)
+    return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
+                 _state, keys=_gather(keys), G=tp_group.world_size, W=width)
