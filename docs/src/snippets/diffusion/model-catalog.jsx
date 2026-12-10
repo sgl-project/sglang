@@ -119,6 +119,9 @@ export const DiffusionModelCatalog = ({ category }) => {
     {
       name: "Ideogram 4",
       modelIds: [
+        "ideogram-ai/Ideogram-4.6-dev",
+        "ideogram-ai/Ideogram-4.6-dev-fp8",
+        "ideogram-ai/Ideogram-4.6-dev-nf4",
         "ideogram-ai/ideogram-4-fp8",
         "ideogram-ai/ideogram-4-nf4",
         "Comfy-Org/Ideogram-4",
