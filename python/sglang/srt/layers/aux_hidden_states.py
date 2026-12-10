@@ -44,7 +44,7 @@ class AuxHiddenStateList(list):
 
     @classmethod
     def for_batch(cls, forward_batch: ForwardBatch) -> AuxHiddenStateList:
-        return cls(row_selector=forward_batch.aux_capture_indices)
+        return cls(row_selector=getattr(forward_batch, "aux_capture_indices", None))
 
     def append_selected(self, hidden: torch.Tensor, *, owned: bool = False) -> None:
         """Append a tensor whose token rows are already filtered."""
@@ -93,7 +93,7 @@ class AuxHiddenStatePacker:
         return cls(
             num_captures,
             out=forward_batch.aux_hidden_states_buffer,
-            row_selector=forward_batch.aux_capture_indices,
+            row_selector=getattr(forward_batch, "aux_capture_indices", None),
         )
 
     def slot(self, like: torch.Tensor) -> torch.Tensor:

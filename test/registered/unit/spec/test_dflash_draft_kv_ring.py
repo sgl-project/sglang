@@ -515,8 +515,8 @@ class TestDraftKVRingTailCaptureAndProjection(CustomTestCase):
                 full_len = 2 * span + 500
                 chunks = [
                     (0, span),
-                    (span, span + 200),
-                    (span + 200, full_len),
+                    (span, span + 700),
+                    (span + 700, full_len),
                 ]
                 slot = 2
                 req = self._req(slot, full_len)
@@ -567,9 +567,7 @@ class TestDraftKVRingTailCaptureAndProjection(CustomTestCase):
                 # Sink rows are ignored; every readable ring slot must match.
                 tail_keys = torch.arange(full_len - span, full_len, dtype=torch.int64)
                 read_locs = full_ring.locs(torch.full_like(tail_keys, slot), tail_keys)
-                self.assertTrue(
-                    torch.equal(full_pool[read_locs], tail_pool[read_locs])
-                )
+                self.assertTrue(torch.equal(full_pool[read_locs], tail_pool[read_locs]))
                 self.assertTrue(torch.equal(tail_pool[read_locs], tail_keys))
 
     def test_mixed_batch_plan_and_decoding_reqs(self):
@@ -690,16 +688,6 @@ class TestDraftKVRingTailCaptureAndProjection(CustomTestCase):
         )
         self.assertTrue(torch.equal(aux_last, full_aux[-1:]))
 
-        # NULL capture on step 1 skips expected_aux_hidden_states check.
-        null_meta = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            capture_hidden_mode=CaptureHiddenMode.NULL,
-        )
-        lp._check_aux_hidden_states(None, hidden, null_meta)
-        self.assertFalse(lp._aux_hidden_states_checked)
-        lp._check_aux_hidden_states(partial_aux, hidden, full_meta)
-        self.assertTrue(lp._aux_hidden_states_checked)
-
     def _make_worker(self, *, hosts_draft: bool, ring: DFlashDraftKVRing, pool):
         worker = DFlashWorkerV2.__new__(DFlashWorkerV2)
         worker._hosts_draft = hosts_draft
@@ -766,8 +754,8 @@ class TestDraftKVRingTailCaptureAndProjection(CustomTestCase):
                 worker._target_worker = SimpleNamespace(
                     forward_batch_generation=fake_target
                 )
-                worker._append_target_hidden_to_draft_kv_by_loc = (
-                    lambda **kw: append_calls.append(kw)
+                worker._append_target_hidden_to_draft_kv_by_loc = lambda **kw: (
+                    append_calls.append(kw)
                 )
                 worker.forward_batch_generation(inter_batch)
                 self.assertEqual(
@@ -825,8 +813,8 @@ class TestDraftKVRingTailCaptureAndProjection(CustomTestCase):
                 worker._target_worker = SimpleNamespace(
                     forward_batch_generation=fake_target
                 )
-                worker._append_target_hidden_to_draft_kv_by_loc = (
-                    lambda **kw: append_calls.append(kw)
+                worker._append_target_hidden_to_draft_kv_by_loc = lambda **kw: (
+                    append_calls.append(kw)
                 )
                 worker.forward_batch_generation(final_batch)
                 self.assertEqual(

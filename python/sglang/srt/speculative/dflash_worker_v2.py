@@ -30,9 +30,9 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
 )
+from sglang.srt.layers.aux_hidden_states import AuxCaptureSelector, select_aux_rows
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
-from sglang.srt.layers.aux_hidden_states import AuxCaptureSelector, select_aux_rows
 from sglang.srt.layers.logits_processor import (
     LogitsProcessor,
     LogitsProcessorOutput,

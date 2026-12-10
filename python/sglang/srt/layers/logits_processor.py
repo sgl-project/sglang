@@ -1236,7 +1236,6 @@ class LogitsProcessor(nn.Module):
         """
         if (
             self._aux_hidden_states_checked
-            or not logits_metadata.capture_hidden_mode.need_capture()
             or logits_metadata.forward_mode.is_idle()
             or hidden_states.shape[0] == 0
         ):

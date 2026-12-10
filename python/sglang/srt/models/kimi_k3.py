@@ -3842,9 +3842,9 @@ class KimiK3LinearModel(nn.Module):
                 ),
             )
 
-        capture_dspark = (
-            self.dspark_layers_to_capture is not None
-            and forward_batch.capture_hidden_mode.need_capture()
+        capture_dspark = self.dspark_layers_to_capture is not None and (
+            forward_batch.capture_hidden_mode.need_capture()
+            or get_exec().features.aux_hidden_state_capture is not None
         )
         packs_aux = capture_dspark and self.packs_aux_hidden_states
         aux_hidden_states: AuxHiddenStateAccumulator = (
