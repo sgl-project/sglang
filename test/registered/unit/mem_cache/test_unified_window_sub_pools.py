@@ -22,6 +22,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
     MLAGeometry,
     WindowLayers,
+    WindowLifetime,
     kv_layer_decls,
     target_lifetimes,
     window_sub_pool_name,
@@ -128,7 +129,7 @@ class TestDraftWindowFusesByLifetime(CustomTestCase):
                 ).placement
                 self.assertEqual(placement.hosts(), (host,))
                 self.assertEqual(host in placement.new_bands, new_band)
-                self.assertEqual(placement.host_kind(host).name, "window")
+                self.assertIsInstance(placement.parts[host].lifetime, WindowLifetime)
                 plan = plan_kv_storage(decls, page_size=4, fused_draft=placement)
                 carriers = [
                     s.name for s in plan.sub_pools if s.spec.draft_region is not None

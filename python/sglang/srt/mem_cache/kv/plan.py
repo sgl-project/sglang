@@ -8,7 +8,7 @@ sub-pools form one chain ordered by lifetime rank: the first grows up from the
 buffer's low end, the last grows down from its high end, any between float.
 """
 
-from typing import Dict, List, Optional, Sequence, Tuple, Type
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple, Type
 
 import msgspec
 
@@ -263,11 +263,16 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
         ]
         return tuple([primary] * (primary is not None) + rest)
 
+    def draft_only_names(self) -> FrozenSet[str]:
+        """The sub-pools only a fused draft's parts are stored in: every target
+        sub-pool holds a target layer."""
+        return frozenset(s.name for s in self.sub_pools if not s.layer_ids)
+
     def primary_window(self) -> Optional[PlannedSubPool]:
         """The longest window the target's layers declare, or the longest
         window when the target declares none: the window a single-window reader
         sizes and retains by."""
-        drafts = set() if self.fused_draft is None else set(self.fused_draft.new_bands)
+        drafts = self.draft_only_names()
         windows = [s for s in self.sub_pools if isinstance(s.lifetime, WindowLifetime)]
         candidates = [s for s in windows if s.name not in drafts] or windows
         if not candidates:

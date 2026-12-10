@@ -826,10 +826,11 @@ class KVStorage:
         return self._plan.storage_format_tag()
 
     def draft_hosting_sub_pools(self) -> Tuple[str, ...]:
-        """The sub-pools whose entries also hold a fused draft's rows."""
-        return tuple(
-            s.name for s in self._plan.sub_pools if s.spec.draft_region is not None
-        )
+        """The sub-pools whose entries also hold a fused draft's parts, draft-only
+        bands included."""
+        placement = self._plan.fused_draft
+        parts = {} if placement is None else placement.parts
+        return tuple(s.name for s in self._plan.sub_pools if s.name in parts)
 
     def holds_view(self, pool) -> bool:
         """Whether ``pool`` views this storage's own memory."""
