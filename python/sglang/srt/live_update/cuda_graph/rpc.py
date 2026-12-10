@@ -10,7 +10,7 @@ is one commit on an idle engine, and switching a Python call site stands in for 
         call_site="sglang.srt.layers.activation:silu_and_mul",
         shapes=[[8, 6144], [256, 6144]], pdl_safe=True, out="/tmp/swap.json")
 
-Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, release. The KV cache is flushed after every op that changes what
+Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, release, call. The KV cache is flushed after every op that changes what
 the graphs compute, as the Model Forward level does.
 """
 
@@ -27,7 +27,7 @@ import msgspec
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver, registry
-from sglang.srt.live_update.cuda_graph.probe import probe, swap_from_probes
+from sglang.srt.live_update.cuda_graph.probe import canary, probe, swap_from_probes
 from sglang.srt.live_update.cuda_graph.rank import GraphStep
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
@@ -62,6 +62,19 @@ def _calls(symbol: str, p: dict) -> list[Callable[[], object]]:
     return calls
 
 
+def _paired_calls(old: str, new: str, p: dict, shapes) -> tuple[list, list]:
+    """Calls of two (input, out) ops on the same inputs, each returning its own output."""
+    old_fn, new_fn = (getattr(*_resolve(s)) for s in (old, new))
+    dtype = getattr(torch, p.get("dtype", "bfloat16"))
+    olds, news = [], []
+    for rows, cols in shapes:
+        x = torch.randn(rows, cols, device="cuda", dtype=dtype)
+        a, b = (torch.empty(rows, cols // 2, device="cuda", dtype=dtype) for _ in "ab")
+        olds.append(lambda x=x, a=a: (old_fn(x, a), a)[1])
+        news.append(lambda x=x, b=b: (new_fn(x, b), b)[1])
+    return olds, news
+
+
 def _kernel_plan(p: dict) -> Plan:
     """The live-update plan of an edit that changes only a kernel source."""
     return Plan(
@@ -87,13 +100,25 @@ def _commit(step: GraphStep, gp, site: Optional[tuple[str, str]] = None) -> dict
 
 
 def _swap(step: GraphStep, p: dict) -> dict:
+    """Swap ``old`` for ``new``. Unless ``canary`` is false, the launchers are also compared at ``canary_rows``
+    and every one of those shapes runs the canary (probe.canary); a mismatch makes the plan RECAPTURE."""
     launch = LaunchOverride(block=tuple(p["block"])) if p.get("block") else None
+    cols = p.get("shapes", [[8, 6144]])[0][1]
+    extra = [[r, cols] for r in p.get("canary_rows", [1, 7, 64, 333, 512])]
+    if not p.get("canary", True):
+        extra = []
+    q = dict(p, shapes=p.get("shapes", [[8, 6144]]) + extra)
     swap = swap_from_probes(
-        _calls(p["old"], p),
-        _calls(p["new"], p),
+        _calls(p["old"], q),
+        _calls(p["new"], q),
         launch=launch,
         pdl_safe=p.get("pdl_safe", False),
     )
+    if extra:
+        olds, news = _paired_calls(p["old"], p["new"], p, q["shapes"])
+        labels = [f"{r}x{c}" for r, c in q["shapes"]]
+        mismatches = canary(olds, news, launch=launch, labels=labels)
+        swap = msgspec.structs.replace(swap, mismatches=mismatches)
     gp = step.decide(
         plan=_kernel_plan(p), swaps=[swap], compact=p.get("compact", False)
     )
@@ -201,6 +226,11 @@ def _release(step: GraphStep, p: dict) -> dict:
     return dict(released=True, result=result)
 
 
+def _call(step: GraphStep, p: dict) -> dict:
+    """Call ``fn`` (``module:attr``) with no arguments on every rank, e.g. a test op's counters or its release."""
+    return dict(value=getattr(*_resolve(p["fn"]))())
+
+
 _OPS = dict(
     inventory=_inventory,
     plan=_plan,
@@ -212,8 +242,9 @@ _OPS = dict(
     retire=_retire,
     references=_references,
     release=_release,
+    call=_call,
 )
-_READ_ONLY = ("inventory", "plan", "retire", "references", "release")
+_READ_ONLY = ("inventory", "plan", "retire", "references", "release", "call")
 
 
 def handle(

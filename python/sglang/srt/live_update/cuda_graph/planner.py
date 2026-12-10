@@ -72,6 +72,15 @@ def plan_graph_update(
             if n == 0:
                 votes.append((GraphAction.KEEP, f"no graph launches {swap.old.name}"))
                 continue
+            if swap.mismatches:
+                votes.append(
+                    (
+                        GraphAction.RECAPTURE,
+                        f"{swap.new.name}: repointed nodes compute differently from its own launch at "
+                        + ", ".join(swap.mismatches),
+                    )
+                )
+                continue
             if swap.launch is None and not swap.launcher_unchanged:
                 votes.append(
                     (

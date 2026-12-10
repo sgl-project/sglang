@@ -168,7 +168,9 @@ class GraphStep:
         for func, n in self.references().items():
             if driver.func_module(func) in modules:
                 held[driver.func_name(func)] += n
-        return tuple(f"{n} graph nodes can still launch {name}" for name, n in held.items())
+        return tuple(
+            f"{n} graph nodes can still launch {name}" for name, n in held.items()
+        )
 
     def release(self, kernels: Sequence[KernelRef], unload: Callable[[], T]) -> T:
         """Run ``unload`` for the modules of ``kernels`` once no captured graph can launch them."""

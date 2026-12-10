@@ -12,6 +12,7 @@ import uuid
 
 os.environ.setdefault("SGLANG_LIVE_UPDATE_CUDA_GRAPH", "1")
 
+import msgspec  # noqa: E402
 import torch  # noqa: E402
 
 from sglang.kernels.jit.utils import (  # noqa: E402
@@ -21,7 +22,10 @@ from sglang.kernels.jit.utils import (  # noqa: E402
 )
 from sglang.kernels.jit.utils.compile.loader import unload_jit  # noqa: E402
 from sglang.kernels.ops.activation.activation import silu_and_mul  # noqa: E402
-from sglang.srt.live_update.cuda_graph.probe import swap_from_probes  # noqa: E402
+from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
+    canary,
+    swap_from_probes,
+)
 from sglang.srt.live_update.cuda_graph.rank import GraphStep  # noqa: E402
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
@@ -51,11 +55,21 @@ class _Build:
             self.tag,
             *args,
             cuda_files=[CUH],
-            cuda_wrappers=[("run", f"sglang::lu_release_test::Run<{args}>::run")],
+            cuda_wrappers=[
+                ("run", f"sglang::lu_release_test::Run<{args}>::run"),
+                (
+                    "run_input_width",
+                    f"sglang::lu_release_test::Run<{args}>::run_input_width",
+                ),
+            ],
         )
 
     def __call__(self, x, out):
         self.module.run(x, out)
+
+    def input_width(self, x, out):
+        """Same ABI and launch, but hidden_dim carries the input width: wrong when repointed into old nodes."""
+        self.module.run_input_width(x, out)
 
     def mapped(self) -> bool:
         with open("/proc/self/maps") as f:
@@ -76,6 +90,16 @@ def _calls(fn, shapes=((8, 2 * H), (256, 2 * H))):
         o = torch.empty(rows, cols // 2, device="cuda", dtype=torch.bfloat16)
         out.append(lambda x=x, o=o: fn(x, o))
     return out
+
+
+def _paired(old, new, rows=(1, 7, 8, 64, 256, 333)):
+    olds, news = [], []
+    for r in rows:
+        x = torch.randn(r, 2 * H, device="cuda", dtype=torch.bfloat16)
+        a, b = (torch.empty(r, H, device="cuda", dtype=torch.bfloat16) for _ in "ab")
+        olds.append(lambda x=x, a=a: (old(x, a), a)[1])
+        news.append(lambda x=x, b=b: (new(x, b), b)[1])
+    return olds, news
 
 
 class TestCudaGraphRelease(unittest.TestCase):
@@ -131,7 +155,9 @@ class TestCudaGraphRelease(unittest.TestCase):
         self._commit(swap, GraphAction.PATCH)
         self.assertTrue(torch.equal(self._run(), self.base))
         refs = self.step.references()
-        self.assertEqual((refs[swap.new.func], refs[swap.old.func]), (1, 1))  # live node, pending undo
+        self.assertEqual(
+            (refs[swap.new.func], refs[swap.old.func]), (1, 1)
+        )  # live node, pending undo
         with self.assertRaises(GraphUpdateRefused):
             self.step.release([swap.new], self.build.unload)
         self.assertTrue(self.build.mapped())
@@ -174,6 +200,20 @@ class TestCudaGraphRelease(unittest.TestCase):
         self.assertEqual(self.step.references()[swap.new.func], 1)
         with self.assertRaises(GraphUpdateRefused):
             self.step.release([swap.new], self.build.unload)
+        self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_canary_catches_a_kernel_that_reads_its_arguments_differently(self):
+        self.assertEqual(canary(*_paired(silu_and_mul, self.build)), ())
+        olds, news = _paired(silu_and_mul, self.build.input_width)
+        mismatches = canary(olds, news)
+        self.assertEqual(len(mismatches), len(olds))
+        swap = swap_from_probes(
+            _calls(silu_and_mul), _calls(self.build.input_width), pdl_safe=True
+        )
+        self.assertTrue(swap.launcher_unchanged)  # only the canary can tell
+        swap = msgspec.structs.replace(swap, mismatches=mismatches)
+        gp = self.step.decide(plan=PLAN, swaps=[swap])
+        self.assertIs(gp.action, GraphAction.RECAPTURE, gp.reasons)
         self.assertTrue(torch.equal(self._run(), self.base))
 
     def test_a_new_build_after_release_patches_correctly(self):

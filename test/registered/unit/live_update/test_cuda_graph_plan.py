@@ -100,6 +100,15 @@ class TestCudaGraphPlan(CustomTestCase):
         gp = plan_graph_update(plan=_kernel_plan(), inventory=INVENTORY, swaps=[swap])
         self.assertIs(gp.action, GraphAction.PATCH)
 
+    def test_failed_canary_recaptures(self):
+        gp = plan_graph_update(
+            plan=_kernel_plan(),
+            inventory=INVENTORY,
+            swaps=[_swap(mismatches=("1x6144", "333x6144"))],
+        )
+        self.assertIs(gp.action, GraphAction.RECAPTURE)
+        self.assertIn("333x6144", gp.reasons[0])
+
     def test_pdl_unsafe_kernel_serializes_its_inputs(self):
         gp = plan_graph_update(
             plan=_kernel_plan(), inventory=INVENTORY, swaps=[_swap(pdl_safe=False)]
