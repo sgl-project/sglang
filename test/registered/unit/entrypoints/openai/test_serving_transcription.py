@@ -20,7 +20,7 @@ import json
 import os
 import unittest
 from typing import List
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import soundfile as sf
