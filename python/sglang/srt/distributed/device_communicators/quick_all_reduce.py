@@ -250,8 +250,7 @@ class QuickAllReduce:
         self._flydsl_int4 = dispatcher
         self.qr_max_size = dispatcher.qr_max_size
         self.disabled = False
-        # aiter has no public flag for this; an aiter without the FlyDSL backend has no _fly_policy.
-        if getattr(dispatcher, "_fly_policy", None) is not None:
+        if aiter_built_flydsl(dispatcher):
             logger.info(
                 "QuickReduce INT4 uses aiter's FlyDSL kernels through its "
                 "QuickAllReduce dispatcher (max %d MiB)",
@@ -331,3 +330,16 @@ class QuickAllReduce:
 
     def __del__(self):
         self.close()
+
+
+def aiter_built_flydsl(dispatcher) -> bool:
+    """Whether aiter's QuickAllReduce dispatcher built its FlyDSL kernels."""
+    uses_fly_ar = getattr(dispatcher, "uses_fly_ar", None)
+    if uses_fly_ar is not None:
+        return uses_fly_ar
+    # Older aiter has no public flag; its private _fly_ar (earlier _fly_policy) is set
+    # only when FlyDSL was built.
+    return any(
+        getattr(dispatcher, name, None) is not None
+        for name in ("_fly_ar", "_fly_policy")
+    )
