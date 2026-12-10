@@ -2,6 +2,7 @@ import functools
 import logging
 import math
 import os
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -224,9 +225,18 @@ class _DflashDraftSampler:
     """
 
     def __init__(
-        self, *, weight, block_size, num_org, org_vocab_start, max_bs, tp_group=None
+        self,
+        *,
+        weight,
+        block_size,
+        num_org,
+        org_vocab_start,
+        max_bs,
+        tp_group=None,
+        quarot_q: Optional[torch.Tensor] = None,
     ):
         self.weight = weight
+        self.quarot_q = quarot_q
         self.block_size = int(block_size)
         self.num_org = int(num_org)
         self.org_vocab_start = int(org_vocab_start)
@@ -267,6 +277,13 @@ class _DflashDraftSampler:
         )
         if hs.dtype != self.weight.dtype:
             hs = hs.to(self.weight.dtype)
+        if self.quarot_q is not None:
+            q = (
+                self.quarot_q
+                if self.quarot_q.dtype == hs.dtype
+                else self.quarot_q.to(hs.dtype)
+            )
+            hs = torch.matmul(hs, q)
         n = hs.shape[0]
         logits = torch.matmul(hs, self.weight[: self.num_org].T)
         if self.tp_size == 1:
@@ -654,7 +671,32 @@ class DFlashWorkerV2(BaseSpecWorker):
             return
         # The earlier stages returned above: the load must join no all-rank collective.
         load_group = get_pp_stage_load_group()
-        with draft_pp_context(), draft_tp_context(self.draft_parallel_layout):
+        quarot_scope = nullcontext()
+        quarot_mode = envs.SGLANG_NPU_DFLASH_QUAROT.get() if _is_npu else "off"
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                build_dflash_quarot_config,
+                dflash_quarot_scope,
+                validate_dflash_quarot_draft_loader,
+            )
+
+            quarot_config = build_dflash_quarot_config(
+                device=self.device,
+                mode=quarot_mode,
+                target_model_config=target_worker.model_runner.model_config,
+                target_model=target_worker.model_runner.model,
+                draft_model_config=target_worker.model_runner.spec_aux_config.draft_model_config,
+            )
+            if quarot_config is not None:
+                validate_dflash_quarot_draft_loader(
+                    load_format=(
+                        server_args.speculative_draft_load_format
+                        or server_args.load_format
+                    ),
+                    weight_cache_mode=server_args.weight_cache_mode,
+                )
+            quarot_scope = dflash_quarot_scope(quarot_config)
+        with draft_pp_context(), draft_tp_context(self.draft_parallel_layout), quarot_scope:
             bundle = build_draft_tp_worker(
                 server_args=server_args,
                 gpu_id=gpu_id,
@@ -673,6 +715,15 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
+        if _is_npu and self._target_tp_rank == 0:
+            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                log_dflash_quarot_runtime_status,
+            )
+
+            log_dflash_quarot_runtime_status(
+                mode=quarot_mode,
+                draft_model=self.draft_model,
+            )
         self.selector = self.draft_model.candidate_selector
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
@@ -851,12 +902,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_rank_index_buf: Optional[torch.Tensor] = None
         self._draft_greedy_selected_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_index_cap: int = 0
-        self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
+        self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu() or _is_npu
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
-        supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
+        supports_gpu_triton = is_cuda() or is_hip() or is_xpu() or _is_npu
         self._use_triton_prepare_block = supports_gpu_triton
         self._use_triton_accept_bonus = supports_gpu_triton
         # The legacy compact-rebuild path host-syncs twice per step (masked
@@ -1539,6 +1590,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             org_vocab_start=org_vocab_start,
             max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
             tp_group=tp_group if tp_group.world_size > 1 else None,
+            quarot_q=getattr(self.draft_model, "_quarot_q", None),
         )
 
     def _build_corrector_sampler(self, *, max_bs: int) -> CorrectorDraftSampler:
@@ -1609,6 +1661,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                     fused_disable_reason = (
                         "non-unit v_scale is not supported for fused KV path: "
                         f"layer={layer_idx}, v_scale={v_scale}"
+                    )
+                    break
+                draft_v_scale = getattr(attn, "v_scale", None)
+                if draft_v_scale is not None and not math.isclose(
+                    float(draft_v_scale), 1.0
+                ):
+                    fused_disable_reason = (
+                        "non-unit draft attention value scale is not supported for "
+                        f"fused KV path: layer={layer_idx}, v_scale={draft_v_scale}"
                     )
                     break
 
@@ -1957,6 +2018,10 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         token_id = self._mask_token_id
+        if hasattr(self.draft_model, "rotate_hidden_for_target_lm_head"):
+            embedding_tensor = self.draft_model.rotate_hidden_for_target_lm_head(
+                embedding_tensor.to(embed_module.weight.dtype)
+            )
         shard_indices = getattr(embed_module, "shard_indices", None)
         with torch.no_grad():
             if shard_indices is not None:
@@ -2240,6 +2305,11 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         if hidden_states.numel() == 0:
             return torch.empty((0,), dtype=torch.long, device=hidden_states.device)
+
+        if hasattr(self.draft_model, "rotate_hidden_for_target_lm_head"):
+            hidden_states = self.draft_model.rotate_hidden_for_target_lm_head(
+                hidden_states
+            )
 
         if not is_dense_head_weight(getattr(lm_head, "weight", None)):
             return self._greedy_sample_from_quantized_head(
