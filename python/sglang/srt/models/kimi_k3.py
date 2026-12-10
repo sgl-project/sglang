@@ -2917,7 +2917,9 @@ class KimiK3DeltaAttention(nn.Module):
             zero_allocator=zero_allocator,
         )
         if self._o_proj_out_buffer is not None:
-            out = self._o_proj_out_buffer.rows(core_attn_out.shape[0])
+            out = self._o_proj_out_buffer.rows(
+                core_attn_out.shape[0], core_attn_out.dtype
+            )
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
         return self.o_proj(core_attn_out)[0]
@@ -3035,7 +3037,7 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
                 return _symm_inner_o_proj_forward(
                     x,
                     *args,
-                    output_tensor=_symm_o_proj_out_buffer.rows(x.shape[0]),
+                    output_tensor=_symm_o_proj_out_buffer.rows(x.shape[0], x.dtype),
                     **kwargs,
                 )
 

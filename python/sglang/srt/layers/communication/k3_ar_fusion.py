@@ -253,7 +253,7 @@ class SymmBuffer:
     over; a caller reducing over another group (SP-MoE's attention TP group) passes
     its own. Each name belongs to one group, so the name alone identifies it.
 
-    Buffers are bf16, the dtype K3 activations run in.
+    Storage is bf16; :meth:`rows` views it in the caller's 2-byte dtype.
     """
 
     def __init__(
@@ -284,10 +284,11 @@ class SymmBuffer:
     def fits(self, n: int) -> bool:
         return n <= _max_buffer_rows() and self.bind()
 
-    def rows(self, n: int) -> torch.Tensor:
+    def rows(self, n: int, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         mapped = self.bind()
         assert mapped and 0 < n <= self._buf.max_rows, (self.name, n)
-        return self._buf.region[:n]
+        assert dtype.itemsize == 2, (self.name, dtype)
+        return self._buf.region[:n].view(dtype)
 
 
 def request_buffer(

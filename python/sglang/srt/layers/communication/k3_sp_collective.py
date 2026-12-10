@@ -615,7 +615,7 @@ def sp_partial_rows(
     rows = like.shape[0]
     padded = ceil_align(rows, get_parallel().tp_group.world_size)
     if _sp_multicast() and buffer.fits(padded):
-        return buffer.rows(padded)[:rows]
+        return buffer.rows(padded, like.dtype)[:rows]
     return like.new_empty((rows, buffer.width))
 
 

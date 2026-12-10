@@ -36,7 +36,7 @@ class MoeFrontPartials:
         rows = like.shape[0]
         if self._all_reduce_buffer is not None:
             # The fused AR is pull-only: every rank must resolve the same offset.
-            return self._all_reduce_buffer.rows(rows).view(-1)
+            return self._all_reduce_buffer.rows(rows, like.dtype).view(-1)
         group = get_parallel().tp_group
         with use_symmetric_memory(group, disabled=not is_allocation_symmetric()):
             return like.new_empty(rows * (self.latent_size + self.hidden_size))
