@@ -1174,10 +1174,20 @@ class DeepseekSparseAttnBackend(
             )
             # the indexer returns only this rank's local KV slots, which top-k capture can't use
             assert not get_exec().features.enable_return_indexer_topk
-            if not init_dcp_topk_merge(max_rows, self.dsa_index_topk):
+            use_dcp_v2 = (
+                self.use_fused_topk and self.dsa_topk_backend.should_use_topk_v2()
+            )
+            if not (use_dcp_v2 and init_dcp_topk_merge(max_rows, self.dsa_index_topk)):
                 init_dcp_candidate_all_gather(max_rows, self.dsa_index_topk)
             # gfx950's DCP top-k takes the fused top-k's place
-            if envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get() or _IS_GFX95:
+            use_dcp_fused = (
+                use_dcp_v2 and envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get()
+            ) or (
+                _IS_GFX95
+                and self.use_fused_topk
+                and self.dsa_topk_backend.is_sgl_kernel()
+            )
+            if use_dcp_fused:
                 init_dcp_fused_topk(
                     max_rows,
                     self.dsa_index_topk,
@@ -3079,7 +3089,11 @@ class DeepseekSparseAttnBackend(
                 "(DLLM_EXTEND under --dllm-algorithm)."
             )
 
-        if self.use_fused_topk and not dcp_gathered:
+        if self.dsa_shards_index_k and forward_batch.forward_mode.is_target_verify():
+            if topk_indices is not None:
+                topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
+            page_table_1 = topk_indices
+        elif self.use_fused_topk and not dcp_gathered:
             if topk_indices is not None:
                 topk_indices = self._pad_topk_indices(topk_indices, q_nope.shape[0])
 
@@ -3099,6 +3113,7 @@ class DeepseekSparseAttnBackend(
                 topk_indices = torch.where(
                     mask, topk_indices + topk_indices_offset, topk_indices
                 )
+                page_table_1 = topk_indices
             elif topk_transform_method == TopkTransformMethod.PAGED:
                 assert metadata.dsa_extend_seq_lens_list is not None
                 page_table_1 = transform_index_page_table_prefill(
@@ -3490,6 +3505,8 @@ class DeepseekSparseAttnBackend(
                 topk_indices,
                 layer.layer_id,
             )
+        elif self.dsa_shards_index_k:
+            page_table_1 = topk_indices
         elif self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
         else:
@@ -5142,7 +5159,9 @@ class DeepseekSparseAttnBackend(
         # planned on the real draft batch. Pad top-k to the physical q shape,
         # then run decode attention only on metadata-backed rows. The output is
         # restored below before downstream MLP/EP collectives.
-        if (self.use_fused_topk or not is_prefill) and topk_indices is not None:
+        if (
+            self.use_fused_topk or dcp_partial or not is_prefill
+        ) and topk_indices is not None:
             topk_indices = self._pad_topk_indices(topk_indices, q.shape[0])
 
         # Plan against the rows the kernel reads: prefill passes the per-token
@@ -5160,21 +5179,41 @@ class DeepseekSparseAttnBackend(
             # output is zero-filled back to the physical batch below.
             q_all, topk_indices = _apply_q_row_plan(row_plan, q_all, topk_indices)
 
-        if self.use_fused_topk:
+        if dcp_partial:
+            page_table_1 = topk_indices
+        elif self.use_fused_topk:
             page_table_1 = self._get_fused_topk_page_table(topk_indices)
         elif is_prefill:
-            page_table_1 = transform_index_page_table_prefill(
-                page_table=metadata.page_table_1,
-                topk_indices=topk_indices,
-                extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
-                page_size=1,
-                output_num_tokens=q.shape[0],
-                page_table_is_expanded=(
-                    forward_batch.forward_mode.is_target_verify()
-                    or forward_batch.forward_mode.is_draft_extend_v2()
-                ),
-                cu_seqlens_q=metadata.cu_seqlens_q,
-            )
+            if (
+                self.get_topk_transform_method(forward_batch.forward_mode)
+                == TopkTransformMethod.RAGGED
+            ):
+                topk_indices_offset = metadata.topk_indices_offset
+                assert topk_indices_offset is not None
+                n_offset = topk_indices_offset.shape[0]
+                offsets = (
+                    topk_indices_offset.unsqueeze(1)
+                    if topk_indices_offset.ndim == 1
+                    else topk_indices_offset
+                )
+                valid_rows = topk_indices[:n_offset]
+                shifted = torch.where(
+                    valid_rows != -1, valid_rows + offsets, valid_rows
+                )
+                page_table_1 = self._pad_topk_indices(shifted, q_all.shape[0])
+            else:
+                page_table_1 = transform_index_page_table_prefill(
+                    page_table=metadata.page_table_1,
+                    topk_indices=topk_indices,
+                    extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
+                    page_size=1,
+                    output_num_tokens=q.shape[0],
+                    page_table_is_expanded=(
+                        forward_batch.forward_mode.is_target_verify()
+                        or forward_batch.forward_mode.is_draft_extend_v2()
+                    ),
+                    cu_seqlens_q=metadata.cu_seqlens_q,
+                )
         else:
             page_table_1 = transform_index_page_table_decode(
                 page_table=metadata.page_table_1,

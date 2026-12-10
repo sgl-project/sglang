@@ -263,7 +263,7 @@ def hist_topk_paged(
     mode = forward_batch.forward_mode
     if not (mode.is_decode_or_idle() or mode.is_target_verify()):
         return None
-    if metadata.force_unfused_topk:
+    if metadata.force_unfused_topk or not metadata.topk_backend.is_sgl_kernel():
         return None
     pool = get_token_to_kv_pool()
     if pool.index_page_size != PAGE_SIZE or isinstance(
@@ -460,6 +460,8 @@ def fp4_topk_paged(
         page_size,
         metadata.attn_metadata.topk_v2_plan,
         metadata.attn_metadata.dcp_topk_length,
+        topk_backend=metadata.topk_backend,
+        force_unfused_topk=metadata.force_unfused_topk,
     )
 
 

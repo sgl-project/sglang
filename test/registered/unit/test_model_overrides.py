@@ -2488,5 +2488,51 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
+class TestKimiK31DcpTopKOverrides(CustomTestCase):
+    def _overrides(self, dsa_topk_backend="sgl-kernel", is_hip=False):
+        from sglang.srt.arg_groups.model_overrides import kimi_k3 as kimi_k3_module
+
+        args = SimpleNamespace(
+            dcp_size=4,
+            speculative_algorithm=None,
+            disaggregation_mode="null",
+            disaggregation_transfer_backend=None,
+            dsa_topk_backend=dsa_topk_backend,
+            enable_return_indexer_topk=False,
+            dcp_replicate_q_proj=None,
+            dcp_comm_backend="a2a",
+            enable_flashmla_prefill_token_packing=None,
+        )
+        with override_platform(is_hip=is_hip, is_gfx95=is_hip):
+            return kimi_k3_module._kimi_k31_overrides(args, SimpleNamespace())
+
+    def test_kimi_k31_dcp_allows_flashinfer_and_unfused_torch(self):
+        from sglang.srt.environ import envs
+
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(True),
+        ):
+            self.assertTrue(
+                self._overrides(dsa_topk_backend="flashinfer")["dcp_replicate_q_proj"]
+            )
+            with self.assertRaisesRegex(ValueError, "SGLANG_DSA_FUSE_TOPK=0"):
+                self._overrides(dsa_topk_backend="torch")
+            with self.assertRaisesRegex(ValueError, "ROCm"):
+                self._overrides(dsa_topk_backend="flashinfer", is_hip=True)
+
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(False),
+            envs.SGLANG_OPT_USE_TOPK_V2.override(False),
+        ):
+            for backend in ("sgl-kernel", "flashinfer", "torch"):
+                with self.subTest(backend=backend):
+                    self.assertTrue(
+                        self._overrides(dsa_topk_backend=backend)[
+                            "dcp_replicate_q_proj"
+                        ]
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()

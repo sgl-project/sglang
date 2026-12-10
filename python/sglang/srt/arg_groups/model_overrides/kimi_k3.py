@@ -223,15 +223,15 @@ def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
             # NOTE(yhyang201): DCP target verify runs the DSA decode path; each
             # rank attends over its KV shard and the (o, lse) partials are merged.
             overrides["speculative_attention_mode"] = "decode"
-        if (
-            cfg.dsa_topk_backend != "sgl-kernel"
-            or not envs.SGLANG_OPT_USE_TOPK_V2.get()
-            or not envs.SGLANG_DSA_FUSE_TOPK.get()
-        ):
+        if cfg.dsa_topk_backend == "torch" and envs.SGLANG_DSA_FUSE_TOPK.get():
             raise ValueError(
-                "Kimi-K3.1 DCP needs the fused sgl-kernel v2 DSA top-k "
-                "(--dsa-topk-backend sgl-kernel, SGLANG_OPT_USE_TOPK_V2 and "
-                "SGLANG_DSA_FUSE_TOPK on)."
+                "Kimi-K3.1 DCP with --dsa-topk-backend torch requires "
+                "SGLANG_DSA_FUSE_TOPK=0."
+            )
+        if cfg.dsa_topk_backend == "flashinfer" and get_platform().is_hip:
+            raise ValueError(
+                "Kimi-K3.1 DCP with --dsa-topk-backend flashinfer is not "
+                "supported on ROCm."
             )
         if cfg.enable_return_indexer_topk or envs.SGLANG_DSA_TOPK_BROADCAST.get():
             # the sharded indexer returns only this rank's local KV slots
