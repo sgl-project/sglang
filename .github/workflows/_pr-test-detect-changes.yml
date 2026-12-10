@@ -204,6 +204,9 @@ jobs:
               - "python/sglang/srt/observability/**"
               - *shared_media
               - *diffusion_kernel_paths
+              - "python/sglang/kernels/ops/gemm/convrot_fp8.py"
+              - "python/sglang/kernels/jit/csrc/gemm/convrot_fp8/**"
+              - "test/registered/kernels/ops/gemm/test_convrot_fp8.py"
               - "test/registered/unit/diffusion/**"
               - "test/registered/e2e/diffusion/**"
               - *cli_source
@@ -245,7 +248,9 @@ jobs:
               - "python/sglang/kernels/**/!(*.md)"
               - "python/sglang/srt/**/!(*.md)"
               - "python/sglang/{utils,distributed,test}/**/!(*.md)"
+              - "python/sglang/multimodal_gen/test/unit/{test_convrot_fp8,test_zimage_qknorm_fusion}.py"
               - "test/registered/kernels/ops/diffusion/**"
+              - "test/registered/kernels/ops/gemm/test_convrot_fp8.py"
             jit_kernel:
               - ".github/workflows/pr-test.yml"
               - ".github/workflows/pr-test-jit-kernel.yml"

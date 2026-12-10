@@ -10,9 +10,9 @@ from torch import nn
 
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
-    apply_convrot_int8_shared_input,
-    convrot_int8_shares_input,
+from sglang.multimodal_gen.runtime.layers.quantization.convrot import (
+    apply_convrot_shared_input,
+    convrot_shares_input,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -70,8 +70,8 @@ def layernorm_modulate_bitexact(
 def _project_shared_input(
     x: torch.Tensor, layers: Sequence[torch.nn.Module]
 ) -> list[torch.Tensor]:
-    if convrot_int8_shares_input(layers):
-        return apply_convrot_int8_shared_input(x=x, layers=layers)
+    if convrot_shares_input(layers):
+        return apply_convrot_shared_input(x=x, layers=layers)
     return [layer(x)[0] for layer in layers]
 
 

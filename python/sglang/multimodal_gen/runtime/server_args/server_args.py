@@ -3178,7 +3178,11 @@ class ServerArgs(DisaggServerArgsMixin):
                 "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
-                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
+                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND), 'convrot_fp8' (the "
+                "same ConvRot W8A8 with FP8 e4m3 codes and per-row fp32 scales "
+                "on SGLang's JIT-compiled fused ops, CC 10.0 and 10.3; the W8A8 "
+                "method for B300 / GB300, which have no tcgen05 INT8 "
+                "instruction) and 'nvfp4' (NVFP4 W4A4, "
                 "CC 10.0+; layers outside the transformer blocks, AdaLN "
                 "modulation and the first and last block stay in BF16). "
                 "Other methods "
@@ -3195,8 +3199,8 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
-                "layer prefix. "
+                "(fp8/mxfp4/convrot_int8/convrot_fp8/nvfp4). Each pattern is matched "
+                "against the layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
             ),
         )

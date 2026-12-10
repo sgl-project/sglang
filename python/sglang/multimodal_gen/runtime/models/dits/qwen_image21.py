@@ -27,6 +27,7 @@ from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_triton import (
     qknorm_complex_rope,
 )
+from sglang.kernels.ops.gemm.convrot_fp8 import convrot_fp8_targets_cc103
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     get_current_replay_token,
@@ -51,6 +52,18 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+from sglang.multimodal_gen.runtime.layers.quantization.convrot import (
+    apply_convrot_layernorm_scale_input,
+    apply_convrot_residual_gate_add,
+    apply_convrot_shared_input,
+    apply_convrot_shared_input_out,
+    apply_convrot_silu_mul_input,
+    apply_convrot_silu_mul_input_residual_gate_add,
+    convrot_folds_layernorm_scale,
+    convrot_folds_residual_gate_add,
+    convrot_fuses_silu_mul_input,
+    convrot_shares_input,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
@@ -93,6 +106,9 @@ _QKV_PACK_FUSION = BitExactFusionGate(
     "Qwen-Image 2.1 packed Q/K/V projection written into the packed QKV buffer"
 )
 _MODULATION_FUSION = BitExactFusionGate("Qwen-Image 2.1 LayerNorm modulation")
+_MODULATION_FOLD = BitExactFusionGate(
+    "Qwen-Image 2.1 LayerNorm modulation folded into the convrot_fp8 rotate"
+)
 
 
 def build_layout(image_slots, image_shapes, axes_dims, device):
@@ -258,7 +274,11 @@ def cat_outputs(outputs, dim=0):
 def projected_residual_gate_add(layer, hidden, residual, gate):
     """``residual_gate_add(residual, layer(hidden), gate)``. On a two-rank TP
     group the row-parallel ``layer``'s all-reduce is folded into the gate
-    kernel, which reads both ranks' partial sums."""
+    kernel, which reads both ranks' partial sums; a convrot_fp8 ``layer`` adds
+    the gated residual in its GEMM epilogue."""
+    # Re-checked per call: LoRA mounting swaps the layer for a wrapper.
+    if convrot_folds_residual_gate_add(layer, residual, gate, x=hidden):
+        return apply_convrot_residual_gate_add(layer, hidden, residual, gate)
     update = row_parallel_deferred(layer, hidden, residual)
     return residual_gate_add(residual, update, gate)
 
@@ -284,6 +304,50 @@ def apply_modulation(x, norm, scale):
             logger=logger,
         )
     return norm(x) * (1 + scale)
+
+
+def modulation_folds_into(layers, x, norm, scale):
+    """Whether ``apply_folded_modulation`` reproduces the shared-input
+    projections of ``layers`` on ``apply_modulation(x, norm, scale)``."""
+    # The fold reproduces the fused modulation kernel, so that kernel has to be
+    # the verified chain in use. Re-checked per call: LoRA mounting swaps the
+    # projections for wrappers.
+    return (
+        _MODULATION_FUSION.verified
+        and not torch.compiler.is_compiling()
+        and type(norm) is nn.LayerNorm
+        and norm.weight is None
+        and norm.bias is None
+        and scale.dim() == 3
+        and scale.shape[1] == 1
+        and convrot_folds_layernorm_scale(layers=layers, x=x, scale=scale[:, 0])
+        and _MODULATION_FOLD.can_attempt_once()
+    )
+
+
+def apply_folded_modulation(layers, x, norm, scale, outs=None):
+    """``[layer(apply_modulation(x, norm, scale))[0] for layer in layers]`` with
+    the modulation computed inside the layers' one rotate kernel, so the
+    modulated tensor is never written. The first call also runs the two-kernel
+    chain and keeps its result on a mismatch. ``outs`` (contiguous BF16 slices,
+    one per layer) receives the projections instead, for a verified fold only:
+    both chains would write the same memory, so they cannot be compared."""
+
+    def reference():
+        modulated = apply_modulation(x, norm, scale)
+        if outs is None:
+            return apply_convrot_shared_input(x=modulated, layers=layers)
+        apply_convrot_shared_input_out(x=modulated, layers=layers, outs=outs)
+        return list(outs)
+
+    return _MODULATION_FOLD.run(
+        lambda: apply_convrot_layernorm_scale_input(
+            x=x, scale=scale[:, 0], eps=norm.eps, layers=layers, outs=outs
+        ),
+        reference,
+        equal=tensors_equal,
+        logger=logger,
+    )
 
 
 class QwenImage21ZeroCenterRMSNorm(nn.Module):
@@ -450,9 +514,32 @@ class QwenImage21FeedForward(nn.Module):
         self.pack_gate_up_weights()
         return module
 
-    def forward(self, x, use_packed_bf16=False, project_out=True):
+    def folds_residual_gate_add(self, x, residual, gate):
+        """Whether ``forward(x, gated_residual=(residual, gate))`` applies:
+        convrot_fp8 runs all three projections, so ``out``'s GEMM can add the
+        gated residual and neither packed path takes ``x``."""
+        return (
+            convrot_shares_input((self.gate_layer, self.proj))
+            and convrot_folds_residual_gate_add(self.out, residual, gate)
+            and x.dtype is torch.bfloat16
+            and x.shape[:-1] == residual.shape[:-1]
+        )
+
+    def forward(
+        self,
+        x,
+        use_packed_bf16=False,
+        project_out=True,
+        modulation=None,
+        gated_residual=None,
+    ):
         # project_out=False returns ``out``'s input; the comfy_kitchen MLP never
         # runs then, since it needs a TP group of one.
+        # ``modulation`` = (norm, scale) hands in the unmodulated x, for layers
+        # ``modulation_folds_into`` accepted: none of the packed paths below
+        # takes those.
+        # gated_residual is a (residual, gate) pair ``folds_residual_gate_add``
+        # accepted: the result is residual_gate_add(residual, output, gate).
         # GEMM width can change rounding. Only use the measured target lengths;
         # exact/lossless and conditioning prefixes keep separate projections.
         if (
@@ -476,7 +563,29 @@ class QwenImage21FeedForward(nn.Module):
             return comfy_kitchen_swiglu_mlp(
                 x, *packed, self.gate_layer.quant_method.group_size, self.out
             )
-        gate, value = self.gate_layer(x)[0], self.proj(x)[0]
+        layers = (self.gate_layer, self.proj)
+        # Re-checked per call: LoRA mounting swaps the projections for wrappers
+        # that add their delta in forward.
+        if modulation is not None:
+            norm, scale = modulation
+            gate, value = apply_folded_modulation(
+                layers=layers, x=x, norm=norm, scale=scale
+            )
+        elif convrot_shares_input(layers):
+            gate, value = apply_convrot_shared_input(x=x, layers=layers)
+        else:
+            gate, value = self.gate_layer(x)[0], self.proj(x)[0]
+        # Re-checked per call as well; the fold keeps eager's silu(gate) * value bits.
+        if (
+            project_out
+            and not torch.compiler.is_compiling()
+            and convrot_fuses_silu_mul_input(linear=self.out, gate=gate, up=value)
+        ):
+            if gated_residual is not None:
+                return apply_convrot_silu_mul_input_residual_gate_add(
+                    self.out, gate, value, *gated_residual
+                )
+            return apply_convrot_silu_mul_input(linear=self.out, gate=gate, up=value)
         if _is_cuda and gate.dtype is torch.bfloat16:
             hidden = _SILU_MUL_FUSION.run(
                 lambda: fused_silu_mul_bitexact(gate, value),
@@ -485,6 +594,8 @@ class QwenImage21FeedForward(nn.Module):
             )
         else:
             hidden = nn.functional.silu(gate) * value
+        if gated_residual is not None:
+            return projected_residual_gate_add(self.out, hidden, *gated_residual)
         return self.out(hidden)[0] if project_out else hidden
 
 
@@ -614,10 +725,22 @@ class QwenImage21Attention(nn.Module):
         self.pack_qkv_weights()
         return module
 
-    def project_qkv(self, x):
-        q = self.to_q(x)[0].unflatten(-1, (self.heads, self.head_dim))
-        k = self.to_k(x)[0].unflatten(-1, (self.heads, self.head_dim))
-        v = self.to_v(x)[0].unflatten(-1, (self.heads, self.head_dim))
+    def project_qkv(self, x, modulation=None):
+        layers = (self.to_q, self.to_k, self.to_v)
+        # Re-checked per call: LoRA mounting swaps the projections for wrappers
+        # that add their delta in forward.
+        if modulation is not None:
+            norm, scale = modulation
+            q, k, v = apply_folded_modulation(
+                layers=layers, x=x, norm=norm, scale=scale
+            )
+        elif convrot_shares_input(layers):
+            q, k, v = apply_convrot_shared_input(x=x, layers=layers)
+        else:
+            q, k, v = self.to_q(x)[0], self.to_k(x)[0], self.to_v(x)[0]
+        q = q.unflatten(-1, (self.heads, self.head_dim))
+        k = k.unflatten(-1, (self.heads, self.head_dim))
+        v = v.unflatten(-1, (self.heads, self.head_dim))
         return q, k, v
 
     def qkv(self, x, rope):
@@ -760,6 +883,45 @@ class QwenImage21Attention(nn.Module):
                 return reference[0], reference[1], None, None
         return k, v, k_out, v_out
 
+    def _project_qkv_shared_into_buffers(self, x, layouts, caches, modulation=None):
+        """ConvRot Q/K/V behind one rotate, K/V written straight into
+        ``[1, P+S, H, D]`` buffers; ``None`` keeps the plain path."""
+        layers = (self.to_q, self.to_k, self.to_v)
+        # Re-checked per call: LoRA mounting swaps the projections for wrappers
+        # that add their delta in forward. The out= helper stores BF16 only.
+        if not (
+            x.shape[0] == 1
+            and len(layouts) == 1
+            and get_sp_world_size() == 1
+            and x.dtype is torch.bfloat16
+            and not torch.compiler.is_compiling()
+            # This schedule is tuned for the CC 10.3 build of the kernels; other
+            # builds keep the per-layer path.
+            and convrot_fp8_targets_cc103()
+            and convrot_shares_input(layers)
+            # The fold's first call is compared on the allocating path.
+            and (modulation is None or _MODULATION_FOLD.verified)
+        ):
+            return None
+        cache = caches[0]
+        prefix = cache["key"].shape[1] if cache else layouts[0]["prefix_rope"].shape[0]
+        seq, dim = x.shape[1], self.heads * self.head_dim
+        q = x.new_empty(1, seq, dim)
+        k_out = x.new_empty(1, prefix + seq, dim)
+        v_out = torch.empty_like(k_out)
+        outs = (q, k_out[:, prefix:], v_out[:, prefix:])
+        if modulation is None:
+            apply_convrot_shared_input_out(x=x, layers=layers, outs=outs)
+        else:
+            norm, scale = modulation
+            apply_folded_modulation(
+                layers=layers, x=x, norm=norm, scale=scale, outs=outs
+            )
+        q, k_out, v_out = (
+            t.unflatten(-1, (self.heads, self.head_dim)) for t in (q, k_out, v_out)
+        )
+        return q, k_out[:, prefix:], v_out[:, prefix:], k_out, v_out
+
     def attend_target(self, q, k, v, prefix_pad):
         if prefix_pad is None:
             return self.target_attn(q, k, v)
@@ -865,17 +1027,37 @@ class QwenImage21Attention(nn.Module):
         return out, prefix_output
 
     def forward(
-        self, x, ropes, prefixes, layouts, caches, prefix_pad, project_out=True
+        self,
+        x,
+        ropes,
+        prefixes,
+        layouts,
+        caches,
+        prefix_pad,
+        project_out=True,
+        modulation=None,
     ):
+        # ``modulation`` = (norm, scale) hands in the unmodulated x, for layers
+        # ``modulation_folds_into`` accepted; the BF16 buffer paths are not theirs.
+        fold = modulation is not None
         # batch target projections while retaining each sample's unpadded prefix
-        packed = self._project_qkv_packed(x, layouts, caches)
+        packed = None if fold else self._project_qkv_packed(x, layouts, caches)
         qkv = None
         if packed is not None:
             q, k, v, k_out, v_out, qkv = packed
         else:
-            buffers = self._project_kv_into_buffers(x, layouts, caches)
-            if buffers is None:
-                q, k, v = self.project_qkv(x)
+            buffers = (
+                None if fold else self._project_kv_into_buffers(x, layouts, caches)
+            )
+            shared = (
+                self._project_qkv_shared_into_buffers(x, layouts, caches, modulation)
+                if buffers is None
+                else None
+            )
+            if shared is not None:
+                q, k, v, k_out, v_out = shared
+            elif buffers is None:
+                q, k, v = self.project_qkv(x, modulation)
                 k_out = v_out = None
             else:
                 q = self.to_q(x)[0].unflatten(-1, (self.heads, self.head_dim))
@@ -918,6 +1100,23 @@ class QwenImage21TransformerBlock(nn.Module):
             ac.hidden_size, ac.mlp_ratio, quant_config, f"{prefix}.img_mlp"
         )
 
+    def _mlp(self, hidden_states, scale, **kwargs):
+        """``img_mlp`` on the modulated hidden states; the modulation runs inside
+        the gate/up rotate when it folds."""
+        # A stubbed img_mlp (unit tests) has no gate/up layers to fold into.
+        if isinstance(self.img_mlp, QwenImage21FeedForward) and modulation_folds_into(
+            layers=(self.img_mlp.gate_layer, self.img_mlp.proj),
+            x=hidden_states,
+            norm=self.img_norm2,
+            scale=scale,
+        ):
+            return self.img_mlp(
+                hidden_states, modulation=(self.img_norm2, scale), **kwargs
+            )
+        return self.img_mlp(
+            apply_modulation(hidden_states, self.img_norm2, scale), **kwargs
+        )
+
     def forward(
         self,
         hidden_states,
@@ -946,23 +1145,53 @@ class QwenImage21TransformerBlock(nn.Module):
         peer_partials = (
             _is_cuda and get_tp_world_size() == 2 and not torch.compiler.is_compiling()
         )
-        attention, prefix_attentions = self.attn(
-            apply_modulation(hidden_states, self.img_norm1, scale1),
-            ropes,
-            prefixes,
-            layouts,
-            caches,
-            prefix_pad,
-            project_out=not peer_partials,
+        # A stubbed attn (unit tests) has no projections to fold into.
+        own_attn = isinstance(self.attn, QwenImage21Attention)
+        # convrot_fp8: the out-projection's GEMM adds the gated residual
+        fold_attention = (
+            not peer_partials
+            and own_attn
+            and convrot_folds_residual_gate_add(
+                self.attn.to_out[0], hidden_states, gate1
+            )
         )
+        project_out = not (peer_partials or fold_attention)
+        # Folded, the modulation runs inside the q/k/v rotate.
+        if own_attn and modulation_folds_into(
+            layers=(self.attn.to_q, self.attn.to_k, self.attn.to_v),
+            x=hidden_states,
+            norm=self.img_norm1,
+            scale=scale1,
+        ):
+            attention, prefix_attentions = self.attn(
+                hidden_states,
+                ropes,
+                prefixes,
+                layouts,
+                caches,
+                prefix_pad,
+                project_out=project_out,
+                modulation=(self.img_norm1, scale1),
+            )
+        else:
+            attention, prefix_attentions = self.attn(
+                apply_modulation(hidden_states, self.img_norm1, scale1),
+                ropes,
+                prefixes,
+                layouts,
+                caches,
+                prefix_pad,
+                project_out=project_out,
+            )
         if peer_partials:
             hidden_states = projected_residual_gate_add(
                 self.attn.to_out[0], attention, hidden_states, gate1
             )
             hidden_states = projected_residual_gate_add(
                 self.img_mlp.out,
-                self.img_mlp(
-                    apply_modulation(hidden_states, self.img_norm2, scale2),
+                self._mlp(
+                    hidden_states,
+                    scale2,
                     use_packed_bf16=use_packed_bf16_mlp,
                     project_out=False,
                 ),
@@ -970,15 +1199,29 @@ class QwenImage21TransformerBlock(nn.Module):
                 gate2,
             )
         else:
-            hidden_states = residual_gate_add(hidden_states, attention, gate1)
-            hidden_states = residual_gate_add(
-                hidden_states,
-                self.img_mlp(
-                    apply_modulation(hidden_states, self.img_norm2, scale2),
-                    use_packed_bf16=use_packed_bf16_mlp,
-                ),
-                gate2,
-            )
+            if fold_attention:
+                hidden_states = projected_residual_gate_add(
+                    self.attn.to_out[0], attention, hidden_states, gate1
+                )
+            else:
+                hidden_states = residual_gate_add(hidden_states, attention, gate1)
+            # The modulated tensor has hidden_states' dtype and leading shape.
+            if isinstance(
+                self.img_mlp, QwenImage21FeedForward
+            ) and self.img_mlp.folds_residual_gate_add(
+                hidden_states, hidden_states, gate2
+            ):
+                hidden_states = self._mlp(
+                    hidden_states, scale2, gated_residual=(hidden_states, gate2)
+                )
+            else:
+                hidden_states = residual_gate_add(
+                    hidden_states,
+                    self._mlp(
+                        hidden_states, scale2, use_packed_bf16=use_packed_bf16_mlp
+                    ),
+                    gate2,
+                )
         for state, attention in zip(prefix_states, prefix_attentions, strict=True):
             if attention is not None:
                 _, pg1, ps2, pg2 = prefix_modulation

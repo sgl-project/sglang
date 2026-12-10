@@ -62,6 +62,7 @@ __all__ = [
     "apply_convrot_int8_shared_input_out",
     "convrot_int8_fuses_gelu_input",
     "convrot_int8_shares_input",
+    "forward_is_plain_apply",
     "jit_convrot_unavailable_reason",
 ]
 
@@ -267,7 +268,7 @@ class ConvRotInt8JitLinearMethod(LinearMethodBase):
         return _like_input(out=out, x=x)
 
 
-def _forward_is_plain_apply(layer: LinearBase) -> bool:
+def forward_is_plain_apply(layer: LinearBase) -> bool:
     # True only when layer(x) is exactly quant_method.apply(layer, x, layer.bias):
     # no collective, no deferred bias, no rank-dependent bias.
     if layer.skip_bias_add:
@@ -292,7 +293,7 @@ def convrot_int8_shares_input(layers: Sequence[torch.nn.Module]) -> bool:
     """Whether ``apply_convrot_int8_shared_input`` reproduces ``layer(x)`` for
     every layer in ``layers``."""
     if not layers or not all(
-        _is_jit_int8(layer) and _forward_is_plain_apply(layer) for layer in layers
+        _is_jit_int8(layer) and forward_is_plain_apply(layer) for layer in layers
     ):
         return False
     # One rotated input serves every layer only at one group width.
@@ -357,7 +358,7 @@ def apply_convrot_int8_shared_input_out(
 def convrot_int8_fuses_gelu_input(layer: torch.nn.Module) -> bool:
     """Whether ``apply_convrot_int8_gelu_input`` reproduces
     ``layer(F.gelu(x, approximate="tanh"))[0]``."""
-    return _is_jit_int8(layer) and _forward_is_plain_apply(layer)
+    return _is_jit_int8(layer) and forward_is_plain_apply(layer)
 
 
 def apply_convrot_int8_gelu_input(layer: LinearBase, x: torch.Tensor) -> torch.Tensor:

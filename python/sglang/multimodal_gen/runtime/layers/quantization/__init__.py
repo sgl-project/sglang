@@ -12,6 +12,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 _CONFIG_IMPORTS = {
     "AutoRoundConfig": ("auto_round", "AutoRoundConfig"),
     "BitsAndBytesConfig": ("bitsandbytes", "BitsAndBytesConfig"),
+    "ConvRotFp8Config": ("configs.convrot_fp8_config", "ConvRotFp8Config"),
     "ConvRotInt8Config": ("configs.convrot_int8_config", "ConvRotInt8Config"),
     "Fp8Config": ("fp8", "Fp8Config"),
     "ModelOptFp8DiffusionConfig": ("modelopt_fp8", "ModelOptFp8Config"),
@@ -47,6 +48,7 @@ QuantizationMethods = Literal[
     "mxfp4",
     "mxfp4_npu",
     "convrot_int8",
+    "convrot_fp8",
     "nvfp4",
 ]
 
@@ -54,7 +56,9 @@ QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 
 # Methods whose no-argument config loads BF16/FP16 weights and quantizes them
 # after loading; these are the ones that take --quantization-ignored-layers.
-ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4"})
+ONLINE_QUANTIZATIONS = frozenset(
+    {"fp8", "mxfp4", "convrot_int8", "convrot_fp8", "nvfp4"}
+)
 
 # Formats supported for per-layer overrides.
 MIXED_PRECISION_FORMATS = frozenset({"fp8", "mxfp4", "convrot_int8"})
@@ -71,6 +75,7 @@ _BUILTIN_CONFIG_NAMES = {
     "mxfp8": "MXFP8Config",
     "mxfp4_npu": "NPUMXFP4Config",
     "convrot_int8": "ConvRotInt8Config",
+    "convrot_fp8": "ConvRotFp8Config",
     "nvfp4": "NVFP4OnlineConfig",
 }
 

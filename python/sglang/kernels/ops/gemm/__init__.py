@@ -644,6 +644,64 @@ register_kernel(
         capabilities=_CONVROT_INT8,
     )
 )
+# Mirrors SUPPORTED_CAPABILITIES in ops.gemm.convrot_fp8.
+_CONVROT_FP8 = frozenset(
+    CapabilityRequirement.cuda(min_sm=sm, max_sm=sm) for sm in ((10, 0), (10, 3))
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_rotate_quantize_activation",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_rotate_quantize_activation",
+        capabilities=_CONVROT_FP8,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_fused_linear",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_fused_linear",
+        capabilities=_CONVROT_FP8,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_linear_prequant",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_linear_prequant",
+        capabilities=_CONVROT_FP8,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_zimage_qk_norm_rope_prequant",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_zimage_qk_norm_rope_prequant",
+        # Built for CC 10.3 only (convrot_fp8_zimage_qk_fold_supported).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_zimage_qkv_norm_rope_prequant",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_zimage_qkv_norm_rope_prequant",
+        # Built for CC 10.3 only (convrot_fp8_zimage_qk_fold_supported).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_gemm_cutlass",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_gemm_cutlass",
+        capabilities=_CONVROT_FP8,
+    )
+)
 register_kernel(
     KernelSpec(
         op="gemm.sm120_fp8_gemv",

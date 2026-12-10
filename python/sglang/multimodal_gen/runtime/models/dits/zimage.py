@@ -4,7 +4,12 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
+from sglang.kernels.ops.gemm.convrot_fp8 import (
+    ZIMAGE_QK_FOLD_HEAD_DIM,
+    convrot_fp8_targets_cc103,
+)
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -38,9 +43,25 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_fp8_config import (
+    ConvRotFp8Config,
+)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
     is_nunchaku_available,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.convrot import (
+    OnePlusScale,
+    apply_convrot_rmsnorm_scale_input,
+    apply_convrot_silu_mul_input,
+    apply_convrot_split_output,
+    apply_convrot_zimage_qk_norm_rope,
+    convrot_folds_rmsnorm_scale,
+    convrot_folds_zimage_qk_norm_rope,
+    convrot_folds_zimage_v_batch,
+    convrot_fuses_silu_mul_input,
+    convrot_splits_output,
+    convrot_zimage_qk_fold_unavailable_reason,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.managers.forward_context import (
@@ -67,6 +88,19 @@ _is_xpu = current_platform.is_xpu()
 
 ADALN_EMBED_DIM = 256
 SEQ_MULTI_OF = 32
+
+_QK_FOLD_FUSION = BitExactFusionGate(
+    "Z-Image Q/K RMSNorm + RoPE in the convrot_fp8 GEMM epilogue"
+)
+_V_BATCH_FUSION = BitExactFusionGate(
+    "Z-Image V projection as the third batch of the convrot_fp8 Q/K GEMM"
+)
+_NORM_SCALE_FOLD = BitExactFusionGate(
+    "Z-Image RMSNorm scale folded into the convrot_fp8 rotate"
+)
+# The fold trades the norm kernel's launch for an FFI call, which pays from
+# 4096 rows up, where the forward is GPU-bound.
+NORM_SCALE_FOLD_MIN_ROWS = 4096
 
 
 class ZImageRMSNorm(nn.Module):
@@ -96,7 +130,7 @@ def zimage_rmsnorm_tanh_mul_add(
     residual: torch.Tensor,
     norm: ZImageRMSNorm,
     enable_fused: bool = True,
-    scale: torch.Tensor | None = None,
+    scale: torch.Tensor | OnePlusScale | None = None,
     scale_norm: ZImageRMSNorm | None = None,
 ):
     """``residual + tanh(gate) * norm(x)``; with ``scale``, also ``scale_norm``
@@ -117,7 +151,7 @@ def zimage_rmsnorm_tanh_mul_add(
             weight(norm),
             norm.variance_epsilon,
             weight(scale_norm) if fuse_scale else None,
-            scale if fuse_scale else None,
+            _stored_scale(scale) if fuse_scale else None,
         )
         if y is not None and (fuse_scale or scale is None):
             return y
@@ -134,12 +168,18 @@ def zimage_rmsnorm_tanh_mul_add(
     return y, zimage_rmsnorm_scale(y, scale, scale_norm, enable_fused)
 
 
+def _stored_scale(scale):
+    # The BF16 factor as a tensor: a OnePlusScale adds on its first use here.
+    return scale.stored() if type(scale) is OnePlusScale else scale
+
+
 def zimage_rmsnorm_scale(
     x: torch.Tensor,
-    scale: torch.Tensor,
+    scale: torch.Tensor | OnePlusScale,
     norm: ZImageRMSNorm,
     enable_fused: bool = True,
 ) -> torch.Tensor:
+    scale = _stored_scale(scale)
     if enable_fused:
         from sglang.kernels.ops.diffusion import rmsnorm_scale
 
@@ -152,6 +192,51 @@ def zimage_rmsnorm_scale(
         if y is not None:
             return y
     return norm(x) * scale
+
+
+def norm_scale_folds_into(layer, sizes, x, scale, norm):
+    """Whether ``apply_folded_norm_scale`` reproduces the split projection of
+    ``layer`` on ``zimage_rmsnorm_scale(x, scale, norm)``."""
+    # Re-checked per call: LoRA mounting swaps the projection for a wrapper.
+    return (
+        type(norm) is ZImageRMSNorm
+        and not torch.compiler.is_compiling()
+        and x.shape[:-1].numel() >= NORM_SCALE_FOLD_MIN_ROWS
+        and convrot_folds_rmsnorm_scale(
+            layer=layer, sizes=sizes, x=x, weight=norm.weight.data, scale=scale
+        )
+        and _NORM_SCALE_FOLD.can_attempt_once()
+    )
+
+
+def apply_folded_norm_scale(layer, sizes, x, scale, norm):
+    """``layer(zimage_rmsnorm_scale(x, scale, norm))[0].split(sizes, dim=-1)``
+    with the norm computed inside the layer's rotate kernel, so the normalized
+    tensor is never written. The first call also runs the two-kernel chain and
+    keeps its result on a mismatch."""
+    return _NORM_SCALE_FOLD.run(
+        lambda: apply_convrot_rmsnorm_scale_input(
+            x=x,
+            weight=norm.weight.data,
+            scale=scale,
+            eps=norm.variance_epsilon,
+            layer=layer,
+            sizes=sizes,
+        ),
+        lambda: apply_convrot_split_output(
+            x=zimage_rmsnorm_scale(x, scale, norm), layer=layer, sizes=sizes
+        ),
+        equal=tensors_equal,
+        logger=logger,
+    )
+
+
+def _apply_input_norm(x, input_norm):
+    # x, or the (scale, norm) its block left to the attention applied to it.
+    if input_norm is None:
+        return x
+    scale, norm = input_norm
+    return zimage_rmsnorm_scale(x, scale, norm)
 
 
 def zimage_native_qk_rmsnorm(
@@ -184,6 +269,18 @@ def zimage_native_qk_rmsnorm(
     if q_out is None or k_out is None:
         return None
     return q_out, k_out
+
+
+def _keeps_native_norm_fusion(
+    quant_config: Optional[QuantizationConfig], norm_cls: type[nn.Module]
+) -> bool:
+    # convrot_fp8 keeps the fused norm kernels (activations only) on CUDA; every
+    # other quantization method stays on the eager glue.
+    if norm_cls is not ZImageRMSNorm:
+        return False
+    return quant_config is None or (
+        _is_cuda and isinstance(quant_config, ConvRotFp8Config)
+    )
 
 
 class TimestepEmbedder(nn.Module):
@@ -234,6 +331,9 @@ class TimestepEmbedder(nn.Module):
 
 
 class FeedForward(nn.Module):
+    w2_may_fold_swiglu = False
+    w13_may_fold_norm = False
+
     def __init__(
         self,
         dim: int,
@@ -260,13 +360,50 @@ class FeedForward(nn.Module):
             prefix=f"{prefix}.w2",
         )
         self.act = SiluAndMul()
+        self.w2_may_fold_swiglu = isinstance(quant_config, ConvRotFp8Config)
+        self.w13_may_fold_norm = isinstance(quant_config, ConvRotFp8Config)
+        self.gate_up_size = 2 * hidden_dim
 
-    def hidden(self, x):
-        x13, _ = self.w13(x)
-        return self.act(x13)
+    def folded_norm_gate_up(self, x, scale, norm):
+        # w13(zimage_rmsnorm_scale(x, scale, norm))[0] with the norm inside a
+        # convrot_fp8 w13's rotate kernel, or None when w13 does not fold it.
+        if not self.w13_may_fold_norm:
+            return None
+        sizes = [self.gate_up_size]
+        if not norm_scale_folds_into(
+            layer=self.w13, sizes=sizes, x=x, scale=scale, norm=norm
+        ):
+            return None
+        return apply_folded_norm_scale(
+            layer=self.w13, sizes=sizes, x=x, scale=scale, norm=norm
+        )[0]
+
+    def fused_swiglu_down(self, gate_up):
+        # w2(act(gate_up))[0] with the SwiGLU inside a convrot_fp8 w2's rotate
+        # kernel, or None when w2 does not fold it.
+        if (
+            not self.w2_may_fold_swiglu
+            # The fold rounds like SiluAndMul; a replaced act (Ming) rounds otherwise.
+            or type(self.act) is not SiluAndMul
+            or torch.compiler.is_compiling()
+        ):
+            return None
+        # Views of the packed w13 output: a contiguous copy would cost the fold.
+        gate, up = gate_up.chunk(2, dim=-1)
+        # Re-checked per call: LoRA mounting swaps w2 for a wrapper.
+        if not convrot_fuses_silu_mul_input(
+            linear=self.w2, gate=gate, up=up, activation_rounding=False
+        ):
+            return None
+        return apply_convrot_silu_mul_input(
+            linear=self.w2, gate=gate, up=up, activation_rounding=False
+        )
 
     def forward(self, x):
-        out, _ = self.w2(self.hidden(x))
+        gate_up, _ = self.w13(x)
+        out = self.fused_swiglu_down(gate_up)
+        if out is None:
+            out, _ = self.w2(self.act(gate_up))
         return out
 
 
@@ -299,6 +436,10 @@ class ZImageHeadPaddingWorkspace:
 
 
 class ZImageAttention(nn.Module):
+    # Per-part qkv GEMMs trade host time for GPU time, which pays on a CC 10.3
+    # build from 4096 rows up, where the forward is GPU-bound.
+    split_qkv_min_rows = 4096
+
     def __init__(
         self,
         dim: int,
@@ -317,8 +458,8 @@ class ZImageAttention(nn.Module):
         self.num_kv_heads = num_kv_heads
         self.qk_norm = qk_norm
         self._head_padding_workspace = ZImageHeadPaddingWorkspace()
-        self.enable_zimage_qk_fusion = (
-            quant_config is None and norm_cls is ZImageRMSNorm
+        self.enable_zimage_qk_fusion = _keeps_native_norm_fusion(
+            quant_config=quant_config, norm_cls=norm_cls
         )
 
         tp_size = get_tp_world_size()
@@ -376,6 +517,20 @@ class ZImageAttention(nn.Module):
             self.norm_q = None
             self.norm_k = None
 
+        # The q / k fold's module is built with the layers, like the method's
+        # own, never inside a forward; only a to_qkv that can fold pays for it.
+        if (
+            self.qk_norm
+            and self.enable_zimage_qk_fusion
+            and self.use_fused_qkv
+            and self.head_dim == ZIMAGE_QK_FOLD_HEAD_DIM
+            and convrot_splits_output(layer=self.to_qkv, sizes=[dim, kv_dim, kv_dim])
+        ):
+            reason = convrot_zimage_qk_fold_unavailable_reason()
+            if reason is not None and not _QK_FOLD_FUSION.disabled:
+                logger.warning("Disabling %s: %s", _QK_FOLD_FUSION.name, reason)
+                _QK_FOLD_FUSION.disable()
+
         self.to_out = nn.ModuleList(
             [
                 RowParallelLinear(
@@ -406,6 +561,102 @@ class ZImageAttention(nn.Module):
             use_precomputed_cache=False,
         )
 
+    def _project_qk_folded(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        sizes: List[int],
+        rope_cos_sin_cache: Optional[torch.Tensor],
+        rope_positions: Optional[torch.Tensor],
+        rope_freqs_complex: Optional[torch.Tensor],
+        input_norm: Optional[Tuple[torch.Tensor, ZImageRMSNorm]] = None,
+        norm_folds: bool = False,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """(q, k, v) as ``[1, S, H, D]`` with the QK norm and the RoPE applied in
+        the epilogue of the convrot_fp8 q + k GEMM; ``None`` keeps the split path.
+
+        Only for the call in which the unfused path hands flashinfer row s of
+        the 2D cos | sin table for token s: one sample, no positions.
+        ``rope_freqs_complex`` is that table as cos + i sin (``_build_rope_cache``).
+        With ``norm_folds`` (``norm_scale_folds_into`` holds for ``input_norm``)
+        the rotate of this projection computes the block's norm as well, once
+        that fold is verified.
+        """
+        seq_len = hidden_states.shape[1]
+        eps = self.norm_q.variance_epsilon
+        q_weight, k_weight = self.norm_q.weight.data, self.norm_k.weight.data
+        if not (
+            hidden_states.shape[0] == 1
+            and hidden_states.dtype is torch.bfloat16
+            and rope_cos_sin_cache is not None
+            and rope_positions is None
+            and rope_freqs_complex is not None
+            and rope_freqs_complex.dtype is torch.complex64
+            and rope_freqs_complex.shape == (seq_len, self.head_dim // 2)
+            and rope_freqs_complex.is_contiguous()
+            and self.norm_k.variance_epsilon == eps
+            and q_weight.dtype is torch.bfloat16
+            and k_weight.dtype is torch.bfloat16
+            and q_weight.device == k_weight.device == hidden_states.device
+            and _QK_FOLD_FUSION.can_attempt_once()
+            and convrot_folds_zimage_qk_norm_rope(
+                layer=self.to_qkv, sizes=sizes, head_dim=self.head_dim, rows=seq_len
+            )
+        ):
+            return None
+        rmsnorm_scale = None
+        if input_norm is not None:
+            scale, norm = input_norm
+            # The norm joins this fold's rotate only once its own first sight
+            # passed, so a norm fold that fails there costs this fold nothing.
+            if norm_folds and _NORM_SCALE_FOLD.verified:
+                rmsnorm_scale = (norm.weight.data, scale, norm.variance_epsilon)
+            else:
+                hidden_states = zimage_rmsnorm_scale(hidden_states, scale, norm)
+
+        def project(v_batch: bool):
+            return apply_convrot_zimage_qk_norm_rope(
+                x=hidden_states,
+                layer=self.to_qkv,
+                sizes=sizes,
+                norm_weights=(q_weight, k_weight),
+                rope=rope_freqs_complex,
+                eps=eps,
+                rmsnorm_scale=rmsnorm_scale,
+                v_batch=v_batch,
+            )
+
+        try:
+            # v joins the q + k launch only once that fold's own first sight
+            # passed; its first call also runs the v GEMM and compares.
+            if (
+                _QK_FOLD_FUSION.verified
+                and _V_BATCH_FUSION.can_attempt_once()
+                and convrot_folds_zimage_v_batch(
+                    layer=self.to_qkv, sizes=sizes, rows=seq_len
+                )
+            ):
+                first_sight = not _V_BATCH_FUSION.verified
+                q, k, v = _V_BATCH_FUSION.run(
+                    lambda: project(True),
+                    lambda: project(False),
+                    equal=tensors_equal,
+                    logger=logger,
+                )
+                if first_sight and _V_BATCH_FUSION.verified:
+                    logger.info("%s: verified bit-exact, engaged", _V_BATCH_FUSION.name)
+            else:
+                q, k, v = project(False)
+        except Exception as exc:
+            # a failed launch keeps the split path
+            _QK_FOLD_FUSION.on_exception(exc, logger=logger)
+            return None
+        return (
+            q.view(1, seq_len, self.local_num_heads, self.head_dim),
+            k.view(1, seq_len, self.local_num_kv_heads, self.head_dim),
+            v.view(1, seq_len, self.local_num_kv_heads, self.head_dim),
+        )
+
     def _pad_heads(
         self, tensor: torch.Tensor, *, slot: int, pad_heads: int, reuse: bool
     ) -> torch.Tensor:
@@ -419,52 +670,104 @@ class ZImageAttention(nn.Module):
             )
         return self._head_padding_workspace.pad(tensor, slot=slot, pad_heads=pad_heads)
 
-    def forward(
+    def _project_qkv(
         self,
         hidden_states: torch.Tensor,
-        freqs_cis: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        rope_cos_sin_cache: Optional[torch.Tensor] = None,
-        rope_positions: Optional[torch.Tensor] = None,
-        attn_mask: Optional[torch.Tensor] = None,
-        attn_mask_meta: Optional[dict] = None,
-        num_replicated_prefix: int = 0,
-        num_replicated_suffix: int = 0,
-        skip_sequence_parallel_override: bool = False,
         *,
-        rope_freqs_complex: Optional[torch.Tensor] = None,
-        project_out: bool = True,
+        try_native_qk_norm: bool,
+        rope_cos_sin_cache: Optional[torch.Tensor],
+        rope_positions: Optional[torch.Tensor],
+        rope_freqs_complex: Optional[torch.Tensor],
+        input_norm: Optional[Tuple[torch.Tensor, ZImageRMSNorm]],
     ):
-        # The fused native qk-norm kernel reads the strided fused-qkv slices
-        # directly and writes contiguous outputs, so q/k materialization is
-        # deferred to it on CUDA.
-        try_native_qk_norm = (
-            self.qk_norm
-            and _is_cuda
-            and self.enable_zimage_qk_fusion
-            and not torch.compiler.is_compiling()
-        )
+        """``(q, k, v, folded, qk_folded)``: the projections as ``[B, S, H, D]``,
+        the (q, k, v) of the convrot_fp8 fold (``None`` where it declined) and
+        whether q, k, v are the fold's, normalized and rotated already."""
+        # (q, k, v) of the fold, and whether they stand in for the path below:
+        # until the fold is verified that path runs too, as its reference.
+        folded = None
+        qk_folded = False
         if self.use_fused_qkv:
-            qkv, _ = self.to_qkv(hidden_states)
-            q, k, v = qkv.split(
-                [
-                    self.local_num_heads * self.head_dim,
-                    self.local_num_kv_heads * self.head_dim,
-                    self.local_num_kv_heads * self.head_dim,
-                ],
-                dim=-1,
-            )
-            if not try_native_qk_norm:
-                q = q.contiguous()
-                k = k.contiguous()
-            v = v.contiguous()
+            q_size = self.local_num_heads * self.head_dim
+            kv_size = self.local_num_kv_heads * self.head_dim
+            sizes = [q_size, kv_size, kv_size]
+            # Only where the native qk-norm reads q and k strided (never in a
+            # compiled graph); the eager norm would copy them.
+            if (
+                try_native_qk_norm
+                and hidden_states.shape[:-1].numel() >= self.split_qkv_min_rows
+                # Re-checked per call: LoRA mounting swaps to_qkv for a wrapper.
+                and convrot_splits_output(layer=self.to_qkv, sizes=sizes)
+                # This schedule is tuned for the CC 10.3 build of the kernels.
+                and convrot_fp8_targets_cc103()
+            ):
+                parts = [q_size + kv_size, kv_size]
+                norm_folds = input_norm is not None and norm_scale_folds_into(
+                    layer=self.to_qkv,
+                    sizes=parts,
+                    x=hidden_states,
+                    scale=input_norm[0],
+                    norm=input_norm[1],
+                )
+                folded = self._project_qk_folded(
+                    hidden_states,
+                    sizes=sizes,
+                    rope_cos_sin_cache=rope_cos_sin_cache,
+                    rope_positions=rope_positions,
+                    rope_freqs_complex=rope_freqs_complex,
+                    input_norm=input_norm,
+                    norm_folds=norm_folds,
+                )
+                qk_folded = folded is not None and _QK_FOLD_FUSION.verified
+                if not qk_folded:
+                    # A GEMM of its own writes v contiguous, without the copy
+                    # below; q and k share one GEMM.
+                    if norm_folds:
+                        qk, v = apply_folded_norm_scale(
+                            layer=self.to_qkv,
+                            sizes=parts,
+                            x=hidden_states,
+                            scale=input_norm[0],
+                            norm=input_norm[1],
+                        )
+                    else:
+                        qk, v = apply_convrot_split_output(
+                            x=_apply_input_norm(hidden_states, input_norm),
+                            layer=self.to_qkv,
+                            sizes=parts,
+                        )
+                    q, k = qk.split([q_size, kv_size], dim=-1)
+            else:
+                qkv, _ = self.to_qkv(_apply_input_norm(hidden_states, input_norm))
+                q, k, v = qkv.split(sizes, dim=-1)
+                if not try_native_qk_norm:
+                    q = q.contiguous()
+                    k = k.contiguous()
+                v = v.contiguous()
         else:
+            hidden_states = _apply_input_norm(hidden_states, input_norm)
             q, _ = self.to_q(hidden_states)
             k, _ = self.to_k(hidden_states)
             v, _ = self.to_v(hidden_states)
-        q = q.view(*q.shape[:-1], self.local_num_heads, self.head_dim)
-        k = k.view(*k.shape[:-1], self.local_num_kv_heads, self.head_dim)
-        v = v.view(*v.shape[:-1], self.local_num_kv_heads, self.head_dim)
+        if qk_folded:
+            q, k, v = folded
+        else:
+            q = q.view(*q.shape[:-1], self.local_num_heads, self.head_dim)
+            k = k.view(*k.shape[:-1], self.local_num_kv_heads, self.head_dim)
+            v = v.view(*v.shape[:-1], self.local_num_kv_heads, self.head_dim)
+        return q, k, v, folded, qk_folded
 
+    def _qk_norm_rope(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        try_native_qk_norm: bool,
+        rope_cos_sin_cache: Optional[torch.Tensor],
+        rope_positions: Optional[torch.Tensor],
+        rope_freqs_complex: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The QK norm and the RoPE on projected q and k."""
         fused_qk = None
         if try_native_qk_norm:
             fused_qk = zimage_native_qk_rmsnorm(
@@ -512,6 +815,61 @@ class ZImageAttention(nn.Module):
                 cos_sin_cache=rope_cos_sin_cache,
                 positions=rope_positions,
             )
+        return q, k
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        freqs_cis: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        rope_cos_sin_cache: Optional[torch.Tensor] = None,
+        rope_positions: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+        attn_mask_meta: Optional[dict] = None,
+        num_replicated_prefix: int = 0,
+        num_replicated_suffix: int = 0,
+        skip_sequence_parallel_override: bool = False,
+        *,
+        rope_freqs_complex: Optional[torch.Tensor] = None,
+        project_out: bool = True,
+        input_norm: Optional[Tuple[torch.Tensor, ZImageRMSNorm]] = None,
+    ):
+        # With input_norm = (scale, norm) the projections read
+        # zimage_rmsnorm_scale(hidden_states, scale, norm): the block leaves its
+        # norm here so a convrot_fp8 to_qkv can fold it into its rotate.
+        # The fused native qk-norm kernel reads the strided fused-qkv slices
+        # directly and writes contiguous outputs, so q/k materialization is
+        # deferred to it on CUDA.
+        try_native_qk_norm = (
+            self.qk_norm
+            and _is_cuda
+            and self.enable_zimage_qk_fusion
+            and not torch.compiler.is_compiling()
+        )
+        q, k, v, folded, qk_folded = self._project_qkv(
+            hidden_states,
+            try_native_qk_norm=try_native_qk_norm,
+            rope_cos_sin_cache=rope_cos_sin_cache,
+            rope_positions=rope_positions,
+            rope_freqs_complex=rope_freqs_complex,
+            input_norm=input_norm,
+        )
+        # A verified fold's q and k left their GEMM normalized and rotated.
+        if not qk_folded:
+            q, k = self._qk_norm_rope(
+                q=q,
+                k=k,
+                try_native_qk_norm=try_native_qk_norm,
+                rope_cos_sin_cache=rope_cos_sin_cache,
+                rope_positions=rope_positions,
+                rope_freqs_complex=rope_freqs_complex,
+            )
+            if folded is not None:
+                # First sight: the fold must return the bits of the path above.
+                q, k, v = _QK_FOLD_FUSION.accept_or_fallback(
+                    folded, (q, k, v), equal=tensors_equal, logger=logger
+                )
+                if _QK_FOLD_FUSION.verified:
+                    logger.info("%s: verified bit-exact, engaged", _QK_FOLD_FUSION.name)
 
         pad_heads = 0
         # Only the Ulysses exchange splits the heads over the ranks. Layers that
@@ -561,6 +919,8 @@ class ZImageAttention(nn.Module):
 
 
 class ZImageTransformerBlock(nn.Module):
+    norm_scale_may_fold = False
+
     def __init__(
         self,
         layer_id: int,
@@ -579,8 +939,11 @@ class ZImageTransformerBlock(nn.Module):
         self.head_dim = dim // n_heads
         self.layer_id = layer_id
         self.modulation = modulation
-        self.enable_zimage_native_norm_fusion = (
-            quant_config is None and norm_cls is ZImageRMSNorm
+        self.enable_zimage_native_norm_fusion = _keeps_native_norm_fusion(
+            quant_config=quant_config, norm_cls=norm_cls
+        )
+        self.norm_scale_may_fold = self.enable_zimage_native_norm_fusion and isinstance(
+            quant_config, ConvRotFp8Config
         )
 
         self.attention = ZImageAttention(
@@ -647,6 +1010,13 @@ class ZImageTransformerBlock(nn.Module):
             x, scale, norm, self.enable_zimage_native_norm_fusion
         )
 
+    def _one_plus(self, scale):
+        # 1.0 + scale; left to the rotate that folds the norm where one may
+        # (never in a compiled graph, where the fold declines).
+        if self.norm_scale_may_fold and not torch.compiler.is_compiling():
+            return OnePlusScale(scale)
+        return 1.0 + scale
+
     def _norm_tanh_mul_add(self, x, gate, residual, norm):
         return zimage_rmsnorm_tanh_mul_add(
             x, gate, residual, norm, self.enable_zimage_native_norm_fusion
@@ -673,15 +1043,22 @@ class ZImageTransformerBlock(nn.Module):
             scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
                 1
             ).chunk(4, dim=2)
-            scale_msa = 1.0 + scale_msa
+            scale_msa = self._one_plus(scale_msa)
 
             # Attention block
             peer_partials = self.enable_zimage_native_norm_fusion
+            # The fold reproduces the native norm kernel, so it is offered only
+            # where that kernel is the chain in use.
+            attn_norm = (scale_msa, self.attention_norm1) if peer_partials else None
             attn_hidden = self.attention(
-                self._norm_scale(
-                    x,
-                    scale_msa,
-                    self.attention_norm1,
+                (
+                    x
+                    if peer_partials
+                    else self._norm_scale(
+                        x,
+                        scale_msa,
+                        self.attention_norm1,
+                    )
                 ),
                 freqs_cis=freqs_cis,
                 rope_cos_sin_cache=rope_cos_sin_cache,
@@ -693,6 +1070,7 @@ class ZImageTransformerBlock(nn.Module):
                 skip_sequence_parallel_override=skip_sequence_parallel_override,
                 rope_freqs_complex=rope_freqs_complex,
                 project_out=not peer_partials,
+                input_norm=attn_norm,
             )
             # two-rank TP: the norm kernels add both ranks' partial sums of
             # to_out and w2 as they read them, instead of an all-reduce
@@ -701,21 +1079,46 @@ class ZImageTransformerBlock(nn.Module):
                 if peer_partials
                 else attn_hidden
             )
-            x, ffn_in = zimage_rmsnorm_tanh_mul_add(
-                attn_out,
-                gate_msa,
-                x,
-                self.attention_norm2,
-                peer_partials,
-                1.0 + scale_mlp,
-                self.ffn_norm1,
-            )
+            # Shared by the peer-partial epilogue and the FFN norm below.
+            ffn_scale = self._one_plus(scale_mlp)
+            gate_up = None
+            if peer_partials and not isinstance(attn_out, PartialSum):
+                x = self._norm_tanh_mul_add(
+                    attn_out,
+                    gate_msa,
+                    x,
+                    self.attention_norm2,
+                )
+                # a convrot_fp8 w13 computes ffn_norm1 in its rotate
+                gate_up = self.feed_forward.folded_norm_gate_up(
+                    x, ffn_scale, self.ffn_norm1
+                )
+                if gate_up is None:
+                    ffn_in = self._norm_scale(
+                        x,
+                        _stored_scale(ffn_scale),
+                        self.ffn_norm1,
+                    )
+            else:
+                x, ffn_in = zimage_rmsnorm_tanh_mul_add(
+                    attn_out,
+                    gate_msa,
+                    x,
+                    self.attention_norm2,
+                    peer_partials,
+                    ffn_scale,
+                    self.ffn_norm1,
+                )
 
             # FFN block
             if peer_partials:
-                ffn_out = row_parallel_deferred(
-                    self.feed_forward.w2, self.feed_forward.hidden(ffn_in), x
-                )
+                if gate_up is None:
+                    gate_up, _ = self.feed_forward.w13(ffn_in)
+                ffn_out = self.feed_forward.fused_swiglu_down(gate_up)
+                if ffn_out is None:
+                    ffn_out = row_parallel_deferred(
+                        self.feed_forward.w2, self.feed_forward.act(gate_up), x
+                    )
             else:
                 ffn_out = self.feed_forward(ffn_in)
             x = self._norm_tanh_mul_add(ffn_out, gate_mlp, x, self.ffn_norm2)

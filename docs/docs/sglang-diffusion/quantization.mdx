@@ -559,6 +559,65 @@ calls, which keeps them on comfy_kitchen's data-parallel CUTLASS config; on
 MiniMax-H3 with comfy-kitchen 0.2.37 the extra calls and output copies cost more
 than they save.
 
+### ConvRot FP8
+
+`--quantization convrot_fp8` is the ConvRot W8A8 quantization of the section
+above with FP8 e4m3 codes in place of INT8: the DiT linears are rotated and
+quantized at load from a stock BF16/FP16 checkpoint, with no calibration data
+and no serialized format. Each quantized linear then runs SGLang's JIT-compiled
+ops: a rotate-and-quantize kernel and an FP8 GEMM that dequantizes and adds the
+bias, with the glue around the linear fused into them where the model allows.
+It runs on Blackwell GPUs only (CC 10.0 and 10.3) and has no second backend:
+the ops compile on first use like the `jit` backend above, which needs `nvcc`
+on the machine.
+
+```bash
+sglang generate \
+  --model-path Qwen/Qwen-Image \
+  --quantization convrot_fp8 \
+  --prompt "a beautiful sunset" \
+  --save-output
+```
+
+CC 10.0 (B200, GB200) runs the unfused path, apart from the shared rotate and
+the GELU input; the other fused kernels need CC 10.3 (B300) and the default JIT
+compile target. A fused form returns the bits of its chain on BF16 activations:
+
+- Qwen-Image: one rotate for a block's Q/K/V projections; the FFN GELU inside
+  the down-projection's rotate.
+- Qwen-Image 2.1: one rotate for Q/K/V and for the SwiGLU gate/up pair; the
+  LayerNorm modulation and the SwiGLU inside the rotate; the gated residual add
+  in the GEMM epilogue.
+- Z-Image: the RMSNorm modulation and the SwiGLU inside the rotate; the Q/K
+  RMSNorm and RoPE in the GEMM epilogue with V in the same launch (batch 1,
+  from 4096 tokens).
+
+Denoise time in ms on one B300 at 1024x1024, mean of 3 runs after 2 warm-ups,
+with BF16 and `mxfp8` on the same GPU (on Z-Image, `mxfp8` does not use the
+fused norm kernels that BF16 and `convrot_fp8` run):
+
+| Model | BF16 | `mxfp8` | `convrot_fp8` | vs `mxfp8` | vs BF16 | Peak GPU memory, BF16 -> `convrot_fp8` |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Qwen-Image, 50 steps, CFG 4 | 5896 | 8521 | 4527 | 1.88x | 1.30x | 58.5 -> 39.5 GiB |
+| Qwen-Image 2.1, 40 steps | 1952 | 1447 | 1296 | 1.12x | 1.51x | 37.8 -> 31.3 GiB |
+| Z-Image-Turbo, 9 steps | 325 | 407 | 206 | 1.97x | 1.58x | 23.2 -> 17.4 GiB |
+
+`convrot_fp8` is approximate. Same-seed PSNR against BF16, mean over 24
+(prompt, seed) pairs per model at 1024x1024: Qwen-Image 24.23 dB (`mxfp8`
+23.77 dB), Qwen-Image 2.1 26.99 dB (26.60 dB), Z-Image-Turbo 22.45 dB
+(21.15 dB).
+
+On Qwen-Image, quantizing `img_mod` can shift saturation slightly;
+`--quantization-ignored-layers img_mod` avoids it at about 5 percent denoise
+time and 3.2 GiB.
+
+Limits: a layer whose input width is not a multiple of 256 or whose output
+width is not a multiple of 16 stays in BF16; under TP every row-parallel input
+shard must also be a multiple of 256, or the load stops; FSDP and
+`--quantization-overrides` are not supported. The CC 10.3 forms apply in eager
+BF16 execution: LoRA-wrapped layers, FP16 activations, tensor parallelism and
+`--enable-torch-compile` keep the unfused ops there.
+
 ### Skipping Layers
 
 By default, transformer online quantization quantizes every supported linear
