@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import (
@@ -24,6 +25,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     get_allocator_type,
 )
 from sglang.srt.runtime_context import get_context, get_memory, get_parallel
+from sglang.srt.utils import is_gfx95_supported
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -112,10 +114,15 @@ def _full_kv_and_draft_bytes(pool, drafts) -> int:
     return full_bytes
 
 
-def _estimate_hicache_bytes(
+def _estimate_hicache_bytes_components(
     params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
-) -> int:
-    """Device bytes whose host mirrors scale with the HiCache ratio."""
+) -> tuple[int, int]:
+    """Return ``(scalable_bytes, fixed_bytes)`` for HiCache auto-sizing.
+
+    ``scalable_bytes`` scales linearly with ``hicache_ratio``; ``fixed_bytes``
+    is a ratio-independent host reservation (e.g. gfx950
+    ``SGLANG_HICACHE_MAMBA_HOST_RATIO``).
+    """
     # Every token KV view the pool routes to, and the recurrent state beside it.
     pool = params.token_to_kv_pool_allocator.get_kvcache()
     if not (isinstance(pool, _SIZEABLE_POOLS) or _sub_pool_views(pool)):
@@ -126,30 +133,53 @@ def _estimate_hicache_bytes(
     drafts = params.mtp_draft_device_pools
     if draft_plan is not None and draft_plan.mode == "sidecar":
         drafts = draft_plan.device_pools
-    total = _pool_bytes(pool) + sum(_draft_bytes(pool, draft) for draft in drafts)
+    scalable = _pool_bytes(pool) + sum(_draft_bytes(pool, draft) for draft in drafts)
+    fixed = 0
     if params.req_to_token_pool.holds_state_slots:
         from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
             _effective_hicache_mamba_ratio,
-            _packed_draft_bytes,
+            _mamba_checkpoint_bytes,
+            _should_sync_hicache_mamba_pp,
             _sync_pp_byte_totals,
         )
 
         state_pool = params.token_to_kv_pool_allocator.state.pool
-        state_bytes = _leaf_bytes(state_pool) + sum(
-            _packed_draft_bytes(state_pool, d)
-            for d in getattr(params, "mtp_draft_mamba_pools", ())
+        state_bytes = _mamba_checkpoint_bytes(
+            state_pool, getattr(params, "mtp_draft_mamba_pools", ())
+        )
+        sync_pp = _should_sync_hicache_mamba_pp()
+        full_bytes = (
+            _full_kv_and_draft_bytes(pool, params.mtp_draft_device_pools)
+            if sync_pp
+            else 0
+        )
+        total_full, total_mamba = (
+            _sync_pp_byte_totals(full_bytes, state_bytes)
+            if sync_pp
+            else (full_bytes, state_bytes)
         )
         mamba_ratio = _effective_hicache_mamba_ratio(ratio_mode=True)
         if mamba_ratio is not None:
-            full_bytes = _full_kv_and_draft_bytes(pool, params.mtp_draft_device_pools)
-            total_full, total_mamba = _sync_pp_byte_totals(full_bytes, state_bytes)
             if total_full > 0 and total_mamba > 0:
-                total += int(state_bytes * (total_full * mamba_ratio / total_mamba))
+                scalable += int(state_bytes * (total_full * mamba_ratio / total_mamba))
             else:
-                total += state_bytes
+                scalable += state_bytes
+        elif (
+            is_gfx95_supported()
+            and (env_ratio := envs.SGLANG_HICACHE_MAMBA_HOST_RATIO.get()) is not None
+        ):
+            fixed += int(state_bytes * env_ratio)
         else:
-            total += state_bytes
-    return total
+            scalable += state_bytes
+    return scalable, fixed
+
+
+def _estimate_hicache_bytes(
+    params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
+) -> int:
+    """Device bytes whose host mirrors scale with the HiCache ratio."""
+    scalable, fixed = _estimate_hicache_bytes_components(params, draft_plan)
+    return scalable + fixed
 
 
 @contextmanager
@@ -178,7 +208,7 @@ def auto_size_hicache(
             yield
         return
     requested = get_memory().hicache_ratio
-    device_bytes = _estimate_hicache_bytes(params, draft_plan)
+    scalable_bytes, fixed_bytes = _estimate_hicache_bytes_components(params, draft_plan)
     plain_budget, hugetlb_budget = host_memory_budget_plain_hugetlb(
         allocator, kvcache_device, auto_size=True
     )
@@ -188,7 +218,12 @@ def auto_size_hicache(
         )
         * fraction
     )
-    ratio = min(requested, budget * (1 - _ALLOCATION_SLACK_FRACTION) / device_bytes)
+    available_for_scalable = budget * (1 - _ALLOCATION_SLACK_FRACTION) - fixed_bytes
+    ratio = (
+        min(requested, available_for_scalable / scalable_bytes)
+        if scalable_bytes > 0
+        else (requested if available_for_scalable > 0 else 0.0)
+    )
     # One collective before any pool is built: PP stages own different pool
     # counts, so a per-pool collective could deadlock.
     if torch.distributed.is_initialized():
@@ -213,7 +248,7 @@ def auto_size_hicache(
         budget / 1024**3,
         fraction,
         ranks_per_host(),
-        device_bytes * ratio / 1024**3,
+        (scalable_bytes * ratio + fixed_bytes) / 1024**3,
     )
     with host_memory_budget_scope(
         (int(plain_budget * fraction), int(hugetlb_budget * fraction))
