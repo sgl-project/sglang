@@ -63,6 +63,30 @@ def allocate_symmetric_buffer(
     --enable-symm-mem. It is deregistered and freed when the last view dies.
     The returned flag means a symmetric window only on NCCL >= 2.29.2.
     """
+    buf, window = _allocate_window_buffer(comm, nbytes)
+    return buf, window is not None
+
+
+def allocate_symmetric_window(
+    comm: PyNcclCommunicator, nbytes: int
+) -> Tuple[torch.Tensor, ncclWindow_t]:
+    """Like ``allocate_symmetric_buffer``, but returns the window handle that
+    one-sided RMA (``comm.put_signal``) targets, and raises when NCCL returned
+    none (no cuMem, e.g. NCCL_CUMEM_ENABLE=0). The handle is valid only while a
+    view of the tensor lives.
+    """
+    buf, window = _allocate_window_buffer(comm, nbytes)
+    if window is None:
+        raise RuntimeError(
+            "NCCL returned no symmetric window; one-sided RMA needs NCCL >= 2.29 "
+            "with cuMem allocations (NCCL_CUMEM_ENABLE=1)"
+        )
+    return buf, window
+
+
+def _allocate_window_buffer(
+    comm: PyNcclCommunicator, nbytes: int
+) -> Tuple[torch.Tensor, Optional[ncclWindow_t]]:
     with torch.cuda.device(comm.device):
         ptr = comm.nccl.ncclMemAlloc(nbytes)
         window = None
@@ -91,7 +115,7 @@ def allocate_symmetric_buffer(
             except Exception:
                 logger.exception("Failed to release NCCL buffer after setup failure")
             raise
-    return buf, window is not None
+    return buf, window
 
 
 # C++ source for the NCCL allocator plugin
