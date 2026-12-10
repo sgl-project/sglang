@@ -20,6 +20,9 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
@@ -210,6 +213,13 @@ def _get_indexer_query_shard(
     tp16. Planned once per forward from inputs identical across the group, so
     all ranks take the collective or none do.
     """
+    # Match the eager attention break's full-width layout without capturing
+    # shard lengths derived from the dummy request.
+    if is_in_prefill_graph_scope():
+        print_info_once(
+            "DSA indexer query sharding is off: prefill graph uses full queries"
+        )
+        return None
     if get_attn_tp_context().input_scattered:
         # A scattered input is already sliced.
         print_info_once(

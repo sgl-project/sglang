@@ -92,7 +92,6 @@ from sglang.srt.utils import (
     LazyValue,
     is_cuda,
     is_gfx95_supported,
-    is_hip,
     is_npu,
     is_xpu,
 )
@@ -100,7 +99,6 @@ from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_gfx95_supported = is_gfx95_supported()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
 _use_aiter = use_aiter()

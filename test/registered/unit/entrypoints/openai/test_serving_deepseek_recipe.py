@@ -306,8 +306,8 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 generated, _ = chat._convert_to_internal_request(
                     ChatCompletionRequest(**deepcopy(body))
                 )
-                token_ids = tokenize._tokenize_chat_request(
-                    TokenizeRequest(**deepcopy(body))
+                token_ids = asyncio.run(
+                    tokenize._tokenize_chat_request(TokenizeRequest(**deepcopy(body)))
                 )
                 _, _, engine_prompts, _ = asyncio.run(
                     responses._make_request(

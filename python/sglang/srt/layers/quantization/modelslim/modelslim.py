@@ -220,9 +220,10 @@ class ModelSlimConfig(QuantizationConfig):
 
             is_dsv4 = is_deepseek_v4(hf_config)
         if is_dsv4:
-            from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+            from sglang.srt.model_loader.deepseek_v4_names import (
+                remap_weight_name_to_dpsk_hf_format as remap,
+            )
 
-            remap = DeepseekV4ForCausalLM.remap_weight_name_to_dpsk_hf_format
             quant_config = {
                 (remap(k) if isinstance(k, str) else k): v
                 for k, v in quant_config.items()
