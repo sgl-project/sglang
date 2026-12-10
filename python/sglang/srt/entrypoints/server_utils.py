@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import tempfile
@@ -56,13 +57,27 @@ def set_prometheus_multiproc_dir():
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 
 
-def add_prometheus_middleware(app):
+def add_prometheus_middleware(app, *, cache_ttl_ms: float = 0.0):
+    if not math.isfinite(cache_ttl_ms) or cache_ttl_ms < 0.0:
+        raise ValueError(
+            f"metrics_scrape_cache_ttl_ms must be a finite non-negative number, got {cache_ttl_ms!r}"
+        )
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
     from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
 
     registry = CollectorRegistry()
     multiprocess.MultiProcessCollector(registry)
-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
+    if cache_ttl_ms > 0.0:
+        from sglang.srt.observability.metrics_scrape_cache import CachedMetricsApp
+
+        metrics_app = CachedMetricsApp(registry=registry, cache_ttl_ms=cache_ttl_ms)
+        logger.info(
+            "Mounted cached off-loop Prometheus /metrics endpoint (cache_ttl_ms=%.1f).",
+            cache_ttl_ms,
+        )
+    else:
+        metrics_app = make_asgi_app(registry=registry)
+    metrics_route = Mount("/metrics", metrics_app)
 
     # Workaround for 307 Redirect for /metrics
     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
