@@ -564,5 +564,9 @@ POSITIONAL_FIELD_ORDER = (
     "disaggregation_decode_late_binding",
     "disaggregation_decode_late_binding_threshold",
     "disaggregation_decode_late_binding_ack_timeout",
+    "prefill_chunk_share_min_tokens",
+    "shortest_prefill_small_bypass_tokens",
+    "shortest_prefill_age_cap_s",
+    "shortest_prefill_hard_age_cap_s",
 )
 # fmt: on

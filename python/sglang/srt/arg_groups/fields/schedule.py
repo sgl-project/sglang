@@ -83,6 +83,10 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
     ] = None
+    prefill_chunk_share_min_tokens: A[
+        int,
+        "While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short requests behind a long uncached prompt. Not for --schedule-policy uniboost, which reserves room for shorter prefills itself. With --schedule-policy shortest-prefill-first it only sets the chunked prompt's floor, and only when --shortest-prefill-small-bypass-tokens or --shortest-prefill-age-cap-s is set; that policy reserves room for shorter prefills itself. 0 disables.",
+    ] = 0
     schedule_policy: A[
         str,
         Arg(
@@ -100,6 +104,18 @@ class Schedule(msgspec.Struct):
             ],
         ),
     ] = "fcfs"
+    shortest_prefill_small_bypass_tokens: A[
+        int,
+        "With --schedule-policy shortest-prefill-first, requests with at most this many uncached tokens form a small class that is admitted shortest first ahead of the rest, behind only requests waiting at least the hard age cap; a prompt prefilled in chunks also leaves them room in each batch. 0 disables.",
+    ] = 0
+    shortest_prefill_age_cap_s: A[
+        float,
+        "With --schedule-policy shortest-prefill-first, requests that waited in the prefill queue at least this many seconds go oldest first, after the small class (--shortest-prefill-small-bypass-tokens) and ahead of the other requests. The wait is measured on a clock every rank of the attention group agrees on. 0 disables.",
+    ] = 0.0
+    shortest_prefill_hard_age_cap_s: A[
+        Optional[float],
+        "With --shortest-prefill-age-cap-s, requests that waited at least this many seconds go oldest first ahead of every other request, the small class included. Once one is prefilled in chunks, small requests share each batch with it only beyond --prefill-chunk-share-min-tokens, or beyond half the batch when that is 0. Unset: twice --shortest-prefill-age-cap-s.",
+    ] = None
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",
