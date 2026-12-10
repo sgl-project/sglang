@@ -35,7 +35,7 @@ def simulation_mode_log_message(mode: SimulationMode) -> str:
 
 class C_SglangPrefillAdderHook(BaseHook):
     HOOK_CLASS_NAME = "PrefillAdder"
-    HOOK_MODULE_NAME = "sglang.srt.managers.schedule_policy"
+    HOOK_MODULE_NAME = "sglang.srt.managers.scheduler_components.prefill_admission"
 
     @classmethod
     def hook(cls, target):
