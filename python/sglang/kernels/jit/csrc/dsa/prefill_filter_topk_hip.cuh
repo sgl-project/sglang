@@ -41,6 +41,7 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <hip/hip_runtime.h>
 #include <tvm/ffi/container/tensor.h>
@@ -89,29 +90,6 @@ __device__ __forceinline__ float xor32(float x, int lane) {
   return __builtin_bit_cast(float, (lane & 32) ? r[0] : r[1]);
 }
 
-__device__ __forceinline__ uint32_t wave_inclusive_sum(uint32_t lane, uint32_t v) {
-#pragma unroll
-  for (uint32_t o = 1; o < 64; o <<= 1) {
-    const uint32_t n = __shfl_up(v, o, 64);
-    if (lane >= o) v += n;
-  }
-  return v;
-}
-
-__device__ __forceinline__ uint32_t wave_min(uint32_t v) {
-#pragma unroll
-  for (uint32_t o = 32; o >= 1; o >>= 1)
-    v = min(v, static_cast<uint32_t>(__shfl_xor(v, o, 64)));
-  return v;
-}
-
-__device__ __forceinline__ uint32_t wave_max(uint32_t v) {
-#pragma unroll
-  for (uint32_t o = 32; o >= 1; o >>= 1)
-    v = max(v, static_cast<uint32_t>(__shfl_xor(v, o, 64)));
-  return v;
-}
-
 // The bin b of hist[0, 256) with above(b) < want <= above(b) + hist[b], above(b) the count
 // in the bins over b, by the first Threads (64 to 256) threads of the block, 256 / Threads
 // bins each. The caller synchronises on `hist` before and on the results after.
@@ -130,7 +108,7 @@ find_bin(const uint32_t* hist, uint32_t* scratch, uint32_t want, uint32_t* out_b
     local[b] = on ? hist[tx * kPer + b] : 0u;
     mine += local[b];
   }
-  const uint32_t incl = wave_inclusive_sum(lane, mine);
+  const uint32_t incl = device::warp::inclusive_sum<64>(mine, lane);
   if (on && lane == 63) scratch[wave] = incl;
   __syncthreads();
   if (on) {
@@ -411,8 +389,8 @@ __global__ __launch_bounds__(kThrThreads) void sample_threshold_kernel(
     lo_key = min(lo_key, key);
     hi_key = max(hi_key, key);
   }
-  lo_key = wave_min(lo_key);
-  hi_key = wave_max(hi_key);
+  lo_key = device::warp::reduce_min<64>(lo_key);
+  hi_key = device::warp::reduce_max<64>(hi_key);
   if ((tx & 63) == 0) {
     atomicMin(&s_min, lo_key);
     atomicMax(&s_max, hi_key);
@@ -521,8 +499,8 @@ repair_row(SelectSmem& s, const ScoreInputs& in, int row, int32_t base, int32_t*
       k_max = max(k_max, static_cast<uint32_t>(c >> 32));
     }
   });
-  k_min = wave_min(k_min);
-  k_max = wave_max(k_max);
+  k_min = device::warp::reduce_min<64>(k_min);
+  k_max = device::warp::reduce_max<64>(k_max);
   if (lane == 0) {
     atomicMin(&s.min_hi, k_min);
     atomicMax(&s.max_hi, k_max);
@@ -608,8 +586,8 @@ __global__ __launch_bounds__(kSelThreads) void candidate_topk_kernel(
     k_min = min(k_min, key);
     k_max = max(k_max, key);
   }
-  k_min = wave_min(k_min);
-  k_max = wave_max(k_max);
+  k_min = device::warp::reduce_min<64>(k_min);
+  k_max = device::warp::reduce_max<64>(k_max);
   if ((tx & 63) == 0) {
     atomicMin(&s.min_hi, k_min);
     atomicMax(&s.max_hi, k_max);
