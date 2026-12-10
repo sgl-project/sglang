@@ -339,7 +339,7 @@ class EICStorage(HiCacheStorage):
         target_sizes: Optional[Any] = None,
     ) -> bool:
         if len(keys) == 0:
-            return True
+            return []
         if self.use_zero_copy:
             return self.zero_copy_batch_set(keys, values)
         else:
@@ -374,7 +374,7 @@ class EICStorage(HiCacheStorage):
 
     def _batch_exists_impl(self, keys) -> List[bool]:
         if len(keys) == 0:
-            return 0
+            return []
         eic_keys = self._get_eic_key(keys)
         logger.debug(f"eic exists {len(keys)}")
         result = []
@@ -387,13 +387,18 @@ class EICStorage(HiCacheStorage):
             exist_option = eic.ExistOption()
             exist_option.ns = self.eic_namespace
             status_code, exist_outcome = self.connection.mexist(keys_vec, exist_option)
-            if status_code != eic.StatusCode.SUCCESS:
+            if (
+                status_code in (eic.StatusCode.SUCCESS, eic.StatusCode.PARTIAL_FAILED)
+                and exist_outcome is not None
+                and len(exist_outcome.status_codes) == len(batch_keys)
+            ):
+                for err_code in exist_outcome.status_codes:
+                    result.append(err_code == eic.StatusCode.SUCCESS)
+            else:
                 logger.error(
                     f"eic exists {len(keys)} failed, status_code {status_code}"
                 )
                 result.extend([False] * len(batch_keys))
-            for err_code in exist_outcome.status_codes:
-                result.append(err_code == eic.StatusCode.SUCCESS)
         return result
 
     def exists(self, key) -> bool:
@@ -432,7 +437,7 @@ class EICStorage(HiCacheStorage):
     def zero_copy_batch_set(self, keys: List[str], values: List[torch.Tensor]) -> bool:
         logger.debug(f"eic zero copy set {len(keys)} keys")
         if len(keys) == 0:
-            return True
+            return []
         eic_keys = self._get_eic_key(keys)
         keys_vec = eic.StringVector()
         vals_vec = eic.IOBuffers()
@@ -514,7 +519,7 @@ class EICStorage(HiCacheStorage):
         assert len(keys) == len(values)
         logger.debug(f"eic generic set {len(keys)} keys")
         if len(keys) == 0:
-            return True
+            return []
         eic_keys = self._get_eic_key(keys)
         keys_vec = eic.StringVector()
         vals_vec = eic.IOBuffers()
@@ -577,7 +582,24 @@ class EICStorage(HiCacheStorage):
             for item in items:
                 self.kv_cache_write_mem_pool.free_to_mempool(item.data_ptr())
 
-        err_code = set_outcome.status_codes[0]
+        status_codes = (
+            getattr(set_outcome, "status_codes", None)
+            if set_outcome is not None
+            else None
+        )
+        if status_code == eic.StatusCode.PARTIAL_FAILED and (
+            status_codes is not None and len(status_codes) == len(keys)
+        ):
+            status_mask = [code == eic.StatusCode.SUCCESS for code in status_codes]
+            logger.error(
+                f"set data key {len(eic_keys)} partial failed, "
+                f"status_codes {status_codes}"
+            )
+            return status_mask
+        if status_code != eic.StatusCode.SUCCESS or not status_codes:
+            return [False] * len(keys)
+
+        err_code = status_codes[0]
         if err_code != eic.StatusCode.SUCCESS:
             logger.error(f"set data key {len(eic_keys)} failed, err_code {err_code}")
             return [False] * len(keys)
