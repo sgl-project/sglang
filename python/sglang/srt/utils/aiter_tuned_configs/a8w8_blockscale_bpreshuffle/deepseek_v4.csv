@@ -31,4 +31,4 @@ aiter_pr,gfx,cu_num,M,N,K,libtype,kernelId,splitK,us,kernelName,tflops,bw,errRat
 6029,gfx950,256,256,8192,1536,triton,0,0,10.1142,triton,636.97,1.70,0.0,asm,16,1,_ZN5aiter42fp8gemm_bf16_blockscale_BpreShuffle_64x128E
 6029,gfx950,256,416,8192,1536,triton,0,0,13.0308,triton,803.40,1.54,0.0,ck,14,0,a8w8_blockscale_bpreshuffle_1x128x128_256x64x128x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8_2x1_intrawave_v1
 6029,gfx950,256,448,8192,1536,triton,0,0,13.1352,triton,858.33,1.57,0.0,ck,14,2,a8w8_blockscale_bpreshuffle_1x128x128_256x64x128x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8_2x1_intrawave_v1
-9506,gfx950,256,192,7168,768,ck,10,0,7.2075,a8w8_blockscale_bpreshuffle_1x128x128_256x32x64x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8_2x1_intrawave_v1,293.3,1166.15,0.0,cktile,15,0,a8w8_blockscale_cktile_16x128x256_1x4x1_16x16x64_intrawave_0x1x0_3
+9506,gfx950,256,192,7168,768,ck,10,0,7.2075,a8w8_blockscale_bpreshuffle_1x128x128_256x32x64x128_16x16_16x16_8x32x1_8x32x1_1x32x1x8_8_2x1_intrawave_v1,293.3,1.17,0.0,cktile,15,0,a8w8_blockscale_cktile_16x128x256_1x4x1_16x16x64_intrawave_0x1x0_3
