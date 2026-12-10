@@ -1167,6 +1167,69 @@ def _check_out_slots(out_slots: int | None, topm: int, out_idx: torch.Tensor) ->
     return M
 
 
+def prefill_score_geometry(
+    *,
+    row2req: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    context_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    W: int,
+    block_size: int,
+    local_blocks: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row score geometry, identical for every DASH layer of one step.
+
+    ``req`` maps a token row to its request; ``keep`` masks block columns that
+    are causal-remote and still inside the request's live length. Both depend
+    only on batch geometry, so the backend builds them once per prefill step.
+    """
+    dev = row2req.device
+    rows = torch.arange(int(row2req.shape[0]), device=dev, dtype=torch.int64)
+    req = row2req.to(torch.int64)
+    cu = cu_seqlens_q.to(torch.int64)
+    ctx = context_lens.to(torch.int64)
+    seq = seq_lens.to(torch.int64)
+    q_blk = (ctx[req] + (rows - cu[req])) // block_size
+    col = torch.arange(W, device=dev, dtype=torch.int64)
+    keep = (col[None, :] <= (q_blk - local_blocks)[:, None]) & (
+        col[None, :] * block_size < seq[req][:, None]
+    )
+    return req, keep
+
+
+def _launch_prefill_scores_torch(
+    *,
+    idx_q: torch.Tensor,
+    k_bar: torch.Tensor,
+    block_table: torch.Tensor,
+    req: torch.Tensor,
+    keep: torch.Tensor,
+    out: torch.Tensor,
+    off: int,
+    n: int,
+    W: int,
+    inv_sqrt_d: float,
+    cu_seqlens_q_host: list[int],
+) -> None:
+    """Score pass as one [rows, d] x [d, W] matmul per request.
+
+    The per-query vector dot in ``_score_prefill_kernel`` leaves the cube idle;
+    rows are contiguous per request, so the same scores are a small GEMM. The
+    causal-remote and live-length mask still applies per (query, block).
+    """
+    for r in range(len(cu_seqlens_q_host) - 1):
+        lo = max(off, cu_seqlens_q_host[r])
+        hi = min(off + n, cu_seqlens_q_host[r + 1])
+        if hi <= lo:
+            continue
+        pages = block_table[r, :W].to(torch.int64)
+        kb = k_bar.index_select(0, pages)
+        s = torch.matmul(idx_q[lo:hi].float(), kb.t()) * inv_sqrt_d
+        s.clamp_(min=-ACT_CLAMP, max=ACT_CLAMP)
+        out[lo - off : hi - off].copy_(s)
+    out.masked_fill_(~keep[off : off + n], SCORE_NEG)
+
+
 @torch.no_grad()
 def route_prefill_triton(
     *,
@@ -1191,6 +1254,8 @@ def route_prefill_triton(
     q_chunk: int = 2048,
     out_slots: int | None = None,
     score_buf: torch.Tensor | None = None,
+    cu_seqlens_q_host: list[int] | None = None,
+    score_geom: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
     """Fused chunked prefill routing into caller-owned output buffers.
 
@@ -1212,26 +1277,54 @@ def route_prefill_triton(
     has_img = image_allow is not None
     img_all = image_allow.contiguous() if has_img else None
     budget_c = max(1, min(int(budget or M), M))
+    use_torch_scores = (
+        idx_q.device.type == "npu" and cu_seqlens_q_host is not None
+    )
+    if use_torch_scores and score_geom is None:
+        score_geom = prefill_score_geometry(
+            row2req=row2req,
+            cu_seqlens_q=cu_seqlens_q,
+            context_lens=context_lens,
+            seq_lens=seq_lens,
+            W=W,
+            block_size=block_size,
+            local_blocks=local_blocks,
+        )
     off = 0
     for off in range(0, total_q, QC):
         n = min(QC, total_q - off)
         sc_v = sc[:n]
         img = img_all[off : off + n] if has_img else sc_v  # dummy ptr when unused
-        _launch_prefill_scores(
-            rows=n,
-            row_off=off,
-            idx_q=idx_q,
-            k_bar=k_bar,
-            block_table=block_table,
-            seq_lens=seq_lens,
-            cu_seqlens_q=cu_seqlens_q,
-            context_lens=context_lens,
-            row2req=row2req,
-            out=sc_v,
-            W=W,
-            block_size=block_size,
-            local_blocks=local_blocks,
-        )
+        if use_torch_scores:
+            _launch_prefill_scores_torch(
+                idx_q=idx_q,
+                k_bar=k_bar,
+                block_table=block_table,
+                req=score_geom[0],
+                keep=score_geom[1],
+                out=sc_v,
+                off=off,
+                n=n,
+                W=W,
+                inv_sqrt_d=1.0 / (idx_q.shape[-1] ** 0.5),
+                cu_seqlens_q_host=cu_seqlens_q_host,
+            )
+        else:
+            _launch_prefill_scores(
+                rows=n,
+                row_off=off,
+                idx_q=idx_q,
+                k_bar=k_bar,
+                block_table=block_table,
+                seq_lens=seq_lens,
+                cu_seqlens_q=cu_seqlens_q,
+                context_lens=context_lens,
+                row2req=row2req,
+                out=sc_v,
+                W=W,
+                block_size=block_size,
+                local_blocks=local_blocks,
+            )
         _launch_entmax(
             rows=n,
             scores=sc_v,
