@@ -80,6 +80,11 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
             prefix=prefix,
         )
 
+    def post_load_weights(self, is_nextn=True, weight_names=None):
+        super().post_load_weights(is_nextn=True, weight_names=weight_names)
+        if _use_aiter_gfx95:
+            _dsa_qproj_to_bf16(self)
+
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):
             self.fuse_qkv_a_proj = getattr(self.config, "q_lora_rank", None) is not None
@@ -96,11 +101,6 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         return Glm5NextForConditionalGeneration.load_weights(
             self, nextn_weights, is_nextn=True
         )
-
-    def post_load_weights(self, is_nextn=True, weight_names=None):
-        super().post_load_weights(is_nextn=True, weight_names=weight_names)
-        if _use_aiter_gfx95:
-            _dsa_qproj_to_bf16(self)
 
 
 EntryClass = [Glm5NextForConditionalGenerationNextN]
