@@ -8,10 +8,12 @@ os.environ["SGLANG_SIMULATOR_BOOTSTRAP"] = "1"
 import sglang_simulator.hook as sglang_simulator_hook
 from sglang_simulator.simulation.sglang import (
     cache_controller,
+    disaggregation,
     hicache_storage,
     mem_cache_allocator,
     mem_pool_host,
     model_runner,
+    parallel,
     scheduler,
     sgl_kernel_hook,
     unified_radix_cache,
@@ -26,7 +28,7 @@ _HOOKS_INSTALLED = False
 
 
 def install_simulator_hooks() -> None:
-    """Install hooks once in the current Python interpreter."""
+    """Register lazy class hooks without resolving the SGLang runtime."""
     global _HOOKS_INSTALLED
     if _HOOKS_INSTALLED:
         return
@@ -38,10 +40,17 @@ def install_simulator_hooks() -> None:
     sglang_simulator_hook.install_class_hooks(
         [
             scheduler.C_SchedulerHook,
+            scheduler.C_ScheduleBatchHook,
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
+            disaggregation.C_PrefillBootstrapQueueHook,
+            disaggregation.C_DecodeReceiverHook,
+            disaggregation.C_DecodeTransferQueueHook,
+            model_runner.C_ForwardBatchHook,
             model_runner.C_ModelRunnerHook,
             model_runner.C_KVCacheConfiguratorHook,
+            model_runner.C_MambaPoolHook,
+            model_runner.C_PLEStatePoolHook,
             hicache_storage.C_StorageBackendFactory,
             cache_controller.C_HiCacheController,
             cache_controller.C_HybridCacheController,
@@ -49,21 +58,68 @@ def install_simulator_hooks() -> None:
             mem_cache_allocator.C_PagedTokenToKVPoolAllocatorHook,
             mem_pool_host.C_MHATokenToKVPoolHostHook,
             mem_pool_host.C_HostKVCacheHook,
-            mem_pool_host.C_PackedSingleKVPoolHook,
             mem_pool_host.C_GenericHostKVCacheSubclassHook,
         ]
     )
+    from sglang_simulator.compat import is_cpu_engine_enabled
+
+    if is_cpu_engine_enabled():
+        # The mock forward never executes a snapshot kernel. Keep the native
+        # scheduler's tracking slots and checkpoint placement in CPU simulation.
+        from sglang.srt.arg_groups import mamba_hook
+
+        mamba_hook._platform_supports_mamba_cache_extra_buffer = lambda: True
     _HOOKS_INSTALLED = True
+
+
+def install_simulator_runtime_hooks() -> None:
+    """Install transport hooks only when a runtime is actually being started.
+
+    Engine/server startup and spawned schedulers must call this before importing
+    SGLang modules that capture the KV class selector. Configuration probes may
+    import the launcher without choosing a platform or initializing transport.
+    """
+    install_simulator_hooks()
+    disaggregation.install_transport_hooks()
+
+
+def run_simulator_data_parallel_controller_process(*args, **kwargs):
+    # Import the native controller after installing CPU simulation hooks. Its
+    # request types import KV-cache kernels even before it launches a scheduler.
+    install_simulator_hooks()
+    from sglang.srt.managers.data_parallel_controller import (
+        run_data_parallel_controller_process,
+    )
+
+    return run_data_parallel_controller_process(*args, **kwargs)
+
+
+def run_simulator_scheduler_with_init_pipe(callback, pipe):
+    # The native pipe target imports Scheduler when unpickled. Install hooks
+    # first, then delegate the entire rank handshake and pipe lifecycle.
+    install_simulator_hooks()
+    from sglang.srt.managers.data_parallel_controller import (
+        run_scheduler_process_with_init_pipe,
+    )
+
+    return run_scheduler_process_with_init_pipe(callback, pipe)
 
 
 def run_simulator_scheduler_process(*args, **kwargs):
     """Spawn-safe scheduler entry point which installs SGLang Simulator before SGLang imports."""
-    install_simulator_hooks()
+    install_simulator_runtime_hooks()
 
     # Spawned workers do not inherit parent-process monkey patches, so import
     # the scheduler only after installing hooks in this process.
+    from sglang_simulator.compat import is_cpu_engine_enabled
+
     from sglang.srt.managers.scheduler import run_scheduler_process
 
+    if is_cpu_engine_enabled():
+        # Spawn can import GroupCoordinator while unpickling the worker target.
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+        parallel.C_CPUGroupCoordinatorHook.hook(GroupCoordinator)
     return run_scheduler_process(*args, **kwargs)
 
 
