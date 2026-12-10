@@ -336,13 +336,6 @@ def _fused_scale_shift_4d_kernel(
     tl.store(out_ptrs, output, mask=mask)
 
 
-def _needs_int64_offsets(*tensors: torch.Tensor) -> bool:
-    # True when an element offset can pass int32, e.g. [2, 432000, 5120].
-    return any(
-        sum((n - 1) * s for n, s in zip(t.shape, t.stride())) >= 2**31 for t in tensors
-    )
-
-
 @triton.jit(do_not_specialize=["B", "L"])
 def fuse_scale_shift_kernel_blc_opt(
     x_ptr,
@@ -366,14 +359,14 @@ def fuse_scale_shift_kernel_blc_opt(
     SHIFT_IS_SCALAR: tl.constexpr,
     BLOCK_L: tl.constexpr,
     BLOCK_C: tl.constexpr,
-    USE_INT64: tl.constexpr = False,
+    USE_INT64_OFFSETS: tl.constexpr = False,
 ):
     pid_l = tl.program_id(0)
     pid_c = tl.program_id(1)
     pid_b = tl.program_id(2)
 
     l_offsets = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
-    if USE_INT64:
+    if USE_INT64_OFFSETS:
         pid_b = pid_b.to(tl.int64)
         l_offsets = l_offsets.to(tl.int64)
     c_offsets = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -668,12 +661,16 @@ def fuse_scale_shift_kernel(
             block_c = min(1024, triton.next_power_of_2(C))
             block_l = max(1, 4096 // block_c)
         grid = (triton.cdiv(L, block_l), triton.cdiv(C, block_c), B)
-        shift_arg = shift_blc if need_shift_scalar else shift_exp
-        scale_arg = scale_blc if need_scale_scalar else scale_exp
+        # x is contiguous; e.g. [2, 432000, 5120] needs int64 offsets
+        max_offset = max(
+            x.numel() - 1,
+            (B - 1) * sh_sb + (L - 1) * sh_sl + (C - 1) * sh_sc,
+            (B - 1) * s_sb + (L - 1) * s_sl + (C - 1) * s_sc,
+        )
         fuse_scale_shift_kernel_blc_opt[grid](
             x,
-            shift_arg,
-            scale_arg,
+            shift_blc if need_shift_scalar else shift_exp,
+            scale_blc if need_scale_scalar else scale_exp,
             scale_constant,
             output,
             B,
@@ -692,7 +689,7 @@ def fuse_scale_shift_kernel(
             SHIFT_IS_SCALAR=need_shift_scalar,
             BLOCK_L=block_l,
             BLOCK_C=block_c,
-            USE_INT64=_needs_int64_offsets(x, shift_arg, scale_arg),
+            USE_INT64_OFFSETS=max_offset >= 2**31,
             num_warps=4,
             num_stages=2,
         )
