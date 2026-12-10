@@ -53,6 +53,20 @@ def dequantize_rowwise_fp8_weight(
             "FP8 row-wise scale must have shape (out_features,), "
             f"got weight={tuple(weight.shape)} scale={tuple(weight_scale.shape)}"
         )
+    if (
+        weight.is_cuda
+        and weight_scale.is_cuda
+        and weight.dtype is FP8_WEIGHT_DTYPE
+        and dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and weight.stride(1) == 1
+        and weight_scale.is_contiguous()
+        and not torch.compiler.is_compiling()
+    ):
+        from sglang.kernels.ops.quantization.rowwise_fp8_dequant import (
+            dequant_rowwise_fp8_weight,
+        )
+
+        return dequant_rowwise_fp8_weight(weight, weight_scale, dtype)
     return weight.to(dtype) * weight_scale.to(dtype).unsqueeze(1)
 
 

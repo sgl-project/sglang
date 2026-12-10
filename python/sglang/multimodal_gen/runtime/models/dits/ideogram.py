@@ -10,14 +10,18 @@ import torch.nn.functional as F
 from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
     BitExactFusionGate,
+    can_use_fused_inplace_qknorm_rope,
+    fused_inplace_qknorm_rope,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
     fused_silu_mul_bitexact,
+    fused_silu_mul_with_absmax,
     modulate_scale_shift,
     residual_gate_add,
     tensors_equal,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits.ideogram import Ideogram4DiTConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -31,6 +35,7 @@ from sglang.multimodal_gen.runtime.layers.attention import (
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -69,6 +74,52 @@ INPUT_IMAGE_LATENT_INDICATOR = 5
 _IDEOGRAM_ROPE = BitExactFusionGate("Ideogram fused RoPE")
 _IDEOGRAM_SWIGLU = BitExactFusionGate("Ideogram fused SiLU-mul")
 _IDEOGRAM_ZERO_SHIFTS: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+
+
+def _accepts_mxfp8_input(linear: nn.Module) -> bool:
+    return (
+        isinstance(linear, LinearBase)
+        and linear.quant_method is not None
+        and linear.quant_method.accepts_mxfp8_input(linear)
+    )
+
+
+def _accepts_nvfp4_input(linear: nn.Module) -> bool:
+    return (
+        isinstance(linear, LinearBase)
+        and linear.quant_method is not None
+        and linear.quant_method.accepts_nvfp4_input(linear)
+    )
+
+
+def _try_rmsnorm_scale_mxfp8(
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    norm: "Ideogram4RMSNorm",
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    weight = norm.weight.data
+    if not (
+        x.is_cuda
+        and weight.is_cuda
+        and scale.is_cuda
+        and x.dtype is torch.bfloat16
+        and weight.dtype is torch.bfloat16
+        and scale.dtype is torch.bfloat16
+        and x.ndim == 3
+        and x.shape[0] == 1
+        and x.is_contiguous()
+        and weight.ndim == 1
+        and weight.is_contiguous()
+        and scale.shape == (1, 1, x.shape[-1])
+        and x.shape[-1] % 128 == 0
+        and x.shape[-1] <= 8192
+        and not torch.compiler.is_compiling()
+    ):
+        return None
+    from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+
+    _, q, sf = rmsnorm_mxfp8(x, weight, norm.eps, scale=scale, return_bf16=False)
+    return q, sf
 
 
 def _ideogram_rope(
@@ -309,16 +360,54 @@ class Ideogram4Attention(nn.Module):
             use_weight_only_fp8_linears=use_weight_only_fp8_linears,
         )
 
-    def forward(self, x, cos, sin, attn_mask, attn_mask_meta):
-        batch_size, seq_len, _ = x.shape
+    def forward(
+        self,
+        x,
+        cos,
+        sin,
+        attn_mask,
+        attn_mask_meta,
+        *,
+        qknorm_rope_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        output_start: int | None = None,
+    ):
+        batch_size, seq_len = x[0].shape[:2] if isinstance(x, tuple) else x.shape[:2]
         qkv = self.qkv(x).view(
             batch_size, seq_len, 3, self.local_num_heads, self.head_dim
         )
         q, k, v = qkv.unbind(dim=2)
-        q = self.norm_q(q)
-        k = self.norm_k(k)
-        q, k = _ideogram_rope(q, k, cos, sin)
+        if (
+            qknorm_rope_cache is not None
+            and q.is_cuda
+            and q.dtype is torch.bfloat16
+            and not torch.compiler.is_compiling()
+            and self.norm_q.weight.dtype is torch.bfloat16
+            and self.norm_k.weight.dtype is torch.bfloat16
+        ):
+            cos_sin_half, positions = qknorm_rope_cache
+            # q and k share contiguous (batch, seq) stride 3*H*D from qkv.
+            fused_inplace_qknorm_rope(
+                q.view(batch_size * seq_len, self.local_num_heads, self.head_dim),
+                k.view(batch_size * seq_len, self.local_num_heads, self.head_dim),
+                self.norm_q.weight,
+                self.norm_k.weight,
+                cos_sin_half,
+                positions,
+                is_neox=True,
+                eps=self.norm_q.eps,
+                head_dim=self.head_dim,
+                rope_dim=self.head_dim,
+                round_norm_before_rope=True,
+                cache_has_full_width=False,
+            )
+        else:
+            q = self.norm_q(q)
+            k = self.norm_k(k)
+            q, k = _ideogram_rope(q, k, cos, sin)
         out = self.attn(q, k, v, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta)
+        if output_start is not None:
+            out = out[:, output_start:]
+            seq_len = out.shape[1]
         out = out.reshape(batch_size, seq_len, self.local_num_heads * self.head_dim)
         return self.o(out)
 
@@ -361,7 +450,61 @@ class Ideogram4MLP(nn.Module):
         )
 
     def forward(self, x):
-        return self.w2(_ideogram_swiglu(self.w1(x), self.w3(x)))
+        if not isinstance(x, tuple):
+            if _accepts_mxfp8_input(self.w1) and _accepts_mxfp8_input(self.w3):
+                from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
+                    can_use_mxfp8_swizzled,
+                    mxfp8_quantize_swizzled,
+                )
+
+                x2 = x.reshape(-1, x.shape[-1]).contiguous()
+                if can_use_mxfp8_swizzled(x2):
+                    q, s = mxfp8_quantize_swizzled(x2)
+                    x = (q.reshape(*x.shape[:-1], x.shape[-1]), s)
+            elif (
+                _accepts_nvfp4_input(self.w1)
+                and _accepts_nvfp4_input(self.w3)
+                and x.is_cuda
+                and not torch.compiler.is_compiling()
+            ):
+                from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+                    quantize_nvfp4_activation,
+                )
+
+                x = quantize_nvfp4_activation(self.w1, x)
+        gate = self.w1(x)
+        up = self.w3(x)
+        if _accepts_mxfp8_input(self.w2):
+            from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
+                can_use_silu_mul_mxfp8,
+                silu_mul_mxfp8,
+            )
+
+            if can_use_silu_mul_mxfp8(gate, up):
+                return self.w2(silu_mul_mxfp8(gate, up))
+        if (
+            _accepts_nvfp4_input(self.w2)
+            and gate.is_cuda
+            and gate.dtype is torch.bfloat16
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+                quantize_nvfp4_activation,
+            )
+
+            act, amax = fused_silu_mul_with_absmax(gate, up)
+            if (
+                getattr(self.w2, "input_is_parallel", False)
+                and getattr(self.w2, "tp_size", 1) > 1
+            ):
+                amax = self.w2.tp_group.all_reduce(
+                    amax, op=torch.distributed.ReduceOp.MAX
+                )
+            input_scale = (amax / (6.0 * 448.0)).clamp_(min=1e-12)
+            return self.w2(
+                quantize_nvfp4_activation(self.w2, act, input_scale=input_scale)
+            )
+        return self.w2(_ideogram_swiglu(gate, up))
 
 
 def _norm_scale(
@@ -476,24 +619,51 @@ class Ideogram4TransformerBlock(nn.Module):
             use_weight_only_fp8_linears=use_weight_only_fp8_linears,
         )
 
-    def forward(self, x, cos, sin, adaln_input, attn_mask, attn_mask_meta):
+    def forward(
+        self,
+        x,
+        cos,
+        sin,
+        adaln_input,
+        attn_mask,
+        attn_mask_meta,
+        *,
+        qknorm_rope_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
+        output_start: int | None = None,
+    ):
         scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaln_modulation(
             adaln_input
         ).chunk(4, dim=-1)
         enable_fused = (
             FUSED_GATE_RMSNORM.is_enabled(self) and not torch.compiler.is_compiling()
         )
+        attn_in = None
+        if not enable_fused and _accepts_mxfp8_input(self.attention.qkv):
+            attn_in = _try_rmsnorm_scale_mxfp8(x, scale_msa, self.attention_norm1)
+        if attn_in is None:
+            attn_in = _norm_scale(x, scale_msa, self.attention_norm1, enable_fused)
         attn_out = self.attention(
-            _norm_scale(x, scale_msa, self.attention_norm1, enable_fused),
+            attn_in,
             cos=cos,
             sin=sin,
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
+            qknorm_rope_cache=qknorm_rope_cache,
+            output_start=output_start,
         )
+        if output_start is not None:
+            x = x[:, output_start:]
         x = _gate_residual(attn_out, gate_msa, x, self.attention_norm2, enable_fused)
-        ffn_out = self.feed_forward(
-            _norm_scale(x, scale_mlp, self.ffn_norm1, enable_fused)
-        )
+        ffn_in = None
+        if (
+            not enable_fused
+            and _accepts_mxfp8_input(self.feed_forward.w1)
+            and _accepts_mxfp8_input(self.feed_forward.w3)
+        ):
+            ffn_in = _try_rmsnorm_scale_mxfp8(x, scale_mlp, self.ffn_norm1)
+        if ffn_in is None:
+            ffn_in = _norm_scale(x, scale_mlp, self.ffn_norm1, enable_fused)
+        ffn_out = self.feed_forward(ffn_in)
         return _gate_residual(ffn_out, gate_mlp, x, self.ffn_norm2, enable_fused)
 
 
@@ -730,6 +900,9 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         llm_cond: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
         attn_mask_meta: dict | None = None,
+        output_start: int | None = None,
+        step_cache: dict[str, Any] | None = None,
+        enable_fused_qknorm_rope: bool = True,
         **kwargs,
     ) -> torch.Tensor:
         # llm_cond: project_llm_features output, which callers may compute once
@@ -738,33 +911,101 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         param_dtype = self.embed_image_indicator.weight.dtype
         x = x.to(param_dtype)
         t = t.to(param_dtype)
-        indicator = indicator.to(torch.long)
-        output_image_mask = (
-            (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
+        prune_non_image = (
+            output_start is not None
+            and 0 < output_start < x.shape[1]
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
         )
-        x = x * output_image_mask
-        x = self.input_proj(x) * output_image_mask
+        if prune_non_image:
+            if step_cache is not None and "base_cond" in step_cache:
+                base_cond = step_cache["base_cond"]
+            else:
+                indicator_long = indicator.to(torch.long)
+                base_cond = llm_cond + self.embed_image_indicator(
+                    (indicator_long == OUTPUT_IMAGE_INDICATOR).to(torch.long)
+                )
+                if hasattr(self, "reference_latent_indicator"):
+                    base_cond = base_cond + self.reference_latent_indicator(
+                        (indicator_long == INPUT_IMAGE_LATENT_INDICATOR).long()
+                    )
+                if step_cache is not None:
+                    step_cache["base_cond"] = base_cond
+            # Non-image prefix tokens are always zero in x and masked to zero after input_proj.
+            img_proj = self.input_proj(x[:, output_start:])
+            h = torch.cat(
+                (base_cond[:, :output_start], base_cond[:, output_start:] + img_proj),
+                dim=1,
+            )
+        else:
+            indicator_long = indicator.to(torch.long)
+            output_image_mask = (
+                (indicator_long == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
+            )
+            h = self.input_proj(x * output_image_mask) * output_image_mask + llm_cond
+            h = h + self.embed_image_indicator(
+                (indicator_long == OUTPUT_IMAGE_INDICATOR).to(torch.long)
+            )
+            if hasattr(self, "reference_latent_indicator"):
+                h = h + self.reference_latent_indicator(
+                    (indicator_long == INPUT_IMAGE_LATENT_INDICATOR).long()
+                )
         t_cond = self.t_embedding(t)
         if t.dim() == 1:
             t_cond = t_cond.unsqueeze(1)
         adaln_input = F.silu(self.adaln_proj(t_cond))
-        h = x + llm_cond
-        h = h + self.embed_image_indicator(
-            (indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long)
-        )
-        if hasattr(self, "reference_latent_indicator"):
-            h = h + self.reference_latent_indicator(
-                (indicator == INPUT_IMAGE_LATENT_INDICATOR).long()
+        if step_cache is not None and "cos" in step_cache:
+            cos = step_cache["cos"]
+            sin = step_cache["sin"]
+        else:
+            cos, sin = self.rotary_emb(h, position_ids)
+            cos = cos.unsqueeze(2)
+            sin = sin.unsqueeze(2)
+            if step_cache is not None:
+                step_cache["cos"] = cos
+                step_cache["sin"] = sin
+        qknorm_rope_cache = None
+        head_dim = self.config.attention_head_dim
+        if (
+            enable_fused_qknorm_rope
+            and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+            and self.layers
+            and h.is_cuda
+            and h.dtype is torch.bfloat16
+            and cos.dtype is torch.bfloat16
+            and not torch.compiler.is_compiling()
+            and can_use_fused_inplace_qknorm_rope(
+                head_dim=head_dim,
+                rope_dim=head_dim,
+                is_neox=True,
+                dtype=torch.bfloat16,
+                cache_dtype=torch.bfloat16,
+                round_norm_before_rope=True,
+                pack_kv=False,
+                cache_has_full_width=False,
             )
-        cos, sin = self.rotary_emb(h, position_ids)
-        cos = cos.unsqueeze(2)
-        sin = sin.unsqueeze(2)
+        ):
+            if step_cache is not None and "qknorm_rope_cache" in step_cache:
+                qknorm_rope_cache = step_cache["qknorm_rope_cache"]
+            else:
+                half = head_dim // 2
+                bs_seq = cos.shape[0] * cos.shape[1]
+                cos_sin_half = (
+                    torch.cat((cos[:, :, 0, :half], sin[:, :, 0, :half]), dim=-1)
+                    .reshape(bs_seq, head_dim)
+                    .contiguous()
+                )
+                positions = torch.arange(bs_seq, device=h.device, dtype=torch.int32)
+                qknorm_rope_cache = (cos_sin_half, positions)
+                if step_cache is not None:
+                    step_cache["qknorm_rope_cache"] = qknorm_rope_cache
         # ideogram uses -1 padding; varlen meta enables fa packed attention
         if attn_mask is None:
             attn_mask = segment_ids > 0
         if attn_mask_meta is None:
             attn_mask_meta = build_varlen_mask_meta(attn_mask)
-        for layer in self.layers:
+        last_idx = len(self.layers) - 1
+        for idx, layer in enumerate(self.layers):
             h = layer(
                 h,
                 cos=cos,
@@ -772,6 +1013,10 @@ class Ideogram4Transformer2DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
                 adaln_input=adaln_input,
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
+                qknorm_rope_cache=qknorm_rope_cache,
+                output_start=output_start
+                if (prune_non_image and idx == last_idx)
+                else None,
             )
         return self.final_layer(h, c=adaln_input).to(torch.float32)
 

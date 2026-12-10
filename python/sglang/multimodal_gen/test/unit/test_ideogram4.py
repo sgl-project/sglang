@@ -336,6 +336,47 @@ class TestIdeogram4(unittest.TestCase):
         restored = Ideogram46DecodingStage._snapback(minor, reference)
         self.assertEqual(restored.tobytes(), reference.tobytes())
 
+        import cv2
+        import numpy as np
+
+        ref_arr = np.full((256, 256, 3), [40, 80, 120], dtype=np.uint8)
+        edit_arr = ref_arr.copy()
+        edit_arr[80:176, 80:176] = [180, 90, 60]
+        snapped = np.array(
+            Ideogram46DecodingStage._snapback(
+                Image.fromarray(edit_arr), Image.fromarray(ref_arr)
+            )
+        )
+        # Unchanged border snaps back to reference; edited center stays changed.
+        self.assertTrue(np.array_equal(snapped[0, 0], ref_arr[0, 0]))
+        self.assertGreater(
+            int(
+                np.abs(
+                    snapped[128, 128].astype(int) - ref_arr[128, 128].astype(int)
+                ).max()
+            ),
+            50,
+        )
+        # Matches morphological-dilation ring reference within <= 1/255.
+        out_f = edit_arr.astype(np.float32)
+        ref_f = ref_arr.astype(np.float32)
+        diff = cv2.GaussianBlur(np.abs(out_f - ref_f).mean(-1), (0, 0), 8.0)
+        changed = (diff >= 15.0).astype(np.uint8)
+        dist = cv2.distanceTransform(1 - changed, cv2.DIST_L2, 5)
+        alpha = np.clip(1 - dist / 60.0, 0, 1)
+        alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
+        ring = cv2.dilate(changed, kernel).astype(bool) & ~changed.astype(bool)
+        lab = cv2.cvtColor(out_f / 255, cv2.COLOR_RGB2LAB)
+        ref_lab = cv2.cvtColor(ref_f / 255, cv2.COLOR_RGB2LAB)
+        for ch in range(3):
+            lab[..., ch] += ref_lab[..., ch][ring].mean() - lab[..., ch][ring].mean()
+        out_ref = (cv2.cvtColor(lab, cv2.COLOR_LAB2RGB).clip(0, 1) * 255).round()
+        expected = (ref_f * (1 - alpha) + out_ref * alpha).clip(0, 255).astype(np.uint8)
+        self.assertLessEqual(
+            int(np.abs(snapped.astype(int) - expected.astype(int)).max()), 1
+        )
+
     def test_lossless_norm_postprocess_preserves_cpu_reference(self):
         norm = Ideogram4RMSNorm(16, eps=1e-5)
         x = torch.randn(1, 7, 16)

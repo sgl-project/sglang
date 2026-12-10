@@ -147,6 +147,15 @@ del _mod, _fn
 
 register_kernel(
     KernelSpec(
+        op="quantization.dequant_rowwise_fp8_weight",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.quantization.rowwise_fp8_dequant:dequant_rowwise_fp8_weight",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="quantization.mxfp8_quantize_swizzled",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.quantization.mxfp8_swizzled_triton:mxfp8_quantize_swizzled",
