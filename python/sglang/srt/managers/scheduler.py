@@ -84,6 +84,7 @@ import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
+from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
 from sglang.srt.configs.model_config import (
     ModelConfig,
     ModelImpl,
@@ -267,6 +268,7 @@ from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
     ScheduleBatch,
     retract_all,
+    retract_decode,
     schedule_batch_field_names,
     schedule_batch_field_values,
 )
@@ -673,6 +675,8 @@ class Scheduler(
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
 
+        self.maybe_init_hccl_dp_prewarm()
+
         # Init cache and memory pool
         self.init_kv_event_lora_names()
         result = kv_cache_builder.build_kv_cache(
@@ -737,7 +741,6 @@ class Scheduler(
                 )
         self.maybe_init_retraction_backup_fence()
         self.emit_metrics_constants()
-        self.maybe_init_hccl_dp_prewarm()
 
         if (c := self.tp_worker.model_runner.canary_manager) is not None:
             c.attach_radix_cache(self.tree_cache)
@@ -906,6 +909,16 @@ class Scheduler(
             device_module=tp_group.device_module,
         )
         logger.info("HCCL DP prewarm done: rank=%s", rank)
+        if self.server_args.hicache_storage_backend == "mooncake":
+            from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
+                prewarm_dsv4_aicpu,
+            )
+
+            logger.info("DSV4 AiCPU prewarm start: rank=%s", rank)
+            prewarm_dsv4_aicpu(
+                self.tp_worker.model_runner.attn_backend, tp_group.device
+            )
+            logger.info("DSV4 AiCPU prewarm done: rank=%s", rank)
 
     def init_zbal_on_npu(self):
         if _is_npu:
@@ -1548,7 +1561,13 @@ class Scheduler(
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
         self._last_logged_elastic_radix_namespace: Optional[str] = None
-        self.session_controller = SessionController(self.tree_cache)
+        self.session_controller = SessionController(
+            self.tree_cache,
+            # Publishing a streaming turn needs the recurrent state saved at an
+            # exact depth off the page grid.
+            share_history_supported=not self.is_hybrid_ssm
+            or tracks_exact_state_depth(self.model_config),
+        )
         self.forward_sleep_time = None
 
     def init_pause_state(self):
@@ -3469,6 +3488,7 @@ class Scheduler(
             decode_retire_lag=retirement.decode_retire_lag,
             eviction_interval=retirement.eviction_interval,
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
+            reprefill_tail_tokens=self.tree_cache.window_reprefill_tail_tokens(),
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
@@ -5203,7 +5223,7 @@ class Scheduler(
         for req in self.waiting_queue:
             if pending >= budget:
                 break
-            pending += SchedulePolicy._shortest_prefill_work(req)
+            pending += self.policy._shortest_prefill_work(req)
         return min(pending, budget)
 
     def _get_new_batch_prefill_raw(
@@ -5386,10 +5406,7 @@ class Scheduler(
 
         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
         # State-aware admission binds copy-on-write slots with the request row.
-        state_aware_admission = (
-            getattr(getattr(adder, "memory_budget", None), "has_state_slots", False)
-            is True
-        )
+        state_aware_admission = adder.memory_budget.has_state_slots
         use_mamba_alloc_group = (
             mamba_allocator is not None
             and not state_aware_admission
@@ -5896,8 +5913,8 @@ class Scheduler(
                 if mamba_allocator is not None
                 else None
             )
-            retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode(
-                self.request_retirer
+            retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
+                batch=batch, request_retirer=self.request_retirer
             )
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
@@ -6606,6 +6623,10 @@ class Scheduler(
         self.maybe_send_health_check_signal()
         self.metrics_reporter.update_device_timer()
 
+    def _prefill_step_end_ts(self, batch: ScheduleBatch) -> float:
+        """When a prefill step ends for busy time: now, as its result is processed."""
+        return time.monotonic()
+
     def _record_step_counters(
         self, batch: ScheduleBatch, result: GenerationBatchResult
     ) -> None:
@@ -6630,7 +6651,7 @@ class Scheduler(
         if is_prefill:
             # Completion boundaries include the burst tail and scheduling overhead
             # without double-counting overlapping launch-to-result spans.
-            end_ts = time.monotonic()
+            end_ts = self._prefill_step_end_ts(batch)
             prev_end_ts = self._prev_prefill_end_ts
             self._prev_prefill_end_ts = end_ts
             if prev_end_ts is not None:
@@ -7475,13 +7496,8 @@ class Scheduler(
             self.decode_offload_manager.drain_before_retraction()
         reqs_to_abort = []
         if retract_reqs:
-            # Decode-side retract rebootstraps or aborts, so a host backup would
-            # be discarded; non-decode modes never offload.
             reqs_to_abort = retract_all(
-                reqs=retract_reqs,
-                tree_cache=self.tree_cache,
-                request_retirer=self.request_retirer,
-                offload_kv=False,
+                reqs=retract_reqs, request_retirer=self.request_retirer
             )
         for running_batch, _ in batches:
             # Empties the batch through filter_batch so a beam tail goes with the reqs.
