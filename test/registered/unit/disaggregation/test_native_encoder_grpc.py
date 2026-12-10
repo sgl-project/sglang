@@ -212,14 +212,22 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             # while the old connection still has an accepted request pending.
             async with grpc.aio.insecure_channel(f"127.0.0.1:{self.port}") as channel:
                 rpc = self._rpc(channel)
+                new_request = self._image()
+                new_request.rid = "after-shutdown"
                 with self.assertRaises(grpc.aio.AioRpcError) as rejected:
-                    await rpc(self._image(), timeout=3)
-                self.assertEqual(rejected.exception.code(), grpc.StatusCode.UNAVAILABLE)
+                    await rpc(new_request, timeout=1)
+                # Tonic stops accepting connections during the drain. A new
+                # socket may remain in the TCP backlog until the drain ends.
+                self.assertIn(
+                    rejected.exception.code(),
+                    (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED),
+                )
             self.assertFalse(call.done())
         finally:
             self.release.set()
             await asyncio.wait_for(closing, 5)
         await call
+        self.assertEqual([part["req_id"] for part in self.calls], ["r_local_part_0"])
 
     async def test_pending_python_submission_does_not_block_rust_reactor(self):
         """A blocked submission cannot delay validation on another connection."""
