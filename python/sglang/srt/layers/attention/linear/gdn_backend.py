@@ -351,6 +351,7 @@ class GDNKernelDispatcher:
         triton_kernel = TritonGDNKernel(
             round_beta_to_input_dtype=round_beta_to_input_dtype
         )
+        self.triton_kernel = triton_kernel
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
         if any(
@@ -492,6 +493,13 @@ class GDNKernelDispatcher:
             f"verify={self.verify_kernel.__class__.__name__} "
             f"packed_decode={self.supports_packed_decode}"
         )
+
+    def use_triton_verify(self) -> None:
+        """Verify, chain and tree, on the Triton kernel and conv update."""
+        self.verify_kernel = self.tree_verify_kernel = self.triton_kernel
+        self.verify_kernel_is_flashinfer = False
+        self.verify_kernel_is_aiter = False
+        self.verify_conv_update = causal_conv1d_update
 
     @property
     def extend_uses_state_checkpoints(self) -> bool:
@@ -643,6 +651,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
     needs_cpu_seq_lens: bool = False
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
+    supports_request_scratch: bool = True
+    request_scratch_refused_on_xpu: bool = True
     kernel_prefill_metadata = None
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
@@ -701,6 +711,20 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
+
+    def request_scratch_verify_kernels(self) -> dict:
+        dispatcher = self.kernel_dispatcher
+        return {
+            "verify": dispatcher.verify_kernel,
+            "tree verify": dispatcher.tree_verify_kernel,
+        }
+
+    def fall_back_to_request_scratch_kernels(self) -> None:
+        if not all(
+            kernel.supports_request_scratch
+            for kernel in self.request_scratch_verify_kernels().values()
+        ):
+            self.kernel_dispatcher.use_triton_verify()
 
     def _assert_lossless_verify_kernel(self):
         """Only the Triton verify kernel writes the (u, k, g) tuple ring.

@@ -16,6 +16,9 @@ class LinearAttnKernelBase(ABC):
     supports_fused_chain_verify: bool = False
     # Opt in only when target-verify kernels honor non-unit token strides.
     supports_strided_target_verify_qkv: bool = False
+    # target_verify() addresses verify scratch at the rows it is given, with the
+    # scratch strided per request unit (whole request entries apart).
+    supports_request_scratch: bool = False
 
     # True when extend() computes the gates itself, so the caller may pass
     # g/beta as None and skip the separate gating launch.

@@ -90,6 +90,7 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
     # runner. (The extend path reads ``extend_*_cpu`` off the batch, which is
     # always populated for extend regardless of this flag.)
     needs_cpu_seq_lens: bool = False
+    supports_request_scratch: bool = True
 
     # int64 is canonical (the CUDA causal_conv1d narrows at its own boundary); a
     # subclass whose kernels take int32 sets int32 to skip that per-layer cast.

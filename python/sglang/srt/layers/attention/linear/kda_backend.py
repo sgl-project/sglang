@@ -538,6 +538,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     # gfx950's one-kernel chain verify (kda_backend_hip), set in __init__.
     _hip_chain_verify_fn = None
+    supports_request_scratch: bool = True
 
     def _create_kernel_dispatcher(self, backends):
         return KDAKernelDispatcher(backends.decode, backends.prefill, backends.verify)
@@ -627,6 +628,24 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 dtype=torch.int32,
                 device=model_runner.device,
             )
+
+    def request_scratch_verify_kernels(self) -> dict:
+        kernels = {"verify": self.kernel_dispatcher.verify_kernel}
+        # One-kernel conv + recurrent chains, each with its own scratch layout.
+        if self._fused_chain_verify_fn is not None:
+            kernels["fused chain verify"] = self._fused_chain_verify_fn
+        if self._hip_chain_verify_fn is not None:
+            kernels["gfx950 chain verify"] = self._hip_chain_verify_fn
+        return kernels
+
+    def fall_back_to_request_scratch_kernels(self) -> None:
+        self._fused_chain_verify_fn = None
+        self._hip_chain_verify_fn = None
+        dispatcher = self.kernel_dispatcher
+        if not dispatcher.verify_kernel.supports_request_scratch:
+            dispatcher.verify_kernel = dispatcher.triton_kernel
+            # Fused accept seeds from FlashInfer verify's checkpoints only.
+            self.accept_lens_pool = None
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
