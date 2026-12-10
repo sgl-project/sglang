@@ -50,6 +50,7 @@ class Pi05PipelineConfig(PipelineConfig):
 
     # Experimental eager completion-boundary execution; scheduler opt-in.
     enable_segmented_actions: bool = False
+    enable_context_action_overlap: bool = False
 
     enable_global_prefix_cache: bool = False
     enable_prefix_cuda_graph: bool = True

@@ -9,6 +9,9 @@ from typing import TYPE_CHECKING, Any
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import Pi05PipelineConfig
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.utils.device_errors import (
+    is_unrecoverable_device_error,
+)
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.vla.pi05_segment import Pi05FlowState
@@ -21,6 +24,20 @@ def _flow(req: Req) -> Pi05FlowState | None:
 def _remaining(req: Req) -> int:
     flow = _flow(req)
     return req.num_inference_steps if flow is None else flow.remaining
+
+
+def release_pi05_segment_state(req: Req) -> None:
+    state = req.extra["vla"]
+    for key in (
+        "pi05_flow",
+        "pi05_segment_length",
+        "actions",
+        "prefix_context",
+        "prefix_context_group",
+        "observation_group",
+        "observation_batch",
+    ):
+        state.pop(key, None)
 
 
 class Pi05SegmentSchedulerMixin:
@@ -163,9 +180,16 @@ class Pi05SegmentSchedulerMixin:
         return selected
 
     def _run_pi05_segment(
-        self, items: list[tuple[bytes | None, Req]]
+        self,
+        items: list[tuple[bytes | None, Req]],
+        *,
+        defer_state_cleanup: bool = False,
     ) -> list[tuple[tuple[bytes | None, Req], OutputBatch]]:
-        """Return terminal results only, retaining unfinished requests locally."""
+        """Return terminal results only, retaining unfinished requests locally.
+
+        With deferred cleanup, the caller releases terminal state after the
+        Action stream finishes and the output is materialized.
+        """
         budgets = [req.num_inference_steps for _, req in items]
         before = [
             0 if _flow(req) is None else _flow(req).steps_done for _, req in items
@@ -183,13 +207,14 @@ class Pi05SegmentSchedulerMixin:
                     "Segment dispatch did not return one result per request"
                 )
         except Exception as exc:
+            if is_unrecoverable_device_error(exc):
+                raise
             outputs = [OutputBatch(error=str(exc)) for _ in items]
         completed = []
         for item, output, budget, previous in zip(
             items, outputs, budgets, before, strict=True
         ):
             _, req = item
-            state = req.extra["vla"]
             flow = _flow(req)
             if not output.error and (
                 flow is None
@@ -205,15 +230,7 @@ class Pi05SegmentSchedulerMixin:
                 self.waiting_queue.append((item[0], req, time.monotonic()))
             else:
                 self._pi05_arrivals.pop(id(req), None)
-                for key in (
-                    "pi05_flow",
-                    "pi05_segment_length",
-                    "actions",
-                    "prefix_context",
-                    "prefix_context_group",
-                    "observation_group",
-                    "observation_batch",
-                ):
-                    state.pop(key, None)
                 completed.append((item, output))
+                if not defer_state_cleanup:
+                    release_pi05_segment_state(req)
         return completed

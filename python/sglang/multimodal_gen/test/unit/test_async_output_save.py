@@ -325,6 +325,20 @@ def test_deferred_reply_leaves_as_soon_as_finalize_finishes(fail):
         assert batch.error is None
 
 
+def test_async_output_save_shuts_down_its_executor_when_replies_are_drained():
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler._async_output_save = True
+    completed = Future()
+    completed.set_exception(OSError("disk full"))
+    scheduler._inflight_finalizes = deque([completed])
+    scheduler._finalize_executor = Mock()
+
+    scheduler._reap_finalizes()
+    assert not scheduler._inflight_finalizes
+    scheduler._drain_deferred_replies()
+    scheduler._finalize_executor.shutdown.assert_called_once_with(wait=True)
+
+
 def test_reply_send_holds_the_socket_lock():
     scheduler = Scheduler.__new__(Scheduler)
     scheduler._socket_lock = threading.Lock()

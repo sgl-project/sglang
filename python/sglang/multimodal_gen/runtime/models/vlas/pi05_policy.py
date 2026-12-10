@@ -47,6 +47,7 @@ from sglang.multimodal_gen.runtime.vla.cuda_graph import (
     VLADenoiseGraphSignature,
     VLAPrefixGraphRunner,
     VLAPrefixGraphSignature,
+    _clone_prefix_context,
 )
 from sglang.multimodal_gen.runtime.vla.observation import (
     VLAObservationBatch,
@@ -105,6 +106,24 @@ class Pi05ActionExpert(nn.Module):
             action_position_offset=action_position_offset,
             denoise_layout=denoise_layout,
         )
+
+
+class Pi05OverlapPrefixGraphRunner(VLAPrefixGraphRunner):
+    sync_on_evict = True
+
+    def _capture(self, signature, step_fn, inputs):
+        if self._graph_pool is None:
+            # Action and Prefix may replay at the same time.
+            self._graph_pool = torch.cuda.graph_pool_handle()
+        return super()._capture(signature, step_fn, inputs)
+
+    def _replay_output(
+        self, output: PrefixContext, device: torch.device
+    ) -> PrefixContext:
+        # Action keeps reading this batch's K/V during the next Prefix replay.
+        owned = _clone_prefix_context(output)
+        owned.layout.pop("mutable_graph_output")
+        return owned
 
 
 class Pi05PolicyModel(nn.Module):
@@ -211,7 +230,12 @@ class Pi05PolicyModel(nn.Module):
             logger.info("Pi05 split runtime role on rank: %s", self.runtime_role)
         self.action_expert = Pi05ActionExpert(config, self.core_model)
         evict_graphs_on_miss = self._prompt_token_bucketing_enabled()
-        self.prefix_graph_runner = VLAPrefixGraphRunner(
+        prefix_runner = (
+            Pi05OverlapPrefixGraphRunner
+            if config.enable_context_action_overlap
+            else VLAPrefixGraphRunner
+        )
+        self.prefix_graph_runner = prefix_runner(
             enabled=self._prefix_cuda_graph_enabled(),
             max_entries=config.prefix_cuda_graph_max_entries,
             evict_on_miss=evict_graphs_on_miss,
@@ -221,6 +245,7 @@ class Pi05PolicyModel(nn.Module):
             max_entries=config.action_cuda_graph_max_entries,
             evict_on_miss=evict_graphs_on_miss,
         )
+        self.graph_runner.sync_on_evict = config.enable_context_action_overlap
         self._ragged_runner: VLARaggedDenoiseRunner | None = None
 
     def _supports_resident_quantization(
@@ -1482,6 +1507,9 @@ class Pi05PolicyModel(nn.Module):
     def _ragged_denoise_runner(self, batch_size: int) -> VLARaggedDenoiseRunner:
         runner = self._ragged_runner
         if runner is None or runner.max_batch_size < batch_size:
+            if runner is not None and self.config.enable_context_action_overlap:
+                # The previous action can still be reading the old runner's arena.
+                torch.cuda.current_stream(self.device).synchronize()
             vision = (
                 self.core_model.paligemma_with_expert.paligemma.config.vision_config
             )
