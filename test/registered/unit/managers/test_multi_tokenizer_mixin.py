@@ -201,6 +201,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
             tokenizer_ipc_name="from-detokenizer",
             scheduler_input_ipc_name="to-scheduler",
             tokenizer_worker_ipc_name="from-worker",
+            instance_id="test",
         )
         for failing_socket in ("from-worker", "from-detokenizer"):
             with self.subTest(failing_socket=failing_socket):
@@ -229,6 +230,8 @@ class TestMultiTokenizerMixin(CustomTestCase):
                         start_disagg_service=lambda: None,
                         async_sock_recv=fake_recv,
                         kill_process_tree=fake_kill,
+                        get_parallel=MagicMock(),
+                        PushedToRanks=MagicMock(),
                     ),
                     # The handler exits the router thread after the kill.
                     patch.object(multi_tokenizer_mixin.sys, "exit"),
