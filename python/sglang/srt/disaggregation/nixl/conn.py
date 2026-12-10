@@ -4,18 +4,14 @@ import dataclasses
 import json
 import logging
 import os
-import struct
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
 import numpy as np
 import numpy.typing as npt
 import torch
-
-if TYPE_CHECKING:
-    from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
@@ -25,12 +21,16 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     CommonKVSender,
 )
-from sglang.srt.disaggregation.common.legacy import (
-    ABORT_ACK_TAG,
-    ABORT_TAG,
-    CHUNK_READY_TAG,
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG
+from sglang.srt.disaggregation.common.messages import (
+    AbortAck,
+    AbortNotification,
+    ChunkReady,
+    KvStatus,
+    StagingReq,
+    StagingRsp,
+    Watermark,
 )
-from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
     STAGING_WATERMARK_WAIT_S,
@@ -44,9 +44,7 @@ from sglang.srt.disaggregation.common.utils import (
     build_dcp_token_transfer_plan,
     dcp_pack_windows,
     group_concurrent_contiguous,
-    pack_int_lists,
     run_on_device,
-    unpack_int_lists,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.buffers import (
@@ -57,6 +55,12 @@ from sglang.srt.disaggregation.nixl.buffers import (
     copy_ranges,
     group_units,
 )
+from sglang.srt.disaggregation.nixl.peer_info import (
+    KVArgsRegisterInfo,
+    KVXferPreparedSegment,
+    TransferInfo,
+    normalize_kv_mem_kinds,
+)
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
     NixlRemoteBuffers,
@@ -64,6 +68,7 @@ from sglang.srt.disaggregation.nixl.transport import (
     Registration,
     StridedRun,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -110,8 +115,6 @@ logger = logging.getLogger(__name__)
 # Arbitrary; bounds how often an unreachable peer's dlists are rebuilt.
 _PEER_RELOAD_MIN_INTERVAL_S = 1.0
 
-GUARD = "NixlMsgGuard".encode("ascii")
-KV_MEM_KINDS = {"VRAM", "DRAM"}
 # Whole, fixed-stride slots on the generic path; DSA_TAIL encodes ring segments.
 _PREPARED_STATE_TYPES = frozenset(
     (
@@ -340,31 +343,6 @@ def _resolve_ucx_device_list(ib_device: str, gpu_id: int) -> Optional[str]:
     return ", ".join(names)
 
 
-def _normalize_kv_mem_kinds(kinds: Optional[List[str]], expected_len: int) -> List[str]:
-    if kinds is None:
-        return ["VRAM"] * expected_len
-    kinds = [str(kind) for kind in kinds]
-    if len(kinds) != expected_len:
-        raise ValueError(
-            f"kv_data_mem_kinds length mismatch: got {len(kinds)}, "
-            f"expected {expected_len}"
-        )
-    invalid = sorted(set(kinds) - KV_MEM_KINDS)
-    if invalid:
-        raise ValueError(f"Unsupported NIXL KV memory kind(s): {invalid}")
-    return kinds
-
-
-def _pack_kv_mem_kinds(kinds: List[str]) -> bytes:
-    return ",".join(kinds).encode("ascii")
-
-
-def _unpack_kv_mem_kinds(buf: bytes, expected_len: int) -> List[str]:
-    if not buf:
-        return ["VRAM"] * expected_len
-    return _normalize_kv_mem_kinds(buf.decode("ascii").split(","), expected_len)
-
-
 def _homogeneous_kv_mem_kind(kinds: List[str], context: str) -> str:
     unique = set(kinds)
     if len(unique) != 1:
@@ -405,200 +383,6 @@ def _kv_xfer_mem_segments(
         cur = pair
     segments.append(_KVXferMemSegment(start, len(src_kinds), cur[0], cur[1]))
     return segments
-
-
-class _KVXferPreparedSegment(msgspec.Struct, frozen=True):
-    start: int
-    end: int
-    src_layout: str
-    dst_layout: str
-    dst_num_slots: int
-
-
-@dataclasses.dataclass
-class TransferInfo:
-    """Contains indices for a transfer, sent by KVReceiver. Received by prefill bootstrap thread."""
-
-    room: int
-    endpoint: str
-    dst_port: int
-    agent_name: str
-    dst_kv_indices: npt.NDArray[np.int32]
-    dst_aux_index: int
-    required_dst_info_num: int
-    dst_state_indices: List[List[int]]
-    decode_prefix_len: Optional[int] = None  # for decode radix cache
-    is_dummy: bool = False
-    # NOTE: optional staging field; populated via STAGING_RSP. Keep at the
-    # end so positional construction in from_zmq() continues to work.
-    staging: Optional[StagingTransferInfo] = None
-
-    @classmethod
-    def from_zmq(cls, msg: List[bytes]):
-        dst_state_indices = (
-            unpack_int_lists(msg[7], "i") if len(msg) > 7 and msg[7] != b"" else []
-        )
-        dst_kv_indices = np.frombuffer(msg[4], dtype=np.int32)
-        decode_prefix_len = (
-            int(msg[8].decode("ascii")) if len(msg) > 8 and msg[8] != b"" else None
-        )  # hacky just add it into the message that will be sent
-        dummy_rank = (
-            bool(int(msg[9].decode("ascii")))
-            if len(msg) > 9 and msg[9] != b""
-            else None
-        )
-        # A transfer is "dummy" only for CP non-authoritative ranks. When
-        # dst_kv_indices is empty due to a decode-side radix cache full hit
-        # (decode_prefix_len > 0), the transfer is NOT dummy -- aux/state data
-        # still needs to be sent.
-        if dummy_rank is not None:
-            is_dummy = dummy_rank
-        elif dst_kv_indices.size == 0 and decode_prefix_len:
-            is_dummy = False
-        else:
-            is_dummy = dst_kv_indices.size == 0
-
-        return cls(
-            room=int(msg[0].decode("ascii")),
-            endpoint=msg[1].decode("ascii"),
-            dst_port=int(msg[2].decode("ascii")),
-            agent_name=msg[3].decode("ascii"),
-            dst_kv_indices=dst_kv_indices,
-            dst_aux_index=int(msg[5].decode("ascii")),
-            required_dst_info_num=int(msg[6].decode("ascii")),
-            dst_state_indices=dst_state_indices,
-            decode_prefix_len=decode_prefix_len,
-            is_dummy=is_dummy,
-        )
-
-
-@dataclasses.dataclass
-class KVArgsRegisterInfo:
-    """Contains base pointers and other info which only needs to be sent once by KVReceiver. Received by prefill bootstrap thread."""
-
-    room: str
-    endpoint: str
-    dst_port: int
-    agent_name: str
-    agent_metadata: bytes
-    dst_kv_ptrs: list[int]
-    dst_kv_mem_kinds: list[str]
-    dst_aux_ptrs: list[int]
-    dst_state_data_ptrs: List[List[int]]
-    gpu_id: int
-    decode_tp_size: int
-    decode_tp_rank: int
-    dst_kv_item_len: int
-    dst_kv_item_lens: list[int]
-    dst_kv_layer_ids: list[int] = dataclasses.field(default_factory=list)
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    requires_dcp_relayout: bool = False
-    dcp_token_item_lens: Optional[List[int]] = None
-    dcp_dst_region_indices: Optional[List[int]] = None
-    dst_draft_rows_dcp_collapsed: bool = False
-    dst_num_slots: Optional[int] = None
-    dst_state_item_lens: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_state_dim_per_tensor: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_state_layer_ids: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_homogeneous_mem_kind: Optional[str] = None
-    kv_xfer_segments: Optional[List[_KVXferPreparedSegment]] = None
-    staging_base_ptr: int = 0
-    staging_total_size: int = 0
-    dst_state_data_lens: List[List[int]] = dataclasses.field(default_factory=list)
-    dst_aux_item_lens: Optional[List[int]] = None
-    dst_unified_layout: Optional[dict] = None
-    unified_layout_error: Optional[str] = None
-
-    @classmethod
-    def from_zmq(cls, msg: List[bytes]):
-        dst_kv_ptrs = list(struct.unpack(f"{len(msg[5]) // 8}Q", msg[5]))
-        dst_kv_mem_kinds = (
-            _unpack_kv_mem_kinds(msg[18], len(dst_kv_ptrs))
-            if len(msg) > 18
-            else ["VRAM"] * len(dst_kv_ptrs)
-        )
-        dst_kv_item_len = int(msg[12].decode("ascii"))
-        dst_kv_item_lens = (
-            list(struct.unpack(f"{len(msg[19]) // 8}Q", msg[19]))
-            if len(msg) > 19 and msg[19] != b""
-            else [dst_kv_item_len] * len(dst_kv_ptrs)
-        )
-        if len(dst_kv_item_lens) != len(dst_kv_ptrs):
-            raise ValueError(
-                "dst_kv_item_lens length mismatch: "
-                f"got {len(dst_kv_item_lens)}, expected {len(dst_kv_ptrs)}"
-            )
-        dst_state_data_ptrs = (
-            unpack_int_lists(msg[8], "Q") if len(msg) > 8 and msg[8] != b"" else []
-        )
-        dst_state_item_lens = (
-            unpack_int_lists(msg[13], "I") if len(msg) > 13 and len(msg[13]) > 0 else []
-        )
-        dst_state_dim_per_tensor = (
-            unpack_int_lists(msg[14], "I") if len(msg) > 14 and len(msg[14]) > 0 else []
-        )
-        dst_num_slots = (
-            int(msg[17].decode("ascii")) if len(msg) > 17 and msg[17] != b"" else None
-        )
-        dst_state_layer_ids = (
-            unpack_int_lists(msg[20], "I") if len(msg) > 20 and len(msg[20]) > 0 else []
-        )
-        dst_kv_layer_ids = (
-            list(struct.unpack(f"{len(msg[21]) // 4}I", msg[21]))
-            if len(msg) > 21 and msg[21] != b""
-            else []
-        )
-
-        return cls(
-            room=str(msg[0].decode("ascii")),
-            endpoint=msg[1].decode("ascii"),
-            dst_port=int(msg[2].decode("ascii")),
-            agent_name=msg[3].decode("ascii"),
-            agent_metadata=msg[4],
-            dst_kv_ptrs=dst_kv_ptrs,
-            dst_kv_mem_kinds=dst_kv_mem_kinds,
-            dst_aux_ptrs=list(struct.unpack(f"{len(msg[6]) // 8}Q", msg[6])),
-            dst_aux_item_lens=(
-                list(struct.unpack(f"{len(msg[7]) // 8}Q", msg[7])) if msg[7] else None
-            ),
-            dst_state_data_ptrs=dst_state_data_ptrs,
-            gpu_id=int(msg[9].decode("ascii")),
-            decode_tp_size=int(msg[10].decode("ascii")),
-            decode_tp_rank=int(msg[11].decode("ascii")),
-            dst_kv_item_len=dst_kv_item_len,
-            dst_kv_item_lens=dst_kv_item_lens,
-            dst_kv_layer_ids=dst_kv_layer_ids,
-            # msg[20:22] are the layer-id frames above; DCP trails them.
-            dst_dcp_size=(
-                int(msg[22].decode("ascii")) if len(msg) > 22 and msg[22] != b"" else 1
-            ),
-            dst_dcp_rank=(
-                int(msg[23].decode("ascii")) if len(msg) > 23 and msg[23] != b"" else 0
-            ),
-            dst_draft_rows_dcp_collapsed=(len(msg) > 25 and msg[25] == b"1"),
-            dst_unified_layout=(
-                json.loads(msg[26]) if len(msg) > 26 and msg[26] else None
-            ),
-            dst_num_slots=dst_num_slots,
-            dst_state_item_lens=dst_state_item_lens,
-            dst_state_dim_per_tensor=dst_state_dim_per_tensor,
-            dst_state_layer_ids=dst_state_layer_ids,
-            staging_base_ptr=(
-                struct.unpack("Q", msg[15])[0]
-                if len(msg) > 15 and len(msg[15]) == 8
-                else 0
-            ),
-            staging_total_size=(
-                int(msg[16].decode("ascii")) if len(msg) > 16 and msg[16] != b"" else 0
-            ),
-            # Frame 24 is absent on decodes that predate prepared state transfers.
-            dst_state_data_lens=(
-                unpack_int_lists(msg[24], "Q")
-                if len(msg) > 24 and len(msg[24]) > 0
-                else []
-            ),
-        )
 
 
 def expand_page_indices_for_slice(
@@ -657,7 +441,7 @@ def repeat_indices_over_layers(
 class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # The decode control socket multiplexes tagged messages, so the status
     # message is tagged too. It is new to NIXL, hence free to carry the reason.
-    kv_status_msg_tag = b"KV_STATUS"
+    kv_status_msg_tag = nixl_legacy.KV_STATUS_TAG
     kv_status_msg_carries_reason = True
     reports_transfer_latency = True
     # ABORT handler defers the ack until the transfer worker drains.
@@ -673,7 +457,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.enable_unified_memory = get_memory().enable_unified_memory
-        self.kv_args.kv_data_mem_kinds = _normalize_kv_mem_kinds(
+        self.kv_args.kv_data_mem_kinds = normalize_kv_mem_kinds(
             getattr(self.kv_args, "kv_data_mem_kinds", None),
             len(self.kv_args.kv_data_ptrs),
         )
@@ -1139,31 +923,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         which are independent of staging and deferred KV release."""
 
         def decode_listener_thread():
-            while True:
-                msg = self.server_socket.recv_multipart()
-                if msg[0] == CHUNK_READY_TAG:
-                    chunk = legacy.parse_chunk_ready(msg)
-                    if chunk is not None:
-                        self.on_chunk_ready(chunk)
-                    continue
-                if msg[0] == b"STAGING_REQ":
-                    if self.enable_staging:
-                        self._handle_staging_req(legacy.parse_staging_req(msg))
-                    continue
-                if msg[0] == ABORT_ACK_TAG:
-                    if self.enable_deferred_decode_kv_release:
-                        ack = legacy.parse_abort_ack(msg)
-                        if ack is not None:
-                            self.on_abort_ack(ack)
-                    continue
-                status = self.parse_legacy_kv_status(msg)
-                if status is not None:
-                    self.apply_kv_status(status)
-                    continue
-                logger.warning(
-                    "decode_listener_thread: unexpected message tag %s",
-                    msg[0][:20],
-                )
+            self._serve_control_messages(
+                self.server_socket.recv_multipart,
+                self._parse_decode_inbound,
+                self._on_decode_inbound,
+            )
 
         threading.Thread(target=decode_listener_thread, daemon=True).start()
 
@@ -1480,7 +1244,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 kv_xfer_lens=self.kv_args.kv_item_lens[seg.start : seg.end],
             )
             prepared_segments.append(
-                _KVXferPreparedSegment(
+                KVXferPreparedSegment(
                     start=seg.start,
                     end=seg.end,
                     src_layout=src_layout,
@@ -3528,15 +3292,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # PP stages without the draft register empty components.
                 if not src_ptrs or not dst_ptrs:
                     continue
-                if (
-                    st == StateType.DRAFT_RING
-                    and self.kv_args.draft_kv_ring_paged
-                    and self.attn_tp_size != decode_tp_size
-                ):
-                    raise RuntimeError(
-                        "A DFLASH MHA draft KV ring needs the same attention TP size: "
-                        f"prefill={self.attn_tp_size}, decode={decode_tp_size}"
-                    )
+                if st == StateType.DRAFT_RING and self.kv_args.draft_kv_ring_paged:
+                    # Under CP-TP group sharing the registered TP is the CP size.
+                    registered_attn_tp_size = self.attn_tp_size
+                    if registered_attn_tp_size != decode_tp_size:
+                        (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
+                    if registered_attn_tp_size != decode_tp_size:
+                        raise RuntimeError(
+                            "A DFLASH MHA draft KV ring needs the same attention "
+                            f"TP size: prefill={registered_attn_tp_size}, "
+                            f"decode={decode_tp_size}"
+                        )
                 if len(src_indices) != len(dst_indices):
                     raise RuntimeError(
                         f"State index length mismatch at component {i}: "
@@ -3757,10 +3523,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
             return False
-
         notification = legacy.parse_abort(msg)
-        if notification is None:
-            return True
+        if notification is not None:
+            self._on_abort_notification(notification)
+        return True
+
+    def _on_abort_notification(self, notification: AbortNotification) -> None:
         room_to_be_aborted = notification.room
 
         room_active = (
@@ -3780,7 +3548,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         self._handle_deferred_abort_ack(notification)
-        return True
 
     def _handle_deferred_abort_ack(self, notification: AbortNotification) -> None:
         room_to_be_aborted = notification.room
@@ -3797,70 +3564,79 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self.register_deferred_ack_target(room_to_be_aborted, ack_target)
         self._maybe_ack_drained_abort(room_to_be_aborted)
 
+    def _parse_prefill_inbound(
+        self, msg: List[bytes]
+    ) -> Optional[nixl_legacy.PrefillInbound]:
+        """A message to this prefill rank, as the handlers take it; None or
+        ValueError when it is to be dropped."""
+        return nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
+
+    def _on_prefill_inbound(self, body: nixl_legacy.PrefillInbound) -> None:
+        if isinstance(body, Watermark):
+            # Staging: decode reports consumption watermark back to prefill
+            if self.enable_staging:
+                handle_watermark_msg(self._staging_ctx, body)
+        elif isinstance(body, StagingRsp):
+            # Staging: decode replies with allocated staging offset
+            if self.enable_staging:
+                handle_staging_rsp(body, self.transfer_infos)
+        elif isinstance(body, AbortNotification):
+            self._on_abort_notification(body)
+        elif isinstance(body, KVArgsRegisterInfo):
+            self._add_remote_peer(body)
+            logger.debug(f"Register KVArgs from {body.agent_name} successfully")
+        elif isinstance(body, TransferInfo):
+            self._on_transfer(body)
+        else:
+            logger.error(
+                "Dropping unexpected %s on a prefill rank", type(body).__name__
+            )
+
+    def _on_transfer(self, info: TransferInfo) -> None:
+        room, agent_name = info.room, info.agent_name
+        if room not in self.transfer_infos:
+            self.transfer_infos[room] = {}
+        self.transfer_infos[room][agent_name] = info
+        required_dst_info_num = info.required_dst_info_num
+        logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
+        if len(self.transfer_infos[room]) == required_dst_info_num:
+            logger.debug(f"{room=} is bootstrapped")
+            self._on_transfer_info_ready(room)
+
+    def _parse_decode_inbound(
+        self, msg: List[bytes]
+    ) -> Optional[nixl_legacy.DecodeInbound]:
+        """A message to this decode rank, as the handlers take it; None or
+        ValueError when it is to be dropped."""
+        return nixl_legacy.parse_to_decode(
+            msg,
+            accept_staging=self.enable_staging,
+            accept_abort_ack=self.enable_deferred_decode_kv_release,
+            parse_kv_status=self.parse_legacy_kv_status,
+        )
+
+    def _on_decode_inbound(self, body: nixl_legacy.DecodeInbound) -> None:
+        if isinstance(body, ChunkReady):
+            self.on_chunk_ready(body)
+        elif isinstance(body, StagingReq):
+            if self.enable_staging:
+                self._handle_staging_req(body)
+        elif isinstance(body, AbortAck):
+            if self.enable_deferred_decode_kv_release:
+                self.on_abort_ack(body)
+        elif isinstance(body, KvStatus):
+            self.apply_kv_status(body)
+        else:
+            logger.error("Dropping unexpected %s on a decode rank", type(body).__name__)
+
     def _start_bootstrap_thread(self):
         recv = self._make_worker_recv(self.server_socket)
 
-        def bootstrap_thread():
-            """This thread recvs transfer info from the decode engine"""
-            while True:
-                waiting_req_bytes = recv()
-                if waiting_req_bytes is None:
-                    continue
-                logger.debug(
-                    f"Received multipart with total byte size {sum(len(x) for x in waiting_req_bytes)}"
-                )
-
-                # Staging: decode reports consumption watermark back to prefill
-                if waiting_req_bytes[0] == b"WATERMARK":
-                    if self.enable_staging:
-                        handle_watermark_msg(
-                            self._staging_ctx,
-                            legacy.parse_watermark(waiting_req_bytes),
-                        )
-                    continue
-
-                # Staging: decode replies with allocated staging offset
-                if waiting_req_bytes[0] == b"STAGING_RSP":
-                    if self.enable_staging:
-                        handle_staging_rsp(
-                            legacy.parse_staging_rsp(waiting_req_bytes),
-                            self.transfer_infos,
-                        )
-                    continue
-
-                if self._handle_abort_notification(waiting_req_bytes):
-                    continue
-
-                assert waiting_req_bytes[0] == GUARD, (
-                    f"First message should be {GUARD}. Foreign traffic?"
-                )
-                waiting_req_bytes = waiting_req_bytes[1:]
-                room = waiting_req_bytes[0].decode("ascii")
-                agent_name = waiting_req_bytes[3].decode("ascii")
-                if room == "None":
-                    # Register new peer and save KV base pointers.
-                    self._add_remote_peer(
-                        KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    )
-                    logger.debug(f"Register KVArgs from {agent_name} successfully")
-                    continue
-                room = int(room)
-                if room not in self.transfer_infos:
-                    self.transfer_infos[room] = {}
-                self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
-                    waiting_req_bytes
-                )
-                required_dst_info_num = self.transfer_infos[room][
-                    agent_name
-                ].required_dst_info_num
-                logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
-                if len(self.transfer_infos[room]) == required_dst_info_num:
-                    logger.debug(f"{room=} is bootstrapped")
-                    self._on_transfer_info_ready(room)
-
         def bootstrap_thread_guarded():
             try:
-                bootstrap_thread()
+                self._serve_control_messages(
+                    recv, self._parse_prefill_inbound, self._on_prefill_inbound
+                )
             except Exception:
                 logger.exception(
                     "prefill bootstrap_thread died on engine_rank=%s; requests to "
@@ -3871,84 +3647,61 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         threading.Thread(target=bootstrap_thread_guarded).start()
 
-    def build_receiver_registration_message(self) -> List[bytes]:
-        packed_kv_data_ptrs = b"".join(
-            struct.pack("Q", ptr) for ptr in self.kv_args.kv_data_ptrs
-        )
-        packed_kv_data_mem_kinds = _pack_kv_mem_kinds(self.kv_args.kv_data_mem_kinds)
-        packed_kv_item_lens = b"".join(
-            struct.pack("Q", item_len) for item_len in self.kv_args.kv_item_lens
-        )
-        packed_kv_layer_ids = b"".join(
-            struct.pack("I", layer_id) for layer_id in self.kv_args.kv_layer_ids
-        )
-        packed_aux_data_ptrs = b"".join(
-            struct.pack("Q", ptr) for ptr in self.kv_args.aux_data_ptrs
-        )
-        packed_state_data_ptrs = pack_int_lists(self.kv_args.state_data_ptrs or [], "Q")
-        packed_state_item_lens = pack_int_lists(self.kv_args.state_item_lens or [], "I")
-        packed_state_data_lens = pack_int_lists(self.kv_args.state_data_lens or [], "Q")
-        packed_state_dim_per_tensor = pack_int_lists(
-            getattr(self.kv_args, "state_dim_per_tensor", []) or [], "I"
-        )
-        packed_state_layer_ids = pack_int_lists(self.kv_args.state_layer_ids, "I")
+    def _has_staging_allocator(self) -> bool:
+        return self.enable_staging and self._staging_ctx.allocator is not None
 
-        # Include staging allocator metadata if available
-        if self.enable_staging and self._staging_ctx.allocator is not None:
-            _alloc = self._staging_ctx.allocator
-            packed_staging_base_ptr = struct.pack("Q", _alloc.get_base_ptr())
-            staging_total_size_str = str(_alloc.get_total_size()).encode("ascii")
+    def _registration(self) -> KVArgsRegisterInfo:
+        """This decode rank's own REGISTER contents."""
+        kv_args = self.kv_args
+        if self._has_staging_allocator():
+            allocator = self._staging_ctx.allocator
+            staging_base_ptr = allocator.get_base_ptr()
+            staging_total_size = allocator.get_total_size()
         else:
-            packed_staging_base_ptr = b""
-            staging_total_size_str = b""
-        if self.kv_args.kv_item_lens:
-            dst_kv_item_len = self.kv_args.kv_item_lens[0]
-            dst_num_slots = num_kv_slots(
-                self.kv_args.kv_data_lens, self.kv_args.kv_item_lens
-            )
+            staging_base_ptr = staging_total_size = 0
+        if kv_args.kv_item_lens:
+            dst_kv_item_len = kv_args.kv_item_lens[0]
+            dst_num_slots = num_kv_slots(kv_args.kv_data_lens, kv_args.kv_item_lens)
         else:
-            dst_kv_item_len = 0
-            dst_num_slots = 0
-
-        message = [
-            GUARD,
-            "None".encode("ascii"),
-            self.local_ip.encode("ascii"),
-            str(self.rank_port).encode("ascii"),
-            self.transport.agent_name.encode("ascii"),
-            self.transport.agent_metadata,
-            packed_kv_data_ptrs,
-            packed_aux_data_ptrs,
-            # Always sent, empty unless exchange_aux_item_lens.
-            (
-                struct.pack(
-                    f"{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
-                )
-                if self.exchange_aux_item_lens
-                else b""
+            dst_kv_item_len = dst_num_slots = 0
+        return KVArgsRegisterInfo(
+            room="None",
+            endpoint=self.local_ip,
+            dst_port=self.rank_port,
+            agent_name=self.transport.agent_name,
+            agent_metadata=self.transport.agent_metadata,
+            dst_kv_ptrs=list(kv_args.kv_data_ptrs),
+            dst_kv_mem_kinds=list(kv_args.kv_data_mem_kinds),
+            dst_aux_ptrs=list(kv_args.aux_data_ptrs),
+            dst_aux_item_lens=(
+                list(kv_args.aux_item_lens) if self.exchange_aux_item_lens else None
             ),
-            packed_state_data_ptrs,
-            str(self.kv_args.gpu_id).encode("ascii"),
-            str(self.attn_tp_size).encode("ascii"),
-            str(self.kv_args.engine_rank).encode("ascii"),
-            str(dst_kv_item_len).encode("ascii"),
-            packed_state_item_lens,
-            packed_state_dim_per_tensor,
-            packed_staging_base_ptr,
-            staging_total_size_str,
-            str(dst_num_slots).encode("ascii"),
-            packed_kv_data_mem_kinds,
-            packed_kv_item_lens,
-            packed_state_layer_ids,
-            packed_kv_layer_ids,
-            str(self.dcp_size).encode("ascii"),
-            str(self.dcp_rank).encode("ascii"),
-            packed_state_data_lens,
-            b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
-        ]
-        if self.enable_unified_memory:
-            message.append(json.dumps(self._unified_wire_layout()).encode("ascii"))
-        return message
+            dst_state_data_ptrs=[list(ptrs) for ptrs in kv_args.state_data_ptrs or []],
+            gpu_id=kv_args.gpu_id,
+            decode_tp_size=self.attn_tp_size,
+            decode_tp_rank=kv_args.engine_rank,
+            dst_kv_item_len=dst_kv_item_len,
+            dst_kv_item_lens=list(kv_args.kv_item_lens),
+            dst_kv_layer_ids=list(kv_args.kv_layer_ids),
+            dst_dcp_size=self.dcp_size,
+            dst_dcp_rank=self.dcp_rank,
+            dst_draft_rows_dcp_collapsed=kv_args.draft_rows_dcp_collapsed,
+            dst_num_slots=dst_num_slots,
+            dst_state_item_lens=[list(lens) for lens in kv_args.state_item_lens or []],
+            dst_state_dim_per_tensor=[
+                list(dims) for dims in kv_args.state_dim_per_tensor or []
+            ],
+            dst_state_layer_ids=[list(ids) for ids in kv_args.state_layer_ids],
+            staging_base_ptr=staging_base_ptr,
+            staging_total_size=staging_total_size,
+            dst_state_data_lens=[list(lens) for lens in kv_args.state_data_lens or []],
+            dst_unified_layout=self._unified_wire_layout(),
+        )
+
+    def build_receiver_registration_message(self) -> List[bytes]:
+        return nixl_legacy.encode_register(
+            self._registration(), has_staging=self._has_staging_allocator()
+        )
 
     def build_receiver_metadata_message(
         self,
@@ -3962,26 +3715,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         is_dummy: bool,
         device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ) -> List[bytes]:
-        packed_state_indices = (
-            pack_int_lists(
-                [(idx if idx is not None else []) for idx in state_indices], "i"
-            )
-            if not is_dummy and state_indices is not None
-            else b""
+        return nixl_legacy.encode_transfer(
+            room=bootstrap_room,
+            host=self.local_ip,
+            port=self.rank_port,
+            agent_name=self.transport.agent_name,
+            kv_indices=kv_indices,
+            aux_index=aux_index,
+            state_indices=state_indices,
+            required_dst_info_num=required_dst_info_num,
+            decode_prefix_len=decode_prefix_len,
+            is_dummy=is_dummy,
         )
-        return [
-            GUARD,
-            str(bootstrap_room).encode("ascii"),
-            self.local_ip.encode("ascii"),
-            str(self.rank_port).encode("ascii"),
-            self.transport.agent_name.encode("ascii"),
-            kv_indices.tobytes() if not is_dummy else b"",
-            str(aux_index).encode("ascii"),
-            str(required_dst_info_num).encode("ascii"),
-            packed_state_indices,
-            str(decode_prefix_len or 0).encode("ascii"),
-            str(int(is_dummy)).encode("ascii"),
-        ]
 
 
 class NixlKVSender(CommonKVSender):

@@ -880,7 +880,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.tensor([_limit] * E, dtype=torch.float32).cuda(),
                 requires_grad=False,
             )
-            layer._situ_routing_bias_bf16 = None
             sf_block_size = 32  # mxfp4 block size
 
             assert (
@@ -1756,19 +1755,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmGenMxfp4MoeQuantInfo,
         )
-        from sglang.srt.layers.moe.topk import TopKOutputChecker
-
-        routing_bias = layer._situ_routing_bias_bf16
-        topk_output = dispatch_output.topk_output
-        if (
-            self.moe_runner_config.activation == "situ"
-            and routing_bias is None
-            and TopKOutputChecker.format_is_bypassed(topk_output)
-        ):
-            correction_bias = topk_output.topk_config.correction_bias
-            if correction_bias is not None:
-                routing_bias = correction_bias.to(torch.bfloat16)
-                layer._situ_routing_bias_bf16 = routing_bias
 
         quant_info = FlashInferTrtllmGenMxfp4MoeQuantInfo(
             w13_weight=layer.w13_weight,
@@ -1786,7 +1772,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             intermediate_size_per_partition=self.intermediate_size_per_partition,
             hidden_size=self.hidden_size,
             flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
-            routing_bias=routing_bias,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
         )
         return self.runner.run(dispatch_output, quant_info)
