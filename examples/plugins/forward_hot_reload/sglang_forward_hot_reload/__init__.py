@@ -106,13 +106,15 @@ def hot_reload_forward(
     """Activate a trusted candidate on an idle engine.
 
     Experimental prefill_graphs=True requires make_layer_forward(original)
-    to update the nested body captured by FULL/BREAKABLE prefill backends.
+    to update the nested body captured by FULL/BREAKABLE prefill backends, and
+    an engine that captures them; it cannot be combined with ``eager_fallback``.
 
     ``build_timeout_s`` bounds loading the module and calling ``make_forward``
     on each rank (default 60 s, or ``SGLANG_FORWARD_HOT_RELOAD_BUILD_TIMEOUT_S``).
     ``eager_fallback`` serves the original forward for an eager call the
     candidate raises on. The result's ``calls`` holds each rank's capture and
-    eager calls of the candidate.
+    eager calls of the candidate, and with prefill_graphs=True of its layer
+    forward too.
 
     Forward implementation, TP validation, graph recapture, process-state guard,
     and rollback live in the plugin's ``forward_hot_reload.py`` module.
@@ -132,7 +134,7 @@ def hot_reload_forward(
 
 
 def restore_forward(engine) -> dict:
-    """Restore original forward and recapture its decode graphs.
+    """Restore original forward and recapture its graphs.
 
     Calls the candidate module's ``teardown()`` first when it defines one. The
     result's ``calls`` holds each rank's calls of the candidate while it served.
@@ -151,8 +153,10 @@ def set_recapture_shapes(
     Each must be some of the sizes the engine launched with; the original
     forward is recaptured at them at once, and every later swap and restore
     uses them, which makes each faster. A batch replays the next larger
-    captured size (or runs eager above the largest), so the sizes should cover
-    the batches being measured. ``None`` goes back to the launch configuration.
+    captured size (or runs eager above the largest), and a prefill runs eager
+    when that size is more than twice its token count, so the sizes should
+    cover the batches being measured. ``None`` goes back to the launch
+    configuration.
     The result's ``decode_bs`` and ``prefill_tokens`` are what the runners
     captured.
     """
