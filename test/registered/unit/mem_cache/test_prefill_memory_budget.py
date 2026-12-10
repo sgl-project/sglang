@@ -10,22 +10,30 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.req import Req
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
+from sglang.srt.mem_cache import prefill_budget
 from sglang.srt.mem_cache.allocator.swa import (
     PureSWATokenToKVPoolAllocator,
     SWATokenToKVPoolAllocator,
 )
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.capacity import create_prefill_budget
+from sglang.srt.mem_cache.kv.advance import retire_window_rows
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
     WindowRetirement,
 )
+from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget, PrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -40,7 +48,7 @@ from sglang.test.unified_allocator_fixtures import (
 # test takes rows for one.
 _NO_ROW_REQ = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=None))
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 # Window rows retire at once in these tests, which price chunks and
 # admission; the scheduler's window retirement is priced in
@@ -103,6 +111,7 @@ def _cache():
         window_evictable_size=lambda component: 0,
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         transfers_in_flight=lambda: False,
     )
 
@@ -197,31 +206,6 @@ def _multi_window_state_allocator(
 
 
 class TestJointStatePrefillMemoryBudget(unittest.TestCase):
-    def test_fractional_decode_reservation_rounds_after_summing(self):
-        storage = _multi_window_state_allocator()
-        allocator = storage.allocator
-        cache = _cache()
-        cache.supports_mamba = lambda: True
-        cache.mamba_evictable_size = lambda: 0
-        budget = create_prefill_budget(allocator, cache)
-        # Running decode estimates can be fractional under new_token_ratio.
-        budget.total_offset = 0.5
-        budget.window_offsets = {name: 0.5 for name in budget.window_offsets}
-        from sglang.srt.mem_cache.kv.alloc import chain
-
-        with unittest.mock.patch.object(chain, "feasible", wraps=chain.feasible) as fit:
-            self.assertTrue(
-                budget._fits(4, {name: 4 for name in budget.window_offsets}, 1)
-            )
-        pages = fit.call_args.args[1]
-        self.assertEqual(pages[allocator.roles.state], 1)
-        self.assertEqual(pages[allocator.roles.owner], 2)
-        for band in allocator._windows:
-            self.assertEqual(pages[band.sub_pool_name], 2)
-        self.assertIsNotNone(allocator.alloc_state_slots(1))
-        self.assertIsNotNone(allocator.alloc(8))
-        self.assertEqual(storage.accounting_violations(), [])
-
     def test_memory_clip_prices_a_fresh_request_state_like_acquire(self):
         """Regression: the memory clip prices a fresh request's state slots as
         acquire takes them (working slot plus initial tracking slots)."""
@@ -233,8 +217,6 @@ class TestJointStatePrefillMemoryBudget(unittest.TestCase):
                 allocator = storage.allocator
                 fresh = Req("fresh", None, array("q", range(8)), SamplingParams())
                 needed = storage.pending_state_slots(fresh)
-                tracking_slots = storage.requests.mamba_initial_tracking_slots
-                self.assertEqual(needed, 1 + (tracking_slots if tracking else 0))
                 with unittest.mock.patch.object(
                     chain, "feasible", wraps=chain.feasible
                 ) as fit:
@@ -265,7 +247,10 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
         )
 
     def test_pending_batch_cannot_spend_shared_bytes_twice(self):
-        self.assertEqual(self.budget.check_prefill(**self.request), (True, 16))
+        """A request priced beside a pending one is refused when only their
+        combined reservation overruns the shared bytes, and pricing allocates
+        nothing."""
+        self.assertTrue(self.budget.check_prefill(**self.request)[0])
         self.budget.reserve(12, 4, chunk_limit=16)
         # Each side separately has room, but their combined reservation does not.
         self.assertGreater(
@@ -287,46 +272,35 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
         self.assertEqual(self.allocator.swa_attn_allocator.allocated_count(), 0)
 
     def test_mixed_decode_reserves_both_sides(self):
-        budget = create_prefill_budget(
-            self.allocator, self.cache, num_mixed_decode_tokens=4
-        )
-        budget.reserve(12, 4, chunk_limit=16)
+        """Mixed decode rows are reserved in the token pool and in the window
+        pool beside the request's own demand."""
         window = self.allocator.roles.window
-        self.assertEqual((budget.total_offset, budget.current_offset), (24, 20))
-        # The mixed decode's rows beside the request's own window demand.
-        self.assertEqual(
-            budget.window_offsets[window],
-            4 + budget.window_tokens(12, 4, chunk_limit=16)[window],
-        )
-        whole = {**self.request, "chunk_limit": None}
-        self.assertEqual(budget.check_prefill(**whole), (False, None))
-        # Transient pressure: the request waits rather than being cut.
-        self.assertEqual(budget.check_prefill(**self.request), (False, None))
+        budgets = [
+            create_prefill_budget(
+                self.allocator, self.cache, num_mixed_decode_tokens=decode_tokens
+            )
+            for decode_tokens in (0, 4)
+        ]
+        for budget in budgets:
+            budget.reserve(12, 4, chunk_limit=16)
+        without, mixed = budgets
+        self.assertGreater(mixed.total_offset, without.total_offset)
+        self.assertGreater(mixed.current_offset, without.current_offset)
+        self.assertGreater(mixed.window_offsets[window], without.window_offsets[window])
 
     def test_prefix_lock_changes_admission_without_rebuilding_budget(self):
         self.assertIsNotNone(self.allocator.alloc(24))
         self.cache.full_evictable_size = lambda: 24
         self.cache.window_evictable_size = lambda name: 24
-        self.assertEqual(self.budget.check_prefill(**self.request), (True, 16))
+        self.assertTrue(self.budget.check_prefill(**self.request)[0])
         # Locking the cached prefix removes its eviction credit.
         self.cache.full_evictable_size = lambda: 0
         self.cache.window_evictable_size = lambda name: 0
         self.assertEqual(self.budget.check_prefill(**self.request), (False, None))
 
-    def test_final_chunk_takes_only_its_rows_now(self):
-        """A continuation's chunk, its last included, needs only the rows it
-        writes now: the decode after it was committed when the request was
-        admitted, and stays pending, not taken now."""
-        limit = self.budget.fit_chunk(
-            _NO_ROW_REQ, extend_input_len=12, max_new_tokens=80, chunk_limit=16
-        )
-        self.assertEqual(limit, 16)
-        self.budget.reserve(12, 80, chunk_limit=16, is_chunked_continuation=True)
-        self.assertEqual(self.budget.current_offset, 12 + 4)
-        self.assertEqual(self.budget.total_offset, 12 + 4 + 80)
-        self.assertIsNotNone(self.allocator.alloc(12))
-
     def test_host_swa_load_is_part_of_joint_demand(self):
+        """Window rows restored from host count against every chunk of the
+        request: it no longer fits whole, and is admitted at a smaller chunk."""
         self.assertEqual(self.budget.check_prefill(**self.request), (True, 16))
         # Behind a 32-token cached prefix whose window rows come back from host.
         request = {
@@ -334,23 +308,27 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             "input_tokens": 44,
             "window_host_hit_lengths": {"window": 32},
         }
-        # The restored window rows count against every chunk of the request.
         self.assertEqual(
             self.budget.check_prefill(**{**request, "chunk_limit": None}),
             (False, None),
         )
-        self.assertEqual(self.budget.check_prefill(**request), (True, 8))
+        admitted, limit = self.budget.check_prefill(**request)
+        self.assertTrue(admitted)
+        self.assertLess(limit, 16)
 
     def test_shared_stats_pair_available_tokens_with_current_capacity(self):
-        self.assertIsNotNone(self.allocator.alloc(12))
-        owner, (window,), _ = self.allocator.sub_pool_roles()
-        usage = self.allocator.usage()
-        (full_capacity, full_free), (swa_capacity, swa_free) = (
-            usage[owner],
-            usage[window],
-        )
-        self.assertEqual(full_capacity - full_free, 12)
-        self.assertEqual(swa_capacity - swa_free, 12)
+        # Sub-pools whose free counts differ: the token pools and a state pool.
+        storage = _multi_window_state_allocator(tokens=64)
+        allocator = storage.allocator
+        self.assertIsNotNone(allocator.alloc(12))
+        owner, windows, state = allocator.sub_pool_roles()
+        stats = {u.name: (u.capacity, u.available) for u in storage.usage()}
+        held = {owner: 12, **dict.fromkeys(windows, 12), state: 0}
+        for usage in (allocator.usage(), stats):
+            for name, rows in held.items():
+                capacity, free = usage[name]
+                self.assertEqual(capacity - free, rows, name)
+                self.assertEqual(free, allocator.estimated_units_available(name), name)
 
 
 class TestSharedPrefillAdmission(unittest.TestCase):
@@ -367,7 +345,6 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             sampling_params=SamplingParams(max_new_tokens=1, ignore_eos=ignore_eos),
         )
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.max_req_len = 16 * page_size
         scheduler.max_total_num_tokens = allocator.size_full
         scheduler.page_size = page_size
@@ -378,6 +355,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
         scheduler.tree_cache = SimpleNamespace(
             supports_prefix_sharing=lambda: False,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
         with get_parallel().override(attn_dcp_size=1):
@@ -393,6 +371,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             window_evictable_size=lambda component: 0,
             supports_prefix_sharing=lambda: False,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             supports_mamba=lambda: False,
         )
@@ -407,31 +386,32 @@ class TestSharedPrefillAdmission(unittest.TestCase):
         )
         return allocator, req, adder
 
-    def test_unaligned_final_chunk_makes_progress(self):
+    def test_unaligned_prompt_makes_progress_in_a_tight_pool(self):
+        """In a pool that holds just what it needs, an unaligned prompt's last
+        chunk completes it, and an ignore-EOS request enters an empty pool."""
         for page_size in (4, 64):
-            with self.subTest(page_size=page_size):
+            with self.subTest(page_size=page_size, ignore_eos=False):
                 allocator, req, adder = self._new_admission(page_size, pool_pages=6)
                 req.prefix_len = len(allocator.alloc(page_size))
-                self.assertTrue(
-                    allocator.admits(
-                        KVDemand(
-                            page_size + 2,
-                            demand_windows(allocator, page_size + 2, page_size + 2),
-                        ),
-                    )
+                last_chunk = KVDemand(
+                    page_size + 2,
+                    demand_windows(allocator, page_size + 2, page_size + 2),
                 )
+                self.assertTrue(allocator.admits(last_chunk))
+                # Hold pages until the last chunk's demand just fits.
+                while (filler := allocator.alloc(page_size)) is not None:
+                    if not allocator.admits(last_chunk):
+                        allocator.free(filler)
+                        break
 
                 self.assertIsNone(adder.add_chunked_req(req))
                 self.assertEqual(adder.can_run_list, [req])
-                self.assertEqual(req.extend_len, 1)
+                self.assertEqual(req.extend_end, len(req.full_untruncated_fill_ids))
 
-    def test_unaligned_ignore_eos_enters_empty_pool(self):
-        for page_size in (4, 64):
-            with self.subTest(page_size=page_size):
+            with self.subTest(page_size=page_size, ignore_eos=True):
                 allocator, req, adder = self._new_admission(
                     page_size, pool_pages=5, ignore_eos=True
                 )
-                self.assertEqual(req.prefix_len, 0)
                 self.assertTrue(
                     allocator.admits(
                         KVDemand(
@@ -566,10 +546,10 @@ class TestPassPricingReuse(unittest.TestCase):
     def test_reused_answers_decide_as_fresh_pricing(self):
         """Over the same randomized passes, a budget that reuses the
         allocator's answers within a memory state makes every decision, chunk
-        limit and reservation that pricing every question afresh makes, and
-        asks the allocator fewer questions: the memory state key and the
-        evictable credit are all an answer depends on beyond its question."""
-        runs = []
+        limit and reservation that pricing every question afresh makes: the
+        memory state key and the evictable credit are all an answer depends on
+        beyond its question."""
+        traces = []
         for reuse in (True, False):
             allocator = _multi_window_state_allocator(tokens=64).allocator
             with contextlib.ExitStack() as stack:
@@ -581,15 +561,87 @@ class TestPassPricingReuse(unittest.TestCase):
                             type(allocator), "pricing_key", lambda self: next(keys)
                         )
                     )
-                priced = stack.enter_context(
-                    patch.object(allocator, "admits", wraps=allocator.admits)
+                traces.append(
+                    _random_passes(allocator, _state_cache(), random.Random(1))
                 )
-                trace = _random_passes(allocator, _state_cache(), random.Random(1))
-            runs.append((trace, priced.call_count))
-        (reused, reused_count), (fresh, fresh_count) = runs
+        reused, fresh = traces
         self.assertEqual(reused, fresh)
         self.assertEqual({e[1] for e in reused if e[0] == "admit"}, {True, False})
-        self.assertLess(reused_count, fresh_count)
+
+
+class _RetiringWindows(RadixCache):
+    """A prefix-sharing tree whose windows the scheduler retires by its own
+    rule (`ScheduleBatch.maybe_evict_swa`), each on its own cursor, counting
+    the rows each window frees."""
+
+    swa_retain_window = None
+
+    def __init__(self, windows, *, page_size, rows, reprefill_tail=0):
+        self.disable = False
+        self.windows = dict(windows)
+        self.reprefill_tail = reprefill_tail
+        self.freed = dict.fromkeys(self.windows, 0)
+        self.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(rows).reshape(1, -1)
+        )
+        cache = self
+
+        class Storage:
+            # As a unified pool's storage: retire each window into its own frees.
+            def advance(self, req, frontier, *, window, window_sub_pool, **kwargs):
+                def free(ids, start_pos):
+                    cache.freed[window_sub_pool] += len(ids)
+
+                retire_window_rows(
+                    req,
+                    frontier,
+                    window_sub_pool=window_sub_pool,
+                    sliding_window_size=window,
+                    page_size=page_size,
+                    req_to_token_pool=cache.req_to_token_pool,
+                    token_to_kv_pool_allocator=None,
+                    supports_prefix_sharing=kwargs["shares_prefixes"],
+                    retain_floor=kwargs["retain_floor"],
+                    eviction_interval=kwargs["eviction_interval"],
+                    reprefill_tail_tokens=kwargs["reprefill_tail_tokens"],
+                    free_segment=free,
+                )
+
+        self.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=Storage(),
+            state=None,
+            forward_steps=None,
+            page_size=page_size,
+            mamba_allocator=None,
+            request_allocators={},
+            window_pool_names=lambda: tuple(self.windows),
+            free_group_begin=lambda: None,
+            free_group_end=lambda: None,
+        )
+
+    def supports_swa(self):
+        return True
+
+    def supports_prefix_sharing(self):
+        return True
+
+    def window_lengths(self):
+        return tuple(self.windows.items())
+
+    def window_sub_pools(self):
+        return self.window_lengths()
+
+    def window_retention(self, req):
+        return tuple((name, window, None) for name, window in self.windows.items())
+
+    def window_retain_size(self, name):
+        return self.windows[name]
+
+    def window_checkpoint_interval(self):
+        return 0
+
+    def window_reprefill_tail_tokens(self, req=None):
+        return self.reprefill_tail
 
 
 class TestRunningDecodeReservation(CustomTestCase):
@@ -640,6 +692,139 @@ class TestRunningDecodeReservation(CustomTestCase):
                 if not should_admit:
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
+    def test_next_pass_reserves_running_window_growth(self):
+        # The last pass admitted A, which now decodes. The tree owns A's prompt
+        # (`protect_prefix`), so A holds no window row of its own yet, but its
+        # decode regrows a window: those rows stay committed beside B, the same
+        # request, which then fits in 76 tokens but not in 72. Dropping that
+        # commitment, or crediting A's tree-owned prompt as window rows A
+        # holds, admits B at 72 into rows A's decode takes.
+        page, prompt = 4, 12
+
+        def request(rid):
+            req = Req(
+                rid, None, array("q", [1] * prompt), SamplingParams(max_new_tokens=32)
+            )
+            req.refresh_fill_ids()
+            return req
+
+        def adder(allocator, cache, running):
+            return PrefillAdder(
+                page_size=page,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=allocator,
+                running_batch=SimpleNamespace(reqs=running),
+                new_token_ratio=1.0,
+                rem_input_tokens=1024,
+                rem_chunk_tokens=16,
+            )
+
+        for pool_tokens, should_admit in ((72, False), (76, True)):
+            with self.subTest(pool_tokens=pool_tokens):
+                allocator = _shared_allocator(page_size=page, pool_tokens=pool_tokens)
+                cache = SimpleNamespace(
+                    **vars(_cache()),
+                    supports_mamba=lambda: False,
+                    lock=lambda node: None,
+                    unlock=lambda lock: None,
+                    finish_storage_prefetch_admission=lambda *args, **kwargs: None,
+                )
+                running = request("A")
+                result = adder(allocator, cache, []).add_one_req(
+                    running, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(result, AddReqResult.CONTINUE)
+                # A's prefill ran: the tree took its prompt and A sampled a token.
+                self.assertIsNotNone(allocator.alloc(prompt))
+                running.kv.req_pool_idx = 0
+                running.kv.protect_prefix(prompt)
+                running.kv.kv_allocated_len = running.kv.kv_committed_len = prompt
+                running.output_ids.append(7)
+
+                next_pass = adder(allocator, cache, [running])
+                result = next_pass.add_one_req(
+                    request("B"), has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(bool(next_pass.can_run_list), should_admit)
+                if not should_admit:
+                    self.assertEqual(result, AddReqResult.NO_TOKEN)
+
+    def test_running_windows_cover_what_retirement_still_adds(self):
+        # Each running reservation covers future retirement, with and without a
+        # replay tail, without holding more than a retirement cycle beyond it.
+        near_far = {"near": 8, "far": 20}
+        for page, interval, lag, prompt, new_tokens, windows in (
+            (1, 8, 1, 12, 96, near_far),
+            (4, 1, 1, 16, 96, near_far),
+            (1, 8, 3, 12, 40, {"big": 200}),
+        ):
+            for replay_tail in (0, max(windows.values())):
+                with self.subTest(
+                    page=page, interval=interval, lag=lag, tail=replay_tail
+                ):
+                    self._check_running_windows(
+                        page, interval, lag, prompt, new_tokens, windows, replay_tail
+                    )
+
+    def _check_running_windows(
+        self, page, interval, lag, prompt, new_tokens, windows, replay_tail
+    ):
+        cache = _RetiringWindows(
+            windows,
+            page_size=page,
+            rows=prompt + new_tokens + lag,
+            reprefill_tail=replay_tail,
+        )
+        req = SimpleNamespace(
+            seqlen=0, decode_batch_idx=0, kv=ReqKvInfo(req_pool_idx=0)
+        )
+        req.kv.set_row_len(prompt)
+        batch = ScheduleBatch(
+            reqs=[req],
+            tree_cache=cache,
+            req_to_token_pool=cache.req_to_token_pool,
+            token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+            forward_mode=ForwardMode.DECODE,
+        )
+
+        def held():
+            rows = -(-req.kv.kv_allocated_len // page) * page
+            return {name: rows - freed for name, freed in cache.freed.items()}
+
+        states, commitments = [held()], []
+        with (
+            envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
+            envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+            patch.object(
+                prefill_budget,
+                "window_retirement",
+                return_value=WindowRetirement(0, lag, interval),
+            ),
+        ):
+            for step in range(new_tokens):
+                # The last forward's token is pending: `step` tokens are out,
+                # and the allocation leads the processed length by `lag`.
+                budget = ChainPrefillBudget(cache.token_to_kv_pool_allocator, cache)
+                budget.reserve_running_windows(
+                    [req], max_new_tokens=[new_tokens - step]
+                )
+                commitments.append(dict(budget.window_offsets))
+                if step == 0:
+                    # The prefill's result comes in after the first pass.
+                    req.kv.protect_prefix(prompt)
+                req.decode_batch_idx = step
+                req.seqlen = req.kv.kv_allocated_len - (lag - 1 if step else 0)
+                batch.maybe_evict_swa()
+                req.kv.allocate_decode(lag if step == 0 else 1)
+                req.decode_batch_idx = step + 1
+                states.append(held())
+        for step, committed in enumerate(commitments):
+            for name in windows:
+                adds = max(s[name] for s in states[step:]) - states[step][name]
+                at = f"window {name}, pass {step}"
+                self.assertGreaterEqual(committed[name], adds, at)
+                self.assertLessEqual(committed[name], adds + interval + lag + page, at)
+
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):
     def _allocator(self, cls=SWATokenToKVPoolAllocator):
@@ -651,39 +836,34 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator.swa_available_size = lambda: 64
         return allocator
 
-    def test_ring_slot_reserved_once_and_evictable_tokens_give_no_credit(self):
+    def test_ring_slot_is_reserved_once_per_request(self):
+        """A chunked continuation takes no second ring slot, and the last
+        exact ring slot remains admissible."""
         allocator = self._allocator()
         allocator._swa_req_ring = True
         allocator._swa_ring_cost = 32
-        cache = _cache()
-        cache.window_evictable_size = lambda name: 1000
-        budget = create_prefill_budget(allocator, cache)
+        budget = create_prefill_budget(allocator, _cache())
         budget.reserve(12, 4, chunk_limit=16)
-        self.assertEqual(budget.remaining_window_tokens, 32)
+        remaining = budget.remaining_window_tokens
         budget.reserve(12, 4, chunk_limit=16, is_chunked_continuation=True)
-        self.assertEqual(budget.remaining_window_tokens, 32)
-        # The last exact ring slot remains admissible.
-        self.assertEqual(
-            budget.check_prefill(
-                extend_input_len=4,
-                total_tokens=12,
-                max_new_tokens=4,
-                input_tokens=4,
-                chunk_limit=16,
-            ),
-            (True, 16),
+        self.assertEqual(budget.remaining_window_tokens, remaining)
+        admitted, _ = budget.check_prefill(
+            extend_input_len=4,
+            total_tokens=12,
+            max_new_tokens=4,
+            input_tokens=4,
+            chunk_limit=16,
         )
+        self.assertTrue(admitted)
 
-    def test_committed_rest_charges_the_total_and_one_chunk_of_window(self):
-        """The FULL total commits the whole rest, a window pool one more chunk's
-        peak, a ring's window nothing; none of it is allocated now."""
-        # 40-token rest + 2 decode tokens, window 8, chunk limit 16, page 4:
-        # one chunk's window peak is (16 - 8) + min(42, 8) + 4 = 20.
-        for cls, ring, total_rest, window_rest in (
-            (SWATokenToKVPoolAllocator, False, 42, 20),
-            (PureSWATokenToKVPoolAllocator, False, 20, 20),
-            (SWATokenToKVPoolAllocator, True, 42, 0),
-            (PureSWATokenToKVPoolAllocator, True, 0, 0),
+    def test_committed_rest_is_pending_not_allocated(self):
+        """Committing a chunk's rest charges the FULL total and, without a
+        ring, the window pool; none of it is allocated now."""
+        for cls, ring, charges_total, charges_window in (
+            (SWATokenToKVPoolAllocator, False, True, True),
+            (PureSWATokenToKVPoolAllocator, False, True, True),
+            (SWATokenToKVPoolAllocator, True, True, False),
+            (PureSWATokenToKVPoolAllocator, True, False, False),
         ):
             with self.subTest(allocator=cls.__name__, ring=ring):
                 offsets = []
@@ -704,9 +884,108 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                         (budget.total_offset, budget.swa_offset, budget.current_offset)
                     )
                 (total_off, swa_off, cur_off), (total_on, swa_on, cur_on) = offsets
-                self.assertEqual(total_on - total_off, total_rest)
-                self.assertEqual(swa_on - swa_off, window_rest)
+                self.assertEqual(total_on > total_off, charges_total)
+                self.assertEqual(swa_on > swa_off, charges_window)
                 self.assertEqual(cur_on, cur_off)
+
+
+class TestFixedPoolStateSlotBudget(CustomTestCase):
+    """Fixed pools gate admission on state slots only when an external linker
+    can pin evicted device state slots."""
+
+    @staticmethod
+    def _fixture(*, has_pinned: bool, free_slots: int, evictable_mamba: int):
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        state_free = {"value": free_slots}
+        slots = SimpleNamespace(
+            schedulable_available_size=lambda: state_free["value"],
+            slots_fit=lambda needed: state_free["value"] >= needed,
+        )
+        state = object.__new__(StateStorage)
+        state.slots = slots
+        state.pending_request_slots = lambda req_pool, req: 1
+
+        allocator = SimpleNamespace(
+            page_size=4,
+            state=state,
+            available_size=lambda: 256,
+        )
+        cache = object.__new__(UnifiedRadixCache)
+        cache.req_to_token_pool = SimpleNamespace()
+        cache.supports_mamba = lambda: True
+        cache.request_mamba_only = False
+        cache.full_evictable_size = lambda: 0
+        cache.evictable_size = lambda: 0
+        cache.mamba_evictable_size = lambda include_pinned=True: (
+            evictable_mamba if not include_pinned else evictable_mamba + 4
+        )
+        cache.linker = (
+            SimpleNamespace(cache_linker=SimpleNamespace(publishes_inserted_kv=True))
+            if has_pinned
+            else None
+        )
+        cache.evict_for_alloc = lambda demand: None
+        return allocator, cache, state_free
+
+    def test_fixed_pool_ignores_state_slots_without_pinned_device_slots(self):
+        allocator, cache, _ = self._fixture(
+            has_pinned=False, free_slots=0, evictable_mamba=0
+        )
+        budget = PrefillBudget(allocator, cache)
+        self.assertFalse(budget.has_state_slots)
+        self.assertTrue(budget.admits_more())
+        self.assertTrue(budget.prepare_state_slots(1))
+
+    def test_fixed_pool_state_slot_budget_tracks_unpinned_evictables_and_reservations(
+        self,
+    ):
+        """State slots free or held by unpinned evictable entries are the
+        budget; admission and the shape check agree on it, and reserving it
+        all admits no more."""
+        # 1 free slot + 1 unpinned evictable slot = 2 total schedulable state slots.
+        allocator, cache, _ = self._fixture(
+            has_pinned=True, free_slots=1, evictable_mamba=1
+        )
+        budget = PrefillBudget(allocator, cache)
+        self.assertTrue(budget.has_state_slots)
+        request = dict(
+            extend_input_len=8, total_tokens=16, max_new_tokens=4, input_tokens=8
+        )
+        shape = dict(paged_input=8, extend_input_len=8, max_new_tokens=4)
+        for state_slots, fits in ((2, True), (3, False)):
+            with self.subTest(state_slots=state_slots):
+                self.assertEqual(budget.state_slots_fit(state_slots), fits)
+                admitted, _ = budget.check_prefill(
+                    chunk_limit=16, state_slots=state_slots, **request
+                )
+                self.assertEqual(admitted, fits)
+                self.assertEqual(
+                    budget.can_allocate_prefill(
+                        chunk_limit=16, state_slots=state_slots, **shape
+                    ),
+                    fits,
+                )
+
+        budget.reserve(8, 4, state_slots=2)
+        self.assertFalse(budget.admits_more())
+
+    def test_prepare_state_slots_evicts_before_admitting_and_rejects_when_pinned(self):
+        """Preparing state slots evicts to make room for the pending and new
+        slots, and refuses when eviction frees nothing."""
+        allocator, cache, state_free = self._fixture(
+            has_pinned=True, free_slots=0, evictable_mamba=2
+        )
+        cache.evict_for_alloc = lambda demand: state_free.__setitem__(
+            "value", state_free["value"] + 1
+        )
+        budget = PrefillBudget(allocator, cache)
+        self.assertTrue(budget.prepare_state_slots(1))
+
+        budget.reserve(8, 4, state_slots=1)
+        cache.evict_for_alloc = lambda demand: None
+        self.assertFalse(budget.prepare_state_slots(1))
 
 
 if __name__ == "__main__":

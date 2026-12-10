@@ -1,4 +1,5 @@
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,19 +12,20 @@ from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlash2DraftModel,
     _grouped_conv,
-    candidate_topk,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
 from sglang.srt.sampling.verify_rows import VerifyRows
+from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.domino_utils import corrector_unary_scores
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=42, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 def _sampling_params_table(num_rows, device):
@@ -83,6 +85,7 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
             _selector_sampling_enabled=False,
             _selector_sample=None,
             _acceptance_estimator=None,
+            _fused_select=None,
         )
         tokens = worker_mod.DFlashWorkerV2._propose_selector_block(
             worker,
@@ -273,7 +276,7 @@ def test_selector_projects_a_quantized_target_lm_head_through_its_quant_method(
         merge_candidates_fused=False,
     )
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel",
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
         lambda: SimpleNamespace(tp_size=draft_tp_size),
     )
 
@@ -328,7 +331,8 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
 
     lm_head.tp_group = SimpleNamespace(all_gather=fake_all_gather)
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel", lambda: SimpleNamespace(tp_size=2)
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+        lambda: SimpleNamespace(tp_size=2),
     )
 
     candidate_ids, unary_logits = DFlash2DraftModel.compute_candidates(model, hidden)
@@ -340,15 +344,273 @@ def test_selector_gathers_global_candidates_across_vocab_shards(monkeypatch):
     torch.testing.assert_close(unary_logits, expected_logits.float())
 
 
+def _sharded_head(weight, rank):
+    """Seven tokens over two ranks; the last rank holds one padded row."""
+    start = 4 * rank
+    rows = weight[start : start + 4]
+    padded = torch.cat([rows, torch.full((4 - len(rows) + 1, 2), 1000.0)])
+    return SimpleNamespace(
+        weight=padded,
+        shard_indices=SimpleNamespace(
+            num_org_elements_padded=4,
+            org_vocab_start_index=start,
+            num_org_elements=len(rows),
+        ),
+    )
+
+
+def test_corrector_unary_scores_span_only_the_original_vocabulary():
+    hidden = torch.arange(12, dtype=torch.float32).view(2, 3, 2)
+    weight = torch.arange(14, dtype=torch.float32).view(7, 2)
+    other = torch.nn.functional.pad(hidden @ weight[4:].T, (0, 1), value=1000.0)
+    group = SimpleNamespace(
+        world_size=2, all_gather=lambda x, dim: torch.cat([x, other], dim=dim)
+    )
+    full = hidden @ weight.T
+    for pool_size in (0, 7):
+        picks, scores, candidate_ids = corrector_unary_scores(
+            hidden,
+            _sharded_head(weight, rank=0),
+            tp_group=group,
+            vocab_size=7,
+            num_unary_slots=1,
+            candidate_pool_size=pool_size,
+            in_cuda_graph=False,
+        )
+        assert candidate_ids is None
+        torch.testing.assert_close(picks, full[:, :1].argmax(-1))
+        torch.testing.assert_close(scores, full[:, 1:])
+
+
+def _expected_pool(full, num_unary_slots, pool_size):
+    corrected = full[:, num_unary_slots:]
+    ids = corrected.amax(dim=1).topk(pool_size, dim=-1).indices.sort(dim=-1).values
+    return ids, corrected.gather(2, ids[:, None, :].expand(-1, corrected.shape[1], -1))
+
+
+def _sorted_pool(scores, candidate_ids):
+    order = candidate_ids.argsort(dim=-1)
+    return candidate_ids.gather(1, order), scores.gather(
+        2, order[:, None, :].expand(-1, scores.shape[1], -1)
+    )
+
+
+def test_corrector_unary_scores_share_one_candidate_pool():
+    torch.manual_seed(0)
+    hidden, weight = torch.randn(2, 3, 2), torch.randn(7, 2)
+    full = hidden @ weight.T
+    picks, scores, candidate_ids = corrector_unary_scores(
+        hidden,
+        SimpleNamespace(weight=weight),
+        tp_group=SimpleNamespace(world_size=1, all_gather=lambda x, dim: x),
+        vocab_size=7,
+        num_unary_slots=1,
+        candidate_pool_size=3,
+        in_cuda_graph=True,
+    )
+    expected_ids, expected_scores = _expected_pool(full, 1, 3)
+    candidate_ids, scores = _sorted_pool(scores, candidate_ids)
+    torch.testing.assert_close(picks, full[:, :1].argmax(-1))
+    torch.testing.assert_close(candidate_ids, expected_ids)
+    torch.testing.assert_close(scores, expected_scores)
+
+
+class _TwoRankGroup:
+    """One TP group whose two ranks run in two threads and meet at each collective."""
+
+    world_size = 2
+
+    def __init__(self):
+        self._barrier = threading.Barrier(2)
+        self._parts = {}
+        self._rank = threading.local()
+
+    def bind(self, rank):
+        self._rank.value = rank
+
+    def _exchange(self, tensor):
+        self._parts[self._rank.value] = tensor
+        self._barrier.wait(timeout=30)
+        parts = [self._parts[0], self._parts[1]]
+        # Both ranks read before either deposits for the next collective.
+        self._barrier.wait(timeout=30)
+        return parts
+
+    def all_gather_into_tensor(self, output, input_):
+        output.copy_(torch.cat(self._exchange(input_), dim=0))
+
+    def all_gather(self, input_, dim):
+        return torch.cat(self._exchange(input_), dim=dim)
+
+    def all_reduce(self, input_):
+        first, second = self._exchange(input_)
+        return first + second
+
+
+def test_corrector_candidate_pool_agrees_across_tp_ranks():
+    torch.manual_seed(0)
+    hidden, weight = torch.randn(2, 4, 2), torch.randn(7, 2)
+    full = hidden @ weight.T
+    group, results = _TwoRankGroup(), {}
+
+    def run(rank):
+        group.bind(rank)
+        results[rank] = corrector_unary_scores(
+            hidden,
+            _sharded_head(weight, rank),
+            tp_group=group,
+            vocab_size=7,
+            num_unary_slots=1,
+            candidate_pool_size=3,
+            in_cuda_graph=True,
+        )
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    expected_ids, expected_scores = _expected_pool(full, 1, 3)
+    for rank in (0, 1):
+        picks, scores, candidate_ids = results[rank]
+        candidate_ids, scores = _sorted_pool(scores, candidate_ids)
+        torch.testing.assert_close(picks, full[:, :1].argmax(-1))
+        torch.testing.assert_close(candidate_ids, expected_ids)
+        torch.testing.assert_close(scores, expected_scores)
+
+
+@pytest.mark.parametrize(
+    "in_cuda_graph", [True, False], ids=["tp_candidate_pool", "full_vocabulary"]
+)
+def test_corrector_candidate_pool_ignores_per_rank_topk_order(
+    monkeypatch, in_cuda_graph
+):
+    """Per-rank topk order must not change the pool, or summed logits mix tokens."""
+    hidden = torch.arange(1.0, 17.0).view(2, 4, 2)
+    # Tokens 2 and 5, on different shards, tie for the last place of a pool of 3.
+    weight = torch.tensor([[0.0, 0], [3, 3], [2, 2], [1, 1], [4, 4], [2, 2], [0, 1]])
+    full = hidden @ weight.T
+    group, results = _TwoRankGroup(), {}
+    real_topk = torch.topk
+
+    def per_rank_topk(input, k, dim=-1, largest=True, sorted=True):
+        if sorted:
+            return real_topk(input, k, dim=dim, largest=largest, sorted=True)
+        assert dim == -1 and largest
+        if group._rank.value == 0:
+            values, indices = input.sort(dim=-1, descending=True, stable=True)
+        else:
+            # Ties to the highest position instead, and the result reversed.
+            values, indices = input.flip(-1).sort(dim=-1, descending=True, stable=True)
+            indices = input.shape[-1] - 1 - indices
+            values, indices = values[..., :k].flip(-1), indices[..., :k].flip(-1)
+        return torch.return_types.topk((values[..., :k], indices[..., :k]))
+
+    monkeypatch.setattr(torch, "topk", per_rank_topk)
+
+    def run(rank):
+        group.bind(rank)
+        results[rank] = corrector_unary_scores(
+            hidden,
+            _sharded_head(weight, rank),
+            tp_group=group,
+            vocab_size=7,
+            num_unary_slots=1,
+            candidate_pool_size=3,
+            in_cuda_graph=in_cuda_graph,
+        )
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    picks, scores, candidate_ids = results[0]
+    torch.testing.assert_close(results[1][2], candidate_ids)
+    torch.testing.assert_close(results[1][1], scores)
+    torch.testing.assert_close(picks, full[:, :1].argmax(-1))
+    for row in candidate_ids.tolist():
+        assert sorted(row) in ([1, 2, 4], [1, 4, 5])
+    torch.testing.assert_close(
+        scores, full[:, 1:].gather(2, candidate_ids[:, None, :].expand(-1, 3, -1))
+    )
+
+
 def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):
     lm_head = SimpleNamespace(
         weight=torch.empty(6, 4, dtype=torch.bfloat16), quant_method=None, tp_size=4
     )
     monkeypatch.setattr(
-        "sglang.srt.models.dflash.get_parallel", lambda: SimpleNamespace(tp_size=2)
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+        lambda: SimpleNamespace(tp_size=2),
     )
     with pytest.raises(RuntimeError, match="--enable-dp-lm-head"):
         candidate_topk(torch.randn(2, 4, dtype=torch.bfloat16), lm_head, 4)
+
+
+def test_corrector_rollout_is_folded_into_the_draft_graph(monkeypatch):
+    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
+
+    monkeypatch.setattr(
+        worker_mod.envs.SGLANG_DFLASH_EAGER_DRAFT_SAMPLER, "get", lambda: False
+    )
+    decode = SimpleNamespace(bs=[1, 4])
+    monkeypatch.setattr(
+        worker_mod,
+        "get_exec",
+        lambda: SimpleNamespace(
+            graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        ),
+    )
+    worker = SimpleNamespace(
+        block_size=4,
+        _target_tp_rank=1,
+        selector=None,
+        lilicorr=None,
+        corrector=object(),
+        domino_candidate_pool_size=2048,
+        draft_model_runner=SimpleNamespace(
+            sampling_params_pool=SimpleNamespace(table=None)
+        ),
+        _build_corrector_sampler=lambda max_bs: ("corrector sampler", max_bs),
+        _target_worker=SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model=SimpleNamespace(lm_head=torch.nn.Linear(4, 8, bias=False))
+            )
+        ),
+    )
+    sampler = worker_mod.DFlashWorkerV2._maybe_build_draft_sampler(worker)
+    assert sampler == ("corrector sampler", 4)
+    assert worker._corrector_sampler is sampler
+
+
+def test_candidate_topk_on_a_tied_embedding_head_under_tp(monkeypatch):
+    """Gemma-4 ties lm_head to embed_tokens, a plain nn.Embedding that holds the
+    whole vocabulary on every TP rank. Treating it as a vocab shard crashed the
+    draft graph capture (no shard_indices); the candidates must come from the
+    full local logits with no all-gather (the head has no tp_group)."""
+    torch.manual_seed(0)
+    k = 4
+    hidden = torch.randn(3, 8, dtype=torch.bfloat16)
+    lm_head = torch.nn.Embedding(16, 8).to(torch.bfloat16)
+
+    monkeypatch.setattr(
+        "sglang.srt.speculative.dflash_candidate_topk.get_parallel",
+        lambda: SimpleNamespace(tp_size=2),
+    )
+    monkeypatch.setattr(
+        "sglang.srt.speculative.dflash_candidate_topk.radix_topk",
+        lambda logits, k: torch.topk(logits, k, dim=-1),
+    )
+
+    ids, vals, lse = candidate_topk(hidden, lm_head, k)
+
+    expected_vals, expected_ids = torch.topk(
+        torch.matmul(hidden, lm_head.weight.T), k, dim=-1
+    )
+    torch.testing.assert_close(ids, expected_ids)
+    torch.testing.assert_close(vals, expected_vals)
+    assert lse is None
 
 
 def test_disabled_selector_sampling_forces_greedy_draft():
@@ -385,6 +647,7 @@ def test_disabled_selector_sampling_forces_greedy_draft():
         selector=selector,
         block_size=2,
         _selector_sampling_enabled=False,
+        _fused_select=None,
         _selector_sample=None,
         _acceptance_estimator=None,
     )

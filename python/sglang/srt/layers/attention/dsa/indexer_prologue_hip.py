@@ -1,4 +1,4 @@
-"""Kimi-K3.1 NoPE indexer prologue for gfx950 decode and target verify."""
+"""Kimi-K3.1 NoPE indexer prologue for gfx950 decode, target verify and DCP1-FP4 draft extend v2."""
 
 from __future__ import annotations
 
@@ -12,7 +12,14 @@ from sglang.kernels.ops.attention.dsa.head_gate import indexer_q_quant_head_gate
 from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.layers.cp.utils import is_cp_active
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.lora.layers import BaseLayerWithLoRA
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_lora,
+    get_parallel,
+    get_spec,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def make_rocm_nope_prologue(indexer) -> Optional[RocmNoPEPrologue]:
@@ -24,19 +31,45 @@ def make_rocm_nope_prologue(indexer) -> Optional[RocmNoPEPrologue]:
     ):
         return RocmNoPEPrologue(
             mono_k_norm=aiter_can_use_preshuffle_paged_mqa()
-            and get_exec().kernel.enable_amd_monokernel
+            and get_exec().kernel.enable_amd_monokernel,
+            fp4_index_k=bool(indexer.fp4_index_k),
+            allow_draft_extend_v2=bool(
+                indexer.fp4_index_k and get_parallel().attn_dcp_size == 1
+            ),
+            lora_enabled=bool(
+                get_lora().enable_lora
+                or SpeculativeAlgorithm.from_string(
+                    get_spec().speculative_algorithm
+                ).is_uno()
+            ),
         )
     return None
 
 
 class RocmNoPEPrologue:
-    def __init__(self, mono_k_norm: bool = False) -> None:
+    def __init__(
+        self,
+        mono_k_norm: bool = False,
+        fp4_index_k: bool = False,
+        allow_draft_extend_v2: bool = False,
+        lora_enabled: bool = False,
+    ) -> None:
         # [wk | weights_proj] after merge_k_gate; the two weights become its views
         self.k_gate_weight: Optional[torch.Tensor] = None
         # the monokernel's index-K store may apply k_norm itself (fuse_index_k_norm)
         self.mono_k_norm = mono_k_norm
+        self.fp4_index_k = fp4_index_k
+        self.allow_draft_extend_v2 = allow_draft_extend_v2
+        self.lora_enabled = lora_enabled
 
     def merge_k_gate(self, indexer) -> None:
+        self.k_gate_weight = None
+        if (
+            self.lora_enabled
+            or isinstance(indexer.wk, BaseLayerWithLoRA)
+            or isinstance(indexer.weights_proj, BaseLayerWithLoRA)
+        ):
+            return
         if not (
             indexer.wk.weight.dtype == torch.bfloat16
             and indexer.weights_proj.weight.dtype == torch.bfloat16
@@ -47,13 +80,18 @@ class RocmNoPEPrologue:
         indexer.weights_proj.weight.data = merged[indexer.head_dim :]
         self.k_gate_weight = merged
 
-    @staticmethod
-    def applies(x, forward_batch, in_graph_split_op: bool, weights_proj_lora) -> bool:
+    def applies(
+        self, x, forward_batch, in_graph_split_op: bool, weights_proj_lora
+    ) -> bool:
         mode = forward_batch.forward_mode
         return (
-            (mode.is_decode_or_idle() or mode.is_target_verify())
+            (
+                mode.is_decode_or_idle()
+                or mode.is_target_verify()
+                or (self.allow_draft_extend_v2 and mode.is_draft_extend_v2())
+            )
             and not in_graph_split_op
-            and not weights_proj_lora
+            and (not weights_proj_lora or self.fp4_index_k)
             and (isinstance(x, torch.Tensor) or len(x) == 3)
             and not is_cp_active(forward_batch)
         )
