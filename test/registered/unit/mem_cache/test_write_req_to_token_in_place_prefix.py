@@ -129,6 +129,7 @@ def _attention_backend(backend):
 class _FakeAllocator:
     state = None  # no recurrent state
     storage = None  # static pools
+    need_sort = False
 
     def __init__(self, device, base, page_size):
         self.device = device
