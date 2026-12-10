@@ -851,13 +851,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             if modelslim_cache_layout is not None or self.use_fia_nz:
                 raise ValueError("Ascend PD split KV requires row-major MLA caches.")
             if dtype == torch.float8_e4m3fn:
-                if (kv_lora_rank, qk_rope_head_dim, page_size, index_head_dim) != (
-                    512,
-                    64,
-                    128,
-                    128,
-                ):
-                    raise ValueError("Invalid FP8 KV geometry for Ascend PD sparse KV.")
+                from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
+                    validate_fused_fp8_kv_layout,
+                )
+
+                validate_fused_fp8_kv_layout(
+                    kv_lora_rank=kv_lora_rank,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    index_head_dim=index_head_dim,
+                    page_size=page_size,
+                )
             else:
                 from sgl_kernel_npu.operators.attention.fused_scatter_copy_sparse_flash_attention_split import (
                     validate_pd_split_copy_sfa_layout,

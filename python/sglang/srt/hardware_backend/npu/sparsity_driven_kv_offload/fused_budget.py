@@ -306,9 +306,18 @@ def resolve_sparse_kv_budget(
     if not (1 <= copy_sfa_query_heads <= 64 or copy_sfa_query_heads == 128):
         raise ValueError("Invalid native LIM query geometry.")
     if uses_fp8_kv:
+        from sgl_kernel_npu.operators.attention.fused_quant_scatter_copy_sparse_flash_attention_v2 import (
+            validate_fused_fp8_kv_layout,
+        )
+
+        validate_fused_fp8_kv_layout(
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            index_head_dim=index_head_dim,
+            page_size=page_size,
+        )
         if (
-            (kv_lora_rank, qk_rope_head_dim, index_head_dim, page_size, top_k)
-            != (512, 64, 128, 128, 2048)
+            top_k != 2048
             or kv_bytes_per_token != FP8_KV_ROW_BYTES
             or context_len > 262144
             or copy_sfa_query_heads not in (8, 16, 32, 64, 128)
