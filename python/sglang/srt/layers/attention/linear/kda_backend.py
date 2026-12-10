@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 from sglang.srt.utils.log_utils import rank0_log
@@ -78,6 +79,39 @@ def _validate_flashinfer_kda_prefill(
         raise ValueError(
             "FlashInfer KDA prefill requires eager linear attention; use disabled or breakable prefill CUDA graphs"
         )
+
+
+def _validate_flashinfer_kda_state_offsets(
+    mamba_cache: MambaPool.State, *, decode: bool, verify: bool
+) -> None:
+    """FlashInfer recurrent_kda addresses the state it reads and writes with
+    32-bit element offsets (``slot * stride(0)``), so each per-layer view must
+    span fewer than 2**31 elements. Under unified memory the slot stride of the
+    state pool is the whole multi-layer entry, so a large pool exceeds that."""
+    views = []
+    if decode:
+        views.append(("state pool", mamba_cache.temporal))
+    if (
+        verify
+        and isinstance(mamba_cache, MambaPool.SpeculativeState)
+        and mamba_cache.intermediate_ssm is not None
+    ):
+        views.append(("speculative state scratch", mamba_cache.intermediate_ssm))
+    for name, layers in views:
+        # A pipeline stage that holds no KDA layer has an empty layer axis.
+        if len(layers) == 0:
+            continue
+        view = layers[0]
+        span = 1 + sum((n - 1) * s for n, s in zip(view.shape, view.stride()))
+        if span >= 2**31:
+            raise ValueError(
+                "The FlashInfer KDA kernel addresses state with 32-bit offsets, "
+                f"but the per-layer KDA {name} spans {span} elements "
+                f"(shape {tuple(view.shape)}, strides {view.stride()}), "
+                "reaching 2**31. Choose another KDA kernel with "
+                "--linear-attn-backend (or --linear-attn-decode-backend / "
+                "--linear-attn-verify-backend), or use a smaller pool."
+            )
 
 
 def _trim_kda_token_padding(
@@ -567,6 +601,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
             )
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        _validate_flashinfer_kda_state_offsets(
+            self.state_pool.mamba_cache,
+            decode=decode_backend.is_flashinfer(),
+            verify=verify_backend.is_flashinfer(),
+        )
         if prefill_backend.is_flashinfer():
             _validate_flashinfer_kda_prefill(
                 chunk_size=self.mamba_chunk_size,
@@ -617,9 +656,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # Fused-accept spec path (flashinfer recurrent_kda): the next verify
         # seeds itself in-kernel from the accepted checkpoint slot
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
-        # accept_lens_pool holds last round's accept length per mamba slot;
-        # extend stages fresh requests with 1 (read slot 0). Its presence is the
-        # signal that switches the post-verify commit to conv-only.
+        # accept_lens_pool holds last round's accept length per request-table
+        # row, as the scratch is indexed; extend stages fresh requests with 1
+        # (read step 0). Its presence is the signal that switches the
+        # post-verify commit to conv-only.
         if self._can_fuse_accept_state(verify_backend):
             self.accept_lens_pool = torch.ones(
                 self.req_to_token_pool.size + 1,
@@ -665,20 +705,22 @@ class KDAAttnBackend(MambaAttnBackendBase):
         intermediate_state_cache: torch.Tensor,
         draft_token_num: int,
     ):
-        """Slot-indexed verify rows + accept lengths for this forward.
+        """Request-row-indexed verify rows + accept lengths for this forward.
 
         Every KDA layer of a forward verifies the same requests over the same
         draft window, so the build is hoisted onto the shared forward metadata:
         layer 0 builds, the rest reuse. Under cuda graph the capture then holds
-        a single build reading the static slot buffer, instead of one per layer.
+        a single build reading the static buffers, instead of one per layer.
         """
         metadata = self.forward_metadata
         if metadata.fused_accept_state_indices is None:
             batch_size = query_start_loc.shape[0] - 1
+            assert metadata.request_rows is not None, "fused-accept needs request rows"
             (
                 metadata.fused_accept_state_indices,
                 metadata.fused_accept_num_accepted,
             ) = build_fused_accept_indices(
+                request_rows=metadata.request_rows[:batch_size],
                 slots=cache_indices[:batch_size],
                 scratch_steps=intermediate_state_cache.shape[1],
                 draft_token_num=draft_token_num,
@@ -688,6 +730,33 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_state_indices,
             metadata.fused_accept_num_accepted,
         )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # warmup and capture share one metadata object; drop the previous run's
+        # build so the capture records its own rather than tensors freed after
+        # warmup
+        super().init_forward_metadata_in_graph(forward_batch)
+        metadata = self.forward_metadata
+        if metadata is not None:
+            metadata.fused_accept_state_indices = None
+            metadata.fused_accept_num_accepted = None
+
+    def _stage_fused_accept(
+        self,
+        *,
+        request_rows: torch.Tensor,
+        cache_indices: torch.Tensor,
+        ssm_states: torch.Tensor,
+        intermediate_ssm: torch.Tensor,
+    ):
+        """Copy each request's freshly written state into step 0 of its
+        request row's scratch and reset its accept length to 1, so the first
+        verify reads step 0. Padded entries land on row 0, which no request
+        holds."""
+        rows = torch.where(cache_indices >= 0, request_rows.to(torch.int64), 0)
+        slots = cache_indices.to(torch.int64)
+        intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
+        self.accept_lens_pool[rows] = 1
 
     def supports_prefill_graph_extend(self) -> bool:
         return (
@@ -1334,14 +1403,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
             self.accept_lens_pool is not None
             and not forward_batch.forward_mode.is_draft_extend_v2()
         ):
-            # Fused-accept staging: the extend kernel just wrote this request's
-            # committed state; copy it into scratch slot 0 and reset the accept
-            # length to 1 so the first verify reads slot 0. Runs once per KDA
-            # layer (the nat write is idempotent; the scratch copy is per-layer).
-            slots = cache_indices.to(torch.int64)
-            intermediate_ssm = mamba_cache_params.intermediate_ssm
-            intermediate_ssm[slots, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-            self.accept_lens_pool[slots] = 1
+            self._stage_fused_accept(
+                request_rows=self.forward_metadata.request_rows,
+                cache_indices=cache_indices,
+                ssm_states=ssm_states,
+                intermediate_ssm=mamba_cache_params.intermediate_ssm,
+            )
 
         return core_attn_out
 
@@ -1404,7 +1471,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # has rows of its own, resolved with the forward's metadata; a slot
             # ring keeps writing at h0_indices.
             if self.state_pool is not None and self.state_pool.replayssm_request_ring:
-                ring_indices = fm.replayssm_ring_indices
+                ring_indices = fm.request_units
                 assert ring_indices is not None, "request-scoped ring without rows"
                 ring_kwargs["ring_indices"] = ring_indices
         intermediate_conv_window_cache = mamba_cache_params.intermediate_conv_window[0]
@@ -1413,6 +1480,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             forward_batch.req_pool_indices,
             lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
             self.req_to_token_pool.size,
+            fm.verify_scratch_rows,
         )
 
         draft_token_num = forward_batch.spec_info.draft_token_num
