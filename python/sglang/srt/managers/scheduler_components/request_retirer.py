@@ -37,9 +37,7 @@ class RequestRetirer:
     step reports (sends the abort output), `retire_unadmitted` for one rejected
     before it was queued (streams its output), `release` for one its caller
     ended and sends. Each takes the request out of the list it is still in: a
-    request ended on its way between lists leaves for none. `retract` frees a
-    retraction victim and resets it, leaving the caller to requeue it or end it
-    with `abort_retracted`."""
+    request ended on its way between lists leaves for none."""
 
     def __init__(
         self,
