@@ -19,6 +19,7 @@ from sglang.srt.parser.reasoning_parser import (
     MistralDetector,
     Nemotron3Detector,
     Qwen3Detector,
+    Qwen4ReasoningDetector,
     ReasoningParser,
     Step5Detector,
 )
@@ -700,6 +701,100 @@ class TestGemma4Detector(CustomTestCase):
 
         result3 = self.detector.parse_streaming_increment("reasoning here")
         self.assertEqual(result3.reasoning_text, "reasoning here")
+
+
+class TestQwen4ReasoningParser(CustomTestCase):
+    """Qwen4 prompts open the think block themselves, so only ``</think>`` splits
+    the output and thinking-off output is all answer."""
+
+    def test_registered_as_qwen4(self):
+        self.assertIsInstance(ReasoningParser("qwen4").detector, Qwen4ReasoningDetector)
+
+    # (thinking on, output, reasoning_content, content)
+    OUTPUTS = (
+        (
+            True,
+            "Let me think.\n</think>\n\nThe answer is 4.",
+            "Let me think.\n",
+            "\n\nThe answer is 4.",
+        ),
+        (True, "</think>The answer is 4.", "", "The answer is 4."),
+        (
+            True,
+            "I should consider using <tool_call> next.\n</think>Actually, no tool needed.",
+            "I should consider using <tool_call> next.\n",
+            "Actually, no tool needed.",
+        ),
+        (
+            True,
+            "The user asked about <think> tags.\n</think>Here is the answer.",
+            "The user asked about <think> tags.\n",
+            "Here is the answer.",
+        ),
+        (True, "<think>echoed opener</think>answer", "echoed opener", "answer"),
+        (
+            True,
+            "plan</think><tool_call>\n<function=f>\n</function>\n</tool_call>",
+            "plan",
+            "<tool_call>\n<function=f>\n</function>\n</tool_call>",
+        ),
+        (True, "cut off mid-thought </thi", "cut off mid-thought </thi", ""),
+        (True, "<thi", "<thi", ""),
+        (
+            False,
+            "In Qwen4, <think> opens reasoning and </think> closes it.",
+            "",
+            "In Qwen4, <think> opens reasoning and </think> closes it.",
+        ),
+        (
+            False,
+            "<think>not reasoning</think>answer",
+            "",
+            "<think>not reasoning</think>answer",
+        ),
+        (False, "The answer is 4.", "", "The answer is 4."),
+    )
+
+    @staticmethod
+    def _stream(parser, text, cuts):
+        reasoning, content = "", ""
+        pieces = [text[a:b] for a, b in zip([0, *cuts], [*cuts, len(text)])]
+        steps = [parser.parse_stream_chunk(piece) for piece in pieces]
+        for reasoning_text, normal_text in [*steps, parser.parse_stream_end()]:
+            reasoning += reasoning_text or ""
+            content += normal_text or ""
+        return reasoning, content
+
+    def test_output_splits_the_same_however_it_is_chunked(self):
+        """A <tool_call> or <think> written inside the thinking, or inside a
+        thinking-off answer, is text: it neither ends nor opens the reasoning,
+        whether the output arrives whole or in any chunks."""
+        for thinking, text, reasoning, content in self.OUTPUTS:
+            chunkings = [
+                [],
+                *(list(range(size, len(text), size)) for size in (1, 2, 3, 7)),
+                *([cut] for cut in range(1, len(text))),
+            ]
+            for stream_reasoning in (True, False):
+                with self.subTest(text=text, stream_reasoning=stream_reasoning):
+                    parser = ReasoningParser("qwen4", stream_reasoning, thinking)
+                    self.assertEqual(
+                        parser.parse_non_stream(text), (reasoning, content)
+                    )
+                    for cuts in chunkings:
+                        parser = ReasoningParser("qwen4", stream_reasoning, thinking)
+                        self.assertEqual(
+                            self._stream(parser, text, cuts), (reasoning, content), cuts
+                        )
+
+    def test_buffered_reasoning_is_sent_with_the_think_end(self):
+        """stream_reasoning=False sends no reasoning until the block closes."""
+        parser = ReasoningParser("qwen4", stream_reasoning=False, force_reasoning=True)
+        self.assertEqual(parser.parse_stream_chunk("step one, "), ("", ""))
+        self.assertEqual(
+            parser.parse_stream_chunk("step two</think>done"),
+            ("step one, step two", "done"),
+        )
 
 
 class TestReasoningParser(CustomTestCase):

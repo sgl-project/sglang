@@ -92,6 +92,8 @@ Keys and defaults (ports are bases; each rank adds its DP/TP/CP offset):
   both. Lower abandonment shortens a dead peer's stall; raise both for links
   slower than that rate.
 - `enable_remote_hint` and `publish_inventory` (`false`): see below.
+- `enable_telemetry` (`false`): log KVCR's transfer telemetry (see
+  Telemetry).
 - `share_replicated_kv` (`false`): one copy of rank-replicated KV per replica;
   see below.
 - `extra_backend_tag` (unset): hashed into the storage namespace. The namespace
@@ -103,9 +105,36 @@ An optional positive integer `startup_timeout_seconds` overrides KVCR's startup
 budget; omitting it keeps KVCR's default. Unknown keys are ignored with a
 warning.
 
-This version does not report backend transfer metrics. With
-`--enable-storage-metrics`, only HiCache's own prefetch and backup counters are
-recorded for KVCR.
+With `--enable-metrics`, HiCache records its own prefetch and backup counters
+for KVCR. They count tokens, not KVCR transfers; for those, enable telemetry.
+
+## Telemetry
+
+With `enable_telemetry`, each rank logs one line about every 5 s once KVCR
+starts (at the first storage operation), idle or not, and a last one when the
+backend is detached:
+
+```text
+KVCR telemetry rank=<rank> interval_s=<seconds> stats=<json>
+```
+
+Each line covers the interval since that rank's previous line: sum `.counter`,
+`.count` and `.sum` fields across lines for totals. `.gauge` fields (such as
+`kvcr_state[<resource>]`) are the state when the line was logged, and `.max` is
+the interval's maximum. The rank is the rank's port offset. Keys are
+`<metric>[<labels>].<field>`, for example:
+
+- `kvcr_transfer_blocks[remote_deliver].counter`: blocks a reader received from
+  peers; `[source_write]` on the source counts the blocks it sent.
+- `kvcr_transfer_bytes[source_write].counter`: bytes a source sent, when NIXL
+  reports them. KVCR counts no bytes on the reader side of a peer read.
+- `kvcr_duration_seconds[<scope>,<result>].count`: operations by result, such
+  as `success`, `partial` or `failed`.
+
+With KVCR 0.2.0, a peer read that finds none of its pages counts as `failed`.
+From KVCR 0.2.1, its result is `miss` when the peer does not hold the pages,
+and blocks not delivered are counted by reason under
+`kvcr_unserved_blocks[<scope>,<reason>].counter`.
 
 ## Remote hints
 

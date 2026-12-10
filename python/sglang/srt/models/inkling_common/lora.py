@@ -237,7 +237,7 @@ class InklingBatchDenseMLPWithLoRA(InklingBatchDenseMLP):
                 use_reduce_scatter,
             )
 
-        from sglang.srt.lora.trtllm_lora_temp.inkling_dense import forward_with_lora
+        from sglang.srt.models.inkling_common.sink_lora import forward_with_lora
 
         return forward_with_lora(
             self,
