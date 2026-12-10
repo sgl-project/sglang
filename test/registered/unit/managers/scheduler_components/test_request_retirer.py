@@ -1,4 +1,5 @@
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -135,6 +136,29 @@ class TestTakeOutWithoutRelease(CustomTestCase):
 
         self.assertIsNone(req.owner_list)
         self.assertEqual(req.exit_via, "release")
+
+
+class TestStreamThenRelease(CustomTestCase):
+    def _run(self, reqs, log):
+        def send():
+            log.append("send")
+            for req in reqs:
+                if req.finished_len is None:
+                    req.finished_len = 4
+
+        def release(req):
+            log.append((req.rid, req.finished_len))
+
+        ops = [partial(release, req) for req in reqs]
+        request_retirer.stream_then_release(stream=send, reqs=reqs, release_ops=ops)
+        self.assertEqual(ops, [])
+
+    def test_releases_see_the_finished_len_from_before_the_send(self):
+        log = []
+        filled, preset = FakeReq(rid="a"), FakeReq(rid="b", finished_len=2)
+        self._run([filled, preset], log)
+        self.assertEqual(log, ["send", ("a", None), ("b", 2)])
+        self.assertEqual((filled.finished_len, preset.finished_len), (4, 2))
 
 
 if __name__ == "__main__":
