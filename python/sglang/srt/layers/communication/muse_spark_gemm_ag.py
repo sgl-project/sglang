@@ -91,15 +91,18 @@ def reserve_projection_workspace(n: int) -> None:
             _LEASE = None
 
 
+def _weight_slice(comm: WorkspaceLease, weight: torch.Tensor) -> torch.Tensor:
+    n_local = weight.shape[0] // comm.world_size
+    return weight[comm.rank * n_local : (comm.rank + 1) * n_local]
+
+
 def gemm_local(
     comm: WorkspaceLease, x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
     """This rank's ``[M, N / world]`` column slice of ``x @ weight.T``."""
     from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
 
-    n_local = weight.shape[0] // comm.world_size
-    w_slice = weight[comm.rank * n_local : (comm.rank + 1) * n_local]
-    return bf16_gemm_dispatch(x.contiguous(), w_slice, None)
+    return bf16_gemm_dispatch(x.contiguous(), _weight_slice(comm, weight), None)
 
 
 def gemm_ag(
@@ -182,16 +185,30 @@ def gemm_ag_norm_fp4_quant(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Static NVFP4 ``(fp4 [M, N / 2] uint8, sf [M, N / 16] e4m3)`` of RMSNorm(``x @ weight.T``).
 
-    The local slice GEMM's output is published, gathered, normed and quantized by FlashInfer.
+    The slice GEMM stores straight into the push plane when its kernel has a peer-store
+    epilogue (same shapes and dispatch on every rank); otherwise FlashInfer publishes it.
     """
     from flashinfer.comm.mnnvl_cutedsl_ag import all_gather_rmsnorm_fp4_quantize
 
-    op = _norm_quant_op(comm, weight.shape[0], eps)
+    from sglang.srt.layers.quantization.unquant import bf16_gemm_peer_store
+
+    op = _norm_quant_op(comm, weight.shape[0], eps)  # before any rank pushes
+    pushed = bf16_gemm_peer_store(
+        x.contiguous(),
+        _weight_slice(comm, weight),
+        multicast_ptr=comm.data.push_mc,
+        epoch_ptr=comm.control.epoch.data_ptr() + 4,  # EpochCounter phase word
+        slot_bytes=comm.capacity.push_slot_bytes,
+        rank=comm.rank,
+        world_size=comm.world_size,
+        layout="gather",
+    )
     fp4, sf = all_gather_rmsnorm_fp4_quantize(
-        gemm_local(comm, x, weight),
+        None if pushed else gemm_local(comm, x, weight),
         norm_weight,
         global_scale.reshape(1),
         op,
         eps=eps,
+        num_tokens=x.shape[0],
     )
     return fp4, sf.view(torch.float8_e4m3fn)
