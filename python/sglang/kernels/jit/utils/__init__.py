@@ -2,6 +2,7 @@
 
 from sglang.kernels.jit.utils.arch import (
     get_activation_cuda_cflags,
+    get_rocm_wave_size,
     is_arch_support_pdl,
 )
 from sglang.kernels.jit.utils.common import (
@@ -36,6 +37,7 @@ __all__ = [
     "load_jit",
     "parallel_compile",
     "get_activation_cuda_cflags",
+    "get_rocm_wave_size",
     "is_arch_support_pdl",
     "KERNEL_PATH",
 ]

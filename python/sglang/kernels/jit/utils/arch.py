@@ -207,6 +207,16 @@ def get_default_target_flags(
 
 
 @cache_once
+def get_rocm_wave_size() -> int:
+    """Physical wavefront width of the current ROCm device: 64 on CDNA, 32 on
+    RDNA. A kernel written on physical waves has to be compiled for this width,
+    and hipcc's host pass reports 64 even for an RDNA target, so the device-only
+    __AMDGCN_WAVEFRONT_SIZE__ cannot size anything the host pass also compiles.
+    """
+    return current_arch().warp_size
+
+
+@cache_once
 def is_arch_support_pdl() -> bool:
     # SAIL devices report CUDA capabilities but do not implement PDL.
     if is_sail_runtime():
