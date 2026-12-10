@@ -37,6 +37,7 @@ from sglang.srt.layers.dcp.layout import (
     is_mla_dcp_lse_base_on_e,
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -222,12 +223,33 @@ def _apply_attention_output_gate(module, attn_output, gate):
     )
 
 
+def _megakernel_output_projection(
+    module: DeepseekV2AttentionMLA, x: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's o_proj output, where o_proj leaves its
+    attention-TP sum to the layer boundary."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.attention_output_projection is None:
+        return None
+    o_proj = module.o_proj
+    # A LoRA wrapper adds its delta, and CP decode attention TP all-reduces in o_proj.
+    if not (
+        isinstance(o_proj, RowParallelLinear)
+        and not o_proj.reduce_results
+        and not o_proj.use_decode_attn_tp
+    ):
+        return None
+    return slots.attention_output_projection(module, x)
+
+
 def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_indices):
     if attention_output_gate is not None:
         attn_bmm_output = _apply_attention_output_gate(
             module, attn_bmm_output, attention_output_gate
         )
-    output, _ = module.o_proj(attn_bmm_output)
+    output = _megakernel_output_projection(module, attn_bmm_output)
+    if output is None:
+        output, _ = module.o_proj(attn_bmm_output)
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None

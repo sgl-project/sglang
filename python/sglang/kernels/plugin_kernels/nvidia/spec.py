@@ -205,6 +205,12 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     mla_qk_norms: Optional[
         Callable[..., Optional[tuple[torch.Tensor, torch.Tensor]]]
     ] = None
+    # _finish_absorb_output, in place of an o_proj that leaves its attention-TP sum to
+    # the layer boundary: (module, x) -> the o_proj output [rows, hidden]. The boundary
+    # hands it unread to the FFN entry, a sparse layer's reduce-scatter.
+    attention_output_projection: Optional[
+        Callable[[Any, torch.Tensor], Optional[torch.Tensor]]
+    ] = None
     # Indexer._fused_k_weights, in place of the merged wk / weights_proj GEMM:
     # (indexer, x) -> [rows, head_dim + n_heads], the [key | head gate] of every row.
     indexer_key_gate: Optional[Callable[[Any, Any], Optional[torch.Tensor]]] = None
