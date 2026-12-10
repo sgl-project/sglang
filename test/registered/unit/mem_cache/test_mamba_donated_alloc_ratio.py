@@ -766,7 +766,7 @@ class _FakeCopyEvent:
         self.synchronize = Mock()
 
 
-def _host_only_component(*, enable_storage=False, linker=None):
+def _host_only_component(*, enable_storage=False, linker=None, kv_storage=True):
     """A MambaComponent whose HiCache D2H copy and state storage are recorded, not run."""
     comp = MambaComponent.__new__(MambaComponent)
     comp._parked, comp._step = [], 0
@@ -782,6 +782,7 @@ def _host_only_component(*, enable_storage=False, linker=None):
         _move_write_operation=lambda op: (None, None, op.pool_transfers),
         _l2_transfers=lambda host, device, pools: pools,
         enable_storage=enable_storage,
+        kv_storage=SimpleNamespace(record_host_transfer=Mock()) if kv_storage else None,
     )
     comp.cache = SimpleNamespace(cache_controller=controller, linker=linker)
     comp._mamba_pool_host = SimpleNamespace(alloc=lambda n: torch.tensor([7]))
@@ -814,6 +815,30 @@ class TestHostOnlyParkedCheckpointCopy(CustomTestCase):
                 self.assertEqual(
                     engine.host_to_device_stream.wait_event.called, not host_wait
                 )
+
+    def test_the_copy_is_recorded_for_page_moves_and_adds_no_wait(self):
+        """A unified pool's page move waits only for recorded transfers; unrecorded,
+        a relief can reuse a parked or running slot's bytes before the copy reads.
+        Recording adds no wait: the host waits only as it did without a storage."""
+        for finished, keep_idx, host_wait in (
+            (False, None, False),
+            (True, None, True),
+            (True, 1, False),
+        ):
+            for kv_storage in (True, False):
+                comp, controller, engine, done, _ = _host_only_component(
+                    kv_storage=kv_storage
+                )
+                with self.subTest(finished=finished, keep_idx=keep_idx, kv=kv_storage):
+                    self._copy(comp, finished=finished, keep_idx=keep_idx)
+                    self.assertEqual(done.synchronize.called, host_wait)
+                    if kv_storage:
+                        record = controller.kv_storage.record_host_transfer
+                        record.assert_called_once_with(
+                            done,
+                            engine.submit_device_to_host.call_args.args[0],
+                            writes=False,
+                        )
 
     def test_l3_storage_or_a_linker_waits_for_the_copy_before_publishing(self):
         # Their CPU threads read and write host slots outside the waiting streams;

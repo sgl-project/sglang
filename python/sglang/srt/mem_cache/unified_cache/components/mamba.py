@@ -375,10 +375,12 @@ class MambaComponent(TreeComponent):
         write_host, write_device, write_pools = controller._move_write_operation(
             operation
         )
-        completion = engine.submit_device_to_host(
-            controller._l2_transfers(write_host, write_device, write_pools)
-        )
+        transfers = controller._l2_transfers(write_host, write_device, write_pools)
+        completion = engine.submit_device_to_host(transfers)
         done = completion.finish_event
+        if controller.kv_storage is not None:
+            # A unified-pool page move reuses the slot's old bytes only after this read.
+            controller.kv_storage.record_host_transfer(done, transfers, writes=False)
         if source_freed or self._host_waits_for_copy():
             # The slot is freed next, or nothing orders its next writer.
             done.synchronize()
