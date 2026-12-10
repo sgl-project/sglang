@@ -1,7 +1,7 @@
 """gfx950 Gluon QSA sparse attention against the in-tree sparse GQA reference.
 
 ``QwenSparseAttnBackend`` routes QSA prefill and decode to the ported gfx950 Gluon kernel in
-``layers/attention/qsa/sparse_attention_gfx950.py`` under ``SGLANG_ROCM_GFX950_QSA_ATTN``.
+``kernels/ops/attention/qsa_sparse_attention_gluon_gfx950.py`` under ``SGLANG_ROCM_GFX950_QSA_ATTN``.
 """
 
 import unittest
@@ -43,7 +43,7 @@ def _inputs(rows: int, kv_dtype: torch.dtype, seed: int):
 @unittest.skipUnless(_ON_GFX950, "gfx950 GPU required")
 class TestQSASparseAttentionGfx950(CustomTestCase):
     def _assert_matches_reference(self, rows, kv_dtype, max_seqlen_q, seed):
-        from sglang.srt.layers.attention.qsa.sparse_attention_gfx950 import (
+        from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
             launch_gluon_qsa_sparse_attention_gfx950,
         )
 
@@ -88,7 +88,7 @@ class TestQSASparseAttentionGfx950Switch(CustomTestCase):
 
     @unittest.skipUnless(_ON_GFX950, "gfx950 GPU required")
     def test_switch_on_selects_the_gfx950_kernel(self):
-        from sglang.srt.layers.attention.qsa.sparse_attention_gfx950 import (
+        from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
             launch_gluon_qsa_sparse_attention_gfx950,
         )
 

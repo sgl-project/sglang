@@ -301,7 +301,7 @@ def _resolve_gfx950_sparse_attention():
 
     if not is_gfx95_supported():
         return None
-    from sglang.srt.layers.attention.qsa.sparse_attention_gfx950 import (
+    from sglang.kernels.ops.attention.qsa_sparse_attention_gluon_gfx950 import (
         launch_gluon_qsa_sparse_attention_gfx950,
     )
 
