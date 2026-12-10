@@ -903,6 +903,8 @@ def _prepare_presharded_weights(
     fall_back_to_pt: bool,
     allow_patterns_overrides: Optional[list[str]] = None,
     safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+    *,
+    verify_checksum: bool = True,
 ) -> Tuple[str, list[str], bool]:
     import glob
     import os
@@ -915,6 +917,7 @@ def _prepare_presharded_weights(
             fall_back_to_pt,
             allow_patterns_overrides,
             safetensors_index_file,
+            verify_checksum=verify_checksum,
         )
 
     if not os.path.isdir(model_name_or_path):
@@ -951,6 +954,7 @@ def _prepare_presharded_weights(
             fall_back_to_pt,
             allow_patterns_overrides,
             safetensors_index_file,
+            verify_checksum=verify_checksum,
         )
 
     if hf_weights_files[0].endswith("safetensors"):
