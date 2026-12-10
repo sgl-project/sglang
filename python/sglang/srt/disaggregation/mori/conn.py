@@ -1140,16 +1140,14 @@ class MoriKVManager(CommonKVManager):
                 "Destination KV descriptors do not match prefill pp configuration"
             )
         dst_k_keys = dst_keys[start_layer:end_layer]
-        if (
-            num_local_layers < dst_total_layers
-            and dst_total_layers % num_local_layers != 0
-        ):
-            # Decode has draft-model KV while Prefill has target-model KV only:
-            # [K_main..., V_main..., draft_K..., draft_V...].
-            multiplier_ratio = dst_total_layers // num_local_layers
-            dst_v_offset = num_local_layers * multiplier_ratio
-        else:
-            dst_v_offset = dst_total_layers
+        # Decode layout: [K_main..., V_main..., draft_K..., draft_V...]. V_main starts
+        # after the model's layers, which a PP stage cannot count from its own keys.
+        num_main_layers = (
+            num_local_layers if self.pp_size == 1 else self.kv_args.hidden_kv_layers
+        )
+        # An SWA-hybrid pool lists full-attention layers only, fewer than the model
+        # has: with no decode draft, V_main starts at the list's midpoint.
+        dst_v_offset = min(num_main_layers, dst_total_layers)
         dst_v_keys = dst_keys[dst_v_offset + start_layer : dst_v_offset + end_layer]
         return src_k_keys, src_v_keys, dst_k_keys, dst_v_keys, num_local_layers
 
