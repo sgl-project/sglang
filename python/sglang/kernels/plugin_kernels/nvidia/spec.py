@@ -165,6 +165,16 @@ class AttnTpCollectives(Protocol):
         (the stack's first layer); the slice is this rank's part of it."""
 
 
+class SharedOutputFold(Protocol):
+    """A MoE call's combine that adds the routed output into the shared experts'
+    output (shared_output.add_(routed)), read after the call returns."""
+
+    # shared_output holds shared + routed, ready on the current stream.
+    done: bool
+    # The current stream has joined the shared experts' stream (when not done).
+    joined: bool
+
+
 class MegakernelSlots(msgspec.Struct, frozen=True):
     """The points where a covered step runs the megakernel's code inside SGLang's own
     forward. A plan returns it on Step.slots, and SGLang activates it as
@@ -232,6 +242,13 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # MoEGate.forward: the rows up to which the router GEMM runs on the tiny GEMM, in
     # place of the gate's own cutoff.
     router_tiny_gemm_max_rows: Optional[int] = None
+    # DeepseekV2MoE.forward_deepep before its MoE call, where SGLang would add the
+    # routed output into shared_output unscaled (the scale is fused into top-k):
+    # (moe, shared_output, ready_event) -> the fold of this call's combine. ready_event
+    # is the shared experts' stream's event, or None when the stream has joined.
+    moe_shared_output_fold: Optional[
+        Callable[[Any, torch.Tensor, Any], Optional[SharedOutputFold]]
+    ] = None
     # select_experts on the ungrouped sigmoid moe_fused_gate route: the gate takes the
     # non-padded row count and routes the padded rows to no expert (id -1, weight 0)
     # in its own launch, in place of the separate padded-row mask launch.

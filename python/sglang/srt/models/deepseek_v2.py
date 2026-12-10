@@ -48,6 +48,7 @@ from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
+from sglang.kernels.plugin_kernels.nvidia.spec import SharedOutputFold
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags, compute_overlap_args
 from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,
@@ -544,6 +545,29 @@ def _megakernel_gate_up_act(
     ):
         return None
     return slots.mlp_gate_up_act(mlp, x)
+
+
+def _megakernel_shared_output_fold(
+    moe: DeepseekV2MoE,
+    shared_output: Optional[torch.Tensor],
+    shared_event: Optional[torch.cuda.Event],
+) -> Optional[SharedOutputFold]:
+    """A covered megakernel step's fold of the shared experts' output into the MoE
+    combine, where SGLang would add the routed output into it unscaled."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.moe_shared_output_fold is None:
+        return None
+    # A reduced MoE output would add shared_output once per rank.
+    if (
+        shared_output is None
+        or not moe.routed_scaling_factor_fused_in_topk
+        or moe.experts.reduce_results
+        or envs.SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO.get()
+    ):
+        return None
+    # A breakable graph's MoE call is an eager break; the shared stream joined before.
+    ready_event = None if is_in_breakable_cuda_graph() else shared_event
+    return slots.moe_shared_output_fold(moe, shared_output, ready_event)
 
 
 def routes_with_fp32_correction_bias(config) -> bool:
@@ -1716,6 +1740,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
+        shared_event = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1909,10 +1934,13 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        fold = _megakernel_shared_output_fold(self, shared_output, shared_event)
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+        if fold is not None and fold.done:
+            return shared_output
 
         if (
             hidden_states.shape[0] > 0
@@ -1920,6 +1948,7 @@ class DeepseekV2MoE(nn.Module):
             and self.num_fused_shared_experts == 0
             and self.alt_stream is not None
             and not is_in_breakable_cuda_graph()
+            and not (fold is not None and fold.joined)
         ):
             torch.cuda.current_stream().wait_event(shared_event)
 
