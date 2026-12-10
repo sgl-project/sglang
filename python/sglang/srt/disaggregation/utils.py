@@ -1102,9 +1102,13 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_buf(self, req: Req):
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
@@ -2250,7 +2254,7 @@ def is_unadmitted_reject(req: Req) -> bool:
 
     `req.is_retracted` catches the two re-entries that declare nothing:
     priority preemption and the pause/retract-all path both requeue through a
-    bare `_add_request_to_queue`. `release_req` always calls
+    bare `_add_request_to_queue`. `RequestRetirer.retract` always calls
     `reset_for_retract`, which sets it, and its clear sites all run downstream
     of these doors. The resource markers stay as a second line of defence --
     on their own they miss a `seqlen <= 1` preemption, whose KV is already

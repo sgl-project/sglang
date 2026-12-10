@@ -36,6 +36,7 @@ from sglang.srt.runtime_context import (
     override_platform,
     reset_context,
 )
+from sglang.srt.server_args import ServerArgs
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -883,6 +884,62 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 with self.assertRaisesRegex(ValueError, field.replace("_", "-")):
                     _deterministic_attention_backend(view)
 
+    def test_deterministic_aiter_decode_only_on_gfx950(self):
+        """AITER decode attention is batch-invariant on gfx950: paged decode as is, MLA
+        decode with the backend's fixed split count, verified for the bf16 KV cache
+        without decode context parallelism. Its speculative verify path is not."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        cases = [
+            # (gfx950, MLA model, prefill backend, speculative algorithm,
+            #  KV cache dtype, dcp size, accepted)
+            (True, False, "triton", None, "auto", 1, True),
+            (False, False, "triton", None, "auto", 1, False),
+            (True, False, "aiter", None, "auto", 1, True),
+            (True, False, "triton", "EAGLE", "auto", 1, False),
+            (True, True, "triton", None, "auto", 1, True),
+            (True, True, "triton", None, "bf16", 1, True),
+            (False, True, "triton", None, "auto", 1, False),
+            (True, True, "triton", "EAGLE", "auto", 1, False),
+            (True, True, "triton", None, "fp8_e4m3", 1, False),
+            (True, True, "triton", None, "auto", 2, False),
+        ]
+        for gfx950, mla, prefill, spec, kv_dtype, dcp, accepted in cases:
+            with (
+                self.subTest(
+                    gfx950=gfx950,
+                    mla=mla,
+                    prefill=prefill,
+                    spec=spec,
+                    kv_dtype=kv_dtype,
+                    dcp=dcp,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
+                    return_value=gfx950,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.use_mla_backend", return_value=mla
+                ),
+            ):
+                view = ResolvedView(
+                    SimpleNamespace(
+                        enable_deterministic_inference=True,
+                        attention_backend="triton",
+                        prefill_attention_backend=prefill,
+                        decode_attention_backend="aiter",
+                        speculative_algorithm=spec,
+                        kv_cache_dtype=kv_dtype,
+                        dcp_size=dcp,
+                    )
+                )
+                if accepted:
+                    self.assertEqual(_deterministic_attention_backend(view), {})
+                else:
+                    with self.assertRaisesRegex(ValueError, "aiter decode"):
+                        _deterministic_attention_backend(view)
+
     def test_nemotron_diffusion_preserves_split_attention_backends(self):
         """Phase backends must survive resolution unless denoising would ignore them."""
         for sm100, global_backend, prefill, decode, expected_global in (
@@ -1534,6 +1591,49 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )["mamba_radix_cache_strategy"],
                 "extra_buffer",
             )
+
+    def test_dsa_family_detection_and_backend_guards(self):
+        mistral = SimpleNamespace(
+            architectures=["MistralLarge4ForCausalLM"],
+            index_topk=2048,
+            nope_layer_flags=[True],
+        )
+        configs = (
+            (mistral, "NoPE, SSMax or KV-sharing", {"attention_backend": "fa3"}),
+            (
+                SimpleNamespace(
+                    architectures=["PixtralForConditionalGeneration"],
+                    text_config=mistral,
+                ),
+                "NoPE, SSMax or KV-sharing",
+                {"attention_backend": "fa3"},
+            ),
+            (
+                SimpleNamespace(
+                    architectures=["HYV4FlashForConditionalGeneration"], index_topk=2048
+                ),
+                "Hy4-Flash does not support speculative decoding",
+                {"speculative_algorithm": "DSPARK"},
+            ),
+        )
+        with override_platform(is_npu=False, is_xpu=False, is_hip=False):
+            for config, error, invalid in configs:
+                arch = config.architectures[0]
+                with self.subTest(arch=arch):
+                    declarations = collect_model_override_declarations(
+                        arch, ServerArgs(model_path="dummy"), config
+                    )
+                    self.assertIn(
+                        (
+                            "_deepseek_family_overrides",
+                            {"attention_backend": "dsa", "page_size": 64},
+                        ),
+                        declarations,
+                    )
+                    with self.assertRaisesRegex(ValueError, error):
+                        collect_model_override_declarations(
+                            arch, ServerArgs(model_path="dummy", **invalid), config
+                        )
 
 
 class TestDeclarationValidation(CustomTestCase):

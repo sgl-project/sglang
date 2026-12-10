@@ -28,7 +28,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     WindowRetirement,
 )
-from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget
+from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget, PrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -108,6 +108,7 @@ def _cache():
         window_evictable_size=lambda component: 0,
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         transfers_in_flight=lambda: False,
     )
 
@@ -382,6 +383,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
         scheduler.tree_cache = SimpleNamespace(
             supports_prefix_sharing=lambda: False,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
         with get_parallel().override(attn_dcp_size=1):
@@ -397,6 +399,7 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             window_evictable_size=lambda component: 0,
             supports_prefix_sharing=lambda: False,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             supports_mamba=lambda: False,
         )
@@ -603,9 +606,10 @@ class _RetiringWindows(RadixCache):
 
     swa_retain_window = None
 
-    def __init__(self, windows, *, page_size, rows):
+    def __init__(self, windows, *, page_size, rows, reprefill_tail=0):
         self.disable = False
         self.windows = dict(windows)
+        self.reprefill_tail = reprefill_tail
         self.freed = dict.fromkeys(self.windows, 0)
         self.req_to_token_pool = SimpleNamespace(
             req_to_token=torch.arange(rows).reshape(1, -1)
@@ -629,6 +633,7 @@ class _RetiringWindows(RadixCache):
                     supports_prefix_sharing=kwargs["shares_prefixes"],
                     retain_floor=kwargs["retain_floor"],
                     eviction_interval=kwargs["eviction_interval"],
+                    reprefill_tail_tokens=kwargs["reprefill_tail_tokens"],
                     free_segment=free,
                 )
 
@@ -662,6 +667,9 @@ class _RetiringWindows(RadixCache):
 
     def window_checkpoint_interval(self):
         return 0
+
+    def window_reprefill_tail_tokens(self, req=None):
+        return self.reprefill_tail
 
 
 class TestRunningDecodeReservation(CustomTestCase):
@@ -770,63 +778,69 @@ class TestRunningDecodeReservation(CustomTestCase):
                     self.assertEqual(result, AddReqResult.NO_TOKEN)
 
     def test_running_windows_cover_what_retirement_still_adds(self):
-        # A request decodes under the overlap scheduler, retiring two windows of
-        # distinct sizes every `interval` rows. Each pass commits to each window
-        # at least the most rows it still adds and at most two pages more,
-        # wherever the window is in its retirement cycle: rows the request holds
-        # count, but not rows the window retired or the prompt the tree takes.
+        # Each running reservation covers future retirement, with and without a
+        # replay tail. The slack stays within two pages plus the shared tail,
+        # which can over-reserve the shorter window.
         page, interval, prompt, new_tokens = 1, 8, 12, 96
         windows = {"near": 8, "far": 20}
-        cache = _RetiringWindows(windows, page_size=page, rows=prompt + new_tokens)
-        req = SimpleNamespace(
-            seqlen=0, decode_batch_idx=0, kv=ReqKvInfo(req_pool_idx=0)
-        )
-        req.kv.set_row_len(prompt)
-        batch = ScheduleBatch(
-            reqs=[req],
-            tree_cache=cache,
-            req_to_token_pool=cache.req_to_token_pool,
-            token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
-            forward_mode=ForwardMode.DECODE,
-        )
+        for replay_tail in (0, max(windows.values())):
+            cache = _RetiringWindows(
+                windows,
+                page_size=page,
+                rows=prompt + new_tokens,
+                reprefill_tail=replay_tail,
+            )
+            req = SimpleNamespace(
+                seqlen=0, decode_batch_idx=0, kv=ReqKvInfo(req_pool_idx=0)
+            )
+            req.kv.set_row_len(prompt)
+            batch = ScheduleBatch(
+                reqs=[req],
+                tree_cache=cache,
+                req_to_token_pool=cache.req_to_token_pool,
+                token_to_kv_pool_allocator=cache.token_to_kv_pool_allocator,
+                forward_mode=ForwardMode.DECODE,
+            )
 
-        def held():
-            rows = -(-req.kv.kv_allocated_len // page) * page
-            return {name: rows - freed for name, freed in cache.freed.items()}
+            def held():
+                rows = -(-req.kv.kv_allocated_len // page) * page
+                return {name: rows - freed for name, freed in cache.freed.items()}
 
-        states, commitments = [held()], []
-        with (
-            envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
-            envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
-            patch.object(
-                prefill_budget,
-                "window_retirement",
-                return_value=WindowRetirement(0, 1, interval),
-            ),
-        ):
-            for step in range(new_tokens):
-                # The last forward's token is pending: `step` tokens are out, and
-                # the last step runs ahead of the finish the pending token brings.
-                budget = ChainPrefillBudget(cache.token_to_kv_pool_allocator, cache)
-                budget.reserve_running_windows(
-                    [req], max_new_tokens=[new_tokens - step]
-                )
-                commitments.append(dict(budget.window_offsets))
-                if step == 0:
-                    # The prefill's result comes in after the first pass.
-                    req.kv.protect_prefix(prompt)
-                req.decode_batch_idx = step
-                req.seqlen = req.kv.kv_allocated_len
-                batch.maybe_evict_swa()
-                req.kv.allocate_decode(1)
-                req.decode_batch_idx = step + 1
-                states.append(held())
-        for step, committed in enumerate(commitments):
-            for name in windows:
-                adds = max(s[name] for s in states[step:]) - states[step][name]
-                at = f"window {name}, pass {step}"
-                self.assertGreaterEqual(committed[name], adds, at)
-                self.assertLessEqual(committed[name] - adds, 2 * page, at)
+            states, commitments = [held()], []
+            with (
+                envs.SGLANG_SWA_EVICTION_INTERVAL.override(interval),
+                envs.SGLANG_OPT_RELEASE_PREFILL_SWA.override(False),
+                patch.object(
+                    prefill_budget,
+                    "window_retirement",
+                    return_value=WindowRetirement(0, 1, interval),
+                ),
+            ):
+                for step in range(new_tokens):
+                    # The last forward's token is pending: `step` tokens are out,
+                    # and the last step runs ahead of the pending token's finish.
+                    budget = ChainPrefillBudget(cache.token_to_kv_pool_allocator, cache)
+                    budget.reserve_running_windows(
+                        [req], max_new_tokens=[new_tokens - step]
+                    )
+                    commitments.append(dict(budget.window_offsets))
+                    if step == 0:
+                        # The prefill's result comes in after the first pass.
+                        req.kv.protect_prefix(prompt)
+                    req.decode_batch_idx = step
+                    req.seqlen = req.kv.kv_allocated_len
+                    batch.maybe_evict_swa()
+                    req.kv.allocate_decode(1)
+                    req.decode_batch_idx = step + 1
+                    states.append(held())
+            for step, committed in enumerate(commitments):
+                for name in windows:
+                    adds = max(s[name] for s in states[step:]) - states[step][name]
+                    at = f"window {name}, pass {step}, tail {replay_tail}"
+                    self.assertGreaterEqual(committed[name], adds, at)
+                    self.assertLessEqual(
+                        committed[name] - adds, 2 * page + replay_tail, at
+                    )
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):
@@ -895,6 +909,208 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                 self.assertEqual(total_on - total_off, total_rest)
                 self.assertEqual(swa_on - swa_off, window_rest)
                 self.assertEqual(cur_on, cur_off)
+
+
+class TestFixedPoolStateSlotBudget(CustomTestCase):
+    """Fixed pools gate admission on state slots only when an external linker
+    can pin evicted device state slots."""
+
+    @staticmethod
+    def _fixture(*, has_pinned: bool, free_slots: int, evictable_mamba: int):
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        state_free = {"value": free_slots}
+        slots = SimpleNamespace(
+            schedulable_available_size=lambda: state_free["value"],
+            slots_fit=lambda needed: state_free["value"] >= needed,
+        )
+        state = object.__new__(StateStorage)
+        state.slots = slots
+        state.pending_request_slots = lambda req_pool, req: 1
+
+        allocator = SimpleNamespace(
+            page_size=4,
+            state=state,
+            available_size=lambda: 256,
+        )
+        evict_calls = []
+        cache = object.__new__(UnifiedRadixCache)
+        cache.req_to_token_pool = SimpleNamespace()
+        cache.supports_mamba = lambda: True
+        cache.request_mamba_only = False
+        cache.full_evictable_size = lambda: 0
+        cache.evictable_size = lambda: 0
+        cache.mamba_evictable_size = lambda include_pinned=True: (
+            evictable_mamba if not include_pinned else evictable_mamba + 4
+        )
+        cache.linker = (
+            SimpleNamespace(cache_linker=SimpleNamespace(publishes_inserted_kv=True))
+            if has_pinned
+            else None
+        )
+        cache.evict_for_alloc = lambda demand: evict_calls.append(demand)
+        return allocator, cache, state_free, evict_calls
+
+    def test_fixed_pool_ignores_state_slots_without_pinned_device_slots(self):
+        allocator, cache, _, evict_calls = self._fixture(
+            has_pinned=False, free_slots=0, evictable_mamba=0
+        )
+        budget = PrefillBudget(allocator, cache)
+        self.assertFalse(budget.has_state_slots)
+        self.assertEqual(budget.request_state_slots(SimpleNamespace()), 0)
+        self.assertFalse(budget.state_slots_exhausted())
+        self.assertTrue(budget.admits_more())
+        self.assertTrue(budget.prepare_state_slots(1))
+        self.assertEqual(evict_calls, [])
+
+    def test_fixed_pool_state_slot_budget_tracks_unpinned_evictables_and_reservations(
+        self,
+    ):
+        # 1 free slot + 1 unpinned evictable slot = 2 total schedulable state slots.
+        allocator, cache, _, _ = self._fixture(
+            has_pinned=True, free_slots=1, evictable_mamba=1
+        )
+        budget = PrefillBudget(allocator, cache)
+        self.assertTrue(budget.has_state_slots)
+        self.assertEqual(budget.request_state_slots(SimpleNamespace()), 1)
+        self.assertTrue(budget.state_slots_fit(2))
+        self.assertFalse(budget.state_slots_fit(3))
+        self.assertEqual(
+            budget.check_prefill(
+                extend_input_len=8,
+                total_tokens=16,
+                max_new_tokens=4,
+                input_tokens=8,
+                chunk_limit=16,
+                state_slots=2,
+            ),
+            (True, 16),
+        )
+        self.assertEqual(
+            budget.check_prefill(
+                extend_input_len=8,
+                total_tokens=16,
+                max_new_tokens=4,
+                input_tokens=8,
+                chunk_limit=16,
+                state_slots=3,
+            ),
+            (False, None),
+        )
+        self.assertTrue(
+            budget.can_allocate_prefill(
+                paged_input=8,
+                extend_input_len=8,
+                max_new_tokens=4,
+                chunk_limit=16,
+                state_slots=2,
+            )
+        )
+        self.assertFalse(
+            budget.can_allocate_prefill(
+                paged_input=8,
+                extend_input_len=8,
+                max_new_tokens=4,
+                chunk_limit=16,
+                state_slots=3,
+            )
+        )
+
+        # Reserving 2 state slots exhausts the budget for any further request.
+        budget.reserve(8, 4, state_slots=2)
+        self.assertEqual(budget.pending_state_slots, 2)
+        self.assertTrue(budget.state_slots_exhausted())
+        self.assertFalse(budget.admits_more())
+
+    def test_prepare_state_slots_evicts_before_admitting_and_rejects_when_pinned(self):
+        allocator, cache, state_free, evict_calls = self._fixture(
+            has_pinned=True, free_slots=0, evictable_mamba=2
+        )
+        # First call: eviction frees 1 state slot so admission succeeds.
+        cache.evict_for_alloc = lambda demand: (
+            evict_calls.append(demand),
+            state_free.__setitem__("value", state_free["value"] + 1),
+        )
+        budget = PrefillBudget(allocator, cache)
+        self.assertTrue(budget.prepare_state_slots(1))
+        self.assertEqual(len(evict_calls), 1)
+        self.assertEqual(evict_calls[0].state_slots, 1)
+
+        budget.reserve(8, 4, state_slots=1)
+        # Second call: remaining slots are pinned so eviction frees nothing -> rejected.
+        cache.evict_for_alloc = lambda demand: evict_calls.append(demand)
+        self.assertFalse(budget.prepare_state_slots(1))
+        self.assertEqual(len(evict_calls), 2)
+        self.assertEqual(evict_calls[1].state_slots, 2)
+
+    def test_direct_linker_mamba_hit_does_not_double_count_working_slot(self):
+        """A direct external-linker Mamba load writes straight into the
+        request's working slot, so a fresh request needs 1 working slot plus
+        any tracking slots rather than 2."""
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+
+        allocator, cache, _, _ = self._fixture(
+            has_pinned=True, free_slots=1, evictable_mamba=0
+        )
+        # Use real StateStorage.pending_request_slots to verify extra-buffer pricing.
+        allocator.state.pending_request_slots = (
+            StateStorage.pending_request_slots.__get__(allocator.state, StateStorage)
+        )
+        cache.req_to_token_pool = SimpleNamespace(
+            enable_mamba_extra_buffer=False, mamba_initial_tracking_slots=2
+        )
+        linker_hits = {"req-direct"}
+        cache.linker = SimpleNamespace(
+            cache_linker=SimpleNamespace(publishes_inserted_kv=True),
+            has_hit=lambda rid: rid in linker_hits,
+        )
+        budget = PrefillBudget(allocator, cache)
+        adder = object.__new__(PrefillAdder)
+        adder.tree_cache = cache
+        adder.memory_budget = budget
+
+        fresh_direct = SimpleNamespace(
+            rid="req-direct",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
+        )
+        # 1 free slot suffices when extra tracking buffers are disabled.
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 1
+        )
+        self.assertTrue(
+            budget.state_slots_fit(
+                adder._state_slots_for_req(fresh_direct, include_host_hit=True)
+            )
+        )
+
+        # Extra tracking buffer slots are still priced on top of the shared load slot.
+        cache.req_to_token_pool.enable_mamba_extra_buffer = True
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 3
+        )
+
+        # A request that already holds a working slot still needs 1 peak slot for LOAD.
+        cache.req_to_token_pool.enable_mamba_extra_buffer = False
+        held_direct = SimpleNamespace(
+            rid="req-direct",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=True, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(held_direct, include_host_hit=True), 1
+        )
+
+        # Non-linker HiCache host hit loads into a tree checkpoint + working slot (2).
+        fresh_hicache = SimpleNamespace(
+            rid="req-hicache",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_hicache, include_host_hit=True), 2
+        )
 
 
 if __name__ == "__main__":
