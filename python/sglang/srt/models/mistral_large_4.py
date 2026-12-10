@@ -17,6 +17,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _BLOCK_FP8_ALGOS,
     ModelOptMixedPrecisionConfig,
 )
+from sglang.srt.layers.rotary_embedding.factory import native_rope_only
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
@@ -33,7 +34,6 @@ from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
-from sglang.srt.utils import is_hip
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -242,7 +242,10 @@ class MistralLarge4Model(DeepseekV2Model):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> None:
-        super().__init__(config, quant_config, prefix=prefix)
+        # LeRoPE rewrites the cos/sin table in place once the checkpoint is loaded;
+        # aiter's rope (ROCm) has no such table, so build sglang's own.
+        with native_rope_only():
+            super().__init__(config, quant_config, prefix=prefix)
         self.lerope_alpha: Optional[nn.Parameter] = None
         if config.lerope:
             self.lerope_alpha = nn.Parameter(
@@ -469,11 +472,6 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             raise NotImplementedError(
                 f"index_kv_dtype={config.index_kv_dtype!r} is not supported; "
                 "the DSA indexer cache is FP8."
-            )
-        if is_hip():
-            raise ValueError(
-                "Mistral Large 4 is not supported on ROCm: its KV-sharing "
-                "attention implements only the CUDA MLA path."
             )
         _check_context_parallel_layout()
         if isinstance(quant_config, ModelOptMixedPrecisionConfig):
