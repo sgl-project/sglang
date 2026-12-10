@@ -1677,7 +1677,7 @@ class TestNixlLegacyControlMessages(CustomTestCase):
             room=5,
             host="127.0.0.1",
             port=1234,
-            agent_name="decode",
+            agent_name="healthy",
             kv_indices=np.arange(4, dtype=np.int32),
             aux_index=0,
             state_indices=[[1, 2]],
@@ -1691,6 +1691,8 @@ class TestNixlLegacyControlMessages(CustomTestCase):
             [
                 [],
                 [GUARD, b"None", b"127.0.0.1"],
+                [GUARD, b"None", b"127.0.0.1", b"1234", b"decode"],
+                [GUARD, b"None", b"127.0.0.1", b"1234", b"healthy\xff"],
                 transfer[:4],
                 misaligned,
                 [WATERMARK_TAG],
@@ -1704,15 +1706,21 @@ class TestNixlLegacyControlMessages(CustomTestCase):
                 raise _StopServing
             return msg
 
-        handled = []
         mgr = object.__new__(NixlKVManager)
+        mgr.enable_staging = True
+        stale = SimpleNamespace(layout_error=None)
+        healthy = SimpleNamespace(layout_error=None)
+        mgr.decode_kv_args_table = {"decode": stale, "healthy": healthy}
+        mgr._on_abort_notification = MagicMock()
         with self.assertRaises(_StopServing):
             mgr._serve_control_messages(
-                recv,
-                lambda msg: nixl_legacy.parse_to_prefill(msg, accept_staging=True),
-                handled.append,
+                recv, mgr._parse_prefill_inbound, mgr._on_prefill_inbound
             )
-        self.assertEqual(handled, [AbortNotification(room=7)])
+        mgr._on_abort_notification.assert_called_once_with(AbortNotification(room=7))
+        self.assertIsNone(healthy.layout_error)
+        self.assertIsNotNone(stale.layout_error)
+        with self.assertRaisesRegex(ValueError, "NIXL peer registration failed"):
+            mgr._prepare_payload_xfer(stale)
 
 
 class TestNixlPrefillComplete(CustomTestCase):

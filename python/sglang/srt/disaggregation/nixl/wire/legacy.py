@@ -246,6 +246,15 @@ PrefillInbound = Union[
 DecodeInbound = Union[ChunkReady, StagingReq, AbortAck, KvStatus]
 
 
+def register_agent_name(msg: List[bytes]) -> Optional[str]:
+    """Identify the sender of a malformed REGISTER from its intact header."""
+    if len(msg) > 4 and msg[0] == GUARD and msg[1] == _REGISTER_ROOM:
+        name = msg[4]
+        if name and name.isascii():
+            return name.decode("ascii")
+    return None
+
+
 def parse_to_prefill(
     msg: List[bytes], *, accept_staging: bool
 ) -> Optional[PrefillInbound]:

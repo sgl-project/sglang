@@ -3979,7 +3979,20 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ) -> Optional[nixl_legacy.PrefillInbound]:
         """A message to this prefill rank, as the handlers take it; None or
         ValueError when it is to be dropped."""
-        return nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
+        try:
+            return nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
+        except ValueError as exc:
+            agent_name = nixl_legacy.register_agent_name(msg)
+            if agent_name is not None:
+                self._invalidate_peer_registration(agent_name, exc)
+            raise
+
+    def _invalidate_peer_registration(self, agent_name: str, exc: Exception) -> None:
+        # A failed REGISTER must not leave stale or partially prepared buffers
+        # eligible for subsequent transfers.
+        peer_info = self.decode_kv_args_table.get(agent_name)
+        if peer_info is not None:
+            peer_info.layout_error = f"NIXL peer registration failed: {exc}"
 
     def _on_prefill_inbound(self, body: nixl_legacy.PrefillInbound) -> None:
         if isinstance(body, Watermark):
@@ -3996,11 +4009,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             try:
                 self._add_remote_peer(body)
             except Exception as exc:
-                # Keep partially registered buffers ineligible for writes while
-                # the listener continues serving other peers and ABORTs.
-                peer_info = self.decode_kv_args_table.get(body.agent_name)
-                if peer_info is not None:
-                    peer_info.layout_error = f"NIXL peer registration failed: {exc}"
+                self._invalidate_peer_registration(body.agent_name, exc)
                 logger.exception("Failed NIXL registration from %s", body.agent_name)
         elif isinstance(body, TransferInfo):
             self._on_transfer(body)
