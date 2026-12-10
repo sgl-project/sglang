@@ -1,7 +1,7 @@
 """gfx950 Gluon hyper-connection mix through ``GatedResidual``.
 
-``GatedResidual`` takes the ported gfx950 Gluon mix kernels in ``layers/gfx950/hyperconnection.py``
-and the projection epilogue and residual combine in ``layers/gfx950/residual.py`` under
+``GatedResidual`` takes the ported gfx950 Gluon mix kernels in ``kernels/ops/gemm/hc_mix_gluon_gfx950.py``
+and the projection epilogue and residual combine in ``kernels/ops/elementwise/hc_residual_gfx950.py`` under
 ``SGLANG_ROCM_GFX950_HC``. Each case compares the same weights against the in-tree mix and
 combine.
 """

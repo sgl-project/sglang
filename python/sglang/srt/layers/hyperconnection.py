@@ -365,7 +365,7 @@ class GatedResidual(nn.Module):
 
     def _gfx950_mix(self, hyper_input, prepared_norm):
         """gfx950 Gluon mix, or None when this row count stays on another path."""
-        from sglang.srt.layers.gfx950 import hyperconnection as gfx950_hc
+        from sglang.kernels.ops.gemm import hc_mix_gluon_gfx950 as gfx950_hc
 
         rows = hyper_input.shape[0]
         lowrank = self.config.hc_lowrank
@@ -403,7 +403,7 @@ class GatedResidual(nn.Module):
             )
             partials = None if inject is None else _Gfx950Inject(inject)
             return mixed, (hyper_input, normed, partials)
-        from sglang.srt.layers.gfx950.residual import (
+        from sglang.kernels.ops.elementwise.hc_residual_gfx950 import (
             launch_hyperconnection_projection_epilogue,
         )
 
@@ -640,7 +640,7 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials.logits
             )[0]
         if isinstance(partials, _Gfx950Combine):
-            from sglang.srt.layers.gfx950.residual import (
+            from sglang.kernels.ops.elementwise.hc_residual_gfx950 import (
                 launch_hyperconnection_combine,
             )
 

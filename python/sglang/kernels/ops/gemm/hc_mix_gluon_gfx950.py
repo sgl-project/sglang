@@ -42,7 +42,7 @@ import torch
 import triton.experimental.gluon.language as gl
 from triton.experimental import gluon
 
-from sglang.srt.layers.gfx950._extern import (
+from sglang.kernels.jit.utils.gluon_gfx950.extern import (
     extern_compile_options,
     wait_vmem,
 )
