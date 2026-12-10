@@ -89,8 +89,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             initializer=self._device_module.set_device,
             initargs=(self._device_id,),
         )
-        # Event of the last replay; the next rebind waits on it so the device is
-        # done reading the host-side seq_lens array before we rewrite it.
+        # The next update must wait until the previous replay has consumed its
+        # FIA arguments, including when consecutive batches use different graphs.
         self._rebind_fence = None
 
     @property
@@ -600,12 +600,23 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
         graph = self._graphs[shape_key]
 
-        if self._rebind_fence is not None:
-            self._rebind_fence.synchronize()
+        previous_replay = self._rebind_fence
+        update_stream = None
+        if previous_replay is not None:
+            dispatch = getattr(graph, "graph_dispatch_mode", None)
+            update_stream = getattr(dispatch, "update_stream", None)
+            if update_stream is None:
+                # Keep the host fence when torch_npu doesn't expose its update stream.
+                previous_replay.synchronize()
 
-        update_future = self._update_executor.submit(
-            graph.update, cpu_update_input=cpu_update_input
-        )
+        def update_inputs():
+            if update_stream is not None:
+                # graph.update submits on this stream. Captured per-op events
+                # make the new replay wait for the corresponding updates.
+                update_stream.wait_event(previous_replay)
+            graph.update(cpu_update_input=cpu_update_input)
+
+        update_future = self._update_executor.submit(update_inputs)
         graph.replay()
         update_future.result()
 
