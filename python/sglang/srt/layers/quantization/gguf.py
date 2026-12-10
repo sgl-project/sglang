@@ -30,7 +30,7 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import is_cuda, is_hip, is_musa, is_npu, is_xpu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -42,6 +42,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_musa = is_musa()
 _is_npu = is_npu()
+_is_xpu = is_xpu()
 _musa_apply_gguf_moe_weights = None
 
 if _is_cuda:
@@ -69,7 +70,7 @@ elif _is_musa:
     from sglang.kernels.ops.moe.gguf_moe_weights_aot import resolve_gguf_moe_weights
 
     _musa_apply_gguf_moe_weights = resolve_gguf_moe_weights("musa")
-elif _is_npu:
+elif _is_npu or _is_xpu:
     from gguf import dequantize as gguf_dequantize
 
 logger = logging.getLogger(__name__)
@@ -91,9 +92,9 @@ class GGUFConfig(QuantizationConfig):
 
     def __init__(self, modules_to_not_convert: list[str] | None = None) -> None:
         super().__init__()
-        if _is_hip or not (_is_cuda or _is_musa or _is_npu):
+        if _is_hip or not (_is_cuda or _is_musa or _is_npu or _is_xpu):
             warnings.warn(
-                f"Only CUDA, MUSA and NPU support GGUF quantization currently."
+                "Only CUDA, MUSA, NPU and XPU support GGUF quantization currently."
             )
         self.modules_to_not_convert = modules_to_not_convert or []
 
@@ -133,16 +134,19 @@ class GGUFConfig(QuantizationConfig):
         if isinstance(layer, LinearBase):
             if is_layer_skipped_gguf(prefix, self.modules_to_not_convert):
                 return UnquantizedLinearMethod()
-            if _is_npu:
+            # XPU has no GGML kernels; like NPU, it dequantizes at load and runs dense GEMMs.
+            if _is_npu or _is_xpu:
                 return GGUFLinearAscendMethod(self)
             return GGUFLinearMethod(self)
         elif isinstance(layer, VocabParallelEmbedding):
-            if _is_npu:
+            if _is_npu or _is_xpu:
                 return GGUFEmbeddingAscendMethod(self)
             return GGUFEmbeddingMethod(self)
         elif isinstance(layer, FusedMoE):
             if _is_npu:
                 return GGUFMoEAscendMethod(self)
+            if _is_xpu:
+                raise NotImplementedError("GGUF MoE layers are not supported on XPU.")
             return GGUFMoEMethod(self)
         return None
 
