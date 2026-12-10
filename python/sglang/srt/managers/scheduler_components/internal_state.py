@@ -188,6 +188,8 @@ class SchedulerInternalStateController:
         if overrides:
             get_context().override(source="update_server_args", **overrides)
             logger.info(f"Config updated via context override: {overrides}")
+            if "pp_max_micro_batch_size" in overrides:
+                self.scheduler.init_min_free_slots_delayer()
         return SetInternalStateReqOutput(updated=True)
 
     def _update_handlers(self) -> Dict[str, _UpdateHandler]:

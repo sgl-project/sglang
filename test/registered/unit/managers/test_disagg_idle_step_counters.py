@@ -430,6 +430,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         )
         scheduler.gracefully_exit = False
         scheduler.pause_state = PauseState()
+        scheduler.kv_release_gate = None
         scheduler._sched_idled = False
         scheduler._prev_step = None
         scheduler._prev_prefill_end_ts = None

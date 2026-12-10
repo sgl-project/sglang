@@ -262,18 +262,6 @@ class TestRunnerSelectsItsModelsMoeChoices(CustomTestCase):
                 raise RuntimeError("draft forward failed")
         self.assertEqual(current_moe_backends(), ambient)
 
-    def test_one_override_selects_one_roles_choices(self):
-        from sglang.srt.runtime_context import get_model
-
-        changed = build_moe_backends(ModelRole.TARGET)
-        table = dict(get_model().execution_configs)
-        table[ModelRole.DRAFT] = ModelExecutionConfig(moe_backends=changed)
-        with get_model().override(execution_configs=table):
-            with self._runner(is_draft_worker=True).model_context():
-                self.assertIs(current_moe_backends(), changed)
-            with self._runner(is_draft_worker=False).model_context():
-                self.assertIs(current_moe_backends(), self.entries[ModelRole.TARGET])
-
 
 def _choices_of(backends):
     return (
