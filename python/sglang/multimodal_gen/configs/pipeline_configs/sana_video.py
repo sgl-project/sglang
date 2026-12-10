@@ -15,6 +15,9 @@ from sglang.multimodal_gen.configs.models.vaes import WanVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
+SANA_VIDEO_DEFAULT_PROMPT_LENGTH = 300
+SANA_VIDEO_COMPACT_PROMPT_LENGTH = 64
+
 
 def sana_video_postprocess_text(
     outputs: BaseEncoderOutput, _text_inputs

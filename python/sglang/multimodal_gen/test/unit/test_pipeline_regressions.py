@@ -7,6 +7,10 @@ import pytest
 import torch
 from PIL import Image
 
+from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+    SANA_VIDEO_COMPACT_PROMPT_LENGTH,
+    SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import (
     DiffusersExecutionStage,
@@ -15,6 +19,7 @@ from sglang.multimodal_gen.runtime.pipelines.diffusers_pipeline import (
 from sglang.multimodal_gen.runtime.pipelines.ernie_image import ErnieImagePipeline
 from sglang.multimodal_gen.runtime.pipelines.sana_video import (
     SanaVideoTextEncodingStage,
+    _compact_sana_video_text_outputs,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
@@ -25,21 +30,56 @@ from sglang.multimodal_gen.runtime.utils.mesh3d_utils import (
 )
 
 
-def _sana_text_outputs(valid_tokens: int, sequence_length: int = 300):
-    embeddings = torch.arange(sequence_length * 2, dtype=torch.float32).reshape(
-        1, sequence_length, 2
-    )
-    attention_mask = torch.zeros(1, sequence_length, dtype=torch.long)
-    hidden_states_mask = torch.zeros(1, sequence_length, dtype=torch.bool)
-    attention_mask[:, :valid_tokens] = 1
-    hidden_states_mask[:, :valid_tokens] = True
+def _sana_text_outputs(
+    valid_tokens: int | list[int],
+    sequence_length: int = SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
+):
+    token_counts = [valid_tokens] if isinstance(valid_tokens, int) else valid_tokens
+    batch_size = len(token_counts)
+    embeddings = torch.arange(
+        sequence_length * batch_size * 2, dtype=torch.float32
+    ).reshape(batch_size, sequence_length, 2)
+    attention_mask = torch.zeros(batch_size, sequence_length, dtype=torch.long)
+    hidden_states_mask = torch.zeros(batch_size, sequence_length, dtype=torch.bool)
+    for row, count in enumerate(token_counts):
+        attention_mask[row, :count] = 1
+        hidden_states_mask[row, :count] = True
     return [
         [embeddings],
         [attention_mask],
-        [torch.tensor([1.0])],
+        [torch.arange(1, batch_size + 1, dtype=torch.float32)],
         [hidden_states_mask],
-        [[valid_tokens]],
+        [token_counts],
     ]
+
+
+def _sana_text_stage(positive_outputs, negative_outputs):
+    stage = SanaVideoTextEncodingStage.__new__(SanaVideoTextEncodingStage)
+    stage.tokenizers = [SimpleNamespace(encode=lambda _: [1, 2, 3])]
+    stage.text_encoders = [object()]
+    stage.encode_text = lambda text, *_args, **_kwargs: (
+        positive_outputs if isinstance(text, list) else negative_outputs
+    )
+    return stage
+
+
+def _sana_text_batch(max_sequence_length=None, *, do_cfg=True):
+    return SimpleNamespace(
+        prompt="A moving scene",
+        negative_prompt="Blurry",
+        max_sequence_length=max_sequence_length,
+        do_classifier_free_guidance=do_cfg,
+        prompt_embeds=[],
+        pooled_embeds=[],
+        prompt_attention_mask=None,
+        prompt_embeds_mask=None,
+        prompt_seq_lens=None,
+        negative_prompt_embeds=[],
+        neg_pooled_embeds=[],
+        negative_attention_mask=None,
+        negative_prompt_embeds_mask=None,
+        negative_prompt_seq_lens=None,
+    )
 
 
 def test_default_texture_follows_width_height_texture_size():
@@ -127,49 +167,91 @@ def test_sana_video_negative_prompt_uses_requested_sequence_length():
     stage._encode_negative_text(
         SimpleNamespace(negative_prompt="Blurry", max_sequence_length=None), None, [0]
     )
-    assert captured["max_length"] == 300
+    assert captured["max_length"] == SANA_VIDEO_DEFAULT_PROMPT_LENGTH
 
 
 @pytest.mark.parametrize(
     "valid_tokens,expected_width",
-    [(18, 64), (56, 64), (64, 64), (65, 300), (163, 300)],
+    [
+        (18, SANA_VIDEO_COMPACT_PROMPT_LENGTH),
+        (SANA_VIDEO_COMPACT_PROMPT_LENGTH, SANA_VIDEO_COMPACT_PROMPT_LENGTH),
+        (SANA_VIDEO_COMPACT_PROMPT_LENGTH + 1, SANA_VIDEO_DEFAULT_PROMPT_LENGTH),
+    ],
 )
 def test_sana_video_compacts_only_a_fully_masked_default_suffix(
     valid_tokens, expected_width
 ):
-    from sglang.multimodal_gen.runtime.pipelines.sana_video import (
-        _compact_sana_video_text_outputs,
+    outputs = _sana_text_outputs(valid_tokens, SANA_VIDEO_DEFAULT_PROMPT_LENGTH)
+    compacted = _compact_sana_video_text_outputs(
+        outputs, SANA_VIDEO_DEFAULT_PROMPT_LENGTH
     )
-
-    outputs = _sana_text_outputs(valid_tokens)
-    compacted = _compact_sana_video_text_outputs(outputs, 300)
 
     assert compacted[0][0].shape == (1, expected_width, 2)
     assert compacted[1][0].shape == (1, expected_width)
     assert compacted[3][0].shape == (1, expected_width)
     torch.testing.assert_close(compacted[0][0], outputs[0][0][:, :expected_width])
-    assert int(compacted[1][0].sum()) == valid_tokens
-    assert int(compacted[3][0].sum()) == valid_tokens
-    assert compacted[4] == [[valid_tokens]]
-    assert compacted[2] is outputs[2]
+    torch.testing.assert_close(compacted[1][0], outputs[1][0][:, :expected_width])
+    torch.testing.assert_close(compacted[3][0], outputs[3][0][:, :expected_width])
+    assert compacted[4] == outputs[4]
+    torch.testing.assert_close(compacted[2][0], outputs[2][0])
 
 
-def test_sana_video_preserves_suffix_validity_and_unsupported_layouts():
-    from sglang.multimodal_gen.runtime.pipelines.sana_video import (
-        _compact_sana_video_text_outputs,
+@pytest.mark.parametrize(
+    "valid_tokens,expected_width",
+    [
+        ([40, 100], SANA_VIDEO_DEFAULT_PROMPT_LENGTH),
+        ([40, 60], SANA_VIDEO_COMPACT_PROMPT_LENGTH),
+    ],
+)
+def test_sana_video_compaction_uses_batch_wide_mask_validity(
+    valid_tokens, expected_width
+):
+    outputs = _sana_text_outputs(valid_tokens)
+    compacted = _compact_sana_video_text_outputs(
+        outputs, SANA_VIDEO_DEFAULT_PROMPT_LENGTH
     )
 
-    for mask_index, value in ((1, 1), (3, True)):
-        suffix_valid = _sana_text_outputs(18)
-        suffix_valid[mask_index][0][0, 70] = value
-        assert _compact_sana_video_text_outputs(suffix_valid, 300) is suffix_valid
+    assert compacted[0][0].shape == (2, expected_width, 2)
+    assert compacted[1][0].shape == (2, expected_width)
+    assert compacted[3][0].shape == (2, expected_width)
+    torch.testing.assert_close(compacted[0][0], outputs[0][0][:, :expected_width])
 
-    malformed = _sana_text_outputs(18)
-    malformed[1][0] = malformed[1][0].unsqueeze(-1)
-    assert _compact_sana_video_text_outputs(malformed, 300) is malformed
 
-    non_default = _sana_text_outputs(18, sequence_length=128)
-    assert _compact_sana_video_text_outputs(non_default, 128) is non_default
+@pytest.mark.parametrize(
+    "mask_index,value",
+    [(1, 1), (3, True)],
+    ids=["attention-mask", "hidden-states-mask"],
+)
+def test_sana_video_preserves_noncontiguous_suffix_validity(mask_index, value):
+    outputs = _sana_text_outputs(18, SANA_VIDEO_DEFAULT_PROMPT_LENGTH)
+    outputs[mask_index][0][0, 70] = value
+    assert (
+        _compact_sana_video_text_outputs(outputs, SANA_VIDEO_DEFAULT_PROMPT_LENGTH)
+        is outputs
+    )
+
+
+def test_sana_video_preserves_incompatible_mask_shape():
+    outputs = _sana_text_outputs(18, SANA_VIDEO_DEFAULT_PROMPT_LENGTH)
+    outputs[1][0] = outputs[1][0].unsqueeze(-1)
+    assert (
+        _compact_sana_video_text_outputs(outputs, SANA_VIDEO_DEFAULT_PROMPT_LENGTH)
+        is outputs
+    )
+
+
+@pytest.mark.parametrize("sequence_length", [64, 128])
+def test_sana_video_text_stage_preserves_explicit_sequence_length(sequence_length):
+    encoded_length = sequence_length + 1
+    positive_outputs = _sana_text_outputs(encoded_length, encoded_length)
+    stage = _sana_text_stage(positive_outputs, None)
+    batch = _sana_text_batch(sequence_length, do_cfg=False)
+
+    stage.forward(batch, None)
+
+    assert batch.prompt_embeds[0].shape[1] == sequence_length
+    assert batch.prompt_attention_mask[0].shape[1] == sequence_length
+    assert batch.prompt_embeds_mask[0].shape[1] == sequence_length
 
 
 @pytest.mark.parametrize(
@@ -179,35 +261,23 @@ def test_sana_video_preserves_suffix_validity_and_unsupported_layouts():
 def test_sana_video_compacts_cfg_branches_independently(
     positive_tokens, negative_tokens
 ):
-    stage = SanaVideoTextEncodingStage.__new__(SanaVideoTextEncodingStage)
-    stage.tokenizers = [SimpleNamespace(encode=lambda _: [1, 2, 3])]
-    stage.text_encoders = [object()]
     positive_outputs = _sana_text_outputs(positive_tokens)
     negative_outputs = _sana_text_outputs(negative_tokens)
-    stage.encode_text = lambda text, *_args, **_kwargs: (
-        positive_outputs if isinstance(text, list) else negative_outputs
-    )
-    batch = SimpleNamespace(
-        prompt="A moving scene",
-        negative_prompt="Blurry",
-        max_sequence_length=None,
-        do_classifier_free_guidance=True,
-        prompt_embeds=[],
-        pooled_embeds=[],
-        prompt_attention_mask=None,
-        prompt_embeds_mask=None,
-        prompt_seq_lens=None,
-        negative_prompt_embeds=[],
-        neg_pooled_embeds=[],
-        negative_attention_mask=None,
-        negative_prompt_embeds_mask=None,
-        negative_prompt_seq_lens=None,
-    )
+    stage = _sana_text_stage(positive_outputs, negative_outputs)
+    batch = _sana_text_batch(do_cfg=True)
 
     stage.forward(batch, None)
 
-    positive_width = 64 if positive_tokens <= 64 else 300
-    negative_width = 64 if negative_tokens <= 64 else 300
+    positive_width = (
+        SANA_VIDEO_COMPACT_PROMPT_LENGTH
+        if positive_tokens <= SANA_VIDEO_COMPACT_PROMPT_LENGTH
+        else SANA_VIDEO_DEFAULT_PROMPT_LENGTH
+    )
+    negative_width = (
+        SANA_VIDEO_COMPACT_PROMPT_LENGTH
+        if negative_tokens <= SANA_VIDEO_COMPACT_PROMPT_LENGTH
+        else SANA_VIDEO_DEFAULT_PROMPT_LENGTH
+    )
     assert batch.prompt_embeds[0].shape == (1, positive_width, 2)
     assert batch.negative_prompt_embeds[0].shape == (1, negative_width, 2)
     assert batch.prompt_attention_mask[0].shape == (1, positive_width)

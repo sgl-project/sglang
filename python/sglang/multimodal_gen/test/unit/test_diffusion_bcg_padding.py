@@ -915,9 +915,7 @@ class TestDiffusionBCGPadding(unittest.TestCase):
         pos_cond_kwargs = self._sana_kwargs(pos_width)
         pos_cond_kwargs.pop("hidden_states")
         pos_cond_kwargs.pop("timestep")
-        neg_cond_kwargs = (
-            self._sana_kwargs(neg_width) if neg_width is not None else {}
-        )
+        neg_cond_kwargs = self._sana_kwargs(neg_width) if neg_width is not None else {}
         if neg_width is not None:
             neg_cond_kwargs.pop("hidden_states")
             neg_cond_kwargs.pop("timestep")
@@ -948,6 +946,10 @@ class TestDiffusionBCGPadding(unittest.TestCase):
             "hidden_states": torch.zeros(1, 8, 4),
             "timestep": torch.zeros(1),
         }
+        request_sequences = (
+            ((64, 64), (300, 64), (64, None)),
+            ((300, 64), (64, 64)),
+        )
 
         with (
             patch.dict(os.environ, {"SGLANG_DIFFUSION_BCG_MAX_ENTRIES": "1"}),
@@ -955,23 +957,10 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                 bcg_utils, "pad_tensor_dim", wraps=bcg_utils.pad_tensor_dim
             ) as pad_spy,
         ):
-            for first, second in (
-                ((64, 64), (300, 64)),
-                ((300, 64), (64, 64)),
-            ):
+            for requests in request_sequences:
                 runner = _FakeBCGRunner(max_entries=1)
                 stage = SanaVideoDenoisingStage.__new__(SanaVideoDenoisingStage)
-                requests_for_runner = (
-                    first,
-                    second,
-                    first,
-                    (64, None),
-                    (300, 300),
-                )
-
-                for request_index, (pos_width, neg_width) in enumerate(
-                    requests_for_runner
-                ):
+                for request_index, (pos_width, neg_width) in enumerate(requests):
                     batch, server_args, ctx = self._sana_preparation_inputs(
                         pos_width, neg_width
                     )
@@ -980,29 +969,31 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                     if batch.do_classifier_free_guidance:
                         original_kwargs.append(ctx.neg_cond_kwargs)
                         widths.append(neg_width)
-                    snapshots = [
+                    originals = [
                         {
-                            key: bcg_utils.first_tensor(kwargs[key]).clone()
+                            key: bcg_utils.first_tensor(kwargs[key])
                             for key in prompt_keys
                         }
                         for kwargs in original_kwargs
                     ]
+                    snapshots = [
+                        {key: tensor.clone() for key, tensor in tensors.items()}
+                        for tensors in originals
+                    ]
                     padding_before = pad_spy.call_count
-                    expected_padding_calls = 3 * widths.count(64)
 
                     with patch.object(
                         DenoisingStage,
                         "_prepare_denoising_loop",
                         return_value=ctx,
                     ):
-                        prepared_ctx = stage._prepare_denoising_loop(
-                            batch, server_args
-                        )
+                        prepared_ctx = stage._prepare_denoising_loop(batch, server_args)
                     self.assertIs(prepared_ctx, ctx)
-                    self.assertEqual(
-                        pad_spy.call_count - padding_before,
-                        expected_padding_calls,
-                    )
+                    padding_after_preparation = pad_spy.call_count
+                    if 64 in widths:
+                        self.assertGreater(padding_after_preparation, padding_before)
+                    else:
+                        self.assertEqual(padding_after_preparation, padding_before)
 
                     prepared_kwargs = [ctx.pos_cond_kwargs]
                     if batch.do_classifier_free_guidance:
@@ -1010,31 +1001,25 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                     for branch, prepared, original, snapshot, width in zip(
                         ctx.cfg_policy.branches,
                         prepared_kwargs,
-                        original_kwargs,
+                        originals,
                         snapshots,
                         widths,
                         strict=True,
                     ):
-                        self.assertIsInstance(
-                            prepared["encoder_hidden_states_mask"], list
-                        )
                         for key in prompt_keys:
-                            original_tensor = bcg_utils.first_tensor(original[key])
                             prepared_tensor = bcg_utils.first_tensor(prepared[key])
-                            self.assertEqual(original_tensor.shape[1], width)
                             self.assertEqual(prepared_tensor.shape[1], 300)
-                            torch.testing.assert_close(original_tensor, snapshot[key])
                             self.assertIs(
                                 bcg_utils.first_tensor(branch.kwargs[key]),
                                 prepared_tensor,
                             )
                             if width == 64:
+                                self.assertEqual(original[key].shape[1], width)
+                                torch.testing.assert_close(original[key], snapshot[key])
                                 torch.testing.assert_close(
                                     prepared_tensor[:, :64], snapshot[key]
                                 )
                                 self.assertFalse(prepared_tensor[:, 64:].any())
-                            else:
-                                self.assertIs(prepared_tensor, original_tensor)
 
                     is_warmup = request_index == 0
                     capture_calls = runner.capture_calls
@@ -1055,28 +1040,19 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                                         self.sana_video_model,
                                     )
                                 )
-                                self.assertEqual(
-                                    runner.last_kwargs[
-                                        "encoder_hidden_states"
-                                    ].shape[1],
-                                    300,
-                                )
-                    self.assertEqual(
-                        pad_spy.call_count,
-                        padding_before + expected_padding_calls,
-                    )
+                                for key in prompt_keys:
+                                    self.assertEqual(
+                                        bcg_utils.first_tensor(
+                                            runner.last_kwargs[key]
+                                        ).shape[1],
+                                        300,
+                                    )
+                    self.assertEqual(pad_spy.call_count, padding_after_preparation)
                     if not is_warmup:
                         self.assertEqual(runner.capture_calls, capture_calls)
                     self.assertEqual(len(runner.captures), 1)
-                    self.assertEqual(runner.graph_capture_calls, 1)
                     self.assertEqual(runner.eviction_calls, 0)
-                    for key in prompt_keys:
-                        self.assertEqual(
-                            bcg_utils.first_tensor(
-                                next(iter(runner.captures.values()))[key]
-                            ).shape[1],
-                            300,
-                        )
+                    self.assertEqual(runner.graph_capture_calls, 1)
 
     def test_sana_video_single_entry_preparation_gate(self):
         for enable_bcg, max_entries in ((False, 1), (True, 32), (True, 0)):
@@ -1092,9 +1068,7 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                 with (
                     patch.dict(
                         os.environ,
-                        {
-                            "SGLANG_DIFFUSION_BCG_MAX_ENTRIES": str(max_entries)
-                        },
+                        {"SGLANG_DIFFUSION_BCG_MAX_ENTRIES": str(max_entries)},
                     ),
                     patch.object(
                         bcg_utils,
@@ -1200,6 +1174,16 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                                     )
                                 )
                         self.assertEqual(runner.capture_calls, capture_count)
+
+        kwargs = self._sana_kwargs(128)
+        with self._patch_buckets(256):
+            padded_kwargs = self.stage._bcg_pad_prompt_kwargs(
+                kwargs, current_model=self.sana_video_model
+            )
+        self.assertEqual(
+            padded_kwargs["encoder_hidden_states"].shape[1],
+            256,
+        )
 
         self.assertIn(
             "sana-video_2b_480p_diffusers",

@@ -6,6 +6,10 @@ from dataclasses import replace
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+    SANA_VIDEO_COMPACT_PROMPT_LENGTH,
+    SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
+)
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.sana_video import (
     pad_sana_video_prompt_to_default_width,
 )
@@ -52,9 +56,6 @@ SANA_VIDEO_COMPLEX_HUMAN_INSTRUCTION = (
     "User Prompt: "
 )
 
-_DEFAULT_PROMPT_LENGTH = 300
-_COMPACT_PROMPT_LENGTH = 64
-
 
 def select_sana_video_prompt_window(
     tensor: torch.Tensor, max_sequence_length: int
@@ -72,48 +73,41 @@ def select_sana_video_prompt_window(
 
 def _compact_sana_video_text_outputs(outputs, max_sequence_length: int):
     """Compact default SANA outputs only when both masks mark the suffix empty."""
-    if max_sequence_length != _DEFAULT_PROMPT_LENGTH:
-        return outputs
-    if not isinstance(outputs, (list, tuple)) or len(outputs) != 5:
+    if max_sequence_length != SANA_VIDEO_DEFAULT_PROMPT_LENGTH:
         return outputs
 
-    embedding_slot, attention_mask_slot, _, hidden_states_mask_slot, _ = outputs
-    if not all(
-        isinstance(slot, (list, tuple)) and len(slot) == 1
-        for slot in (embedding_slot, attention_mask_slot, hidden_states_mask_slot)
-    ):
+    embeddings_list, masks, pooled, hidden_masks, seq_lens = outputs
+    if not (len(embeddings_list) == len(masks) == len(hidden_masks) == 1):
         return outputs
 
-    embeddings = embedding_slot[0]
-    attention_mask = attention_mask_slot[0]
-    hidden_states_mask = hidden_states_mask_slot[0]
+    embeddings = embeddings_list[0]
+    attention_mask = masks[0]
+    hidden_states_mask = hidden_masks[0]
     if (
         not torch.is_tensor(embeddings)
         or embeddings.ndim != 3
-        or embeddings.shape[1] != _DEFAULT_PROMPT_LENGTH
+        or embeddings.shape[1] != SANA_VIDEO_DEFAULT_PROMPT_LENGTH
         or not torch.is_tensor(attention_mask)
-        or attention_mask.ndim != 2
         or not torch.is_tensor(hidden_states_mask)
-        or hidden_states_mask.ndim != 2
         or attention_mask.shape != embeddings.shape[:2]
         or hidden_states_mask.shape != embeddings.shape[:2]
     ):
         return outputs
 
-    suffix_is_masked = (attention_mask[:, _COMPACT_PROMPT_LENGTH:] == 0).all()
-    suffix_is_masked &= (hidden_states_mask[:, _COMPACT_PROMPT_LENGTH:] == 0).all()
-    if not bool(suffix_is_masked.item()):
+    width = SANA_VIDEO_COMPACT_PROMPT_LENGTH
+    suffix_is_masked = (
+        (attention_mask[:, width:] == 0) & (hidden_states_mask[:, width:] == 0)
+    ).all()
+    if not suffix_is_masked.item():
         return outputs
 
-    compacted = list(outputs)
-    compacted[0] = type(embedding_slot)((embeddings[:, :_COMPACT_PROMPT_LENGTH],))
-    compacted[1] = type(attention_mask_slot)(
-        (attention_mask[:, :_COMPACT_PROMPT_LENGTH],)
+    return (
+        [embeddings[:, :width]],
+        [attention_mask[:, :width]],
+        pooled,
+        [hidden_states_mask[:, :width]],
+        seq_lens,
     )
-    compacted[3] = type(hidden_states_mask_slot)(
-        (hidden_states_mask[:, :_COMPACT_PROMPT_LENGTH],)
-    )
-    return tuple(compacted) if isinstance(outputs, tuple) else compacted
 
 
 class SanaVideoTextEncodingStage(TextEncodingStage):
@@ -131,7 +125,7 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
             server_args,
             encoder_index=all_indices,
             return_attention_mask=True,
-            max_length=batch.max_sequence_length or 300,
+            max_length=batch.max_sequence_length or SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
         )
         return outputs
 
@@ -140,7 +134,9 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
         assert batch.prompt is not None
         self.tokenizers[0].padding_side = "right"
         all_indices = list(range(len(self.text_encoders)))
-        max_sequence_length = batch.max_sequence_length or 300
+        max_sequence_length = (
+            batch.max_sequence_length or SANA_VIDEO_DEFAULT_PROMPT_LENGTH
+        )
         prompt = self._normalize_text(batch.prompt)
         prompt_list = [prompt] if isinstance(prompt, str) else prompt
         enhanced_prompt = [
@@ -199,9 +195,7 @@ class SanaVideoDenoisingStage(DenoisingStage):
         ):
             return ctx
 
-        pos_cond_kwargs = pad_sana_video_prompt_to_default_width(
-            ctx.pos_cond_kwargs
-        )
+        pos_cond_kwargs = pad_sana_video_prompt_to_default_width(ctx.pos_cond_kwargs)
         neg_cond_kwargs = (
             pad_sana_video_prompt_to_default_width(ctx.neg_cond_kwargs)
             if batch.do_classifier_free_guidance

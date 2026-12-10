@@ -10,12 +10,13 @@ from typing import Any
 import torch
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+    SANA_VIDEO_COMPACT_PROMPT_LENGTH,
+    SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
+)
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_utils,
 )
-
-_DEFAULT_PROMPT_LENGTH = 300
-_COMPACT_PROMPT_LENGTH = 64
 
 
 def is_sana_video_transformer(current_model: Any, call_kwargs: dict) -> bool:
@@ -27,66 +28,76 @@ def is_sana_video_transformer(current_model: Any, call_kwargs: dict) -> bool:
         and torch.is_tensor(encoder_hidden_states)
         and encoder_hidden_states.dim() >= 2
         and encoder_hidden_states.shape[1]
-        in (_COMPACT_PROMPT_LENGTH, _DEFAULT_PROMPT_LENGTH)
+        in (SANA_VIDEO_COMPACT_PROMPT_LENGTH, SANA_VIDEO_DEFAULT_PROMPT_LENGTH)
     )
 
 
 def keep_sana_video_prompt_shape(
     call_kwargs: dict, _current_model: Any, _buckets: tuple[int, ...]
 ) -> dict:
-    """Preserve the prompt width prepared by the SANA denoising stage."""
+    """Preserve SANA's supported 64/300 widths, including explicit width 64."""
     return call_kwargs
-
-
-def _resize_nested_prompt_dim(value: Any, source: int, target: int) -> Any:
-    if torch.is_tensor(value):
-        if value.ndim > 1 and value.shape[1] == source:
-            if target > source:
-                return bcg_utils.pad_tensor_dim(value, 1, target, value=0)
-            return value[:, :target]
-        return value
-    if isinstance(value, list):
-        return [_resize_nested_prompt_dim(item, source, target) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_resize_nested_prompt_dim(item, source, target) for item in value)
-    return value
 
 
 def _resize_sana_video_prompt_kwargs(
     call_kwargs: dict, source: int, target: int
 ) -> dict | None:
-    embeddings = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
-    if (
-        not torch.is_tensor(embeddings)
-        or embeddings.ndim != 3
-        or embeddings.shape[1] != source
-    ):
+    keys = (
+        "encoder_hidden_states",
+        "encoder_attention_mask",
+        "encoder_hidden_states_mask",
+    )
+    values = {key: call_kwargs.get(key) for key in keys}
+    tensors = {}
+    for key, value in values.items():
+        if torch.is_tensor(value):
+            tensor = value
+        elif (
+            isinstance(value, (list, tuple))
+            and len(value) == 1
+            and torch.is_tensor(value[0])
+        ):
+            tensor = value[0]
+        else:
+            return None
+        tensors[key] = tensor
+
+    embeddings = tensors["encoder_hidden_states"]
+    if embeddings.ndim != 3 or embeddings.shape[1] != source:
         return None
 
-    out = dict(call_kwargs)
-    for key, ndim in (
-        ("encoder_hidden_states", 3),
-        ("encoder_attention_mask", 2),
-        ("encoder_hidden_states_mask", 2),
-    ):
-        value = call_kwargs.get(key)
-        tensor = bcg_utils.first_tensor(value)
-        if (
-            not torch.is_tensor(tensor)
-            or tensor.ndim != ndim
-            or tensor.shape[:2] != embeddings.shape[:2]
-        ):
+    for key in keys[1:]:
+        tensor = tensors[key]
+        if tensor.ndim != 2 or tensor.shape != embeddings.shape[:2]:
             return None
-        out[key] = _resize_nested_prompt_dim(value, source, target)
+
+    out = dict(call_kwargs)
+    for key, value in values.items():
+        if target > source:
+            out[key] = bcg_utils.pad_nested_dim(
+                value,
+                dim=1,
+                source=source,
+                target=target,
+                value=0,
+            )
+        else:
+            resized_tensor = tensors[key][:, :target]
+            if torch.is_tensor(value):
+                out[key] = resized_tensor
+            elif isinstance(value, list):
+                out[key] = [resized_tensor]
+            else:
+                out[key] = (resized_tensor,)
     return out
 
 
 def pad_sana_video_prompt_to_default_width(call_kwargs: dict) -> dict:
-    """Pad compact SANA conditioning once before single-entry BCG execution."""
+    """Normalize width-64 SANA conditioning for single-entry BCG execution."""
     resized = _resize_sana_video_prompt_kwargs(
         call_kwargs,
-        _COMPACT_PROMPT_LENGTH,
-        _DEFAULT_PROMPT_LENGTH,
+        SANA_VIDEO_COMPACT_PROMPT_LENGTH,
+        SANA_VIDEO_DEFAULT_PROMPT_LENGTH,
     )
     return call_kwargs if resized is None else resized
 
@@ -99,10 +110,10 @@ def sana_video_warmup_kwargs(call_kwargs: dict, _current_model: Any) -> dict | N
     if envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES == 1:
         return None
     source = embeddings.shape[1]
-    if source == _COMPACT_PROMPT_LENGTH:
-        target = _DEFAULT_PROMPT_LENGTH
-    elif source == _DEFAULT_PROMPT_LENGTH:
-        target = _COMPACT_PROMPT_LENGTH
+    if source == SANA_VIDEO_COMPACT_PROMPT_LENGTH:
+        target = SANA_VIDEO_DEFAULT_PROMPT_LENGTH
+    elif source == SANA_VIDEO_DEFAULT_PROMPT_LENGTH:
+        target = SANA_VIDEO_COMPACT_PROMPT_LENGTH
     else:
         return None
 
