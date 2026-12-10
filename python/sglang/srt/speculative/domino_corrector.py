@@ -620,10 +620,10 @@ class _KernelWeights(msgspec.Struct, frozen=True, kw_only=True):
 
     @classmethod
     def build(cls, corrector: "TransformerCorrector", plan: "_RolloutPlan"):
-        def stack(name):
-            return torch.stack(
-                [getattr(block, name).mT for block in plan.blocks]
-            ).contiguous()
+        def stack(weights):
+            return torch.stack([w.mT for w in weights]).contiguous()
+
+        blocks = plan.blocks
 
         norms = torch.stack(
             [
@@ -637,12 +637,12 @@ class _KernelWeights(msgspec.Struct, frozen=True, kw_only=True):
             # TransformerCorrector builds every norm with one eps.
             eps=float(corrector.output_norm.eps),
             tensors=dict(
-                qkv=stack("query_key_value_t"),
-                self_out=stack("self_out_t"),
-                cross_q=stack("cross_query_t"),
-                cross_out=stack("cross_out_t"),
-                gate_up=stack("gate_up_t"),
-                down=stack("down_t"),
+                qkv=stack([b.query_key_value_t for b in blocks]),
+                self_out=stack([b.self_out_t for b in blocks]),
+                cross_q=stack([b.cross_query_t for b in blocks]),
+                cross_out=stack([b.cross_out_t for b in blocks]),
+                gate_up=stack([b.gate_up_t for b in blocks]),
+                down=stack([b.down_t for b in blocks]),
                 norms=norms,
                 output_norm=corrector.output_norm.weight.contiguous(),
             ),
