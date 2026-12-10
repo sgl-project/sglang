@@ -400,6 +400,7 @@ class TargetVerifyExecutor:
                 commit_lens=commit_lens,
                 bs=bs,
                 iteration_ids=verify_window.iteration_ids,
+                verify_positions_2d=verify_window.positions_2d,
             )
             return
         hidden = logits_output.hidden_states
@@ -416,7 +417,11 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        cache_loc = self.kv_injector.verify_locs(
+            verify_window.iteration_ids,
+            req_pool_indices=batch.req_pool_indices,
+            positions_2d=verify_window.positions_2d,
+        )
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -424,7 +429,11 @@ class TargetVerifyExecutor:
             positions=verify_window.positions_2d.reshape(-1),
             commit_lens=commit_lens,
             state_slot=state_slot,
-            iteration_ids=verify_window.iteration_ids,
+            iteration_ids=(
+                None
+                if self.kv_injector.draft_kv_ring is not None
+                else verify_window.iteration_ids
+            ),
         )
 
     def _run_ragged(

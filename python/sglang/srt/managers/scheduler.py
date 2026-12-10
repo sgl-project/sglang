@@ -1842,6 +1842,12 @@ class Scheduler(
         if self.draft_worker is not None:
             if get_spec().speculative_dflash_draft_kv_ring:
                 draft_kv_ring = self.draft_worker.draft_kv_ring
+            elif (
+                tail_sender := getattr(self.draft_worker, "draft_kv_tail_sender", None)
+            ) is not None:
+                # DSpark tail ring, prefill side: the last draft window goes as a
+                # DRAFT_RING state instead of the request's whole draft KV.
+                draft_kv_ring = tail_sender
             else:
                 draft_token_to_kv_pool = self.draft_worker.primary_draft_kv_pool
             corrector_context = getattr(self.draft_worker, "corrector_context", None)

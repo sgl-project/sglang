@@ -2041,6 +2041,14 @@ class Envs:
     SGLANG_OPT_DFLASH_SPARSE_VERIFY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # PD + DSpark with an all-sliding-window MHA draft: the decode server keeps
+    # the draft KV in a per-request ring and the prefill server sends only each
+    # request's last draft window (speculative/dspark_components/
+    # dspark_draft_tail_ring.py). Set on both roles; a launch it does not fit fails.
+    SGLANG_DSPARK_DRAFT_KV_TAIL_RING = EnvBool(False)
+    # Measurement only: send at most this many draft rows per request (0 = the
+    # whole window). Lowers real acceptance; set the same on both roles.
+    SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT = EnvInt(0)
     # Disable the compact-slot SWA window lookup for compact MLA drafts.
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.

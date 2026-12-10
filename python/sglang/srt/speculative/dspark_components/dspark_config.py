@@ -165,6 +165,14 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
     silently drops the checkpoint's gamma and the cross-check with
     `--speculative-num-draft-tokens` along with it.
     """
+    return parse_dspark_draft_config(
+        draft_hf_config=read_draft_checkpoint_hf_config(server_args=server_args)
+    )
+
+
+def read_draft_checkpoint_hf_config(*, server_args: ServerArgs) -> Any:
+    """The draft checkpoint's hf config, normalized as the draft worker sees it
+    (an M3.1 DSpark checkpoint is translated by `configure_minimax_m3_dspark`)."""
     from sglang.srt.hf_transformers import get_config
 
     resolving = resolved_view(server_args)
@@ -178,7 +186,7 @@ def read_draft_checkpoint_config(*, server_args: ServerArgs) -> DSparkDraftConfi
         from sglang.srt.configs.minimax_vl import configure_minimax_m3_dspark
 
         draft_hf_config = configure_minimax_m3_dspark(draft_hf_config)
-    return parse_dspark_draft_config(draft_hf_config=draft_hf_config)
+    return draft_hf_config
 
 
 def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:

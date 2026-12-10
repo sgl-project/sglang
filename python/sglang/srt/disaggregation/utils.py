@@ -2121,6 +2121,7 @@ def setup_state_kv_args(
         append_state_component(
             kv_args, StateType.DRAFT_RING, *draft_kv_ring.ring_buf_infos()
         )
+        # A ring whose floor each side derives itself keeps an empty slot.
         append_state_component(
             kv_args, StateType.REQUEST_ROW, *draft_kv_ring.floor_buf_infos()
         )

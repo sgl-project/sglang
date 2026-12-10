@@ -2308,9 +2308,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
 
         def _draft_ring_payload():
-            return self.draft_kv_ring.transfer_rows(
+            rows = self.draft_kv_ring.transfer_rows(
                 int(decode_req.req.kv.req_pool_idx), seq_len
             )
+            if _is_fake_transfer(decode_req.req) and not getattr(
+                self.draft_kv_ring, "sends_floor", True
+            ):
+                # A ring that derives its floor from the transfer: no prefill
+                # fills these rows, so the window starts empty.
+                self.draft_kv_ring.reset_floor(
+                    int(decode_req.req.kv.req_pool_idx), seq_len
+                )
+            return rows
 
         def _corrector_ring_payload():
             if self.corrector_context is None:

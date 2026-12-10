@@ -203,6 +203,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
         self._hosts_draft = get_parallel().pp_group.is_last_rank
+        # SGLANG_DSPARK_DRAFT_KV_TAIL_RING: the decode server's ring, or the
+        # prefill server's sender of the last draft window (set with the pools).
+        self.draft_kv_ring = None
+        self.draft_kv_tail_sender = None
         if not self._hosts_draft:
             return
 
@@ -722,6 +726,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
+        self._init_draft_kv_tail_ring()
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
@@ -730,11 +735,76 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "but its FULL KV slots are not the target's unremapped slots"
             )
 
+    def _init_draft_kv_tail_ring(self) -> None:
+        if not envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING.get():
+            return
+        from sglang.srt.speculative.dflash_draft_ring import (
+            draft_kv_ring_rows_per_req_from_config,
+        )
+        from sglang.srt.speculative.dflash_utils import (
+            get_dflash_attention_sliding_window_size,
+        )
+        from sglang.srt.speculative.dspark_components.dspark_draft_tail_ring import (
+            DSparkDraftTailRing,
+            DSparkDraftTailSender,
+        )
+
+        pool = self.draft_model_runner.token_to_kv_pool
+        draft_hf_config = self.draft_model_runner.model_config.hf_config
+        window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
+        context_cap = envs.SGLANG_DSPARK_DRAFT_KV_TAIL_RING_CONTEXT.get()
+        if not get_spec().speculative_dflash_draft_kv_ring:
+            # Prefill: the per-token draft pool stays; only the send changes.
+            self.draft_kv_tail_sender = DSparkDraftTailSender(
+                pool=pool, window_left=window_left, context_cap=context_cap
+            )
+            return
+        if self._static_epilogue_needs_draft_fold:
+            # A draft that folds the static verify commit stores at the target's
+            # slots, which a ring does not have.
+            raise ValueError(
+                "SGLANG_DSPARK_DRAFT_KV_TAIL_RING=1, but "
+                f"{type(self.draft_model).__name__} folds the static verify commit"
+            )
+        req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+        self.draft_kv_ring = DSparkDraftTailRing(
+            context_cap=context_cap,
+            rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
+            dcp_size=1,
+            req_to_token_rows=req_to_token_rows,
+            device=self.device,
+            window_left=window_left,
+            dcp_rank=0,
+            pool=pool,
+            page_size=pool.page_size,
+        )
+        self._kv_injector.draft_kv_ring = self.draft_kv_ring
+        self._proposer.draft_kv_ring = self.draft_kv_ring
+        if get_parallel().tp_rank == 0:
+            logger.info(
+                "DSpark draft KV tail ring: %d rows per request (%d pages), "
+                "%d req_to_token rows, draft pool %d rows.",
+                self.draft_kv_ring.rows_per_req,
+                self.draft_kv_ring.pages_per_req,
+                req_to_token_rows,
+                pool.size,
+            )
+
+    def _build_hicache_draft_plan(self):
+        # A ring does not follow the target's KV pages: no cache tier keeps it.
+        if self.draft_kv_ring is not None:
+            from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
+
+            return HiCacheDraftPlan()
+        return super()._build_hicache_draft_plan()
+
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        if self.draft_kv_ring is not None:
+            self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,
