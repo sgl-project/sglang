@@ -148,14 +148,37 @@ class TestReceiverConnectionPool(CustomTestCase):
                 receiver.kv_mgr.kv_args = SimpleNamespace(requires_host_drain=required)
                 receiver.kv_mgr.record_failure = Mock()
                 receiver.kv_mgr.update_status = Mock()
+                receiver.kv_mgr.enable_deferred_decode_kv_release = True
+                receiver.kv_mgr.local_ip, receiver.kv_mgr.rank_port = "127.0.0.1", 5000
+                receiver.init_time = None
+                receiver._abort_generation = None
+                receiver.abort_notified = False
+                receiver.encode_to_prefill = legacy.encode
+                sockets = {row["rank_port"]: Mock() for row in rows}
+                receiver._connect_to_bootstrap_server = lambda info: (
+                    sockets[info["rank_port"]],
+                    threading.Lock(),
+                )
                 receiver._setup_bootstrap_infos()
                 if required and active is not True:
                     self.assertEqual(receiver.conclude_state, KVPoll.Failed)
                     self.assertIsNone(receiver.bootstrap_infos)
                     self.assertFalse(receiver.kv_mgr.connection_pool)
+                    receiver.ensure_abort_notified()
+                    for sock in sockets.values():
+                        sock.send_multipart.assert_called_once_with(
+                            [b"ABORT", b"1", b"127.0.0.1", b"5000"]
+                        )
+                    receiver.kv_mgr.record_failure.assert_called_once()
+                    self.assertIn(
+                        "drain acknowledgments",
+                        receiver.kv_mgr.record_failure.call_args.args[1],
+                    )
                 else:
                     self.assertEqual(receiver.bootstrap_infos, rows)
                     receiver.kv_mgr.record_failure.assert_not_called()
+                    for sock in sockets.values():
+                        sock.send_multipart.assert_not_called()
 
     @patch("sglang.srt.disaggregation.common.conn.time.time", return_value=3.0)
     def test_waiting_timeout_invalidates_cached_generation(self, _mock_time):

@@ -3454,6 +3454,7 @@ class CommonKVReceiver(BaseKVReceiver):
             )
             self.conclude_state = KVPoll.Failed
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            self.ensure_abort_notified()
             self.invalidate_cached_bootstrap_infos()
             self.bootstrap_infos = None
 
