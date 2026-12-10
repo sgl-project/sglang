@@ -176,6 +176,22 @@ class TestPPUShellScripts(unittest.TestCase):
             self.assertRegex(pin, pattern)
         self.assertNotRegex("sgl-eval==0.1.2", pattern)
 
+    def test_hf_hub_mounts_at_host_path_for_relative_symlinks(self):
+        run_script = Path(__file__).with_name("run_test.sh").read_text()
+        build_script = Path(__file__).with_name("build_and_test.sh").read_text()
+        self.assertIn(
+            '--mount "type=bind,source=$hf_hub,target=$hf_hub,readonly"', run_script
+        )
+        self.assertIn('--env "PPU_CI_HF_HUB_DIR=$hf_hub"', run_script)
+        self.assertIn(
+            'export HF_HUB_CACHE="${PPU_CI_HF_HUB_DIR:-/hf-hub}"', build_script
+        )
+        self.assertIn("--no-deps --no-build-isolation", build_script)
+        self.assertIn(
+            'python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"',
+            build_script,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

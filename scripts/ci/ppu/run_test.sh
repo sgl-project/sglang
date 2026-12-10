@@ -66,18 +66,16 @@ fi
 mounts=(
     --mount "type=bind,source=$repo,target=/source,readonly"
     --mount "type=bind,source=$wheels,target=/wheels,readonly"
-    --mount "type=bind,source=$hf_hub,target=/hf-hub,readonly"
+    --mount "type=bind,source=$hf_hub,target=$hf_hub,readonly"
     --mount "type=bind,source=$eval_cache,target=/eval-cache,readonly"
     --mount "type=bind,source=$artifacts,target=/artifacts"
 )
-# ModelScope checkpoints may live outside the Hub via absolute snapshot symlinks.
+# ModelScope checkpoints may be linked (relative or absolute) outside the Hub.
 declare -A seen_mounts=()
 while IFS= read -r -d '' link; do
     tgt=$(realpath -e "$link" 2>/dev/null || true)
     [[ -n "$tgt" ]] || continue
     if [[ "$tgt" != "$hf_hub" && "$tgt" != "$hf_hub"/* ]]; then
-        raw_link=$(readlink "$link")
-        [[ $raw_link == /* ]] || fail 'External HF snapshot symlinks must be absolute'
         if [[ -z "${seen_mounts[$tgt]:-}" ]]; then
             seen_mounts["$tgt"]=1
             mounts+=(--mount "type=bind,source=$tgt,target=$tgt,readonly")
@@ -133,7 +131,7 @@ docker create --name "$container" --runtime=runc --shm-size=16g \
     --env NVIDIA_VISIBLE_DEVICES=void --env CUDA_VISIBLE_DEVICES=0 \
     --env "PPU_CI_SOURCE_SHA=$PPU_CI_SOURCE_SHA" \
     --env PPU_CI_WHEEL_DIR=/wheels --env PPU_CI_ARTIFACT_DIR=/artifacts \
-    --env PPU_CI_EVAL_CACHE=/eval-cache \
+    --env "PPU_CI_HF_HUB_DIR=$hf_hub" --env PPU_CI_EVAL_CACHE=/eval-cache \
     --env "HOST_UID=$(id -u)" --env "HOST_GID=$(id -g)" \
     --env SGLANG_IS_IN_CI=1 \
     "${mounts[@]}" ${jit_mount[@]+"${jit_mount[@]}"} ${extra_envs[@]+"${extra_envs[@]}"} \

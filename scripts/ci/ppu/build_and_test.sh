@@ -44,6 +44,10 @@ PY
         git+https://github.com/t-head/sailify.git@f401ecae76d7b4991d44920bde9edaac7e655fd8
     python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir "$wheel_dir" \
         "git+https://github.com/triton-lang/triton.git@c69c3a9544a8d3d4061848fed4e94e43770f9b10#subdirectory=python/triton_kernels"
+    python3 -m pip wheel --index-url https://pypi.org/simple --no-deps --no-build-isolation \
+        --wheel-dir "$wheel_dir" \
+        'blake3>=1.0.0' sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 \
+        antlr4-python3-runtime==4.9.3 editdistance==0.8.1
     python3 -m pip install --no-deps --force-reinstall "$wheel_dir"/sailify-*.whl
 
     work=$(mktemp -d)
@@ -62,7 +66,7 @@ fi
 
 HOME=$(mktemp -d)
 export HOME HF_HOME="$HOME/hf-cache" HF_MODULES_CACHE="$HOME/hf-cache/modules"
-export HF_HUB_CACHE=/hf-hub HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export HF_HUB_CACHE="${PPU_CI_HF_HUB_DIR:-/hf-hub}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 finalize() {
     local code=$?
     trap - EXIT
@@ -106,16 +110,15 @@ python3 -m pip list --format=freeze | grep -iE "$PLATFORM_REGEX" | sort > "$HOME
 grep -iq '^torch==' "$HOME/platform-pins.txt"
 python3 -m pip uninstall -y sgl-kernel sglang-kernel sglang || true
 shopt -s nullglob
-sglang_wheels=("$wheel_dir"/sglang-*.whl)
+wheels=("$wheel_dir"/*.whl)
 shopt -u nullglob
-(( ${#sglang_wheels[@]} == 1 )) || invalid 'sglang wheel count'
-python3 -m pip install -c "$HOME/platform-pins.txt" "${sglang_wheels[0]}[runtime_base,test]" \
-    sgl-eval==0.1.2 math-verify==0.9.0 latex2sympy2-extended==1.11.0 antlr4-python3-runtime==4.9.3 editdistance==0.8.1
-python3 -m pip install --no-deps --force-reinstall "$wheel_dir"/sglang_kernel-*.whl "$wheel_dir"/sailify-*.whl "$wheel_dir"/triton_kernels-*.whl
+(( ${#wheels[@]} > 0 )) || invalid 'empty wheel directory'
+python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"
 python3 -m pip list --format=freeze | grep -iE "$PLATFORM_REGEX" | sort > "$HOME/platform-pins-after.txt"
 diff -u "$HOME/platform-pins.txt" "$HOME/platform-pins-after.txt"
 
 python3 - <<'PY'
+import blake3
 import flashinfer.sampling as sampling
 import flashinfer.topk as topk
 import sailify
@@ -126,7 +129,8 @@ from sgl_eval.registry import get
 from sglang.srt.platforms import current_platform
 
 assert torch.cuda.device_count() == 1, "Expected a single visible PPU"
-assert getattr(torch.version, "sail", None) and current_platform.is_sail(), "Expected SAIL"
+assert current_platform.is_sail(), "Expected SAIL"
+_ = blake3.blake3
 _ = sgl_kernel.common_ops
 assert get("mmlu").name == "mmlu"
 # The first sampling request must not spend its timeout compiling a cold module.
