@@ -136,7 +136,8 @@ def fused_gated_decode_attention(
     Args:
         layer: the ``RadixAttention`` module of this full-attention layer.
         q, k, v: as they would be passed to ``layer(q, k, v, forward_batch)``.
-        gate: ``[T, H * head_dim]`` bf16 pre-sigmoid gate.
+        gate: bf16 pre-sigmoid gate, ``[T, H * head_dim]`` or the
+            ``[T, H, head_dim]`` strided view the native prologue returns.
         forward_batch: the current :class:`ForwardBatch`.
     """
     if not _is_hip or gate is None:
@@ -193,6 +194,11 @@ def fused_gated_decode_attention(
     key_cache = pool.get_key_buffer(layer.layer_id)
     value_cache = pool.get_value_buffer(layer.layer_id)
     query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+    # The op takes the gate as [T, H * head_dim]. The fused prologue already
+    # returns that; the native and Triton prologues may hand over a
+    # [T, H, head_dim] view into the [Q || gate] split, which this flattens
+    # (a copy only when the view is strided).
+    gate = gate.reshape(gate.shape[0], -1)
 
     ok, reason = supported(query, key_cache, value_cache, gate, _QUANT_DTYPE)
     if not ok:
@@ -217,7 +223,7 @@ def fused_gated_decode_attention(
         "engaged",
         "paged_attention_output_gate engaged for Qwen3-Next full-attention "
         f"decode (heads={query.shape[1]}, head_dim={query.shape[2]}, "
-        f"max_context={backend.max_context_len})",
+        f"max_context={backend.max_kv_len})",
     )
 
     # 1. What RadixAttention.forward would have done for us.
@@ -229,10 +235,12 @@ def fused_gated_decode_attention(
     )
 
     # 2. Attention + sigmoid gate, fused.
-    #    max_context is the deployment's real context limit, not a bucket: the
-    #    op uses it to pick the kernel body (>32768 selects the long-context
-    #    one) and to size the launch. It never clamps the live length, which
-    #    always comes from kv_indptr, so this is a performance input only.
+    #    max_context is the longest KV row this deployment can produce (the
+    #    backend's max_kv_len: the context limit plus the decode-ahead
+    #    columns), not a bucket: the op uses it to pick the kernel body
+    #    (>32768 selects the long-context one) and to size the launch. It never
+    #    clamps the live length, which always comes from kv_indptr, so this is
+    #    a performance input only.
     gated, _quantized, _scales = fused_op(
         query.contiguous(),
         key_cache,
@@ -241,7 +249,7 @@ def fused_gated_decode_attention(
         metadata.kv_indices,
         gate.contiguous(),
         scale=layer.scaling,
-        max_context=int(backend.max_context_len),
+        max_context=int(backend.max_kv_len),
         k_scale=k_scale,
         v_scale=v_scale,
         quant_dtype=_QUANT_DTYPE,
