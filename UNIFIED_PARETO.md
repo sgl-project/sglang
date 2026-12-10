@@ -84,17 +84,19 @@ Every overlapping file across `t98-topk1-sink`, FA-next Prefill (`p-fp8-nvl3`), 
 
 ## 4. Companion `sgl_nvidia_mega` Plugin Notes
 
-`sgl_nvidia_mega` is a separate plugin repository loaded when `--enable-nvidia-megakernel` is active (`TP4`, `TP8`, `TP16` low-latency points; NOT required for `DEP16`/`DEP32` FlashInfer MegaMoE points):
+`sgl_nvidia_mega` is a separate plugin repository loaded when `--enable-nvidia-megakernel` is active (`TP4`, `TP8`, `TP16` low-latency points; NOT required for `DEP16`/`DEP32` FlashInfer MegaMoE points).
 
-1. **`3/4×TP8 c721s-rt` (`X = 441–800`, points #11–#13):**
-   - Companion branch: `sgl-nvidia-mega` @ `t98-sink-rts1` (`4f0fb5d`) with VR200 2-die locality (`SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_LOCALIZE=1`) and top-1 sink runtime support (`SGLANG_SPEC_DRAFT_INPUT_NO_COPY=1`, `SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING=1`).
-   - Compatible directly with this branch's `t98-topk1-sink` base (`#46210` `MEGAKERNEL_API_VERSION=2`).
-2. **`1P + 6×TP4 v7` (`X = 339–378`, points #9–#10):**
-   - Companion branch: `sgl-nvidia-mega` `pr-102` (`aba2439`) + **7 surgical SM107 port patches** (`ll/moe.py`, `ll/attention.py`, `ll/hops.py`, `ll/sparse_mla.py`, `sm107/tp4.py`, `ll/gemm.py`, and the nvcc 13.4 `.template with_dtype<fp32_t>()` fix in `ll/csrc/distributed/glm_ll_mnnvl_oneshot.cuh`).
-   - Enables `Nvfp4MoePacked`, `MlaPrologue16`, `MlaUvProj16`, `IndexerQProj16`, `GlmLLMnnvlFp32ZeroOneshot`, M=1-only TGV `lm_head`, and opt-in `SGLANG_NVIDIA_MEGAKERNEL_GLM_RUBIN_ROUTER_SPLITK=1` on VR200 (212 SMs / 16 GPCs).
-   - No extra SGLang-side diff beyond this branch's `#46210` `MEGAKERNEL_API_VERSION=2` glue is needed.
-3. **`TP16 AGG c=1` (`X = 1094.37`, point #14 — `shuw`, IBPL `a1a0e2a7`):**
-   - Companion plugin: `sgl-project/sgl-nvidia-mega#19` (`glm5_3/sm107`, commit `f583f246515213bd1b314e723aae8713f5208bb6`) + precompiled SM107 cubins (`SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS`).
+Both `docker/Dockerfile.cu134` and `docker/Dockerfile` pin the single unified plugin branch **`unified/vr200-fp8-mega`**:
+- **`SGL_NVIDIA_MEGA_REPO`:** `https://gitlab-master.nvidia.com/kaiximatteoc/glm52-rubin-repro.git`
+- **`SGL_NVIDIA_MEGA_COMMIT`:** `24e340b6f5fcc05fcfc06caa8e5cc24a8674f081`
+
+### Upstream `sgl-project/sgl-nvidia-mega` `main` (`ae42f19`) vs `unified/vr200-fp8-mega` Delta
+
+| VR200 SM107 Megakernel Stack | Upstream `main` (`ae42f19`) Status | What Is in `unified/vr200-fp8-mega` Delta |
+|---|---|---|
+| **`TP16 AGG c=1` (`X = 1094.37`, `shuw`)** | **Merged** via [`sgl-nvidia-mega#19`](https://github.com/sgl-project/sgl-nvidia-mega/pull/19) (`5aeb11a5`, `glm5_3/sm107` + `spec_step`, `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS`) | API v2/v4 dual compatibility in `glm5_3/sm107/verify_tail.py` and `spec_step/{hooks,lifted,runner}.py` (upstream `main` bumped to API v4 via `#136`/`#39`/`#144`; this branch runs API v2) |
+| **`6×TP4 v7` SM107 (`X = 339–378`)** | **Not yet merged** — `main` has [`#75`](https://github.com/sgl-project/sgl-nvidia-mega/pull/75) (`targets.py` / `sm107/tp4.py` `RUBIN` 212 SMs), but [`#102`](https://github.com/sgl-project/sgl-nvidia-mega/pull/102) (`v7`, `2c0a9cd`) is still **OPEN** | Merged `#102` (`Nvfp4MoePacked`, `MlaUvProj16`, `MlaPrologue16`, `IndexerQProj16`, `GlmLLMnnvlFp32ZeroOneshot`, `indexer_split`, API 2/3/4 `spec.py`) + **7 surgical SM107 port fixes** (`ll/{moe,attention,hops,sparse_mla}.py` `(10, 7)` relaxation; `sm107/tp4.py` `lm_head` M=1-only TGV cap; `ll/gemm.py` opt-in `SGLANG_NVIDIA_MEGAKERNEL_GLM_RUBIN_ROUTER_SPLITK=1`; `ll/csrc/distributed/glm_ll_mnnvl_oneshot.cuh` nvcc 13.4 `.template with_dtype<fp32_t>()`) |
+| **`3/4×TP8 c721s-rt` (`X = 441–800`)** | **Not yet merged** — `main` has [`#91`](https://github.com/sgl-project/sgl-nvidia-mega/pull/91) (TP8 PD decode), but lacks T90/T94/T96/T97/T98 optimizations | From `#102`: T90/T94/T97 kernels + T98 top-1 sink (`SGLANG_SPEC_DRAFT_TOPK1_SINK`, paired with SGLang's `SGLANG_SPEC_DRAFT_INPUT_NO_COPY=1` and `SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING=1`). Ported from `t98-sink-rts1` (`e1b0f26`): opt-in VR200 2-die MoE locality (`SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_LOCALIZE=1`, `sm103/moe/{locality,_localize}.py`) |
 
 ---
 
@@ -103,7 +105,7 @@ Every overlapping file across `t98-topk1-sink`, FA-next Prefill (`p-fp8-nvl3`), 
 Queried from IBPL (`s_ibpl_job_id = a1a0e2a7-da7c-4460-9dd2-b597dcdf9f7b`, `s_study_id = glm52-nvfp4-tp16-vr200-agentx-enable-nvidia-megakernel-pr19-20261120`, created `2026-11-20`):
 
 - **Metrics:** `X (p10) = 1094.37 tok/s/user`, `Y = 2764.19 tok/s/GPU` (`2.757 M tok/$` @ `$3.61`), `TTFT p50/p90 = 0.28s / 0.64s`, `TPOT p50 = 0.872 ms`, `concurrency = 1`, `16 GPUs` (`4 nodes`, `TP16 AGG`).
-- **Engine finding:** Ran on **`lmsysorg/sglang:nightly-cu134` (upstream SGLang `27aedf7f9`)** — **NO SGLang engine features beyond `043cfc4d` / `t98-topk1-sink` were required**. All SM107 megakernel acceleration came from `sgl-nvidia-mega#19` (`f583f246`).
+- **Engine finding:** Ran on **`lmsysorg/sglang:nightly-cu134` (upstream SGLang `27aedf7f9`)** — **NO SGLang engine features beyond `043cfc4d` / `t98-topk1-sink` were required**. All SM107 megakernel acceleration came from `sgl-nvidia-mega#19` (`f583f246`, merged to `main` as `5aeb11a5`).
 - **Key launch flags:**
   ```bash
   --model-path /model --served-model-name nvidia/GLM-5.2-NVFP4 --trust-remote-code \
@@ -123,3 +125,37 @@ Queried from IBPL (`s_ibpl_job_id = a1a0e2a7-da7c-4460-9dd2-b597dcdf9f7b`, `s_st
   ```
 - **Key env vars:** `SGLANG_DSA_FUSE_TOPK=0`, `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS=<cubin_dir>`.
 - **Validity & verification caveats:** Tagged `AIPERF_SUBMISSION_VALIDITY:INVALID` (291.4s / 300s short run, not a full 1h benchmark) and used simulated acceptance (`SGLANG_SIMULATE_ACC_LEN=3.91`, `match-expected`, `real-draft-token`, observed `d_speculation_acceptance_rate=3.8949`, `spec_decode_verification:unverified`).
+
+---
+
+## 6. Container Build Instructions (CUDA 13.4 / VR200 ARM64)
+
+Clone the branch and build with `docker/Dockerfile.cu134`:
+
+```bash
+git clone -b glm53-fp8kv-rubin https://gitlab-master.nvidia.com/dl/sglang/sglang.git
+cd sglang
+
+# NOTE: SGL_NVIDIA_MEGA_REPO points to internal GitLab (requires credentials inside Docker).
+# Pass an authenticated HTTPS URL via --build-arg SGL_NVIDIA_MEGA_REPO, or build with
+# ENABLE_SGL_NVIDIA_MEGA=0 and install /sgl-workspace/sgl-nvidia-mega separately.
+DOCKER_BUILDKIT=1 docker build \
+  -f docker/Dockerfile.cu134 \
+  --build-arg BRANCH_TYPE=local \
+  --build-arg BUILD_TYPE=all \
+  --build-arg CUDA_VERSION=13.4.1 \
+  --build-arg SGL_WHEELS_SOURCE=source \
+  --build-arg INSTALL_AI_DYNAMO=1 \
+  --build-arg ENABLE_SGL_NVIDIA_MEGA=1 \
+  --build-arg SGL_NVIDIA_MEGA_REPO="https://oauth2:${GITLAB_TOKEN}@gitlab-master.nvidia.com/kaiximatteoc/glm52-rubin-repro.git" \
+  --build-arg SGL_NVIDIA_MEGA_COMMIT="24e340b6f5fcc05fcfc06caa8e5cc24a8674f081" \
+  -t sglang:glm53-fp8kv-rubin-cu134 \
+  .
+```
+
+### Key Build & Runtime Notes
+- **`msgspec` & `msgpack`:** Installed automatically via `python/pyproject.toml` (`BUILD_TYPE=all`); required by `sglang.kernels.plugin_kernels.nvidia.spec` (`msgspec`) and NVLink L3 v2 (`msgpack`, `--rpc-codec auto`).
+- **AI Dynamo (`INSTALL_AI_DYNAMO=1`):** Installs the latest prerelease `ai-dynamo` from `https://pypi.nvidia.com/` (`pip install --pre --extra-index-url https://pypi.nvidia.com/ ai-dynamo`). Pass `--build-arg INSTALL_AI_DYNAMO=0` if you use an external router/Dynamo layer or want to pin a specific wheel afterwards.
+- **CUDA 13.4 + PyTorch 2.15.0+cu134:** `docker/Dockerfile.cu134` defaults to `TORCH_VERSION=2.15.0+cu134`, `FLASHINFER_VERSION=0.7.3`, `SGL_NCCL_VERSION=2.30.7`, `SGL_WHEELS_SOURCE=source` (builds `sglang-kernel`, `sgl-deep-gemm`, `sgl-deep-ep` for `cu134` ARM64; set `SGL_WHEELS_SOURCE=pypi` if released `cu134` wheels are available).
+- **SM107 cubins for `TP16 AGG c=1` (`glm5_3/sm107`):** `TP4 v7` and `TP8 c721s-rt` JIT-compile their CuTe DSL / CUDA kernels at runtime (no prebuilt cubins needed). Only `TP16 AGG c=1` (`glm5_3/sm107`) requires pointing `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS=<path-to-cubins>` at the precompiled SM107 cubin directory at launch time.
+- **DEP16 / DEP32 only (no megakernel):** If you only run FlashInfer MegaMoE `DEP16`/`DEP32` points (`X = 209–305`), you can pass `--build-arg ENABLE_SGL_NVIDIA_MEGA=0` to skip cloning `sgl-nvidia-mega` entirely.
