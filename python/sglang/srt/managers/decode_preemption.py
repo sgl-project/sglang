@@ -292,6 +292,7 @@ class DecodePreemptor:
         new_token_ratio: float,
         page_size: int,
         chunked_req: Optional[Req],
+        num_mixed_decode_tokens: int = 0,
     ) -> Optional[DecodePreemptionPlan]:
         if now_s - self._last_plan_s < PREEMPT_COOLDOWN_S:
             return None
@@ -311,6 +312,7 @@ class DecodePreemptor:
             max_per_req=self.max_per_req,
             preferred_rid=self._target_rid,
             chunked_req=chunked_req,
+            num_mixed_decode_tokens=num_mixed_decode_tokens,
         )
 
     def on_preempted(
