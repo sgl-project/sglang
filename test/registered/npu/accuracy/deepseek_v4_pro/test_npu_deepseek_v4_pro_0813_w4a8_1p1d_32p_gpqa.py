@@ -220,6 +220,5 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
         self.run_accuracy()
 
 
-
 if __name__ == "__main__":
     unittest.main()
