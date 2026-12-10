@@ -53,7 +53,9 @@ def test_npu_staging_buffer_reuses_and_bypasses_on_stream_capture(monkeypatch):
     monkeypatch.setattr(
         torch,
         "get_device_module",
-        lambda dev=None: fake_npu_module if isinstance(dev, _FakeNpuDevice) else torch.cpu,
+        lambda dev=None: (
+            fake_npu_module if isinstance(dev, _FakeNpuDevice) else torch.cpu
+        ),
     )
     monkeypatch.setattr(torch, "empty", _cpu_empty_for_fake_npu(real_empty))
 
@@ -344,7 +346,9 @@ def _make_mock_fia_v2(call_log: list[dict]):
         assert input_layout == "TND"
         assert query_quant_mode == 6 and key_quant_mode == 6 and value_quant_mode == 8
         assert sparse_mode == 0
-        assert query_fp8.dtype == key_fp8.dtype == value_fp8.dtype == torch.float8_e4m3fn
+        assert (
+            query_fp8.dtype == key_fp8.dtype == value_fp8.dtype == torch.float8_e4m3fn
+        )
         assert query_dtype == key_dtype == value_dtype == torch.float8_e4m3fn
         assert (
             dequant_scale_query.dtype
