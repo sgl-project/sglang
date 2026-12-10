@@ -89,6 +89,12 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
     )
 
     profile = parse_qsa_profile(hf_config)
+    if profile is not None and cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+        raise ValueError(
+            f"--kv-cache-dtype={cfg.kv_cache_dtype} is not supported by the "
+            "compressed QSA backend (Qwen4-Exp). "
+            "Use --kv-cache-dtype=fp4_e4m3_block16 for FP4 KV cache."
+        )
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
         # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
         platform = get_platform()
