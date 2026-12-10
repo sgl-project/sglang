@@ -438,7 +438,8 @@ class FalconH1Model(nn.Module):
 
 class FalconH1ForCausalLM(nn.Module):
     # Read by the Mamba2 layers' prefill and by the shared Mamba2 precompile.
-    # Prefill runs the CUDA causal conv1d; target verify still switches to Triton.
+    # Prefill calls the causal_conv1d_fn wrapper; target verify calls Triton directly.
+    # The wrapper runs Triton too, as the mixer passes a strided input with seq_lens_cpu.
     mamba2_prefill_triton_conv = False
     fall_back_to_pt_during_load = False
 

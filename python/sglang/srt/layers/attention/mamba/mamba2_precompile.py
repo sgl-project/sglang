@@ -175,7 +175,7 @@ def _mamba2_precompile_plan(model_runner):
     # PD decode workers never run a prefill.
     if get_disagg().disaggregation_mode == "decode":
         return None
-    # Models opt in by stating which causal conv their prefill runs.
+    # Models opt in by stating which causal conv function their prefill calls.
     use_triton_causal_conv = getattr(
         model_runner.model, "mamba2_prefill_triton_conv", None
     )
@@ -226,6 +226,8 @@ def precompile_mamba2_for_serving_pool(model_runner) -> int:
     plan = _mamba2_precompile_plan(model_runner)
     if plan is None:
         return 0
+    # Either conv choice runs the Triton kernel on the mixer's strided prefill input.
+    # So the strided pool caches need the Triton binaries whatever the model states.
     _, max_tokens = plan
     logger.info("Precompiling Mamba2 causal conv1d for the state pool's conv cache")
     start = time.perf_counter()
