@@ -50,12 +50,14 @@ impl Tool {
         serde_json::from_value(tool.clone()).ok()
     }
 
-    fn reproduced(&self, forced: bool) -> bool {
+    /// A schema a constraint embeds must not have definitions
+    /// `hoist_json_schema_defs` would move.
+    fn reproduced(&self, constrained: bool) -> bool {
         let parameters = &self.function.parameters;
         self.defer_loading.is_none()
             && self.function.defer_loading.is_none()
             && (parameters.is_null() || schema_is_standard(parameters))
-            && !(forced && has_nested_definitions(parameters))
+            && !(constrained && has_nested_definitions(parameters))
     }
 
     /// Recipe's conversion: no parameters, or an object schema.
@@ -184,8 +186,9 @@ impl RequestTools {
             Some(_) => return Err(Unsupported("invalid_request")),
         };
         choice.validate(&tools)?;
-        let forced = choice.forces_call();
-        if !tools.iter().all(|tool| tool.reproduced(forced)) {
+        let strict = tools.iter().any(|tool| tool.function.strict == Some(true));
+        let constrained = choice.forces_call() || strict;
+        if !tools.iter().all(|tool| tool.reproduced(constrained)) {
             return Err(Unsupported("tool_definition"));
         }
         let callable = !tools.is_empty() && choice != ToolChoice::None;
@@ -197,7 +200,7 @@ impl RequestTools {
     /// constraint is not reproduced, and a tool schema DeepSeek's recipe rejects.
     pub(super) fn check_parsers(&self, parsers: &Parsers<'_>) -> Result<(), Unsupported> {
         let deepseek_encoding = matches!(parsers.chat_encoding_spec, Some("dsv4" | "dsv41"));
-        if deepseek_encoding && !self.tools.iter().all(Tool::takes_object) {
+        if deepseek_encoding && !self.rendered().all(Tool::takes_object) {
             return Err(Unsupported("invalid_request"));
         }
         let parser_constrains = self.choice.forces_call() || self.strict();
@@ -244,13 +247,21 @@ impl RequestTools {
         }
     }
 
-    fn functions(&self) -> impl Iterator<Item = (&str, &Value, bool)> {
-        self.tools.iter().map(|tool| {
+    /// The tools recipe receives: a named choice's alone.
+    fn rendered(&self) -> impl Iterator<Item = &Tool> {
+        self.tools.iter().filter(|tool| match &self.choice {
+            ToolChoice::Named(name) => tool.is_named(name),
+            _ => true,
+        })
+    }
+
+    fn functions(&self) -> impl Iterator<Item = (&str, &Value, Option<bool>)> {
+        self.rendered().map(|tool| {
             let function = &tool.function;
             (
                 function.name.as_str(),
                 &function.parameters,
-                function.strict == Some(true),
+                function.strict,
             )
         })
     }
