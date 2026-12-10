@@ -137,6 +137,24 @@ class TestMISMetadataBuild(CustomTestCase):
             [0, 0, 0, 0, 0, 0, 0, 11, 12, 11, 12, 11, 12, 11],
         )
 
+    def test_consecutive_delimiters_with_padding_and_cached_prefix(self):
+        fb = _build(
+            [torch.tensor([0, 1, 4]), torch.tensor([2, 4])],
+            10,
+            seq_lens=[5, 5],
+            prefix_lens=[0, 7],
+        )
+        fb.positions.fill_(99)
+        p = _run(fb)
+
+        self.assertEqual(p.prefix_len_ptr.tolist(), [0, 9])
+        self.assertEqual(p.token_pos_in_items_len, 5)
+        self.assertEqual(
+            p.token_pos_in_items_ptr.tolist(), [0, 0, 1, 2, 0, 0, 1, 0, 0, 0]
+        )
+        self.assertEqual(p.max_item_len_ptr.tolist(), [2, 1])
+        self.assertEqual(fb.positions.tolist(), [-1, -1, 0, 1, -1, 99, 99, 8, 9, 8])
+
     def test_disabled_returns_empty(self):
         fb = _build([torch.tensor([7, 9, 11, 13])], 14)
         p = _run(fb, enable_mis=False)

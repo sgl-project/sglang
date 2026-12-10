@@ -15,6 +15,9 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkv_split_gdn_prefill,
 )
 from sglang.srt.layers.attention.linear import gdn_backend
+from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+    FlashInferGDNKernel,
+)
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -25,6 +28,58 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestGDNMISOutput(CustomTestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9,
+        "FlashInfer GDN MIS uses Hopper indexed prefill",
+    )
+    @torch.inference_mode()
+    def test_flashinfer_mis_preserves_shared_state_and_output_order(self):
+        torch.manual_seed(45)
+        device = "cuda"
+        total, heads, dim = 131, 16, 128
+        q, k, v = (
+            torch.randn(1, total, heads, dim, device=device, dtype=torch.float16)
+            for _ in range(3)
+        )
+        q, k = l2norm_fwd(q), l2norm_fwd(k)
+        g = -torch.rand(1, total, heads, device=device) * 0.06
+        beta = torch.rand(1, total, heads, device=device)
+        state = torch.randn(3, heads, dim, dim, device=device) * 0.02
+        before = state.clone()
+        slot_ids = torch.tensor([2, 2, 0], dtype=torch.int32, device=device)
+        cu = torch.tensor([0, 65, 130, total], dtype=torch.int32, device=device)
+        out_ids = torch.arange(total, device=device).flip(0) + 2
+        out = v.new_full((1, total + 4, heads, dim), 5)
+        ref, _, _ = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=state,
+            initial_state_indices=slot_ids,
+            cu_seqlens=cu,
+            inplace_update=False,
+        )
+        actual, _, _ = FlashInferGDNKernel().extend(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            ssm_states=state,
+            cache_indices=slot_ids,
+            query_start_loc=cu,
+            out=out,
+            output_indices=out_ids,
+            mis_final_state_indices=torch.full_like(slot_ids, -1),
+            mis_max_seq_len=65,
+        )
+        torch.testing.assert_close(actual[:, out_ids], ref, rtol=6e-3, atol=3e-4)
+        torch.testing.assert_close(actual[:, :2], out.new_full(out[:, :2].shape, 5))
+        torch.testing.assert_close(actual[:, -2:], out.new_full(out[:, -2:].shape, 5))
+        torch.testing.assert_close(state, before, rtol=0, atol=0)
+
     @torch.inference_mode()
     def test_mis_reset_preserves_other_slots_without_host_synchronization(self):
         """Reset request slots in place without synchronizing the host,
@@ -664,8 +719,8 @@ class TestGDNMISOutput(CustomTestCase):
                         has_initial_states=torch.zeros(
                             1, device="cuda", dtype=torch.bool
                         ),
-                        query_start_loc=torch.tensor(
-                            [0, tokens], device="cuda", dtype=torch.int32
+                        chunks=gdn_backend._build_gdn_mis_chunk_tables(
+                            lengths=[tokens], device=packed.device
                         ),
                         seq_lens_cpu=[tokens],
                         ssm_states=torch.empty(

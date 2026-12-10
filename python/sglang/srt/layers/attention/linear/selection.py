@@ -34,13 +34,19 @@ class LinearAttnLaunch(msgspec.Struct, frozen=True, kw_only=True):
     dynamic_chunking: bool
     two_batch_overlap: bool
     full_prefill_cuda_graph: bool
+    enable_mis: bool = False
+    linear_tp_size: int = 1
 
     @classmethod
     def from_published(cls) -> LinearAttnLaunch:
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend as CudaGraphBackend,
         )
-        from sglang.srt.runtime_context import get_exec, get_schedule
+        from sglang.srt.runtime_context import (
+            get_exec,
+            get_schedule,
+            linear_attn_tp_size,
+        )
 
         execution = get_exec()
         mamba = execution.mamba
@@ -59,6 +65,8 @@ class LinearAttnLaunch(msgspec.Struct, frozen=True, kw_only=True):
                 graph_config is not None
                 and graph_config.prefill.backend == CudaGraphBackend.FULL
             ),
+            enable_mis=execution.features.enable_mis,
+            linear_tp_size=linear_attn_tp_size(),
         )
 
 
@@ -84,6 +92,7 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     linear_key_head_dim: Optional[int] = None
     linear_value_head_dim: Optional[int] = None
     state_dtype: Optional[torch.dtype] = None
+    supports_hopper_mis: bool = False
     # KDA only: the safe-gate lower bound, None when the gate is unbounded.
     kda_gate_lower_bound: Optional[float] = None
 
@@ -263,6 +272,19 @@ def _gdn_prefill_default(
     ):
         return None
 
+    if launch.enable_mis:
+        if (
+            platform.device_capability == (9, 0)
+            and model.supports_hopper_mis
+            and model.runs_gdn_kernels
+            and launch.linear_tp_size == 1
+            and model.state_dtype == torch.float32
+            and platform.flashinfer_gdn_prefill_available()
+        ):
+            rank0_log("Defaulting Hopper GDN MIS prefill to FlashInfer.")
+            return "flashinfer"
+        return None
+
     # SM100 runs the CUDA>=13 CuTe-DSL chunk kernel on a bf16 state pool;
     # SM90 runs the fused Hopper kernel on an fp32 state pool and tolerates
     # larger chunks. Everything outside these validated domains keeps Triton.
@@ -329,6 +351,7 @@ def linear_attn_model_facts(
     )
     from sglang.srt.configs.inkling import InklingMMConfig, InklingModelConfig
     from sglang.srt.configs.model_config import is_minimax_sparse
+    from sglang.srt.configs.qwen3_5 import Qwen3_5TextConfig
 
     # These build their own attention backends, which take no kernel choice.
     if (
@@ -348,6 +371,14 @@ def linear_attn_model_facts(
             linear_key_head_dim=getattr(gdn, "linear_key_head_dim", None),
             linear_value_head_dim=getattr(gdn, "linear_value_head_dim", None),
             state_dtype=state_dtype_of(),
+            supports_hopper_mis=(
+                isinstance(gdn, Qwen3_5TextConfig)
+                and gdn.model_type == "qwen3_5_text"
+                and model_config.dtype == torch.float16
+                and gdn.hidden_size == 1024
+                and gdn.linear_num_key_heads == gdn.linear_num_value_heads == 16
+                and gdn.linear_key_head_dim == gdn.linear_value_head_dim == 128
+            ),
         )
     if (kda := hybrid_kda_config(model_config)) is not None:
         return LinearAttnModelFacts(
