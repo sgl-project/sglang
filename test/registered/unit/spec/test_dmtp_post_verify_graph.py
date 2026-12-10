@@ -429,3 +429,91 @@ def test_apply_dflash_simulated_acceptance_respects_forced_len():
     assert ret is None
     assert torch.equal(out_tokens[:, :5], candidates[:, 1:6])
     assert out_tokens[:, 5].tolist() == [5, 5]
+
+
+def test_presize_isolates_fused_kv_workspace_from_prefill_regrowth(monkeypatch):
+    """Captured df_kv graphs must bind a dedicated decode-sized workspace so later
+    prefill regrowth on FusedKVMaterializeHelper cannot free captured buffers."""
+
+    class FakeFusedKVHelper:
+        def __init__(self):
+            self.flat_kv_weight = torch.empty((4, 8), dtype=torch.bfloat16)
+            self.rotary_emb = SimpleNamespace(
+                cos_sin_cache=torch.zeros((128, 8), dtype=torch.float32)
+            )
+            self._workspace_capacity = 0
+            self._workspace_dtype = None
+            self._proj_workspace = None
+            self._k_workspace = None
+            self._v_workspace = None
+            self.alloc_calls = []
+
+        def _ensure_workspace(self, total_ctx: int, dtype: torch.dtype) -> None:
+            if (
+                self._workspace_capacity >= total_ctx
+                and self._workspace_dtype == dtype
+                and self._proj_workspace is not None
+                and self._k_workspace is not None
+                and self._v_workspace is not None
+            ):
+                return
+            cap = max(1, total_ctx)
+            if self._workspace_capacity > 0:
+                cap = max(cap, self._workspace_capacity * 2)
+            self.alloc_calls.append((cap, dtype))
+            self._proj_workspace = torch.empty((cap, 4), dtype=dtype)
+            self._k_workspace = torch.empty((1, cap, 1, 2), dtype=dtype)
+            self._v_workspace = torch.empty_like(self._k_workspace)
+            self._workspace_capacity = cap
+            self._workspace_dtype = dtype
+
+    helper = FakeFusedKVHelper()
+    # Simulate an initial warmup prefill smaller than a later golden prefill.
+    helper._ensure_workspace(32, torch.bfloat16)
+    orig_prefill_proj = helper._proj_workspace
+
+    worker = _make_worker(max_bs=8, block_size=8)
+    worker._fused_kv_helper = helper
+    graphs = _make_graphs(monkeypatch, overlap=2, worker=worker)
+    logits_out = SimpleNamespace(
+        next_token_logits=torch.zeros((8, 16), dtype=torch.float32),
+        hidden_states=torch.zeros((8, 8), dtype=torch.bfloat16),
+    )
+
+    graphs._presize(logits_out)
+
+    # Prefill workspace is untouched; capture workspace has capacity max_bs * block.
+    assert helper._proj_workspace is orig_prefill_proj
+    assert helper._workspace_capacity == 32
+    assert graphs._df_kv_workspace is not None
+    cap, dtype, cap_proj, cap_k, cap_v = graphs._df_kv_workspace
+    assert cap == 64
+    assert dtype == torch.bfloat16
+    assert cap_proj is not orig_prefill_proj
+    assert any(t is helper.rotary_emb.cos_sin_cache for t in graphs._keepalive)
+
+    # Capture context binds the dedicated workspace (no regrowth during capture)
+    # and restores the prefill workspace even on exception.
+    allocs_before = len(helper.alloc_calls)
+    with pytest.raises(RuntimeError, match="capture-err"):
+        with graphs._df_kv_capture_workspace():
+            assert helper._proj_workspace is cap_proj
+            assert helper._k_workspace is cap_k
+            assert helper._v_workspace is cap_v
+            helper._ensure_workspace(64, torch.bfloat16)
+            assert len(helper.alloc_calls) == allocs_before
+            raise RuntimeError("capture-err")
+    assert helper._proj_workspace is orig_prefill_proj
+
+    # A much larger later prefill regrows helper's workspace without affecting the
+    # dedicated capture workspace pinned by DMTPPostVerifyGraphs.
+    helper._ensure_workspace(4096, torch.bfloat16)
+    assert helper._workspace_capacity >= 4096
+    assert helper._proj_workspace is not orig_prefill_proj
+    assert helper._proj_workspace is not cap_proj
+
+    with graphs._df_kv_capture_workspace():
+        assert helper._proj_workspace is cap_proj
+        assert helper._k_workspace is cap_k
+        assert helper._v_workspace is cap_v
+    assert helper._workspace_capacity >= 4096

@@ -77,6 +77,9 @@ class DMTPPostVerifyGraphs:
         self._mamba_pending = False
         # Hold presized worker scratch so later regrowth cannot free captured addresses.
         self._keepalive: list[torch.Tensor] = []
+        # Dedicated decode-sized FusedKVMaterializeHelper workspace bound during
+        # df_kv capture so later prefill regrowth cannot free or alias its buffers.
+        self._df_kv_workspace: Optional[tuple] = None
         self._presized = False
 
     @property
@@ -260,8 +263,9 @@ class DMTPPostVerifyGraphs:
         return inputs
 
     def _presize(self, logits_output) -> None:
-        """Grow the worker's shared accept scratch to the largest graph batch once,
-        before any capture, so no later round reallocates it."""
+        """Grow the worker's shared accept scratch to the largest graph batch once
+        and allocate an isolated fused-KV workspace before any capture, so later
+        rounds or larger prefills cannot reallocate captured addresses."""
         if self._presized:
             return
         from sglang.srt.speculative.dflash_utils import (
@@ -292,6 +296,14 @@ class DMTPPostVerifyGraphs:
                 bs=max_bs, draft_token_num=block, device=device
             )
         )
+        helper = getattr(worker, "_fused_kv_helper", None)
+        if helper is not None and hasattr(helper, "_ensure_workspace"):
+            self._df_kv_workspace = _allocate_fused_kv_workspace(helper, max_bs * block)
+            cos_sin_cache = getattr(
+                getattr(helper, "rotary_emb", None), "cos_sin_cache", None
+            )
+            if cos_sin_cache is not None:
+                self._keepalive.append(cos_sin_cache)
         self._presized = True
 
     def _make_slot(
@@ -457,6 +469,21 @@ class DMTPPostVerifyGraphs:
         return outputs
 
     @contextlib.contextmanager
+    def _df_kv_capture_workspace(self):
+        """Bind the dedicated decode-sized workspace onto `_fused_kv_helper` while
+        recording `df_kv`, isolating captured graphs from later prefill regrowth."""
+        helper = getattr(self._worker, "_fused_kv_helper", None)
+        if helper is None or self._df_kv_workspace is None:
+            yield
+            return
+        saved = _get_fused_kv_workspace(helper)
+        _set_fused_kv_workspace(helper, self._df_kv_workspace)
+        try:
+            yield
+        finally:
+            _set_fused_kv_workspace(helper, saved)
+
+    @contextlib.contextmanager
     def _mtp_capture_hooks(self, slot: SimpleNamespace):
         """Patch the MTP runner to inline its forward into the enclosing capture."""
         worker = self._worker
@@ -523,7 +550,7 @@ class DMTPPostVerifyGraphs:
         if self._overlap_mode == 0:
             graph = torch.cuda.CUDAGraph()
             try:
-                with self._mtp_capture_hooks(slot):
+                with self._mtp_capture_hooks(slot), self._df_kv_capture_workspace():
                     outputs = record(
                         graph,
                         self._pool,
@@ -575,7 +602,8 @@ class DMTPPostVerifyGraphs:
                 main_stream,
                 lambda: self._body_accept(slot),
             )
-            record(tail_graph, self._pool, main_stream, tail_body)
+            with self._df_kv_capture_workspace():
+                record(tail_graph, self._pool, main_stream, tail_body)
 
             self._mtp_stream.wait_stream(main_stream)
             with self._mtp_capture_hooks(slot):
@@ -674,3 +702,35 @@ def _load(slot: SimpleNamespace, inputs: dict[str, torch.Tensor]) -> None:
         srcs.append(src)
     for dsts, srcs in groups.values():
         torch._foreach_copy_(dsts, srcs, non_blocking=True)
+
+
+def _get_fused_kv_workspace(helper) -> tuple:
+    return (
+        helper._workspace_capacity,
+        helper._workspace_dtype,
+        helper._proj_workspace,
+        helper._k_workspace,
+        helper._v_workspace,
+    )
+
+
+def _set_fused_kv_workspace(helper, workspace: tuple) -> None:
+    (
+        helper._workspace_capacity,
+        helper._workspace_dtype,
+        helper._proj_workspace,
+        helper._k_workspace,
+        helper._v_workspace,
+    ) = workspace
+
+
+def _allocate_fused_kv_workspace(helper, capacity: int) -> tuple:
+    """Allocate an isolated workspace via `helper._ensure_workspace` without
+    perturbing the helper's live prefill/eager workspace."""
+    saved = _get_fused_kv_workspace(helper)
+    try:
+        _set_fused_kv_workspace(helper, (0, None, None, None, None))
+        helper._ensure_workspace(capacity, helper.flat_kv_weight.dtype)
+        return _get_fused_kv_workspace(helper)
+    finally:
+        _set_fused_kv_workspace(helper, saved)
