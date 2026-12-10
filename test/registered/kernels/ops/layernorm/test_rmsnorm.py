@@ -231,6 +231,51 @@ def test_rmsnorm_quant(
     )  # <= 1 ulp of e4m3 (2^-3)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or is_hip()
+    or torch.cuda.get_device_capability()[0] < 10,
+    reason="uses the Blackwell RMSNorm schedule",
+)
+@pytest.mark.parametrize(
+    "fused,width,seed,scale_value,dtype",
+    [
+        (False, 3072, 4, 0.025, torch.bfloat16),
+        (True, 4096, 2, 0.01, torch.bfloat16),
+        (False, 3072, 0, 0.5, torch.float16),
+        (True, 4096, 0, 0.025, torch.float16),
+    ],
+)
+def test_rmsnorm_quant_across_schedules(
+    fused: bool, width: int, seed: int, scale_value: float, dtype: torch.dtype
+) -> None:
+    generator = torch.Generator(device=DEVICE).manual_seed(seed)
+    x = torch.randn((512, width), device=DEVICE, dtype=dtype, generator=generator)
+    residual = (
+        torch.randn(x.shape, device=DEVICE, dtype=x.dtype, generator=generator)
+        if fused
+        else None
+    )
+    weight = 1 + 0.5 * torch.randn(
+        width, device=DEVICE, dtype=x.dtype, generator=generator
+    )
+    scale = torch.tensor(scale_value, device=DEVICE, dtype=torch.float32)
+    out = torch.empty(x.shape, device=DEVICE, dtype=torch.float8_e4m3fn)
+    larger_x = torch.cat((x, torch.zeros_like(x[:1])))
+    larger_out = torch.empty(larger_x.shape, device=DEVICE, dtype=torch.float8_e4m3fn)
+    if fused:
+        larger_residual = torch.cat((residual, torch.zeros_like(residual[:1])))
+        jit_norm.fused_add_rmsnorm_quant(x, residual, weight, scale, out, EPS)
+        jit_norm.fused_add_rmsnorm_quant(
+            larger_x, larger_residual, weight, scale, larger_out, EPS
+        )
+    else:
+        jit_norm.rmsnorm_quant(x, weight, scale, out, EPS)
+        jit_norm.rmsnorm_quant(larger_x, weight, scale, larger_out, EPS)
+
+    assert torch.equal(out.view(torch.uint8), larger_out[:512].view(torch.uint8))
+
+
 def test_rmsnorm_strided_rows() -> None:
     x_full = torch.randn(64, 4096 + 64, device=DEVICE, dtype=torch.bfloat16)
     x = x_full[:, :4096]

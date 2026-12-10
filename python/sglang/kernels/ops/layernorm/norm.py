@@ -181,10 +181,7 @@ def precompile_rmsnorm(
     """Build both schedules of a signature at once, so a token count seen for the first time
     (e.g. inside a CUDA graph capture) never compiles."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
-    vectorwise_reduction = (
-        mode in (RMSNormMode.PLAIN, RMSNormMode.FUSED_ADD)
-        and decode.threads_per_row != prefill.threads_per_row
-    )
+    vectorwise_reduction = decode.threads_per_row != prefill.threads_per_row
     modules = parallel_compile(
         functools.partial(
             _jit_rmsnorm_module,
