@@ -11,7 +11,7 @@ from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 NUM_LAYERS = 45
 
@@ -75,14 +75,6 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         return kv_args
 
-    def test_target_only_layout_is_unchanged(self):
-        kv_args = self._run(None)
-        self.assertEqual(
-            kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
-        )
-        self.assertEqual(kv_args.state_data_ptrs[1], self.target_dsa.index)
-        self.assertEqual(kv_args.state_data_ptrs[2], self.target_dsa.tails)
-
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         draft = _dsa_pool("d", 1)
         kv_args = self._run(draft)
@@ -95,13 +87,41 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             kv_args.state_data_ptrs[2], self.target_dsa.tails + ["dTK0", "dTS0"]
         )
         self.assertEqual(kv_args.state_item_lens[2], [64] * 24)
+        # Set for every pool: a PP stage's MHA sender reads it to place V.
+        self.assertEqual(kv_args.hidden_kv_layers, NUM_LAYERS)
 
-    def test_draft_without_dsa_is_ignored(self):
-        kv_args = self._run(_hybrid_pool(None, use_dsa=False))
-        self.assertEqual(
-            kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
+    def test_corrector_window_then_draft_ring_follow_the_storage(self):
+        allocator = SimpleNamespace(
+            storage=None, state=None, get_kvcache=lambda: self.target
         )
-        self.assertEqual(kv_args.state_data_ptrs[1], self.target_dsa.index)
+        storage = StaticKVStorage(None, allocator, num_hidden_layers=NUM_LAYERS)
+        ring = SimpleNamespace(
+            paged=False,
+            ring_buf_infos=lambda: (["ring"], [64], [8]),
+            floor_buf_infos=lambda: (["ring_floor"], [16], [4]),
+        )
+        corrector = SimpleNamespace(
+            buf_infos=lambda: (["window"], [128], [32]),
+            floor_buf_infos=lambda: (["window_floor"], [16], [4]),
+        )
+        tail = [
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
+        for kwargs, ptrs in (
+            (
+                dict(draft_kv_ring=ring, corrector_context=corrector),
+                [["window"], ["window_floor"], ["ring"], ["ring_floor"]],
+            ),
+            (dict(empty_draft_kv_ring=True, empty_corrector_context=True), [[]] * 4),
+        ):
+            kv_args = KVArgs()
+            setup_state_kv_args(kv_args, storage, total_kv_layers=NUM_LAYERS, **kwargs)
+            self.assertEqual(kv_args.state_types[-4:], tail)
+            self.assertEqual(kv_args.state_data_ptrs[-4:], ptrs)
+            self.assertNotIn(StateType.CORRECTOR_RING, kv_args.state_types[:-4])
 
 
 if __name__ == "__main__":

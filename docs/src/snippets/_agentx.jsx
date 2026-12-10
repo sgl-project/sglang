@@ -128,13 +128,15 @@ export const AgentX = ({ data: input }) => {
   const kvTransform = (blocks, source, target, cellKv, router) => {
     if (source === target) return blocks;
     const mc = data.kvMooncake;
+    const sourceUsesStore = source === "mooncake" || blocks.some((b) =>
+      b.kind === "worker" && (b.args || []).some((a) => a[0] === "--hicache-storage-backend" && a[1] === "mooncake"));
     const out = [];
     for (const b0 of blocks) {
-      if (source === "mooncake" && (b0.kind === "mooncake-master" || b0.kind === "mooncake-store")) continue;
+      if (sourceUsesStore && (b0.kind === "mooncake-master" || b0.kind === "mooncake-store")) continue;
       const b = { ...b0, args: (b0.args || []).map((a) => [...a]), env: { ...(b0.env || {}) } };
       if (b.kind === "worker") {
         b.args = b.args.filter((a) => !isKvFlag(a[0]));
-        if (source === "mooncake") b.env = Object.fromEntries(Object.entries(b.env).filter(([k]) => !STORE_ONLY_ENV.includes(k)));
+        if (sourceUsesStore) b.env = Object.fromEntries(Object.entries(b.env).filter(([k]) => !STORE_ONLY_ENV.includes(k)));
         let add = [];
         let env = {};
         if (CACHE_ROLES.includes(b.role)) {
@@ -161,8 +163,8 @@ export const AgentX = ({ data: input }) => {
   // replaces --prefill/--decode.
   // Flags whose behavior is sgl-router's default, or that it has no counterpart for.
   const ROUTER_FLAGS_DROPPED = new Set(["--pd-disaggregation", "--request-id-headers",
-    "--connect-timeout-secs", "--disable-health-check", "--disable-retries",
-    "--balance-abs-threshold", "--retry-backoff-multiplier"]);
+    "--connect-timeout-secs", "--disable-health-check", "--balance-abs-threshold",
+    "--retry-backoff-multiplier"]);
   // cache_aware learns prefixes only from the cache-owning workers' KV events. sgl-router finds
   // them through each worker's /server_info: one port per DP rank from the advertised base, and
   // with --load-publish-endpoint auto as many again for load reports. Workers sharing a node
@@ -190,6 +192,8 @@ export const AgentX = ({ data: input }) => {
     const served = flag(worker, "--served-model-name") || model;
     const urls = [];
     const rest = [];
+    // --disable-retries wins over --retry-max-retries, as it does in the gateway.
+    const retriesOff = (b.args || []).some((a) => a[0] === "--disable-retries");
     for (const a of b.args || []) {
       if (a[0] === "--prefill" || a[0] === "--decode") urls.push(a[1]);
       else if (a[0] === "--worker-urls") urls.push(...a.slice(1));
@@ -200,7 +204,8 @@ export const AgentX = ({ data: input }) => {
       // The recipe bounds the whole request; sgl-router bounds the time to response headers,
       // the silence between chunks and the request lifetime separately.
       else if (a[0] === "--request-timeout-secs") rest.push(a, ["--stream-idle-timeout-secs", a[1]], ["--stale-request-timeout-secs", a[1]]);
-      else if (a[0] === "--retry-max-retries") rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]);
+      else if (a[0] === "--retry-max-retries") { if (!retriesOff) rest.push(["--retry-max-attempts", String(Number(a[1]) + 1)]); }
+      else if (a[0] === "--disable-retries") rest.push(["--retry-max-attempts", "1"]);
       else if (!ROUTER_FLAGS_DROPPED.has(a[0])) rest.push(a);
     }
     const cacheAware = rest.some((a) => a[0] === "--policy" && a[1] === "cache_aware");
@@ -286,7 +291,10 @@ export const AgentX = ({ data: input }) => {
     }
     if (b.kind === "dynamo-sidecar") {
       const n = b.workers || 1;
-      const parts = [`Run one per ${b.role} worker${n > 1 ? ` (${n})` : ""}, on the worker's first node, next to it: it waits for the worker's gRPC port, then registers the worker with Dynamo through etcd and serves its requests.`];
+      const nodes = b.nodes_per_worker || 1;
+      const parts = [nodes > 1
+        ? `Run one on every node of each ${b.role} worker${n > 1 ? ` (${n} workers × ${nodes} nodes)` : ` (${nodes} nodes)`}, next to that node's process: each waits for its node's gRPC port, then registers that node's ranks with Dynamo through etcd and serves their requests.`
+        : `Run one per ${b.role} worker${n > 1 ? ` (${n})` : ""}, on the worker's first node, next to it: it waits for the worker's gRPC port, then registers the worker with Dynamo through etcd and serves its requests.`];
       if (b.local_ranks) parts.push(`Set LOCAL_WORKER_RANK to its worker's (${b.local_ranks.map((r, i) => `worker ${i}: ${r}`).join(" · ")}).`);
       return parts.join(" ");
     }
@@ -301,7 +309,7 @@ export const AgentX = ({ data: input }) => {
       // srt-slurm's store-infra instances (InfX #4695) run on a node with no worker, adding its DRAM to the store.
       return b.placement === "infra"
         ? `Start on ${b.count_nodes || 1} separate node(s) that run no worker${per}; they add that node's host memory to the store.`
-        : `Start on each of the ${b.count_nodes || 1} decode node(s)${per}.`;
+        : `Start on each of the ${b.count_nodes || 1} ${b.placement === "prefill" ? "prefill" : "decode"} node(s)${per}.`;
     }
     if (b.kind === "dynamo-frontend") return (b.count > 1 ? `SA ran ${b.count} frontends on separate nodes behind nginx (previous tab; port 8180 each, nginx on 8000). One frontend on port 8000 also works.` : "Start once; clients connect to port 8000.") + " It finds the workers through etcd, so it can start before them.";
     if (b.kind === "nginx") return "Optional scale-out in front of the frontends (next tab): hashes each session onto one frontend and listens on port 8000, with nginx.conf (below) in the working directory.";
@@ -346,6 +354,7 @@ export const AgentX = ({ data: input }) => {
     IB_DEVICES: "the node's RDMA NICs",
     EFA_DEVICES: "EFA device filter (AWS EFA fabrics only)",
     DRAFT_MODEL_DIR: "local snapshot directory of the draft checkpoint (see the setup note)",
+    SRT_SLURM_RUNTIME: "src/srtctl/runtime_scripts/ of a srt-slurm checkout (see the setup note)",
   };
   const placeholderText = (name) =>
     PLACEHOLDERS[name] ||
@@ -513,6 +522,18 @@ export const AgentX = ({ data: input }) => {
     ...looseFiles.map((f) => ({ id: `file:${f.name}`, label: f.name, file: f })),
   ];
   tabs.forEach((t) => { t.slug = tabSlug(t); });
+  // Separate store commands can share a placement but use different NUMA bindings.
+  const tabTotals = {};
+  const tabSeen = {};
+  tabs.forEach((t) => { tabTotals[t.slug] = (tabTotals[t.slug] || 0) + 1; });
+  tabs.forEach((t) => {
+    if (tabTotals[t.slug] > 1) {
+      const n = tabSeen[t.slug] = (tabSeen[t.slug] || 0) + 1;
+      t.id += `:${n}`;
+      t.slug += `-${n}`;
+      t.label += ` ${n}`;
+    }
+  });
   const single = blocks.length === 1 && !looseFiles.length; // one process: no tab bar
   const active = (!single && tabs.find((t) => t.slug === tab)) || tabs[0];
   const activeTab = active.id;
@@ -727,7 +748,7 @@ export const AgentX = ({ data: input }) => {
           ))}
           {router === "dynamo" && !routerData.install.length && <li>Dynamo: the <code style={S.code}>ai-dynamo</code> release bundled in the image.</li>}
           {cell.setup.map((s, i) => (
-            <li key={i}>{s.command ? <>Before launch, on every worker node: <code style={S.code}>{s.command}</code> — {s.reason}</> : <><code style={S.code}>{s.script}</code>: {s.reason}</>}</li>
+            <li key={i}>{s.command ? <>Before launch, on every worker node: <code style={S.code}>{s.command}</code> — {s.reason}</> : <>{s.url ? <a href={s.url}><code style={S.code}>{s.script}</code></a> : <code style={S.code}>{s.script}</code>}: {s.reason}</>}</li>
           ))}
         </ul>
       </div>

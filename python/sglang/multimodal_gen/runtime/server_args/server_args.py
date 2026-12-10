@@ -31,6 +31,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import (
 )
 from sglang.multimodal_gen.configs.quantization.nunchaku import NunchakuSVDQuantArgs
 from sglang.multimodal_gen.configs.quantization.qvg_kv import QVGKVQuantArgs
+from sglang.multimodal_gen.configs.sample.lora import parse_lora_paths
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.configs.utils import expand_path_fields
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
@@ -99,6 +100,7 @@ from sglang.multimodal_gen.runtime.weights.source import (
 )
 from sglang.srt.environ import envs as srt_envs
 from sglang.srt.environ import validate_env_values
+from sglang.srt.multimodal.media_io import configure_media_url_security
 from sglang.srt.utils.network import is_valid_ipv6_address
 
 logger = init_logger(__name__)
@@ -198,111 +200,53 @@ WARMUP_MODES = ("off", "request", "server")
 # of different lengths share one captured graph.
 DEFAULT_BCG_TEXT_BUCKETS = (64, 128, 256, 512, 1024)
 
-BREAKABLE_CUDA_GRAPH_SUPPORTED_MODEL_IDS = frozenset(
-    {
-        "anima-base-v1.0-diffusers",
-        "black-forest-labs/flux.1-dev",
-        "circlestone-labs/anima-base-v1.0-diffusers",
-        "comfy-org/ideogram-4",
-        "efficient-large-model/sana1.5_1.6b_1024px_diffusers",
-        "efficient-large-model/sana-video_2b_480p_diffusers",
-        "efficient-large-model/sana-video_2.0_5b_720p",
-        "sana1.5_1.6b_1024px_diffusers",
-        "sana-video_2b_480p_diffusers",
-        "sana-video_2.0_5b_720p",
-        "fal/ideogram-v4-fast",
-        "fal/ideogram-v4-instant",
-        "flux.1-dev",
-        "glm-image",
-        "ideogram-4",
-        "ideogram-4-fp8",
-        "ideogram-4-nf4",
-        "ideogram-v4-fast",
-        "ideogram-v4-instant",
-        "ideogram-ai/ideogram-4-fp8",
-        "ideogram-ai/ideogram-4-nf4",
-        "jdopensource/joyai-echo",
-        "joyai-echo",
-        "lightricks/ltx-2",
-        "lightricks/ltx-2.3",
-        "lightricks/ltx-2.5-diffusers",
-        "meituan-longcat/longcat-image",
-        "meituan-longcat/longcat-image-edit-turbo",
-        "ltx-2",
-        "ltx-2.3",
-        "ltx-2.5-diffusers",
-        "minimax-h3",
-        "minimax-h3-image",
-        "minimaxai/minimax-h3",
-        "minimaxai/minimax-h3-image",
-        "inclusionai/ming-image-0.1-design",
-        "inclusionai/ming-image-0.1-design-layer",
-        "ming-image-0.1-design",
-        "ming-image-0.1-design-layer",
-        "qwen/qwen-image",
-        "qwen/qwen-image-2512",
-        "qwen/qwen-image-2.1",
-        "qwen-image",
-        "qwen-image-2512",
-        "qwen-image-2.1",
-        "tongyi-mai/z-image",
-        "tongyi-mai/z-image-turbo",
-        "zai-org/glm-image",
-        "z-image",
-        "z-image-turbo",
-        "black-forest-labs/flux.2-klein-4b",
-        "black-forest-labs/flux.2-klein-9b",
-        "flux.2-klein-4b",
-        "flux.2-klein-9b",
-    }
-)
-
-BREAKABLE_CUDA_GRAPH_SUPPORTED_PIPELINE_CONFIGS = frozenset(
-    {
-        "AnimaPipelineConfig",
-        "Flux3ImagePipelineConfig",
-        "FluxPipelineConfig",
-        "GlmImagePipelineConfig",
-        "Ideogram4PipelineConfig",
-        "JoyEchoPipelineConfig",
-        "LTX2PipelineConfig",
-        "LTX23PipelineConfig",
-        "LongCatImagePipelineConfig",
-        "LongCatImageEditPipelineConfig",
-        "MiniMaxH3PipelineConfig",
-        "MiniMaxH3ImagePipelineConfig",
-        "MingImagePipelineConfig",
-        "MingImageLayerPipelineConfig",
-        "QwenImagePipelineConfig",
-        "QwenImage21PipelineConfig",
-        "SanaPipelineConfig",
-        "SanaVideoPipelineConfig",
-        "SanaVideo2PipelineConfig",
-        "ZImagePipelineConfig",
-        "Flux2KleinPipelineConfig",
-    }
-)
-
-# Pipeline configs identified purely by ``--pipeline-class-name`` (their weights
-# are local paths, not HuggingFace ids), so the model-id whitelist does not
-# apply: selecting the pipeline is already an explicit opt-in.
-BREAKABLE_CUDA_GRAPH_MODEL_ID_EXEMPT_PIPELINE_CONFIGS = frozenset(
-    {"Flux3ImagePipelineConfig"}
+# Setups validated with breakable CUDA graphs: pipeline config -> lowercase repo
+# names of its checkpoints. None validates every checkpoint of the config: its
+# weights are local paths, so selecting the pipeline is the opt-in.
+BCG_VALIDATED_CHECKPOINTS: dict[str, tuple[str, ...] | None] = {
+    "AnimaPipelineConfig": ("anima-base-v1.0-diffusers",),
+    "Flux2KleinPipelineConfig": ("flux.2-klein-4b", "flux.2-klein-9b"),
+    "Flux3ImagePipelineConfig": None,
+    "FluxPipelineConfig": ("flux.1-dev",),
+    "GlmImagePipelineConfig": ("glm-image",),
+    "Ideogram4DistilledPipelineConfig": ("ideogram-v4-fast", "ideogram-v4-instant"),
+    "Ideogram4PipelineConfig": ("ideogram-4", "ideogram-4-fp8", "ideogram-4-nf4"),
+    "JoyEchoPipelineConfig": ("joyai-echo",),
+    "LTX2PipelineConfig": ("ltx-2",),
+    "LTX23PipelineConfig": ("ltx-2.3",),
+    "LTX25PipelineConfig": ("ltx-2.5-diffusers",),
+    "LongCatImageEditPipelineConfig": ("longcat-image-edit-turbo",),
+    "LongCatImagePipelineConfig": ("longcat-image",),
+    "MingImageLayerPipelineConfig": ("ming-image-0.1-design-layer",),
+    "MingImagePipelineConfig": ("ming-image-0.1-design",),
+    "MiniMaxH3ImagePipelineConfig": ("minimax-h3-image",),
+    "MiniMaxH3PipelineConfig": ("minimax-h3",),
+    "NomasPipelineConfig": ("hy-nomas",),
+    "QwenImage21PipelineConfig": ("qwen-image-2.1",),
+    "QwenImagePipelineConfig": ("qwen-image", "qwen-image-2512"),
+    "SanaPipelineConfig": ("sana1.5_1.6b_1024px_diffusers",),
+    "SanaVideo2PipelineConfig": ("sana-video_2.0_5b_720p",),
+    "SanaVideoPipelineConfig": ("sana-video_2b_480p_diffusers",),
+    "ZImagePipelineConfig": ("z-image", "z-image-turbo"),
+}
+# A checkpoint is matched by name alone, under whichever config resolves it.
+_BCG_VALIDATED_CHECKPOINT_NAMES = frozenset(
+    name for names in BCG_VALIDATED_CHECKPOINTS.values() for name in names or ()
 )
 
 
-def _normalized_bcg_model_refs(model_ref: str | None) -> set[str]:
+def _bcg_checkpoint_names(model_ref: str | None) -> set[str]:
     if not model_ref:
         return set()
 
     normalized = str(model_ref).strip().rstrip("/").lower()
-    refs = {normalized, os.path.basename(normalized)}
+    names = {os.path.basename(normalized)}
 
     if "models--" in normalized:
-        hf_cache_name = normalized.split("models--", 1)[1].split("/", 1)[0]
-        refs.add(hf_cache_name.replace("--", "/"))
+        hf_cache_repo = normalized.split("models--", 1)[1].split("/", 1)[0]
+        names.add(hf_cache_repo.rsplit("--", 1)[-1])
 
-    return refs
+    return names
 
 
 @dataclasses.dataclass
@@ -369,6 +313,8 @@ class ServerArgs(DisaggServerArgsMixin):
     node_rank: int = 0
     dist_init_addr: str | None = None
     tp_size: Optional[int] = None
+    # DiT blocks split across stages; each stage keeps its own tp/sp/cfg layout
+    pp_size: int = 1
     sp_degree: Optional[int] = None
     # sequence parallelism
     ulysses_degree: Optional[int] = None
@@ -412,6 +358,13 @@ class ServerArgs(DisaggServerArgsMixin):
     lora_alpha: int | None = None  # Override training alpha when metadata omits it
     lora_merge_mode: str = "auto"
     lora_weight_name: str | None = None
+    # Adapters requests may select by name (NAME=PATH); loaded on first use.
+    lora_paths: list[str] | None = None
+    # Let requests load LoRA paths nobody registered (trusted clients only).
+    allow_request_lora_paths: bool = False
+    # LoRA adapters held in device memory at once; the least recently used
+    # request adapter is evicted to load another.
+    max_loaded_loras: int = 8
 
     # Component path overrides (key = model_index.json component name, value = path)
     component_paths: dict[str, str] = field(default_factory=dict)
@@ -451,6 +404,9 @@ class ServerArgs(DisaggServerArgsMixin):
     quantization: str | None = None
     # Layer name patterns to skip during online quantization
     quantization_ignored_layers: list[str] | None = None
+    # Ordered "<layer-pattern>=<format>" rules routing named layers to a format
+    # other than --quantization. See runtime/layers/quantization/mixed_precision.
+    quantization_overrides: list[str] | None = None
 
     # can restrict layers to adapt, e.g. ["q_proj"]
     # Will adapt only q, k, v, o by default.
@@ -518,6 +474,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # values so the exact tier's speed is unchanged.
     allow_cudnn_tf32: bool = True
     allow_bf16_reduced_precision_reduction: bool = True
+    enable_vae_conv3d_winograd: bool | None = None
     # Breakable CUDA graph (BCG): capture the DiT forward as CUDA-graph
     # segments split at attention modules (SP all-to-all / dynamic attention
     # stay eager). Mutually exclusive with --enable-torch-compile and
@@ -553,6 +510,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # warmup and automatic residency planning. Execution remains bounded by
     # warmup_steps and the server warmup frame/area caps.
     warmup_sampling_params: dict[str, Any] | str | None = None
+    bcg_extra_warmup_sampling_params: list[dict[str, Any]] | None = None
 
     disable_autocast: bool | None = None
 
@@ -602,6 +560,14 @@ class ServerArgs(DisaggServerArgsMixin):
 
     output_path: str | None = "outputs/"
     input_save_path: str | None = "inputs/uploads"
+    media_gateway_key_file: str | None = None
+
+    # Client-supplied media URL policy, as in the LLM server; the default size
+    # limit is larger because requests carry videos.
+    allowed_media_domains: list[str] = field(default_factory=list)
+    allow_private_media_hosts: bool = False
+    media_url_max_file_size_mb: int = 512
+    media_url_timeout: float | None = None
 
     # Prompt text file for batch processing
     prompt_file_path: str | None = None
@@ -625,7 +591,12 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # Disaggregation (pool mode only — launched via launch_pool_disagg_server())
     disagg_role: RoleType = RoleType.MONOLITHIC
+    stage_deployment: str | None = None
+    stage_role: str | None = None
+    stage_endpoint: str | None = None
+    stage_node: str | None = None
     disagg_timeout: int = 3600
+    disagg_max_slots_per_instance: int = 8
     disagg_dispatch_policy: str = "round_robin"
     disagg_mode: bool = False
     disagg_transfer_pool_size: int = 256 * 1024 * 1024
@@ -649,7 +620,7 @@ class ServerArgs(DisaggServerArgsMixin):
     # Logging
     log_level: str = "info"
     log_requests: bool = False
-    log_requests_level: int = 2
+    log_requests_level: int = 0
     log_requests_format: str = "text"
     log_requests_target: Optional[List[str]] = None
     uvicorn_access_log_exclude_prefixes: list[str] = field(default_factory=list)
@@ -739,19 +710,35 @@ class ServerArgs(DisaggServerArgsMixin):
                 "http_graceful_shutdown_timeout must be None or a non-negative "
                 "integer in seconds"
             )
+        # Publishes the media URL policy to this process, so invalid media
+        # flags fail at parse time, as in the LLM server.
+        configure_media_url_policy(self)
         self._validate_pipeline()
         self._validate_offload()
         self._validate_direct_gpu_weight_loading()
         if self.lora_alpha is not None and self.lora_alpha <= 0:
             raise ValueError("lora_alpha must be a positive integer")
-        if not current_platform.is_cpu():
-            self._validate_parallelism()
+        self._validate_request_lora()
+        self._validate_parallelism()
         self._validate_cfg_parallel()
         self._validate_batching()
         self._validate_breakable_cuda_graph()
         self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_light_decoder()
+
+    def _validate_light_decoder(self) -> None:
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            validate_light_decoder_config,
+        )
+
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.backend == Backend.DIFFUSERS
+        ):
+            raise ValueError("Light decoders require the native SGLang backend")
+        validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every
@@ -792,6 +779,25 @@ class ServerArgs(DisaggServerArgsMixin):
         buckets = sorted({int(b) for b in raw if int(b) > 0})
         return tuple(buckets) or DEFAULT_BCG_TEXT_BUCKETS
 
+    def _validate_request_lora(self):
+        if self.max_loaded_loras < 1:
+            raise ValueError("--max-loaded-loras must be at least 1")
+        if self.lora_paths and self.enable_torch_compile:
+            raise ValueError(
+                "--lora-paths cannot be combined with --enable-torch-compile: "
+                "request LoRA adapters recompile the DiT and change the output "
+                "of requests without LoRA. Serve them eager or with "
+                "--enable-breakable-cuda-graph."
+            )
+        registry = parse_lora_paths(self.lora_paths)
+        if len(registry) > self.max_loaded_loras:
+            logger.info(
+                "%d adapters registered with --lora-paths and --max-loaded-loras "
+                "is %d; the least recently used ones are reloaded on demand.",
+                len(registry),
+                self.max_loaded_loras,
+            )
+
     def _validate_breakable_cuda_graph(self):
         if not self.enable_breakable_cuda_graph:
             return
@@ -823,21 +829,6 @@ class ServerArgs(DisaggServerArgsMixin):
             )
             self.enable_breakable_cuda_graph = False
             return
-        # BCG graphs are captured per resolution and only replay for that exact
-        # latent shape, so the user must declare the resolutions up front. We
-        # capture every one of them at warmup; serving then never re-captures.
-        if not self.warmup_resolutions:
-            # No explicit resolutions: capture the model's default warmup
-            # resolution (derived by build_warmup_reqs) so
-            # --enable-breakable-cuda-graph works standalone. BCG graphs are
-            # resolution-specific; a request at any other resolution simply
-            # falls back to eager (the runner never re-captures at serving
-            # time). Pass --warmup-resolutions to capture additional shapes.
-            logger.info(
-                "[Diffusion BCG] --warmup-resolutions unset; capturing the "
-                "model default warmup resolution. Requests at other "
-                "resolutions run eager."
-            )
         if self._is_video_gen_task() and self.warmup_num_frames is None:
             default_frames = self._bcg_default_warmup_num_frames()
             logger.info(
@@ -883,35 +874,35 @@ class ServerArgs(DisaggServerArgsMixin):
         if not self.enable_breakable_cuda_graph:
             return
 
-        pipeline_config = getattr(self, "pipeline_config", None)
-        pipeline_config_name = type(pipeline_config).__name__
-        # The lists record validated checkpoints, not what can capture. An
+        # The table records validated checkpoints, not what can capture. An
         # explicit request elsewhere stays on with a warning: warmup reports a
         # denoising stage that captures nothing, and a captured segment that
         # branches on Python-side state replays its capture-time branch.
+        pipeline_config_name = type(self.pipeline_config).__name__
         if not (
-            pipeline_config_name in BREAKABLE_CUDA_GRAPH_SUPPORTED_PIPELINE_CONFIGS
+            pipeline_config_name in BCG_VALIDATED_CHECKPOINTS
             and (
-                pipeline_config_name
-                in BREAKABLE_CUDA_GRAPH_MODEL_ID_EXEMPT_PIPELINE_CONFIGS
+                BCG_VALIDATED_CHECKPOINTS[pipeline_config_name] is None
                 or self._is_breakable_cuda_graph_supported_model()
             )
         ):
             logger.warning(
                 "[Diffusion BCG] not validated for %s (%s); enabling it as "
                 "requested. Warmup warns if nothing gets captured; compare outputs "
-                "against eager before relying on it. Validated: Anima Base v1.0, "
-                "FLUX.1-dev, FLUX.2-Klein, FLUX.3 Image Klein, "
-                "Ideogram-4, jdopensource/JoyAI-Echo, Lightricks/LTX-2, "
-                "LongCat-Image, MiniMax-H3, Qwen/Qwen-Image, Qwen/Qwen-Image-2512, "
-                "Qwen/Qwen-Image-2.1, SANA1.5, SANA-Video, SANA-Video 2.0, "
-                "Tongyi-MAI/Z-Image/Z-Image-Turbo, and zai-org/GLM-Image.",
+                "against eager before relying on it. Validated checkpoints: %s.",
                 pipeline_config_name,
                 self.model_path,
+                ", ".join(sorted(_BCG_VALIDATED_CHECKPOINT_NAMES)),
             )
         # ComfyUI requests carry the sampler's tensors, which a synthetic warmup
         # cannot build; the ComfyUI step stage captures on its first real step.
-        if not self.warmup_resolutions and not self.comfyui_mode:
+        # Pipelines that capture on repeated shapes at serve time need no
+        # warmup resolution.
+        if (
+            not self.warmup_resolutions
+            and not self.comfyui_mode
+            and not getattr(self.pipeline_config, "bcg_captures_on_repeat", False)
+        ):
             self._default_bcg_warmup_resolution()
 
     def _breakable_cuda_graph_default(self) -> bool:
@@ -961,9 +952,9 @@ class ServerArgs(DisaggServerArgsMixin):
         return enabled
 
     def _is_breakable_cuda_graph_supported_model(self) -> bool:
-        refs = _normalized_bcg_model_refs(self.model_id)
-        refs.update(_normalized_bcg_model_refs(self.model_path))
-        return bool(refs & BREAKABLE_CUDA_GRAPH_SUPPORTED_MODEL_IDS)
+        names = _bcg_checkpoint_names(self.model_id)
+        names.update(_bcg_checkpoint_names(self.model_path))
+        return not names.isdisjoint(_BCG_VALIDATED_CHECKPOINT_NAMES)
 
     def _default_bcg_warmup_resolution(self) -> None:
         """Seed --warmup-resolutions with the model default for BCG.
@@ -1649,6 +1640,23 @@ class ServerArgs(DisaggServerArgsMixin):
         if self.warmup_mode is None:
             self.warmup_mode = "off"
 
+        if self.bcg_extra_warmup_sampling_params:
+            if not (
+                self.enable_breakable_cuda_graph
+                and self.warmup_mode == "server"
+                and self.warmup_resolutions
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params requires server BCG warmup "
+                    "with --warmup-resolutions"
+                )
+            if not all(
+                isinstance(case, dict) for case in self.bcg_extra_warmup_sampling_params
+            ):
+                raise ValueError(
+                    "--bcg-extra-warmup-sampling-params expects JSON objects"
+                )
+
     @staticmethod
     def _require_port(port: int, name: str) -> None:
         """Raise if *port* is occupied (used under ``--strict-ports``)."""
@@ -1744,7 +1752,12 @@ class ServerArgs(DisaggServerArgsMixin):
             if auto_cfg_parallel_degree < 1:
                 self.enable_cfg_parallel = False
             else:
-                cfg_group_size = self.dp_size * self.tp_size * auto_cfg_parallel_degree
+                cfg_group_size = (
+                    self.dp_size
+                    * self.tp_size
+                    * max(1, self.pp_size)
+                    * auto_cfg_parallel_degree
+                )
                 if (
                     self.performance_mode != "manual"
                     and deployment_config.auto_enable_cfg_parallel
@@ -1753,6 +1766,8 @@ class ServerArgs(DisaggServerArgsMixin):
                     and sp_unspecified
                     and ulysses_unspecified
                     and ring_unspecified
+                    # K/V gather must span the whole SP group left after CFG.
+                    and self.kv_gather_degree in (None, self.num_gpus // cfg_group_size)
                     and self._model_default_uses_cfg()
                 ):
                     self.cfg_parallel_degree = auto_cfg_parallel_degree
@@ -1779,17 +1794,20 @@ class ServerArgs(DisaggServerArgsMixin):
         if self.cfg_parallel_degree is None:
             self.cfg_parallel_degree = 2 if self.enable_cfg_parallel else 1
 
-        # adjust sp_degree: allocate all remaining GPUs after TP and DP
+        # adjust sp_degree: allocate all remaining GPUs after TP, PP and DP
         if self.sp_degree is None:
-            num_gpus_per_group = self.dp_size * self.tp_size
-            if self.enable_cfg_parallel:
-                num_gpus_per_group *= self.cfg_parallel_degree
-            if self.num_gpus % num_gpus_per_group == 0:
-                self.sp_degree = self.num_gpus // num_gpus_per_group
+            if current_platform.is_cpu():
+                # CPU supports Ulysses / KV-Gather SP.
+                self.sp_degree = self.ulysses_degree or self.kv_gather_degree or 1
             else:
-                # Will be validated later
-                self.sp_degree = 1
-
+                num_gpus_per_group = self.dp_size * self.tp_size * max(1, self.pp_size)
+                if self.enable_cfg_parallel:
+                    num_gpus_per_group *= self.cfg_parallel_degree
+                if self.num_gpus % num_gpus_per_group == 0:
+                    self.sp_degree = self.num_gpus // num_gpus_per_group
+                else:
+                    # Will be validated later
+                    self.sp_degree = 1
         if (
             self.ulysses_degree is None
             and self.ring_degree is None
@@ -1851,6 +1869,9 @@ class ServerArgs(DisaggServerArgsMixin):
             # gather gets a first-class dimension (needed only once it
             # composes with Ulysses).
             self.ulysses_degree = self.kv_gather_degree
+        if current_platform.is_cpu():
+            # On CPU, the number of GPUs is determined by the TP and SP degrees.
+            self.num_gpus = self.tp_size * self.sp_degree
 
     def _dit_num_attention_heads(self) -> int:
         """Head count from the DiT arch config, or 0 when the config does not set it."""
@@ -2302,10 +2323,19 @@ class ServerArgs(DisaggServerArgsMixin):
                 f"{', '.join(sorted(missing_quantization))}"
             )
         self.component_quantization_ignored_layers = normalized_ignored_layers
+        self._normalize_quantization_overrides()
 
         # Convert string disagg_role to enum (from CLI/config)
         if isinstance(self.disagg_role, str):
             self.disagg_role = RoleType.from_string(self.disagg_role)
+        if (
+            any(
+                value is not None
+                for value in (self.stage_role, self.stage_node, self.stage_endpoint)
+            )
+            and self.stage_deployment is None
+        ):
+            raise ValueError("Stage worker selectors require --stage-deployment")
         self._validate_disagg_capability()
         self.gpu_ids = normalize_gpu_ids(self.gpu_ids)
 
@@ -2408,8 +2438,8 @@ class ServerArgs(DisaggServerArgsMixin):
             help=(
                 "Override the model ID used for config resolution. "
                 "Useful when --model-path is a local directory whose name does not match "
-                "any registered HF repo name. Should be the repo name portion of the HF ID "
-                "(e.g. 'Qwen-Image' for 'Qwen/Qwen-Image')."
+                "any registered HF repo name. Use a full repo ID (e.g. 'Qwen/Qwen-Image') "
+                "or a short name that identifies one config (e.g. 'Qwen-Image')."
             ),
         )
         parser.add_argument(
@@ -2586,6 +2616,16 @@ class ServerArgs(DisaggServerArgsMixin):
             help="The tensor parallelism size. Defaults to 1 if not specified.",
         )
         parser.add_argument(
+            "--pp-size",
+            type=int,
+            default=ServerArgs.pp_size,
+            help=(
+                "Pipeline parallel stages for the DiT. Each stage builds and loads "
+                "a contiguous share of the DiT blocks; text encoders and VAEs stay "
+                "replicated. Only DiTs that declare pipeline support accept > 1."
+            ),
+        )
+        parser.add_argument(
             "--sp-degree",
             type=int,
             default=None,
@@ -2727,6 +2767,14 @@ class ServerArgs(DisaggServerArgsMixin):
             help="Offload components during the torch.compile warmup (the DiT layerwise) so max-autotune fits on tighter-memory GPUs, then restore the configured residency for serving. Skipped when the DiT is already layerwise-offloaded, or under cache-dit / FSDP.",
         )
         parser.add_argument(
+            "--enable-vae-conv3d-winograd",
+            action=StoreBoolean,
+            default=ServerArgs.enable_vae_conv3d_winograd,
+            help="Allow Winograd Conv3D for high-quality-tier requests on eligible "
+            "Wan2.2 and Cosmos3 BF16 decoders. Auto on single-GPU FastWan 5B "
+            "on Hopper with at least 128 GiB outside memory mode; set false to disable.",
+        )
+        parser.add_argument(
             "--allow-cudnn-tf32",
             action=StoreBoolean,
             default=ServerArgs.allow_cudnn_tf32,
@@ -2829,6 +2877,20 @@ class ServerArgs(DisaggServerArgsMixin):
                 '\'{"width":832,"height":480,"num_frames":9,'
                 '"num_inference_steps":4}\'. Warmup still applies its '
                 "bounded execution caps."
+            ),
+        )
+        parser.add_argument(
+            "--bcg-extra-warmup-sampling-params",
+            action="extend",
+            type=json.loads,
+            nargs="+",
+            default=ServerArgs.bcg_extra_warmup_sampling_params,
+            metavar="JSON",
+            help=(
+                "Additional independent sampling-parameter objects to warm at each "
+                "explicit --warmup-resolutions size after the primary BCG warmup. "
+                "Each starts from the model defaults, for example "
+                """'{"quality":"lossless","num_outputs_per_prompt":2}' '{"quality":"high"}'."""
             ),
         )
         # component residency and legacy offload controls
@@ -3113,10 +3175,13 @@ class ServerArgs(DisaggServerArgsMixin):
                 "auto-detected from the checkpoint config or safetensors metadata when "
                 "possible. Use this flag to override auto-detection. "
                 "Online (post-load) quantization from a BF16/FP16 checkpoint "
-                "is supported for 'fp8', 'mxfp4' and 'convrot_int8' (ConvRot INT8 "
+                "is supported for 'fp8', 'mxfp4', 'convrot_int8' (ConvRot INT8 "
                 "W8A8; runs on SGLang's JIT-compiled fused ops on CC 9.0, 10.0, "
                 "12.0 and 12.1, else on comfy_kitchen; see "
-                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND). Other methods "
+                "SGLANG_DIFFUSION_CONVROT_INT8_BACKEND) and 'nvfp4' (NVFP4 W4A4, "
+                "CC 10.0+; layers outside the transformer blocks, AdaLN "
+                "modulation and the first and last block stay in BF16). "
+                "Other methods "
                 "('modelopt', 'modelopt_fp8', 'modelopt_fp4', 'mxfp8', "
                 "'mxfp4_npu', 'modelslim') require a pre-quantized checkpoint. "
                 "Note: 'mxfp4' targets ROCm + MI350+ (gfx95x); "
@@ -3130,9 +3195,28 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.quantization_ignored_layers,
             help=(
                 "Layer name patterns to keep unquantized during online quantization "
-                "(fp8/mxfp4/convrot_int8). Each pattern is matched against the "
+                "(fp8/mxfp4/convrot_int8/nvfp4). Each pattern is matched against the "
                 "layer prefix. "
                 "Example: --quantization-ignored-layers img_mod txt_mod to_out"
+            ),
+        )
+        parser.add_argument(
+            "--quantization-overrides",
+            type=str,
+            nargs="+",
+            default=ServerArgs.quantization_overrides,
+            help=(
+                "Run named layers in a different online format than "
+                "--quantization selects, as '<layer-pattern>=<format>' entries. "
+                "A pattern without a glob character matches on dotted path "
+                "boundaries, like --quantization-ignored-layers; one holding "
+                "'*', '?' or '[' is matched as a glob against the whole layer "
+                "prefix. Entries are tried in order and the first match wins, "
+                "so a specific rule placed before a broader one overrides it. "
+                "Both sides must be online formats "
+                "(fp8/mxfp4/convrot_int8), since a pre-quantized checkpoint "
+                "fixes each tensor's format on disk. "
+                "Example: --quantization-overrides blocks.0=fp8 '*.ffn.fc_out=fp8'"
             ),
         )
 
@@ -3156,8 +3240,8 @@ class ServerArgs(DisaggServerArgsMixin):
             "--batching-mode",
             type=str,
             default=ServerArgs.batching_mode,
-            choices=["dynamic"],
-            help="Request batching scheduler mode. Currently only 'dynamic' is implemented.",
+            choices=["dynamic", "opt-in"],
+            help="Batch compatible requests by default (dynamic) or only when explicitly requested (opt-in).",
         )
         parser.add_argument(
             "--batching-max-size",
@@ -3291,6 +3375,44 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.input_save_path,
             help='Directory path to save uploaded input images/videos. Set to "" to disable persistent saving.',
         )
+        parser.add_argument(
+            "--allowed-media-domains",
+            type=str,
+            nargs="*",
+            default=[],
+            help="Restrict client-supplied HTTP(S) image, video, and audio URLs to "
+            "these exact hostnames. Redirect destinations are checked against the "
+            "same allowlist, and an allowlisted host may resolve to a private "
+            "address. When unset, any host that resolves only to public addresses "
+            "is allowed (see --allow-private-media-hosts).",
+        )
+        parser.add_argument(
+            "--allow-private-media-hosts",
+            action=StoreBoolean,
+            default=ServerArgs.allow_private_media_hosts,
+            help="Allow client-supplied HTTP(S) media URLs to resolve to private, "
+            "loopback, or link-local IP addresses (including cloud metadata "
+            "endpoints such as 169.254.169.254). Disabled by default; enable only "
+            "when the server intentionally fetches media from a private network. "
+            "An explicitly allowlisted domain is exempt regardless.",
+        )
+        parser.add_argument(
+            "--media-url-max-file-size-mb",
+            type=int,
+            default=ServerArgs.media_url_max_file_size_mb,
+            help="Maximum size in MiB for one client-supplied remote media download. "
+            "The limit is enforced while streaming; set to 0 to disable it.",
+        )
+        parser.add_argument(
+            "--media-url-timeout",
+            type=float,
+            default=ServerArgs.media_url_timeout,
+            help="Time budget in seconds of one client-supplied media URL "
+            "download, redirects and body included, for every media type; a "
+            "server that sends the body slowly is cut off when the budget runs "
+            "out. When unset, REQUEST_TIMEOUT applies, else each loader's "
+            "default.",
+        )
 
         # LoRA
         parser.add_argument(
@@ -3339,6 +3461,38 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.lora_weight_name,
             help="Specific safetensors filename to load from a multi-file LoRA repo",
         )
+        parser.add_argument(
+            "--lora-paths",
+            type=str,
+            nargs="*",
+            default=ServerArgs.lora_paths,
+            help=(
+                "LoRA adapters requests can select in their lora field, as "
+                "NAME=PATH (local file or HF hub id) or PATH. Each loads on first "
+                "use."
+            ),
+        )
+        parser.add_argument(
+            "--allow-request-lora-paths",
+            action=StoreBoolean,
+            default=ServerArgs.allow_request_lora_paths,
+            help=(
+                "Let a request's lora field load any local path or HF hub id, "
+                "not only the adapters registered with --lora-paths or loaded by "
+                "the server. Loading an adapter otherwise takes the admin key, so "
+                "enable this only for trusted clients."
+            ),
+        )
+        parser.add_argument(
+            "--max-loaded-loras",
+            type=int,
+            default=ServerArgs.max_loaded_loras,
+            help=(
+                "Maximum LoRA adapters kept in device memory. Loading another "
+                "evicts the least recently used request adapter; the server's own "
+                "adapters (--lora-path, /v1/set_lora) and the active one stay."
+            ),
+        )
         # Add pipeline configuration arguments
         PipelineConfig.add_cli_args(parser)
 
@@ -3371,6 +3525,11 @@ class ServerArgs(DisaggServerArgsMixin):
             "If unset, falls back to the OTEL_SERVICE_NAME env var, then to 'sglang-diffusion'.",
         )
         parser.add_argument(
+            "--media-gateway-key-file",
+            help="Require a trusted gateway for OpenAI image, video and mesh jobs. "
+            "Read its 64-digit hex key from this file; scope jobs by its verified X-SGLang-Tenant.",
+        )
+        parser.add_argument(
             "--log-requests",
             action="store_true",
             help="Log user-facing fields of all requests (default: False). "
@@ -3384,7 +3543,7 @@ class ServerArgs(DisaggServerArgsMixin):
             help="Verbosity level for request logging. "
             "0: Log request metadata only (request_id). "
             "1: Log metadata + sampling config (seed, steps, guidance, resolution, frames, fps, ...). "
-            "2: Log metadata + sampling config + prompt/negative prompt (truncated to 2 KiB). "
+            "2: Also log prompt/negative prompt (first and last 1,024 characters of long text). "
             "3: Log metadata + sampling config + full prompt/negative prompt.",
         )
         parser.add_argument(
@@ -3719,6 +3878,36 @@ class ServerArgs(DisaggServerArgsMixin):
             expand_values=False,
         )
 
+    def _normalize_quantization_overrides(self) -> None:
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            MIXED_PRECISION_FORMATS,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+            parse_precision_rules,
+        )
+
+        if not self.quantization_overrides:
+            self.quantization_overrides = None
+            return
+        entries = [entry.strip() for entry in self.quantization_overrides]
+        if not all(entries):
+            raise ValueError("--quantization-overrides entries cannot be empty")
+        if self.quantization is None:
+            raise ValueError(
+                "--quantization-overrides routes layers away from the format "
+                "--quantization selects, so --quantization must name an online "
+                "format: " + ", ".join(sorted(MIXED_PRECISION_FORMATS))
+            )
+        if self.quantization not in MIXED_PRECISION_FORMATS:
+            raise ValueError(
+                f"--quantization {self.quantization} does not support per-layer "
+                "overrides; supported formats are "
+                + ", ".join(sorted(MIXED_PRECISION_FORMATS))
+            )
+        # Reject malformed rules here, before any component starts to load.
+        parse_precision_rules(entries, supported_formats=MIXED_PRECISION_FORMATS)
+        self.quantization_overrides = entries
+
     @staticmethod
     def _extract_component_quantization_ignored_layers(
         unknown_args: list[str],
@@ -3804,6 +3993,7 @@ class ServerArgs(DisaggServerArgsMixin):
         default_args: dict[str, Any] | None = None,
         *,
         argv: list[str] | None = None,
+        forced_args: dict[str, Any] | None = None,
     ) -> "ServerArgs":
         if unknown_args is None:
             unknown_args = []
@@ -3842,6 +4032,9 @@ class ServerArgs(DisaggServerArgsMixin):
         if default_args:
             for key, value in default_args.items():
                 provided_args.setdefault(key, value)
+        if forced_args:
+            # unlike default_args, these win over the CLI and the config file
+            provided_args.update(forced_args)
 
         if dynamic_paths:
             existing = dict(provided_args.get("component_paths") or {})
@@ -4283,17 +4476,37 @@ class ServerArgs(DisaggServerArgsMixin):
                 "disaggregated roles scale by adding role instances instead"
             )
 
-        num_gpus_per_group = self.dp_size * self.tp_size
+        if self.pp_size < 1:
+            raise ValueError("--pp-size must be a natural number")
+        if self.pp_size > 1:
+            unsupported = [
+                flag
+                for flag, enabled in (
+                    ("--dit-layerwise-offload", self.dit_layerwise_offload),
+                    ("--use-fsdp-inference", self.use_fsdp_inference),
+                    ("--enable-breakable-cuda-graph", self.enable_breakable_cuda_graph),
+                    ("--cache-dit-config", self.cache_dit_config),
+                )
+                if enabled
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"--pp-size > 1 does not yet support {', '.join(unsupported)}"
+                )
+
+        num_gpus_per_group = self.dp_size * self.tp_size * self.pp_size
         if self.enable_cfg_parallel:
             num_gpus_per_group *= self.cfg_parallel_degree
 
         if self.num_gpus % num_gpus_per_group != 0:
             raise ValueError(
                 f"num_gpus ({self.num_gpus}) must be divisible by (dp_size * tp_size"
+                f"{' * pp_size' if self.pp_size > 1 else ''}"
                 f"{f' * {self.cfg_parallel_degree}' if self.enable_cfg_parallel else ''}"
                 f") = {num_gpus_per_group}"
             )
-
+        if current_platform.is_cpu() and self.ring_degree != 1:
+            raise ValueError("CPU currently supports Ulysses SP only")
         if self.sp_degree != self.ring_degree * self.ulysses_degree:
             raise ValueError(
                 f"sp_degree ({self.sp_degree}) must equal ring_degree * ulysses_degree "
@@ -4314,8 +4527,8 @@ class ServerArgs(DisaggServerArgsMixin):
             )
 
     def _validate_batching(self):
-        if self.batching_mode != "dynamic":
-            raise ValueError("batching_mode must be one of: dynamic")
+        if self.batching_mode not in ("dynamic", "opt-in"):
+            raise ValueError("batching_mode must be one of: dynamic, opt-in")
         if self.batching_max_size < 1:
             raise ValueError("batching_max_size must be >= 1")
         if self.batching_delay_ms < 0:
@@ -4323,7 +4536,7 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def _set_default_attention_backend(self) -> None:
         """Configure ROCm defaults when users do not specify an attention backend."""
-        if current_platform.is_rocm():
+        if current_platform.is_rocm() and not current_platform.is_gfx1151():
             default_backend = AttentionBackendEnum.AITER.name.lower()
             self.attention_backend = default_backend
             logger.info(
@@ -4363,6 +4576,16 @@ def set_global_server_args(server_args: ServerArgs):
     """
     global _global_server_args
     _global_server_args = server_args
+
+
+def configure_media_url_policy(server_args: ServerArgs) -> None:
+    """Apply the client media URL policy to this process's media loaders."""
+    configure_media_url_security(
+        server_args.allowed_media_domains,
+        server_args.media_url_max_file_size_mb,
+        server_args.media_url_timeout,
+        allow_private_media_hosts=server_args.allow_private_media_hosts,
+    )
 
 
 def get_global_server_args() -> ServerArgs:

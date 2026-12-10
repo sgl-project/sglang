@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import logging
 from abc import ABC, abstractmethod
@@ -13,12 +15,24 @@ import torch
 from sglang.srt.models.unlimited_ocr_v2_support.window_params import KEY_LOOKAHEAD
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
 
 UOCR_PAGE_GUARD_PROCESSOR = "sglang:uocr-page-guard"
+
+# custom_params key on each speculative verify row and each overlap decode row: the
+# tokens the queued results have yet to append to req.output_ids, then a verify
+# row's draft path.
+UNCOMMITTED_OUTPUT_IDS_KEY = "__uncommitted_output_ids__"
+
+
+def output_ids_with_uncommitted(req: Req, params: Dict[str, Any]) -> array:
+    uncommitted = params.get(UNCOMMITTED_OUTPUT_IDS_KEY)
+    if not uncommitted:
+        return req.output_ids
+    return req.output_ids + array("q", uncommitted)
 
 
 @lru_cache(maxsize=None)
@@ -34,6 +48,15 @@ def _cache_from_str(json_str: str):
 
 class CustomLogitProcessor(ABC):
     """Abstract base class for callable functions."""
+
+    # Whether the processor reads a row's tokens as req.output_ids +
+    # params[UNCOMMITTED_OUTPUT_IDS_KEY], or no history, so it is right on every
+    # speculative verify row and on an overlap decode row.
+    # Otherwise verify runs it on each request's first row only, after a sync,
+    # and commits one token per round for that request, and an overlap decode
+    # samples after the last result is processed. Each row gets its own copy of
+    # the request's params.
+    supports_uncommitted_output_ids: bool = False
 
     @abstractmethod
     def __call__(
@@ -60,6 +83,8 @@ class CustomLogitProcessor(ABC):
 
 
 class DisallowedTokensLogitsProcessor(CustomLogitProcessor):
+    supports_uncommitted_output_ids = True
+
     def __call__(
         self,
         logits: torch.Tensor,
@@ -101,6 +126,8 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
     THINKING_END_TOKEN_ID: int
     NEW_LINE_TOKEN_ID: int
 
+    supports_uncommitted_output_ids = True
+
     def __call__(self, logits, custom_param_list: list[dict[str, Any]]):
         if custom_param_list is None or not custom_param_list:
             return logits
@@ -118,7 +145,8 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
             ):
                 continue
             req: Req = param_dict.get("__req__")
-            cur_ids: list[int] = [*req.origin_input_ids, *req.output_ids]
+            output_ids = output_ids_with_uncommitted(req, param_dict)
+            cur_ids: list[int] = [*req.origin_input_ids, *output_ids]
 
             # Check if out of thinking stage
             start_index = _open_thinking_start(
@@ -134,7 +162,7 @@ class ThinkingBudgetLogitProcessor(CustomLogitProcessor):
                 continue
 
             # Ensure new line token before thinking end token
-            if not req.output_ids or req.output_ids[-1] != self.NEW_LINE_TOKEN_ID:
+            if not output_ids or output_ids[-1] != self.NEW_LINE_TOKEN_ID:
                 logits[i, :] = -float("inf")
                 logits[i, self.NEW_LINE_TOKEN_ID] = 0.0
                 continue
@@ -236,6 +264,7 @@ def _count_markers(st: PageGuardState, output_ids, page_token_id: int) -> None:
 
 def _page_guard(
     req,
+    uncommitted_output_ids,
     *,
     page_token_id: int,
     max_page_tokens: int,
@@ -277,13 +306,21 @@ def _page_guard(
     # Scanning the whole output every step costs O(output) per token; keep a
     # running count and only read the tail that arrived since the last step.
     _count_markers(st, req.output_ids, page_token_id)
-    if st.marks > st.expected:
+    # Uncommitted output ids stay out of the state: pending ones reach
+    # req.output_ids later, and a verify row's drafts may be rejected.
+    marks, last = st.marks, st.last
+    for i, token in enumerate(uncommitted_output_ids, start=st.seen):
+        if token == page_token_id:
+            marks += 1
+            last = i
+    seen = st.seen + len(uncommitted_output_ids)
+    if marks > st.expected:
         return eos_id, None
     if stop_only:
         return None
-    if 0 < max_page_tokens <= st.seen - (st.last + 1):
-        return (page_token_id if st.marks < st.expected else eos_id), None
-    if st.marks < st.expected:
+    if 0 < max_page_tokens <= seen - (last + 1):
+        return (page_token_id if marks < st.expected else eos_id), None
+    if marks < st.expected:
         return None, eos_id
     # The marker past the window's own pages is its stop signal (forced to EOS
     # above), so it must not be masked on the last own page.
@@ -321,7 +358,7 @@ def _repeat_stop_params(params: Dict[str, Any]) -> _RepeatStop:
         return _RepeatStop()
 
 
-def _repeat_stop(req, rep: _RepeatStop, *, vocab_size: int) -> Optional[int]:
+def _repeat_stop(output_ids, rep: _RepeatStop, *, vocab_size: int) -> Optional[int]:
     """EOS if the output ends in a periodic cycle (opt-in), else None.
 
     N-gram blocking can only shift such a cycle's phase, so it needs a hard stop.
@@ -332,7 +369,7 @@ def _repeat_stop(req, rep: _RepeatStop, *, vocab_size: int) -> Optional[int]:
         and rep.eos_id is not None
         and 0 <= rep.eos_id < vocab_size
         and _tail_has_repeat(
-            req.output_ids,
+            output_ids,
             min_pattern_size=rep.min_pattern_size,
             max_pattern_size=rep.max_pattern_size,
             min_count=rep.min_count,
@@ -365,6 +402,7 @@ def _page_guard_action(
         return None
     return _page_guard(
         req,
+        params.get(UNCOMMITTED_OUTPUT_IDS_KEY, ()),
         page_token_id=page_token_id,
         max_page_tokens=max_page_tokens,
         eos_id=eos_id,
@@ -373,7 +411,9 @@ def _page_guard_action(
     )
 
 
-def _ngram_banned_tokens(req, params: Dict[str, Any], *, vocab_size: int) -> List[int]:
+def _ngram_banned_tokens(
+    req, output_ids, params: Dict[str, Any], *, vocab_size: int
+) -> List[int]:
     """Tokens that would repeat an n-gram inside the sliding window."""
     try:
         ngram_size = int(params.get("ngram_size") or 0)
@@ -386,13 +426,13 @@ def _ngram_banned_tokens(req, params: Dict[str, Any], *, vocab_size: int) -> Lis
     # vLLM hands the processor generated tokens only, so the window
     # slides over the output, not the prompt.
     if params.get(NGRAM_OUTPUT_ONLY_KEY):
-        sequence = req.output_ids[-window_size:]
-    elif len(req.output_ids) >= window_size:
-        sequence = req.output_ids[-window_size:]
+        sequence = output_ids[-window_size:]
+    elif len(output_ids) >= window_size:
+        sequence = output_ids[-window_size:]
     else:
         # only the searched tail can contribute a repeated n-gram
-        prompt_tokens = window_size - len(req.output_ids)
-        sequence = req.origin_input_ids[-prompt_tokens:] + req.output_ids
+        prompt_tokens = window_size - len(output_ids)
+        sequence = req.origin_input_ids[-prompt_tokens:] + output_ids
     if len(sequence) < ngram_size:
         return []
 
@@ -426,6 +466,8 @@ def _ngram_banned_tokens(req, params: Dict[str, Any], *, vocab_size: int) -> Lis
 class DeepseekOCRNoRepeatNGramLogitProcessor(CustomLogitProcessor):
     """Block repeated n-grams, cap per-page length, optionally stop periodic cycles."""
 
+    supports_uncommitted_output_ids = True
+
     def __call__(
         self,
         logits: torch.Tensor,
@@ -446,8 +488,9 @@ class DeepseekOCRNoRepeatNGramLogitProcessor(CustomLogitProcessor):
             if req is None:
                 continue
 
+            output_ids = output_ids_with_uncommitted(req, params)
             rep = _repeat_stop_params(params)
-            forced = _repeat_stop(req, rep, vocab_size=vocab_size)
+            forced = _repeat_stop(output_ids, rep, vocab_size=vocab_size)
             if forced is None:
                 action = _page_guard_action(
                     req, params, eos_id=rep.eos_id, vocab_size=vocab_size
@@ -460,7 +503,9 @@ class DeepseekOCRNoRepeatNGramLogitProcessor(CustomLogitProcessor):
                 edits.force(row=batch_idx, col=forced)
                 continue
 
-            indices = _ngram_banned_tokens(req, params, vocab_size=vocab_size)
+            indices = _ngram_banned_tokens(
+                req, output_ids, params, vocab_size=vocab_size
+            )
             if indices:
                 edits.ban(row=batch_idx, cols=indices)
 
@@ -513,13 +558,14 @@ class _RowEdits:
 
 def apply_custom_logit_processor(
     logits: torch.Tensor,
-    sampling_info: "SamplingBatchInfo",
+    sampling_info: SamplingBatchInfo,
     *,
     rows_per_request: int = 1,
+    uncommitted_output_ids: Optional[List[List[int]]] = None,
 ):
     """Apply each request's custom logit processor to its `rows_per_request`
     consecutive logits rows, in place."""
-    if not sampling_info.has_custom_logit_processor:
+    if not sampling_info.facts.custom_logit_processor:
         return
 
     batch_size = len(sampling_info.custom_params)
@@ -533,14 +579,33 @@ def apply_custom_logit_processor(
         if rows_per_request == 1
         else torch.arange(rows_per_request, device=sampling_info.device)
     )
-    for entry in sampling_info.custom_logit_processor.values():
-        rows, indices = entry.rows, entry.indices
-        custom_params = [
-            sampling_info.custom_params[i]
-            for i in rows
-            for _ in range(rows_per_request)
-        ]
-        if len(rows) == batch_size:
+    params = sampling_info.custom_params
+    for entry in sampling_info.custom_logit_processors:
+        rows_host, logit_rows = entry.rows_host, entry.rows
+        first_row_only = (
+            uncommitted_output_ids is not None
+            and not entry.processor.supports_uncommitted_output_ids
+        )
+        if first_row_only:
+            custom_params = [params[i] for i in rows_host]
+        elif uncommitted_output_ids is None:
+            custom_params = [
+                params[i] for i in rows_host for _ in range(rows_per_request)
+            ]
+        else:
+            custom_params = [
+                None
+                if params[i] is None
+                else {
+                    **params[i],
+                    UNCOMMITTED_OUTPUT_IDS_KEY: uncommitted_output_ids[
+                        i * rows_per_request + offset
+                    ],
+                }
+                for i in rows_host
+                for offset in range(rows_per_request)
+            ]
+        if len(custom_params) == logits.shape[0]:
             # Rows are ascending and duplicate-free, so every row opted in and
             # gather and scatter-back are the identity.
             result = entry.processor(logits, custom_params)
@@ -549,14 +614,36 @@ def apply_custom_logit_processor(
                 # a processor that builds a fresh tensor must still land here.
                 logits.copy_(result)
         else:
-            if token_offsets is not None:
-                indices = (
-                    indices[:, None] * rows_per_request + token_offsets
+            if first_row_only:
+                logit_rows = logit_rows * rows_per_request
+            elif token_offsets is not None:
+                logit_rows = (
+                    logit_rows[:, None] * rows_per_request + token_offsets
                 ).flatten()
-            selected = logits.index_select(0, indices)
+            selected = logits.index_select(0, logit_rows)
             result = entry.processor(selected, custom_params)
-            logits.index_copy_(0, indices, result.to(logits.dtype))
+            logits.index_copy_(0, logit_rows, result.to(logits.dtype))
 
         logger.debug(
             f"Custom logit processor {entry.processor.__class__.__name__} is applied."
         )
+
+
+def has_first_row_only_processor(sampling_info: SamplingBatchInfo) -> bool:
+    """Whether some processor reads req.output_ids only, not the uncommitted
+    output ids."""
+    return sampling_info.facts.custom_logit_processor and any(
+        not entry.processor.supports_uncommitted_output_ids
+        for entry in sampling_info.custom_logit_processors
+    )
+
+
+def first_row_only_batch_indices(
+    sampling_info: SamplingBatchInfo,
+) -> Optional[torch.Tensor]:
+    batch_indices = [
+        entry.rows
+        for entry in sampling_info.custom_logit_processors
+        if not entry.processor.supports_uncommitted_output_ids
+    ]
+    return torch.cat(batch_indices) if batch_indices else None
