@@ -8,10 +8,14 @@ from itertools import count
 from typing import Optional, Sequence, Union
 
 import numpy as np
-from sglang_simulator.compat import validate_pd_simulation_mode
+from sglang_simulator.compat import resolved_server_arg, validate_pd_simulation_mode
 from sglang_simulator.dataset import BaseDataset, GenericRequest, SimpleDataset
 from sglang_simulator.simulation.benchmark import BaseBenchmarkRunner, BenchmarkConfig
 from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.sglang.decode_radix_cache import (
+    DecodeRadixCache,
+    compute_decode_prefix_hits,
+)
 from sglang_simulator.simulation.sglang.kv_waves import plan_kv_transfers
 from sglang_simulator.simulation.types import RequestStats
 from sglang_simulator.simulation.utils import calc_metrics
@@ -238,6 +242,14 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             raise ValueError("routing_rounds must be >= 1")
         prefill_args = _as_list(prefill_server_args)
         decode_args = _as_list(decode_server_args)
+        for args in decode_args:
+            if _decode_radix_cache_enabled(args) and bool(
+                resolved_server_arg(args, "enable_hierarchical_cache", False)
+            ):
+                raise ValueError(
+                    "Decode-side HiCache is not supported in PD simulation with "
+                    "disaggregation_decode_enable_radix_cache"
+                )
         self.router = router if router is not None else PDRouter()
         base_dir = output_dir or SGLANG_SIMULATOR_OUTPUT_DIR
         self.prefill_runners = []
@@ -265,8 +277,10 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             raise
         self.routing_rounds = routing_rounds
         self._rng = random.Random(seed)
+        self.decode_radix_caches = _build_decode_radix_caches(self.decode_runners)
         self.routes = {}
         self.transfers = {}
+        self.decode_prefix_hits = {}
         self.prefill_stats = {}
         self.decode_stats = {}
         self.request_stats = []
@@ -341,8 +355,42 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             if transfer is not None:
                 for key, value in transfer.as_stats().items():
                     setattr(stat, key, value)
+            elif rid in getattr(self, "decode_prefix_hits", ()):
+                stat.kv_xfer_decode_hit_tokens = self.decode_prefix_hits[rid]
             combined.append(stat)
         return combined
+
+    def _resolve_request_tokens(self, req: GenericRequest, d_index: int) -> list[int]:
+        if req.token_ids is not None:
+            return req.token_ids
+        if req.prompt is not None and 0 <= d_index < len(self.decode_runners):
+            runner = self.decode_runners[d_index]
+            engine = getattr(runner, "engine", None)
+            tm = getattr(engine, "tokenizer_manager", None)
+            tokenizer = getattr(tm, "tokenizer", None)
+            if tokenizer is not None:
+                return list(tokenizer.encode(req.prompt))
+        return []
+
+    def compute_decode_prefix_hits(self, dataset: BaseDataset) -> dict[str, int]:
+        """Match and update decode-side radix caches for enabled decode instances."""
+        caches = getattr(self, "decode_radix_caches", None)
+        if not caches or not any(cache is not None for cache in caches):
+            self.decode_prefix_hits = {}
+            return {}
+        req_tokens = []
+        for req in dataset:
+            rid = req.extra_args.get("rid")
+            if rid is None:
+                continue
+            route = self.routes.get(rid)
+            if route is None:
+                continue
+            req_tokens.append((rid, self._resolve_request_tokens(req, route[1])))
+        self.decode_prefix_hits = compute_decode_prefix_hits(
+            req_tokens, self.prefill_stats, self.routes, caches
+        )
+        return self.decode_prefix_hits
 
     def annotate_kv_transfers(
         self, dataset: BaseDataset, kv_layouts: Sequence[Optional[dict]]
@@ -353,6 +401,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
         Returns the number of annotated requests, or None when no
         ``kv_transfer_config`` is set. An invalid configuration raises.
         """
+        decode_hits = self.compute_decode_prefix_hits(dataset)
         kv_cfg = ConfigManager.get_kv_transfer_config()
         if not kv_cfg:
             logger.info("KV transfer model disabled: kv_transfer_config is empty")
@@ -364,6 +413,7 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             kv_layouts,
             kv_cfg,
             accelerator_bandwidth=None if nominal_gb is None else nominal_gb * 1e9,
+            decode_prefix_lens=decode_hits if decode_hits else None,
         )
         self.transfers = plan.transfers
         for req in dataset:
@@ -575,9 +625,17 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             for stat in self.request_stats
         ]
         combined_metrics = calc_metrics(metric_stats)
+        total_decode_hit_tokens = sum(
+            stat.kv_xfer_decode_hit_tokens for stat in self.request_stats
+        )
+        total_input = combined_metrics["total_input"]
 
         return {
             **combined_metrics,
+            "kv_xfer_decode_hit_tokens": total_decode_hit_tokens,
+            "kv_xfer_decode_hit_ratio": (
+                0.0 if total_input == 0 else total_decode_hit_tokens / total_input
+            ),
             "prefill": prefill_metrics,
             "decode": decode_metrics,
             "prefill_rebased": len(decode_requests),
@@ -599,6 +657,10 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
     def flush_cache(self):
         for runner in self.prefill_runners + self.decode_runners:
             runner.flush_cache()
+        for cache in getattr(self, "decode_radix_caches", ()):
+            if cache is not None:
+                cache.clear()
+        self.decode_prefix_hits = {}
 
     def shutdown(self):
         if self._shutdown:
@@ -612,6 +674,43 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
                 errors.append(error)
         if errors:
             raise errors[0]
+
+
+def _decode_radix_cache_enabled(server_args) -> bool:
+    return bool(
+        resolved_server_arg(
+            server_args, "disaggregation_decode_enable_radix_cache", False
+        )
+    )
+
+
+def _resolve_decode_kv_capacity(runner) -> Optional[int]:
+    engine = getattr(runner, "engine", None)
+    init_result = getattr(engine, "_scheduler_init_result", None)
+    scheduler_infos = getattr(init_result, "scheduler_infos", None)
+    if scheduler_infos and "max_total_num_tokens" in scheduler_infos[0]:
+        return int(scheduler_infos[0]["max_total_num_tokens"])
+    server_args = getattr(runner, "server_args", None)
+    if server_args is not None:
+        max_tokens = resolved_server_arg(server_args, "max_total_tokens", None)
+        if max_tokens is not None:
+            return int(max_tokens)
+    return None
+
+
+def _build_decode_radix_caches(
+    decode_runners: Sequence,
+) -> list[Optional[DecodeRadixCache]]:
+    caches: list[Optional[DecodeRadixCache]] = []
+    for runner in decode_runners:
+        server_args = getattr(runner, "server_args", None)
+        if server_args is None or not _decode_radix_cache_enabled(server_args):
+            caches.append(None)
+            continue
+        page_size = int(resolved_server_arg(server_args, "page_size", 1))
+        capacity = _resolve_decode_kv_capacity(runner)
+        caches.append(DecodeRadixCache(page_size=page_size, capacity_tokens=capacity))
+    return caches
 
 
 def _as_list(server_args) -> list:

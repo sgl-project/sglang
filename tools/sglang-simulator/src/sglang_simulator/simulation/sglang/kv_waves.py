@@ -81,6 +81,7 @@ class RequestWaves:
     # The nodes the KV leaves and enters; queues through one node share it.
     src: Hashable = None
     dst: Hashable = None
+    decode_hit_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,8 @@ class ScheduledTransfer:
     excursion_s: float
     visible_s: float
     wave_tokens: list[int]
+    nbytes: int = 0
+    decode_hit_tokens: int = 0
 
     @property
     def send_s(self) -> float:
@@ -105,6 +108,8 @@ class ScheduledTransfer:
             "kv_xfer_excursion_s": self.excursion_s,
             "kv_xfer_send_s": self.send_s,
             "kv_xfer_wave_tokens": list(self.wave_tokens),
+            "kv_xfer_bytes": self.nbytes,
+            "kv_xfer_decode_hit_tokens": self.decode_hit_tokens,
         }
 
 
@@ -115,11 +120,22 @@ def waves_from_chunks(
     created_time: float,
     input_length: int,
     options: WaveOptions,
+    decode_prefix_len: int = 0,
 ) -> list[Wave]:
-    """The waves ``send_kv_chunk`` emits for one request's prompt."""
+    """The waves ``send_kv_chunk`` emits for one request's prompt.
+
+    When ``decode_prefix_len > 0``, only KV pages beyond the page-aligned
+    decode-side cached prefix are transferred; a full-prefix hit emits no waves.
+    """
+    if decode_prefix_len < 0:
+        raise ValueError(f"decode_prefix_len must be >= 0, got {decode_prefix_len}")
     if not chunks or input_length <= 0:
         return []
     page_size = options.page_size
+    hit = min(int(decode_prefix_len), input_length)
+    sent = hit - hit % page_size
+    if sent >= input_length:
+        return []
 
     def wave(index: int, emit: float, start: int, end: int) -> Wave:
         # A wave moves whole pages, so a partial last page costs a full one.
@@ -132,10 +148,9 @@ def waves_from_chunks(
     bootstrap_done = created_time + options.bootstrap_alpha_s
     last_emit = max(chunks[-1].t, bootstrap_done)
     if not options.enabled:
-        return [wave(0, last_emit, 0, input_length)]
+        return [wave(0, last_emit, sent, input_length)]
 
     waves: list[Wave] = []
-    sent = 0
     for chunk in chunks[:-1]:
         if chunk.t < bootstrap_done:
             continue
@@ -144,7 +159,8 @@ def waves_from_chunks(
         if end > sent:
             waves.append(wave(len(waves), chunk.t, sent, end))
             sent = end
-    waves.append(wave(len(waves), last_emit, sent, input_length))
+    if input_length > sent:
+        waves.append(wave(len(waves), last_emit, sent, input_length))
     return waves
 
 
@@ -275,7 +291,7 @@ def schedule_transfers(
                 release = max(f.item.waves[f.index + 1].emit, done)
                 heapq.heappush(waiting[f.queue], (release, f.item.req_id, f.index + 1))
 
-    scheduled = {}
+    scheduled: dict[str, ScheduledTransfer] = {}
     for req_id, intervals in placed.items():
         item = by_id[req_id]
         last_done = intervals[-1][1]
@@ -287,7 +303,22 @@ def schedule_transfers(
             excursion_s=math.fsum(interval[3] for interval in intervals),
             visible_s=max(0.0, last_done - item.prefill_end) * visible_scale,
             wave_tokens=[wave.tokens for wave in item.waves],
+            nbytes=sum(wave.nbytes for wave in item.waves),
+            decode_hit_tokens=item.decode_hit_tokens,
         )
+    for req_id, item in by_id.items():
+        if req_id not in scheduled and not item.waves and item.decode_hit_tokens > 0:
+            scheduled[req_id] = ScheduledTransfer(
+                req_id=req_id,
+                first_start=item.prefill_end,
+                last_done=item.prefill_end,
+                service_s=0.0,
+                excursion_s=0.0,
+                visible_s=0.0,
+                wave_tokens=[],
+                nbytes=0,
+                decode_hit_tokens=item.decode_hit_tokens,
+            )
     return scheduled
 
 
@@ -305,12 +336,14 @@ def plan_kv_transfers(
     config: dict,
     *,
     accelerator_bandwidth: Optional[float] = None,
+    decode_prefix_lens: Optional[Mapping[str, int]] = None,
 ) -> KVTransferPlan:
     """Schedule the KV waves of every routed request after the Prefill pass.
 
     Decode instance ``j`` uses queue ``j % transfer_queues`` of its prefill
     instance. Queues share node bandwidth across decode instances, so no single
-    instance can compute its own transfers.
+    instance can compute its own transfers. When ``decode_prefix_lens`` is
+    provided, pages already resident on decode are omitted from KV waves.
     """
     transfer_queues = int(config.get("transfer_queues", DEFAULT_TRANSFER_QUEUES))
     if transfer_queues < 1:
@@ -319,6 +352,7 @@ def plan_kv_transfers(
 
     options: dict[int, WaveOptions] = {}
     queues: dict[tuple[int, int], list[RequestWaves]] = {}
+    zero_transfers: dict[str, ScheduledTransfer] = {}
     for req_id, (p_index, d_index) in routes.items():
         stat = prefill_stats.get(req_id)
         if stat is None:
@@ -335,12 +369,25 @@ def plan_kv_transfers(
                     f"so KV transfers cannot be sized: {layout!r}"
                 )
             options[p_index] = resolve_wave_options(config, **layout)
+        raw_decode_hit = (
+            0 if decode_prefix_lens is None else int(decode_prefix_lens.get(req_id, 0))
+        )
+        if raw_decode_hit < 0:
+            raise ValueError(
+                f"decode_prefix_len for request {req_id!r} must be >= 0, got {raw_decode_hit}"
+            )
+        opt = options[p_index]
+        input_length = stat["input_length"]
+        capped_hit = min(raw_decode_hit, max(input_length, 0))
+        decode_hit_tokens = capped_hit - capped_hit % opt.page_size
+        chunks = [PrefillChunk(**chunk) for chunk in stat["kv_prefill_chunks"]]
         waves = waves_from_chunks(
-            [PrefillChunk(**chunk) for chunk in stat["kv_prefill_chunks"]],
+            chunks,
             req_id=req_id,
             created_time=stat["created_time"],
-            input_length=stat["input_length"],
-            options=options[p_index],
+            input_length=input_length,
+            options=opt,
+            decode_prefix_len=decode_hit_tokens,
         )
         if waves:
             queues.setdefault((p_index, d_index % transfer_queues), []).append(
@@ -350,7 +397,21 @@ def plan_kv_transfers(
                     prefill_end=stat["last_event_time"],
                     src=p_index,
                     dst=d_index,
+                    decode_hit_tokens=decode_hit_tokens,
                 )
+            )
+        elif chunks and input_length > 0 and decode_hit_tokens > 0:
+            prefill_end = float(stat["last_event_time"])
+            zero_transfers[req_id] = ScheduledTransfer(
+                req_id=req_id,
+                first_start=prefill_end,
+                last_done=prefill_end,
+                service_s=0.0,
+                excursion_s=0.0,
+                visible_s=0.0,
+                wave_tokens=[],
+                nbytes=0,
+                decode_hit_tokens=decode_hit_tokens,
             )
 
     transfers = schedule_transfers(
@@ -359,4 +420,5 @@ def plan_kv_transfers(
         max_inflight_waves=config.get("max_inflight_waves", DEFAULT_MAX_INFLIGHT_WAVES),
         visible_scale=config.get("visible_scale", 1.0),
     )
+    transfers.update(zero_transfers)
     return KVTransferPlan(transfers, estimator, len(queues))

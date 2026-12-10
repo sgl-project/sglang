@@ -515,9 +515,12 @@ per-instance metrics under `prefill` and `decode`; the prefill metrics include
 the `kv_layout` (page size, KV bytes per token per rank, chunked prefill size)
 the waves were built from. Each request statistic also carries
 `prefill_instance`, `decode_instance`, `kv_xfer_send_s` (summed send time),
-`kv_xfer_visible_s` (the wait decode observed), `kv_xfer_n_waves`, and
-`kv_xfer_wave_tokens`. Exported request times stay on the workload's timeline;
-aggregate duration and throughput are measured from the first arrival.
+`kv_xfer_visible_s` (the wait decode observed), `kv_xfer_n_waves`,
+`kv_xfer_wave_tokens`, `kv_xfer_bytes`, and `kv_xfer_decode_hit_tokens`
+(page-aligned prompt tokens skipped because they are already resident in the
+decode radix cache). Summary metrics also report `kv_xfer_decode_hit_tokens`
+and `kv_xfer_decode_hit_ratio`. Exported request times stay on the workload's
+timeline; aggregate duration and throughput are measured from the first arrival.
 `prefill_rebased` counts requests passed to Decode with a Prefill end time;
 `paired_requests` requires records from both stages. The result reports
 `missing_prefill_request_ids` and `missing_decode_request_ids` separately.
@@ -542,8 +545,17 @@ Requirements:
 - Only the default `disaggregation_decode_allocation_policy="early"` is
   supported; deferred allocation and bootstrap notification of
   `prefill_complete` are not modelled and raise an error.
-- The decode instance always uses the `fake` backend, so decode radix cache is
-  unavailable and the whole prompt is transferred.
+- Decode-side radix cache reuse is gated by decode `ServerArgs`
+  (`disaggregation_decode_enable_radix_cache=True` with a production transfer
+  backend such as `"mooncake"`). When disabled (the default), the decode
+  instance uses the `fake` backend and transfers the whole prompt. When
+  enabled, each decode instance maintains a capacity-bounded, page-aligned LRU
+  radix cache across requests, transfer planning skips KV pages already
+  resident on decode (emitting zero transfer waves on a full prefix hit), and
+  `kv_xfer_decode_hit_tokens` records the skipped prefix length. Decode-side
+  HiCache (`enable_hierarchical_cache=True` with
+  `disaggregation_decode_enable_radix_cache=True`) is not yet modelled and
+  raises an error.
 
 Configure the transfer model with `kv_transfer_config` in the simulator
 configuration:
@@ -651,6 +663,7 @@ module, with actual scheduler handoff checked separately by all five E2E cases:
 ```bash
 uv pip install ./tools/sglang-simulator/bindings/python
 python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
+python3 -m pytest -q tools/sglang-simulator/test/test_pd_decode_radix_cache.py
 python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
 ```
 

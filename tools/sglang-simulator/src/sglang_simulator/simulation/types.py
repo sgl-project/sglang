@@ -114,6 +114,8 @@ class RequestStats:
     kv_xfer_excursion_s: float = 0.0
     kv_xfer_send_s: float = 0.0
     kv_xfer_wave_tokens: list = field(default_factory=list)
+    kv_xfer_bytes: int = 0
+    kv_xfer_decode_hit_tokens: int = 0
     decode_first_token_wait: float = 0.0
     prefill_instance: int = 0
     decode_instance: int = 0

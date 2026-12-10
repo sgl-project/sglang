@@ -111,7 +111,9 @@ def apply_simulator_server_args(target) -> None:
     )
     if device == "cpu" or is_cpu_engine_enabled():
         overrides.update(CPU_ATTENTION_OVERRIDES)
-    if mode == "decode":
+    if mode == "decode" and not _server_option(
+        target, "disaggregation_decode_enable_radix_cache"
+    ):
         overrides.update(SIMULATOR_DECODE_OVERRIDES)
 
     if isinstance(target, dict):
