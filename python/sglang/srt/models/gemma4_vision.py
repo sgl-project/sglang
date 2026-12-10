@@ -21,7 +21,11 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import Gemma4VisionConfig
 
-from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+from sglang.srt.layers.attention.vision import (
+    QKV_BACKEND_IMPL,
+    VisionAttentionMetadata,
+    prepare_vision_attention_metadata,
+)
 from sglang.srt.layers.clippable_linear import (
     ClippableGateUpParallelLinear,
     ClippableQKVParallelLinear,
@@ -137,6 +141,64 @@ def _apply_multidimensional_rope(
 # ---------------------------------------------------------------------------
 
 
+_VARLEN_ATTENTION_BACKENDS = frozenset(
+    {"fa3", "fa4", "triton_attn", "aiter_attn", "xpu_attn", "amx_attn"}
+)
+_NO_VARLEN_METADATA = object()
+
+
+def _build_varlen_attention_metadata(
+    attention_mask: torch.Tensor,
+    device: torch.device,
+) -> Optional[VisionAttentionMetadata]:
+    """Build varlen attention metadata for a prefix-valid, suffix-padded mask.
+
+    Each image in a Gemma 4 batch has ``valid_len`` real patches followed by
+    ``seq_len - valid_len`` padding patches. Splitting image ``b`` at
+    ``b * seq_len + valid_len`` yields contiguous non-empty segments so varlen
+    backends (``fa3``, ``fa4``, ``triton_attn``, etc.) prevent valid patches
+    from attending to padding patches.
+
+    Returns ``None`` when ``attention_mask`` is empty or not prefix-valid (for
+    example, interleaved padding), signalling the caller to fall back to
+    dense-mask SDPA.
+    """
+    if attention_mask.ndim != 2 or attention_mask.numel() == 0:
+        return None
+
+    mask = attention_mask.to(torch.bool)
+    _, seq_len = mask.shape
+    valid_lens = mask.sum(dim=-1, dtype=torch.int32)
+    if seq_len > 1:
+        has_non_prefix = (~mask[:, :-1] & mask[:, 1:]).any().to(torch.int32)
+    else:
+        has_non_prefix = valid_lens.new_zeros(())
+
+    # Transfer the non-prefix flag and per-image valid lengths in one D2H copy.
+    host_info = torch.cat([has_non_prefix.unsqueeze(0), valid_lens]).tolist()
+    if host_info[0]:
+        return None
+
+    offsets = [0]
+    max_seqlen = 0
+    for b, valid_len in enumerate(host_info[1:]):
+        base = b * seq_len
+        end = base + seq_len
+        if 0 < valid_len < seq_len:
+            offsets.append(base + valid_len)
+            max_seqlen = max(max_seqlen, valid_len, seq_len - valid_len)
+        else:
+            max_seqlen = max(max_seqlen, seq_len)
+        offsets.append(end)
+
+    cu_seqlens = torch.tensor(offsets, dtype=torch.int32)
+    return prepare_vision_attention_metadata(
+        cu_seqlens,
+        device=device,
+        max_seqlen=max_seqlen,
+    )
+
+
 class Gemma4VisionAttention(nn.Module):
     """Multi-head attention for the Gemma 4 vision encoder.
 
@@ -193,6 +255,21 @@ class Gemma4VisionAttention(nn.Module):
             softmax_scale=1.0,
         )
 
+    @property
+    def uses_varlen_mask(self) -> bool:
+        """Whether the active ``qkv_backend`` consumes varlen ``cu_seqlens``.
+
+        Checked dynamically because callers such as ``EmbeddingGemma2`` may
+        replace ``self.qkv_backend`` (for example, with ``VisionSdpaAttention``)
+        after initialization.
+        """
+        varlen_types = tuple(
+            QKV_BACKEND_IMPL[name]
+            for name in _VARLEN_ATTENTION_BACKENDS
+            if name in QKV_BACKEND_IMPL
+        )
+        return isinstance(self.qkv_backend, varlen_types)
+
     @staticmethod
     def _select_backend() -> str:
         override = get_mm().mm_attention_backend
@@ -211,12 +288,52 @@ class Gemma4VisionAttention(nn.Module):
         # in **kwargs, and the CPU flash_attn hardcodes sm_scale
         return "sdpa"
 
+    def _sdpa_fallback(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        bsz: int,
+        seq_len: int,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        mask = attention_mask.to(device=q.device, dtype=torch.bool)
+        attn_mask_4d = (mask.unsqueeze(-1) & mask.unsqueeze(1)).unsqueeze(1)
+        q = q.reshape(
+            bsz, seq_len, self.num_heads_per_partition, self.head_dim
+        ).transpose(1, 2)
+        k = k.reshape(
+            bsz, seq_len, self.num_kv_heads_per_partition, self.head_dim
+        ).transpose(1, 2)
+        v = v.reshape(
+            bsz, seq_len, self.num_kv_heads_per_partition, self.head_dim
+        ).transpose(1, 2)
+        sdpa_kwargs = (
+            {"enable_gqa": True}
+            if self.num_heads_per_partition != self.num_kv_heads_per_partition
+            else {}
+        )
+        output = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask_4d,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=1.0,
+            **sdpa_kwargs,
+        )
+        return output.transpose(1, 2).reshape(
+            bsz * seq_len, self.num_heads_per_partition, self.head_dim
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
 
@@ -240,23 +357,56 @@ class Gemma4VisionAttention(nn.Module):
             q = _apply_multidimensional_rope(q, cos_flat, sin_flat)
             k = _apply_multidimensional_rope(k, cos_flat, sin_flat)
 
-        if attention_mask is not None:
-            attn_mask_4d = (
-                attention_mask.unsqueeze(-1) * attention_mask.unsqueeze(1)
-            ).unsqueeze(1)
-        else:
-            attn_mask_4d = None
+        if self.uses_varlen_mask:
+            if forward_metadata is None and attention_mask is not None:
+                forward_metadata = _build_varlen_attention_metadata(
+                    attention_mask, device=q.device
+                )
 
-        output = self.qkv_backend.forward(
-            q=q,
-            k=k,
-            v=v,
-            cu_seqlens=None,
-            bsz=bsz,
-            seq_len=seq_len,
-            attention_mask=attn_mask_4d,
-            softmax_scale=1.0,
-        )
+            if isinstance(forward_metadata, VisionAttentionMetadata):
+                output = self.qkv_backend.forward(
+                    q=q,
+                    k=k,
+                    v=v,
+                    cu_seqlens=forward_metadata.cu_seqlens,
+                    bsz=bsz,
+                    seq_len=seq_len,
+                    attention_mask=None,
+                    softmax_scale=1.0,
+                    forward_metadata=forward_metadata,
+                )
+            elif attention_mask is not None and attention_mask.numel() > 0:
+                output = self._sdpa_fallback(q, k, v, bsz, seq_len, attention_mask)
+            else:
+                output = self.qkv_backend.forward(
+                    q=q,
+                    k=k,
+                    v=v,
+                    cu_seqlens=None,
+                    bsz=bsz,
+                    seq_len=seq_len,
+                    attention_mask=None,
+                    softmax_scale=1.0,
+                )
+        else:
+            if attention_mask is not None:
+                mask_bool = attention_mask.to(torch.bool)
+                attn_mask_4d = (
+                    mask_bool.unsqueeze(-1) & mask_bool.unsqueeze(1)
+                ).unsqueeze(1)
+            else:
+                attn_mask_4d = None
+
+            output = self.qkv_backend.forward(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens=None,
+                bsz=bsz,
+                seq_len=seq_len,
+                attention_mask=attn_mask_4d,
+                softmax_scale=1.0,
+            )
 
         output = rearrange(output, "(b s) h d -> b s (h d)", b=bsz)
         output = self.o_proj(output)
@@ -342,10 +492,17 @@ class Gemma4VisionEncoderLayer(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
+        forward_metadata: Optional[VisionAttentionMetadata] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.self_attn(hidden_states, cos, sin, attention_mask)
+        hidden_states = self.self_attn(
+            hidden_states,
+            cos,
+            sin,
+            attention_mask,
+            forward_metadata=forward_metadata,
+        )
         hidden_states = self.post_attention_layernorm(hidden_states)
         hidden_states = residual + hidden_states
 
@@ -400,10 +557,29 @@ class Gemma4VisionTransformer(nn.Module):
         Returns:
             last_hidden_state: [batch, seq, hidden_size]
         """
+        if not self.layers:
+            return inputs_embeds
+
         cos, sin = self.rotary_emb(inputs_embeds, patch_positions)
+        forward_metadata: Optional[VisionAttentionMetadata] | object = None
+        if attention_mask is not None and any(
+            layer.self_attn.uses_varlen_mask for layer in self.layers
+        ):
+            forward_metadata = _build_varlen_attention_metadata(
+                attention_mask, device=inputs_embeds.device
+            )
+            if forward_metadata is None:
+                forward_metadata = _NO_VARLEN_METADATA
+
         hidden_states = inputs_embeds
         for layer in self.layers:
-            hidden_states = layer(hidden_states, cos, sin, attention_mask)
+            hidden_states = layer(
+                hidden_states,
+                cos,
+                sin,
+                attention_mask,
+                forward_metadata=forward_metadata,
+            )
         return hidden_states
 
 
