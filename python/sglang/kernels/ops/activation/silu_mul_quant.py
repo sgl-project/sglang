@@ -1,4 +1,4 @@
-"""SAIL-only JIT kernels fusing SiLU, multiply and MXFP4/FP8 quantization."""
+"""SAIL-only JIT kernels fusing SiLU, multiply and MXFP4/FP8/INT8 quantization."""
 
 from __future__ import annotations
 
@@ -283,3 +283,64 @@ def silu_and_mul_masked_post_per_token_quant_fp8(
     )
 
     return out_quant, out_scale
+
+
+@cache_once
+def _jit_int8_module(
+    apply_clamp: bool, block_threads: int, single_round: bool
+) -> Module:
+    if not is_sail_runtime():
+        raise RuntimeError(
+            _SAIL_ONLY_MSG.format(name="silu_and_mul_post_per_token_quant_int8")
+        )
+    clamp_str = "true" if apply_clamp else "false"
+    single_str = "true" if single_round else "false"
+    return load_jit(
+        "silu_and_mul_post_per_token_quant_int8",
+        str(block_threads),
+        clamp_str,
+        single_str,
+        cuda_files=["sail/silu_and_mul_post_per_token_quant_int8.cuh"],
+        cuda_wrappers=[
+            (
+                "run",
+                f"SiluMulInt8TP<{block_threads},{clamp_str},{single_str}>::run",
+            ),
+        ],
+    )
+
+
+def silu_and_mul_post_per_token_quant_int8(
+    gateup: torch.Tensor,
+    swiglu_limit: Optional[float] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """SAIL fused SwiGLU activation and dynamic per-token RNE INT8 quantization.
+
+    Accepts contiguous 2D BF16 ``gateup`` of shape ``(N, 2H)`` with
+    ``0 < H <= 24576`` and ``H % 8 == 0``. Computes
+    ``(gate * __ppu_sgmdf(gate)) * up`` in FP32 without BF16 intermediate
+    staging and quantizes each row to ``int8`` with IEEE-754
+    round-to-nearest-even (``__float2int_rn``) and ``absmax`` floor ``1e-10``.
+    """
+    N, two_H = gateup.shape
+    H = two_H // 2
+
+    output = torch.empty((N, H), dtype=torch.int8, device=gateup.device)
+    output_scale = torch.empty((N, 1), dtype=torch.float32, device=gateup.device)
+
+    # Single-round register path requires H <= 8 * block_threads (measured
+    # 2.24-2.27 TB/s on ZW810E); wider H stages float4 rounds in shared memory.
+    if H <= 512:
+        block_threads, single_round = 64, True
+    elif H <= 1024:
+        block_threads, single_round = 128, True
+    elif H <= 2048:
+        block_threads, single_round = 256, True
+    else:
+        block_threads, single_round = 256, False
+
+    apply_clamp = swiglu_limit is not None
+    limit_val = float(swiglu_limit) if apply_clamp else 0.0
+    module = _jit_int8_module(apply_clamp, block_threads, single_round)
+    module.run(gateup, output, output_scale, limit_val)
+    return output, output_scale
