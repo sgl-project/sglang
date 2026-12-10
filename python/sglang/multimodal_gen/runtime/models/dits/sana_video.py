@@ -10,9 +10,11 @@ import torch.nn.functional as F
 from diffusers.models.embeddings import PixArtAlphaTextProjection
 
 from sglang.kernels.ops.diffusion import (
+    SANA_VIDEO_LINEAR_ATTENTION,
     BitExactFusionGate,
+    fused_depthwise_conv3x3_bias_glu,
     fused_interleaved_rope_fp64,
-    mark_sana_video_linear_attention_site,
+    fused_relu_interleaved_rope_fp64,
     tensors_equal,
     try_sana_video_linear_attention,
 )
@@ -41,6 +43,12 @@ _is_cuda = current_platform.is_cuda()
 logger = init_logger(__name__)
 
 _SANA_VIDEO_ROPE = BitExactFusionGate("SANA-Video fused RoPE")
+_SANA_VIDEO_POSITIVE_ROPE = BitExactFusionGate(
+    "SANA-Video ReLU and RoPE", per_signature=True
+)
+_SANA_VIDEO_DEPTHWISE_GLU = BitExactFusionGate(
+    "SANA-Video fused depthwise GLU", per_signature=True
+)
 
 
 def apply_interleaved_rotary_emb(
@@ -65,38 +73,65 @@ def apply_interleaved_rotary_emb_pair(
     freqs_sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply paired interleaved RoPE, with a bit-exact eager fallback."""
-    verified = _SANA_VIDEO_ROPE.verified
+
+    def reference():
+        return (
+            apply_interleaved_rotary_emb(query, freqs_cos, freqs_sin),
+            apply_interleaved_rotary_emb(key, freqs_cos, freqs_sin),
+        )
+
+    if _is_cuda and query.is_cuda and query.dtype is torch.bfloat16:
+        return _SANA_VIDEO_ROPE.run(
+            lambda: fused_interleaved_rope_fp64(query, key, freqs_cos, freqs_sin),
+            reference,
+            equal=tensors_equal,
+            logger=logger,
+        )
+    return reference()
+
+
+def _positive_and_rotated_qk(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    freqs_cos: torch.Tensor,
+    freqs_sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def reference():
+        positive_q, positive_k = F.relu(query), F.relu(key)
+        rotated_q, rotated_k = apply_interleaved_rotary_emb_pair(
+            positive_q, positive_k, freqs_cos, freqs_sin
+        )
+        return positive_q, positive_k, rotated_q, rotated_k
+
     if (
-        not _SANA_VIDEO_ROPE.disabled
-        and _is_cuda
-        and query.is_cuda
-        and query.dtype is torch.bfloat16
-        and (verified or _SANA_VIDEO_ROPE.can_attempt_once())
+        not _is_cuda
+        or not query.is_cuda
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or query.dtype is not torch.bfloat16
+        or key.dtype is not query.dtype
+        or freqs_cos.dtype is not torch.float64
+        or freqs_sin.dtype is not torch.float64
+        or query.device != key.device
+        or freqs_cos.device != query.device
+        or freqs_sin.device != query.device
+        or not all(t.is_contiguous() for t in (query, key, freqs_cos, freqs_sin))
+        or query.storage_offset() % 2
+        or key.storage_offset() % 2
+        or query.ndim != 4
+        or query.shape != key.shape
+        or query.numel() == 0
+        or query.shape[-1] % 2
+        or freqs_cos.shape != (1, query.shape[1], 1, query.shape[3])
+        or freqs_sin.shape != freqs_cos.shape
     ):
-        try:
-            fused = fused_interleaved_rope_fp64(query, key, freqs_cos, freqs_sin)
-        except Exception as exc:
-            _SANA_VIDEO_ROPE.on_exception(exc, logger=logger)
-        else:
-            if verified:
-                return fused
-            eager = (
-                apply_interleaved_rotary_emb(query, freqs_cos, freqs_sin),
-                apply_interleaved_rotary_emb(key, freqs_cos, freqs_sin),
-            )
-            return _SANA_VIDEO_ROPE.accept_or_fallback(
-                fused,
-                eager,
-                equal=tensors_equal,
-                logger=logger,
-                mismatch_msg=(
-                    "SANA-Video fused RoPE is not bit-exact on this platform; "
-                    "falling back to eager"
-                ),
-            )
-    return (
-        apply_interleaved_rotary_emb(query, freqs_cos, freqs_sin),
-        apply_interleaved_rotary_emb(key, freqs_cos, freqs_sin),
+        return reference()
+    return _SANA_VIDEO_POSITIVE_ROPE.run(
+        lambda: fused_relu_interleaved_rope_fp64(query, key, freqs_cos, freqs_sin),
+        reference,
+        sig=(query.device, query.shape),
+        equal=tensors_equal,
+        logger=logger,
     )
 
 
@@ -207,6 +242,50 @@ class GLUMBTempConv(nn.Module):
             bias=False,
         )
 
+    def _depthwise_glu(self, x: torch.Tensor) -> torch.Tensor:
+        conv = self.conv_depth
+
+        def reference():
+            return sana_conv_bias_glu(conv, x, allow_eager=True)
+
+        if (
+            torch.compiler.is_compiling()
+            or not _is_cuda
+            or not x.is_cuda
+            or torch.is_grad_enabled()
+            or x.dtype is not torch.bfloat16
+            or x.ndim != 4
+            or x.numel() < 2**24
+            or not x.is_contiguous(memory_format=torch.channels_last)
+            or torch.cuda.get_device_capability(x.device) != (12, 0)
+            or not torch.backends.cudnn.enabled
+            or type(conv) is not nn.Conv2d
+            or conv.kernel_size != (3, 3)
+            or conv.stride != (1, 1)
+            or conv.padding != (1, 1)
+            or conv.dilation != (1, 1)
+            or conv.groups != x.shape[1]
+            or conv.padding_mode != "zeros"
+            or conv.bias is None
+        ):
+            return reference()
+        sig = (
+            x.shape,
+            x.stride(),
+            x.device,
+            conv.weight.stride(),
+            torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.deterministic,
+            torch.backends.cudnn.allow_tf32,
+            torch.are_deterministic_algorithms_enabled(),
+        )
+        return _SANA_VIDEO_DEPTHWISE_GLU.run(
+            lambda: fused_depthwise_conv3x3_bias_glu(x, conv.weight, conv.bias),
+            reference,
+            sig=sig,
+            logger=logger,
+        )
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         batch_size, num_frames, height, width, channels = hidden_states.shape
         hidden_states = hidden_states.reshape(
@@ -217,9 +296,7 @@ class GLUMBTempConv(nn.Module):
         hidden_states = sana_conv_bias_silu(
             self.conv_inverted, hidden_states, allow_eager=True
         )
-        hidden_states = sana_conv_bias_glu(
-            self.conv_depth, hidden_states, allow_eager=True
-        )
+        hidden_states = self._depthwise_glu(hidden_states)
         hidden_states = self.conv_point(hidden_states)
 
         temporal = hidden_states.reshape(
@@ -229,6 +306,27 @@ class GLUMBTempConv(nn.Module):
         return hidden_states.permute(0, 2, 3, 1).reshape(
             batch_size, num_frames, height, width, channels
         )
+
+
+def _normalize_attention_output(
+    context: torch.Tensor, normalizer: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    # The reference rounds only after the FP32 product. A BF16 destination
+    # preserves that rounding and the subsequent transposed projection layout.
+    if (
+        context.is_cuda
+        and context.dtype == torch.float32
+        and normalizer.dtype == dtype == torch.bfloat16
+        and context.is_contiguous()
+        and context.ndim == 4
+        and normalizer.shape == (*context.shape[:2], 1, context.shape[-1])
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        return torch.mul(
+            context, normalizer, out=torch.empty_like(context, dtype=dtype)
+        )
+    return context * normalizer
 
 
 class SanaVideoLinearAttention(nn.Module):
@@ -252,7 +350,7 @@ class SanaVideoLinearAttention(nn.Module):
         self.to_out = nn.ModuleList(
             [nn.Linear(self.inner_dim, query_dim, bias=True), nn.Identity()]
         )
-        mark_sana_video_linear_attention_site(self)
+        SANA_VIDEO_LINEAR_ATTENTION.mark(self)
 
     def forward(
         self,
@@ -271,9 +369,7 @@ class SanaVideoLinearAttention(nn.Module):
         )
         value = value.view(batch_size, sequence_length, self.num_heads, self.head_dim)
 
-        query = F.relu(query)
-        key = F.relu(key)
-        query_rotate, key_rotate = apply_interleaved_rotary_emb_pair(
+        query, key, query_rotate, key_rotate = _positive_and_rotated_qk(
             query, key, *rotary_emb
         )
 
@@ -291,7 +387,9 @@ class SanaVideoLinearAttention(nn.Module):
         )
         if hidden_states is None:
             scores = value.float() @ key_rotate.float().transpose(-1, -2)
-            hidden_states = (scores @ query_rotate.float()) * normalizer
+            hidden_states = _normalize_attention_output(
+                scores @ query_rotate.float(), normalizer, original_dtype
+            )
         hidden_states = hidden_states.flatten(1, 2).transpose(1, 2)
         hidden_states = hidden_states.to(original_dtype)
         return self.to_out[0](hidden_states)
@@ -403,6 +501,7 @@ class SanaVideoTransformerBlock(nn.Module):
         height: int,
         width: int,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        cfg_prefix: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         batch_size = hidden_states.shape[0]
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
@@ -410,20 +509,25 @@ class SanaVideoTransformerBlock(nn.Module):
             + timestep.reshape(batch_size, timestep.shape[1], 6, -1)
         ).unbind(dim=2)
 
-        norm_hidden_states = sana_ln_modulate(
-            self.norm1, hidden_states, scale_msa, shift_msa
-        )
-        hidden_states = sana_residual_gate_add(
-            hidden_states,
-            self.attn1(norm_hidden_states.to(hidden_states.dtype), rotary_emb),
-            gate_msa,
-        )
+        if cfg_prefix:
+            hidden_states = cfg_prefix.pop()
+        else:
+            norm_hidden_states = sana_ln_modulate(
+                self.norm1, hidden_states, scale_msa, shift_msa, allow_eager=True
+            )
+            hidden_states = sana_residual_gate_add(
+                hidden_states,
+                self.attn1(norm_hidden_states.to(hidden_states.dtype), rotary_emb),
+                gate_msa,
+            )
+            if cfg_prefix is not None:
+                cfg_prefix.append(hidden_states)
         hidden_states = hidden_states + self.attn2(
             hidden_states, encoder_hidden_states, encoder_attention_mask
         )
 
         norm_hidden_states = sana_ln_modulate(
-            self.norm2, hidden_states, scale_mlp, shift_mlp
+            self.norm2, hidden_states, scale_mlp, shift_mlp, allow_eager=True
         )
         norm_hidden_states = norm_hidden_states.unflatten(1, (frames, height, width))
         ff_output = self.ff(norm_hidden_states).flatten(1, 3)
@@ -444,7 +548,9 @@ class SanaVideoModulatedNorm(nn.Module):
         shift, scale = (
             scale_shift_table[None, None] + embedded_timestep[:, :, None]
         ).unbind(dim=2)
-        return sana_ln_modulate(self.norm, hidden_states, scale, shift)
+        return sana_ln_modulate(
+            self.norm, hidden_states, scale, shift, allow_eager=True
+        )
 
 
 class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -523,6 +629,7 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         timestep: torch.Tensor,
         guidance: torch.Tensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
+        first_block_cfg_prefix: list[torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         del guidance, kwargs
@@ -566,7 +673,13 @@ class SanaVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 post_patch_height,
                 post_patch_width,
                 rotary_emb,
+                **(
+                    {"cfg_prefix": first_block_cfg_prefix}
+                    if first_block_cfg_prefix is not None
+                    else {}
+                ),
             )
+            first_block_cfg_prefix = None
 
         hidden_states = self.norm_out(
             hidden_states, embedded_timestep, self.scale_shift_table

@@ -1,16 +1,28 @@
-import struct
+import concurrent.futures
+import ctypes
+import dataclasses
+import os
 import threading
+import typing
 import unittest
-from collections import defaultdict
+from collections import defaultdict, deque
 from types import SimpleNamespace
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import Mock, call, patch
 
+import msgspec
 import numpy as np
 import torch
-import torch.distributed as dist
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
-from sglang.srt.disaggregation.common.conn import AckTarget, CommonKVManager
+from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.header import TransportId, WireCodec
+from sglang.srt.disaggregation.common.messages import (
+    AbortNotification,
+    KvStatus,
+    StagingReq,
+)
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_buffer import (
     StagingAllocator,
 )
@@ -21,40 +33,43 @@ from sglang.srt.disaggregation.common.staging_handler import (
 from sglang.srt.disaggregation.common.utils import (
     FastQueue,
     TransferKVChunk,
+    contiguous_runs,
     group_concurrent_contiguous,
-    pack_int_lists,
-    pack_list_of_buffers,
-    unpack_int_lists,
-    unpack_list_of_buffers,
 )
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
-from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
-    ScheduleBatchDisaggregationDecodeMixin,
-)
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo,
+    FailedSessionProbe,
     MooncakeKVManager,
-    MooncakeKVSender,
+    PeerBuffers,
+)
+from sglang.srt.disaggregation.mooncake.peer_info import (
+    KVArgsRegisterInfo,
     TransferInfo,
 )
+from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
+from sglang.srt.disaggregation.mooncake.wire.v1 import MooncakeExport
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     get_qsa_pending_state_indices,
-    poll_and_all_reduce,
-    poll_and_all_reduce_attn_cp_tp_group,
-    poll_and_all_reduce_with_staging,
-    setup_state_kv_args,
+    pp_sync_polls,
     should_send_replicated_state,
 )
+from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import should_use_dsa_fused_topk
-from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
-    c4_state_transfer_indices,
     request_scoped_state_transfer_indices,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -62,70 +77,52 @@ from sglang.srt.mem_cache.qsa_kv_pool import (
     QSA_ROPE_STATE_LAYER_ID,
     QSATokenToKVPool,
 )
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_mask import SamplingMaskRows
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
-class TestMixedSWAKVBlockScales(CustomTestCase):
-    def test_swa_block_scales_follow_each_subpools_dtype(self):
-        from sglang.srt.mem_cache.memory_pool import (
-            MHATokenToKVPool,
-            MHATokenToKVPoolMXFP8,
+class TestRequestWindowRetention(CustomTestCase):
+    """DeepSeek-V4.1 encoder replay keeps SWA in per-request window rows over a
+    plain paged allocator, which keeps no window pool: the window entry's kept
+    tail still comes from the pool's window."""
+
+    def test_request_window_over_a_paged_allocator_keeps_the_window(self):
+        page_size, window = 4, 8
+        calls = []
+
+        class _Rows:
+            def page_indices(self, slot, start, end):
+                calls.append((slot, start, end))
+                return list(range(start // page_size, -(-end // page_size)))
+
+        pool = object.__new__(DeepSeekV4TokenToKVPool)
+        pool.request_window = _Rows()
+        pool.sliding_window = window
+        pool.page_size = page_size
+        allocator = SimpleNamespace(
+            storage=None,
+            state=None,
+            page_size=page_size,
+            get_kvcache=lambda: pool,
+            window_pool_names=lambda: (),
         )
-        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-
-        swa_infos = ([0x1000, 0x2000], [1024, 1024], [64, 64])
-        full_scale_infos = ([0x3000, 0x4000], [128, 128], [8, 8])
-        swa_scale_infos = ([0x5000, 0x6000], [128, 128], [8, 8])
-
-        for full_quantized, swa_quantized in (
-            (False, False),
-            (True, False),
-            (False, True),
-            (True, True),
-        ):
-            with self.subTest(full=full_quantized, swa=swa_quantized):
-                target = object.__new__(SWAKVPool)
-                for name, quantized, scale_infos in (
-                    ("full_kv_pool", full_quantized, full_scale_infos),
-                    ("swa_kv_pool", swa_quantized, swa_scale_infos),
-                ):
-                    pool = object.__new__(
-                        MHATokenToKVPoolMXFP8 if quantized else MHATokenToKVPool
-                    )
-                    pool.get_contiguous_buf_infos = Mock(return_value=swa_infos)
-                    if quantized:
-                        pool.get_kv_scale_buf_infos = Mock(return_value=scale_infos)
-                    setattr(target, name, pool)
-
-                kv_args = KVArgs()
-                setup_state_kv_args(kv_args, target)
-
-                expected_types = [StateType.SWA]
-                expected_infos = [swa_infos]
-                if full_quantized:
-                    expected_types.append(StateType.BLOCK_SCALE)
-                    expected_infos.append(full_scale_infos)
-                if swa_quantized:
-                    expected_types.append(StateType.BLOCK_SCALE_SWA)
-                    expected_infos.append(swa_scale_infos)
-                self.assertEqual(kv_args.state_types, expected_types)
-                self.assertEqual(
-                    kv_args.state_data_ptrs, [infos[0] for infos in expected_infos]
-                )
-                self.assertEqual(
-                    kv_args.state_data_lens, [infos[1] for infos in expected_infos]
-                )
-                self.assertEqual(
-                    kv_args.state_item_lens, [infos[2] for infos in expected_infos]
-                )
+        storage = StaticKVStorage(None, allocator)
+        self.assertEqual(storage.retained_window_lengths(), {"swa": window})
+        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=3))
+        units = storage.resume_units("swa", req, token_start=0, token_boundary=21)
+        self.assertEqual(calls, [(3, 12, 21)])
+        self.assertEqual(units.token_start, 12)
+        self.assertEqual(units.unit_ids.tolist(), [3, 4, 5])
 
 
 class TestDisaggregationWire(unittest.TestCase):
@@ -134,6 +131,8 @@ class TestDisaggregationWire(unittest.TestCase):
             for outcome in ("mismatch", "cleared", "transport_failure"):
                 with self.subTest(layer_ids=layer_ids, outcome=outcome):
                     manager = object.__new__(MooncakeKVManager)
+                    manager.customized_info_enabled = False
+                    manager.exchange_aux_item_lens = False
                     manager.kv_args = SimpleNamespace(
                         kv_data_ptrs=[],
                         state_types=[StateType.SWA, StateType.DSA],
@@ -156,6 +155,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     manager.failure_lock = threading.Lock()
                     manager.failed_sessions = set()
                     manager.session_failures = defaultdict(int)
+                    manager.failed_session_probes = {}
                     manager.state_layout_rejections = {}
                     manager.state_strides_validated = set()
                     manager.failure_records = {}
@@ -195,8 +195,10 @@ class TestDisaggregationWire(unittest.TestCase):
                                 ],
                                 dst_state_dim_per_tensor=[[], []],
                                 dst_state_layer_ids=[layer_ids, layer_ids],
+                                dst_tp_rank=0,
                                 dst_attn_tp_size=1,
                                 dst_aux_ptrs=[0x6000],
+                                dst_aux_item_lens=None,
                             )
                         )
                         queue.put(
@@ -216,12 +218,21 @@ class TestDisaggregationWire(unittest.TestCase):
                             manager.request_status.pop(42)
 
                     manager._send_multipart_locked = Mock(side_effect=send_status)
-                    manager._transfer_data = Mock(
+                    writes = Mock(
                         side_effect=lambda session, blocks: (
                             -1
                             if session == "decode:42" and outcome == "transport_failure"
                             else 0
                         )
+                    )
+                    attach_mooncake_transport(
+                        manager,
+                        engine_writes(writes),
+                        aux=[0x5000],
+                        state=[[0x1000], [0x3000]],
+                        peer_aux=[0x6000],
+                        peer_state=[[0x2000], [0x4000]],
+                        sessions=("decode:42", "decode:43"),
                     )
                     with (
                         get_context().override_server_args(enable_unified_memory=False),
@@ -267,9 +278,7 @@ class TestDisaggregationWire(unittest.TestCase):
                         if outcome == "transport_failure"
                         else []
                     ) + good_writes
-                    self.assertEqual(
-                        manager._transfer_data.call_args_list, expected_writes
-                    )
+                    self.assertEqual(writes.call_args_list, expected_writes)
                     self.assertEqual(
                         manager.failed_sessions,
                         {"decode:42"} if outcome == "transport_failure" else set(),
@@ -296,8 +305,8 @@ class TestDisaggregationWire(unittest.TestCase):
                     mla_compression_ratios=None, prefill_start_layer=0
                 )
                 reason = manager._state_stride_mismatch(
-                    src_data_ptrs=[0x1000, 0x1100],
-                    dst_data_ptrs=[0x2000, 0x2100],
+                    num_src_entries=2,
+                    num_dst_entries=2,
                     item_lens=[32, 32],
                     dst_item_lens=[32],
                     state_type=StateType.SWA,
@@ -358,6 +367,8 @@ class TestDisaggregationWire(unittest.TestCase):
             state_data_ptrs=[[0x1000]],
             state_item_lens=[[32]],
             state_layer_ids=[[]],
+            aux_data_ptrs=[],
+            kv_item_lens=[],
         )
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
@@ -365,16 +376,26 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.session_lock = threading.Lock()
         manager.failed_sessions = {"decode"}
         manager.session_failures = defaultdict(int, {"decode": 2})
+        manager.failed_session_probes = {
+            "decode": FailedSessionProbe(
+                last_requested=0.0, next_probe_at=0.0, interval=300.0
+            )
+        }
         manager.state_layout_rejections = {}
         manager.state_strides_validated = set()
         manager.decode_kv_args_table = {}
+        manager.transport = MooncakeTransport(engine=Mock())
+        manager._peers = {}
 
         def register(dst_item_len):
             info = SimpleNamespace(
                 mooncake_session_id="decode",
+                dst_kv_ptrs=[],
+                staging_base_ptr=0,
                 dst_state_data_ptrs=[[0x2000]],
                 dst_state_item_lens=[[dst_item_len]],
                 dst_state_layer_ids=[[]],
+                dst_aux_ptrs=[],
             )
             with get_context().override_server_args(enable_unified_memory=False):
                 return info, manager._publish_peer_registration("decode", info)
@@ -387,6 +408,7 @@ class TestDisaggregationWire(unittest.TestCase):
         # A transport blacklist is cleared by registering, as before.
         self.assertFalse(manager.failed_sessions)
         self.assertFalse(manager.session_failures)
+        self.assertFalse(manager.failed_session_probes)
 
         bad, mismatch = register(64)
         self.assertIn("item length mismatch", mismatch)
@@ -394,6 +416,276 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertFalse(manager.state_strides_validated)
         self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
         self.assertIs(manager.decode_kv_args_table["decode"], bad)
+
+    def test_mooncake_dflash_tp_mismatch_allows_dcp_collapsed_mla_draft(self):
+        for collapsed in (False, True):
+            with self.subTest(collapsed=collapsed):
+                manager = object.__new__(MooncakeKVManager)
+                manager.kv_args = SimpleNamespace(
+                    state_types=[],
+                    num_draft_entries=0,
+                    kv_layer_ids=[],
+                    kv_item_lens=[],
+                )
+                manager.is_mla_backend = True
+                manager.is_hybrid_mla_backend = False
+                manager.pp_size = 1
+                manager.state_tp_size = 2
+                manager.attn_tp_size = 1
+                registration_info = SimpleNamespace(
+                    mooncake_session_id="decode",
+                    dst_attn_tp_size=8,
+                    dst_draft_rows_dcp_collapsed=collapsed,
+                    dst_kv_layer_ids=[],
+                    dst_kv_item_lens=[],
+                    dst_dcp_size=1,
+                    requires_dcp_relayout=False,
+                )
+                with get_context().override_server_args(
+                    enable_unified_memory=False, speculative_algorithm="DFLASH"
+                ):
+                    fully_checked, reason = manager._validate_peer_state_layout(
+                        registration_info
+                    )
+                if collapsed:
+                    self.assertTrue(fully_checked)
+                    self.assertIsNone(reason)
+                else:
+                    self.assertFalse(fully_checked)
+                    self.assertIn("same physical TP size", reason)
+
+    def test_mooncake_dflash_tp_mismatch_allows_a_draft_kv_ring(self):
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+            state_data_ptrs=[[1000], [1100]],
+            state_item_lens=[[576], [4]],
+            state_layer_ids=[[], []],
+            num_draft_entries=0,
+            kv_layer_ids=[],
+            kv_item_lens=[],
+            draft_kv_ring_paged=False,
+        )
+        manager.is_mla_backend = True
+        manager.is_hybrid_mla_backend = False
+        manager.pp_size = 1
+        manager.state_tp_size = 2
+        manager.attn_tp_size = 1
+        registration_info = SimpleNamespace(
+            mooncake_session_id="decode",
+            dst_attn_tp_size=8,
+            dst_draft_rows_dcp_collapsed=False,
+            dst_kv_layer_ids=[],
+            dst_kv_item_lens=[],
+            dst_state_data_ptrs=[[2000], [3000]],
+            dst_state_item_lens=[[576], [4]],
+            dst_state_layer_ids=[[], []],
+            dst_dcp_size=1,
+            requires_dcp_relayout=False,
+        )
+        with get_context().override_server_args(
+            enable_unified_memory=False,
+            speculative_algorithm="DFLASH",
+        ):
+            fully_checked, reason = manager._validate_peer_state_layout(
+                registration_info
+            )
+        self.assertTrue(fully_checked)
+        self.assertIsNone(reason)
+
+    def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
+        for paged, dst_tp, rejected in ((True, 2, False), (True, 4, True)):
+            with self.subTest(paged=paged, dst_tp=dst_tp):
+                manager = object.__new__(MooncakeKVManager)
+                manager.kv_args = SimpleNamespace(
+                    state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
+                    state_data_ptrs=[[1000, 1100], [1200]],
+                    state_item_lens=[[256, 256], [4]],
+                    state_layer_ids=[[], []],
+                    num_draft_entries=0,
+                    kv_layer_ids=[],
+                    kv_item_lens=[],
+                    draft_kv_ring_paged=paged,
+                )
+                manager.is_mla_backend = False
+                manager.is_hybrid_mla_backend = False
+                manager.pp_size = 1
+                manager.state_tp_size = 2
+                manager.attn_tp_size = 2
+                manager.attn_tp_rank = 0
+                manager.attn_cp_size = 1
+                manager.attn_cp_rank = 0
+                registration_info = SimpleNamespace(
+                    mooncake_session_id="decode",
+                    dst_attn_tp_size=dst_tp,
+                    dst_draft_rows_dcp_collapsed=False,
+                    dst_kv_layer_ids=[],
+                    dst_kv_item_lens=[],
+                    dst_state_data_ptrs=[[2000, 2100], [3000]],
+                    dst_state_item_lens=[[256, 256], [4]],
+                    dst_state_layer_ids=[[], []],
+                    dst_dcp_size=1,
+                    requires_dcp_relayout=False,
+                )
+                with get_context().override_server_args(
+                    enable_unified_memory=False,
+                    speculative_algorithm="DFLASH",
+                ):
+                    fully_checked, reason = manager._validate_peer_state_layout(
+                        registration_info
+                    )
+                if rejected:
+                    self.assertFalse(fully_checked)
+                    self.assertIn("same attention TP size", reason)
+                else:
+                    self.assertTrue(fully_checked)
+                    self.assertIsNone(reason)
+
+    def test_mooncake_rejects_a_decode_kv_page_stride_at_registration(self):
+        """A decode KV pool with another page stride is rejected at registration.
+
+        The sender writes decode pages at ``page * prefill_item_len``, so a
+        different layout (e.g. DSA FP8 KV: 656 B/token with flashmla_*, 576 with
+        trtllm) silently corrupts the decode KV. A PP stage judges only its layers.
+        """
+        flashmla, trtllm = 656 * 64, 576 * 64
+        cases = [
+            # (prefill lens, start layer, decode lens, mla, prefill/decode TP,
+            #  KV layer ids, rejected)
+            ([flashmla] * 4, 0, [trtllm] * 4, True, (1, 1), [], True),
+            ([trtllm] * 2, 2, [flashmla] * 2 + [trtllm] * 2, True, (1, 1), [], False),
+            ([trtllm] * 2, 2, [trtllm] * 2 + [flashmla] * 2, True, (1, 1), [], True),
+            # TP-sliced MHA reslices heads, so its item length differs by design.
+            # Pools that publish KV layer ids (K then V) would otherwise be
+            # compared entry by entry, so only the TP guard keeps this peer.
+            ([4096] * 4, 0, [2048] * 4, False, (2, 4), [0, 1, 0, 1], False),
+        ]
+        for src_lens, start, dst_lens, mla, tp, layer_ids, rejected in cases:
+            src_tp, dst_tp = tp
+            with self.subTest(src_lens=src_lens, start=start, dst_lens=dst_lens):
+                manager = object.__new__(MooncakeKVManager)
+                manager.kv_args = SimpleNamespace(
+                    kv_data_ptrs=[0x1000 + i for i in range(len(src_lens))],
+                    kv_item_lens=src_lens,
+                    kv_layer_ids=layer_ids,
+                    page_size=64,
+                    num_draft_entries=0,
+                    prefill_start_layer=start,
+                    state_types=[],
+                    aux_data_ptrs=[],
+                )
+                manager.is_mla_backend = mla
+                manager.is_hybrid_mla_backend = False
+                manager.attn_tp_size = src_tp
+                manager.pp_size = 2 if start else 1
+                manager.session_lock = threading.Lock()
+                manager.failed_sessions = set()
+                manager.session_failures = defaultdict(int)
+                manager.failed_session_probes = {}
+                manager.state_layout_rejections = {}
+                manager.state_strides_validated = set()
+                manager.decode_kv_args_table = {}
+                manager.transport = MooncakeTransport(engine=Mock())
+                manager._peers = {}
+                info = SimpleNamespace(
+                    mooncake_session_id="decode",
+                    dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
+                    dst_state_data_ptrs=[],
+                    staging_base_ptr=0,
+                    dst_kv_item_lens=dst_lens,
+                    dst_kv_layer_ids=layer_ids,
+                    dst_attn_tp_size=dst_tp,
+                    requires_dcp_relayout=False,
+                    dst_aux_ptrs=[],
+                )
+                with get_context().override_server_args(enable_unified_memory=False):
+                    mismatch = manager._publish_peer_registration("decode", info)
+                if not rejected:
+                    self.assertIsNone(mismatch)
+                    continue
+                self.assertIn("PD KV layout mismatch", mismatch)
+                self.assertIn(f"prefill={src_lens[0]} decode={dst_lens[-1]}", mismatch)
+                self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
+
+    def test_mooncake_rejects_a_plain_mha_kv_page_stride_at_registration(self):
+        """A plain MHA pool (no KV layer ids) at the same attn TP is checked too.
+
+        Its entries are K for every layer then V for every layer, paired as
+        ``_send_kvcache_generic`` pairs them, so a PP stage judges only its own
+        layers and K and V are compared separately. TP-sliced MHA is not checked.
+        """
+        k_lens, v_lens = [4096] * 4, [2048] * 4
+        cases = [
+            # (prefill lens, start layer, decode lens, prefill/decode TP, rejected)
+            # FP8 prefill (--kv-cache-dtype fp8_e4m3), BF16 decode, both TP1.
+            ([4096] * 4, 0, [8192] * 4, (1, 1), "prefill=4096 decode=8192"),
+            ([4096] * 4, 0, [4096] * 4, (1, 1), None),
+            # The second of two prefill PP stages against a PP1 decode.
+            (k_lens[2:] + v_lens[2:], 2, k_lens + v_lens, (1, 1), None),
+            (
+                k_lens[2:] + v_lens[2:],
+                2,
+                k_lens + v_lens[:2] + [1024] * 2,
+                (1, 1),
+                "prefill=2048 decode=1024",
+            ),
+            # The first stage does not judge the other stage's layers.
+            (
+                k_lens[:2] + v_lens[:2],
+                0,
+                k_lens + v_lens[:2] + [1024] * 2,
+                (1, 1),
+                None,
+            ),
+            # TP-sliced MHA reslices heads, so its item length differs by design.
+            ([4096] * 4, 0, [2048] * 4, (2, 4), None),
+        ]
+        for src_lens, start, dst_lens, (src_tp, dst_tp), rejected in cases:
+            with self.subTest(src_lens=src_lens, start=start, dst_lens=dst_lens):
+                manager = object.__new__(MooncakeKVManager)
+                manager.kv_args = SimpleNamespace(
+                    kv_data_ptrs=[0x1000 + i for i in range(len(src_lens))],
+                    kv_item_lens=src_lens,
+                    kv_layer_ids=[],
+                    page_size=64,
+                    num_draft_entries=0,
+                    prefill_start_layer=start,
+                    hidden_kv_layers=len(k_lens),
+                    state_types=[],
+                    aux_data_ptrs=[],
+                )
+                manager.is_mla_backend = False
+                manager.is_hybrid_mla_backend = False
+                manager.attn_tp_size = src_tp
+                manager.pp_size = 2 if len(src_lens) != len(dst_lens) else 1
+                manager.session_lock = threading.Lock()
+                manager.failed_sessions = set()
+                manager.session_failures = defaultdict(int)
+                manager.failed_session_probes = {}
+                manager.state_layout_rejections = {}
+                manager.state_strides_validated = set()
+                manager.decode_kv_args_table = {}
+                manager.transport = MooncakeTransport(engine=Mock())
+                manager._peers = {}
+                info = SimpleNamespace(
+                    mooncake_session_id="decode",
+                    dst_kv_ptrs=[0x2000 + i for i in range(len(dst_lens))],
+                    dst_state_data_ptrs=[],
+                    staging_base_ptr=0,
+                    dst_kv_item_lens=dst_lens,
+                    dst_kv_layer_ids=[],
+                    dst_attn_tp_size=dst_tp,
+                    requires_dcp_relayout=False,
+                    dst_aux_ptrs=[],
+                )
+                with get_context().override_server_args(enable_unified_memory=False):
+                    mismatch = manager._publish_peer_registration("decode", info)
+                if rejected is None:
+                    self.assertIsNone(mismatch)
+                    continue
+                self.assertIn("PD KV layout mismatch", mismatch)
+                self.assertIn(rejected, mismatch)
+                self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
 
     def test_mooncake_unpublished_state_metadata_keeps_the_transfer_check(self):
         """An unpublished component cannot be judged; keep the transfer check."""
@@ -420,41 +712,6 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertFalse(fully_checked)
         self.assertIsNone(reason)
 
-    def test_mooncake_validated_session_skips_the_per_transfer_check(self):
-        """A cleared session pays nothing per request.
-
-        Driven with sizes that would be rejected, so the transfer going through
-        proves the check was skipped rather than merely passing.
-        """
-        manager = object.__new__(MooncakeKVManager)
-        manager.kv_args = SimpleNamespace(kv_data_ptrs=[])
-        manager.is_mla_backend = True
-        manager.pp_size = 1
-        manager.enable_custom_mem_pool = False
-        manager.max_transfer_batch_indices = 0
-        manager.state_strides_validated = {"decode"}
-        manager._transfer_data = Mock(return_value=0)
-        manager._state_stride_mismatch = Mock(
-            side_effect=AssertionError("must not re-check a validated session")
-        )
-        rc = manager._send_kvcache_generic(
-            mooncake_session_id="decode",
-            executor=None,
-            src_data_ptrs=[0x1000],
-            dst_data_ptrs=[0x2000],
-            item_lens=[32],
-            dst_item_lens=[64],
-            prefill_data_indices=np.array([2], dtype=np.int32),
-            dst_data_indices=np.array([5], dtype=np.int32),
-            state_type=StateType.SWA,
-            bootstrap_room=42,
-        )
-        self.assertEqual(rc, 0)
-        manager._state_stride_mismatch.assert_not_called()
-        manager._transfer_data.assert_called_once_with(
-            "decode", [(0x1000 + 2 * 32, 0x2000 + 5 * 32, 32)]
-        )
-
     def test_mooncake_layout_rejected_session_fails_requests_without_writing(self):
         """A rejected peer fails every request and stays off the probe-clearable
         transport blacklist."""
@@ -472,6 +729,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.failure_lock = threading.Lock()
         manager.failed_sessions = set()
         manager.session_failures = defaultdict(int)
+        manager.failed_session_probes = {}
         manager.failure_records = {}
         manager._staging_outstanding = defaultdict(int)
         manager.request_status = {42: KVPoll.Transferring}
@@ -493,7 +751,7 @@ class TestDisaggregationWire(unittest.TestCase):
         manager.transfer_infos = {42: {"decode:42": req}}
         manager.decode_kv_args_table = {}
         manager._send_multipart_locked = Mock()
-        manager._transfer_data = Mock(return_value=0)
+        manager._transfer_copies = Mock(return_value=0)
         queue = FastQueue()
         queue.put(
             TransferKVChunk(
@@ -510,348 +768,724 @@ class TestDisaggregationWire(unittest.TestCase):
 
         self.assertEqual(manager.request_status[42], KVPoll.Failed)
         self.assertEqual(manager.failure_records[42], reason)
-        manager._transfer_data.assert_not_called()
+        manager._transfer_copies.assert_not_called()
         # Not a transport fault, so the probe loop must not clear it.
         self.assertFalse(manager.failed_sessions)
         self.assertFalse(manager.session_failures)
         self.assertEqual(manager.state_layout_rejections, {"decode:42": reason})
 
-    def test_mooncake_probe_recovery_keeps_a_layout_rejection(self):
-        """A probe clears the transport blacklist but not a layout rejection."""
-        manager = object.__new__(MooncakeKVManager)
-        manager.session_lock = threading.Lock()
-        manager.failed_sessions = {"decode"}
-        manager.session_failures = defaultdict(int, {"decode": 1})
-        reason = f"{StateType.SWA} item length mismatch for positional entry 0"
-        manager.state_layout_rejections = {"decode": reason}
-        manager.engine = SimpleNamespace(send_probe=Mock(return_value=0))
-
-        manager._run_one_probe_pass()
-
-        self.assertFalse(manager.failed_sessions)
-        self.assertFalse(manager.session_failures)
-        self.assertEqual(manager.state_layout_rejections, {"decode": reason})
-
-    def test_mooncake_state_stride_matches_pp_slice(self):
-        cases = [
-            ([], [64, 128], [32, 64, 128, 256], [1, 2]),
-            (
-                [4, 128, 4, 128],
-                [32, 64, 512, 2048],
-                [16, 32, 64, 128, 256, 512, 1024, 2048],
-                [1, 2, 5, 7],
-            ),
-        ]
-        for ratios, src_lens, dst_lens, dst_entries in cases:
-            with self.subTest(ratios=ratios):
-                manager = object.__new__(MooncakeKVManager)
-                manager.kv_args = SimpleNamespace(
-                    kv_data_ptrs=[],
-                    prefill_start_layer=1,
-                    prefill_end_layer=3,
-                    mla_compression_ratios=ratios,
-                )
-                manager.is_mla_backend = True
-                manager.pp_size = 2
-                manager.state_strides_validated = set()
-                manager.enable_custom_mem_pool = False
-                manager.max_transfer_batch_indices = 0
-                manager._transfer_data = Mock(return_value=0)
-                src_ptrs = [0x1000 * (i + 1) for i in range(len(src_lens))]
-                dst_ptrs = [0x1000 * (i + 9) for i in range(len(dst_lens))]
-                manager._send_kvcache_generic(
-                    mooncake_session_id="decode",
-                    executor=None,
-                    src_data_ptrs=src_ptrs,
-                    dst_data_ptrs=dst_ptrs,
-                    item_lens=src_lens,
-                    dst_item_lens=dst_lens,
-                    prefill_data_indices=np.array([2], dtype=np.int32),
-                    dst_data_indices=np.array([5], dtype=np.int32),
-                    state_type=StateType.SWA,
-                )
-                manager._transfer_data.assert_called_once_with(
-                    "decode",
-                    [
-                        (
-                            src_ptrs[i] + 2 * length,
-                            dst_ptrs[j] + 5 * length,
-                            length,
-                        )
-                        for i, (j, length) in enumerate(zip(dst_entries, src_lens))
-                    ],
-                )
-
-    def test_sender_clear_keeps_abort_ack_until_writes_drain(self):
-        manager = object.__new__(MooncakeKVManager)
-        sender = object.__new__(MooncakeKVSender)
-        sender.kv_mgr, sender.bootstrap_room = manager, 42
-        target = AckTarget("127.0.0.1", 1234, 7)
-        for outstanding in (0, 1):
-            with self.subTest(outstanding=outstanding):
-                manager.request_status = {42: KVPoll.Failed}
-                manager.req_to_decode_prefix_len = {}
-                manager.transfer_infos = {}
-                manager._staging_outstanding = {42: outstanding}
-                manager._deferred_ack_targets = {42: {(target.ip, target.port): target}}
-                with patch.object(manager, "_send_abort_ack") as ack:
-                    sender.clear()
-                    if outstanding:
-                        ack.assert_not_called()
-                        manager._staging_outstanding[42] = 0
-                        manager._maybe_ack_drained_abort(42)
-                    ack.assert_called_once_with(42, target)
-                    manager._maybe_ack_drained_abort(42)
-                    ack.assert_called_once()
-
-    def test_mooncake_registration_staging_fields(self):
-        msg = [
-            b"room",
-            b"127.0.0.1",
-            b"1234",
-            b"session",
-            struct.pack("Q", 0x1000),
-            struct.pack("Q", 0x2000),
-            b"",
-            b"0",
-            b"1",
-            b"128",
-            b"",
-            b"",
-            b"",
-            b"",
-            struct.pack("Q", 0x3000),
-            b"4096",
-            b"4",
-            b"2",
-        ]
-
-        info = KVArgsRegisterInfo.from_zmq(msg)
-
-        self.assertEqual(info.staging_base_ptr, 0x3000)
-        self.assertEqual(info.staging_total_size, 4096)
-        self.assertEqual(info.dst_dcp_size, 4)
-        self.assertEqual(info.dst_dcp_rank, 2)
-        self.assertEqual(info.dst_kv_item_lens, [])
-        info = KVArgsRegisterInfo.from_zmq(msg + [b"", struct.pack("Q", 128)])
-        self.assertEqual(info.dst_kv_item_lens, [128])
-
-    def test_int_lists_roundtrip(self):
-        cases = [
-            ("Q", [[1, 2, 3], [4]]),
-            ("I", [[10, 20], [30, 40, 50]]),
-            ("i", [[-1, 2], [3, -4, 5]]),
-        ]
-        for fmt, sample in cases:
-            packed = pack_int_lists(sample, fmt)
-            self.assertEqual(unpack_int_lists(packed, fmt), sample, msg=fmt)
-
-    def test_pack_accepts_ndarray(self):
-        arrs = [
-            np.array([1, 2, 3], dtype=np.int32),
-            np.array([4, 5], dtype=np.int32),
-        ]
-        packed = pack_int_lists(arrs, "i")
-        self.assertEqual(unpack_int_lists(packed, "i"), [[1, 2, 3], [4, 5]])
-
-    def test_empty_outer_list(self):
-        self.assertEqual(pack_int_lists([], "Q"), b"")
-        self.assertEqual(unpack_int_lists(b"", "Q"), [])
-
-    def test_empty_inner_list(self):
-        packed = pack_int_lists([[]], "I")
-        self.assertEqual(unpack_int_lists(packed, "I"), [[]])
-
-    def test_prebuilt_skips_unused_prompt_tensor(self):
-        req = SimpleNamespace(
-            kv=ReqKvInfo(req_pool_idx=0),
-            prefix_len=2,
-            extend_len=3,
-            origin_input_ids=[0, 1, 2, 3, 4],
-            output_ids=[],
-            retracted_stain=True,
-            is_retracted=True,
-            multimodal_inputs=None,
-            get_fill_ids=Mock(side_effect=AssertionError("prompt should not be read")),
+    def test_aux_buffer_validation_allows_decode_only_speculation(self):
+        config = get_context().override_server_args(
+            disaggregation_enable_kv_checksum=False
         )
-        batch = SimpleNamespace(
-            reqs=[req],
-            device="cpu",
-            req_to_token_pool=SimpleNamespace(
-                req_to_token=torch.arange(5, dtype=torch.int64).reshape(1, 5)
-            ),
-            return_logprob=False,
-            model_config=SimpleNamespace(vocab_size=32),
+        config.install()
+        self.addCleanup(config.restore)
+        with envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(4096):
+            prefill = MetadataBuffers(1, 16, torch.float32, 0)
+            decode = MetadataBuffers(1, 128, torch.float16, 0)
+        src_ptrs, _, src_lens = prefill.get_buf_infos()
+        dst_ptrs, _, dst_lens = decode.get_buf_infos()
+        manager = object.__new__(CommonKVManager)
+        manager.customized_info_enabled = True
+        manager.exchange_aux_item_lens = True
+        manager.kv_args = SimpleNamespace(
+            aux_data_ptrs=src_ptrs, aux_item_lens=src_lens
         )
-
-        with patch(
-            "sglang.srt.disaggregation.decode_schedule_batch_mixin."
-            "SamplingBatchInfo.from_schedule_batch",
-            return_value=Mock(),
+        self.assertNotEqual(src_lens, dst_lens)
+        manager.validate_aux_buffers(dst_ptrs, dst_lens)
+        for local_lens, peer_ptrs, peer_lens in (
+            (dst_lens, src_ptrs, src_lens),
+            (src_lens, dst_ptrs, dst_lens[:4] + [128] + dst_lens[5:]),
+            (src_lens, dst_ptrs, dst_lens[:6] + [2048] + dst_lens[7:]),
+            (src_lens, dst_ptrs, dst_lens[:6] + [8192] + dst_lens[7:]),
+            (src_lens, dst_ptrs, dst_lens[:7] + [32] + dst_lens[8:]),
+            (src_lens, dst_ptrs[:-1], dst_lens[:-1]),
+            (src_lens, dst_ptrs, dst_lens[:-1]),
+            (src_lens, dst_ptrs, []),
+            (src_lens[:-1], dst_ptrs, dst_lens),
+            (src_lens, dst_ptrs, None),
         ):
-            ScheduleBatchDisaggregationDecodeMixin.prepare_for_prebuilt(batch)
-
-        self.assertIsNone(batch.input_ids)
-        self.assertEqual(batch.extend_num_tokens, 3)
-        self.assertTrue(torch.equal(batch.out_cache_loc, torch.tensor([2, 3, 4])))
-        req.get_fill_ids.assert_not_called()
-
-    def test_list_of_buffers_roundtrip(self):
-        bufs = [b"abc", b"", b"de", b"x" * 17]
-        self.assertEqual(unpack_list_of_buffers(pack_list_of_buffers(bufs)), bufs)
-
-
-class TestPollCollectives(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        failure_prob = patch.object(
-            envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=0
-        )
-        failure_prob.start()
-        self.addCleanup(failure_prob.stop)
-
-    def test_tp_cp_consensus_skips_only_singleton_groups(self):
-        """Poll states retain TP/CP consensus without singleton collectives."""
-        local = [KVPoll.Success, KVPoll.Success, KVPoll.Success]
-        tp_peers = [KVPoll.Success, KVPoll.Transferring, KVPoll.Success]
-        cp_peers = [KVPoll.Bootstrapping, KVPoll.Success, KVPoll.Failed]
-        for tp_size, cp_size in [(4, 1), (2, 2), (1, 4), (1, 1)]:
-            with self.subTest(tp_size=tp_size, cp_size=cp_size):
-                tp, cp = object(), object()
-                sizes = {tp: tp_size, cp: cp_size}
-                peers = {tp: tp_peers, cp: cp_peers}
-                pollers = [Mock(poll=Mock(return_value=state)) for state in local]
-
-                def reduce(tensor, op, group):
-                    self.assertEqual(op, dist.ReduceOp.MIN)
-                    if sizes[group] > 1:
-                        tensor.copy_(
-                            torch.minimum(
-                                tensor, torch.tensor(peers[group], dtype=tensor.dtype)
-                            )
-                        )
-
-                expected = local.copy()
-                expected_calls = []
-                for group in [tp, cp]:
-                    if sizes[group] > 1:
-                        expected = [min(a, b) for a, b in zip(expected, peers[group])]
-                        expected_calls.append(
-                            call(ANY, op=dist.ReduceOp.MIN, group=group)
-                        )
-                with (
-                    patch.object(dist, "get_world_size", side_effect=sizes.__getitem__),
-                    patch.object(dist, "all_reduce", side_effect=reduce) as all_reduce,
+            with self.subTest(local_lens=local_lens, peer_lens=peer_lens):
+                manager.kv_args.aux_item_lens = local_lens
+                with self.assertRaisesRegex(
+                    ValueError, "metadata buffer layout mismatch"
                 ):
-                    result = poll_and_all_reduce_attn_cp_tp_group(pollers, cp, tp)
+                    manager.validate_aux_buffers(peer_ptrs, peer_lens)
 
-                self.assertEqual(result, expected)
-                self.assertEqual(all_reduce.call_args_list, expected_calls)
-                for poller in pollers:
-                    poller.poll.assert_called_once_with()
+    def test_aux_buffer_validation_preserves_optional_checksum_and_legacy_peers(self):
+        for prefill_enabled, decode_enabled in (
+            (False, False),
+            (True, True),
+            (False, True),
+            (True, False),
+        ):
+            for prefill_checksum in (False, True):
+                with (
+                    self.subTest(
+                        prefill=prefill_enabled,
+                        decode=decode_enabled,
+                        prefill_checksum=prefill_checksum,
+                    ),
+                    get_context().override_server_args(
+                        disaggregation_enable_kv_checksum=prefill_checksum
+                    ),
+                ):
+                    layouts = []
+                    for enabled, checksum in (
+                        (prefill_enabled, prefill_checksum),
+                        (decode_enabled, not prefill_checksum),
+                    ):
+                        with envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(
+                            4096 if enabled else 0
+                        ):
+                            layouts.append(
+                                MetadataBuffers(
+                                    1,
+                                    16,
+                                    torch.float32,
+                                    0,
+                                    kv_checksum_enabled=checksum,
+                                ).get_buf_infos()
+                            )
+                    (src_ptrs, _, src_lens), (dst_ptrs, _, dst_lens) = layouts
+                    manager = object.__new__(CommonKVManager)
+                    manager.customized_info_enabled = prefill_enabled
+                    manager.exchange_aux_item_lens = prefill_enabled
+                    manager.kv_args = SimpleNamespace(
+                        aux_data_ptrs=src_ptrs, aux_item_lens=src_lens
+                    )
+                    peer_lens = dst_lens if decode_enabled else None
+                    if prefill_enabled == decode_enabled:
+                        manager.validate_aux_buffers(dst_ptrs, peer_lens)
+                    else:
+                        with self.assertRaisesRegex(
+                            ValueError, "metadata buffer layout mismatch"
+                        ):
+                            manager.validate_aux_buffers(dst_ptrs, peer_lens)
 
-    def test_singleton_polling_needs_no_tensor_or_collective(self):
-        """A single rank can poll transfers without allocating a reduction tensor."""
-        states = [KVPoll.Failed, KVPoll.Transferring, KVPoll.Success]
-        pollers = [Mock(poll=Mock(return_value=state)) for state in states]
+    def test_aux_buffer_validation_checks_top_logprobs_width(self):
+        default = MetadataBuffers.DEFAULT_TOP_LOGPROBS_NUM
         with (
-            patch.object(dist, "get_world_size", return_value=1),
-            patch.object(dist, "all_reduce") as all_reduce,
-            patch.object(
-                torch, "tensor", side_effect=AssertionError("No tensor needed")
+            get_context().override_server_args(disaggregation_enable_kv_checksum=False),
+            envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(0),
+        ):
+            for prefill_width, decode_width, accepted in (
+                (default, default, True),
+                (default, 2 * default, False),
+                (2 * default, 2 * default, True),
+                (2 * default, default, False),
+                (4 * default, 2 * default, False),
+            ):
+                with self.subTest(prefill=prefill_width, decode=decode_width):
+                    src_ptrs, _, src_lens = MetadataBuffers(
+                        1, 16, torch.float32, 0, prefill_width
+                    ).get_buf_infos()
+                    dst_ptrs, _, dst_lens = MetadataBuffers(
+                        1, 16, torch.float32, 0, decode_width
+                    ).get_buf_infos()
+                    manager = object.__new__(CommonKVManager)
+                    manager.customized_info_enabled = False
+                    manager.exchange_aux_item_lens = prefill_width != default
+                    manager.kv_args = SimpleNamespace(
+                        aux_data_ptrs=src_ptrs, aux_item_lens=src_lens
+                    )
+                    peer_lens = dst_lens if decode_width != default else None
+                    if accepted:
+                        manager.validate_aux_buffers(dst_ptrs, peer_lens)
+                    else:
+                        with self.assertRaisesRegex(
+                            ValueError, "metadata buffer layout mismatch"
+                        ):
+                            manager.validate_aux_buffers(dst_ptrs, peer_lens)
+
+    def test_sampling_mask_alone_requires_matching_aux_rows(self):
+        with (
+            get_context().override_server_args() as server_args,
+            get_context().parallel.override(
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                attn_dcp_rank=0,
+                attn_dp_rank=0,
+                pp_rank=0,
+            ),
+            envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(0),
+            envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_zmq_socket_on_host",
+                return_value=(0, None),
             ),
         ):
-            self.assertEqual(poll_and_all_reduce(pollers, object()), states)
-        all_reduce.assert_not_called()
-
-    def test_singleton_still_waits_for_decode_metadata(self):
-        pollers = [Mock(poll=Mock(return_value=KVPoll.Success)) for _ in range(2)]
-        requests = [
-            SimpleNamespace(
-                req=SimpleNamespace(bootstrap_host="127.0.0.1"),
-                metadata_buffer_index=index,
+            prefill = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=32)
+            decode = MetadataBuffers(1, 16, torch.float32, max_sampling_mask_tokens=64)
+            src_ptrs, _, src_lens = prefill.get_buf_infos()
+            dst_ptrs, _, dst_lens = decode.get_buf_infos()
+            args = SimpleNamespace(
+                aux_data_ptrs=src_ptrs,
+                aux_item_lens=src_lens,
+                kv_cache_dtype_str="auto",
+                kv_layout=None,
+                kv_item_lens=[],
+                state_item_lens=[],
+                system_dp_rank=0,
+                pp_rank=0,
             )
-            for index in range(2)
-        ]
-        metadata = SimpleNamespace(bootstrap_room=torch.tensor([[0], [42]]))
-        with (
-            patch.object(dist, "get_world_size", return_value=1),
-            patch.object(dist, "all_reduce") as all_reduce,
-        ):
-            result = poll_and_all_reduce(pollers, object(), requests, metadata)
-        self.assertEqual(result, [KVPoll.Transferring, KVPoll.Success])
-        all_reduce.assert_not_called()
+            manager = CommonKVManager(args, DisaggregationMode.DECODE, server_args)
+            self.addCleanup(manager._zmq_ctx.term)
+            self.assertTrue(manager.exchange_aux_item_lens)
+            manager.validate_aux_buffers(src_ptrs, src_lens)
+            with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
+                manager.validate_aux_buffers(dst_ptrs, dst_lens)
 
-    def test_singleton_still_advances_and_waits_for_staging(self):
-        request = SimpleNamespace(
-            kv_receiver=Mock(
-                require_staging=True, poll=Mock(return_value=KVPoll.Success)
-            )
+    def test_mooncake_aux_transfer_uses_destination_row_stride(self):
+        source = np.arange(192, dtype=np.uint8).reshape(3, 64)
+        manager = object.__new__(MooncakeKVManager)
+        manager.enable_custom_mem_pool = False
+        manager.kv_args = SimpleNamespace(
+            aux_data_ptrs=[source.ctypes.data], aux_item_lens=[64]
         )
-        staging = Mock(
-            is_done=Mock(return_value=False), is_failed=Mock(return_value=False)
-        )
-        with (
-            patch.object(dist, "get_world_size", return_value=1),
-            patch.object(dist, "all_reduce") as all_reduce,
-        ):
-            result = poll_and_all_reduce_with_staging([request], staging, object())
-        self.assertEqual(result, [KVPoll.Transferring])
-        staging.advance_scatter.assert_called_once_with(request)
-        all_reduce.assert_not_called()
 
-    def test_singleton_preserves_failure_injection(self):
-        poller = Mock(poll=Mock(return_value=KVPoll.Success))
-        with (
-            patch.object(envs.SGLANG_TEST_DISAGG_FAILURE_PROB, "get", return_value=1),
-            patch.object(dist, "get_world_size", return_value=1),
-            patch.object(dist, "all_reduce") as all_reduce,
-        ):
-            result = poll_and_all_reduce([poller], object())
-        self.assertEqual(result, [KVPoll.Failed])
-        all_reduce.assert_not_called()
+        def copy_aux(_session: str, blocks: list[tuple[int, int, int]]) -> int:
+            for src, dst, length in blocks:
+                ctypes.memmove(dst, src, length)
+            return 0
 
-
-class TestCPReplicatedStateTransfer(unittest.TestCase):
-    def test_only_nonzero_cp_ranks_without_layer_split_skip_state(self):
-        cases = [
-            (1, 0, False, False),
-            (8, 0, False, False),
-            (8, 1, False, True),
-            (8, 7, False, True),
-            (8, 1, True, False),
-        ]
-
-        for cp_size, cp_rank, layer_split, expected in cases:
-            with self.subTest(
-                cp_size=cp_size,
-                cp_rank=cp_rank,
-                layer_split=layer_split,
-            ):
-                manager = object.__new__(CommonKVManager)
-                manager.attn_cp_size = cp_size
-                manager.attn_cp_rank = cp_rank
-                with get_context().override_server_args(
-                    enable_dsa_cache_layer_split=layer_split,
+        req = SimpleNamespace(mooncake_session_id="peer", dst_aux_index=1)
+        for peer_lens, stride in ((None, 64), ([128], 128)):
+            with self.subTest(peer_lens=peer_lens):
+                destination = np.full((3, stride), 255, dtype=np.uint8)
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(copy_aux),
+                    aux=[source.ctypes.data],
+                    peer_aux=[destination.ctypes.data],
+                    sessions=("peer",),
+                )
+                with patch.object(
+                    envs.SGLANG_MOONCAKE_SEND_AUX_TCP, "get", return_value=False
                 ):
                     self.assertEqual(
-                        manager._should_skip_cp_replicated_state_transfer(),
-                        expected,
+                        manager.send_aux(req, 2, [destination.ctypes.data], peer_lens),
+                        0,
                     )
 
-    def test_mooncake_uses_common_cp_state_policy(self):
+                expected = np.full_like(destination, 255)
+                expected[1, :64] = source[2]
+                np.testing.assert_array_equal(destination, expected)
+
+    def test_mooncake_aux_mismatch_fails_request_and_worker_continues(self):
         manager = object.__new__(MooncakeKVManager)
-        manager.attn_cp_size = 8
-        manager.attn_cp_rank = 3
-        manager.is_hybrid_mla_backend = False
+        manager.customized_info_enabled = True
+        manager.exchange_aux_item_lens = True
+        manager.kv_args = SimpleNamespace(
+            aux_data_ptrs=[0x1000] * 8,
+            aux_item_lens=[64] * 6 + [4096, 64],
+            kv_data_ptrs=[0x2000],
+        )
+        manager.enable_trace = manager.enable_staging = False
+        manager.enable_deferred_decode_kv_release = False
+        manager.bootstrap_port = 1234
+        manager.failure_lock = manager.session_lock = threading.Lock()
+        manager.failure_records = {}
+        manager.failed_sessions = set()
+        manager.state_layout_rejections = {}
+        manager._deferred_ack_targets = {}
+        manager._staging_outstanding = defaultdict(int)
+        manager.req_to_decode_prefix_len = {}
+        manager.request_status = {room: KVPoll.WaitingForInput for room in (21, 22)}
+        manager.transfer_infos = {
+            room: {
+                str(room): TransferInfo(
+                    room=room,
+                    endpoint="127.0.0.1",
+                    dst_port=5555,
+                    mooncake_session_id=str(room),
+                    dst_kv_indices=np.array([], dtype=np.int32),
+                    dst_aux_index=0,
+                    dst_state_indices=[],
+                    required_dst_info_num=1,
+                    is_dummy=False,
+                )
+            }
+            for room in (21, 22)
+        }
+        manager.decode_kv_args_table = {
+            str(room): SimpleNamespace(
+                dst_aux_ptrs=[0x3000] * 8,
+                dst_aux_item_lens=[64] * 6 + [2048 if room == 21 else 4096, 64],
+                requires_dcp_relayout=False,
+                dst_tp_rank=0,
+                dst_attn_tp_size=1,
+            )
+            for room in (21, 22)
+        }
+        manager._prefill_unique_rank = Mock(return_value=0)
+        manager._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
+        manager.send_kv_status_message = Mock()
+        manager.send_aux = Mock(return_value=0)
+        chunks = [
+            TransferKVChunk(
+                room=room,
+                prefill_kv_indices=np.array([], dtype=np.int32),
+                index_slice=slice(0, 0),
+                is_last_chunk=True,
+                prefill_aux_index=0,
+                state_indices=None,
+            )
+            for room in (21, 22)
+        ]
 
         with get_context().override_server_args(
-            enable_dsa_cache_layer_split=False,
+            disaggregation_enable_kv_checksum=False
         ):
-            self.assertEqual(
-                manager._get_dsa_cache_transfer_skip_flags(None),
-                (False, True),
+            manager.transfer_worker(
+                SimpleNamespace(get=Mock(side_effect=[*chunks, None])), None
             )
+
+        self.assertEqual(manager.request_status[21], KVPoll.Failed)
+        self.assertIn("metadata buffer layout mismatch", manager.failure_records[21])
+        self.assertEqual(manager.request_status[22], KVPoll.Success)
+        manager.send_aux.assert_called_once()
+        self.assertEqual(manager.send_aux.call_args.args[0].room, 22)
+        self.assertEqual(
+            [
+                call.kwargs["status"]
+                for call in manager.send_kv_status_message.call_args_list
+            ],
+            [KVPoll.Failed, KVPoll.Success],
+        )
+        self.assertEqual(dict(manager._staging_outstanding), {})
+
+
+class _FakePPSendWork:
+    def __init__(self):
+        self.waited = False
+
+    def wait(self):
+        self.waited = True
+
+
+class _FakePPGroup:
+    def __init__(self, recv_data=None):
+        self.recv_data = recv_data
+        self.recv_calls = []
+        self.send_calls = []
+        self.sent_works = []
+
+    def recv_object(self, *, src, tag):
+        self.recv_calls.append((src, tag))
+        return self.recv_data
+
+    def send_object(self, data, *, dst, async_send, tag):
+        self.send_calls.append((data, dst, async_send, tag))
+        work = _FakePPSendWork()
+        self.sent_works.append(work)
+        return [work]
+
+
+class TestPPSyncPolls(CustomTestCase):
+    def test_later_ranks_relay_pp0_polls_down_the_pipeline(self):
+        """A middle rank adopts the polls received from the previous rank and
+        forwards them on the same tag; the last rank only receives."""
+        pp0_polls = [KVPoll.Success, KVPoll.Failed]
+        tag = P2PTag.DISAGG_TRANSFER_PP_SYNC
+        middle = _FakePPGroup(recv_data=pp0_polls)
+        self.assertEqual(
+            pp_sync_polls([], middle, 1, 3, PPSyncSendWindow(rounds=3), tag),
+            pp0_polls,
+        )
+        self.assertEqual(middle.recv_calls, [(0, tag)])
+        self.assertEqual(middle.send_calls, [(pp0_polls, 2, True, tag)])
+
+        last = _FakePPGroup(recv_data=pp0_polls)
+        self.assertEqual(
+            pp_sync_polls([], last, 2, 3, PPSyncSendWindow(rounds=3), tag), pp0_polls
+        )
+        self.assertEqual(last.recv_calls, [(1, tag)])
+        self.assertEqual(last.send_calls, [])
+
+
+class TestKvShardedCpTpPrefillPairing(unittest.TestCase):
+    """KV sharding on a CP-TP group sharing prefill: every decode rank pulls
+    its KV pages from all prefill ranks, its state from the rank-matched one."""
+
+    @staticmethod
+    def _resolve(prefill_tp, decode_tp, dst_rank):
+        decode = object.__new__(CommonKVManager)
+        decode.attn_tp_size = decode_tp
+        decode.kv_args = SimpleNamespace(engine_rank=dst_rank)
+        decode.is_mla_backend = decode.is_hybrid_mla_backend = False
+        decode.attn_cp_size, decode.attn_cp_rank = 1, 0
+        decode.pp_size, decode.pp_rank = 1, 0
+        # register_to_bootstrap advertises CP rank r as TP rank r of a CP-1
+        # prefill.
+        info = SimpleNamespace(
+            attn_tp_size=prefill_tp,
+            attn_cp_size=1,
+            pp_size=1,
+            enable_kv_cache_sharding=True,
+        )
+        decode._resolve_rank_mapping(info)
+        return info
+
+    def test_decode_pulls_kv_from_every_prefill_rank(self):
+        # TP8 / DP2 decode: both attention-DP groups pull from all CP4 owners.
+        for dst_rank in range(8):
+            with self.subTest(dst_rank=dst_rank):
+                info = self._resolve(prefill_tp=4, decode_tp=4, dst_rank=dst_rank)
+                self.assertIsNone(info.target_tp_rank)
+                self.assertEqual(info.target_tp_ranks, [0, 1, 2, 3])
+                self.assertEqual(info.target_cp_ranks, [0])
+                self.assertEqual(info.required_dst_info_num, 4)
+                self.assertEqual(info.required_prefill_response_num, 4)
+
+    def test_unequal_tp_sizes_are_rejected(self):
+        # The GDN head shard pairs prefill rank r with decode rank r.
+        with self.assertRaisesRegex(AssertionError, "equal prefill/decode attn TP"):
+            self._resolve(prefill_tp=4, decode_tp=2, dst_rank=0)
+
+    @staticmethod
+    def _prefill(rank, n):
+        """CP-TP prefill rank ``rank`` of ``n``: attention TP 1, and the CP,
+        KV-shard and GDN widths all ``n``."""
+        prefill = object.__new__(MooncakeKVManager)
+        prefill.attn_tp_size, prefill.attn_tp_rank = 1, 0
+        prefill.attn_cp_size, prefill.attn_cp_rank = n, rank
+        prefill.kv_shard_size, prefill.kv_shard_rank = n, rank
+        prefill.state_tp_size = n
+        prefill.kv_shard_state_peer_only = True
+        prefill.customized_info_enabled = False
+        prefill.exchange_aux_item_lens = False
+        prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+        prefill.kv_args = SimpleNamespace(engine_rank=rank)
+        return prefill
+
+    def test_each_decode_rank_has_exactly_one_request_peer(self):
+        with get_context().override_server_args(enable_cp_tp_group_sharing=True):
+            for n in (4, 8):
+                prefills = [self._prefill(rank, n) for rank in range(n)]
+                for dst_rank in range(2 * n):
+                    with self.subTest(n=n, dst_rank=dst_rank):
+                        # The GDN head shard index matches on both sides.
+                        self.assertEqual(
+                            [
+                                p.attn_cp_rank
+                                for p in prefills
+                                if p._is_request_peer(dst_rank)
+                            ],
+                            [dst_rank % n],
+                        )
+                        # The CP-replicated skip is off, so no rank drops the
+                        # state for another reason.
+                        info = SimpleNamespace(dst_tp_rank=dst_rank, dst_attn_tp_size=n)
+                        for prefill in prefills:
+                            self.assertEqual(
+                                prefill._get_dsa_cache_transfer_skip_flags(info),
+                                (False, False),
+                            )
+
+    def test_prefill_rejects_a_decode_of_another_width(self):
+        prefill = self._prefill(rank=1, n=4)
+        prefill.kv_args.state_types = []
+        for dst_attn_tp_size in (2, 4, 8):
+            with self.subTest(dst_attn_tp_size=dst_attn_tp_size):
+                registration = SimpleNamespace(
+                    dst_attn_tp_size=dst_attn_tp_size,
+                    mooncake_session_id="decode",
+                )
+                with get_context().override_server_args(enable_unified_memory=False):
+                    fully_checked, mismatch = prefill._validate_peer_state_layout(
+                        registration
+                    )
+                if dst_attn_tp_size == 4:
+                    self.assertIsNone(mismatch)
+                else:
+                    self.assertFalse(fully_checked)
+                    self.assertIn(f"prefill=4 decode={dst_attn_tp_size}", mismatch)
+
+    @staticmethod
+    def _run_room(
+        prefill,
+        dst_ranks,
+        required_dst_info_num,
+        *,
+        dst_attn_tp_size=None,
+        cp_tp_group_sharing=True,
+    ):
+        """One last chunk with state through ``transfer_worker`` to the given
+        decode attention-TP ranks; returns the engine write mock, which
+        sees the aux writes (the state send is mocked)."""
+        if dst_attn_tp_size is None:
+            dst_attn_tp_size = prefill.state_tp_size
+        prefill.kv_args.kv_data_ptrs = []
+        prefill.kv_args.aux_data_ptrs = [0x5000]
+        prefill.kv_args.aux_item_lens = [8]
+        prefill.pp_size, prefill.pp_rank = 1, 0
+        prefill.enable_deferred_decode_kv_release = False
+        prefill.enable_trace = prefill.enable_staging = False
+        prefill.enable_custom_mem_pool = False
+        prefill.max_transfer_batch_indices = 0
+        prefill.bootstrap_port = 1234
+        prefill.session_lock = threading.Lock()
+        prefill.failure_lock = threading.Lock()
+        prefill.failed_sessions = set()
+        prefill.session_failures = defaultdict(int)
+        prefill.failed_session_probes = {}
+        prefill.state_layout_rejections = {}
+        prefill.state_strides_validated = set()
+        prefill.failure_records = {}
+        prefill._deferred_ack_targets = {}
+        prefill._staging_outstanding = defaultdict(int)
+        prefill.request_status = {42: KVPoll.Transferring}
+        prefill.req_to_decode_prefix_len = {42: 0}
+        prefill.transfer_infos = {42: {}}
+        prefill.decode_kv_args_table = {}
+        for dst_rank in dst_ranks:
+            session = f"decode:{dst_rank}"
+            prefill.transfer_infos[42][session] = TransferInfo(
+                room=42,
+                endpoint="127.0.0.1",
+                dst_port=1000 + dst_rank,
+                mooncake_session_id=session,
+                dst_kv_indices=np.array([], dtype=np.int32),
+                dst_aux_index=5,
+                dst_state_indices=[[5]],
+                required_dst_info_num=required_dst_info_num,
+                is_dummy=False,
+            )
+            prefill.decode_kv_args_table[session] = SimpleNamespace(
+                requires_dcp_relayout=False,
+                dst_tp_rank=dst_rank,
+                dst_attn_tp_size=dst_attn_tp_size,
+                dst_aux_ptrs=[0x6000],
+                dst_aux_item_lens=None,
+            )
+            # What the bootstrap thread does with each TransferInfo.
+            prefill._reject_decode_without_fan_in(session, required_dst_info_num)
+        queue = FastQueue()
+        queue.put(
+            TransferKVChunk(
+                room=42,
+                prefill_kv_indices=np.array([], dtype=np.int32),
+                index_slice=slice(0, 0),
+                is_last_chunk=True,
+                prefill_aux_index=2,
+                state_indices=[[2]],
+            )
+        )
+        queue.put(None)
+        prefill._send_multipart_locked = Mock()
+        writes = Mock(return_value=0)
+        attach_mooncake_transport(
+            prefill,
+            engine_writes(writes),
+            aux=prefill.kv_args.aux_data_ptrs,
+            peer_aux=[0x6000],
+            sessions=list(prefill.transfer_infos[42]),
+        )
+        prefill.maybe_send_extra = Mock(return_value=0)
+        with (
+            get_context().override_server_args(
+                enable_cp_tp_group_sharing=cp_tp_group_sharing,
+                enable_unified_memory=False,
+            ),
+            patch.object(envs.SGLANG_MOONCAKE_SEND_AUX_TCP, "get", return_value=False),
+        ):
+            prefill.transfer_worker(queue, executor=None)
+        return writes
+
+    def test_mooncake_sends_state_and_aux_to_the_peer_only(self):
+        for dp_rank in range(2):
+            with self.subTest(dp_rank=dp_rank):
+                prefill = self._prefill(rank=1, n=4)
+                transfer_data = self._run_room(
+                    prefill,
+                    dst_ranks=range(dp_rank * 4, (dp_rank + 1) * 4),
+                    required_dst_info_num=4,
+                )
+                self.assertEqual(prefill.request_status[42], KVPoll.Success)
+                # Every rank in this DP group hears Success; only its attention-TP
+                # rank 1 gets the state and aux.
+                self.assertEqual(prefill._send_multipart_locked.call_count, 4)
+                prefill.maybe_send_extra.assert_called_once()
+                peer_session = f"decode:{dp_rank * 4 + 1}"
+                self.assertEqual(
+                    prefill.maybe_send_extra.call_args.args[0].mooncake_session_id,
+                    peer_session,
+                )
+                self.assertEqual(
+                    transfer_data.call_args_list,
+                    [call(peer_session, [(0x5000 + 2 * 8, 0x6000 + 5 * 8, 8)])],
+                )
+
+    def test_mooncake_fails_a_room_whose_decode_does_not_pull_from_every_rank(self):
+        # A decode without the CP-TP fan-in pulls only from its matched rank.
+        prefill = self._prefill(rank=1, n=4)
+        transfer_data = self._run_room(prefill, dst_ranks=[1], required_dst_info_num=1)
+        self.assertEqual(prefill.request_status[42], KVPoll.Failed)
+        self.assertIn("1 of 4 decode ranks", prefill.failure_records[42])
+        prefill.maybe_send_extra.assert_not_called()
+        transfer_data.assert_not_called()
+
+
+class TestAuxRowSingleWriter(unittest.TestCase):
+    """A decode rank can pull one request from several prefill ranks. Exactly
+    one of them writes the request's aux row into the decode slot."""
+
+    @staticmethod
+    def _real_senders(
+        *, prefill_tp, prefill_cp, decode_tp, dst_rank, mla, sharded, all_cp
+    ):
+        """The registered prefill ``(tp_rank, cp_rank)``s that send real data
+        to decode global TP rank ``dst_rank``."""
+        decode = object.__new__(CommonKVManager)
+        decode.attn_tp_size = decode_tp
+        decode.kv_args = SimpleNamespace(engine_rank=dst_rank)
+        decode.is_mla_backend = mla
+        decode.is_hybrid_mla_backend = False
+        decode.attn_cp_size, decode.attn_cp_rank = 1, 0
+        decode.pp_size, decode.pp_rank = 1, 0
+        decode.enable_all_cp_ranks_for_transfer = all_cp
+        info = SimpleNamespace(
+            attn_tp_size=prefill_tp,
+            attn_cp_size=prefill_cp,
+            pp_size=1,
+            enable_kv_cache_sharding=sharded,
+            enable_dsa_cache_layer_split=False,
+        )
+        decode._resolve_rank_mapping(info)
+        # CommonKVReceiver._setup_bootstrap_infos: an MLA decode marks every
+        # TP rank but target_tp_rank as a dummy, which sends no data.
+        return [
+            (tp_rank, cp_rank)
+            for cp_rank in info.target_cp_ranks
+            for tp_rank in info.target_tp_ranks
+            if not mla or info.target_tp_rank in (None, tp_rank)
+        ]
+
+    @staticmethod
+    def _prefill(tp_rank, cp_rank, *, tp_size, cp_size, group_sharing):
+        """The prefill rank that registers as ``(tp_rank, cp_rank)``."""
+        prefill = object.__new__(CommonKVManager)
+        if group_sharing:
+            # register_to_bootstrap advertises CP rank r as TP rank r of a
+            # CP-1 prefill.
+            prefill.attn_tp_size, prefill.attn_tp_rank = 1, 0
+            prefill.attn_cp_size, prefill.attn_cp_rank = tp_size, tp_rank
+        else:
+            prefill.attn_tp_size, prefill.attn_tp_rank = tp_size, tp_rank
+            prefill.attn_cp_size, prefill.attn_cp_rank = cp_size, cp_rank
+        prefill.aux_writer_tp = prefill._resolve_aux_writer_tp()
+        return prefill
+
+    def test_one_of_the_ranks_a_decode_rank_pulls_from_writes_its_aux_row(self):
+        # (registered prefill TP, CP), decode attention TP, topology flags, and
+        # the writer for decode global TP ranks 0, 1, ... (two attention-DP
+        # groups). Decode attention-TP rank 0 always reads prefill rank (0, 0).
+        cases = [
+            # Equal TP: one sender per decode rank.
+            ((4, 1), 4, {}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            # Wider decode: one sender, shared by several decode ranks.
+            ((2, 1), 4, {}, [(0, 0), (0, 0), (1, 0), (1, 0)] * 2),
+            # Narrower non-MLA decode: P // D senders each, the first writes.
+            ((2, 1), 1, {}, [(0, 0)] * 2),
+            ((4, 1), 2, {}, [(0, 0), (2, 0)] * 2),
+            ((4, 1), 1, {}, [(0, 0)] * 2),
+            # Narrower MLA decode: the others are dummies.
+            ((4, 1), 2, {"mla": True}, [(0, 0), (2, 0)] * 2),
+            # CP prefill: CP rank 0 alone, or every CP rank.
+            ((1, 4), 1, {}, [(0, 0)] * 2),
+            ((1, 4), 1, {"all_cp": True}, [(0, 0)] * 2),
+            ((2, 2), 1, {"all_cp": True}, [(0, 0)] * 2),
+            ((2, 2), 2, {"all_cp": True}, [(0, 0), (1, 0)] * 2),
+            # KV sharding: every TP rank sends pages, the matched one the row.
+            ((4, 1), 4, {"sharded": True}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            (
+                (4, 1),
+                4,
+                {"sharded": True, "mla": True},
+                [(0, 0), (1, 0), (2, 0), (3, 0)] * 2,
+            ),
+            # KV sharding over a CP group: every CP rank sends pages.
+            ((2, 2), 2, {"sharded": True}, [(0, 0), (1, 0)] * 2),
+            # CP-TP group sharing: the CP ranks register as TP ranks.
+            ((4, 1), 4, {"group_sharing": True}, [(0, 0), (1, 0), (2, 0), (3, 0)] * 2),
+            ((4, 1), 2, {"group_sharing": True}, [(0, 0), (2, 0)] * 2),
+            (
+                (4, 1),
+                4,
+                {"group_sharing": True, "sharded": True},
+                [(0, 0), (1, 0), (2, 0), (3, 0)] * 2,
+            ),
+        ]
+        for (prefill_tp, prefill_cp), decode_tp, flags, expected in cases:
+            mla = flags.get("mla", False)
+            sharded = flags.get("sharded", False)
+            group_sharing = flags.get("group_sharing", False)
+            self.assertEqual(len(expected), 2 * decode_tp)
+            for dst_rank, writer in enumerate(expected):
+                with self.subTest(
+                    prefill=(prefill_tp, prefill_cp),
+                    decode_tp=decode_tp,
+                    dst_rank=dst_rank,
+                    **flags,
+                ):
+                    senders = self._real_senders(
+                        prefill_tp=prefill_tp,
+                        prefill_cp=prefill_cp,
+                        decode_tp=decode_tp,
+                        dst_rank=dst_rank,
+                        mla=mla,
+                        sharded=sharded,
+                        all_cp=flags.get("all_cp", False),
+                    )
+                    with get_context().override_server_args(
+                        enable_cp_tp_group_sharing=group_sharing
+                    ):
+                        writers = [
+                            rank
+                            for rank in senders
+                            if self._prefill(
+                                *rank,
+                                tp_size=prefill_tp,
+                                cp_size=prefill_cp,
+                                group_sharing=group_sharing,
+                            )._is_aux_writer(
+                                dst_tp_rank=dst_rank, dst_attn_tp_size=decode_tp
+                            )
+                        ]
+                    self.assertEqual(writers, [writer])
+
+    def test_mooncake_tp2_prefill_writes_a_tp1_decode_aux_row_from_rank_0(self):
+        """A non-MLA TP-1 decode pulls KV heads from both ranks of a TP-2
+        prefill. Both finish the room; only rank 0 writes the aux row."""
+        aux_write = call("decode:0", [(0x5000 + 2 * 8, 0x6000 + 5 * 8, 8)])
+        for rank, expected_writes in ((0, [aux_write]), (1, [])):
+            with self.subTest(rank=rank):
+                prefill = object.__new__(MooncakeKVManager)
+                prefill.attn_tp_size, prefill.attn_tp_rank = 2, rank
+                prefill.attn_cp_size, prefill.attn_cp_rank = 1, 0
+                prefill.kv_shard_size, prefill.kv_shard_rank = 1, 0
+                prefill.state_tp_size = 2
+                prefill.customized_info_enabled = False
+                prefill.exchange_aux_item_lens = False
+                prefill.is_mla_backend = prefill.is_hybrid_mla_backend = False
+                prefill.kv_args = SimpleNamespace(engine_rank=rank)
+                with get_context().override_server_args(
+                    enable_cp_tp_group_sharing=False
+                ):
+                    prefill.aux_writer_tp = prefill._resolve_aux_writer_tp()
+                transfer_data = TestKvShardedCpTpPrefillPairing._run_room(
+                    prefill,
+                    dst_ranks=[0],
+                    required_dst_info_num=1,
+                    dst_attn_tp_size=1,
+                    cp_tp_group_sharing=False,
+                )
+                self.assertEqual(prefill.request_status[42], KVPoll.Success)
+                prefill._send_multipart_locked.assert_called_once()
+                # Each rank still sends its own share of the state.
+                prefill.maybe_send_extra.assert_called_once()
+                self.assertEqual(transfer_data.call_args_list, expected_writes)
 
 
 class TestQwen4StateWire(unittest.TestCase):
@@ -866,10 +1500,11 @@ class TestQwen4StateWire(unittest.TestCase):
         pool.get_state_layer_ids = lambda: [2]
         pool.page_size = 4
         pool.qsa_compress_ratio = 2
+        pool.qsa_ring_size = 4
         pool.qsa_compressed_page_size = 2
         pool.full_attention_layer_id_mapping = {layer_id: 0}
-        pool.qsa_key_state_buffer_pool = [torch.zeros((6, 1, 8), dtype=torch.bfloat16)]
-        pool.qsa_rope_position_buffer = torch.zeros((6, 3), dtype=torch.int64)
+        pool.qsa_key_state_buffer_pool = [torch.zeros((12, 1, 8), dtype=torch.bfloat16)]
+        pool.qsa_rope_position_buffer = torch.zeros((12, 3), dtype=torch.int64)
         pool.qsa_compressed_k_buffer_pool = [
             torch.zeros((6, 1, 8), dtype=torch.bfloat16)
         ]
@@ -883,81 +1518,231 @@ class TestQwen4StateWire(unittest.TestCase):
             np.array([7], dtype=np.int32),
         )
 
-    def test_qsa_registers_request_ring_and_page_state_separately(self):
-        pool = self._qsa_pool(24)
+    def test_mori_qsa_ring_transfer_preserves_request_rows(self):
+        """Peers size the pending ring from their own speculative width (4 rows
+        without drafts, 8 with 4 draft tokens at ratio 4). MORI uses the source
+        item length as the destination stride, so a mismatch must fail before
+        any write."""
+        from sglang.test.mori_stub import mori_stub
 
-        kv_args = SimpleNamespace()
-        setup_state_kv_args(kv_args, pool)
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
 
+        for src_rows, dst_rows in ((4, 4), (8, 8), (12, 12), (4, 8), (8, 4)):
+            with self.subTest(src_rows=src_rows, dst_rows=dst_rows):
+                src_lens = [src_rows * 2, src_rows * 24]
+                dst_lens = [dst_rows * 2, dst_rows * 24]
+                sources = [bytearray((i % 251 for i in range(6 * n))) for n in src_lens]
+                destinations = [bytearray([255] * (6 * n)) for n in dst_lens]
+                expected = [bytearray(x) for x in destinations]
+                manager = object.__new__(MoriKVManager)
+                manager.pp_size = manager.state_tp_size = 1
+                manager._peers = {"decode": SimpleNamespace(remote=None)}
+
+                def write(*, remote, src, dst, plan):
+                    for begin, end, count in plan.tolist():
+                        memoryview(destinations[dst])[end : end + count] = sources[src][
+                            begin : begin + count
+                        ]
+                    return []
+
+                manager._submit_batch_transfer_plan = write
+                kwargs = dict(
+                    peer_info=SimpleNamespace(decode_tp_size=1, engine_key="decode"),
+                    src_state_indices=np.array([2], dtype=np.int32),
+                    dst_state_indices=np.array([3], dtype=np.int32),
+                    src_keys=[0, 1],
+                    dst_keys=[0, 1],
+                    src_state_item_lens=src_lens,
+                    dst_state_item_lens=dst_lens,
+                    state_type=StateType.QSA_PENDING,
+                    src_layer_ids=[24, QSA_ROPE_STATE_LAYER_ID],
+                    dst_layer_ids=[24, QSA_ROPE_STATE_LAYER_ID],
+                )
+                if src_rows != dst_rows:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "QSA_PENDING layout differs"
+                    ):
+                        manager._send_swa_dsa_state(**kwargs)
+                else:
+                    manager._send_swa_dsa_state(**kwargs)
+                    for i, n in enumerate(src_lens):
+                        expected[i][3 * n : 4 * n] = sources[i][2 * n : 3 * n]
+                self.assertEqual(destinations, expected)
+
+    def test_elided_dsa_layers_are_not_registered(self):
+        """A 0-row index-K buffer must not reach Mooncake's registration.
+
+        The engine rejects it outright ("Transfer Engine does not support zero
+        length memory region"). Skipping happens in MooncakeTransport, not in
+        kv_args, so the per-layer list keeps its dense shape and peers still
+        pair positionally.
+        """
+        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        mgr.kv_args = SimpleNamespace(
+            kv_data_ptrs=[],
+            kv_data_lens=[],
+            aux_data_ptrs=[],
+            aux_data_lens=[],
+            # 6 layers, 3 producers.
+            state_data_ptrs=[[100, 101, 102, 103, 104, 105]],
+            state_data_lens=[[4096, 0, 0, 4096, 0, 4096]],
+            gpu_id=0,
+        )
+        engine = Mock()
+        mgr.transport = MooncakeTransport(engine=engine)
+        mgr._local_keys = BufferKeys.for_buffers([], [], mgr.kv_args.state_data_ptrs)
+        mgr.register_buffer_to_engine()
+        engine.batch_register.assert_called_once_with([100, 103, 105], [4096] * 3)
+
+    def test_dsa_tail_send_skips_layers_that_were_not_registered(self):
+        """A zero-row index-K layer is skipped at registration, so the DSA tail
+        send must not name it either; live layers still move their tail slots."""
+        src_ptrs, dst_ptrs = [0x1000, 0x2000, 0x3000], [0x5000, 0x6000, 0x7000]
+        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
+        mgr.kv_args = SimpleNamespace(
+            kv_data_ptrs=[],
+            kv_data_lens=[],
+            aux_data_ptrs=[],
+            aux_data_lens=[],
+            state_data_ptrs=[src_ptrs],
+            state_data_lens=[[512, 0, 512]],
+            gpu_id=0,
+            prefill_start_layer=0,
+            prefill_end_layer=None,
+        )
+        writes = Mock(return_value=0)
+        mgr.transport = MooncakeTransport(engine=engine_writes(writes))
+        mgr._local_keys = BufferKeys.for_buffers([], [], [src_ptrs])
+        mgr.register_buffer_to_engine()
+        peer_keys = BufferKeys.for_buffers([], [], [dst_ptrs])
+        mgr._peers = {
+            "decode": PeerBuffers(
+                remote=mgr.transport.import_registration(
+                    session_id="decode",
+                    bases=dict(peer_keys.pair([], [], [dst_ptrs])),
+                ),
+                keys=peer_keys,
+            )
+        }
+
+        # Ring of 4 slots, 16 bytes each; one live slot from row 1 to row 2.
+        rc = mgr._send_slot_state(
+            SimpleNamespace(mooncake_session_id="decode"),
+            src_item_lens=[64, 0, 64],
+            dst_item_lens=[64, 0, 64],
+            src_indices=[1, 0, 1, 0, 0, 4],
+            dst_indices=[2, 0, 1, 0, 0, 4],
+            label="dsa_tail",
+            src_keys=mgr._local_keys.state[0],
+            dst_keys=peer_keys.state[0],
+        )
+
+        self.assertEqual(rc, 0)
+        writes.assert_called_once_with(
+            "decode", [(0x1000 + 64, 0x5000 + 128, 16), (0x3000 + 64, 0x7000 + 128, 16)]
+        )
+
+    def test_stride_check_accepts_one_sided_elided_dsa_entry(self):
+        """A prefill that elides a shared-topk layer's index-K must still pair
+        with a dense decode (and the reverse): the registration-time stride
+        check used to reject the decode with "prefill=0 decode=64", failing
+        every request to it. A real stride disagreement is still rejected."""
+        for layer_ids in ([], [3, 4]):
+            for src_lens, dst_lens, expect_ok in (
+                ([0, 132], [64, 132], True),
+                ([64, 132], [0, 132], True),
+                ([132, 132], [64, 132], False),
+            ):
+                with self.subTest(
+                    layer_ids=layer_ids, src_lens=src_lens, dst_lens=dst_lens
+                ):
+                    manager = object.__new__(MooncakeKVManager)
+                    manager.is_mla_backend = True
+                    manager.is_hybrid_mla_backend = False
+                    manager.pp_size = 1
+                    manager.kv_args = SimpleNamespace(
+                        mla_compression_ratios=None, prefill_start_layer=0
+                    )
+                    reason = manager._state_stride_mismatch(
+                        num_src_entries=2,
+                        num_dst_entries=2,
+                        item_lens=src_lens,
+                        dst_item_lens=dst_lens,
+                        state_type=StateType.DSA,
+                        src_layer_ids=layer_ids,
+                        dst_layer_ids=layer_ids,
+                    )
+                    if expect_ok:
+                        self.assertIsNone(reason)
+                    else:
+                        self.assertIn("item length mismatch", reason)
+
+    def test_send_drops_entry_elided_by_either_peer(self):
+        """An entry elided on either side must not be sent. A dense prefill
+        against an elided decode used to keep the entry (the filter only looked
+        at the prefill length), writing index-K into a decode buffer that has no
+        memory and was never registered."""
+        for layer_ids in ([], [3, 4, 5]):
+            for src_lens, dst_lens in (
+                ([132, 132, 132], [0, 132, 132]),
+                ([0, 132, 132], [132, 132, 132]),
+            ):
+                with self.subTest(
+                    layer_ids=layer_ids, src_lens=src_lens, dst_lens=dst_lens
+                ):
+                    manager = object.__new__(MooncakeKVManager)
+                    manager.is_mla_backend = True
+                    manager.is_hybrid_mla_backend = False
+                    manager.pp_size = 1
+                    manager.kv_args = SimpleNamespace(
+                        mla_compression_ratios=None, prefill_start_layer=0
+                    )
+                    manager.state_strides_validated = set()
+                    manager.enable_custom_mem_pool = False
+                    manager.max_transfer_batch_indices = 0
+                    writes = Mock(return_value=0)
+                    attach_mooncake_transport(
+                        manager,
+                        engine_writes(writes),
+                        kv=[0x1000, 0x1100, 0x1200],
+                        peer_kv=[0x2000, 0x2100, 0x2200],
+                        sessions=("decode",),
+                    )
+
+                    ret = manager._send_kvcache_generic(
+                        "decode",
+                        src_lens,
+                        np.array([0], dtype=np.int32),
+                        np.array([0], dtype=np.int32),
+                        executor=None,
+                        state_type=StateType.DSA,
+                        src_layer_ids=layer_ids,
+                        dst_layer_ids=layer_ids,
+                        dst_item_lens=dst_lens,
+                        src_keys=manager._local_keys.kv,
+                        dst_keys=manager._peers["decode"].keys.kv,
+                    )
+
+                    self.assertEqual(ret, 0)
+                    writes.assert_called_once_with(
+                        "decode", [(0x1100, 0x2100, 132), (0x1200, 0x2200, 132)]
+                    )
+
+    def test_dense_shape_keeps_positional_pairing_intact(self):
+        """Both peers still publish one entry per layer, so pairing is unchanged.
+
+        This is what keeps the wire compatible with a peer that elides nothing:
+        counts match, and build_transfer_entry_pairs stays on its positional
+        path with no layer ids on either side.
+        """
         self.assertEqual(
-            kv_args.state_types,
-            [StateType.MAMBA, StateType.QSA_PENDING, StateType.QSA_COMPRESSED],
+            build_transfer_entry_pairs([], [], 6, 6),
+            [(i, i) for i in range(6)],
         )
-        # Pending entries are whole two-row request rings; compressed-K remains
-        # a two-row compressed page corresponding to one four-token KV page.
-        self.assertEqual(kv_args.state_item_lens[1:], [[32, 48], [32]])
-        self.assertEqual(
-            kv_args.state_layer_ids[1:],
-            [[24, QSA_ROPE_STATE_LAYER_ID], [24]],
-        )
-
-    def test_qsa_draft_state_uses_reserved_layer_id_band(self):
-        target_pool = self._qsa_pool(24)
-        draft_pool = self._qsa_pool(0)
-
-        kv_args = SimpleNamespace()
-        setup_state_kv_args(
-            kv_args,
-            target_pool,
-            draft_token_to_kv_pool=draft_pool,
-            total_kv_layers=48,
-        )
-
-        self.assertEqual(
-            kv_args.state_types,
-            [StateType.MAMBA, StateType.QSA_PENDING, StateType.QSA_COMPRESSED],
-        )
-        self.assertEqual(
-            kv_args.state_layer_ids[1:],
-            [
-                [24, QSA_ROPE_STATE_LAYER_ID, 48, 49],
-                [24, 48],
-            ],
-        )
-        self.assertEqual(
-            [len(entries) for entries in kv_args.state_data_ptrs[1:]],
-            [4, 2],
-        )
-
-    def test_qsa_stage_without_qsa_layers_does_not_register_rope_ring(self):
-        pool = object.__new__(QSATokenToKVPool)
-        pool.full_kv_pool = object()
-        pool.get_state_buf_infos = lambda: ([10], [100], [20])
-        pool.get_state_dim_per_tensor = lambda: [4]
-        pool.get_state_conv_shard_groups = lambda: [None]
-        pool.get_state_slice_outer_counts = lambda: [1]
-        pool.get_state_layer_ids = lambda: [2]
-        pool.page_size = 4
-        pool.qsa_compress_ratio = 2
-        pool.qsa_compressed_page_size = 2
-        pool.full_attention_layer_id_mapping = {}
-        pool.qsa_key_state_buffer_pool = []
-        pool.qsa_rope_position_buffer = torch.zeros((6, 3), dtype=torch.int64)
-        pool.qsa_compressed_k_buffer_pool = []
-
-        kv_args = SimpleNamespace()
-        setup_state_kv_args(kv_args, pool)
-
-        # Keep the component slots aligned across PP stages, but expose no QSA
-        # buffers or layer ids from a stage that cannot produce their contents.
-        self.assertEqual(
-            kv_args.state_types,
-            [StateType.MAMBA, StateType.QSA_PENDING, StateType.QSA_COMPRESSED],
-        )
-        self.assertEqual(kv_args.state_data_ptrs[1:], [[], []])
-        self.assertEqual(kv_args.state_data_lens[1:], [[], []])
-        self.assertEqual(kv_args.state_item_lens[1:], [[], []])
-        self.assertEqual(kv_args.state_layer_ids[1:], [[], []])
 
     def test_compact_qsa_entries_map_by_global_layer_id(self):
         self.assertEqual(
@@ -987,6 +1772,12 @@ class TestQwen4StateWire(unittest.TestCase):
         )
         manager.sent = []
         manager._send_kvcache_generic = lambda **kw: manager.sent.append(kw) or 0
+        attach_mooncake_transport(
+            manager,
+            engine_writes(Mock(return_value=0)),
+            state=[[1000]],
+            peer_state=[[2000]],
+        )
         return manager
 
     def test_qsa_compressed_layout_mismatch_rejected_before_transfer(self):
@@ -1017,6 +1808,52 @@ class TestQwen4StateWire(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(manager.sent), 1)
         self.assertEqual(manager.sent[0]["item_lens"], [16])
+
+    def test_draft_ring_and_corrector_window_sent_once_under_mixed_tp(self):
+        state_types = [
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
+        req = SimpleNamespace(
+            room=42,
+            mooncake_session_id="session",
+            dst_state_indices=[[8, 9], [4], [5, 6], [3]],
+        )
+        decode_info = SimpleNamespace(
+            dst_attn_tp_size=1,
+            dst_state_data_ptrs=[[1500], [1600], [2000], [3000]],
+            dst_state_item_lens=[[512], [4], [576], [4]],
+            dst_state_dim_per_tensor=[[], [], [], []],
+            dst_state_layer_ids=[[], [], [], []],
+        )
+        for engine_rank, expected in ((0, state_types), (1, [])):
+            manager = self._qsa_compressed_manager(src_item_len=576)
+            manager.kv_args = SimpleNamespace(
+                engine_rank=engine_rank,
+                state_types=state_types,
+                state_data_ptrs=[[900], [950], [1000], [1100]],
+                state_item_lens=[[512], [4], [576], [4]],
+                state_dim_per_tensor=[[], [], [], []],
+                state_layer_ids=[[], [], [], []],
+            )
+            attach_mooncake_transport(
+                manager,
+                engine_writes(Mock(return_value=0)),
+                state=manager.kv_args.state_data_ptrs,
+                peer_state=decode_info.dst_state_data_ptrs,
+            )
+            rc = MooncakeKVManager.maybe_send_extra(
+                manager,
+                req,
+                [[10, 11], [2], [1, 2], [7]],
+                None,
+                target_rank_registration_info=decode_info,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual([kw["state_type"] for kw in manager.sent], expected)
+            self.assertTrue(all(kw["force_flat"] for kw in manager.sent))
 
     def test_replicated_state_tp_policy(self):
         for src_tp, dst_tp, rank, expected in (
@@ -1061,6 +1898,275 @@ class TestQwen4StateWire(unittest.TestCase):
             )
 
 
+class _MemcpyNixlAgent:
+    """NIXL agent stand-in whose WRITE copies bytes within one host array."""
+
+    def __init__(self, memory: np.ndarray):
+        self.memory = memory
+
+    def register_memory(self, addrs, mem_type):
+        return addrs
+
+    def add_remote_agent(self, metadata):
+        return metadata.decode("ascii")
+
+    def get_xfer_descs(self, reqs, mem_type):
+        return reqs
+
+    def initialize_xfer(self, op, src_descs, dst_descs, peer_name, notif=b""):
+        return src_descs, dst_descs
+
+    def transfer(self, handle):
+        for (src, length, _), (dst, dst_length, _) in zip(*handle):
+            assert length == dst_length
+            src, dst, length = int(src), int(dst), int(length)
+            self.memory[dst : dst + length] = self.memory[src : src + length]
+        return "DONE"
+
+
+class TestHeteroTpSwaStateTransfer(CustomTestCase):
+    PAGE_SIZE = 2
+    HEAD_BYTES = 4
+    NUM_ENTRIES = 4  # K then V of two SWA layers
+    NUM_PAGES = 6
+    # The window occupies unrelated physical pages on the two sides.
+    SRC_PAGES = [4, 1, 5]
+    DST_PAGES = [2, 5, 0]
+    # (prefill attn TP, decode attn TP, total KV heads); the last three
+    # replicate KV heads across the attention TP ranks of one side.
+    TOPOLOGIES = [(2, 4, 8), (4, 2, 8), (1, 4, 2), (8, 2, 4), (2, 8, 4)]
+
+    @staticmethod
+    def _rank_heads(rank, tp_size, total_heads):
+        # Model-side KV sharding: ranks beyond the head count replicate a head.
+        if total_heads >= tp_size:
+            per_rank = total_heads // tp_size
+            return list(range(rank * per_rank, (rank + 1) * per_rank))
+        return [rank // (tp_size // total_heads)]
+
+    @staticmethod
+    def _source_ranks(prefill_tp, decode_tp, dst_rank):
+        decode = object.__new__(CommonKVManager)
+        decode.attn_tp_size = decode_tp
+        decode.kv_args = SimpleNamespace(engine_rank=dst_rank)
+        decode.is_mla_backend = decode.is_hybrid_mla_backend = False
+        decode.attn_cp_size, decode.attn_cp_rank = 1, 0
+        decode.pp_size, decode.pp_rank = 1, 0
+        info = SimpleNamespace(
+            attn_tp_size=prefill_tp,
+            attn_cp_size=1,
+            pp_size=1,
+            enable_kv_cache_sharding=False,
+        )
+        decode._resolve_rank_mapping(info)
+        return info.target_tp_ranks
+
+    def _send_mooncake(self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len):
+        def copy_blocks(session_id, blocks):
+            for src, dst, length in blocks:
+                memory[dst : dst + length] = memory[src : src + length]
+            return 0
+
+        prefill.is_hybrid_mla_backend = False
+        prefill.enable_deferred_decode_kv_release = False
+        attach_mooncake_transport(
+            prefill,
+            engine_writes(copy_blocks),
+            state=prefill.kv_args.state_data_ptrs,
+            peer_state=[dst_ptrs],
+            sessions=("decode",),
+        )
+        req = SimpleNamespace(
+            mooncake_session_id="decode", dst_state_indices=[self.DST_PAGES]
+        )
+        dst_info = SimpleNamespace(
+            dst_state_data_ptrs=[dst_ptrs],
+            dst_state_item_lens=[[item_len] * len(dst_ptrs)],
+            dst_state_dim_per_tensor=[[]],
+            dst_state_layer_ids=[[]],
+            dst_attn_tp_size=decode_tp,
+            dst_tp_rank=dst_rank,
+        )
+        with concurrent.futures.ThreadPoolExecutor(1) as executor:
+            rc = prefill.maybe_send_extra(
+                req, [np.array(self.SRC_PAGES, dtype=np.int32)], executor, dst_info
+            )
+        self.assertEqual(rc, 0)
+
+    def _send_nixl(self, memory, prefill, dst_rank, decode_tp, dst_ptrs, item_len):
+        attach_nixl_transport(
+            prefill,
+            _MemcpyNixlAgent(memory),
+            state=prefill.kv_args.state_data_ptrs,
+            peers=("decode",),
+            peer_state=[dst_ptrs],
+        )
+        prefill.enable_kv_packing = False
+        prefill._prepared_state_plans = {}
+        prefill._state_layout_rejections = {}
+        handles = list(
+            prefill.maybe_send_extra(
+                "decode",
+                [np.array(self.SRC_PAGES, dtype=np.int32)],
+                [dst_ptrs],
+                [self.DST_PAGES],
+                decode_tp,
+                decode_tp_rank=dst_rank,
+                dst_state_item_lens=[[item_len] * len(dst_ptrs)],
+            )
+        )
+        self.assertEqual(len(handles), 1)
+
+    def _prefill_manager(
+        self, *, backend, src_rank, prefill_tp, total_heads, src_ptrs, item_len
+    ):
+        prefill = object.__new__(backend)
+        prefill.attn_tp_size = prefill_tp
+        prefill.is_mla_backend = False
+        prefill.pp_size = 1
+        prefill.kv_args = SimpleNamespace(
+            engine_rank=src_rank,
+            gpu_id=0,
+            page_size=self.PAGE_SIZE,
+            total_kv_head_num=total_heads,
+            prefill_start_layer=0,
+            state_types=[StateType.SWA],
+            state_data_ptrs=[src_ptrs],
+            state_item_lens=[[item_len] * len(src_ptrs)],
+            state_dim_per_tensor=[[]],
+            state_layer_ids=[[]],
+            swa_kv_cache_layout="nhd",
+        )
+        return prefill
+
+    def _pool_shape(self, tp_size, total_heads):
+        # [rank, entry, page, token, local head, byte]
+        heads = len(self._rank_heads(rank=0, tp_size=tp_size, total_heads=total_heads))
+        return (
+            tp_size,
+            self.NUM_ENTRIES,
+            self.NUM_PAGES,
+            self.PAGE_SIZE,
+            heads,
+            self.HEAD_BYTES,
+        )
+
+    def _check_transfer(self, backend, send, prefill_tp, decode_tp, total_heads):
+        rng = np.random.default_rng(0)
+        window_shape = (self.NUM_ENTRIES, len(self.SRC_PAGES), self.PAGE_SIZE)
+        window = rng.integers(
+            0, 256, window_shape + (total_heads, self.HEAD_BYTES), dtype=np.uint8
+        )
+        src_shape = self._pool_shape(tp_size=prefill_tp, total_heads=total_heads)
+        dst_shape = self._pool_shape(tp_size=decode_tp, total_heads=total_heads)
+        src_bytes = int(np.prod(src_shape))
+        # Prefill pages outside the window hold bytes a wrong page stride copies.
+        memory = np.concatenate(
+            [
+                rng.integers(0, 256, src_bytes, dtype=np.uint8),
+                np.zeros(int(np.prod(dst_shape)), dtype=np.uint8),
+            ]
+        )
+        src_pools = memory[:src_bytes].reshape(src_shape)
+        dst_pools = memory[src_bytes:].reshape(dst_shape)
+        expected = np.zeros_like(dst_pools)
+        for rank in range(prefill_tp):
+            heads = self._rank_heads(
+                rank=rank, tp_size=prefill_tp, total_heads=total_heads
+            )
+            src_pools[rank][:, self.SRC_PAGES] = window[..., heads, :]
+        for rank in range(decode_tp):
+            heads = self._rank_heads(
+                rank=rank, tp_size=decode_tp, total_heads=total_heads
+            )
+            expected[rank][:, self.DST_PAGES] = window[..., heads, :]
+
+        src_item_len = int(np.prod(src_shape[3:]))
+        dst_item_len = int(np.prod(dst_shape[3:]))
+        for dst_rank in range(decode_tp):
+            dst_ptrs = [
+                src_bytes
+                + (dst_rank * self.NUM_ENTRIES + e) * self.NUM_PAGES * dst_item_len
+                for e in range(self.NUM_ENTRIES)
+            ]
+            for src_rank in self._source_ranks(
+                prefill_tp=prefill_tp, decode_tp=decode_tp, dst_rank=dst_rank
+            ):
+                src_ptrs = [
+                    (src_rank * self.NUM_ENTRIES + e) * self.NUM_PAGES * src_item_len
+                    for e in range(self.NUM_ENTRIES)
+                ]
+                prefill = self._prefill_manager(
+                    backend=backend,
+                    src_rank=src_rank,
+                    prefill_tp=prefill_tp,
+                    total_heads=total_heads,
+                    src_ptrs=src_ptrs,
+                    item_len=src_item_len,
+                )
+                send(
+                    memory=memory,
+                    prefill=prefill,
+                    dst_rank=dst_rank,
+                    decode_tp=decode_tp,
+                    dst_ptrs=dst_ptrs,
+                    item_len=dst_item_len,
+                )
+
+        np.testing.assert_array_equal(dst_pools, expected)
+
+    def test_decode_ranks_receive_their_heads_of_the_window(self):
+        for backend, send in (
+            (MooncakeKVManager, self._send_mooncake),
+            (NixlKVManager, self._send_nixl),
+        ):
+            for prefill_tp, decode_tp, total_heads in self.TOPOLOGIES:
+                with self.subTest(
+                    backend=backend.__name__,
+                    prefill_tp=prefill_tp,
+                    decode_tp=decode_tp,
+                    total_heads=total_heads,
+                ):
+                    self._check_transfer(
+                        backend=backend,
+                        send=send,
+                        prefill_tp=prefill_tp,
+                        decode_tp=decode_tp,
+                        total_heads=total_heads,
+                    )
+
+    def test_unsliceable_layouts_are_rejected(self):
+        prefill = object.__new__(CommonKVManager)
+        prefill.attn_tp_size = 2
+        prefill.kv_args = SimpleNamespace(
+            engine_rank=0, page_size=2, total_kv_head_num=8, prefill_start_layer=0
+        )
+        for pp_size, layout, src_item_lens, dst_item_lens, message in (
+            # SWA state has no layer ids, so a later PP stage would land on the
+            # decode peer's first SWA layers.
+            (2, "nhd", [16, 16], [8, 8], "pipeline parallelism"),
+            (1, "nhd", [64], [32], "per-layer K/V"),
+            # One SWA head per rank on both sides, against 8 total KV heads.
+            (1, "nhd", [8, 8], [8, 8], "do not split"),
+            # Item lengths that are valid NHD, so only the layout can reject.
+            (1, "vectorized_5d", [16, 16], [8, 8], "NHD KV cache layout"),
+        ):
+            prefill.pp_size = pp_size
+            prefill.kv_args.swa_kv_cache_layout = layout
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    prefill._get_mha_head_slice_blocks(
+                        src_ptrs=[0x1000 * i for i in range(len(src_item_lens))],
+                        src_item_lens=src_item_lens,
+                        dst_ptrs=[0x9000 * i for i in range(len(dst_item_lens))],
+                        dst_item_lens=dst_item_lens,
+                        src_page_indices=np.array([1]),
+                        dst_page_indices=np.array([2]),
+                        dst_attn_tp_size=4,
+                        dst_tp_rank=0,
+                    )
+
+
 class TestMooncakeTransferInfoIsDummy(unittest.TestCase):
     """Truth table for mooncake's payload-inferred is_dummy, with frames built
     as KVSender sends them: kv and aux are empty iff dummy, state indices are
@@ -1081,43 +2187,13 @@ class TestMooncakeTransferInfoIsDummy(unittest.TestCase):
             b"",
         ]
 
-    def test_real_transfer_is_not_dummy(self):
-        kv = np.array([3, 5], dtype=np.int32)
-        info = TransferInfo.from_zmq(
-            self._frames(kv.tobytes(), b"4", pack_int_lists([[1]], "i"), b"0")
-        )
-
-        self.assertFalse(info.is_dummy)
-        np.testing.assert_array_equal(info.dst_kv_indices, kv)
-        self.assertEqual(info.dst_aux_index, 4)
-        self.assertEqual(info.dst_state_indices, [[1]])
-
-    def test_full_prefix_hit_with_empty_kv_is_not_dummy(self):
-        # Empty kv indices serialize to an empty frame, so only the non-empty
-        # aux frame distinguishes a full-prefix-hit transfer from a dummy one.
-        info = TransferInfo.from_zmq(
-            self._frames(np.array([], dtype=np.int32).tobytes(), b"4", b"", b"128")
-        )
-
-        self.assertFalse(info.is_dummy)
-        self.assertEqual(info.dst_aux_index, 4)
-        self.assertEqual(info.decode_prefix_len, 128)
-
     def test_dummy_parses_dummy_and_clears_payload_fields(self):
-        info = TransferInfo.from_zmq(self._frames(b"", b"", b"", b"0"))
+        info = mooncake_legacy.parse_transfer(self._frames(b"", b"", b"", b"0"))
 
         self.assertTrue(info.is_dummy)
         self.assertEqual(info.dst_kv_indices.size, 0)
         self.assertIsNone(info.dst_aux_index)
         self.assertEqual(info.dst_state_indices, [])
-
-    def test_dummy_with_prefix_hit_still_parses_dummy(self):
-        # decode_prefix_len is sent unconditionally and the inference ignores
-        # it, so a dummy rank with a decode-side prefix hit stays dummy.
-        info = TransferInfo.from_zmq(self._frames(b"", b"", b"", b"128"))
-
-        self.assertTrue(info.is_dummy)
-        self.assertEqual(info.decode_prefix_len, 128)
 
 
 class TestGroupConcurrentContiguous(unittest.TestCase):
@@ -1125,38 +2201,40 @@ class TestGroupConcurrentContiguous(unittest.TestCase):
     def _arr(values):
         return np.array(values, dtype=np.int32)
 
-    def test_single_contiguous_group(self):
-        src = self._arr([10, 11, 12])
-        dst = self._arr([5, 6, 7])
-        self.assertEqual(
-            group_concurrent_contiguous(src, dst),
-            ([[10, 11, 12]], [[5, 6, 7]]),
-        )
-
-    def test_splits_on_discontiguous_indices(self):
-        src = self._arr([10, 11, 20])
-        dst = self._arr([5, 6, 7])
-        self.assertEqual(
-            group_concurrent_contiguous(src, dst),
-            ([[10, 11], [20]], [[5, 6], [7]]),
-        )
-
-    def test_empty_src_nonempty_dst(self):
-        self.assertEqual(
-            group_concurrent_contiguous(self._arr([]), self._arr([1, 2])), ([], [])
-        )
-
-    def test_nonempty_src_empty_dst(self):
-        # Regression: a non-empty source paired with an empty destination must not
-        # raise a NumPy broadcast error (observed transferring DSA sparse-attention
-        # state on a disaggregated GLM deployment when decode registered zero dst indices).
-        self.assertEqual(
-            group_concurrent_contiguous(self._arr([1, 2]), self._arr([])), ([], [])
-        )
-
     def test_mismatched_nonempty_lengths_raise(self):
         with self.assertRaises(ValueError):
             group_concurrent_contiguous(self._arr([1, 2, 3]), self._arr([1, 2]))
+        with self.assertRaises(ValueError):
+            contiguous_runs(self._arr([1, 2, 3]), self._arr([1, 2]))
+
+    def test_array_runs_are_the_list_groups(self):
+        rng = np.random.default_rng(0)
+        cases = [
+            ([], []),
+            ([], [1, 2]),
+            ([3, 4], []),
+            ([4], [9]),
+            ([4, 5, 6], [9, 10, 11]),
+            ([4, 5, 6], [9, 3, 4]),
+            ([7, 3, 4, 5], [1, 2, 3, 4]),
+        ]
+        for _ in range(200):
+            n = int(rng.integers(1, 64))
+            src = np.sort(rng.choice(512, n, replace=False))
+            dst = np.arange(n) + int(rng.integers(0, 64))
+            if rng.random() < 0.5:
+                dst = rng.permutation(512)[:n]
+            cases.append((src.tolist(), dst.tolist()))
+        for src, dst in cases:
+            src_starts, dst_starts, lengths = contiguous_runs(
+                self._arr(src), self._arr(dst)
+            )
+            src_groups, dst_groups = group_concurrent_contiguous(
+                self._arr(src), self._arr(dst)
+            )
+            self.assertEqual(src_starts.tolist(), [g[0] for g in src_groups])
+            self.assertEqual(dst_starts.tolist(), [g[0] for g in dst_groups])
+            self.assertEqual(lengths.tolist(), [len(g) for g in src_groups])
 
 
 class TestStagingWatermark(unittest.TestCase):
@@ -1178,6 +2256,7 @@ class TestStagingWatermark(unittest.TestCase):
             bootstrap_infos=[bootstrap_info],
         )
         receiver._connect_to_bootstrap_server.return_value = (sock, threading.Lock())
+        receiver.encode_to_prefill.side_effect = legacy.encode
         handler = object.__new__(DecodeStagingHandler)
         handler.staging_allocator = Mock()
         handler.staging_allocator.get_watermark.return_value = (3, 0)
@@ -1190,81 +2269,688 @@ class TestStagingWatermark(unittest.TestCase):
         )
 
 
-class TestMooncakePPStaging(unittest.TestCase):
-    def test_staging_response_targets_requesting_pp_rank(self):
-        sock = Mock()
+class TestStagingScatterLifecycle(CustomTestCase):
+    @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
+    def test_late_staging_req_after_scatter_does_not_reallocate(self, _make_event):
+        """A STAGING_REQ that arrives after its chunk scattered must not allocate."""
+        room = 7
         receiver = SimpleNamespace(
-            chunk_staging_infos=[],
-            _connect_to_bootstrap_server=Mock(return_value=(sock, threading.Lock())),
+            chunk_staging_infos=[(5, 4096, 0, 8192, 3)],
+            _connect_to_bootstrap_server=Mock(),
         )
-        allocator = SimpleNamespace(
-            assign=Mock(return_value=(3, 128, 0)), total_size=1 << 20
-        )
-        kv_args = SimpleNamespace(
-            page_size=64,
-            kv_item_lens=[4096, 4096],
-            total_kv_head_num=4,
-            engine_rank=0,
-        )
-        target = {"pp_rank": 3}
+        handler = object.__new__(DecodeStagingHandler)
+        handler.staging_allocator = SimpleNamespace(_scatter_stream=Mock())
+        handler.device = torch.device("cpu")
+        handler.tp_rank = 0
+        handler._room_to_decode_req = {room: SimpleNamespace(_chunk_events=[])}
+        handler._room_to_receiver = {room: receiver}
+        handler._staging_lifecycle = threading.Condition()
+        handler._room_tokens = {room: object()}
+        handler._inflight_submits = {}
+        handler._claimed_chunks = set()
+        handler._defer_scatter = False
+        handler._pending_scatters = deque()
+        handler._scatter_region = Mock(return_value=True)
+        self.assertTrue(handler.submit_chunk_scatter(room, 0, 0, 3))
 
+        allocator = SimpleNamespace(assign=Mock(return_value=(6, 0, 1)))
+        kv_args = SimpleNamespace(
+            page_size=64, kv_item_lens=[4096, 4096], total_kv_head_num=4, engine_rank=0
+        )
         handle_staging_req(
-            [b"STAGING_REQ", b"7", b"0", b"1", b"peer", b"3"],
+            StagingReq(room=room, chunk_idx=0, num_pages=3, session_id="peer"),
             allocator,
             kv_args,
-            attn_tp_size=16,
-            prefill_attn_tp_size=1,
-            kv_buffer_tensors=None,
-            room_receivers={7: receiver},
-            room_bootstrap={7: [{"pp_rank": 2}, target]},
+            attn_tp_size=2,
+            prefill_attn_tp_size=4,
+            room_receivers={room: receiver},
+            room_bootstrap={room: [{"pp_rank": 0}]},
         )
 
-        receiver._connect_to_bootstrap_server.assert_called_once_with(target)
-        sock.send_multipart.assert_called_once()
+        allocator.assign.assert_not_called()
+        self.assertFalse(any(info[0] >= 0 for info in receiver.chunk_staging_infos))
 
-    @patch(
-        "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
-    )
-    def test_pp_stage_writes_its_global_layer_slots(self, gather):
+    @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
+    def test_unregister_waits_for_submit_to_publish_its_event(self, make_event):
+        """Room teardown must not release a slot before its scatter is enqueued."""
+        room = 7
+        alloc_id = 5
+        receiver = SimpleNamespace(chunk_staging_infos=[(alloc_id, 4096, 0, 8192, 3)])
+        decode_req = SimpleNamespace(_chunk_events=[])
+        context = SimpleNamespace(
+            room_receivers={room: receiver}, room_bootstrap={room: object()}
+        )
+        handler = object.__new__(DecodeStagingHandler)
+        handler.kv_manager = SimpleNamespace(_staging_ctx=context)
+        handler.staging_allocator = SimpleNamespace(_scatter_stream=Mock())
+        handler.device = torch.device("cpu")
+        handler.tp_rank = 0
+        handler._room_to_decode_req = {room: decode_req}
+        handler._room_to_receiver = {room: receiver}
+        handler._writer_counts = {room: {}}
+        handler._staging_lifecycle = threading.Condition()
+        token = object()
+        handler._room_tokens = {room: token}
+        handler._inflight_submits = {}
+        handler._claimed_chunks = set()
+        handler._closing_rooms = set()
+        handler._defer_scatter = False
+        handler._pending_scatters = deque()
+        handler._free_and_send_watermark = Mock()
+
+        scatter_started = threading.Event()
+        finish_scatter = threading.Event()
+        unregister_waiting = threading.Event()
+        original_wait = handler._staging_lifecycle.wait
+
+        def observed_wait():
+            unregister_waiting.set()
+            return original_wait()
+
+        def scatter_region(*_args):
+            scatter_started.set()
+            finish_scatter.wait()
+            return True
+
+        handler._staging_lifecycle.wait = observed_wait
+        handler._scatter_region = scatter_region
+        event = make_event.return_value
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            submit = pool.submit(handler.submit_chunk_scatter, room, 0, 11, 3)
+            try:
+                self.assertTrue(scatter_started.wait(timeout=1))
+                unregister = pool.submit(handler.unregister_decode_req, room)
+                self.assertTrue(unregister_waiting.wait(timeout=1))
+                self.assertFalse(unregister.done())
+                handler._free_and_send_watermark.assert_not_called()
+            finally:
+                finish_scatter.set()
+
+            self.assertTrue(submit.result(timeout=1))
+            unregister.result(timeout=1)
+
+        event.record.assert_called_once_with(handler.staging_allocator._scatter_stream)
+        handler._free_and_send_watermark.assert_called_once_with(alloc_id, decode_req)
+        self.assertNotIn(room, context.room_receivers)
+        self.assertNotIn(room, context.room_bootstrap)
+
+    def make_deferred_handler(self, defer=True):
+        room = 7
+        receiver = SimpleNamespace(chunk_staging_infos=[(5, 4096, 0, 8192, 3)])
+        request = SimpleNamespace(_chunk_events=[], _staging_all_success=False)
+        handler = object.__new__(DecodeStagingHandler)
+        handler.device = torch.device("cpu")
+        handler.tp_rank = 0
+        handler.staging_allocator = SimpleNamespace(_scatter_stream=Mock())
+        handler.kv_manager = SimpleNamespace(
+            _staging_ctx=SimpleNamespace(
+                room_receivers={room: receiver}, room_bootstrap={room: object()}
+            )
+        )
+        handler._staging_lifecycle = threading.Condition()
+        handler._room_to_decode_req = {room: request}
+        handler._room_to_receiver = {room: receiver}
+        handler._room_tokens = {room: object()}
+        handler._writer_counts = {}
+        handler._inflight_submits = {}
+        handler._claimed_chunks = set()
+        handler._closing_rooms = set()
+        handler._defer_scatter = defer
+        handler._pending_scatters = deque()
+        handler._scatter_region = Mock(return_value=True)
+        handler._free_and_send_watermark = Mock()
+        handler.num_writers_for = Mock(return_value=2)
+        return handler, request, receiver
+
+    @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
+    def test_deferred_fanin_uses_forward_stream_and_waits_before_free(self, make_event):
+        handler, request, receiver = self.make_deferred_handler()
+        self.assertFalse(handler.handle_chunk_arrived(7, 0, 0, 3, "writer-0"))
+        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, "writer-1"))
+        handler._scatter_region.assert_not_called()
+        stream = Mock()
+        handler.flush_pending_scatters(stream)
+        handler._scatter_region.assert_called_once_with(
+            4096, 0, 3, request, receiver, stream
+        )
+        event = make_event.return_value
+        event.record.assert_called_once_with(stream)
+        self.assertEqual(
+            receiver.chunk_staging_infos[0][1], StagingAllocator.CHUNK_SCATTERED
+        )
+        event.query.return_value = False
+        handler.advance_scatter(request)
+        handler._free_and_send_watermark.assert_not_called()
+        order = Mock()
+        order.attach_mock(event.synchronize, "wait")
+        order.attach_mock(handler._free_and_send_watermark, "free")
+        handler.release_room(7, request, receiver)
+        self.assertEqual(order.mock_calls, [call.wait(), call.free(5, request)])
+
+    @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
+    def test_disabled_scatter_submits_on_background_stream(self, make_event):
+        handler, _, _ = self.make_deferred_handler(defer=False)
+        handler.num_writers_for.return_value = 1
+        self.assertTrue(handler.handle_chunk_arrived(7, 0, 0, 3, "writer"))
+        handler._scatter_region.assert_called_once()
+        make_event.return_value.record.assert_called_once_with(
+            handler.staging_allocator._scatter_stream
+        )
+        self.assertFalse(handler._pending_scatters)
+
+
+class TestMooncakeHiSparseSpecIndices(CustomTestCase):
+    def test_draft_buffers_use_logical_device_indices(self):
+        """A local target layer count must not turn remote target KV into draft KV."""
+        for pp_size, stage_start in ((1, 0), (2, 0), (2, 2)):
+            with self.subTest(pp_size=pp_size, stage_start=stage_start):
+                manager = object.__new__(MooncakeKVManager)
+                manager.kv_args = SimpleNamespace(
+                    mla_compression_ratios=None,
+                    prefill_start_layer=stage_start,
+                    prefill_end_layer=stage_start + 2,
+                    kv_data_ptrs=[1000, 2000, 3000],
+                    kv_item_lens=[100, 100, 100],
+                    kv_layer_ids=[],
+                    num_draft_entries=1,
+                )
+                manager.is_mla_backend = True
+                manager.is_hybrid_mla_backend = False
+                manager.enable_custom_mem_pool = False
+                manager.max_transfer_batch_indices = 0
+                manager.pp_size = pp_size
+                writes = Mock(return_value=0)
+                dst_ptrs = (
+                    [10000, 20000, 50000]
+                    if pp_size == 1
+                    else [10000, 20000, 30000, 40000, 50000]
+                )
+                attach_mooncake_transport(
+                    manager,
+                    engine_writes(writes),
+                    kv=[1000, 2000, 3000],
+                    peer_kv=dst_ptrs,
+                )
+                with patch(
+                    "sglang.srt.disaggregation.mooncake.conn.get_memory",
+                    return_value=SimpleNamespace(enable_unified_memory=False),
+                ):
+                    status = manager.send_kvcache(
+                        mooncake_session_id="session",
+                        prefill_kv_indices=np.array([1, 2], dtype=np.int32),
+                        dst_kv_ptrs=dst_ptrs,
+                        dst_kv_indices=np.array([7, 8], dtype=np.int32),
+                        dst_device_kv_indices=np.array([21, 22], dtype=np.int32),
+                        executor=None,
+                    )
+
+                self.assertEqual(status, 0)
+                blocks = writes.call_args.args[1]
+                self.assertEqual(
+                    blocks,
+                    [
+                        (1100, dst_ptrs[stage_start] + 700, 200),
+                        (2100, dst_ptrs[stage_start + 1] + 700, 200),
+                        (3100, dst_ptrs[-1] + 2100, 200),
+                    ],
+                )
+
+    def test_non_last_pp_stage_takes_boundary_from_destination(self):
+        """A PP stage with no draft runner must use the receiver's boundary.
+
+        Only the last prefill PP stage owns a draft runner, so a non-last
+        stage registers num_draft_entries=0 while the destination's
+        registration still appends draft buffers.
+        """
         manager = object.__new__(MooncakeKVManager)
-        tensor = SimpleNamespace(shape=(1, 1, 8), element_size=lambda: 2)
-        manager.kv_buffer_tensors = {
-            "k_buffers": [tensor],
-            "v_buffers": [tensor],
-            "page_size": 2,
-        }
-        manager.attn_tp_size = 1
-        manager.pp_size = 16
         manager.kv_args = SimpleNamespace(
-            engine_rank=0,
-            gpu_id=0,
-            total_kv_head_num=4,
-            kv_head_num=4,
-            kv_layer_ids=[7, 7],
+            mla_compression_ratios=None,
+            prefill_start_layer=0,
+            prefill_end_layer=2,
+            kv_data_ptrs=[1000, 2000],
+            kv_item_lens=[100, 100],
+            kv_layer_ids=[],
+            num_draft_entries=0,
         )
-        manager._transfer_data = Mock(return_value=0)
-        staging = SimpleNamespace(fits=lambda size: True, get_ptr=lambda: 0x9000)
-
-        ret = manager.send_kvcache_staged(
-            "peer",
-            np.array([1, 2], dtype=np.int32),
-            dst_staging_ptr=0x100000,
-            dst_staging_size=1 << 20,
-            dst_tp_rank=0,
-            dst_attn_tp_size=16,
-            dst_kv_item_len=128,
-            dst_layer_ids=[3, 7, 11, 3, 7, 11],
-            staging_buffer=staging,
+        manager.is_mla_backend = True
+        manager.is_hybrid_mla_backend = False
+        manager.enable_custom_mem_pool = False
+        manager.max_transfer_batch_indices = 0
+        manager.pp_size = 2
+        writes = Mock(return_value=0)
+        # Decode registered 4 target entries plus 1 draft entry.
+        dst_ptrs = [10000, 20000, 30000, 40000, 50000]
+        attach_mooncake_transport(
+            manager, engine_writes(writes), kv=[1000, 2000], peer_kv=dst_ptrs
         )
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            status = manager.send_kvcache(
+                mooncake_session_id="session",
+                prefill_kv_indices=np.array([1, 2], dtype=np.int32),
+                dst_kv_ptrs=dst_ptrs,
+                dst_kv_indices=np.array([7, 8], dtype=np.int32),
+                dst_device_kv_indices=np.array([21, 22], dtype=np.int32),
+                executor=None,
+                dst_num_draft_entries=1,
+            )
 
-        self.assertEqual(ret, 0)
-        gather.assert_called_once()
-        manager._transfer_data.assert_called_once_with(
-            "peer",
+        self.assertEqual(status, 0)
+        blocks = writes.call_args.args[1]
+        self.assertEqual(
+            blocks,
             [
-                (0x9000, 0x100000 + 64, 64),
-                (0x9000 + 64, 0x100000 + 4 * 64, 64),
+                (1100, 10000 + 700, 200),
+                (2100, 20000 + 700, 200),
             ],
+        )
+
+    def test_non_last_pp_stage_without_peer_count_still_rejected(self):
+        """A pre-field peer leaves the boundary unknown; keep the loud error."""
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            mla_compression_ratios=None,
+            prefill_start_layer=0,
+            prefill_end_layer=2,
+            kv_data_ptrs=[1000, 2000],
+            kv_item_lens=[100, 100],
+            kv_layer_ids=[],
+            num_draft_entries=0,
+        )
+        manager.is_mla_backend = True
+        manager.is_hybrid_mla_backend = False
+        manager.enable_custom_mem_pool = False
+        manager.max_transfer_batch_indices = 0
+        manager.pp_size = 2
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.get_memory",
+            return_value=SimpleNamespace(enable_unified_memory=False),
+        ):
+            with self.assertRaisesRegex(ValueError, "device-only"):
+                manager.send_kvcache(
+                    mooncake_session_id="session",
+                    prefill_kv_indices=np.array([1, 2], dtype=np.int32),
+                    dst_kv_ptrs=[10000, 20000, 30000, 40000, 50000],
+                    dst_kv_indices=np.array([7, 8], dtype=np.int32),
+                    dst_device_kv_indices=np.array([21, 22], dtype=np.int32),
+                    executor=None,
+                )
+
+
+class TestMooncakeRegistrationDraftCount(CustomTestCase):
+    """The decode's registration carries its draft-entry count so a PP>1
+    prefill stage without a draft runner can locate the device-only suffix."""
+
+    def _manager(self, num_draft_entries):
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            kv_data_ptrs=[0x1000, 0x2000],
+            aux_data_ptrs=[0x3000],
+            aux_item_lens=[],
+            state_data_ptrs=[[0x4000]],
+            state_item_lens=[[8]],
+            state_dim_per_tensor=[[1]],
+            state_layer_ids=[[0]],
+            kv_layer_ids=[0, 1],
+            engine_rank=0,
+            kv_item_lens=[64, 64],
+            num_draft_entries=num_draft_entries,
+            draft_rows_dcp_collapsed=False,
+        )
+        manager.attn_tp_size = 1
+        manager.dcp_size = 1
+        manager.dcp_rank = 0
+        manager.enable_staging = False
+        manager.exchange_aux_item_lens = False
+        manager.customized_info_enabled = False
+        manager.decode_enable_radix_cache = False
+        manager.local_ip = "127.0.0.1"
+        manager.rank_port = 1234
+        manager.get_session_id = lambda: "session"
+        return manager
+
+    def test_registration_carries_draft_entry_count(self):
+        msg = self._manager(2).build_receiver_registration_message()
+
+        info = mooncake_legacy.parse_register(msg)
+
+        self.assertEqual(info.num_draft_entries, 2)
+        self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+
+
+class TestMooncakeWireHv1Tv1(CustomTestCase):
+    """Mooncake's (hv1, tv1) frames parse to what its frozen legacy frames do."""
+
+    HV1_TV1 = WireVersion(header_ver=1, transport_ver=1)
+
+    def _manager(self, staging: bool = False):
+        manager = object.__new__(MooncakeKVManager)
+        manager.kv_args = SimpleNamespace(
+            kv_data_ptrs=[0x1000, 0x2000],
+            aux_data_ptrs=[0x3000],
+            aux_item_lens=[64],
+            state_data_ptrs=[[0x4000, 0x5000]],
+            state_item_lens=[[8, 16]],
+            state_dim_per_tensor=[[1, 2]],
+            state_layer_ids=[[0, 1]],
+            kv_layer_ids=[0, 1],
+            engine_rank=1,
+            kv_item_lens=[64, 64],
+            num_draft_entries=0,
+            draft_rows_dcp_collapsed=False,
+        )
+        manager.attn_tp_size = 2
+        manager.dcp_size = 1
+        manager.dcp_rank = 0
+        manager.enable_staging = staging
+        manager._staging_ctx = SimpleNamespace(
+            allocator=SimpleNamespace(
+                get_base_ptr=lambda: 0x9000, get_total_size=lambda: 4096
+            )
+        )
+        manager.kv_buffer_tensors = {"slot_layer_ids": [0, 1]}
+        manager.exchange_aux_item_lens = True
+        manager.decode_enable_radix_cache = True
+        manager.local_ip = "10.0.0.2"
+        manager.rank_port = 7000
+        manager.get_session_id = lambda: "10.0.0.2:16000"
+        manager._peer_sessions = {}
+        manager.wire_codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=MooncakeKVManager.supported_versions,
+            bodies=MooncakeKVManager.wire_bodies,
+        )
+        return manager
+
+    def test_registration_is_the_same_in_both_versions(self):
+        for staging in (False, True):
+            with self.subTest(staging=staging):
+                manager = self._manager(staging=staging)
+                infos = []
+                for version in (LEGACY_WIRE, self.HV1_TV1):
+                    frames = manager.build_registration_frames(version=version)
+                    info = manager._parse_prefill_inbound(frames)
+                    self.assertIsInstance(info, KVArgsRegisterInfo)
+                    self.assertEqual(
+                        manager.peer_wire_version("10.0.0.2", 7000), version
+                    )
+                    infos.append(info)
+                self.assertEqual(infos[0], infos[1])
+                info = infos[1]
+                self.assertEqual(info.mooncake_session_id, "10.0.0.2:16000")
+                self.assertEqual(info.dst_kv_ptrs, [0x1000, 0x2000])
+                self.assertEqual(info.dst_aux_ptrs, [0x3000])
+                self.assertEqual(info.dst_aux_item_lens, [64])
+                self.assertEqual(info.dst_state_data_ptrs, [[0x4000, 0x5000]])
+                self.assertEqual(info.staging_base_ptr, 0x9000 if staging else 0)
+                self.assertEqual(info.staging is not None, staging)
+
+    def test_transfer_is_the_same_in_both_versions(self):
+        manager = self._manager()
+        # An hv1 TRANSFER names its sender by address, resolved via REGISTER.
+        manager._peer_sessions = {("10.0.0.2", 7000): "10.0.0.2:16000"}
+        fields = dict(
+            bootstrap_room=2**63 - 5,
+            required_dst_info_num=2,
+            kv_indices=np.array([3, 4, 5], dtype=np.int32),
+            aux_index=7,
+            state_indices=[[9], [1, 2]],
+            decode_prefix_len=128,
+            device_kv_indices=np.array([8], dtype=np.int32),
+        )
+        for is_dummy in (False, True):
+            with self.subTest(is_dummy=is_dummy):
+                legacy_info, tv1_info = (
+                    manager._parse_prefill_inbound(
+                        manager.build_transfer_frames(
+                            version=version, is_dummy=is_dummy, **fields
+                        )
+                    )
+                    for version in (LEGACY_WIRE, self.HV1_TV1)
+                )
+                for info in (legacy_info, tv1_info):
+                    self.assertIsInstance(info, TransferInfo)
+                    self.assertEqual(info.mooncake_session_id, "10.0.0.2:16000")
+                    self.assertEqual(info.is_dummy, is_dummy)
+                    self.assertEqual(
+                        (info.room, info.endpoint, info.dst_port),
+                        (2**63 - 5, "10.0.0.2", 7000),
+                    )
+                    self.assertEqual(info.decode_prefix_len, 128)
+                self.assertEqual(
+                    legacy_info.dst_kv_indices.tolist(),
+                    tv1_info.dst_kv_indices.tolist(),
+                )
+                self.assertEqual(legacy_info.dst_aux_index, tv1_info.dst_aux_index)
+                self.assertEqual(
+                    legacy_info.dst_state_indices, tv1_info.dst_state_indices
+                )
+                if is_dummy:
+                    self.assertIsNone(tv1_info.dst_device_kv_indices)
+                else:
+                    self.assertEqual(tv1_info.dst_state_indices, [[9], [1, 2]])
+                    self.assertEqual(
+                        legacy_info.dst_device_kv_indices.tolist(),
+                        tv1_info.dst_device_kv_indices.tolist(),
+                    )
+
+    def test_hv1_bytes_are_pinned(self):
+        """The exact frames hv1/tv1 puts on the wire, which a round trip alone
+        does not catch a change to when both of its ends move together."""
+        manager = self._manager()
+        frames = {
+            "REGISTER": manager.build_registration_frames(version=self.HV1_TV1),
+            "TRANSFER": manager.build_transfer_frames(
+                version=self.HV1_TV1,
+                bootstrap_room=2**63 - 5,
+                required_dst_info_num=2,
+                kv_indices=np.array([3, 4, 5], dtype=np.int32),
+                aux_index=7,
+                state_indices=[[9], [1, 2]],
+                decode_prefix_len=128,
+                is_dummy=False,
+                device_kv_indices=np.array([8], dtype=np.int32),
+            ),
+            "KV_STATUS": manager.wire_codec.encode(
+                KvStatus(room=42, status=0, prefill_rank=3, failure_reason="boom"),
+                version=self.HV1_TV1,
+            ),
+        }
+        # Header: marker, Header Ver 1, Mooncake, Msg Type, Transport Ver 1,
+        # Reserved; then the msgpack body, then one frame per blob.
+        expected = {
+            "REGISTER": [
+                "ff 01 01 01 0001 0000"
+                " dc0016 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " 924040 9140 91920810 91920102 920001 91920001 01 00 c2 00 c3"
+                " 00 920001",
+                "92 ae31302e302e302e323a3136303030"
+                " 95 cd1000 cd2000 cd3000 cd4000 cd5000",
+            ],
+            "TRANSFER": [
+                "ff 01 01 02 0001 0000"
+                " 9a cf7ffffffffffffffb a831302e302e302e32 cd1b58 02 c2 00 07"
+                " 920102 cc80 03",
+                "03000000 04000000 05000000",
+                "09000000",
+                "01000000 02000000",
+                "08000000",
+            ],
+            "KV_STATUS": ["ff 01 01 03 0001 0000 94 2a 00 03 a4626f6f6d"],
+        }
+        for name, sent in frames.items():
+            with self.subTest(name):
+                self.assertEqual(
+                    [frame.hex() for frame in sent],
+                    [bytes.fromhex(frame).hex() for frame in expected[name]],
+                )
+
+    def test_malformed_message_is_dropped(self):
+        """An hv1 frame that fails to decode is dropped and the control thread
+        keeps serving. msgspec before 0.23 raises UnicodeDecodeError, not
+        DecodeError, for a str field that is not UTF-8."""
+        manager = self._manager()
+        # An ABORT whose decode_ip is the lone byte 0xEB, which is not UTF-8.
+        bad = [bytes.fromhex("ff 01 01 04 0001 0000 94 01 a1eb cd1b58 c0")]
+        good = manager.wire_codec.encode(
+            AbortNotification(room=2), version=self.HV1_TV1
+        )
+        inbox = [bad, good]
+
+        def recv():
+            if inbox:
+                return inbox.pop(0)
+            manager._stopped = True
+            return None
+
+        handled = []
+        manager._stopped = False
+        manager._serve_control_messages(
+            recv, manager._parse_prefill_inbound, handled.append
+        )
+        self.assertEqual(handled, [AbortNotification(room=2)])
+
+    def test_tv1_schema_is_frozen(self):
+        """Mooncake's Transport Ver 1 (tv1) is on the wire: a field added, moved,
+        retyped or given a new default in a struct it uses changes what
+        deployed peers send and parse. Change it with a new Transport Ver."""
+
+        def type_name(kind):
+            # Built from the type's parts, not str(), which renders
+            # Optional[X] as "X | None" from Python 3.14.
+            args = typing.get_args(kind)
+            if not args:
+                return kind.__name__
+            if type(None) in args:
+                (inner,) = [arg for arg in args if arg is not type(None)]
+                return f"Optional[{type_name(inner)}]"
+            assert typing.get_origin(kind) is list, f"no frozen spelling for {kind}"
+            return f"List[{', '.join(type_name(arg) for arg in args)}]"
+
+        def describe(struct):
+            config = struct.__struct_config__
+            assert config.array_like and config.forbid_unknown_fields
+            assert config.omit_defaults
+            lines = []
+            for field in msgspec.structs.fields(struct):
+                line = f"{field.name}: {type_name(field.type)}"
+                if field.default is not msgspec.NODEFAULT:
+                    line += f" = {field.default!r}"
+                elif field.default_factory is not msgspec.NODEFAULT:
+                    line += f" = {field.default_factory()!r}"
+                lines.append(line)
+            return lines
+
+        schema = {
+            msg_type.name: describe(body)
+            for (msg_type, transport_ver), body in MooncakeKVManager.wire_bodies.items()
+            if transport_ver == 1
+        }
+        schema["export"] = describe(MooncakeExport)
+        self.assertEqual(
+            schema,
+            {
+                "REGISTER": [
+                    "host: str",
+                    "port: int",
+                    "export: int",
+                    "tp_rank: int",
+                    "attn_tp_size: int",
+                    "kv_item_len: int",
+                    "num_kv_buffers: int",
+                    "num_aux_buffers: int",
+                    "num_state_buffers: List[int] = []",
+                    "kv_item_lens: List[int] = []",
+                    "aux_item_lens: Optional[List[int]] = None",
+                    "state_item_lens: List[List[int]] = []",
+                    "state_dim_per_tensor: List[List[int]] = []",
+                    "kv_layer_ids: List[int] = []",
+                    "state_layer_ids: List[List[int]] = []",
+                    "dcp_size: int = 1",
+                    "dcp_rank: int = 0",
+                    "draft_rows_dcp_collapsed: bool = False",
+                    "num_draft_entries: Optional[int] = None",
+                    "needs_full_draft_kv: bool = True",
+                    "staging_total_size: int = 0",
+                    "staging_slot_layer_ids: List[int] = []",
+                ],
+                "TRANSFER": [
+                    "room: int",
+                    "host: str",
+                    "port: int",
+                    "required_dst_info_num: int",
+                    "is_dummy: bool = False",
+                    "kv_indices: Optional[int] = None",
+                    "aux_index: Optional[int] = None",
+                    "state_indices: List[int] = []",
+                    "decode_prefix_len: int = 0",
+                    "device_kv_indices: Optional[int] = None",
+                ],
+                "KV_STATUS": [
+                    "room: int",
+                    "status: int",
+                    "prefill_rank: int",
+                    "failure_reason: Optional[str] = None",
+                ],
+                "ABORT": [
+                    "room: int",
+                    "decode_ip: Optional[str] = None",
+                    "decode_port: Optional[int] = None",
+                    "generation: Optional[int] = None",
+                ],
+                "ABORT_ACK": [
+                    "room: int",
+                    "prefill_rank: int",
+                    "generation: Optional[int] = None",
+                ],
+                "CHUNK_READY": [
+                    "room: int",
+                    "chunk_idx: int",
+                    "page_start: int",
+                    "num_pages: int",
+                    "prefill_rank: Optional[int] = None",
+                ],
+                "STAGING_REQ": [
+                    "room: int",
+                    "chunk_idx: int",
+                    "num_pages: int",
+                    "pp_rank: Optional[int] = None",
+                ],
+                "STAGING_RSP": [
+                    "room: int",
+                    "chunk_idx: int",
+                    "offset: int",
+                    "round: int",
+                    "end: int",
+                    "host: str",
+                    "port: int",
+                ],
+                "WATERMARK": [
+                    "round: int",
+                    "tail: int",
+                    "host: str",
+                    "port: int",
+                ],
+                "AUX_DATA": [
+                    "room: int",
+                    "buffer_index: int",
+                    "aux_index: int",
+                    "data: int",
+                ],
+                "BOOTSTRAP": [
+                    "room: int",
+                    "host: str",
+                    "port: int",
+                    "required_dst_info_num: int",
+                ],
+                "export": [
+                    "session_id: str",
+                    "bases: List[int]",
+                ],
+            },
         )
 
 
@@ -1287,10 +2973,12 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         return SimpleNamespace(
             metadata_buffer_index=metadata_buffer_index,
             output_ids=[101],
+            customized_info=None,
             cached_tokens=0,
             cached_tokens_device=0,
             cached_tokens_host=0,
             cached_tokens_storage=0,
+            get_mm_token_counts=lambda: (0, 0, 0),
             multimodal_inputs=None,
             return_logprob=False,
             return_sampling_mask=sampling_mask is not None,
@@ -1303,14 +2991,18 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             bootstrap_room=9,
         )
 
-    def test_metadata_buffer_copies_seed_and_uses_invalid_sentinel(self):
-        buffers = MetadataBuffers(
+    @staticmethod
+    def _make_buffers():
+        return MetadataBuffers(
             size=2,
             hidden_size=2,
             hidden_states_dtype=torch.float32,
             max_sampling_mask_tokens=16,
             output_dsa_topk_indices_dim=3,
         )
+
+    def test_metadata_buffer_copies_seed_and_uses_invalid_sentinel(self):
+        buffers = self._make_buffers()
         seed = torch.tensor([4, 5, 6], dtype=torch.int32)
         buffers.set_buf(self._make_req(seed))
         buffers.set_buf(self._make_req(None, metadata_buffer_index=1))
@@ -1326,6 +3018,50 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         self.assertEqual(ptrs[-2], buffers.output_dsa_topk_indices.data_ptr())
         self.assertEqual(data_lens[-2], buffers.output_dsa_topk_indices.nbytes)
         self.assertEqual(item_lens[-2], buffers.output_dsa_topk_indices[0].nbytes)
+
+        with envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(4096):
+            buffers = self._make_buffers()
+        req = self._make_req(None)
+        for value in (None, {}):
+            with self.subTest(customized_info=value):
+                req.customized_info = {"scores": [0.25]}
+                buffers.set_buf(req)
+                req.customized_info = value
+                buffers.set_buf(req)
+                self.assertEqual(buffers.get_customized_info(0), value)
+
+    def test_metadata_buffer_takes_an_early_sent_first_token(self):
+        # A PP early send writes the sampled token before the result appends it.
+        buffers = self._make_buffers()
+        req = self._make_req(None)
+        req.output_ids = []
+        buffers.set_buf(req, first_output_id=7)
+        self.assertEqual(int(buffers.output_ids[0][0]), 7)
+        req.output_ids = [101]
+        buffers.set_buf(req)
+        self.assertEqual(int(buffers.output_ids[0][0]), 101)
+
+    def test_customized_info_capacity_override_and_overflow(self):
+        with patch.dict(os.environ, SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES="8192"):
+            buffers = self._make_buffers()
+        req = self._make_req(None)
+        req.customized_info = {"payload": ["x" * 5000]}
+        buffers.set_buf(req)
+        self.assertEqual(buffers.get_customized_info(0), req.customized_info)
+        req.customized_info = {"payload": ["x" * 8192]}
+        with self.assertRaisesRegex(ValueError, "exceeds disaggregation"):
+            buffers.set_buf(req)
+
+    def test_customized_info_tensor_roundtrip(self):
+        with envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(4096):
+            buffers = self._make_buffers()
+        req = self._make_req(None)
+        tensor = torch.tensor([0.25, 0.5], dtype=torch.bfloat16, requires_grad=True)
+        req.customized_info = {"tensor": [tensor]}
+        buffers.set_buf(req)
+        restored = buffers.get_customized_info(0)["tensor"][0]
+        torch.testing.assert_close(restored, tensor.detach())
+        self.assertEqual(restored.device.type, "cpu")
 
     def test_sampling_mask_metadata_is_opt_in(self):
         """Disabled masks stay off the wire; enabled masks round-trip at capacity."""
@@ -1412,12 +3148,16 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                         sampling_logprobs_mode=mode,
                     )
                 )
+                fields = dict.fromkeys(
+                    f.name for f in dataclasses.fields(SchedulerBatchResultProcessor)
+                )
+                fields["model_config"] = SimpleNamespace(
+                    self_opened_think_start_ids=None
+                )
                 queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
                 queue.scheduler = SimpleNamespace(
                     kv_checksum_computer=None,
-                    batch_result_processor=SimpleNamespace(
-                        _maybe_update_reasoning_tokens=lambda req, token_id: None
-                    ),
+                    batch_result_processor=SchedulerBatchResultProcessor(**fields),
                 )
                 queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
                 queue.metadata_buffers = buffers
@@ -1426,6 +3166,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     bootstrap_host="127.0.0.1",
                     bootstrap_room=9,
                     output_ids=[],
+                    require_reasoning=False,
                     return_logprob=False,
                     return_sampling_mask=True,
                     sampling_logprobs_mode=mode,
@@ -1449,23 +3190,26 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                     ([[7, 8, 9]], expected),
                 )
 
-    def test_rebootstrap_replay_keeps_one_sampling_mask_row_per_token(self):
-        """A PD rebootstrap that replays an already-emitted token keeps that token's
-        sampling-mask row instead of adding the prefill worker's fresh one."""
-        with envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True):
+    def test_rebootstrap_commit_keeps_emitted_output(self):
+        """A PD rebootstrap with output keeps its output ids and their sampling-mask
+        rows; the prefill worker's fresh token and row are dropped."""
+        with (
+            envs.SGLANG_ENABLE_DISAGG_SAMPLING_MASK.override(True),
+            envs.SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES.override(4096),
+        ):
             buffers = MetadataBuffers(
                 size=1,
                 hidden_size=2,
                 hidden_states_dtype=torch.float32,
                 max_sampling_mask_tokens=4,
             )
-            buffers.set_buf(
-                self._make_req(
-                    None,
-                    sampling_mask=[7, 8, 9],
-                    sampling_logprobs=[-1.25, -1.5, -2.0],
-                )
+            prefill_req = self._make_req(
+                None,
+                sampling_mask=[7, 8, 9],
+                sampling_logprobs=[-1.25, -1.5, -2.0],
             )
+            prefill_req.customized_info = {"token_ids": [101]}
+            buffers.set_buf(prefill_req)
             queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
             queue.scheduler = SimpleNamespace(
                 kv_checksum_computer=None,
@@ -1475,7 +3219,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             )
             queue.spec_algorithm = SimpleNamespace(is_none=lambda: True)
             queue.metadata_buffers = buffers
-            # Retracting popped token 6 from output_ids; its row is still queued.
             sampling_mask_rows = SamplingMaskRows()
             sampling_mask_rows.append(
                 np.array([5, 1], np.int32), np.array([-0.5, -2.25], np.float32)
@@ -1487,8 +3230,8 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 rid="r0",
                 bootstrap_host="127.0.0.1",
                 bootstrap_room=9,
-                output_ids=[5],
-                pd_rebootstrap_forced_output_id=6,
+                output_ids=[5, 6],
+                customized_info={"token_ids": [5, 6]},
                 return_logprob=False,
                 return_sampling_mask=True,
                 sampling_logprobs_mode="support",
@@ -1506,6 +3249,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             )
 
             self.assertEqual(req.output_ids, [5, 6])
+            self.assertEqual(req.customized_info, {"token_ids": [5, 6]})
             self.assertEqual(
                 req.sampling_mask_rows.take().to_lists(support_logprobs=True),
                 ([[5, 1], [6, 2]], [[-0.5, -2.25], [-0.25, -1.75]]),
@@ -1519,7 +3263,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in seeds],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -1533,6 +3276,7 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
         )
         override.install()
         self.addCleanup(override.restore)
@@ -1554,30 +3298,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             # eager on every DP rank -- not just the ranks missing the seed.
             self.assertFalse(draft_input.cuda_graph_compatible)
 
-    def test_decode_input_stays_graph_compatible_without_dsa_index_sharing(self):
-        """Models that don't share the DSA index keep the captured graph even
-        when no seed is transferred; only index_share_for_mtp_iteration models
-        need the seed."""
-        batch = SimpleNamespace(
-            reqs=[self._make_req(None)],
-            device="cpu",
-            enable_overlap=False,
-            model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        )
-        override = get_context().override_server_args(
-            speculative_eagle_topk=1,
-            speculative_num_steps=5,
-            enable_multi_layer_eagle=False,
-        )
-        override.install()
-        self.addCleanup(override.restore)
-
-        draft_input = build_eagle_disagg_draft_input(
-            batch, torch.tensor([11], dtype=torch.int64), None
-        )
-        self.assertIsNone(draft_input.dsa_topk_indices)
-        self.assertTrue(draft_input.cuda_graph_compatible)
-
     def test_pd_decode_fused_topk_remaps_wire_positions_to_local_slots(self):
         wire_positions = (
             torch.tensor([2, 0, -1], dtype=torch.int32),
@@ -1595,7 +3315,6 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
         batch = SimpleNamespace(
             reqs=[self._make_req(seed) for seed in wire_positions],
             device="cpu",
-            enable_overlap=False,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(
                     architectures=["GlmMoeDsaForCausalLM"],
@@ -1604,13 +3323,17 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
                 )
             ),
             req_pool_indices=torch.tensor([3, 1], dtype=torch.int64),
-            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=req_to_token, row_width=req_to_token.shape[1]
+            ),
             seq_lens=torch.tensor([4, 4], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([4, 4], dtype=torch.int64),
         )
         override = get_context().override_server_args(
             speculative_eagle_topk=1,
             speculative_num_steps=5,
             enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
             disaggregation_mode="decode",
             enable_hisparse=False,
         )
@@ -1645,120 +3368,56 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
 
                 self.assertEqual(draft_input.dsa_topk_indices.tolist(), expected)
 
-    def test_future_map_initializes_seed_buffer_after_seedless_payload(self):
-        future_map = object.__new__(FutureMap)
-        future_map.dsa_topk_indices_buf = None
-        future_map.req_pool_size = 4
-        future_map.device = "cpu"
-        future_map._maybe_init_dsa_topk_indices_buf(
-            RelayPayload(bonus_tokens=torch.zeros((2,), dtype=torch.int64))
+    def test_pd_decode_fused_topk_drops_seed_past_request_length(self):
+        # Whether the batch keeps its seed is decided on the host before the
+        # device remap runs; it must agree with the rows the remap invalidates.
+        req_to_token = torch.tensor(
+            [[0, 0, 0, 0], [700, 801, 902, 990]], dtype=torch.int32
         )
-        self.assertIsNone(future_map.dsa_topk_indices_buf)
+        batch = SimpleNamespace(
+            reqs=[
+                self._make_req(torch.tensor([1, 0, -1], dtype=torch.int32)),
+                self._make_req(torch.tensor([0, 3, -1], dtype=torch.int32)),
+            ],
+            device="cpu",
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"],
+                    index_share_for_mtp_iteration=True,
+                    index_topk=3,
+                )
+            ),
+            req_pool_indices=torch.tensor([1, 1], dtype=torch.int64),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=req_to_token, row_width=req_to_token.shape[1]
+            ),
+            seq_lens=torch.tensor([4, 3], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([4, 3], dtype=torch.int64),
+        )
+        override = get_context().override_server_args(
+            speculative_eagle_topk=1,
+            speculative_num_steps=5,
+            enable_multi_layer_eagle=False,
+            disable_overlap_schedule=True,
+            disaggregation_mode="decode",
+            enable_hisparse=False,
+        )
+        override.install()
+        self.addCleanup(override.restore)
 
-        seeds = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int32)
-        future_map._maybe_init_dsa_topk_indices_buf(
-            RelayPayload(
-                bonus_tokens=torch.zeros((2,), dtype=torch.int64),
-                dsa_topk_indices=seeds,
+        with (
+            envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            patch("sglang.srt.layers.attention.dsa.utils.is_cuda", return_value=True),
+        ):
+            draft_input = build_eagle_disagg_draft_input(
+                batch, torch.tensor([11, 12], dtype=torch.int64), None
             )
-        )
-        self.assertEqual(future_map.dsa_topk_indices_buf.shape, (4, 3))
-        self.assertEqual(future_map.dsa_topk_indices_buf.dtype, torch.int32)
 
-    @patch(
-        "sglang.srt.speculative.spec_utils.spec_need_hidden_states",
-        return_value=False,
-    )
-    def test_future_map_initializes_topk_after_prefill_payload(self, _):
-        future_map = object.__new__(FutureMap)
-        future_map.spec_algo = SimpleNamespace(
-            is_some=Mock(return_value=True),
-            need_topk=Mock(return_value=True),
-        )
-        future_map.req_pool_size = 4
-        future_map.device = "cpu"
-        future_map.need_topk = False
-        future_map.need_hidden_states = False
-        future_map.topk_p_buf = None
-        future_map.topk_index_buf = None
-        future_map.hidden_states_buf = None
-        future_map.draft_probs_buf = None
-
-        future_map._maybe_init_forward_bufs(
-            RelayPayload(bonus_tokens=torch.zeros((2,), dtype=torch.int64))
-        )
-        self.assertFalse(future_map.need_topk)
-
-        future_map._maybe_init_forward_bufs(
-            RelayPayload(
-                bonus_tokens=torch.zeros((2,), dtype=torch.int64),
-                topk_p=torch.zeros((2, 3), dtype=torch.float32),
-                topk_index=torch.zeros((2, 3), dtype=torch.int64),
-            )
-        )
-        self.assertTrue(future_map.need_topk)
-        self.assertEqual(future_map.topk_p_buf.shape, (4, 3))
-        self.assertEqual(future_map.topk_index_buf.shape, (4, 3))
-
-
-class TestDSV4C4StateIndices(unittest.TestCase):
-    def test_non_mtp_to_mtp_maps_the_same_logical_positions(self):
-        # seq_len=13 keeps logical positions [8, 13) for the overlap C4 state.
-        src = c4_state_transfer_indices(2, 13, ring_size=8)
-        dst = c4_state_transfer_indices(2, 13, ring_size=16)
-
-        np.testing.assert_array_equal(src, np.array([16, 17, 18, 19, 20]))
-        np.testing.assert_array_equal(dst, np.array([40, 41, 42, 43, 44]))
-        self.assertEqual(src.size, dst.size)
-
-    def test_ring_wrap_preserves_position_order(self):
-        np.testing.assert_array_equal(
-            c4_state_transfer_indices(0, 10, ring_size=8),
-            np.array([4, 5, 6, 7, 0, 1], dtype=np.int32),
-        )
-
-    def test_short_and_empty_sequences(self):
-        np.testing.assert_array_equal(
-            c4_state_transfer_indices(3, 3, ring_size=8),
-            np.array([24, 25, 26], dtype=np.int32),
-        )
-        np.testing.assert_array_equal(
-            c4_state_transfer_indices(3, 0, ring_size=8),
-            np.empty((0,), dtype=np.int32),
-        )
-
-    def test_invalid_ring_size_is_rejected(self):
-        with self.assertRaises(ValueError):
-            c4_state_transfer_indices(0, 8, ring_size=4)
-        with self.assertRaises(ValueError):
-            c4_state_transfer_indices(0, 8, ring_size=10)
+        self.assertIsNone(draft_input.dsa_topk_indices)
+        self.assertFalse(draft_input.cuda_graph_compatible)
 
 
 class TestDSV4C128StateIndices(unittest.TestCase):
-    def test_online_aligned_boundary_has_no_partial_state(self):
-        np.testing.assert_array_equal(
-            request_scoped_state_transfer_indices(
-                7, 256, ratio=128, online=True, ring_size=1
-            ),
-            np.empty((0,), dtype=np.int32),
-        )
-
-    def test_online_partial_boundary_uses_request_slot(self):
-        np.testing.assert_array_equal(
-            request_scoped_state_transfer_indices(
-                7, 257, ratio=128, online=True, ring_size=1
-            ),
-            np.array([7], dtype=np.int32),
-        )
-
-    def test_offline_aligned_boundary_has_no_partial_state(self):
-        np.testing.assert_array_equal(
-            request_scoped_state_transfer_indices(
-                7, 256, ratio=128, online=False, ring_size=128
-            ),
-            np.empty((0,), dtype=np.int32),
-        )
-
     def test_offline_partial_boundary_uses_request_local_page(self):
         np.testing.assert_array_equal(
             request_scoped_state_transfer_indices(
@@ -1802,14 +3461,6 @@ class TestDSV4RequestStateTransfer(unittest.TestCase):
             kv.request_state_transfer_indices(7, 256), np.empty((0,), dtype=np.int32)
         )
 
-    def test_online_pool_ships_the_request_row(self):
-        kv = self._kv(
-            _make_state_pool(ratio=128, request_scoped=True, online=True, ring_size=1)
-        )
-        np.testing.assert_array_equal(
-            kv.request_state_transfer_indices(7, 257), np.array([7], dtype=np.int32)
-        )
-
     def test_requires_request_scoped_pools_with_one_ring_layout(self):
         with self.assertRaises(AssertionError):
             self._kv(
@@ -1826,115 +3477,26 @@ class TestDSV4RequestStateTransfer(unittest.TestCase):
             _make_state_pool(ratio=4, request_scoped=False).transfer_indices(0, 5)
 
 
-def _buf_infos(*ptrs):
-    return list(ptrs), [ptr + 100 for ptr in ptrs], [ptr + 200 for ptr in ptrs]
+class TestAscendHybridLayerSplitMetadata(CustomTestCase):
+    def test_owned_entries_keep_model_layer_ids(self):
+        """A compact CP shard must address the same model layers as decode."""
+        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 
-
-def _make_dsv4_target(*, unified, mapping=None):
-    pool = object.__new__(DeepSeekV4TokenToKVPool)
-    pool.compression_ratios = [0, 2, 1, 4, 128]
-    pool._unified_kv = unified
-    pool.page_size = 256
-    pool.sliding_window = 128
-    pool.full_to_swa_index_mapping = mapping
-    pool.unified_swa_window = 128
-    pool.unified_swa_ring_size = 131
-    pool.unified_swa_pages = 524
-    pool.get_state_buf_infos = lambda: _buf_infos(11)
-    pool.get_unified_swa_ring_buf_infos = lambda: (
-        _buf_infos(12) if unified else ([], [], [])
-    )
-    pool.get_request_state_buf_infos = lambda: ([], [], [])
-    return pool
-
-
-def _make_dsv4_draft(*, unified, mapping=None):
-    pool = object.__new__(DeepSeekV4TokenToKVPool)
-    pool._unified_kv = unified
-    pool.compression_ratios = [0]
-    pool.page_size = 256
-    pool.swa_page_size = 256
-    pool.sliding_window = 128
-    pool.full_to_swa_index_mapping = mapping
-    pool.unified_swa_window = 128
-    pool.unified_swa_ring_size = 131
-    pool.unified_swa_pages = 524
-    pool.compress_state_pools = [None]
-    pool.indexer_compress_state_pools = [None]
-    if unified:
-        pool.unified_kv_pool = SimpleNamespace(
-            swa_pages=524,
-            kv_buffer=[torch.empty((524, 16), dtype=torch.uint8)],
+        pool = object.__new__(HybridLinearKVPool)
+        pool.use_mla = True
+        pool.full_attention_layer_id_mapping = {3: 0, 7: 1, 11: 2, 15: 3, 19: 4}
+        # Three buffer groups, one owned layer, fewer entries than model layers.
+        pool.full_kv_pool = SimpleNamespace(
+            get_kv_layer_ids=lambda: [2, 2, 2],
+            get_contiguous_buf_infos=lambda: ([10, 20, 30], [4096] * 3, [256] * 3),
         )
-    else:
-        pool.swa_kv_pool = SimpleNamespace(
-            page_size=256, kv_buffer=[torch.empty((2, 16), dtype=torch.uint8)]
+        with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
+            self.assertEqual(pool.get_kv_layer_ids(), [11, 11, 11])
+        pool.full_kv_pool = SimpleNamespace(
+            get_kv_layer_ids=lambda: [], get_contiguous_buf_infos=lambda: ([], [], [])
         )
-    return pool
-
-
-class TestDSV4DraftStateRegistration(unittest.TestCase):
-    def test_draft_state_is_a_separate_component(self):
-        mapping = torch.arange(16)
-        cases = [
-            (
-                "paged",
-                _make_dsv4_target(unified=False, mapping=mapping),
-                _make_dsv4_draft(unified=False, mapping=mapping),
-                [StateType.SWA, StateType.SWA],
-                [[11]],
-            ),
-            (
-                "unified",
-                _make_dsv4_target(unified=True),
-                _make_dsv4_draft(unified=True),
-                [StateType.SWA, StateType.SWA_RING, StateType.SWA_RING],
-                [[11], [12]],
-            ),
-        ]
-
-        for name, target, draft, expected_types, target_ptrs in cases:
-            with self.subTest(name=name):
-                if draft._unified_kv:
-                    expected_infos = draft.get_unified_swa_ring_buf_infos()
-                else:
-                    expected_infos = draft.get_state_buf_infos()
-                kv_args = KVArgs()
-
-                setup_state_kv_args(kv_args, target, draft)
-
-                self.assertEqual(kv_args.state_types, expected_types)
-                self.assertEqual(kv_args.state_data_ptrs[:-1], target_ptrs)
-                self.assertEqual(kv_args.state_data_ptrs[-1], expected_infos[0])
-                self.assertEqual(kv_args.state_data_lens[-1], expected_infos[1])
-                self.assertEqual(kv_args.state_item_lens[-1], expected_infos[2])
-
-    def test_fp8_draft_ring_registers_rope(self):
-        target = _make_dsv4_target(unified=True)
-        draft = _make_dsv4_draft(unified=True)
-        draft._unified_kv_fp8 = True
-        draft.unified_kv_pool.kv_buffer_rope = [
-            torch.empty((524, 64), dtype=torch.bfloat16)
-        ]
-        expected_infos = draft.get_unified_swa_ring_buf_infos()
-        self.assertEqual(len(expected_infos[0]), 2)
-        self.assertEqual(expected_infos[2], [16, 128])
-
-        kv_args = KVArgs()
-        setup_state_kv_args(kv_args, target, draft)
-        self.assertEqual(kv_args.state_types[-1], StateType.SWA_RING)
-        self.assertEqual(kv_args.state_data_ptrs[-1], expected_infos[0])
-        self.assertEqual(kv_args.state_item_lens[-1], expected_infos[2])
-
-    def test_dspark_draft_ignores_stray_rope_buffer(self):
-        draft = _make_dsv4_draft(unified=True)
-        draft._unified_kv_fp8 = False
-        draft.unified_kv_pool.kv_buffer_rope = [
-            torch.empty((524, 64), dtype=torch.bfloat16)
-        ]
-        ptrs, _, items = draft.get_unified_swa_ring_buf_infos()
-        self.assertEqual(len(ptrs), 1)
-        self.assertEqual(items, [16])
+        with patch("sglang.srt.mem_cache.memory_pool._is_npu", True):
+            self.assertEqual(pool.get_kv_layer_ids(), [])
 
 
 if __name__ == "__main__":

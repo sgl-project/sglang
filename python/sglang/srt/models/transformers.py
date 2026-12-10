@@ -39,6 +39,7 @@ from sglang.srt.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.hf_transformers import get_hf_text_config
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -58,17 +59,13 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
-)
-from sglang.srt.managers.schedule_batch import MultimodalDataItem, MultimodalInputs
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import AutoWeightsLoader, WeightsMapper
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import get_device
-from sglang.srt.utils.common import direct_register_custom_op
-from sglang.srt.utils.hf_transformers_utils import get_hf_text_config
+from sglang.srt.utils.custom_op import direct_register_custom_op
 
 
 def can_enable_torch_compile(config: PretrainedConfig) -> bool:
@@ -1145,6 +1142,11 @@ class MoEMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+    def release_moe_layer_registry(self) -> None:
+        """Empty the module-level MoE layer registry, which keeps every layer and
+        its expert weights alive."""
+        _TRANSFORMERS_MOE_LAYERS.clear()
+
     @classmethod
     def get_model_config_for_expert_location(
         cls, config
@@ -1220,8 +1222,6 @@ class MoEMixin:
             0,
         )
         reduce_results = num_shared_experts == 0
-
-        renormalize = getattr(text_config, "norm_topk_prob", top_k > 1)
 
         # Activation function
         activation = "silu"
@@ -1347,7 +1347,6 @@ class MultiModalMixin:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._mm_padding_pattern = MultiModalityDataPaddingPatternMultimodalTokens()
 
         # transformers v5 flattened SigLIP/CLIP (dropped the "vision_model"
         # wrapper); older checkpoints still ship "vision_tower.vision_model.*"

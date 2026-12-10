@@ -2,25 +2,36 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
-from sglang.srt.arg_groups.choices import DRAFT_ATTENTION_BACKEND_CHOICES
-from sglang.srt.arg_groups.overrides import (
-    _speculative_moe_runner_default,
+from sglang.srt.arg_groups.choices import (
+    DFLASH_MLA_ONLY_DRAFT_BACKENDS,
+    DRAFT_ATTENTION_BACKEND_CHOICES,
+)
+from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
-    declare_resolution,
+    dspark_dp_a2a_backends,
     model_config_of,
-    record_foreign_defaults,
     resolved_view,
     resolving_view,
+)
+from sglang.srt.arg_groups.overrides import (
+    _speculative_moe_runner_default,
+    declare_resolution,
+    record_foreign_defaults,
     run_post_process_pass,
 )
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative.dspark_components.dspark_config import (
+        DSparkDraftConfig,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +50,11 @@ def _should_auto_enable_hip_rejection_sampling(
 ) -> bool:
     """Whether HIP may default ``speculative_use_rejection_sampling`` on.
 
-    Rejection sampling still cannot consume a reduced / hot draft vocab
-    (``eagle_worker_v2`` FIXME: scatter via the d2t map). Auto-enabling there
-    would crash configs that previously ran greedy on HIP, including EAGLE3
-    stage-a ``test_basic_sanity_eagle3`` (draft 32000 vs target 128256). Skip
-    EAGLE3 and any EAGLE run that already has a token map.
+    Rejection sampling can now consume a reduced / hot draft vocab --
+    ``eagle_worker_v2`` scatters ``q`` onto the target vocab through the d2t map
+    -- but that path is not validated on ROCm, so auto-enabling is still withheld
+    for EAGLE3 and for any EAGLE run that already has a token map. Passing the
+    flag explicitly works.
 
     Also skip when ``SGLANG_SIMULATE_ACC_LEN`` is on: AgentX throughput still
     runs the real EAGLE verify then overwrites accept length, so the Triton
@@ -87,7 +98,7 @@ def _resolve_speculative_algorithm_alias(
 
     is_gemma4_draft = False
     if speculative_draft_model_path:
-        from sglang.srt.utils.hf_transformers_utils import get_config
+        from sglang.srt.hf_transformers import get_config
 
         cfg = get_config(
             speculative_draft_model_path, trust_remote_code=trust_remote_code, **kwargs
@@ -133,6 +144,21 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     # _speculative_moe_runner_default), invoked here at its legacy slot.
 
     run_post_process_pass(server_args, _speculative_moe_runner_default)
+    if cfg._speculative_moe_runner_backend_explicitly_set is None:
+        # The record says whether the user passed the draft backend; unset, the
+        # draft counts as explicit only when the target's backend was passed and
+        # the draft resolved to that same backend.
+        if server_args.speculative_moe_runner_backend is not None:
+            explicit = server_args.speculative_moe_runner_backend != "auto"
+        else:
+            explicit = bool(cfg._moe_runner_backend_explicitly_set) and (
+                cfg.speculative_moe_runner_backend == cfg.moe_runner_backend
+            )
+        declare_resolution(
+            server_args,
+            "handle_speculative_decoding",
+            _speculative_moe_runner_backend_explicitly_set=explicit,
+        )
 
     if cfg.speculative_algorithm is not None:
         declare_resolution(
@@ -157,6 +183,24 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             kwargs=kwargs,
         ),
     )
+
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
+    # EAGLE/NEXTN to FROZEN_KV_MTP. A registered algorithm opts in itself.
+    if (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_enable_radix_cache
+        and cfg.speculative_algorithm is not None
+        and not SpeculativeAlgorithm.from_string(
+            cfg.speculative_algorithm
+        ).supports_decode_radix_cache()
+    ):
+        raise ValueError(
+            "--disaggregation-decode-enable-radix-cache is incompatible "
+            "with speculative decoding "
+            f"(--speculative-algorithm {cfg.speculative_algorithm})"
+        )
 
     if cfg.speculative_use_block_verification:
         if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH", "DSPARK"):
@@ -235,12 +279,6 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 algo.validate_server_args,
             )
 
-    if cfg.speculative_skip_dp_mlp_sync:
-        assert cfg.speculative_algorithm == "EAGLE", (
-            "--speculative-skip-dp-mlp-sync is only supported with "
-            f"speculative_algorithm == EAGLE, got {cfg.speculative_algorithm}."
-        )
-
     if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
         if (
             cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DSPARK")
@@ -292,16 +330,26 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             f"{type(current_platform).__name__} on device {cfg.device!r}."
         )
 
-    # DFLASH + dp attention is validated on NPU only.
-    if attn_dp_enabled_of(cfg) and not cfg.device == "npu":
-        raise ValueError(
-            "Currently DFLASH speculative decoding does not support dp "
-            "attention on non-NPU devices."
-        )
+    if attn_dp_enabled_of(cfg) and cfg.device != "npu":
+        if not cfg.device.startswith("cuda"):
+            raise ValueError("DFLASH with dp attention requires CUDA or NPU.")
+        # Both greedy projection and the selector borrow the target head.
+        if not cfg.enable_dp_lm_head:
+            raise ValueError("DFLASH with dp attention requires --enable-dp-lm-head.")
+        if cfg.attn_cp_size != 1:
+            raise ValueError(
+                "DFLASH with dp attention does not support context parallel."
+            )
+        if envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
+            raise ValueError(
+                "DFLASH with dp attention requires "
+                "SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION=0."
+            )
 
-    if cfg.pp_size != 1:
+    if cfg.pp_size != 1 and cfg.disaggregation_mode != "prefill":
         raise ValueError(
-            "Currently DFLASH speculative decoding only supports pp_size == 1."
+            "DFLASH pipeline parallelism requires PD prefill; decode and "
+            "non-disaggregated serving require pp_size == 1."
         )
 
     if cfg.speculative_draft_model_path is None:
@@ -311,7 +359,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
 
     # DFLASH does not use EAGLE-style `num_steps`/`topk`, but those fields still
     # affect generic scheduler/KV-cache accounting (buffer sizing, KV freeing,
-    # RoPE reservation). Force them to 1 to avoid surprising memory behavior.
+    # RoPE reservation). Keep them at 1 to avoid surprising memory behavior.
     #
     # For DFlash, the natural unit is `block_size` (verify window length).
     if cfg.speculative_num_steps is None:
@@ -321,14 +369,9 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             speculative_num_steps=1,
         )
     elif int(cfg.speculative_num_steps) != 1:
-        logger.warning(
-            "DFLASH only supports speculative_num_steps == 1; overriding speculative_num_steps=%s to 1.",
-            cfg.speculative_num_steps,
-        )
-        declare_resolution(
-            server_args,
-            "_handle_dflash",
-            speculative_num_steps=1,
+        raise ValueError(
+            "DFLASH only supports --speculative-num-steps 1, "
+            f"got {cfg.speculative_num_steps}."
         )
 
     if cfg.speculative_eagle_topk is None:
@@ -374,17 +417,9 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             parse_dflash_draft_config,
         )
 
-        model_override_args = json.loads(cfg.json_model_override_args)
         inferred_block_size = None
         try:
-            from sglang.srt.utils.hf_transformers_utils import get_config
-
-            draft_hf_config = get_config(
-                cfg.speculative_draft_model_path,
-                trust_remote_code=cfg.trust_remote_code,
-                revision=cfg.speculative_draft_model_revision,
-                model_override_args=model_override_args,
-            )
+            draft_hf_config = _load_draft_hf_config(cfg)
             inferred_block_size = parse_dflash_draft_config(
                 draft_hf_config=draft_hf_config
             ).resolve_block_size(default=None)
@@ -417,6 +452,8 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             )
 
     _resolve_dflash_draft_attention_backend(server_args)
+    _resolve_dflash_mla_draft_window(server_args)
+    _resolve_dflash_draft_kv_ring(server_args)
 
     if cfg.max_running_requests is None:
         declare_resolution(
@@ -426,6 +463,84 @@ def _handle_dflash(server_args: ServerArgs) -> None:
         )
         logger.warning(
             "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
+        )
+
+
+DEFAULT_DFLY_BLOCK_SIZE = 6
+
+
+def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
+    from sglang.srt.hf_transformers import get_config
+
+    hf_config = get_config(
+        cfg.model_path,
+        trust_remote_code=cfg.trust_remote_code,
+        revision=cfg.revision,
+    )
+    block_size = getattr(hf_config, "dfly_block_size", None)
+    if block_size is not None:
+        return int(block_size)
+    spec = getattr(hf_config, "speculative_config", None)
+    if isinstance(spec, dict) and spec.get("num_speculative_tokens") is not None:
+        return int(spec["num_speculative_tokens"]) + 1
+    return None
+
+
+def _handle_dfly(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    if not cfg.device.startswith("cuda"):
+        raise ValueError("DFLY speculative decoding requires CUDA.")
+    if attn_dp_enabled_of(cfg) or cfg.pp_size != 1 or cfg.attn_cp_size != 1:
+        raise ValueError("DFLY does not support DP attention, PP or CP.")
+    if cfg.disaggregation_mode != "null":
+        raise ValueError("DFLY does not support PD disaggregation.")
+    if cfg.enable_lora:
+        raise ValueError("DFLY does not support LoRA.")
+    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        raise ValueError("DFLY drafts live in the target checkpoint.")
+    if cfg.speculative_draft_attention_backend is not None:
+        raise ValueError("DFLY drafts run on the target attention backend.")
+    for name in ("speculative_num_steps", "speculative_eagle_topk"):
+        if getattr(cfg, name) not in (None, 1):
+            raise ValueError(f"DFLY requires {name} == 1.")
+        declare_resolution(server_args, "_handle_dfly", **{name: 1})
+    if cfg.speculative_dfly_block_size is not None:
+        block_size = int(cfg.speculative_dfly_block_size)
+        if block_size <= 0:
+            raise ValueError(
+                "DFLY requires --speculative-dfly-block-size to be positive, "
+                f"got {block_size}."
+            )
+        if cfg.speculative_num_draft_tokens not in (None, block_size):
+            raise ValueError(
+                "--speculative-num-draft-tokens and --speculative-dfly-block-size "
+                f"differ ({cfg.speculative_num_draft_tokens} vs {block_size}); "
+                "for DFLY they must match."
+            )
+        declare_resolution(
+            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
+        )
+    elif cfg.speculative_num_draft_tokens is None:
+        block_size = _dfly_block_size_from_checkpoint(cfg)
+        if block_size is None:
+            block_size = DEFAULT_DFLY_BLOCK_SIZE
+            logger.warning(
+                "The checkpoint declares no DFly block size; defaulting to %d.",
+                block_size,
+            )
+        declare_resolution(
+            server_args, "_handle_dfly", speculative_num_draft_tokens=block_size
+        )
+    if not 2 <= int(cfg.speculative_num_draft_tokens) <= 17:
+        raise ValueError("DFLY requires a block size in [2, 17].")
+    if cfg.enable_mixed_chunk:
+        declare_resolution(server_args, "_handle_dfly", enable_mixed_chunk=False)
+        logger.warning("Mixed chunked prefill is disabled for DFLY.")
+    if cfg.max_running_requests is None:
+        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
+        logger.warning(
+            "Max running requests is reset to 48 for speculative decoding. You "
+            "can override this by explicitly setting --max-running-requests."
         )
 
 
@@ -450,6 +565,11 @@ def _handle_uno(server_args: ServerArgs) -> None:
         raise ValueError(
             "UNO does not support --enable-strict-thinking because it requires "
             "grammar decoding."
+        )
+    if envs.SGLANG_SANITIZE_NAN_LOGITS.get():
+        raise ValueError(
+            "UNO does not support SGLANG_SANITIZE_NAN_LOGITS because it runs no "
+            "sampling stage."
         )
 
     verify_width = cfg.speculative_num_draft_tokens
@@ -528,8 +648,6 @@ def _handle_uno(server_args: ServerArgs) -> None:
                 f"F={draft_width}, K={candidate_top_k}."
             )
 
-        if cfg.enable_pdmux:
-            raise ValueError("UNO tree mode does not yet support PDMux.")
         if cfg.enable_two_batch_overlap:
             raise ValueError("UNO tree mode does not yet support two-batch overlap.")
         if (
@@ -602,21 +720,134 @@ def _target_checkpoint_bundles_dspark_draft(server_args: ServerArgs) -> bool:
     return checkpoint_bundles_dspark_draft(model_config_of(server_args).hf_config)
 
 
+# The hooks that download a --model-path repo ID at --revision before the
+# spec handlers run, with the revision of their hub for an unset --revision.
+_TARGET_DOWNLOAD_DEFAULT_REVISIONS = {
+    "_resolve_hf_gguf_model_path": "main",
+    "_handle_modelscope_paths": "master",
+}
+
+
+def _target_download_default_revision(server_args: ServerArgs) -> Optional[str]:
+    """These hooks keep a local --model-path as it is, so their declaration
+    changes the path only for a repo ID. Later hooks, for example expert_pack,
+    can change the path again."""
+    model_path = (getattr(server_args, "_raw_input", None) or {}).get(
+        "model_path", server_args.model_path
+    )
+    for source, declared in getattr(server_args, "_resolved_overrides", None) or ():
+        if "model_path" not in declared:
+            continue
+        if (
+            source in _TARGET_DOWNLOAD_DEFAULT_REVISIONS
+            and declared["model_path"] != model_path
+        ):
+            return _TARGET_DOWNLOAD_DEFAULT_REVISIONS[source]
+        model_path = declared["model_path"]
+    return None
+
+
+def _check_bundled_draft_revision(server_args: ServerArgs) -> None:
+    """A hook has downloaded a --model-path repo ID at --revision, and a
+    bundled draft loads from that local path."""
+    default_revision = _target_download_default_revision(server_args)
+    if default_revision is None:
+        return
+    cfg = resolving_view(server_args)
+    revision = cfg.speculative_draft_model_revision
+    target_revision = cfg.revision or default_revision
+    if revision not in (None, target_revision):
+        raise ValueError(
+            f"--speculative-draft-model-revision {revision!r} differs from the "
+            f"target revision {target_revision!r}. A bundled draft loads from the "
+            "local download of --model-path at the target revision. Pass the same "
+            "value to --revision, or download the draft revision to a local "
+            "directory and pass it with --speculative-draft-model-path."
+        )
+
+
+_DSPARK_DRAFT_SUBFOLDER = "dspark"
+
+
+def _target_checkpoint_dspark_subfolder(
+    model_path: str, revision: Optional[str], cache_dir: Optional[str]
+) -> Optional[str]:
+    """Local path of a DSpark draft shipped as a `dspark/` subfolder of the
+    target checkpoint, with its own config.json and weights; None if absent.
+
+    A Hub repo id fetches only that subfolder here: the draft is loaded by
+    path, and the target loader downloads the rest into the same snapshot.
+    """
+    if os.path.isdir(model_path):
+        draft_dir = os.path.join(model_path, _DSPARK_DRAFT_SUBFOLDER)
+        if os.path.isfile(os.path.join(draft_dir, "config.json")):
+            return draft_dir
+        return None
+
+    from huggingface_hub import hf_hub_download, snapshot_download
+    from huggingface_hub.errors import (
+        EntryNotFoundError,
+        RepositoryNotFoundError,
+        RevisionNotFoundError,
+    )
+
+    try:
+        # EntryNotFoundError also covers an offline cache that lacks the file.
+        hf_hub_download(
+            model_path,
+            f"{_DSPARK_DRAFT_SUBFOLDER}/config.json",
+            revision=revision,
+            cache_dir=cache_dir,
+        )
+    except (EntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError):
+        return None
+    snapshot = snapshot_download(
+        model_path,
+        revision=revision,
+        cache_dir=cache_dir,
+        allow_patterns=[f"{_DSPARK_DRAFT_SUBFOLDER}/*"],
+    )
+    return os.path.join(snapshot, _DSPARK_DRAFT_SUBFOLDER)
+
+
+_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwell"}
+
+
+def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
+    dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
+    if dtype is None:
+        return
+    probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
+    if not getattr(get_platform(), probe):
+        raise ValueError(
+            f"--speculative-dspark-lm-head-dtype {dtype} is not supported on this "
+            f"device (requires {probe.removeprefix('is_')})."
+        )
+
+
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")
-    if not cfg.device.startswith(("cuda", "npu")):
+    if not cfg.device.startswith(("cuda", "npu", "xpu")):
         raise ValueError(
-            "DSpark speculative decoding only supports CUDA or NPU device."
+            "DSpark speculative decoding only supports CUDA, NPU or XPU device."
         )
+    _resolve_dspark_lm_head_dtype(server_args)
 
     if cfg.attn_dp_size > 1:
         if not cfg.enable_dp_lm_head:
             raise ValueError("DSpark with dp attention requires --enable-dp-lm-head.")
-        if not _is_npu and cfg.moe_a2a_backend not in ("none", "megamoe", "mori"):
+        allowed_a2a_backends = dspark_dp_a2a_backends(
+            model_config_of(server_args).hf_config.architectures[0]
+        )
+        # DeepEP under dp attention is only wired through the SAIL DeepGEMM MoE
+        # stack; every other platform keeps the per-model upstream allowlist.
+        if get_platform().is_sail and "deepep" not in allowed_a2a_backends:
+            allowed_a2a_backends += ("deepep",)
+        if not _is_npu and cfg.moe_a2a_backend not in allowed_a2a_backends:
             raise ValueError(
-                "DSpark with dp attention supports moe_a2a_backend 'none' "
-                "(built-in TP MoE), 'megamoe', or 'mori', got "
+                "DSpark with dp attention supports moe_a2a_backend "
+                f"{', '.join(map(repr, allowed_a2a_backends))} for this model, got "
                 f"{cfg.moe_a2a_backend!r}."
             )
         if not _is_npu and (
@@ -633,14 +864,14 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                     "DSpark DP MoE or prefill coordination requires "
                     "SGLANG_RAGGED_VERIFY_MODE=static."
                 )
-        if cfg.attn_cp_size > 1:
+
+        if not _is_npu and cfg.attn_cp_size > 1:
             raise ValueError(
                 "DSpark with dp attention does not support context parallel "
                 f"(attn_cp_size={cfg.attn_cp_size})."
             )
         if (
-            not _is_npu
-            and cfg.speculative_moe_a2a_backend is not None
+            cfg.speculative_moe_a2a_backend is not None
             and cfg.speculative_moe_a2a_backend != cfg.moe_a2a_backend
         ):
             raise ValueError(
@@ -663,15 +894,34 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 "_handle_dspark",
                 speculative_draft_model_path=cfg.model_path,
             )
-            declare_resolution(
-                server_args,
-                "_handle_dspark",
-                speculative_draft_model_revision=cfg.revision,
-            )
+            _check_bundled_draft_revision(server_args)
+            if cfg.speculative_draft_model_revision is None:
+                declare_resolution(
+                    server_args,
+                    "_handle_dspark",
+                    speculative_draft_model_revision=cfg.revision,
+                )
             logger.info(
                 "DSpark draft weights are bundled in the target checkpoint; "
                 "defaulting --speculative-draft-model-path to --model-path (%s).",
                 cfg.model_path,
+            )
+        elif draft_dir := _target_checkpoint_dspark_subfolder(
+            cfg.model_path,
+            cfg.speculative_draft_model_revision or cfg.revision,
+            cfg.download_dir,
+        ):
+            _check_bundled_draft_revision(server_args)
+            declare_resolution(
+                server_args,
+                "_handle_dspark",
+                speculative_draft_model_path=draft_dir,
+            )
+            logger.info(
+                "DSpark draft found in the target checkpoint's %s/ subfolder; "
+                "defaulting --speculative-draft-model-path to %s.",
+                _DSPARK_DRAFT_SUBFOLDER,
+                draft_dir,
             )
         else:
             raise ValueError(
@@ -686,14 +936,9 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             speculative_num_steps=1,
         )
     elif int(cfg.speculative_num_steps) != 1:
-        logger.warning(
-            "DSpark only supports speculative_num_steps == 1; overriding speculative_num_steps=%s to 1.",
-            cfg.speculative_num_steps,
-        )
-        declare_resolution(
-            server_args,
-            "_handle_dspark",
-            speculative_num_steps=1,
+        raise ValueError(
+            "DSpark only supports --speculative-num-steps 1, "
+            f"got {cfg.speculative_num_steps}."
         )
 
     if cfg.speculative_eagle_topk is None:
@@ -727,6 +972,8 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             "gamma resolution. Error: %s",
             e,
         )
+    if draft_config is not None:
+        _publish_dspark_mla_draft_backend(server_args, draft_config)
 
     gamma: Optional[int] = None
     if cfg.speculative_dspark_block_size is not None:
@@ -808,12 +1055,54 @@ def _handle_dspark(server_args: ServerArgs) -> None:
         )
 
 
+def _load_draft_hf_config(cfg):
+    from sglang.srt.hf_transformers import get_config
+
+    return get_config(
+        cfg.speculative_draft_model_path,
+        trust_remote_code=cfg.trust_remote_code,
+        revision=cfg.speculative_draft_model_revision,
+        model_override_args=json.loads(cfg.json_model_override_args),
+    )
+
+
+def _keep_mla_draft_off_trtllm_mha(
+    draft_backend: Optional[str], *, is_mla: bool
+) -> Optional[str]:
+    # trtllm_mha serves only MHA/GQA layers and implies CUDA.
+    if is_mla and draft_backend == "trtllm_mha":
+        logger.warning("MLA drafts cannot use 'trtllm_mha'; using 'flashinfer'.")
+        return "flashinfer"
+    return draft_backend
+
+
+def _publish_dspark_mla_draft_backend(
+    server_args: ServerArgs, draft_config: DSparkDraftConfig
+) -> None:
+    cfg = resolving_view(server_args)
+    draft_backend = cfg.speculative_draft_attention_backend
+    if draft_backend is None:
+        draft_backend, _ = attention_backends_of(resolved_view(server_args))
+    mla_backend = _keep_mla_draft_off_trtllm_mha(
+        draft_backend, is_mla=draft_config.is_mla
+    )
+    if mla_backend != draft_backend:
+        # Declared at launch so the KV planners see the backend the draft runs.
+        declare_resolution(
+            server_args,
+            "_handle_dspark",
+            speculative_draft_attention_backend=mla_backend,
+        )
+
+
 def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
     """Resolve `speculative_draft_attention_backend` to a final, supported value.
 
     Consumed by ModelRunner's `is_draft_worker` override (one backend for all
     draft modes).
     """
+    from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+
     cfg = resolving_view(server_args)
 
     supported_draft_backends = DRAFT_ATTENTION_BACKEND_CHOICES
@@ -823,6 +1112,15 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
             return current_platform.supports_speculative_draft_attention_backend(
                 "DFLASH", backend
             )
+        if backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
+            # trtllm_mla has no bidirectional mask: taken only when named.
+            if (
+                backend == "trtllm_mla"
+                and cfg.speculative_draft_attention_backend is None
+            ):
+                return False
+            draft_hf_config = _load_draft_hf_config(cfg)
+            return parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla
         return backend in supported_draft_backends
 
     def get_fallback_backend() -> str:
@@ -869,14 +1167,8 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
         draft_backend = fallback_backend
     elif draft_backend == "trtllm_mha":
         from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
-        from sglang.srt.utils.hf_transformers_utils import get_config
 
-        draft_hf_config = get_config(
-            cfg.speculative_draft_model_path,
-            trust_remote_code=cfg.trust_remote_code,
-            revision=cfg.speculative_draft_model_revision,
-            model_override_args=json.loads(cfg.json_model_override_args),
-        )
+        draft_hf_config = _load_draft_hf_config(cfg)
         draft_text_config = (
             getattr(draft_hf_config, "text_config", None) or draft_hf_config
         )
@@ -888,8 +1180,15 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
             and set(layer_types) == {"sliding_attention"}
         )
         all_causal = getattr(draft_text_config, "is_causal", False) is True
-        if not (all_sliding or all_causal):
+        draft_backend = _keep_mla_draft_off_trtllm_mha(
+            draft_backend,
+            is_mla=parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla,
+        )
+        if draft_backend == "trtllm_mha" and not (all_sliding or all_causal):
             fallback_backend = get_fallback_backend()
+            # Preserve the CUDA FA4 path without overriding out-of-tree defaults.
+            if not current_platform.is_out_of_tree() and get_platform().is_sm100:
+                fallback_backend = "fa4"
             logger.warning(
                 "DFLASH only enables 'trtllm_mha' when all layers use sliding "
                 "attention or the draft is explicitly causal; got "
@@ -900,12 +1199,103 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                 fallback_backend,
             )
             draft_backend = fallback_backend
+    if get_platform().is_gfx95:
+        from sglang.srt.layers.attention.triton_draft_hip import check_dcp_mla_draft
+        from sglang.srt.speculative.dflash_draft_ring import (
+            dflash_draft_reads_rows_by_position,
+        )
+
+        if dflash_draft_reads_rows_by_position(draft_backend, cfg.dcp_size):
+            check_dcp_mla_draft(_load_draft_hf_config(cfg))
     # FIXME: avoid overriding server args directly; pass the resolved draft
     # backend to the draft worker explicitly instead.
     declare_resolution(
         server_args,
         "_resolve_dflash_draft_attention_backend",
         speculative_draft_attention_backend=draft_backend,
+    )
+
+
+def _resolve_dflash_mla_draft_window(server_args: ServerArgs) -> None:
+    """Runs after the draft backend is final, which it reads."""
+    from sglang.srt.speculative.dflash_draft_ring import (
+        dflash_draft_reads_rows_by_position,
+    )
+    from sglang.srt.speculative.dflash_utils import (
+        parse_dflash_draft_config,
+        resolve_mla_draft_compact_window,
+    )
+
+    cfg = resolving_view(server_args)
+    window_size = cfg.speculative_draft_window_size
+    if window_size is None:
+        return
+    if not dflash_draft_reads_rows_by_position(
+        cfg.speculative_draft_attention_backend, cfg.dcp_size
+    ):
+        return
+    draft_hf_config = _load_draft_hf_config(cfg)
+    if not parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla:
+        return
+    kept = resolve_mla_draft_compact_window(
+        draft_hf_config,
+        window_size=window_size,
+        dcp_size=cfg.dcp_size,
+        page_size=cfg.page_size,
+        megakernel=bool(cfg.enable_nvidia_megakernel),
+    )
+    if kept is None:
+        logger.warning(
+            "DFLASH: --speculative-draft-window-size %d is dropped on %s: every "
+            "draft layer is sliding_attention and the backend applies that window "
+            "itself over the full request table.",
+            window_size,
+            cfg.speculative_draft_attention_backend,
+        )
+        declare_resolution(
+            server_args,
+            "_resolve_dflash_mla_draft_window",
+            speculative_draft_window_size=None,
+        )
+
+
+def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
+    """Runs after the draft backend is final, which it reads."""
+    from sglang.srt.speculative.dflash_draft_ring import (
+        draft_kv_ring_unsupported_reason,
+    )
+
+    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+    if not switch.get():
+        logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
+        return
+    cfg = resolving_view(server_args)
+    reason = draft_kv_ring_unsupported_reason(
+        lambda: _load_draft_hf_config(cfg),
+        draft_backend=cfg.speculative_draft_attention_backend,
+        disaggregation_mode=cfg.disaggregation_mode,
+        disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
+        disaggregation_decode_host_receive_threshold=(
+            cfg.disaggregation_decode_host_receive_threshold
+        ),
+        enable_unified_memory=cfg.enable_unified_memory,
+        dcp_size=cfg.dcp_size,
+        attn_cp_size=cfg.attn_cp_size,
+        enable_cp_tp_group_sharing=cfg.enable_cp_tp_group_sharing,
+        enable_dp_attention=attn_dp_enabled_of(cfg),
+        draft_window_size=cfg.speculative_draft_window_size,
+        is_cuda=current_platform.is_cuda(),
+    )
+    if reason is not None:
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DFLASH draft KV ring: off, %s.", reason)
+        return
+    logger.info("DFLASH draft KV ring: on.")
+    declare_resolution(
+        server_args,
+        "_resolve_dflash_draft_kv_ring",
+        speculative_dflash_draft_kv_ring=True,
     )
 
 
@@ -935,7 +1325,7 @@ def _handle_frozen_kv_mtp(server_args: ServerArgs) -> None:
 
 def _handle_iquest_q1_mtp_draft(server_args: ServerArgs) -> bool:
     from sglang.srt.configs.iquest_q1 import IQuestQ1MTPConfig
-    from sglang.srt.utils.hf_transformers_utils import get_config
+    from sglang.srt.hf_transformers import get_config
 
     target = model_config_of(server_args).hf_config
     if target.architectures[0] != "IQuestQ1ForCausalLM":
@@ -981,8 +1371,65 @@ def _handle_iquest_q1_mtp_draft(server_args: ServerArgs) -> bool:
     return True
 
 
+def _check_oot_speculative_algorithm(algorithm: str, device: str) -> None:
+    if current_platform.is_out_of_tree() and not (
+        current_platform.supports_speculative_algorithm(algorithm)
+    ):
+        raise ValueError(
+            f"{algorithm} speculative decoding is not supported by "
+            f"{type(current_platform).__name__} on device {device!r}."
+        )
+
+
+# Head sizes the paged prefill/decode kernels behind intel_xpu accept (sgl-kernel-xpu
+# src/sycl/flash_attention.cpp); any other head size raises on the first draft forward.
+_INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES = (64, 96, 128, 192, 256, 512)
+
+
+def _fall_back_xpu_draft_attention_for_head_size(server_args: ServerArgs) -> None:
+    """Give an EAGLE draft the triton backend when intel_xpu cannot run its head size."""
+    cfg = resolving_view(server_args)
+    if (
+        not get_platform().is_xpu
+        or cfg.speculative_draft_attention_backend is not None
+        or cfg.speculative_draft_model_path is None
+        or attention_backends_of(resolved_view(server_args))[0] != "intel_xpu"
+    ):
+        return
+    from sglang.srt.hf_transformers.common import get_hf_text_config
+    from sglang.srt.hf_transformers.config import get_config
+
+    # Composite configs (e.g. Qwen3_5Config) keep the attention dims in a text sub-config.
+    draft_hf_config = get_hf_text_config(
+        get_config(
+            cfg.speculative_draft_model_path,
+            trust_remote_code=cfg.trust_remote_code,
+            revision=cfg.speculative_draft_model_revision,
+        )
+    )
+    # head_dim is optional in HF configs; without it the head size is hidden / heads.
+    head_dim = getattr(draft_hf_config, "head_dim", None) or (
+        draft_hf_config.hidden_size // draft_hf_config.num_attention_heads
+    )
+    if head_dim in _INTEL_XPU_PAGED_ATTENTION_HEAD_SIZES:
+        return
+    logger.info(
+        "intel_xpu attention does not support the draft model's head size %d; "
+        "using --speculative-draft-attention-backend triton for the draft.",
+        head_dim,
+    )
+    declare_resolution(
+        server_args,
+        "_handle_eagle_family",
+        speculative_draft_attention_backend="triton",
+    )
+
+
 def _handle_eagle_family(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
+    _check_oot_speculative_algorithm(
+        algorithm=cfg.speculative_algorithm, device=cfg.device
+    )
 
     if cfg.speculative_algorithm == "STANDALONE" and attn_dp_enabled_of(
         resolved_view(server_args)
@@ -1034,12 +1481,15 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "Glm4MoeForCausalLM",
         "Glm4MoeLiteForCausalLM",
         "GlmMoeDsaForCausalLM",
+        "GigaChat35ForCausalLM",
+        "GigaChat4ForCausalLM",
         "BailingMoeForCausalLM",
         "BailingMoeV2ForCausalLM",
         "BailingMoeV2_5ForCausalLM",
         "MistralLarge3ForCausalLM",
         "PixtralForConditionalGeneration",
         "HYV3ForCausalLM",
+        "Xing4_0ForCausalLM",
         "HYV4ForCausalLM",
         # Qwen4-Exp ships its NEXTN draft layer inside the target checkpoint.
         "Qwen4ExpForConditionalGeneration",
@@ -1050,11 +1500,13 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "_handle_eagle_family",
                 speculative_draft_model_path=cfg.model_path,
             )
-            declare_resolution(
-                server_args,
-                "_handle_eagle_family",
-                speculative_draft_model_revision=cfg.revision,
-            )
+            _check_bundled_draft_revision(server_args)
+            if cfg.speculative_draft_model_revision is None:
+                declare_resolution(
+                    server_args,
+                    "_handle_eagle_family",
+                    speculative_draft_model_revision=cfg.revision,
+                )
         else:
             if model_arch not in [
                 "MistralLarge3ForCausalLM",
@@ -1065,6 +1517,7 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 )
 
     _handle_iquest_q1_mtp_draft(server_args)
+    _fall_back_xpu_draft_attention_for_head_size(server_args)
     if not cfg.speculative_adaptive and cfg.speculative_num_steps is None:
         assert (
             cfg.speculative_eagle_topk is None
@@ -1080,6 +1533,14 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             speculative_num_steps=steps,
             speculative_eagle_topk=topk,
             speculative_num_draft_tokens=draft_tokens,
+        )
+
+    if cfg.speculative_eagle_topk > 1 and getattr(
+        model_config_of(server_args).hf_config, "dsa_draft_attends_to_own_chain", False
+    ):
+        raise ValueError(
+            "DSA draft attention to its own chain requires "
+            "--speculative-eagle-topk 1; tree drafting is not supported."
         )
 
     if "trtllm_mha" in attention_backends_of(resolved_view(server_args)):
@@ -1131,6 +1592,12 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             raise ValueError(
                 "--speculative-use-rejection-sampling requires --speculative-eagle-topk=1."
             )
+        if cfg.enable_deterministic_inference and not cfg.device.startswith("cuda"):
+            raise ValueError(
+                "Deterministic rejection sampling is currently supported only on "
+                "CUDA-compatible devices because draft proposal sampling uses a "
+                "Triton hash kernel."
+            )
         if (
             cfg.speculative_accept_threshold_single != 1.0
             or cfg.speculative_accept_threshold_acc != 1.0
@@ -1141,13 +1608,6 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "--speculative-accept-threshold-acc; rejection sampling ignores "
                 "the accept thresholds."
             )
-        if cfg.enable_deterministic_inference:
-            raise ValueError(
-                "--speculative-use-rejection-sampling is incompatible with "
-                "--enable-deterministic-inference; the sampling kernel draws "
-                "coins from the global RNG and is not batch-invariant."
-            )
-
         if (
             resolved_view(server_args).enable_multi_layer_eagle
             and cfg.speculative_eagle_topk != 1
@@ -1348,24 +1808,10 @@ def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) ->
         return (3, 1, 4)
     if model_arch in ["LlamaForCausalLM"]:
         return (5, 4, 8)
-    elif model_arch in [
-        "DeepseekV32ForCausalLM",
-        "DeepseekV3ForCausalLM",
-        "DeepseekV2ForCausalLM",
-        "GptOssForCausalLM",
-        "Glm4MoeForCausalLM",
-        "Glm4MoeLiteForCausalLM",
-        "GlmMoeDsaForCausalLM",
-        "BailingMoeForCausalLM",
-        "BailingMoeV2ForCausalLM",
-        "BailingMoeV2_5ForCausalLM",
-        "MistralLarge3ForCausalLM",
-        "PixtralForConditionalGeneration",
-        "MiMoV2ForCausalLM",
-        "MiMoV2FlashForCausalLM",
-    ]:
-        return (3, 1, 4)
     elif model_arch in ["Grok1ForCausalLM", "Grok1VForCausalLM"]:
         return (5, 4, 8)
+    elif model_arch == ERNIE5_5_MOE_ARCH:
+        # One ECHO step; the cookbook's low-latency recipes pass 2.
+        return (1, 1, 2)
     else:
         return (3, 1, 4)

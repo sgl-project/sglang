@@ -1,6 +1,13 @@
+# syntax=docker/dockerfile:1
+
+ARG ENABLE_SGL_NVIDIA_MEGA=1
+
 ARG CUDA_VERSION=13.0.3
 ARG UV_VERSION=latest
 ARG PYTHON_VERSION=3.12
+# AWS EFA userspace (libfabric, aws-ofi-nccl), see scripts/install_efa.sh.
+ARG EFA_INSTALLER_VERSION=1.51.0
+ARG EFA_INSTALLER_SHA256=83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3f53f2465c
 
 FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
 
@@ -9,17 +16,17 @@ FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu24.04 AS base
 ARG TARGETARCH
 ARG BUILD_TYPE=all
 ARG BRANCH_TYPE=remote
-ARG SGL_KERNEL_VERSION=0.4.9
+ARG SGL_KERNEL_VERSION=0.4.11
 ARG SGL_VERSION
 ARG USE_LATEST_SGLANG=0
 ARG GDRCOPY_VERSION=2.5.1
-ARG SGL_NCCL_VERSION=2.30.7
+ARG SGL_NCCL_VERSION=2.31.2
 ARG PIP_DEFAULT_INDEX
 ARG UBUNTU_MIRROR
 ARG GITHUB_ARTIFACTORY=github.com
 ARG INSTALL_FLASHINFER_JIT_CACHE=0
-ARG FLASHINFER_VERSION=0.7.0.post1
-ARG MOONCAKE_VERSION=0.3.13.post1
+ARG FLASHINFER_VERSION=0.7.6.post1
+ARG MOONCAKE_VERSION=0.3.14
 ARG MSCCLPP_VERSION=sglang-v0.10.1
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -79,8 +86,7 @@ RUN --mount=type=cache,target=/var/cache/apt,id=base-apt \
     patchelf \
     ccache \
     git-lfs \
-    # MPI and NUMA
-    libopenmpi-dev \
+    # NUMA
     libnuma1 \
     libnuma-dev \
     numactl \
@@ -103,7 +109,7 @@ RUN --mount=type=cache,target=/var/cache/apt,id=base-apt \
     libgtest-dev \
     libjsoncpp-dev \
     libunwind-dev \
-    libboost-all-dev \
+    libboost-dev \
     libssl-dev \
     libgrpc-dev \
     libgrpc++-dev \
@@ -115,7 +121,6 @@ RUN --mount=type=cache,target=/var/cache/apt,id=base-apt \
     libcurl4-openssl-dev \
     libczmq4 \
     libczmq-dev \
-    libfabric-dev \
     linux-libc-dev \
     # Package building tools
     devscripts \
@@ -165,9 +170,10 @@ ENV LANG=en_US.UTF-8 \
 #     |
 #     +-- torch_deps ------> flashinfer_cache (needs flashinfer)
 #     |                  \-> hpc_ops_builder (cmake-only build)
+#     |                  \-> halops_wheel (prebuilt wheel download)
 #     |
 #     +-- devtools_builder (independent)
-#     +-- gateway_builder  (independent, only needs gateway source)
+#     +-- router_builder   (independent, only needs router source)
 #     |
 #     v
 #   framework (combines all artifacts)
@@ -185,7 +191,7 @@ ARG GITHUB_ARTIFACTORY
 
 WORKDIR /sgl-workspace
 
-# Rust toolchain for setuptools-rust extensions (e.g. sglang-grpc).
+# Rust toolchain for setuptools-rust extensions (sglang-mm, sglang-server).
 # Requires >= 1.85 (edition 2024). Inherited by framework via FROM torch_deps.
 ENV PATH="/root/.cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
@@ -206,12 +212,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # Split from the pip install so changes to these build inputs invalidate the
 # dependency layer, while unrelated Python source changes do not.
 COPY python/pyproject.toml /tmp/sglang_deps/python/pyproject.toml
-COPY rust/sglang-grpc      /tmp/sglang_deps/rust/sglang-grpc
 COPY rust/sglang-mm        /tmp/sglang_deps/rust/sglang-mm
-COPY rust/sglang-api-types /tmp/sglang_deps/rust/sglang-api-types
 
 # Install sglang dependencies (torch, transformers, etc.).
 # Generate constraints.txt to prevent reinstalling these deps in later stages.
+# cryptography<51: msal (needed by runai-model-streamer[azure]) requires
+# cryptography<51. Drop once msal allows 51.
 RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=type=cache,target=/root/.cargo/registry \
     case "$CUDA_VERSION" in \
@@ -225,7 +231,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && touch README.md \
     && touch LICENSE \
     && uv pip install --extra-index-url https://download.pytorch.org/whl/cu${CUINDEX} \
-        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" \
+        --index-strategy unsafe-best-match ".[${BUILD_TYPE}]" "cryptography<51" \
     && cd /sgl-workspace \
     && rm -rf /tmp/sglang_deps \
     && uv pip freeze | grep -vE "^sglang( |==|@)" > /sgl-workspace/constraints.txt
@@ -244,7 +250,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         retinaface-py==0.0.2 \
     && uv pip install \
         "better-profanity==0.7.0" \
-        "nltk==3.9.1" \
+        "nltk==3.10.4" \
         "peft==0.18.1" \
     && python3 -c "import importlib.util as u; missing = [m for m in ('cosmos_guardrail', 'retinaface', 'better_profanity', 'nltk', 'cv2', 'peft', 'sentencepiece') if u.find_spec(m) is None]; assert not missing, f'guardrail deps missing: {missing}'"
 
@@ -270,6 +276,26 @@ RUN mkdir -p /wheels && \
         git checkout ${HPC_OPS_COMMIT} && \
         python3 setup.py bdist_wheel -d /wheels; \
     fi
+
+########################################################
+# PARALLEL STAGE 2b: HALOps Wheel (needs torch_deps)
+########################################################
+FROM torch_deps AS halops_wheel
+
+# HALOps (https://github.com/PaddlePaddle/HALOps): MXFP8 w8a8 dense GEMM kernels
+# for the opt-in --fp8-gemm-backend=halops. Only prebuilt wheels are published,
+# so fetch the one matching this image's Python and platform. A missing or
+# mismatched wheel leaves /wheels empty and the install step skips it.
+ARG HALOPS_VERSION=0.1.0
+ARG HALOPS_INDEX_URL=https://www.paddlepaddle.org.cn/packages/stable/cu132/halops/
+
+WORKDIR /build
+
+RUN mkdir -p /wheels && \
+    (python3 -m pip download "halops==${HALOPS_VERSION}" \
+        --no-deps --only-binary=:all: --no-index \
+        -f "${HALOPS_INDEX_URL}" -d /wheels \
+    || echo "WARNING: no halops ${HALOPS_VERSION} wheel for this platform; skipping")
 
 ########################################################
 # PARALLEL STAGE 3: FlashInfer Cache (needs torch_deps)
@@ -348,33 +374,19 @@ RUN sh -c "$(curl --retry 3 --retry-delay 2 -fsSL https://raw.githubusercontent.
     && git clone --depth 1 https://github.com/zsh-users/zsh-syntax-highlighting.git ${ZSH_CUSTOM:-/root/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting
 
 ########################################################
-# PARALLEL STAGE 5: Gateway Builder (starts from base)
+# PARALLEL STAGE 5: Router Builder (starts from base)
 ########################################################
-# Builds sgl-model-gateway in isolation so Python-only changes
+# Builds sgl-router in isolation so Python-only changes
 # don't trigger a full Rust recompilation.
-FROM base AS gateway_builder
-
-ARG GITHUB_ARTIFACTORY
-ARG BRANCH_TYPE
-ARG SGL_VERSION
-ARG USE_LATEST_SGLANG
+FROM base AS router_builder
 
 WORKDIR /build
 
-# Copy ONLY the gateway source (not the full repo)
-COPY sgl-model-gateway /build/sgl-model-gateway
+# sgl-router and the rust/ workspace that holds its path dependencies
+COPY sgl-router /build/sgl-router
+COPY rust /build/rust
 
-# Install Rust, build gateway binary and Python bindings, then clean up Rust toolchain
-RUN --mount=type=cache,target=/root/.cache/uv \
-    curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs | sh -s -- -y \
-    && export PATH="/root/.cargo/bin:${PATH}" \
-    && uv pip install maturin \
-    && cd /build/sgl-model-gateway/bindings/python \
-    && ulimit -n 65536 && maturin build --release --features vendored-openssl --out /build/gateway_wheels \
-    && cd /build/sgl-model-gateway \
-    && cargo build --release --bin sgl-model-gateway --features vendored-openssl \
-    && cp target/release/sgl-model-gateway /build/sgl-model-gateway-bin \
-    && rm -rf /root/.cargo /root/.rustup /build/sgl-model-gateway/target /build/sgl-model-gateway/bindings/python/target
+RUN bash /build/sgl-router/scripts/build.sh /build/sgl-router-bin
 
 ########################################################
 ########## Final Framework Image ######################
@@ -408,6 +420,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     if ls /tmp/wheels/hpc-ops/*.whl >/dev/null 2>&1; then \
         uv pip install --no-deps /tmp/wheels/hpc-ops/*.whl; \
     fi && rm -rf /tmp/wheels/hpc-ops
+
+# Copy HALOps wheel and install if it was staged; a platform-mismatched or
+# otherwise unusable wheel must not fail the image build.
+COPY --from=halops_wheel /wheels /tmp/wheels/halops
+RUN --mount=type=cache,target=/root/.cache/uv \
+    if ls /tmp/wheels/halops/*.whl >/dev/null 2>&1; then \
+        uv pip install --no-deps /tmp/wheels/halops/*.whl \
+        || (uv pip uninstall halops >/dev/null 2>&1 || true; \
+            echo "WARNING: halops wheel install failed; building without it"); \
+    fi; \
+    rm -rf /tmp/wheels/halops
 
 # Copy flashinfer cubin (always) and jit-cache (if installed) packages
 COPY --from=flashinfer_cache /flashinfer_jit_output/ /opt/sglang/lib/python3.12/site-packages/
@@ -523,6 +546,17 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --prerelease=allow --index-strategy unsafe-best-match \
         --extra-index-url https://pypi.nvidia.com/ ai-dynamo
 
+# Install the AWS EFA userspace for NIXL's LIBFABRIC backend, Mooncake's EFA
+# transport and NCCL over aws-ofi-nccl.
+ARG EFA_INSTALLER_VERSION
+ARG EFA_INSTALLER_SHA256
+RUN --mount=type=bind,source=scripts/install_efa.sh,target=/tmp/install_efa.sh \
+    bash /tmp/install_efa.sh
+# LD_LIBRARY_PATH is required: under `--gpus` the NVIDIA toolkit reruns
+# ldconfig, which puts the distro libfabric first in the cache.
+ENV LD_LIBRARY_PATH="/opt/amazon/efa/lib:${LD_LIBRARY_PATH}" \
+    PATH="/opt/amazon/efa/bin:${PATH}"
+
 # Add yank script
 COPY --chown=root:root --chmod=755 docker/configs/yank /usr/local/bin/yank
 
@@ -562,6 +596,21 @@ RUN --mount=type=cache,target=/var/cache/apt,id=framework-apt \
 FROM scratch AS local_src
 COPY . /src
 
+# A Git ADD resolves main before cache lookup, unlike RUN git clone. Select the
+# empty stage when disabled so those builds do not need access to the Mega repo.
+FROM scratch AS mega_source_0
+WORKDIR /src
+
+FROM scratch AS mega_source_1
+ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
+# Keep the legacy commit argument as a fallback for existing build scripts.
+ARG SGL_NVIDIA_MEGA_COMMIT
+# Explicit REF takes precedence; otherwise use the legacy commit or main.
+ARG SGL_NVIDIA_MEGA_REF=${SGL_NVIDIA_MEGA_COMMIT:-main}
+ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${SGL_NVIDIA_MEGA_REF} /src/
+
+FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source
+
 FROM framework AS framework_final
 
 ARG BRANCH_TYPE
@@ -571,6 +620,17 @@ ARG SGL_VERSION
 ARG USE_LATEST_SGLANG
 
 WORKDIR /sgl-workspace
+
+# torch 2.14 pins cuBLAS 13.1, which has no SM120 GEMM kernels; SM120 images can opt into
+# 13.4 (--build-arg SGL_CUBLAS_VERSION=13.4.3.11). Keep after every torch dependency install.
+ARG SGL_CUBLAS_VERSION=
+RUN --mount=type=cache,target=/root/.cache/uv \
+    if [ -n "${SGL_CUBLAS_VERSION}" ]; then \
+        if [ "${CUDA_VERSION%%.*}" != "13" ]; then \
+            echo "SGL_CUBLAS_VERSION installs the CUDA 13 cuBLAS wheel, not for CUDA ${CUDA_VERSION}" && exit 1; \
+        fi; \
+        uv pip install --reinstall --no-deps "nvidia-cublas==${SGL_CUBLAS_VERSION}"; \
+    fi
 
 COPY --from=local_src /src /tmp/local_src
 RUN if [ "$BRANCH_TYPE" = "local" ]; then \
@@ -586,7 +646,10 @@ RUN if [ "$BRANCH_TYPE" = "local" ]; then \
 
 # Editable install (fast - dependencies already installed via constraints)
 # Clean up __pycache__/tests/pyc in same RUN to avoid writing ~28k files to layer
+# The Cargo cache mounts keep the crates fetched for the Rust extensions out of the image.
 RUN --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/root/.cargo/git \
     cd /sgl-workspace/sglang \
     && uv pip install --no-deps -e "python[${BUILD_TYPE}]" \
     && kernels lock python \
@@ -619,12 +682,29 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 ENV SGLANG_RUST_BUILD_MODE=never
 
 
-# Install pre-built gateway artifacts from parallel builder
-COPY --from=gateway_builder /build/sgl-model-gateway-bin /opt/sglang/bin/sgl-model-gateway
-COPY --from=gateway_builder /build/gateway_wheels /tmp/gateway_wheels
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv pip install --reinstall /tmp/gateway_wheels/*.whl \
-    && rm -rf /tmp/gateway_wheels
+# Install the pre-built router from the parallel builder
+COPY --from=router_builder /build/sgl-router-bin /opt/sglang/bin/sgl-router
+
+# sgl-nvidia-mega: the NVIDIA megakernel plugin, inert unless a server passes
+# --enable-nvidia-megakernel. Installed with CUDA >= 12.9 only (its kernels are
+# SM103, compiled at runtime); disable with --build-arg ENABLE_SGL_NVIDIA_MEGA=0.
+ARG ENABLE_SGL_NVIDIA_MEGA
+RUN --mount=type=bind,from=mega_source,source=/src,target=/tmp/mega-src \
+    --mount=type=cache,target=/root/.cache/uv \
+    if [ "${ENABLE_SGL_NVIDIA_MEGA}" != "1" ]; then \
+        echo "[sgl-nvidia-mega] skip (ENABLE_SGL_NVIDIA_MEGA=${ENABLE_SGL_NVIDIA_MEGA})"; \
+    elif ! printf '%s\n' 12.9 "${CUDA_VERSION}" | sort -V -C; then \
+        echo "[sgl-nvidia-mega] skip (CUDA_VERSION=${CUDA_VERSION} < 12.9)"; \
+    else \
+        mkdir -p /sgl-workspace/sgl-nvidia-mega \
+        && cp -a /tmp/mega-src/. /sgl-workspace/sgl-nvidia-mega/ \
+        && cd /sgl-workspace/sgl-nvidia-mega \
+        && git rev-parse HEAD > /sgl-workspace/sgl-nvidia-mega.commit \
+        && echo "[sgl-nvidia-mega] revision=$(cat /sgl-workspace/sgl-nvidia-mega.commit)" \
+        && uv pip install --no-deps -e . \
+        && cd / \
+        && python3 -c "from importlib.metadata import entry_points; assert any(e.name == 'nvidia_megakernel' for e in entry_points(group='sglang.srt.plugins')), 'sgl-nvidia-mega plugin not registered'"; \
+    fi
 
 # Set workspace directory
 WORKDIR /sgl-workspace/sglang
@@ -691,6 +771,7 @@ RUN --mount=type=cache,target=/var/cache/apt,id=runtime-apt \
     # Runtime libraries
     libopenmpi3 \
     libnuma1 \
+    numactl \
     libibverbs1 \
     libibumad3 \
     librdmacm1 \
@@ -767,8 +848,8 @@ COPY --from=framework_final /opt/sglang/bin/pip* /opt/sglang/bin/
 # Copy SGLang workspace
 COPY --from=framework_final /sgl-workspace /sgl-workspace
 
-# Copy sgl-model-gateway binary
-COPY --from=framework_final /opt/sglang/bin/sgl-model-gateway /opt/sglang/bin/sgl-model-gateway
+# Copy sgl-router binary
+COPY --from=framework_final /opt/sglang/bin/sgl-router /opt/sglang/bin/sgl-router
 
 # Copy sglang binary
 COPY --from=framework_final /opt/sglang/bin/sglang /opt/sglang/bin/sglang
@@ -788,6 +869,15 @@ COPY --from=framework_final /usr/src/gdrdrv-2.5.1 /usr/src/gdrdrv-2.5.1
 # Fix DeepEP IBGDA symlink in runtime
 RUN ln -sf /usr/lib/$(uname -m)-linux-gnu/libmlx5.so.1 /usr/lib/$(uname -m)-linux-gnu/libmlx5.so \
     && ldconfig
+
+# Install the AWS EFA userspace, as in the framework image. Runs after the
+# site-packages copy because the script checks NIXL's LIBFABRIC plugin.
+ARG EFA_INSTALLER_VERSION
+ARG EFA_INSTALLER_SHA256
+RUN --mount=type=bind,source=scripts/install_efa.sh,target=/tmp/install_efa.sh \
+    bash /tmp/install_efa.sh
+ENV LD_LIBRARY_PATH="/opt/amazon/efa/lib:${LD_LIBRARY_PATH}" \
+    PATH="/opt/amazon/efa/bin:${PATH}"
 
 WORKDIR /sgl-workspace/sglang
 

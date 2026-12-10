@@ -9,9 +9,6 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_xpu
-
-_is_xpu = is_xpu()
 
 
 def make_name(name: str) -> str:
@@ -28,8 +25,17 @@ def _jit_mask_topk_module():
 
 
 @cache_once
+def _jit_mask_topk_cast_to_i64_module():
+    return load_jit(
+        make_name("mask_topk_cast_to_i64"),
+        cuda_files=["sail/mask_topk_ids_to_int64.cuh"],
+        cuda_wrappers=[("run", "MaskCastInt64Kernel::run")],
+    )
+
+
+@cache_once
 def _jit_hash_topk_module():
-    args = make_cpp_args("act_sqrt_softplus", is_arch_support_pdl())
+    args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
         make_name("hash_topk"),
         *args,
@@ -39,8 +45,19 @@ def _jit_hash_topk_module():
 
 
 @cache_once
-def _jit_mega_moe_pre_dispatch_module(quant_group_size: int, write_shared_sf: bool):
-    args = make_cpp_args(quant_group_size, is_arch_support_pdl(), write_shared_sf)
+def _jit_mega_moe_pre_dispatch_module(
+    quant_group_size: int,
+    write_shared_sf: bool,
+    copy_topk: bool = True,
+    mask_padding: bool = False,
+):
+    args = make_cpp_args(
+        quant_group_size,
+        is_arch_support_pdl(),
+        write_shared_sf,
+        copy_topk,
+        mask_padding,
+    )
     return load_jit(
         make_name("mega_moe_pre_dispatch"),
         *args,
@@ -72,43 +89,19 @@ def _jit_silu_mul_quant_varlen_module(
     )
 
 
-@cache_once
-def _jit_silu_mul_quant_contig_module(
-    quant_group_size: int,
-    scale_ue8m0: bool,
-    swizzle: bool,
-    apply_swiglu_limit: bool,
-):
-    args = make_cpp_args(
-        quant_group_size,
-        scale_ue8m0,
-        swizzle,
-        is_arch_support_pdl(),
-        apply_swiglu_limit,
-    )
-    return load_jit(
-        make_name("silu_mul_quant_contig"),
-        *args,
-        cuda_files=["deepseek_v4/silu_and_mul_masked_post_quant.cuh"],
-        cuda_wrappers=[("run", f"SiluAndMulContigPostQuantKernel<{args}>::run")],
-        extra_cuda_cflags=["-use_fast_math"],
-    )
-
-
-@cache_once
-def _jit_silu_and_mul_clamp_module(dtype: torch.dtype):
-    args = make_cpp_args(dtype, is_arch_support_pdl())
-    return load_jit(
-        make_name("silu_and_mul_clamp"),
-        *args,
-        cuda_files=["deepseek_v4/silu_and_mul_masked_post_quant.cuh"],
-        cuda_wrappers=[("run", f"SiluAndMulClampKernel<{args}>::run")],
-        extra_cuda_cflags=["-use_fast_math"],
-    )
-
-
 def mask_topk_ids(topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor):
     return _jit_mask_topk_module().run(topk_ids, num_token_non_padded)
+
+
+def mask_topk_ids_to_int64(
+    topk_ids: torch.Tensor, num_token_non_padded: torch.Tensor
+) -> torch.Tensor:
+    """Fuse the padding mask with the int32->int64 cast; the input is not modified."""
+    out = torch.empty_like(topk_ids, dtype=torch.int64)
+    if topk_ids.numel() == 0:
+        return out
+    _jit_mask_topk_cast_to_i64_module().run(topk_ids, out, num_token_non_padded)
+    return out
 
 
 def hash_topk(
@@ -165,10 +158,18 @@ def mega_moe_pre_dispatch(
     *,
     shared_x_sf: Optional[torch.Tensor] = None,
     shared_block_m: int = 0,
+    copy_topk: bool = True,
+    topk_weight_scale: float = 1.0,
+    num_token_non_padded: Optional[torch.Tensor] = None,
 ) -> None:
+    if x.shape[0] == 0 and x.stride(0) != x.shape[1]:
+        x = x.new_empty(x.shape)
     # shared_block_m must match the consuming MoE's paged scale layout
     module = _jit_mega_moe_pre_dispatch_module(
-        quant_group_size, shared_x_sf is not None
+        quant_group_size,
+        shared_x_sf is not None,
+        copy_topk,
+        num_token_non_padded is not None,
     )
     module.run(
         x,
@@ -180,21 +181,9 @@ def mega_moe_pre_dispatch(
         buf_topk_weights,
         shared_x_sf,
         shared_block_m,
+        topk_weight_scale,
+        num_token_non_padded,
     )
-
-
-def silu_and_mul_clamp(
-    input: torch.Tensor,
-    output: torch.Tensor,
-    swiglu_limit: float,
-) -> None:
-    if _is_xpu:
-        from sgl_kernel import silu_and_mul_clamp
-
-        silu_and_mul_clamp(input, output, float(swiglu_limit))
-    else:
-        module = _jit_silu_and_mul_clamp_module(input.dtype)
-        module.run(input, output, float(swiglu_limit))
 
 
 def silu_and_mul_masked_post_quant(
@@ -219,29 +208,6 @@ def silu_and_mul_masked_post_quant(
         output_scale,
         masked_m,
         topk,
-        transposed,
-        float(swiglu_limit) if apply_swiglu_limit else 0.0,
-    )
-
-
-def silu_and_mul_contig_post_quant(
-    input: torch.Tensor,
-    output: torch.Tensor,
-    output_scale: torch.Tensor,
-    quant_group_size: int,
-    scale_ue8m0: bool = False,
-    transposed: bool = False,
-    swiglu_limit: Optional[float] = None,
-    swizzle: bool = False,
-) -> None:
-    apply_swiglu_limit = swiglu_limit is not None
-    module = _jit_silu_mul_quant_contig_module(
-        quant_group_size, scale_ue8m0, swizzle, apply_swiglu_limit
-    )
-    module.run(
-        input,
-        output,
-        output_scale,
         transposed,
         float(swiglu_limit) if apply_swiglu_limit else 0.0,
     )
