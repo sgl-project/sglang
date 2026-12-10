@@ -489,6 +489,48 @@ def _run_trtllm_prepared_routing_moe(
     )
 
 
+def _pad_w13_tensor(
+    tensor: torch.Tensor,
+    intermediate: int,
+    padded_intermediate: int,
+    is_gated: bool,
+    padded_k: int | None = None,
+) -> torch.Tensor:
+    """Zero-pad a W13 weight or row-aligned scale tensor, preserving gated halves."""
+    if tensor.dim() != 3:
+        raise ValueError(f"Expected 3D W13 tensor, got shape {tuple(tensor.shape)}")
+    if padded_intermediate < intermediate:
+        raise ValueError(
+            f"padded_intermediate ({padded_intermediate}) must be >= "
+            f"intermediate ({intermediate})"
+        )
+    expected_rows = (2 if is_gated else 1) * intermediate
+    if tensor.shape[1] != expected_rows:
+        raise ValueError(
+            f"Expected W13 dim-1 size {expected_rows} "
+            f"(is_gated={is_gated}, intermediate={intermediate}), "
+            f"got {tensor.shape[1]}"
+        )
+    num_experts = tensor.shape[0]
+    k_dim = tensor.shape[2]
+    out_k = k_dim if padded_k is None else padded_k
+    if out_k < k_dim:
+        raise ValueError(f"padded_k ({out_k}) must be >= input K dim ({k_dim})")
+    padded_gate_up = (2 if is_gated else 1) * padded_intermediate
+    padded = tensor.new_zeros((num_experts, padded_gate_up, out_k))
+    if is_gated:
+        # Gated W13 packs two [intermediate, K] halves along dim 1; pad each
+        # half independently so gated-act row reordering splits on the true
+        # boundary instead of shifting the second half into the first.
+        padded[:, :intermediate, :k_dim] = tensor[:, :intermediate, :]
+        padded[:, padded_intermediate : padded_intermediate + intermediate, :k_dim] = (
+            tensor[:, intermediate:, :]
+        )
+    else:
+        padded[:, :intermediate, :k_dim] = tensor
+    return padded
+
+
 def _align_fp8_moe_weights(
     w13: torch.Tensor,
     w2: torch.Tensor,
@@ -512,11 +554,7 @@ def _align_fp8_moe_weights(
         min_alignment,
     )
 
-    up_mult = 2 if is_gated else 1
-    padded_gate_up = up_mult * padded_intermediate
-
-    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, w13.shape[2]))
-    padded_w13[:, : w13.shape[1], :] = w13
+    padded_w13 = _pad_w13_tensor(w13, intermediate, padded_intermediate, is_gated)
 
     padded_w2 = w2.new_zeros((num_experts, hidden_size, padded_intermediate))
     padded_w2[:, :, :intermediate] = w2
@@ -555,7 +593,10 @@ def align_fp8_moe_weights_for_flashinfer_trtllm(
     # Pad for kernel alignment (non-gated needs 128, gated needs 16)
     min_alignment = 16 if is_gated else 128
     w13_weight, w2_weight, _ = _align_fp8_moe_weights(
-        w13_weight, w2_weight, is_gated, min_alignment
+        w13_weight,
+        w2_weight,
+        is_gated=is_gated,
+        min_alignment=min_alignment,
     )
     num_experts, gate_up_dim, hidden = w13_weight.shape
 
@@ -649,25 +690,24 @@ def _align_mxfp8_moe_weights(
         min_alignment,
     )
 
-    up_mult = 2 if is_gated else 1
-    padded_gate_up = up_mult * padded_intermediate
-
-    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, w13.shape[2]))
-    padded_w13[:, : w13.shape[1], :] = w13
+    padded_w13 = _pad_w13_tensor(w13, intermediate, padded_intermediate, is_gated)
 
     padded_w2 = w2.new_zeros((num_experts, hidden_size, padded_intermediate))
     padded_w2[:, :, :intermediate] = w2
 
-    padded_w13_scale = w13_scale.new_zeros(
-        (num_experts, padded_gate_up, w13_scale.shape[2])
+    padded_w13_scale = _pad_w13_tensor(
+        w13_scale, intermediate, padded_intermediate, is_gated
     )
-    padded_w13_scale[:, : w13_scale.shape[1], :] = w13_scale
 
-    # Scale's last dim tracks intermediate / block_size (MXFP8 block_size = 32)
-    scale_block_k = intermediate // w2_scale.shape[2] if w2_scale.shape[2] > 0 else 32
-    padded_w2_scale = w2_scale.new_zeros(
-        (num_experts, hidden_size, padded_intermediate // scale_block_k)
-    )
+    # Scale's last dim tracks ceil(intermediate / 32) (MXFP8 block_size = 32)
+    scale_block_k = 32
+    padded_scale_k = -(padded_intermediate // -scale_block_k)
+    if padded_scale_k < w2_scale.shape[2]:
+        raise ValueError(
+            f"padded_w2_scale K ({padded_scale_k}) is smaller than "
+            f"w2_scale.shape[2] ({w2_scale.shape[2]})"
+        )
+    padded_w2_scale = w2_scale.new_zeros((num_experts, hidden_size, padded_scale_k))
     padded_w2_scale[:, :, : w2_scale.shape[2]] = w2_scale
 
     return padded_w13, padded_w13_scale, padded_w2, padded_w2_scale, padded_intermediate
@@ -702,7 +742,12 @@ def align_mxfp8_moe_weights_for_flashinfer_trtllm(layer: Module) -> None:
     # Pad for kernel alignment (non-gated needs 128, gated needs 16)
     min_alignment = 16 if is_gated else 128
     w13_weight, w13_scale, w2_weight, w2_scale, _ = _align_mxfp8_moe_weights(
-        w13_weight, w13_scale, w2_weight, w2_scale, is_gated, min_alignment
+        w13_weight,
+        w13_scale,
+        w2_weight,
+        w2_scale,
+        is_gated=is_gated,
+        min_alignment=min_alignment,
     )
 
     num_experts, gate_up_dim, _ = w13_weight.shape
@@ -829,17 +874,17 @@ def _align_fp4_moe_weights(
         padded_hidden,
     )
 
-    up_mult = 2 if is_gated else 1
-    padded_gate_up = up_mult * padded_intermediate
-
     # w13: [E, gate_up, hidden // 2], scale [E, gate_up, hidden // 16]
-    padded_w13 = w13.new_zeros((num_experts, padded_gate_up, padded_hidden // 2))
-    padded_w13[:, : w13.shape[1], : w13.shape[2]] = w13
-
-    padded_w13_scale = w13_scale.new_zeros(
-        (num_experts, padded_gate_up, padded_hidden // 16)
+    padded_w13 = _pad_w13_tensor(
+        w13, intermediate, padded_intermediate, is_gated, padded_k=padded_hidden // 2
     )
-    padded_w13_scale[:, : w13_scale.shape[1], : w13_scale.shape[2]] = w13_scale
+    padded_w13_scale = _pad_w13_tensor(
+        w13_scale,
+        intermediate,
+        padded_intermediate,
+        is_gated,
+        padded_k=padded_hidden // 16,
+    )
 
     # w2: [E, hidden, intermediate // 2], scale [E, hidden, intermediate // 16]
     padded_w2 = w2.new_zeros((num_experts, padded_hidden, padded_intermediate // 2))
