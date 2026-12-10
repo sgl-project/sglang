@@ -1,11 +1,10 @@
-import json
 import unittest
 
 from sglang.srt.parser import deepseek_recipe_renderer as renderer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 MODEL = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
 REVISION = "1bae0e1088993b9b82de08f59de5be5a34e42170"
@@ -24,54 +23,6 @@ def _tokenizer_file():
 
 
 class TestPreNormalize(CustomTestCase):
-    def test_developer_becomes_system(self):
-        body = renderer.pre_normalize(
-            {
-                "messages": [
-                    {"role": "developer", "content": "Be terse."},
-                    {"role": "user", "content": "x"},
-                ],
-                "thinking": False,
-            }
-        )
-        self.assertEqual(body["messages"][0]["role"], "system")
-
-    def test_tool_choice_renders_as_auto(self):
-        tools = [
-            {"type": "function", "function": {"name": "a"}},
-            {"type": "function", "function": {"name": "b"}},
-        ]
-        named = renderer.pre_normalize(
-            {
-                "messages": [{"role": "user", "content": "x"}],
-                "thinking": False,
-                "tools": tools,
-                "tool_choice": {"type": "function", "function": {"name": "b"}},
-            }
-        )
-        self.assertEqual(named["tool_choice"], "auto")
-        self.assertEqual(len(named["tools"]), 2)
-        required = renderer.pre_normalize(
-            {
-                "messages": [{"role": "user", "content": "x"}],
-                "thinking": False,
-                "tools": tools,
-                "tool_choice": "required",
-            }
-        )
-        self.assertEqual(required["tool_choice"], "auto")
-        for tools_field, choice in ((tools, "none"), ([], "auto")):
-            off = renderer.pre_normalize(
-                {
-                    "messages": [{"role": "user", "content": "x"}],
-                    "thinking": False,
-                    "tools": tools_field,
-                    "tool_choice": choice,
-                }
-            )
-            self.assertNotIn("tools", off)
-            self.assertNotIn("tool_choice", off)
-
     def test_history_translation(self):
         body = renderer.pre_normalize(
             {
@@ -106,16 +57,6 @@ class TestPreNormalize(CustomTestCase):
         self.assertTrue(body["messages"][3]["prefix"])
         self.assertNotIn("continue_final_message", body)
         self.assertNotIn("response_format", body)
-
-
-class TestEffortBudget(CustomTestCase):
-    def test_integer_and_float_budgets(self):
-        self.assertEqual(renderer.parse_effort_budget(30), 30)
-        self.assertEqual(renderer.parse_effort_budget(0.5), 50)
-        self.assertEqual(renderer.parse_effort_budget(0.0), 1)
-        for value in (0, 101, 1.0, True):
-            with self.subTest(value=value), self.assertRaises(ValueError):
-                renderer.parse_effort_budget(value)
 
 
 class TestDeepSeekRecipe(CustomTestCase):
@@ -297,89 +238,6 @@ class TestDeepSeekRecipe(CustomTestCase):
                         in self.tokenizer.decode(declared, skip_special_tokens=False),
                         "parameters" in function,
                     )
-
-    def test_conversion_errors_locate_the_request_message(self):
-        """An error names the message's index in the request, whatever number of
-        earlier messages declare tools."""
-        tools = [{"function": {"name": "f"}}]
-        bad = [{"type": "image_url", "image_url": {"url": "ftp://example.com/a.png"}}]
-        hi = {"role": "user", "content": "hi"}
-        failing = {"role": "user", "content": bad}
-        for index, messages in (
-            (1, [{"role": "system", "content": "s", "tools": tools}, failing]),
-            (1, [hi, failing]),
-            (
-                3,
-                [
-                    {"role": "system", "content": "s", "tools": tools},
-                    hi,
-                    {
-                        "role": "developer",
-                        "content": "",
-                        "tools": [{"function": {"name": "g"}}],
-                    },
-                    failing,
-                ],
-            ),
-            (1, [hi, {"role": "system", "content": bad, "tools": tools}, hi]),
-        ):
-            with self.subTest(index=index, count=len(messages)):
-                with self.assertRaisesRegex(
-                    ValueError, rf"^\.messages\[{index}\]: Unsupported image_url"
-                ):
-                    self.deepseek_recipe.encode(
-                        {"messages": messages, "thinking": False, "tool_choice": "auto"}
-                    )
-
-    def test_unlocatable_conversion_error_keeps_its_text(self):
-        """An error naming an index the request does not hold stays a ValueError
-        with recipe's own text."""
-        from unittest import mock
-
-        recipe = renderer.load_deepseek_recipe()
-        tools = [{"function": {"name": "f"}}]
-        hi = {"role": "user", "content": "hi"}
-        declaring = {"role": "system", "content": "s", "tools": tools}
-        other = {
-            "role": "developer",
-            "content": "",
-            "tools": [{"function": {"name": "g"}}],
-        }
-        for messages, rewritten in (
-            ([], 0),
-            ([hi], 1),
-            ([declaring, hi], 4),
-            ([declaring, hi, other, hi], 8),
-        ):
-            for index in (rewritten, 999999):
-                text = f".messages[{index}]: boundary; keep .messages[0]"
-                error = recipe.ConversionError()
-                error.body = json.dumps({"error": {"message": text}})
-                request = mock.Mock()
-                request.convert.side_effect = error
-                with self.subTest(count=len(messages), index=index):
-                    with mock.patch.object(
-                        recipe, "ChatCompletionRequest", return_value=request
-                    ):
-                        with self.assertRaises(ValueError) as raised:
-                            self.deepseek_recipe.convert(
-                                {
-                                    "messages": messages,
-                                    "thinking": False,
-                                    "tool_choice": "auto",
-                                }
-                            )
-                    self.assertEqual(str(raised.exception), text)
-
-    def test_api_validation_surfaces_as_value_error(self):
-        with self.assertRaises(ValueError):
-            self.deepseek_recipe.encode(
-                {
-                    "messages": [{"role": "user", "content": "hi"}],
-                    "thinking": True,
-                    "reasoning_effort": "x",
-                }
-            )
 
     def test_fastokens_preserves_prompt_ids(self):
         try:

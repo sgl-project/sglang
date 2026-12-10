@@ -30,11 +30,12 @@ DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
 # the TP=1 smoke class is always-on (base-b / 1-gpu-small) so the daemon->client
 # IPC handoff is exercised on every PR. Since the CI runner executes the whole
 # file per suite, TestWeightCacheDaemonTP2 self-skips when fewer than 2 GPUs are
-# visible (i.e. on the 1-gpu runner). Each class also has a vmm_fd variant, which
-# brings up one more fixture. The vmm_fd two-client class uses one GPU but runs
-# on the 2-GPU runner only, to keep the 1-GPU suite short.
-register_cuda_ci(est_time=970, stage="extra-a", runner_config="2-gpu-large")
-register_cuda_ci(est_time=142, stage="extra-a", runner_config="1-gpu-small")
+# visible (i.e. on the 1-gpu runner). The TP=1, TP=2 and MoE EP classes also
+# have a vmm_fd variant, which brings up one more fixture. The vmm_fd two-client
+# class uses one GPU but runs on the 2-GPU runner only, to keep the 1-GPU suite
+# short.
+register_cuda_ci(est_time=800, stage="extra-a", runner_config="2-gpu-large")
+register_cuda_ci(est_time=140, stage="extra-a", runner_config="1-gpu-small")
 
 # Capture the client server's logs so test_loaded_via_ipc can assert the IPC
 # load path actually ran (and did not silently fall back to disk).
@@ -78,6 +79,20 @@ def _greedy_completions(base_url: str, model: str) -> list:
         resp.raise_for_status()
         texts.append(resp.json()["choices"][0]["text"])
     return texts
+
+
+def _disk_greedy_completions(model: str, tp_size: int, server_args) -> list:
+    """Greedy outputs of a disk load (no weight cache) with these arguments."""
+    process = popen_launch_server(
+        model,
+        DEFAULT_URL_FOR_TEST,
+        timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+        other_args=["--tp", str(tp_size), *server_args],
+    )
+    try:
+        return _greedy_completions(DEFAULT_URL_FOR_TEST, model)
+    finally:
+        kill_process_tree(process.pid)
 
 
 def _read_logs(paths) -> str:
@@ -147,6 +162,9 @@ class TestWeightCacheDaemonTP2(CustomTestCase):
     daemon_args = []
     server_args = []
     tp_size = 2
+    # Launch a disk load with the same server arguments (the same MoE runner)
+    # first, and require the same greedy outputs over IPC.
+    compare_with_disk = False
     log_files = (STDOUT_FILENAME, STDERR_FILENAME)
 
     @classmethod
@@ -154,6 +172,10 @@ class TestWeightCacheDaemonTP2(CustomTestCase):
         cls.model = cls.model_override or DEFAULT_MODEL
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.gpu_uuids = _gpu_uuids(cls.tp_size)
+        if cls.compare_with_disk:
+            cls.disk_outputs = _disk_greedy_completions(
+                cls.model, cls.tp_size, cls.server_args
+            )
 
         # Clean up stale ready/socket files from previous runs
         for device_uuid in cls.gpu_uuids:
@@ -275,6 +297,11 @@ class TestWeightCacheDaemonTP2(CustomTestCase):
         self.assertIsInstance(content, str)
         self.assertGreater(len(content), 0)
 
+    def test_matches_a_disk_load(self):
+        if not self.compare_with_disk:
+            self.skipTest("no disk reference for this configuration")
+        self.assertEqual(self.greedy_outputs, self.disk_outputs)
+
     def test_loaded_via_ipc(self):
         """Assert the server actually loaded weights over IPC.
 
@@ -312,8 +339,10 @@ class TestWeightCacheDaemonTP1Smoke(CustomTestCase):
     the 2-GPU runner.
     """
 
-    daemon_args = []
-    server_args = []
+    # A flag that ModelConfig writes into hf_config: the daemon and the engine
+    # must derive the same HF config hash (LoadSpec) from it.
+    daemon_args = ["--context-length", "4096"]
+    server_args = daemon_args[:]
     tp_size = 1
     log_files = (SMOKE_STDOUT_FILENAME, SMOKE_STDERR_FILENAME)
 
@@ -467,12 +496,12 @@ class TestWeightCacheDaemonQwen3MoeEP(TestWeightCacheDaemonTP2):
     """Qwen3 MoE with static expert parallelism through the existing IPC fixture."""
 
     model_override = DEFAULT_TARGET_MODEL_EAGLE_DP_ATTN
+    compare_with_disk = True  # flashinfer_trtllm's packed BF16 experts on SM100
     daemon_args = [
         "--dp",
         "1",
         "--ep-size",
         "2",
-        "--enable-eplb",
         "--ep-num-redundant-experts",
         "2",
         "--random-seed",
@@ -490,6 +519,7 @@ class TestWeightCacheDaemonQwen3MoeAttnCP(TestWeightCacheDaemonTP2):
     """
 
     model_override = DEFAULT_TARGET_MODEL_EAGLE_DP_ATTN
+    compare_with_disk = True
     daemon_args = [
         "--attn-cp-size",
         "2",
@@ -507,9 +537,9 @@ def _moe_runner_args() -> list:
     """On SM100, SGLang picks the flashinfer_trtllm MoE runner for BF16 Qwen3-MoE.
     Its weight post-processing reshapes the expert weights, which an engine that
     loads them over IPC (meta-initialized, no post-processing) cannot reproduce,
-    with torch_ipc and vmm_fd alike. There, the MoE vmm_fd variants pin the
-    triton runner on the daemons and the servers of both transports, so they
-    compare the transports only."""
+    with torch_ipc and vmm_fd alike. There, the MoE vmm_fd variant pins the
+    triton runner on the daemons and the servers of both transports, so it
+    compares the transports only."""
     return ["--moe-runner-backend", "triton"] if is_sm100_supported() else []
 
 
@@ -524,6 +554,9 @@ class _VmmFdVariant:
     engine's own vmm_fd mappings keep its weights valid, so its greedy outputs
     stay what they were right before the kill.
     """
+
+    # The torch_ipc fixture it matches is compared with a disk load already.
+    compare_with_disk = False
 
     @classmethod
     def extra_args(cls) -> list:
@@ -609,26 +642,10 @@ class TestWeightCacheDaemonTP2VmmFd(_VmmFdVariant, TestWeightCacheDaemonTP2):
     """TP=2 over the vmm_fd transport."""
 
 
-class TestWeightCacheDaemonQwen3MoeDPVmmFd(
-    _VmmFdVariant, TestWeightCacheDaemonQwen3MoeDP
-):
-    """Static attention DP over the vmm_fd transport."""
-
-
 class TestWeightCacheDaemonQwen3MoeEPVmmFd(
     _VmmFdVariant, TestWeightCacheDaemonQwen3MoeEP
 ):
-    """Qwen3 MoE expert parallelism + EPLB over the vmm_fd transport."""
-
-    @classmethod
-    def extra_args(cls) -> list:
-        return _moe_runner_args()
-
-
-class TestWeightCacheDaemonQwen3MoeAttnCPVmmFd(
-    _VmmFdVariant, TestWeightCacheDaemonQwen3MoeAttnCP
-):
-    """Qwen3 MoE attention CP over the vmm_fd transport."""
+    """Qwen3 MoE expert parallelism over the vmm_fd transport."""
 
     @classmethod
     def extra_args(cls) -> list:

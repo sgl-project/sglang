@@ -83,13 +83,13 @@ Prefill CP can coexist with supported speculative-decoding configurations. The C
 
 ### Prefill CP × CUDA graphs
 
-The shared CP breakable-prefill-graph path currently requires `zigzag`, the `trtllm_mha` prefill backend, PP=1, and attention CP size equal to TP size. It uses CP-local static input buffers and selects capture buckets large enough for each rank's padded input. Support for combining other attention backends with prefill CP and Breakable CUDA Graph is under development.
+The shared CP breakable-prefill-graph path currently requires `zigzag`, the `trtllm_mha` prefill backend, and attention CP size equal to TP size. It uses CP-local static input buffers and selects capture buckets large enough for each rank's padded input. With PP, prefill graph replay is opt-in (`--cuda-graph-backend-prefill breakable`), and pipeline stages exchange CP-local hidden states. Support for combining other attention backends with prefill CP and Breakable CUDA Graph is under development.
 
 ### Prefill CP × PD disaggregation and DSA cache LayerSplit
 
 In supported DSA deployments, `--enable-dsa-cache-layer-split` distributes GPU KV/indexer cache layers across CP ranks to reduce per-rank cache memory. Each rank owns a range of layers and uses scratch storage for remote-layer data. This is layer-wise cache ownership, separate from the interleave token assignment used for computation, and is not applied to draft workers.
 
-LayerSplit requires a PD prefill worker (`--disaggregation-mode prefill`), `--enable-prefill-cp --cp-strategy interleave`, and PP=1. It currently supports the `mooncake` and `mooncake_tcp` transfer backends. Do not enable LayerSplit on decode or non-PD workers; the decode side receives full cache shards through PD transfer. Use the [PD disaggregation guide](https://docs.sglang.io/docs/advanced_features/pd_disaggregation) and model-specific launch recipes to configure both sides of the transfer; enabling prefill CP alone does not configure a PD deployment.
+LayerSplit requires a PD prefill worker (`--disaggregation-mode prefill`), `--enable-prefill-cp --cp-strategy interleave`, and PP=1. It currently supports the `mooncake` and `mooncake_tcp` transfer backends, and `nixl` on GPU. Do not enable LayerSplit on decode or non-PD workers; the decode side receives full cache shards through PD transfer. Use the [PD disaggregation guide](https://docs.sglang.io/docs/advanced_features/pd_disaggregation) and model-specific launch recipes to configure both sides of the transfer; enabling prefill CP alone does not configure a PD deployment.
 
 ## Usage and Examples
 
@@ -106,11 +106,11 @@ CP subdivides the existing TP world; it does not add another GPU multiplier. Wit
 ```text
 TP world size = attention DP size × attention CP size × attention TP size
 
-Example: --tp 4 --dp 1 --attn-cp-size 2
+Example: --tp 4 --attn-dp-size 1 --attn-cp-size 2
          → one attention DP group, CP=2, attention TP=2
 ```
 
-The server requires `--tp` to be divisible by `--dp × --attn-cp-size`. The attention layout does not by itself specify the dense FFN or MoE layout; those use their own parallelism settings.
+The server requires `--tp` to be divisible by `--attn-dp-size × --attn-cp-size`. The attention layout does not by itself specify the dense FFN or MoE layout; those use their own parallelism settings.
 
 <Warning>
 For DSA models, such as the GLM-5 series and DeepSeek V3.2, use `interleave`; `zigzag` is currently unavailable. Do not use a smaller `--attn-cp-size` to request hybrid attention TP/CP for DSA models. Broader compatibility is planned for future support.
