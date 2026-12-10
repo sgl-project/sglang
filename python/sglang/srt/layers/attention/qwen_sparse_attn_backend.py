@@ -2533,7 +2533,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         packed_k, packed_v = self._get_fa2_scratch(
             scratch_capacity,
             k_buffer.shape[1],
-            k_buffer.shape[2] * (1 if kv_scales is None else 2),
+            k_buffer.shape[2],
             q.dtype,
             k_buffer.device,
         )
