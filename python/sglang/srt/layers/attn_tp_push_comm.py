@@ -92,14 +92,11 @@ def initialize_attn_tp_push_comm(*, hidden_size: int, uses_megamoe: bool) -> Non
     )
 
     get_resources().attn_tp_push_comm = None
+    if not uses_megamoe or not is_cuda():
+        return
     parallel = get_parallel()
     group = parallel.attn_tp_group
-    if (
-        not uses_megamoe
-        or not is_cuda()
-        or group.world_size != 2
-        or parallel.attn_tp_size == parallel.tp_size
-    ):
+    if group.world_size != 2 or parallel.attn_tp_size == parallel.tp_size:
         return
     device = torch.device("cuda", torch.cuda.current_device())
     if not in_one_nvlink_domain(group.cpu_group, device):

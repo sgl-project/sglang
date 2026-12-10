@@ -646,6 +646,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             sampling_params,
                             processed_messages.reasoning_end_token_ids,
                         )
+                    self._set_answer_frame_off(sampling_params)
                     # _process_messages set skip_special_tokens on a chat_request
                     # we then discard, so re-apply it to the engine sampling dict.
                     if processed_messages is not None and (
@@ -889,6 +890,13 @@ class OpenAIServingResponses(OpenAIServingChat):
             stop=request.stop,
             reasoning_effort=(request.reasoning.effort if request.reasoning else None),
             chat_template_kwargs=request.chat_template_kwargs,
+            # Only for a frame whose template states the format: other renderers
+            # and parsers read response_format, which /v1/responses never set.
+            response_format=(
+                request.chat_response_format()
+                if self._template_states_response_format
+                else None
+            ),
         )
         chat_request._template_tools = self._response_tools_to_template_tools(request)
         self._prepare_reasoning_effort(chat_request)

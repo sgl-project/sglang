@@ -372,19 +372,12 @@ def allocate_mega_moe_buffers(model: torch.nn.Module) -> None:
     a2a_backend = get_moe_a2a_backend()
     if not a2a_backend.is_megamoe() or _use_amd_flydsl_mega_moe(a2a_backend):
         return
-    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
-
     buffers = {}
     for module in model.modules():
-        if isinstance(module, DeepseekV2MoE) and is_mega_moe_experts_ready(
-            module.experts
-        ):
-            buf = _mega_moe_buffer(module)
-            buffers[id(buf)] = buf
-        elif callable(getattr(module, "mega_moe_buffer", None)) and (
+        # Each MoE block that can run MegaMoE sizes its own buffer.
+        if callable(getattr(module, "mega_moe_buffer", None)) and (
             is_mega_moe_experts_ready(module.experts)
         ):
-            # A model-owned MoE block that sizes its own buffer.
             buf = module.mega_moe_buffer()
             buffers[id(buf)] = buf
     if buffers:
