@@ -1444,28 +1444,21 @@ class KVCacheConfigurator:
             swa_v_head_dim=mc.swa_v_head_dim,
         )
 
-    def _unified_host_names(self) -> tuple:
-        """The sub-pools this runner's unified plan holds, by name, owner first."""
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
+    def _placement_context(self):
+        """What the fused-draft placement reads of this runner's unified plan:
+        the lifetimes its layers declare, which name the plan's sub-pools."""
+        from sglang.srt.mem_cache.kv.decl import target_lifetimes
+        from sglang.srt.mem_cache.layout.fused_draft import PlacementContext
 
-        return sub_pool_names(self._kv_layer_decls())
+        return PlacementContext(
+            target_lifetimes=target_lifetimes(self._kv_layer_decls()),
+            dcp_size=get_parallel().attn_dcp_size,
+        )
 
     def _unified_target_windows(self) -> tuple:
         """The windows this runner's layers declare, as the plan names its
         window sub-pools by them."""
-        from sglang.srt.mem_cache.kv.decl import WindowLifetime
-
-        return tuple(
-            sorted(
-                {
-                    part.lifetime.window
-                    for decl in self._kv_layer_decls()
-                    for part in decl.parts
-                    if isinstance(part.lifetime, WindowLifetime)
-                },
-                key=lambda window: WindowLifetime(window=window).retention(),
-            )
-        )
+        return self._placement_context().target_windows
 
     @staticmethod
     def _draft_sliding_layer_window(draft_model_config):
@@ -1606,7 +1599,6 @@ class KVCacheConfigurator:
         from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
         from sglang.srt.mem_cache.layout.fused_draft import (
             FusedDraftDecision,
-            PlacementContext,
             draft_kv_profile,
             place_fused_draft,
             window_sharing_refusal,
@@ -1708,11 +1700,7 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
-        ctx = PlacementContext(
-            host_names=self._unified_host_names(),
-            target_windows=self._unified_target_windows(),
-            dcp_size=get_parallel().attn_dcp_size,
-        )
+        ctx = self._placement_context()
         decision = place_fused_draft(
             profile=profile,
             num_runners=num_runners,

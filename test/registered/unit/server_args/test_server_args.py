@@ -4538,6 +4538,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
         )
 
         for arch in (
+            "BailingMoeV3VLForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3VLForConditionalGeneration",
@@ -6651,6 +6652,43 @@ class TestPagedExpertsNumResident(unittest.TestCase):
         for bad in ("0", "-1", "abc", "max", "AUTO", " 12"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 _paged_experts_num_resident(bad)
+
+
+class TestBailingNextnDraftBackend(CustomTestCase):
+    def test_sm100_defaults_only_apply_to_the_builtin_draft(self):
+        from sglang.srt.arg_groups.model_overrides.bailing_moe_v3 import (
+            _bailing_moe_v3_vl_nextn_overrides,
+        )
+
+        with override_platform(is_sm100=True):
+            for algorithm, draft_path, expected in (
+                (
+                    "NEXTN",
+                    None,
+                    {
+                        "speculative_draft_attention_backend": "trtllm_mla",
+                        "page_size": 64,
+                    },
+                ),
+                (
+                    "EAGLE",
+                    "test/target",
+                    {
+                        "speculative_draft_attention_backend": "trtllm_mla",
+                        "page_size": 64,
+                    },
+                ),
+                ("EAGLE", "test/gqa-draft", {}),
+            ):
+                with self.subTest(algorithm=algorithm, draft_path=draft_path):
+                    args = ServerArgs(
+                        model_path="test/target",
+                        speculative_algorithm=algorithm,
+                        speculative_draft_model_path=draft_path,
+                    )
+                    self.assertEqual(
+                        _bailing_moe_v3_vl_nextn_overrides(args, None), expected
+                    )
 
 
 if __name__ == "__main__":
