@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import triton
 
+from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
 from sglang.kernels.ops.attention.aiter_unified_page_table import (
     scatter_ragged_to_page_table_kernel,
     scatter_req_to_token_to_page_table_kernel,
@@ -128,7 +129,9 @@ except ImportError:
     muse_verify_fly_gfx1250 = None
 try:
     from sglang.kernels.ops.attention import muse_extend_tlx
-except ImportError:  # no TLX (neither the uTLX plugin nor fbtriton)
+except ImportError as e:
+    if not tlx_missing(e):
+        raise
     muse_extend_tlx = None
 
 # Imports TLX only on first use, inside muse_verify_tlx.available().

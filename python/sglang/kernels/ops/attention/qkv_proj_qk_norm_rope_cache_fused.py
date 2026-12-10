@@ -15,6 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.jit.utils.tlx_runtime import tlx_missing
 from sglang.kernels.ops.gemm.splitk_tile import (
     lds_bases,
     tile_counters,
@@ -25,7 +26,9 @@ from sglang.kernels.ops.gemm.splitk_tile import (
 
 try:
     from sglang.kernels.ops.gemm.tlx_splitk import tlx_splitk_partial
-except Exception:  # noqa: BLE001  (no TLX: only the Triton loop is compiled)
+except ImportError as e:  # no TLX: only the Triton loop is compiled
+    if not tlx_missing(e):
+        raise
     tlx_splitk_partial = None
 
 D = 64
