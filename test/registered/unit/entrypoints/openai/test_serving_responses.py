@@ -1390,8 +1390,9 @@ INLINE_SYSTEM_TEMPLATE = (
 def test_inline_instruction_keeps_history_prefix(
     encoding_spec, chat_template_name, jinja_template, preserve
 ):
-    """An appended developer instruction stays in place when the renderer supports
-    inline system; hoisting it rewrites the prompt prefix and defeats KV reuse."""
+    """An appended developer instruction stays in place: as a system message when the
+    renderer supports inline system, else as a labelled user turn. Hoisting it into
+    the leading system message rewrites the prompt prefix and defeats KV reuse."""
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     tokenizer_manager = MockTokenizerManager()
     tokenizer_manager.tokenizer.chat_template = jinja_template
@@ -1419,13 +1420,9 @@ def test_inline_instruction_keeps_history_prefix(
             model="x", instructions="Stable instructions", input=history + appended
         )
     )
-    if preserve:
-        assert after[: len(before)] == before
-        assert after[len(before)]["role"] == "system"
-        assert "New instruction" in after[len(before)]["content"]
-    else:
-        assert [m["role"] for m in after].count("system") == 1
-        assert "New instruction" in after[0]["content"]
+    assert after[: len(before)] == before
+    assert after[len(before)]["role"] == ("system" if preserve else "user")
+    assert after[len(before)]["content"] == "Developer instructions:\nNew instruction"
 
 
 @pytest.mark.parametrize("stream", [False, True])

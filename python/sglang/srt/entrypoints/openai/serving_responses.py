@@ -2298,11 +2298,16 @@ class OpenAIServingResponses(OpenAIServingChat):
             return messages
 
         # Most chat templates expect a single leading ``system`` message;
-        # coalesce any ``instructions`` + interleaved ``developer`` entries.
+        # coalesce the ``instructions`` + ``developer`` entries that precede the
+        # conversation. A later one stays in place as a (labelled) user turn,
+        # so an appended instruction keeps the history prefix and its KV cache.
         system_chunks: list[str] = []
         other_msgs: list = []
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "system":
+                if other_msgs:
+                    other_msgs.append({**m, "role": "user"})
+                    continue
                 content = m.get("content")
                 if isinstance(content, str):
                     system_chunks.append(content)
