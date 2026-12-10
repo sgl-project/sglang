@@ -269,7 +269,7 @@ def handle_model_specific_adjustments(server_args: Any):
         and decision_config.get("inference_mode") == "isolated"
     ):
         if (
-            cfg.enable_dp_attention
+            attn_dp_enabled_of(cfg)
             or cfg.enable_torch_compile
             or cfg.speculative_algorithm is not None
         ):
