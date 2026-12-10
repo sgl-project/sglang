@@ -1,6 +1,5 @@
 import asyncio
 import os
-import traceback
 from concurrent.futures.process import BrokenProcessPool
 from typing import Dict, List, Optional, Union
 
@@ -101,7 +100,7 @@ class LlavaImageProcessor(BaseMultimodalProcessor):
         except CLIENT_MEDIA_EXCEPTIONS as error:
             raise ValueError(f"Error while processing image: {error}") from error
         except Exception:
-            logger.error("Exception in TokenizerManager:\n" + traceback.format_exc())
+            logger.exception("Exception in TokenizerManager")
             raise
 
     async def _fetch_remote_image_bytes(self, url):

@@ -15,7 +15,6 @@
 
 import logging
 import signal
-import traceback
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -53,6 +52,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.multi_tokenizer_mixin import MultiHttpWorkerDetokenizerMixin
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
+from sglang.srt.observability.log_redaction import redact_exception_logs
 from sglang.srt.parser.response_template import tool_close_token_ids
 from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import (
@@ -499,12 +499,13 @@ def run_detokenizer_process(
     manager = None
     try:
         manager = detokenizer_manager_class(server_args, port_args)
+        redact_exception_logs()
         if get_serving().tokenizer_worker_num == 1:
             manager.event_loop()
         else:
             manager.multi_http_worker_event_loop()
     except Exception:
-        logger.error(f"DetokenizerManager hit an exception: {traceback.format_exc()}")
+        logger.exception("DetokenizerManager hit an exception")
         if manager is not None:
             manager.maybe_clear_socket_mapping()
         parent_process.send_signal(signal.SIGQUIT)

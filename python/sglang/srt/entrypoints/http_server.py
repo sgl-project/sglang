@@ -218,6 +218,12 @@ from sglang.srt.observability.http_request_metrics import (
     add_http_request_metrics_middleware,
     init_http_request_metrics,
 )
+from sglang.srt.observability.log_redaction import (
+    exception_messages_kept,
+    log_loop_exception,
+    redact_exception_logs,
+    redact_exception_messages,
+)
 from sglang.srt.observability.trace import (
     fastapi_telemetry_disabled_kwargs,
     process_tracing_init,
@@ -480,6 +486,10 @@ async def lifespan(fast_api_app: FastAPI):
             kwargs=warmup_thread_kwargs,
         )
         warmup_thread.start()
+
+        if redact_exception_messages():
+            asyncio.get_running_loop().set_exception_handler(log_loop_exception)
+            redact_exception_logs()
 
         # Start the HTTP server
         yield
@@ -2848,6 +2858,7 @@ def _prepare_on_startup(server_args: ServerArgs) -> bool:
     return False
 
 
+@exception_messages_kept()
 def _wait_and_warmup(
     server_args: ServerArgs,
     launch_callback: Optional[Callable[[], None]] = None,
