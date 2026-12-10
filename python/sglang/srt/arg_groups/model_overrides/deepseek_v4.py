@@ -9,6 +9,7 @@ from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     is_out_of_tree_platform,
     model_config_of,
+    register_dspark_dp_a2a_backends,
     resolve_platform_attention_overrides,
     resolving_view,
 )
@@ -17,6 +18,10 @@ from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_flashinfer_available
 
 logger = logging.getLogger(__name__)
+
+register_dspark_dp_a2a_backends(
+    "DeepseekV4ForCausalLM", ("none", "megamoe", "mori", "deepep")
+)
 
 # The compressed-KV pool's page; its C128 sub-pool hardcodes 256-token pages.
 DSV4_PAGE_SIZE = 256

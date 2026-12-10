@@ -7,12 +7,12 @@ from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import build_processor_fingerprint
+from sglang.srt.multimodal.exact_gpu_image_preprocess import (
+    with_exact_gpu_image_preprocess,
+)
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
-from sglang.srt.multimodal.qwen_vl_exact_image_preprocess import (
-    with_exact_gpu_image_preprocess,
-)
 from sglang.srt.multimodal.serving_preprocessing import (
     apply_npu_image_preprocess_patches,
     fast_image_processor_device,

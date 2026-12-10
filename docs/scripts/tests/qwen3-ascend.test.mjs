@@ -37,8 +37,11 @@ test('Ascend commands preserve editable checkpoint paths containing spaces', () 
   assert.doesNotMatch(command, /\{\{\w+\}\}/);
 });
 
-test('BF16 32B and the partial 235B recipe need no draft checkpoint', () => {
+test('BF16 recipes and the partial 235B recipe need no draft checkpoint', () => {
   for (const cell of [
+    select('a3', '0.6b', 'bf16', 'balanced'),
+    select('a3', '8b', 'bf16', 'balanced'),
+    select('a3', '30b-a3b', 'bf16', 'balanced'),
     select('a2', '32b', 'bf16', 'low-latency'),
     select('a2', '235b-a22b', 'w8a8', 'high-throughput'),
   ]) {
@@ -47,8 +50,8 @@ test('BF16 32B and the partial 235B recipe need no draft checkpoint', () => {
     assert.match(command, /--dtype bfloat16/);
   }
   assert.doesNotMatch(build(select('a2', '32b', 'bf16', 'low-latency')), /--quantization modelslim/);
-  for (const cell of config.cells.filter((entry) => ['8b', '30b-a3b'].includes(entry.match.variant)
-    || (entry.match.variant === '32b' && entry.match.quant === 'w8a8'))) {
+  for (const cell of config.cells.filter((entry) => ['8b', '30b-a3b', '32b'].includes(entry.match.variant)
+    && entry.match.quant === 'w8a8')) {
     assert.match(build(cell), /--speculative-algorithm EAGLE3/);
     assert.ok(build(cell).includes('--speculative-draft-model-path "/models/eagle3-checkpoint"'));
   }
@@ -58,6 +61,9 @@ test('tensor parallel sizes count logical NPU devices rather than allocated A3 c
   for (const [hw, variant, quant, strategy, devices] of [
     ['a3', '8b', 'w8a8', 'high-throughput', 1],
     ['a3', '8b', 'w8a8', 'low-latency', 2],
+    ['a3', '0.6b', 'bf16', 'balanced', 1],
+    ['a3', '8b', 'bf16', 'balanced', 2],
+    ['a3', '30b-a3b', 'bf16', 'balanced', 2],
     ['a2', '32b', 'bf16', 'low-latency', 4],
     ['a2', '235b-a22b', 'w8a8', 'high-throughput', 8],
   ]) {
@@ -66,11 +72,11 @@ test('tensor parallel sizes count logical NPU devices rather than allocated A3 c
   assert.deepEqual(config.runModes, ['python']);
 });
 
-test('235B targets v0.5.18 without promoting historical measurements to verified results', () => {
+test('235B is verified at its b44e248 baseline while keeping historical measurements separate', () => {
   const partial = select('a2', '235b-a22b', 'w8a8', 'high-throughput');
-  assert.equal(cellVerifyStatus(partial, partial.match), 'unverified');
+  assert.equal(cellVerifyStatus(partial, partial.match), 'verified');
   assert.match(partial.warn, /v0\.5\.18/);
-  assert.match(partial.warn, /not.*validated on v0\.5\.18/);
+  assert.match(partial.warn, /b44e248 baseline/);
   const partialMeasurement = findBenchmark(benchmarks, partial.match);
   assert.ok(partialMeasurement);
   assert.equal(partialMeasurement.accuracy.gsm8k_200_pct, 96);
