@@ -280,6 +280,9 @@ def _qsa_pool_splitk(
         else:
             k = tl.load(K + oldoff, mask=valid[:, None], other=0.0)
             v = tl.load(V + oldoff, mask=valid[:, None], other=0.0)
+        # An E4M3 pool (GB300 TEP verify) widens to BF16 exactly; a no-op for a BF16 pool.
+        k = k.to(Q.dtype.element_ty)
+        v = v.to(Q.dtype.element_ty)
         s = tl.dot(q, tl.trans(k)) * qk_scale
         s = tl.where(in_cnt[None, :], s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))

@@ -56,6 +56,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
     is_cp_active,
 )
+from sglang.srt.layers.dp_attention import is_sm103_tep
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -143,6 +144,8 @@ def _last_rows_of_runs(*, extend_lens, pool_ids, num_rows: int) -> list:
 
 # Measured at 4-32 verify rows; larger batches keep fused_kv_prepare + trtllm.
 _QSA_POOL_DECODE_MAX_ROWS = 64
+# Row cap of the GB300 TEP E4M3 pool verify path.
+_QSA_POOL_E4M3_MAX_ROWS = 64
 # Opt-in FP8 pool-read verify attention (qsa/pool_union_decode.py); off by default, read once.
 _QSA_FP8_POOL_VERIFY = os.environ.get("SGLANG_QSA_FP8_POOL_VERIFY", "").strip().lower() in (
     "1",
@@ -1100,6 +1103,13 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise RuntimeError(
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
+        if is_sm103_tep() and qsa_pool_decode.FUSED_FP8_KV_WRITE:
+            # The cast-write check must run before capture, or the stock casts stay in the graph.
+            pool = self.token_to_kv_pool or getattr(self.runner, "token_to_kv_pool", None)
+            mapping = getattr(pool, "full_attention_layer_id_mapping", None)
+            if mapping and self._supports_fused_kv_pool(pool):
+                kv = pool.layer_router.read(next(iter(mapping)))
+                qsa_pool_decode.write_new_kv_e4m3_ok(kv.key(), kv.value())
         self._verify_mask = maybe_create_verify_mask(
             is_draft_runner=self.runner is not None and self.runner.is_draft_worker,
             skip_prefill=False,
@@ -1942,6 +1952,62 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
         return True
 
+    def _pool_e4m3_verify(
+        self, q, k, v, layer, forward_batch, metadata, indexer, indices, kc, vc, loc, rows, width,
+        output_gate, kv_prestored,
+    ):
+        """GB300 TEP target verify over an E4M3 pool: the selected K/V are read in place (split-K,
+        then a merge that applies the output gate) instead of pack + trtllm decode + sigmoid_mul."""
+        row_requests = metadata.row_req_pool_indices
+        if row_requests is None:
+            row_requests = forward_batch.req_pool_indices
+        merge_gate = None
+        if (
+            output_gate is not None
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.shape[0] == rows
+            and output_gate.stride(-1) == 1
+            and output_gate.numel() == rows * layer.tp_q_head_num * layer.head_dim
+        ):
+            merge_gate = output_gate.view(rows, layer.tp_q_head_num, layer.head_dim)
+        write_new = not kv_prestored
+        if write_new and k.dtype != kc.dtype:
+            # Deferred by _fused_kv_prefix (SGLANG_QSA_FUSED_FP8_KV_WRITE): one cast write.
+            qsa_pool_decode.write_new_kv_e4m3(
+                kc, vc, k.reshape(rows, -1), v.reshape(rows, -1), loc, rows, kc.shape[1],
+                kc.shape[2], True, {"launch_pdl": True},
+            )
+            write_new = False
+        from sglang.srt.layers.attention.qsa import pool_decode_e4m3
+
+        q3 = q.reshape(rows, layer.tp_q_head_num, layer.head_dim)
+        if pool_decode_e4m3.supports(q3, kc, rows, self.compress_ratio, indices.shape[1]):
+            if write_new:
+                k3 = k.reshape(rows, -1)
+                v3 = v.reshape(rows, -1)
+                qsa_pool_decode._qsa_write_new_kv[(rows, kc.shape[1])](
+                    kc, vc, k3, v3, loc, k3.stride(0), v3.stride(0), kc.shape[1], kc.shape[2],
+                    True, num_warps=1, launch_pdl=True,
+                )
+            output = pool_decode_e4m3.sparse_decode_e4m3(
+                q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests.to(torch.int32),
+                indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
+                indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
+                ratio=self.compress_ratio, gate=merge_gate,
+            )
+        else:
+            from sglang.srt.layers.attention.qsa.pool_decode import qsa_pool_sparse_decode
+
+            output = qsa_pool_sparse_decode(
+                q3, kc, vc, k, v, loc, self.req_to_token_pool.req_to_token, row_requests,
+                indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
+                indexer.decode_logical_positions, width, layer.scaling,
+                ratio=self.compress_ratio, write_new_kv=write_new, gate=merge_gate,
+            )
+        if merge_gate is not None:
+            return output, True
+        return output
+
     def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices, output_gate=None, kv_prestored=False):
         prefix = self._fused_kv_prefix(
             q, k, v, layer, forward_batch, indices,
@@ -2035,6 +2101,21 @@ class QwenSparseAttnBackend(AttentionBackend):
                 if output_gate is not None:
                     return output.reshape(rows, -1), True
                 return output.reshape(rows, -1)
+        if (
+            is_sm103_tep()
+            and mode.is_target_verify()
+            and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
+            and rows <= _QSA_POOL_E4M3_MAX_ROWS
+            and kc.dtype == vc.dtype == torch.float8_e4m3fn
+            and q.dtype == torch.bfloat16
+            and self._uses_block_indices(indices)
+            and indexer is not None
+            and indexer.decode_logical_positions is not None
+        ):
+            return self._pool_e4m3_verify(
+                q, k, v, layer, forward_batch, metadata, indexer, indices, kc, vc, loc, rows, width,
+                output_gate, kv_prestored,
+            )
         if (
             get_parallel().tp_size == 1
             and is_sm100_supported()
