@@ -13,6 +13,10 @@ import torch.nn.functional as F
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
+# Import the implementations directly: the registry wrappers resolve lazily,
+# which torch.compile cannot trace.
+from sglang.kernels.ops.gemm.fp8_w8a8_cpu import fp8_scaled_mm_with_quant_cpu
+from sglang.kernels.ops.quantization.fp8_w8a8_cpu import float8_linear_prepack_cpu
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
     is_fp8_fnuz,
@@ -29,6 +33,7 @@ from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
     cpu_fp8_w8a8_available,
+    cpu_fp8_w8a8_supports_shape,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
@@ -800,6 +805,8 @@ class Fp8LinearMethod(LinearMethodBase):
         skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
+        # Models whose fused CPU kernels need 2D W8A16 weights set this to True.
+        layer.cpu_w8a16_only = False
         Fp8LinearMethod.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
@@ -906,22 +913,28 @@ class Fp8LinearMethod(LinearMethodBase):
             assert _is_cpu_amx_available, (
                 "Fp8LinearMethod on CPU requires that CPU has AMX support"
             )
-            layer.use_f8f8 = cpu_fp8_w8a8_available()
+            block_n, block_k = self.weight_block_size
+            layer.use_f8f8 = (
+                cpu_fp8_w8a8_available()
+                and not layer.cpu_w8a16_only
+                and layer.weight.dim() == 2
+                and cpu_fp8_w8a8_supports_shape(
+                    layer.weight.size(0), layer.weight.size(1), block_k
+                )
+            )
             if layer.use_f8f8:
                 layer.use_intel_amx_backend = True
                 if layer.weight_scale_inv.size(0) != layer.weight.size(0):
                     weight_scale_inv = torch.repeat_interleave(
-                        layer.weight_scale_inv, 128, 0
+                        layer.weight_scale_inv, block_n, 0
                     )
                     weight_scale_inv = weight_scale_inv[
                         : layer.weight.size(0), :
                     ].contiguous()
                 else:
                     weight_scale_inv = layer.weight_scale_inv
-                qweight, weight_scale_inv = (
-                    torch.ops.sgl_kernel.float8_linear_prepack_cpu(
-                        layer.weight, weight_scale_inv
-                    )
+                qweight, weight_scale_inv = float8_linear_prepack_cpu(
+                    layer.weight, weight_scale_inv
                 )
                 layer.weight = torch.nn.Parameter(qweight, requires_grad=False)
                 layer.weight_scale_inv = torch.nn.Parameter(
@@ -1316,6 +1329,7 @@ class Fp8LinearMethod(LinearMethodBase):
     def _use_cpu_static_w8a8(self) -> bool:
         return (
             _is_cpu
+            and self.quant_config.is_checkpoint_fp8_serialized
             and self.quant_config.activation_scheme == "static"
             and cpu_fp8_w8a8_available()
         )
@@ -1360,7 +1374,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 weight_scale_inv = weight_scale_inv.unsqueeze(1).contiguous()
             else:
                 weight_scale_inv = layer.weight_scale
-            q_weight, weight_scale_inv = torch.ops.sgl_kernel.float8_linear_prepack_cpu(
+            q_weight, weight_scale_inv = float8_linear_prepack_cpu(
                 layer.weight, weight_scale_inv
             )
             layer.weight = torch.nn.Parameter(q_weight, requires_grad=False)
@@ -1630,7 +1644,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
             if use_intel_amx_backend(layer):
                 if layer.use_f8f8:
-                    return torch.ops.sgl_kernel.fp8_scaled_mm_with_quant(
+                    return fp8_scaled_mm_with_quant_cpu(
                         x,
                         None,
                         True,
@@ -1679,7 +1693,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 **extra_kwargs,
             )
         if self._use_cpu_static_w8a8():
-            return torch.ops.sgl_kernel.fp8_scaled_mm_with_quant(
+            return fp8_scaled_mm_with_quant_cpu(
                 x,
                 layer.input_scale,
                 False,

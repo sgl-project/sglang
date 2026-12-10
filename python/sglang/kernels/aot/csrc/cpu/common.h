@@ -20,6 +20,14 @@ inline bool has_avx10_2() {
 }
 #endif
 
+#if defined(CPU_CAPABILITY_AMX_FP8)
+// Build-time guard checks toolchain support; the running CPU must also support AMX-FP8.
+inline bool has_amx_fp8() {
+  static const bool available = __builtin_cpu_supports("amx-fp8");
+  return available;
+}
+#endif
+
 // Dispatch outside hot loops so the callback can use isa as a template argument.
 #if defined(CPU_CAPABILITY_AVX10_2)
 #define CPU_DISPATCH_ISA(...)                 \

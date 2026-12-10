@@ -52,6 +52,56 @@ for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
 del _name
 
 
+for _name in (
+    "fp8_w8a8_supported_cpu",
+    "fp8_scaled_mm_with_quant_cpu",
+    "float8_linear_cpu",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"gemm.{_name}",
+            backend=KernelBackend.AOT,
+            target=f"sglang.kernels.ops.gemm.fp8_w8a8_cpu:{_name}",
+            capabilities=frozenset({CapabilityRequirement.CPU}),
+        )
+    )
+del _name
+
+
+def fp8_w8a8_supported_cpu() -> bool:
+    """Whether the native CPU AMX-FP8 W8A8 GEMM is available."""
+    return get_kernel("gemm.fp8_w8a8_supported_cpu", KernelBackend.AOT)()
+
+
+def fp8_scaled_mm_with_quant_cpu(
+    act: torch.Tensor,
+    act_scales: Optional[torch.Tensor],
+    channelwise: bool,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """CPU W8A8 FP8 GEMM that quantizes the activation itself."""
+    return get_kernel("gemm.fp8_scaled_mm_with_quant_cpu", KernelBackend.AOT)(
+        act, act_scales, channelwise, weight, weight_scales, bias, output_dtype
+    )
+
+
+def float8_linear_cpu(
+    input: torch.Tensor,
+    input_scales: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """CPU packed FP8 GEMM on already-quantized activations."""
+    return get_kernel("gemm.float8_linear_cpu", KernelBackend.AOT)(
+        input, input_scales, weight, weight_scales, bias, output_dtype
+    )
+
+
 def npu_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -499,6 +549,9 @@ __all__ = [
     "dual_gemm_swiglu_fp8",
     "dual_gemm_swiglu_quack",
     "fp8_scaled_mm",
+    "fp8_scaled_mm_with_quant_cpu",
+    "fp8_w8a8_supported_cpu",
+    "float8_linear_cpu",
     "kimi_k3_tiny_gemm",
     "npu_w8a8_block_fp8_grouped_matmul",
     "npu_w8a8_block_fp8_linear",

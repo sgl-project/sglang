@@ -295,6 +295,44 @@ class TestGemm(CustomTestCase):
             output.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
         )
 
+    @parametrize(dtype=[torch.float16, torch.float32], columns=[13, 32, 100, 4096])
+    def test_fp8_quant_non_bf16_semantics(self, dtype, columns):
+        generator = torch.Generator().manual_seed(1234)
+        input = (torch.randn(7, columns, generator=generator) * 3).to(dtype)
+        input[0].zero_()
+        fp32 = input.float()
+        scales = fp32.abs().amax(1) / 448
+        rscales = torch.where(scales == 0, torch.zeros_like(scales), 1 / scales)
+        expected = (fp32 * rscales[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
+        output, out_scales = torch.ops.sgl_kernel._quantize_fp8e4m3_vec(
+            input, True, None
+        )
+        torch.testing.assert_close(out_scales, scales, atol=0, rtol=0)
+        torch.testing.assert_close(
+            output.view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
+        )
+
+    def test_fp8_quant_nd_and_prepack_inputs(self):
+        # 3D input is quantized per row over the last dim
+        x = torch.randn(2, 5, 64, dtype=torch.bfloat16)
+        q3, s3 = torch.ops.sgl_kernel._quantize_fp8e4m3_vec(x, True, None)
+        q2, s2 = torch.ops.sgl_kernel._quantize_fp8e4m3_vec(x.view(-1, 64), True, None)
+        self.assertEqual(q3.shape, x.shape)
+        torch.testing.assert_close(s3, s2, atol=0, rtol=0)
+        torch.testing.assert_close(
+            q3.view(torch.uint8).view(-1, 64), q2.view(torch.uint8), atol=0, rtol=0
+        )
+
+        # prepack must not modify the caller's scales and rejects N % 32 != 0
+        scales = torch.rand(64) + 0.5
+        weight = torch.randn(64, 128).to(torch.float8_e4m3fn)
+        torch.ops.sgl_kernel.float8_linear_prepack_cpu(weight, scales)
+        self.assertEqual(scales.dim(), 1)
+        with self.assertRaises(RuntimeError):
+            torch.ops.sgl_kernel.float8_linear_prepack_cpu(
+                weight[:48].contiguous(), scales[:48].contiguous()
+            )
+
     @parametrize(M=[0, 1, 11, 130], N=[128, 224], K=[512, 1024], has_bias=[False, True])
     def test_fp8_w8a8_gemm(self, M, N, K, has_bias):
         # dynamic per-row activation quantization, 128-wide block weight scales

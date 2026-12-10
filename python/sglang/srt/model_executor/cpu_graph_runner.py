@@ -21,6 +21,7 @@ import bisect
 import copy
 import itertools
 import logging
+import math
 import types
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Optional, Union
@@ -1087,32 +1088,15 @@ def register_fake_ops(tp_size: int):
         return input.new_empty(*in_shape[:-1], N, dtype=output_dtype)
 
     @register_cpu_compile_fake("_quantize_fp8e4m3_vec")
-    def _(
-        input,
-        channelwise,
-        input_scales,
-    ):
-        M = input.shape[0]
-        K = input.shape[1]
-        act_quant = input.new_empty(M, K, dtype=torch.float8_e4m3fn)
-        scale = (
-            input.new_empty(M, dtype=torch.float)
-            if channelwise
-            else input.new_empty(1, dtype=torch.float)
-        )
-        return act_quant, scale
-
     @register_cpu_compile_fake("quantize_fp8e4m3")
     def _(
         input,
         channelwise,
         input_scales,
     ):
-        M = input.shape[0]
-        K = input.shape[1]
-        act_quant = input.new_empty(M, K, dtype=torch.float8_e4m3fn)
+        act_quant = input.new_empty(input.shape, dtype=torch.float8_e4m3fn)
         scale = (
-            input.new_empty(M, dtype=torch.float)
+            input.new_empty(math.prod(input.shape[:-1]), dtype=torch.float)
             if channelwise
             else input.new_empty(1, dtype=torch.float)
         )
