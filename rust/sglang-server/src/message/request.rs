@@ -18,6 +18,7 @@ use super::types::{OneOrMany, OneOrManyItem, TokenIds};
 use super::wire;
 use crate::message::config::ServerArgs;
 use crate::message::ids::Rid;
+use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
@@ -555,6 +556,7 @@ pub fn into_requests(
                 // Native `/generate` sets it from an HTTP layer's extension.
                 ext: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
+                unpushed: None,
             }
         },
     )
@@ -805,6 +807,11 @@ pub struct GenerateRequest {
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
+    /// Counts the request, with the input ids it was accepted with, as
+    /// accepted and not pushed yet in `/v1/loads` (`num_unreceived_*`), from
+    /// its acceptance until the stage that pushes it takes it, or until the
+    /// request is dropped before that.
+    pub unpushed: Option<Unpushed>,
 }
 
 /// Python's `return_flat_raw_top_logprobs` (prompt rows),

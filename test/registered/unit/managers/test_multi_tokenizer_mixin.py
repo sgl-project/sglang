@@ -231,7 +231,11 @@ class TestMultiTokenizerMixin(CustomTestCase):
                         async_sock_recv=fake_recv,
                         kill_process_tree=fake_kill,
                         get_parallel=MagicMock(),
+                        get_serving=MagicMock(
+                            return_value=SimpleNamespace(tokenizer_worker_num=2)
+                        ),
                         PushedToRanks=MagicMock(),
+                        UnsentToRanks=MagicMock(),
                     ),
                     # The handler exits the router thread after the kill.
                     patch.object(multi_tokenizer_mixin.sys, "exit"),
