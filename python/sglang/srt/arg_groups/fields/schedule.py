@@ -85,6 +85,25 @@ class Schedule(msgspec.Struct):
         int,
         "Apply --prefill-decode-interval only while the running batch holds at least this many requests. Below it, prefill is admitted every round so the batch fills quickly. In data-parallel attention mode, each rank compares its own running batch. Set to 0 to apply the interval at any batch size.",
     ] = 0
+    decode_aware_prefill_depth_tokens: A[
+        int,
+        Arg(
+            help=(
+                "Depth knee D (in tokens) for a decode-aware per-pass prefill "
+                "work budget. When positive and requests are actively decoding, "
+                "each prefill pass is capped to work C * D (where C is the "
+                "resolved chunked prefill size) and each admitted prefill of "
+                "prefix depth L and compute rows q consumes q * max(D, L + q). "
+                "Shallow prompts (L + q <= D) keep the full chunk C; deep "
+                "prefills shrink smoothly to bound decode ITL stalls. Ignored "
+                "when no request is decoding so idle cold prefill runs at full "
+                "chunk size. Pair with --prefill-decode-interval > 0 or "
+                "--enable-mixed-chunk so decode steps run between smaller "
+                "chunks. Set to 0 to disable." + f"\n\n{human_readable_int.__doc__}"
+            ),
+            type_parser=human_readable_int,
+        ),
+    ] = 0
     enable_dynamic_chunking: A[
         bool,
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",

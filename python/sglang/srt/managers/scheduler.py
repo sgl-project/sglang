@@ -1590,6 +1590,9 @@ class Scheduler(
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
+        self.decode_aware_prefill_depth_tokens = (
+            get_schedule().decode_aware_prefill_depth_tokens
+        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -5399,6 +5402,9 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            decode_aware_prefill_depth_tokens=getattr(
+                self, "decode_aware_prefill_depth_tokens", 0
+            ),
         )
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.

@@ -1019,6 +1019,35 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+    if cfg.decode_aware_prefill_depth_tokens < 0:
+        raise ValueError("--decode-aware-prefill-depth-tokens must be non-negative.")
+
+
+def validate_decode_aware_prefill_depth(server_args: Any):
+    """Validate --decode-aware-prefill-depth-tokens once chunking and topology resolve."""
+    cfg = resolving_view(server_args)
+    if cfg.decode_aware_prefill_depth_tokens <= 0:
+        return
+    if cfg.chunked_prefill_size is not None and cfg.chunked_prefill_size <= 0:
+        raise ValueError(
+            "--decode-aware-prefill-depth-tokens requires chunked prefill to be enabled."
+        )
+    if attn_dp_enabled_of(cfg):
+        raise ValueError(
+            "--decode-aware-prefill-depth-tokens is not supported with "
+            "DP attention (--attn-dp-size > 1) because decode load is not yet "
+            "synchronized across attention DP ranks."
+        )
+    if cfg.enable_dynamic_chunking and cfg.pp_size > 1:
+        raise ValueError(
+            "--decode-aware-prefill-depth-tokens cannot be combined with "
+            "pipeline-parallel --enable-dynamic-chunking."
+        )
+    if cfg.dllm_algorithm is not None:
+        raise ValueError(
+            "--decode-aware-prefill-depth-tokens is not supported with "
+            "--dllm-algorithm."
+        )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):
