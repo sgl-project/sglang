@@ -1764,6 +1764,7 @@ class KimiK3MoE(nn.Module):
                 and self.shared_experts is not None
                 and isinstance(self.shared_experts.down_proj.weight, torch.Tensor)
                 and self.routed_expert_up_proj is not None
+                and self._front_partials is not None
             )
 
         num_tokens = hidden_states.shape[0]

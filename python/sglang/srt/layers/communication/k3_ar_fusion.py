@@ -303,7 +303,8 @@ def request_buffer(
         buffer = buffers[key] = SymmBuffer(
             name=name, width=width, group_name=group_name, fallback=fallback
         )
-    assert buffer.width == width, (name, width)
+    held = (buffer.width, buffer.group_name, buffer.fallback)
+    assert held == (width, group_name, fallback), (name, held)
     return buffer
 
 
