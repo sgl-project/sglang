@@ -57,18 +57,28 @@ def halops_prefill_topk_pays_off(
     num_heads: int,
     topk: int,
     num_rows: int,
+    row_lo: int,
+    row_hi: int,
     num_kv_rows: int,
     seq_lens_cpu: torch.Tensor,
     extend_lens_cpu: List[int],
     cp_size: int,
     cp_rank: int,
 ) -> bool:
+    """Whether HALOps should score rows ``[row_lo, row_hi)`` of this rank's ``num_rows``."""
     work = _estimate_ragged_work(
-        seq_lens_cpu, extend_lens_cpu, num_rows, cp_size=cp_size, cp_rank=cp_rank
+        seq_lens_cpu,
+        extend_lens_cpu,
+        num_rows,
+        cp_size=cp_size,
+        cp_rank=cp_rank,
+        row_lo=row_lo,
+        row_hi=row_hi,
     )
     if work is None:
         return False
     visible_scores, request_kv = work
+    scored_rows = row_hi - row_lo
     min_rows, min_scores, min_kv_per_row = _MEASURED_FLOORS.get(
         (qkv_dtype, num_heads, topk), _DEFAULT_FLOORS
     )
@@ -76,16 +86,16 @@ def halops_prefill_topk_pays_off(
         min_kv_per_row, 8 * halops_indexer_topk_candidate_capacity(topk)
     )
     if (
-        num_rows < min_rows
+        scored_rows < min_rows
         or visible_scores < min_scores
-        or request_kv < num_rows * min_kv_per_row
+        or request_kv < scored_rows * min_kv_per_row
     ):
         return False
     workspace = halops_indexer_topk_workspace_bytes(
-        num_rows, num_kv_rows, topk, qkv_dtype=qkv_dtype
+        scored_rows, num_kv_rows, topk, qkv_dtype=qkv_dtype
     )
     # Never more memory than the fp32 logits it replaces.
-    return workspace is not None and workspace < num_rows * num_kv_rows * 4
+    return workspace is not None and workspace < scored_rows * num_kv_rows * 4
 
 
 def _estimate_ragged_work(
@@ -95,21 +105,27 @@ def _estimate_ragged_work(
     *,
     cp_size: int,
     cp_rank: int,
+    row_lo: int,
+    row_hi: int,
 ) -> Optional[Tuple[int, int]]:
-    """(keys visible to this rank's rows, KV length summed over them), or None when the rows miss ``num_rows``."""
+    """(keys visible to this rank's rows [row_lo, row_hi), KV length summed over them), or None when the rows miss ``num_rows``."""
     visible_scores = request_kv = total_rows = q_offset = 0
     for seq_len, extend_len in zip(seq_lens_cpu.tolist(), extend_lens_cpu, strict=True):
         # Prefill CP deals the rows round-robin over the ranks; this rank's first row of the request.
         first = (cp_rank - q_offset) % cp_size
         q_offset += extend_len
         local_rows = max(0, (extend_len - first + cp_size - 1) // cp_size)
-        if local_rows == 0:
-            continue
+        # [lo, hi): the request's local rows inside this rank's scored rows [row_lo, row_hi).
+        lo = max(row_lo - total_rows, 0)
+        hi = min(row_hi - total_rows, local_rows)
         total_rows += local_rows
-        request_kv += local_rows * seq_len
-        # Row i of the request sees seq_len - extend_len + 1 + i keys.
-        last = seq_len - extend_len + 1 + first + (local_rows - 1) * cp_size
-        visible_scores += local_rows * (2 * last - (local_rows - 1) * cp_size) // 2
+        if hi <= lo:
+            continue
+        scored = hi - lo
+        request_kv += scored * seq_len
+        # Local row i of the request sees seq_len - extend_len + 1 + first + i * cp_size keys.
+        first_keys = seq_len - extend_len + 1 + first
+        visible_scores += scored * first_keys + cp_size * scored * (lo + hi - 1) // 2
     if total_rows != num_rows:
         return None
     return visible_scores, request_kv
