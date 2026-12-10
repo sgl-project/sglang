@@ -2,7 +2,6 @@
 
 import unittest
 from array import array
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
@@ -82,7 +81,7 @@ def _plan(waiting, running, have, **kw):
     args.update(kw)
     if tree is not None:
         return plan_decode_preemption(tree_cache=tree, **args)
-    tree = SimpleNamespace(resolve_node_handle=lambda node: node)
+    tree = RadixCache.create_simulated(page_size=PAGE)
     with patch.object(Req, "init_next_round_input"):
         return plan_decode_preemption(tree_cache=tree, **args)
 
@@ -264,8 +263,8 @@ class TestReleasedTokens(CustomTestCase):
         reserves = 2 * CLIP_MAX_NEW_TOKENS * 0.5
         freed_both = 103_000 + 102_000 - shared + reserves
         have = int(need + reserves - freed_both)
-        self.assertIsNone(_plan([waiter], [a, b], have=have - 1))
-        plan = _plan([waiter], [a, b], have=have)
+        self.assertIsNone(_plan([waiter], [a, b], have=have))
+        plan = _plan([waiter], [a, b], have=have + 1)
         self.assertEqual(plan.victim_indices, (0, 1))
         self.assertEqual(plan.freed_tokens, int(freed_both))
 
