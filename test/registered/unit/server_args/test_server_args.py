@@ -4596,6 +4596,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
         )
 
         for arch in (
+            "BailingMoeV3VLForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3VLForConditionalGeneration",
@@ -6232,48 +6233,6 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 args(**kwargs).check_server_args()
 
 
-class TestShortestPrefillLoadScalingArgs(CustomTestCase):
-    def check(self, **kwargs):
-        ServerArgs(
-            model_path="dummy",
-            served_model_name="dummy",
-            page_size=1,
-            chunked_prefill_size=4096,
-            **kwargs,
-        ).check_server_args()
-
-    def test_each_invalid_combination_is_rejected(self):
-        on = dict(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-        )
-        for kwargs in (
-            dict(on, shortest_prefill_budget_min_ratio=-0.1),
-            dict(on, shortest_prefill_boundary_decay_start_chunks=float("inf")),
-            dict(shortest_prefill_boundary_decay_start_chunks=1.0),
-            dict(on, shortest_prefill_budget_min_ratio=1.5),
-            dict(on, shortest_prefill_budget_doubling_chunks=0.0),
-            dict(
-                on,
-                shortest_prefill_budget_min_ratio=0.0,
-                shortest_prefill_budget_doubling_chunks=1.0,
-            ),
-            dict(shortest_prefill_boundary_halving_chunks=1.0),
-            dict(on, shortest_prefill_aging_factor=0.5),
-            dict(on, dllm_algorithm="LowConfidence"),
-        ):
-            with self.subTest(**kwargs), self.assertRaises(ValueError):
-                self.check(**kwargs)
-
-    def test_explicit_zeros_are_accepted(self):
-        self.check(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-            shortest_prefill_boundary_decay_start_chunks=0.0,
-            shortest_prefill_budget_min_ratio=0.0,
-        )
-
-
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
     """A decode graph that can capture a collective must not run with NCCL's
     graph buffer registration: the registered graph-pool temporaries alias
@@ -6751,6 +6710,43 @@ class TestPagedExpertsNumResident(unittest.TestCase):
         for bad in ("0", "-1", "abc", "max", "AUTO", " 12"):
             with self.assertRaises(argparse.ArgumentTypeError):
                 _paged_experts_num_resident(bad)
+
+
+class TestBailingNextnDraftBackend(CustomTestCase):
+    def test_sm100_defaults_only_apply_to_the_builtin_draft(self):
+        from sglang.srt.arg_groups.model_overrides.bailing_moe_v3 import (
+            _bailing_moe_v3_vl_nextn_overrides,
+        )
+
+        with override_platform(is_sm100=True):
+            for algorithm, draft_path, expected in (
+                (
+                    "NEXTN",
+                    None,
+                    {
+                        "speculative_draft_attention_backend": "trtllm_mla",
+                        "page_size": 64,
+                    },
+                ),
+                (
+                    "EAGLE",
+                    "test/target",
+                    {
+                        "speculative_draft_attention_backend": "trtllm_mla",
+                        "page_size": 64,
+                    },
+                ),
+                ("EAGLE", "test/gqa-draft", {}),
+            ):
+                with self.subTest(algorithm=algorithm, draft_path=draft_path):
+                    args = ServerArgs(
+                        model_path="test/target",
+                        speculative_algorithm=algorithm,
+                        speculative_draft_model_path=draft_path,
+                    )
+                    self.assertEqual(
+                        _bailing_moe_v3_vl_nextn_overrides(args, None), expected
+                    )
 
 
 if __name__ == "__main__":

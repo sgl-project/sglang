@@ -654,6 +654,7 @@ async fn generate(
     State(state): State<Arc<AppState>>,
     start: Option<Extension<crate::RequestStart>>,
     held: Option<Extension<HeldGeneration>>,
+    ext: Option<Extension<crate::GenerateExt>>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
@@ -685,6 +686,13 @@ async fn generate(
         Err((code, message, stream)) => return native_error(code, &message, stream),
     };
     let stream = payloads.first().is_some_and(|request| request.stream);
+    if is_batch && ext.is_some() {
+        // A layer's per-request data names no item; inserting it on a batch
+        // is the layer's bug, not the client's.
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        tracing::error!(error = %message, "rejected request");
+        return native_error(StatusCode::INTERNAL_SERVER_ERROR, message, stream);
+    }
     // Python starts APIServerReqTimeStats after request normalization and before
     // tokenization / multimodal preprocessing / scheduler dispatch. Start at the
     // equivalent boundary: into_requests() has normalized the body, while prefetch
@@ -699,6 +707,7 @@ async fn generate(
             .into_iter()
             .next()
             .expect("into_requests yields >=1 payload");
+        payload.ext = ext.map(|Extension(ext)| ext);
         let held = held
             .and_then(|Extension(held)| held.take())
             .map(|held| held.claim(&mut payload));
@@ -1346,6 +1355,7 @@ fn json_response(status: StatusCode, json: String) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::buffers::{BufferData, BufferStore};
     use crate::message::request::RequestKind;
     use crate::message::response::{ChunkEvent, ResponseItem};
     use crate::tokenizer_manager::wiring::TmEvent;
@@ -1648,9 +1658,14 @@ mod tests {
         assert!(intake_rx.try_recv().is_err());
     }
 
+    /// A layer's [`crate::GenerateExt`]: the msgpack map `{"k": true}`.
+    const TEST_EXT: &[u8] = b"\x81\xa1k\xc3";
+
     /// Also: an HTTP layer's [`crate::RequestStart`] starts the request's
-    /// timing, so `e2e_latency` covers the layer's work too.
-    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool) {
+    /// timing, so `e2e_latency` covers the layer's work too; with `ext`, its
+    /// [`crate::GenerateExt`] reaches the request and leaves as the `ext`
+    /// buffer, which a request without one does not carry.
+    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool, ext: bool) {
         let (intake_tx, intake_rx) = flume::unbounded();
         let (abort_tx, abort_rx) = flume::unbounded();
         let core = crate::api_server::handlers::CoreHandle::new(
@@ -1683,15 +1698,25 @@ mod tests {
 
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
         let responder = tokio::spawn(async move {
-            let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+            let TmEvent::Intake {
+                mut request,
+                admission,
+            } = intake_rx.recv_async().await.unwrap()
             else {
                 panic!("HTTP generation must enter through core intake");
             };
             assert!(admission.try_accept());
-            let RequestKind::Generate(generate) = &request.kind else {
+            let RequestKind::Generate(generate) = &mut request.kind else {
                 panic!("/generate must submit a generation request");
             };
             assert_eq!(generate.input_ids.as_deref(), Some([1, 2].as_slice()));
+            let buffers = generate.take_buffers();
+            let ext_bytes = match crate::message::buffers::find(&buffers, "ext").map(|b| &b.store) {
+                Some(BufferStore::Inline(BufferData::U8(bytes))) => Some(bytes.clone()),
+                None => None,
+                Some(store) => panic!("ext must be inline bytes: {store:?}"),
+            };
+            assert_eq!(ext_bytes.as_deref(), ext.then_some(TEST_EXT));
             let rid = request.rid.clone();
             if stream {
                 request
@@ -1724,13 +1749,17 @@ mod tests {
         });
 
         let layer_work = Duration::from_secs(5);
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("POST")
             .uri("/generate")
             .header("content-type", "application/json")
             .extension(crate::RequestStart(
                 Instant::now().checked_sub(layer_work).unwrap(),
-            ))
+            ));
+        if ext {
+            request = request.extension(crate::GenerateExt(TEST_EXT.to_vec()));
+        }
+        let request = request
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "rid": client_rid,
@@ -1787,14 +1816,14 @@ mod tests {
 
     #[tokio::test]
     async fn unary_http_generate_round_trips_through_frontend_handle() {
-        assert_native_http_rid_echo("client-rid", false).await;
+        assert_native_http_rid_echo("client-rid", false, true).await;
     }
 
     #[tokio::test]
     async fn long_rids_round_trip_through_unary_and_streaming_http() {
         for client_rid in ["x".repeat(200), "é".repeat(128)] {
             for stream in [false, true] {
-                assert_native_http_rid_echo(&client_rid, stream).await;
+                assert_native_http_rid_echo(&client_rid, stream, false).await;
             }
         }
     }
@@ -2074,6 +2103,31 @@ mod tests {
                 );
             }
         }
+        // A layer's GenerateExt is for one request: on a batch it is the
+        // server's error, logged as one.
+        let logs = crate::utils::logging::capture_logs();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header("content-type", "application/json")
+            .extension(crate::GenerateExt(TEST_EXT.to_vec()))
+            .body(Body::from(r#"{"text": ["a", "b"]}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        assert_eq!(
+            parse(std::str::from_utf8(&bytes).unwrap())["error"]["message"],
+            message
+        );
+        let rejections = logs.rejections();
+        assert!(
+            matches!(rejections.as_slice(), [line] if line.contains("ERROR") && line.contains(message)),
+            "{rejections:?}"
+        );
         // A mode Python reads as unset passes.
         for body in [
             serde_json::json!({"text": "hi", "sampling_logprobs_mode": null}),
