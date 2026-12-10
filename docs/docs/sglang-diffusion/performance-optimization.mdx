@@ -42,19 +42,19 @@ by this setting.
 Each model's preprocessor selects the reference when it calls `mm.resize_rgb`.
 When integrating a model, match its original CPU preprocessing. The required
 `filter` argument selects the interpolation method (e.g. `bilinear`), and
-`reference` selects the pixel values that the GPU must reproduce. All three
+`reference` selects the resampling and rounding rules. All three
 references accept uint8 RGB input.
 
 | Original CPU resize | `reference` | Downsampling and rounding before normalization |
 | --- | --- | --- |
 | Pillow `Image.resize` on an RGB image (`Pillow < 13`) | `"pillow"` | Antialiased. Uses Pillow's weights with 22 fractional bits and rounds to uint8 after each resized axis. |
 | torchvision v2 `functional.resize` on a CPU uint8 tensor with `antialias=True` | `"torchvision"` | Antialiased. Uses torchvision's int16 filter weights and rounds to uint8 after each resized axis. |
-| Single-threaded x86 PyTorch CPU `F.interpolate` on RGB converted to FP32 and divided by 255, with `mode="bilinear"` and `align_corners=False` | `"torch_float"` | Uses `antialias=False` and returns FP32. Optional `round_output_to_uint8_grid=True` rounds once after interpolation to the nearest 1/255, keeping the FP32 dtype. |
+| PyTorch `F.interpolate` on RGB converted to FP32 and divided by 255, with `mode="bilinear"` and `align_corners=False` | `"torch_float"` | Uses `antialias=False` and returns FP32. Optional `round_output_to_uint8_grid=True` rounds once after interpolation to the nearest 1/255, keeping the FP32 dtype. |
 
 For example, Pi0.5 uses `filter="bilinear", reference="torch_float", round_output_to_uint8_grid=True`
 for byte RGB cameras because its original preprocessor rounds the resized pixels before mapping them to `[-1, 1]`.
-Pi0.5 batches same-sized, unmasked RGB cameras across requests on CUDA. On CPU,
-it processes each camera image separately.
+Pi0.5 batches same-sized, unmasked RGB cameras across requests on CUDA. On CPU, it resizes each camera image separately.
+With `torch_float`, GPU preprocessing matches single-threaded PyTorch CPU preprocessing bit for bit.
 
 ## Choose a request quality tier
 

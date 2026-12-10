@@ -8,11 +8,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-from sglang.kernels.ops.mm.process.resize import (
-    _upload,
-    resize_rgb,
-    torch_float_resize_supported,
-)
+from sglang.kernels.ops.mm.process.resize import _upload, resize_rgb
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -107,12 +103,6 @@ def _patterns(rng, shape):
     }
 
 
-_requires_torch_float_reference = unittest.skipUnless(
-    torch_float_resize_supported(),
-    "torch_float requires a supported ATen CPU reference",
-)
-
-
 class TestResizeRGB(CustomTestCase):
     def test_pillow_reference_matches_pillow(self):
         rng = np.random.default_rng(9843)
@@ -134,7 +124,6 @@ class TestResizeRGB(CustomTestCase):
                         self.assertEqual(output.dtype, torch.uint8)
                         self.assertTrue(output.is_contiguous())
 
-    @_requires_torch_float_reference
     def test_torch_float_bilinear_fusions(self):
         rng = np.random.default_rng(81)
         normalize = dict(mean=(0.25, 0.5, 0.125), std=(0.5, 0.25, 0.75))
@@ -174,7 +163,6 @@ class TestResizeRGB(CustomTestCase):
                 )
                 torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
-    @_requires_torch_float_reference
     def test_torch_float_ignores_caller_thread_count(self):
         frames = torch.randint(
             256,
@@ -199,7 +187,6 @@ class TestResizeRGB(CustomTestCase):
         finally:
             torch.set_num_threads(threads)
 
-    @_requires_torch_float_reference
     def test_torch_float_crop_padding_and_patch_output(self):
         frames = torch.arange(2 * 7 * 9 * 3, dtype=torch.uint8).reshape(2, 7, 9, 3)
         reference = torch_float_reference(frames, (6, 8))

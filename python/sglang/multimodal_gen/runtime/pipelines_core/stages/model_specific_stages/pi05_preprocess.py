@@ -127,12 +127,7 @@ class Pi05Preprocessor:
             and image_device.type == "cuda"
             and torch.version.hip is None
         ):
-            from sglang.kernels.ops.mm.process.resize import (
-                torch_float_resize_supported,
-            )
-
-            if torch_float_resize_supported():
-                self.image_device = image_device
+            self.image_device = image_device
         self.tokenizer = AutoTokenizer.from_pretrained(config.tokenizer_name)
         self.tokenizer.padding_side = "right"
 

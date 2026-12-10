@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bit-exact GPU RGB resampling with optional crop, normalization and patch layout."""
+"""GPU RGB resampling with optional crop, normalization and patch layout."""
 
 import math
-import platform
 from functools import lru_cache
 
 import numpy as np
@@ -276,19 +275,11 @@ def _store_rgb(
             tl.store(out + offset + frame * patch * patch, value, valid)
 
 
-def torch_float_resize_supported() -> bool:
-    """Whether the active ATen CPU RGB arithmetic has a matching CUDA implementation."""
-    capability = torch.backends.cpu.get_cpu_capability()
-    return capability in ("AVX2", "AVX512") or (
-        capability == "DEFAULT" and platform.machine().lower() in ("x86_64", "amd64")
-    )
-
-
 @triton.jit
 def _cpu_madd(a, b, c, use_fma: tl.constexpr):
     if use_fma:
         return tl.fma(a, b, c)
-    # ATen DEFAULT rounds the product before adding, including at half-pixel ties.
+    # Round the product before adding so half-byte ties match the CPU reference.
     return libdevice.mul_rn(a, b) + c
 
 
@@ -476,7 +467,7 @@ def resize_rgb(
     out: torch.Tensor | None = None,
     round_output_to_uint8_grid: bool = False,
 ) -> torch.Tensor:
-    """Resize CUDA uint8 HWC/NHWC RGB or RGBA to ``height x width`` bit-exactly.
+    """Resize CUDA uint8 HWC/NHWC RGB or RGBA to ``height x width``.
 
     Choose ``reference`` to match the model's CPU preprocessing:
 
@@ -498,8 +489,8 @@ def resize_rgb(
     the CPU or input device. Choose either ``lut`` or the ``mean``/``std`` pair.
 
     ``torch_float`` converts bytes to float32 in [0, 1] before interpolation.
-    It matches single-threaded x86 PyTorch (DEFAULT, AVX2 or AVX512) with
-    ``align_corners=False`` and ``antialias=False``. Setting
+    With ``align_corners=False`` and ``antialias=False``, the GPU output matches
+    the single-threaded PyTorch CPU result bit for bit. Setting
     ``round_output_to_uint8_grid=True`` rounds the interpolated output to the
     nearest multiple of 1/255 before normalization. Its dtype stays float32.
     This reference also accepts four-sided ``pad=(left, right, top, bottom)``.
@@ -531,10 +522,6 @@ def resize_rgb(
         raise ValueError(
             f"reference={reference!r} already rounds to uint8 after each resized axis. "
             "Omit round_output_to_uint8_grid or set it to False."
-        )
-    if float_resize and not torch_float_resize_supported():
-        raise ValueError(
-            "torch_float requires ATen's x86 DEFAULT, AVX2, or AVX512 CPU reference"
         )
     top, left, output_h, output_w = crop
     pad_left, pad_right, pad_top, pad_bottom = pad

@@ -959,7 +959,7 @@ def test_pi05_rgb_preprocessing_matches_cpu_for_mixed_cameras(
             if name != "empty"
         }
         monkeypatch.setenv("SGLANG_FORCE_CPU_IMAGE_PREPROCESSING", str(int(force_cpu)))
-        uses_cuda = processor.image_device is not None and not force_cpu
+        uses_cuda = device == "cuda" and not force_cpu
         with patch.object(
             torch.nn.functional, "interpolate", wraps=torch.nn.functional.interpolate
         ) as calls:
