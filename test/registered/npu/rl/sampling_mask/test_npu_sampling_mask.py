@@ -19,6 +19,9 @@ GLM_5_2_BF16_MODEL_PATH = os.environ.get(
     "GLM_5_2_BF16_MODEL_PATH", "/root/.cache/modelscope/hub/models/ZhipuAI/GLM-5.2"
 )
 
+# The request API uses -1 to disable top-k filtering.
+_TOP_K_DISABLED = -1
+
 register_npu_ci(est_time=300, suite="extra-b-test-2-npu-a3", nightly=True)
 register_npu_ci(est_time=300, suite="nightly-test-2-npu-a3", nightly=True)
 
@@ -119,8 +122,8 @@ class TestGLM52BF16SamplingMask(CustomTestCase):
                     key=lambda item: item[0],
                     reverse=True,
                 )
-                if k == -1:
-                    # The observed prefix must contain the whole nucleus.
+                if k == _TOP_K_DISABLED:
+                    # Without a top-k cutoff, the observed prefix must cover the nucleus.
                     self.assertGreater(sum(math.exp(lp) for lp, _, _ in ranked), p)
                 else:
                     self.assertGreater(len(ranked), k)
@@ -164,7 +167,7 @@ class TestGLM52BF16SamplingMask(CustomTestCase):
             ("greedy", 1, 1.0),
             ("topk", 10, 1.0),
             ("topp", 10, 0.8),
-            ("top_p_only", -1, 0.8),
+            ("top_p_only", _TOP_K_DISABLED, 0.8),
             ("fallback", 1025, 1.0),
             ("fallback_topp", 1025, 0.8),
         ]
