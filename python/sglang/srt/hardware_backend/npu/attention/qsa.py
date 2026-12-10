@@ -50,7 +50,7 @@ _INVALID_BLOCK_ID = -1
 @lru_cache(maxsize=1)
 def _qsa_ops():
     """Load the packaged QSA operators on first use."""
-    from sgl_kernel_npu._third_party.sgl_ops_transformer_qsa import ops
+    from sgl_kernel_npu._third_party.sgl_ops_transformer import ops
 
     return ops
 
