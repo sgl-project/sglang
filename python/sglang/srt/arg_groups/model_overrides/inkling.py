@@ -17,6 +17,14 @@ from sglang.srt.runtime_context import get_platform
 logger = logging.getLogger(__name__)
 
 
+def validate_ray_worker(server_args: Any, gpu_id: int) -> None:
+    """Validate Inkling2 on the device assigned to this Ray scheduler actor."""
+    if get_platform().is_hip:
+        hf_config = model_config_of(server_args).hf_config
+        if any(arch in INKLING2_ARCHS for arch in hf_config.architectures):
+            _hip.validate(resolving_view(server_args), gpu_id=gpu_id)
+
+
 def _mega_moe_fits(text_config: Any) -> bool:
     from sglang.srt.layers.moe.mega_moe import check_mega_moe_shapes
 
