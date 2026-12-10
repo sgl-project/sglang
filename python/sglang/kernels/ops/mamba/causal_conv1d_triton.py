@@ -15,6 +15,7 @@ import triton.language as tl
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -781,12 +782,15 @@ class CausalConv1dOp(BaseFusedOp):
         if flydsl_conv is None:
             raise NotImplementedError(f"{self._op_label()}: FlyDSL is unavailable")
         # Block-table and split-output launches are Triton-only;
-        # strided conv-state pools were not validated with FlyDSL.
+        # strided conv-state pools were not validated with FlyDSL. The FlyDSL switch
+        # depends on the whole batch's size, so batch-invariant mode keeps Triton:
+        # otherwise a request's prefill would run either kernel depending on its batchmates.
         if (
             block_table is None
             and not output_split_size
             and (conv_states is None or conv_states.is_contiguous())
             and _flydsl_beats_triton(x)
+            and not is_batch_invariant_mode_enabled()
         ):
             try:
                 return flydsl_conv(
