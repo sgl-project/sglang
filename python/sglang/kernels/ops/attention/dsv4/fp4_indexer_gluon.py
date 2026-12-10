@@ -89,6 +89,10 @@ def _key_word_layout(block_l: int, num_warps: int) -> gl.DistributedLinearLayout
     )
 
 
+# Built once: constructing the layout costs about 20 us of host time per launch.
+_KEY_WORD_LAYOUT = _key_word_layout(BLOCK_L, NUM_WARPS)
+
+
 @gluon.jit
 def _add(a, b):
     return a + b
@@ -359,6 +363,6 @@ def launch_fp4_index_logits_paged_balanced_gluon(
         BLOCK_L=BLOCK_L,
         BLOCK_B=triton.next_power_of_2(batch),
         NUM_WARPS=NUM_WARPS,
-        WL=_key_word_layout(BLOCK_L, NUM_WARPS),
+        WL=_KEY_WORD_LAYOUT,
         num_warps=NUM_WARPS,
     )
