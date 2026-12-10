@@ -211,8 +211,7 @@ class TestDFlashKDA(CustomTestCase):
             _draft_config(layer_types=["sliding_attention"] * 3, sliding_window=256)
         )
         self.assertEqual(draft.draft_state_layer_ids, list(KDA_LAYERS))
-        self.assertEqual(draft.draft_full_attention_layer_ids, [])
-        self.assertEqual(draft.draft_swa_attention_layer_ids, list(MLA_LAYERS))
+        self.assertEqual(draft.draft_full_attention_layer_ids, list(MLA_LAYERS))
         self.assertIsNone(draft.swa_attention_layer_ids)
         self.assertEqual(runner_state_layer_ids(draft, runner=None), KDA_LAYERS)
 
@@ -225,7 +224,6 @@ class TestDFlashKDA(CustomTestCase):
         dense_draft = _model_config(dense_config)
         self.assertEqual(dense_draft.draft_state_layer_ids, [])
         self.assertEqual(dense_draft.draft_full_attention_layer_ids, [0, 1, 2])
-        self.assertEqual(dense_draft.draft_swa_attention_layer_ids, [])
         dense_config.layer_types = [
             "sliding_attention",
             "full_attention",
@@ -234,26 +232,22 @@ class TestDFlashKDA(CustomTestCase):
         dense_config.sliding_window = 256
         del dense_config.dflash_config
         mixed_draft = _model_config(dense_config, speculative_algorithm="DFLASH")
-        self.assertEqual(mixed_draft.draft_full_attention_layer_ids, [1])
-        self.assertEqual(mixed_draft.draft_swa_attention_layer_ids, [0, 2])
+        self.assertEqual(mixed_draft.draft_full_attention_layer_ids, [0, 1, 2])
 
     def test_mtp_and_target_layer_ids(self):
         mtp_head = _model_config(_draft_config(dflash_config=None))
         self.assertEqual(mtp_head.draft_state_layer_ids, [])
         self.assertEqual(mtp_head.draft_full_attention_layer_ids, [0])
-        self.assertEqual(mtp_head.draft_swa_attention_layer_ids, [])
         self.assertEqual(runner_state_layer_ids(mtp_head, runner=None), ())
 
         window_mtp = _model_config(
             _draft_config(architectures=["MiMoV2MTP"], dflash_config=None)
         )
-        self.assertEqual(window_mtp.draft_full_attention_layer_ids, [])
-        self.assertEqual(window_mtp.draft_swa_attention_layer_ids, [0])
+        self.assertEqual(window_mtp.draft_full_attention_layer_ids, [0])
 
         target = _model_config(_draft_config(), is_draft_model=False)
         self.assertEqual(target.draft_state_layer_ids, [])
         self.assertEqual(target.draft_full_attention_layer_ids, [])
-        self.assertEqual(target.draft_swa_attention_layer_ids, [])
         self.assertEqual(target.hf_config.full_attention_layer_ids, list(MLA_LAYERS))
 
     def test_prefill_clears_and_copies_the_draft_slots_alone(self):

@@ -618,14 +618,14 @@ def draft_kv_profile(
         f"draft window layer ids {window_ids} outside range({num_layers})"
     )
     kinds: Dict[str, DraftLayerSet] = {}
-    state_layer_ids = tuple(
+    full_ids = tuple(
         i
         for i in range(num_layers)
         if i not in window_ids and i not in mc.draft_state_layer_ids
     )
-    if state_layer_ids:
+    if full_ids:
         kinds[LAYER_FULL] = DraftLayerSet(
-            layer_ids=state_layer_ids,
+            layer_ids=full_ids,
             dcp_size=dcp_size,
             geometry=DraftMLAGeometry(
                 kv_lora_rank=int(mc.kv_lora_rank),
