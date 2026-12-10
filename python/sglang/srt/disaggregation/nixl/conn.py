@@ -1407,7 +1407,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         peer_name="" = src side; agent name = dst side. num_slots overrides the local
         slot count — pass decode's count for the dst dlist (may differ from prefill).
-        Uses prefill's kv_item_lens as stride; requires equal per-slot byte size (equal-TP or MLA).
         Source dlists use prefill geometry; destination dlists must use decode
         stride geometry but source transfer lengths, because HiSparse can transfer
         directly into a host pool whose slot stride differs from prefill.
@@ -2372,6 +2371,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         try:
             self._validate_unified_peer(decode_kv_args)
             self._validate_local_shm_peer(decode_kv_args)
+            src_format = self.kv_args.dsa_kv_format
+            dst_format = decode_kv_args.dst_dsa_kv_format
+            if src_format and dst_format and src_format != dst_format:
+                raise ValueError(
+                    f"NIXL DSA KV format mismatch: prefill={src_format}, decode={dst_format}"
+                )
             if not decode_kv_args.requires_dcp_relayout and (
                 self.is_mla_backend
                 or self.is_hybrid_mla_backend
@@ -2384,7 +2389,20 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     n_dst=len(decode_kv_args.dst_kv_item_lens),
                 )
                 dst = [decode_kv_args.dst_kv_item_lens[i] for i in indices]
-                if list(src) != dst:
+                # Native host dlists use the source byte count and destination
+                # stride separately. With an unmarked DSA peer we cannot tell
+                # a wider encoded row from page padding; keep exact strides.
+                if any(
+                    size > stride
+                    or (
+                        size < stride
+                        and (
+                            decode_kv_args.dst_kv_mem_kinds[j] != "DRAM"
+                            or src_format != dst_format
+                        )
+                    )
+                    for size, stride, j in zip(src, dst, indices, strict=True)
+                ):
                     raise ValueError(
                         f"NIXL KV layout mismatch: prefill item strides {src}, "
                         f"decode item strides {dst}. Configure compatible DSA "
@@ -2593,10 +2611,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         )
                     ]
         remote = self._peers[peer_name].remote
+        info = self.decode_kv_args_table[peer_name]
         if self.transport.is_prepared(
             remote=None, layout=_KV_LAYOUT
         ) and self.transport.is_prepared(remote=remote, layout=_KV_LAYOUT):
-            info = self.decode_kv_args_table[peer_name]
             num_slots_dst = (
                 info.dst_num_slots
                 if info.dst_num_slots is not None
@@ -2619,6 +2637,42 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 ),
                 create_msg="KVSender failed to create prepped transfer",
                 post_msg="KVSender failed to post prepped transfer",
+            )
+        if (
+            info.dst_homogeneous_mem_kind == "DRAM"
+            and self.kv_args.kv_item_lens != info.dst_kv_item_lens
+        ):
+            # The flat fallback coalesces adjacent pages. Padding breaks
+            # contiguity on the destination, so address each page separately.
+            indices = self._build_transfer_dst_indices(
+                peer_info=info,
+                n_src=len(self._local_keys.kv),
+                n_dst=len(info.dst_kv_ptrs),
+            )
+            src_pages = np.asarray(prefill_kv_indices, dtype=np.uint64)
+            dst_pages = np.asarray(dst_kv_indices, dtype=np.uint64)
+            copies = []
+            for src_index, dst_index in enumerate(indices):
+                length = self.kv_args.kv_item_lens[src_index]
+                stride = info.dst_kv_item_lens[dst_index]
+                ranges = np.column_stack(
+                    (
+                        src_pages * length,
+                        dst_pages * stride,
+                        np.full_like(src_pages, length),
+                    )
+                )
+                copies.append(
+                    Copy(
+                        src=self._local_keys.kv[src_index],
+                        dst=self._peers[peer_name].keys.kv[dst_index],
+                        ranges=ranges,
+                    )
+                )
+            return _require_posted(
+                self._transfer_copies(peer_name, copies),
+                create_msg="KVSender failed to create transfer",
+                post_msg="KVSender failed to post transfer",
             )
         return self._send_kvcache_generic(
             peer_name=peer_name,
@@ -4123,6 +4177,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_state_data_lens=[list(lens) for lens in kv_args.state_data_lens or []],
             dst_unified_layout=self._unified_wire_layout(),
             local_shm=self.local_shm_descriptor,
+            dst_dsa_kv_format=kv_args.dsa_kv_format,
         )
 
     def build_receiver_registration_message(self) -> List[bytes]:

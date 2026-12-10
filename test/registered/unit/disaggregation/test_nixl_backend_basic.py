@@ -26,7 +26,7 @@ from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
     NixlBufferKey,
 )
-from sglang.srt.disaggregation.nixl.conn import _STATE_LAYOUT, NixlKVManager
+from sglang.srt.disaggregation.nixl.conn import _KV_LAYOUT, _STATE_LAYOUT, NixlKVManager
 from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo, TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
@@ -1532,6 +1532,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
             gpu_id=0,
             page_size=16,
             prefill_start_layer=0,
+            dsa_kv_format=None,
             kv_data_ptrs=[0x10000],
             kv_data_lens=[65536],
             kv_item_lens=[256],
@@ -1562,6 +1563,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
             dst_dcp_rank=0,
             layout_error=None,
             dst_unified_layout=mgr._unified_wire_layout(),
+            dst_dsa_kv_format=None,
             decode_tp_size=1,
             gpu_id=0,
             staging_base_ptr=0,
@@ -1574,7 +1576,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         )
 
     def test_plain_layout_rejection_does_not_prevent_next_peer(self):
-        """A mismatched raw/packed row must not kill registration for other peers."""
+        """Reject incompatible rows and preserve the stride of padded host pages."""
         mgr = self._manager()
         mgr.enable_unified_memory = False
         mgr.is_hybrid_mla_backend = False
@@ -1582,23 +1584,58 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.requires_dcp_relayout = MagicMock(return_value=False)
         mgr.decode_kv_args_table = {}
         mgr.check_peer_aux_buffer_count = MagicMock()
-        mgr._prepare_payload_xfer = MagicMock()
         mgr._prepare_state_xfer = MagicMock()
-        for stride in (128, 512, 256):
-            with self.subTest(stride=stride):
+        agent = DlistCaptureAgent()
+        mgr.transport = NixlTransport(agent=agent)
+        mgr._num_slots_src = 4
+        mgr.transport.register(mgr._local_keys.kv[0], 0x10000, 4 * 256, 0)
+        raw, packed = "raw_fp8:240:16", "fp8_ds_mla:240:16"
+        for number, (src_format, dst_format, kind, stride, valid) in enumerate(
+            (
+                (None, None, "VRAM", 128, False),
+                (None, None, "VRAM", 512, False),
+                (raw, packed, "DRAM", 512, False),
+                (packed, raw, "DRAM", 256, False),
+                (raw, None, "DRAM", 512, False),
+                (None, raw, "DRAM", 512, False),
+                (raw, raw, "DRAM", 128, False),
+                (None, None, "DRAM", 512, True),
+                (raw, raw, "DRAM", 512, True),
+                (raw, None, "DRAM", 256, True),
+            )
+        ):
+            with self.subTest(src=src_format, dst=dst_format, kind=kind, stride=stride):
                 peer = self._peer(mgr)
-                peer.agent_name = f"peer-{stride}"
+                peer.agent_name = f"peer-{number}"
                 peer.agent_metadata = b"metadata"
                 peer.dst_aux_ptrs = [0x30000]
+                peer.dst_num_slots = 4
+                peer.dst_kv_mem_kinds = [kind]
+                peer.dst_dsa_kv_format = dst_format
+                mgr.kv_args.dsa_kv_format = src_format
                 peer.dst_kv_item_lens = [stride]
                 mgr._add_remote_peer(peer)
-                if stride != 256:
+                if not valid:
                     self.assertIn("KV", peer.layout_error)
                     self.assertNotIn(peer.agent_name, mgr._peers)
                 else:
                     self.assertIsNone(peer.layout_error)
-                    self.assertIn(peer.agent_name, mgr._peers)
-        mgr._prepare_payload_xfer.assert_called_once()
+                    name, runs, mem_kind = agent.calls[-1]
+                    self.assertEqual((name, mem_kind), (peer.agent_name, kind))
+                    self.assertEqual(runs.tolist(), [[0x40000, 256, 0, stride, 4]])
+                    if stride > 256:
+                        mgr.transport.discard_prepared(
+                            remote=mgr._peers[peer.agent_name].remote, layout=_KV_LAYOUT
+                        )
+                        with patch.object(
+                            mgr, "_transfer_copies", return_value=[]
+                        ) as write:
+                            mgr.send_kvcache(peer.agent_name, [0, 1], [2, 3])
+                        (copy,) = write.call_args.args[1]
+                        self.assertEqual(
+                            copy.ranges.tolist(),
+                            [[0, 2 * stride, 256], [256, 3 * stride, 256]],
+                        )
 
     def test_registration_roundtrip_and_legacy_marker(self):
         mgr = self._manager()
@@ -1621,11 +1658,20 @@ class TestNixlUnifiedMemory(CustomTestCase):
             mgr._validate_unified_peer(legacy)
         mgr.enable_unified_memory = False
         self.assertEqual(mgr.build_receiver_registration_message()[1:], message[:-1])
+        mgr.kv_args.dsa_kv_format = "raw_fp8:240:16"
+        plain = mgr.build_receiver_registration_message()[1:]
+        self.assertIsNone(nixl_legacy.parse_register(plain).local_shm)
+        self.assertEqual(
+            nixl_legacy.parse_register(plain).dst_dsa_kv_format,
+            mgr.kv_args.dsa_kv_format,
+        )
+        self.assertIsNone(legacy.dst_dsa_kv_format)
         mgr.local_shm_descriptor = SHM_DESCRIPTOR
         shm_peer = nixl_legacy.parse_register(
             mgr.build_receiver_registration_message()[1:]
         )
         self.assertEqual(shm_peer.local_shm, mgr.local_shm_descriptor)
+        self.assertEqual(shm_peer.dst_dsa_kv_format, mgr.kv_args.dsa_kv_format)
         self.assertIsNone(shm_peer.dst_unified_layout)
         frames = mgr.build_receiver_registration_message()[1:]
         for invalid in ({}, {**SHM_DESCRIPTOR, "offsets": [4096]}):

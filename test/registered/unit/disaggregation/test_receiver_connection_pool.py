@@ -223,6 +223,7 @@ class TestReceiverControlMessages(CustomTestCase):
             kv_data_lens=[256],
             kv_item_lens=[16],
             kv_data_mem_kinds=["VRAM"],
+            dsa_kv_format=None,
             kv_layer_ids=[7],
             aux_data_ptrs=[0x2000],
             aux_item_lens=[64],

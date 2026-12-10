@@ -163,6 +163,9 @@ class TestLocalShm(CustomTestCase):
         manager.local_shm_enabled = False
         manager.src_mem_kind = "VRAM"
         manager.kv_args = SimpleNamespace(kv_data_ptrs=[10], kv_item_lens=[16])
+        manager.decode_kv_args_table = {
+            "peer": SimpleNamespace(dst_homogeneous_mem_kind="VRAM")
+        }
         manager._local_keys = SimpleNamespace(kv=[])
         manager._peers = {
             "peer": SimpleNamespace(remote=object(), keys=SimpleNamespace(kv=[]))
@@ -281,11 +284,16 @@ class TestLocalShm(CustomTestCase):
         manager._prepare_payload_xfer = Mock()
         manager._prepare_state_xfer = Mock()
         manager.kv_args = SimpleNamespace(
-            kv_data_ptrs=[10], kv_item_lens=[16], kv_layer_ids=[0], gpu_id=0
+            kv_data_ptrs=[10],
+            kv_item_lens=[16],
+            kv_layer_ids=[0],
+            gpu_id=0,
+            dsa_kv_format=None,
         )
         info = SimpleNamespace(
             agent_name="peer",
             local_shm={"items": [16]},
+            dst_dsa_kv_format=None,
             decode_tp_size=4,
             dst_dcp_size=1,
             dst_dcp_rank=0,

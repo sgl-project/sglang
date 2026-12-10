@@ -107,3 +107,4 @@ class KVArgsRegisterInfo:
     dst_unified_layout: Optional[dict] = None
     layout_error: Optional[str] = None
     local_shm: Optional[LocalShmDescriptor] = None
+    dst_dsa_kv_format: Optional[str] = None
