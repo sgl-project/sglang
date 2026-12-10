@@ -5404,6 +5404,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     def post_capture_backed_bytes(self) -> int:
         return sum(owner.backed_bytes for owner in self._post_capture_owners)
 
+    def ensure_backed_tokens(self, num_tokens: int) -> None:
+        for owner in self._post_capture_owners:
+            owner.ensure_prefix(min(int(num_tokens), self.size))
+
     def _create_buffers(self):
         if self.post_capture_active:
             self.kv_buffer = self._create_post_capture_owner_buffers(
