@@ -41,6 +41,7 @@ class DevicePoolEntry:
         tp_replicated: bool = False,
         dcp_sharded: bool = False,
         index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        packed_draft_layers: int = 0,
     ):
         from sglang.srt.mem_cache.page_interleave_pool import (
             PageInterleaveKVPoolMixin,
@@ -64,6 +65,7 @@ class DevicePoolEntry:
         self.tp_replicated = tp_replicated
         self.dcp_sharded = dcp_sharded
         self._index_mapper = index_mapper
+        self.packed_draft_layers = packed_draft_layers
         self._page_offsets = torch.arange(page_size)
         self._row_span = 1 if rows_are_pages else page_size
 
@@ -381,6 +383,7 @@ def _build_deepseek_v4_device_pool_group(
                 layer_mapping=swa_mapping,
                 page_size=page_size,
                 rows_are_pages=True,
+                packed_draft_layers=len(draft_swa_buffers),
             )
         )
 
@@ -513,6 +516,7 @@ def _build_dsa_device_pool_group(
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=False,
+            packed_draft_layers=len(draft_kv_buffers),
         ),
         DevicePoolEntry(
             name=PoolName.INDEXER,
@@ -522,6 +526,7 @@ def _build_dsa_device_pool_group(
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=True,
+            packed_draft_layers=len(draft_indexer_buffers),
         ),
     ]
     return DevicePoolGroup(entries, num_layers, page_size, rank_replicated=True)
@@ -598,6 +603,7 @@ def _mha_device_pool_entry(
         ),
         page_size=page_size,
         rows_are_pages=False,
+        packed_draft_layers=len(draft_buffer_indices) // 2,
     )
 
 
@@ -685,6 +691,7 @@ def _mamba_device_pool_entry(
         ),
         page_size=1,
         rows_are_pages=True,
+        packed_draft_layers=num_draft_layers,
     )
 
 
@@ -815,6 +822,7 @@ def _build_mamba_device_pool_group(
             tp_replicated=True,
             dcp_sharded=dcp_sharded,
             index_mapper=dcp_mapper,
+            packed_draft_layers=len(draft_buffers),
         ),
         _mamba_device_pool_entry(
             params.token_to_kv_pool_allocator.state,
@@ -869,6 +877,7 @@ def _build_mamba_device_pool_group(
                     tp_replicated=True,
                     dcp_sharded=dcp_sharded,
                     index_mapper=dcp_mapper,
+                    packed_draft_layers=len(draft_indexer_buffers),
                 )
             )
     num_layers = 1 + max(layer for entry in entries for layer in entry.layer_mapping)

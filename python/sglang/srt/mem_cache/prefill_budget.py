@@ -24,6 +24,7 @@ from types import MappingProxyType
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
 import msgspec
+import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -34,7 +35,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_chunk_tokens,
 )
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
-from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams, evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
@@ -204,12 +205,20 @@ class PrefillBudget:
         (`has_capacity`) and a state slot is left (`state_slots_exhausted`)."""
         return self.has_capacity() and not self.state_slots_exhausted()
 
+    def _sync_state_slot_min(self, value: int) -> int:
+        if self.tree_cache.tp_world_size <= 1:
+            return value
+        tensor = torch.tensor([value], dtype=torch.int64)
+        self.tree_cache._all_reduce_attn_groups(tensor, torch.distributed.ReduceOp.MIN)
+        return int(tensor.item())
+
     def state_slots_fit(self, state_slots: int) -> bool:
         if not self.has_state_slots:
             return True
         available = self._state.slots.schedulable_available_size()
         if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
             available += self.tree_cache.mamba_evictable_size(include_pinned=False)
+        available = self._sync_state_slot_min(available)
         return self.pending_state_slots + state_slots <= available
 
     def prepare_state_slots(self, state_slots: int) -> bool:
@@ -218,11 +227,19 @@ class PrefillBudget:
             return True
         needed = self.pending_state_slots + state_slots
         slots = self._state.slots
-        if slots.slots_fit(needed):
+        if self._sync_state_slot_min(int(slots.slots_fit(needed))):
             return True
         if self.tree_cache.supports_mamba() and not self.tree_cache.request_mamba_only:
-            self.tree_cache.evict_for_alloc(KVDemand(state_slots=needed))
-        return slots.slots_fit(needed)
+            if self.tree_cache.tp_world_size > 1:
+                # Evict one Mamba leaf at a time in lockstep so every TP rank
+                # removes identical leaves even when peer lease release lags on one rank.
+                while not self._sync_state_slot_min(int(slots.slots_fit(needed))):
+                    if self.tree_cache.mamba_evictable_size() <= 0:
+                        break
+                    self.tree_cache.evict(EvictParams(num_tokens=0, mamba_num=1))
+            else:
+                self.tree_cache.evict_for_alloc(KVDemand(state_slots=needed))
+        return bool(self._sync_state_slot_min(int(slots.slots_fit(needed))))
 
     def check_prefill(
         self,
@@ -456,7 +473,10 @@ class SWAPrefillBudget(PrefillBudget):
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
     ) -> tuple[bool, int | None]:
-        if total_tokens + state_slots * self.state_slot_cost >= self.remaining_total:
+        if (
+            total_tokens + state_slots * self.state_slot_cost >= self.remaining_total
+            or not self.state_slots_fit(state_slots)
+        ):
             return False, None
         prefix_tokens = input_tokens - extend_input_len
         if is_cp_sharded_padded():

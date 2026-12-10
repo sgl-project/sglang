@@ -306,7 +306,12 @@ class UnifiedCacheLinker(ABC):
         return future
 
     def pinned_slots(self, pool: PoolName) -> int:
-        """Number of source slots currently protected by external readers."""
+        """Resident source slots currently protected by external readers.
+
+        Excludes already-evicted deferred slots. May still overlap with
+        tree-locked (``lock_ref > 0``) slots, so subtracting it from
+        ``mamba_evictable_size`` yields a conservative lower bound.
+        """
         return 0
 
     @abstractmethod
@@ -1041,7 +1046,6 @@ class UnifiedCacheLinkerWrapper:
         state: _ExternalCachePrefetch,
         pages: int,
         restorable: PrefetchLookupResult,
-        *,
         submit: PrefetchSubmitFn | None = None,
     ) -> None:
         submit_fn = self.cache_linker.prefetch if submit is None else submit
@@ -1429,11 +1433,6 @@ class UnifiedCacheLinkerWrapper:
             self.cache.dec_lock_ref(node_id, lock)
 
     def _build_publish_transfers(self, node_id: NodeId) -> list[PoolTransfer]:
-        """Build transfers for publishing a node's resident device slots.
-
-        Used only by linkers with ``publishes_inserted_kv`` (e.g. peer-to-peer
-        device sharing).
-        """
         tree = self.cache.tree_core
         hashes = tree.get_hash_values(node_id)
         if not hashes:
