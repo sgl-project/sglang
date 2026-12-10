@@ -524,6 +524,24 @@ jobs:
             --total-partitions 2 \
             "${FILTER_ARGS[@]}" 2>&1 | tee "$SGLANG_DIFFUSION_ARTIFACT_DIR/run.log"
 
+      - name: Upload multimodal coverage outputs
+        if: always() && inputs.coverage_mode == true
+        uses: actions/upload-artifact@v4
+        with:
+          # Coverage data lands on this A3 runner's local disk under
+          # /root/.cache/tests/precise-test/<run>-attempt-<n>/outputs/...,
+          # which setup-covstub cannot see (it runs on linux-amd64-cpu-4).
+          # Relay it via artifact, matching the extra-a coverage relay layout
+          # so setup-covstub can cp -a 1:1 into the shared cache.
+          # Scope to this run's dir only: the A3 runner's /root/.cache is
+          # persistent across runs, so uploading the whole tree would carry
+          # stale coverage from previous schedules.
+          name: coverage-outputs-multimodal-gen-test-1-npu-a3-part${{ matrix.part }}
+          path: /root/.cache/tests/precise-test/${{ github.run_id }}-attempt-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
+
       - name: Upload diffusion failure artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -665,6 +683,20 @@ jobs:
             --partition-id ${{ matrix.part }} \
             --total-partitions 2 \
             "${FILTER_ARGS[@]}" 2>&1 | tee "$SGLANG_DIFFUSION_ARTIFACT_DIR/run.log"
+
+      - name: Upload multimodal coverage outputs
+        if: always() && inputs.coverage_mode == true
+        uses: actions/upload-artifact@v4
+        with:
+          # Same layout as multimodal-gen-test-1-npu-a3 above — relay the A3
+          # runner-local coverage data so setup-covstub on linux-amd64-cpu-4
+          # can cp -a 1:1 into the shared cache. Scoped to this run's dir for
+          # the same persistence reason as the 1-npu job.
+          name: coverage-outputs-multimodal-gen-test-4-npu-a3-part${{ matrix.part }}
+          path: /root/.cache/tests/precise-test/${{ github.run_id }}-attempt-${{ github.run_attempt }}/
+          if-no-files-found: warn
+          retention-days: 1
+          overwrite: true
 
       - name: Upload diffusion failure artifacts
         if: always()
@@ -1020,17 +1052,38 @@ jobs:
           name: coverage-outputs-extra-a-test-npu
           path: /tmp/extra-a-coverage
 
-      - name: Merge extra-a coverage and earlier attempts into shared run dir
+      - name: Collect multimodal coverage artifacts
+        # Multimodal gen tests run on linux-aarch64-a3-800t-4 (A3 NPU runner),
+        # whose local /root/.cache is invisible to this cpu runner — same relay
+        # pattern as extra-a. Two partitions per suite → two artifacts each.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-outputs-multimodal-gen-test-*-part*
+          path: /tmp/multimodal-coverage
+          merge-multiple: true
+
+      - name: Merge coverage artifacts and earlier attempts into shared run dir
         shell: bash
         run: |
           set -euo pipefail
 
-          # Artifact stages {RUN_DIR}/outputs/... — merges 1:1 into the shared layout.
+          # Artifacts stage {RUN_DIR}/outputs/... — merges 1:1 into the shared layout.
           CACHE_ROOT="/root/.cache/tests/precise-test"
           mkdir -p "${CACHE_ROOT}"
           cp -a /tmp/extra-a-coverage/. "${CACHE_ROOT}/"
           echo "Merged extra-a coverage into ${CACHE_ROOT}:"
           find "${CACHE_ROOT}" -maxdepth 3 -type d | head -20 || true
+
+          # Multimodal coverage (A3 runner-local, 2 suites × 2 partitions) is
+          # staged identically to extra-a — same cp -a layout, just more shards.
+          if [ -d /tmp/multimodal-coverage ]; then
+            cp -a /tmp/multimodal-coverage/. "${CACHE_ROOT}/"
+            echo "Merged multimodal coverage into ${CACHE_ROOT}:"
+            find "${CACHE_ROOT}" -path '*multimodal_gen*' -maxdepth 6 -type d | head -20 || true
+          else
+            echo "No multimodal coverage artifact downloaded (not a scheduled run or all suites skipped)"
+          fi
 
           # Re-run only re-executes failed jobs; union all attempts of this run
           # (newest first, current attempt wins) so the report stays complete.
