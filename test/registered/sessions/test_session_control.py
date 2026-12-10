@@ -2,23 +2,21 @@
 Usage:
 python3 -m unittest test_session_control.TestSessionControl.test_session_control
 python3 -m unittest test_session_control.TestSessionControl.test_session_control_with_branching
-python3 -m unittest test_session_control.TestSessionControl.test_session_control_backtrack_with_abort
 python3 -m unittest test_session_control.TestSessionControlVision.test_session_control
 """
 
-import asyncio
 import base64
 import io
 import json
+import time
 import unittest
 import uuid
 
-import aiohttp
 import requests
 from PIL import Image
 
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.utils import is_hip, kill_process_tree
-from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
@@ -28,8 +26,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=137, stage="extra-a", runner_config="1-gpu-large")
-register_amd_ci(est_time=87, suite="stage-b-test-1-gpu-large-amd")
+register_cuda_ci(est_time=260, stage="extra-a", runner_config="1-gpu-large")
+register_amd_ci(est_time=87, suite="extra-a-test-1-gpu-large-amd")
 
 
 def remove_prefix(text: str, prefix: str) -> str:
@@ -48,7 +46,8 @@ class TestSessionControl(CustomTestCase):
             other_args=[
                 "--attention-backend",
                 "triton",
-                "--disable-cuda-graph",
+                "--disable-decode-cuda-graph",
+                "--disable-prefill-cuda-graph",
                 "--cuda-graph-backend-prefill=disabled",
             ],
         )
@@ -99,7 +98,6 @@ class TestSessionControl(CustomTestCase):
                         "id": session_id,
                         "rid": rid,
                         "offset": -1,
-                        "replace": True,
                     },
                     "sampling_params": {
                         "temperature": 0,
@@ -133,7 +131,6 @@ class TestSessionControl(CustomTestCase):
                     "id": session_id,
                     "rid": rid,
                     "offset": -1,
-                    "replace": True,
                 },
                 "sampling_params": {
                     "temperature": 0,
@@ -157,7 +154,6 @@ class TestSessionControl(CustomTestCase):
                     "id": session_id,
                     "rid": first_rid,
                     "offset": -1,
-                    "replace": True,
                 },
                 "sampling_params": {
                     "temperature": 0,
@@ -177,14 +173,35 @@ class TestSessionControl(CustomTestCase):
             ]
         )
 
-        # query with a non-existing rid (the last one should be disappeared because of backtrack), should see abort
+        # query with a non-existing rid, should see abort
         ret = requests.post(
             self.base_url + "/generate",
             json={
                 "input_ids": chunks_ids[-1],
                 "session_params": {
                     "id": session_id,
-                    "rid": rid,
+                    "rid": uuid.uuid4().hex,
+                    "offset": -1,
+                },
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": gen_len,
+                    "no_stop_trim": True,
+                    "skip_special_tokens": False,
+                },
+                "return_logprob": True,
+            },
+        )
+        self.assertNotEqual(ret.status_code, 200)
+
+        # query with replace, which is not supported, should see abort
+        ret = requests.post(
+            self.base_url + "/generate",
+            json={
+                "input_ids": chunks_ids[-1],
+                "session_params": {
+                    "id": session_id,
+                    "rid": first_rid,
                     "offset": -1,
                     "replace": True,
                 },
@@ -194,7 +211,6 @@ class TestSessionControl(CustomTestCase):
                     "no_stop_trim": True,
                     "skip_special_tokens": False,
                 },
-                "return_logprob": True,
             },
         )
         self.assertNotEqual(ret.status_code, 200)
@@ -214,7 +230,6 @@ class TestSessionControl(CustomTestCase):
                     "id": session_id,
                     "rid": first_rid,
                     "offset": -1,
-                    "replace": True,
                 },
                 "sampling_params": {
                     "temperature": 0,
@@ -303,142 +318,6 @@ class TestSessionControl(CustomTestCase):
         for a, b in zip(logprobs_from_session, logprobs_normal):
             assert abs(a - b) <= 0.15, f"logprobs {a} and {b} differ by more than 0.15"
 
-    async def async_generate(self, payload):
-        url = self.base_url + "/generate"
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url=url, json=payload) as response:
-                assert response.status == 200
-                async for chunk_bytes in response.content:
-                    chunk_bytes = chunk_bytes.strip()
-                    if not chunk_bytes:
-                        continue
-                    chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
-                    if chunk == "[DONE]":
-                        yield "", None, ""
-                    else:
-                        data = json.loads(chunk)
-                        finish_reason = (
-                            data["meta_info"]["finish_reason"]["type"]
-                            if data["meta_info"]["finish_reason"]
-                            else ""
-                        )
-                        yield data["text"], data["meta_info"]["id"], finish_reason
-
-    async def run_session_control_backtrack_with_abort(self, replace):
-        chunks = [
-            "Let me tell you something about France.",
-            "The capital of France is",
-        ]
-        tokenizer = get_tokenizer(self.model)
-        chunks_ids = [tokenizer.encode(x) for x in chunks]
-        for i in range(1, len(chunks_ids)):
-            if chunks_ids[i][0] == tokenizer.bos_token_id:
-                chunks_ids[i] = chunks_ids[i][1:]
-
-        # 1. using session control
-        requests.post(self.base_url + "/flush_cache")
-        session_id = requests.post(
-            self.base_url + "/open_session",
-            json={"capacity_of_str_len": 1000},
-        ).json()
-        rid = None
-
-        payload = {
-            "input_ids": chunks_ids[0],
-            "session_params": {
-                "id": session_id,
-                "rid": rid,
-                "offset": -1,
-                "replace": True,
-            },
-            "sampling_params": {
-                "temperature": 0,
-                "max_new_tokens": 100,
-                "no_stop_trim": True,
-                "skip_special_tokens": False,
-                "ignore_eos": True,
-            },
-            "stream": True,
-        }
-        gen_so_far = ""
-        finish_reason = ""
-        second_output = ""
-        async for chunk, rid, finish_reason_chunk in self.async_generate(payload):
-            gen_so_far += chunk
-            if finish_reason == "":
-                finish_reason = finish_reason_chunk
-            if len(gen_so_far) > 50 and second_output == "":
-                payload2 = {
-                    "input_ids": chunks_ids[1],
-                    "session_params": {
-                        "id": session_id,
-                        "rid": rid,
-                        "offset": 50,
-                        "replace": replace,
-                    },
-                    "sampling_params": {
-                        "temperature": 0,
-                        "max_new_tokens": 32,
-                        "no_stop_trim": True,
-                        "skip_special_tokens": False,
-                    },
-                    "stream": False,
-                    "stream_output": True,
-                }
-                response = requests.post(
-                    url=self.base_url + "/generate", json=payload2
-                ).json()
-                second_output = response["text"]
-        if replace:
-            assert finish_reason == "abort"
-        print("first request output:")
-        print(gen_so_far)
-        print("second request output:")
-        print(second_output)
-
-        # close the session
-        ret = requests.post(
-            self.base_url + "/close_session",
-            json={"session_id": session_id},
-        )
-        assert ret.status_code == 200
-
-        if not replace:
-            assert response["meta_info"]["finish_reason"]["type"] == "abort"
-        else:
-            # 2. not using session control
-            requests.post(self.base_url + "/flush_cache")
-            output_ids = tokenizer.encode(gen_so_far)
-            if output_ids[0] == tokenizer.bos_token_id:
-                output_ids = output_ids[1:]
-            input_ids = chunks_ids[0] + output_ids
-            input_ids = input_ids[:50] + chunks_ids[1]
-            payload = {
-                "input_ids": input_ids,
-                "sampling_params": {
-                    "temperature": 0,
-                    "max_new_tokens": 32,
-                    "no_stop_trim": True,
-                    "skip_special_tokens": False,
-                },
-                "stream": False,
-                "stream_output": True,
-            }
-            response = requests.post(
-                url=self.base_url + "/generate", json=payload
-            ).json()
-            output_no_session = response["text"]
-            print("second request output without session:")
-            print(output_no_session)
-            assert second_output == output_no_session, (
-                f"second_output: {second_output}, output_no_session: {output_no_session}"
-            )
-
-    @unittest.skip("broken")
-    def test_session_control_backtrack_with_abort(self):
-        asyncio.run(self.run_session_control_backtrack_with_abort(replace=True))
-        asyncio.run(self.run_session_control_backtrack_with_abort(replace=False))
-
     def run_session_control_with_branching(
         self, root_prompt, chunks_per_step, gen_len=16
     ):
@@ -462,7 +341,6 @@ class TestSessionControl(CustomTestCase):
                     "id": session_id,
                     "rid": None,
                     "offset": 0,
-                    "replace": False,
                 },
                 "sampling_params": {
                     "temperature": 0,
@@ -486,7 +364,6 @@ class TestSessionControl(CustomTestCase):
                             "id": session_id,
                             "rid": rid_per_branch[j],
                             "offset": 0,
-                            "replace": False,
                         },
                         "sampling_params": {
                             "temperature": 0,
@@ -595,6 +472,8 @@ class TestSessionControlVision(CustomTestCase):
             cls.model,
             cls.base_url,
             timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            # Compare exact generations across different prefill/decode partitions.
+            other_args=["--enable-deterministic-inference"],
         )
 
     @classmethod
@@ -649,7 +528,6 @@ class TestSessionControlVision(CustomTestCase):
                         "id": session_id,
                         "rid": rid,
                         "offset": 0,
-                        "replace": True,
                     },
                     "sampling_params": {
                         "temperature": 0,
@@ -676,7 +554,6 @@ class TestSessionControlVision(CustomTestCase):
                     "id": session_id,
                     "rid": first_rid,
                     "offset": 0,
-                    "replace": True,
                 },
                 "sampling_params": {
                     "temperature": 0,
@@ -688,16 +565,15 @@ class TestSessionControlVision(CustomTestCase):
         ).json()
         outputs_from_session.append(response["text"])
 
-        # query with a non-existing rid (the last one should be disappeared because of backtrack), should see abort
+        # query with a non-existing rid, should see abort
         ret = requests.post(
             self.base_url + "/generate",
             json={
                 "text": text_chunks[-1],
                 "session_params": {
                     "id": session_id,
-                    "rid": rid,
+                    "rid": uuid.uuid4().hex,
                     "offset": 0,
-                    "replace": True,
                 },
                 "sampling_params": {
                     "temperature": 0,
@@ -724,7 +600,6 @@ class TestSessionControlVision(CustomTestCase):
                     "id": session_id,
                     "rid": first_rid,
                     "offset": 0,
-                    "replace": True,
                 },
                 "sampling_params": {
                     "temperature": 0,
@@ -818,25 +693,33 @@ class TestSessionControlMrope(CustomTestCase):
         response.raise_for_status()
         return response.json() if response.content else None
 
-    def test_image_append(self):
+    @staticmethod
+    def _images(size=112):
         images = []
         for color in ("red", "blue"):
             buffer = io.BytesIO()
-            Image.new("RGB", (112, 112), color).save(buffer, format="PNG")
+            Image.new("RGB", (size, size), color).save(buffer, format="PNG")
             images.append(
                 "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
             )
-        prompt = (
-            "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
-            "What color is this image?<|im_end|>\n<|im_start|>assistant\n"
-        )
-        sampling = dict(
-            temperature=0,
-            max_new_tokens=8,
-            ignore_eos=True,
-            skip_special_tokens=False,
-            no_stop_trim=True,
-        )
+        return images
+
+    PROMPT = (
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        "What color is this image?<|im_end|>\n<|im_start|>assistant\n"
+    )
+    SAMPLING = dict(
+        temperature=0,
+        max_new_tokens=8,
+        ignore_eos=True,
+        skip_special_tokens=False,
+        no_stop_trim=True,
+    )
+
+    def test_image_append(self):
+        images = self._images()
+        prompt = self.PROMPT
+        sampling = self.SAMPLING
         for streaming in (False, True):
             with self.subTest(streaming=streaming):
                 salt = uuid.uuid4().hex
@@ -898,6 +781,134 @@ class TestSessionControlMrope(CustomTestCase):
                 self.assertEqual(
                     requests.get(self.base_url + "/health", timeout=10).status_code, 200
                 )
+
+    def test_fork_after_an_image_turn(self):
+        """Forks of an image session, from its latest turn, from an earlier one,
+        and with an image of their own, answer as the context sent in full."""
+        images = self._images()
+        suffix = "<|im_end|>\n<|im_start|>user\nAnd its shape?<|im_end|>\n<|im_start|>assistant\n"
+        salt = uuid.uuid4().hex
+        sid = self.post("/open_session", capacity_of_str_len=4096, streaming=True)
+        try:
+            first = self.post(
+                "/generate",
+                text=self.PROMPT,
+                image_data=images[:1],
+                session_params={"id": sid},
+                cache_salt=salt,
+                sampling_params=self.SAMPLING,
+            )
+            second = self.post(
+                "/generate",
+                text="<|im_end|>\n" + self.PROMPT,
+                image_data=images[1:],
+                session_params={"id": sid, "rid": first["meta_info"]["id"]},
+                cache_salt=salt,
+                sampling_params=self.SAMPLING,
+            )
+            # Each fork drops its turn's whole output, so it continues the prompt.
+            with_image = "<|im_end|>\n" + self.PROMPT
+            for label, turn, context, context_images, text, own_images in (
+                (
+                    "latest turn",
+                    second,
+                    self.PROMPT + first["text"] + "<|im_end|>\n" + self.PROMPT,
+                    images,
+                    suffix,
+                    None,
+                ),
+                ("earlier turn", first, self.PROMPT, images[:1], suffix, None),
+                (
+                    "its own image",
+                    first,
+                    self.PROMPT,
+                    images[:1],
+                    with_image,
+                    images[1:],
+                ),
+            ):
+                fork = self.post(
+                    "/generate",
+                    text=text,
+                    image_data=own_images,
+                    session_params={
+                        "id": sid,
+                        "rid": turn["meta_info"]["id"],
+                        "offset": -len(turn["output_ids"]),
+                    },
+                    cache_salt=salt,
+                    sampling_params=self.SAMPLING,
+                )
+                reference = self.post(
+                    "/generate",
+                    text=context + text,
+                    image_data=context_images + (own_images or []),
+                    cache_salt=uuid.uuid4().hex,
+                    sampling_params=self.SAMPLING,
+                )
+                self.assertEqual(
+                    fork["meta_info"]["prompt_tokens"],
+                    reference["meta_info"]["prompt_tokens"],
+                    label,
+                )
+                self.assertEqual(fork["output_ids"], reference["output_ids"], label)
+        finally:
+            self.post("/close_session", session_id=sid)
+        self.assertEqual(
+            requests.get(self.base_url + "/health", timeout=10).status_code, 200
+        )
+
+    def test_share_history_across_a_new_image(self):
+        """A new image moves a streaming session to another cache namespace; its
+        turns must not publish KV a second tree path would own again. A fork is
+        keyed like its session, so it finds what the session shared."""
+        # Turns span several pages even at a page size of 64.
+        images = self._images(size=448)
+        more = "Describe it in detail. " * 30 + "<|im_end|>\n<|im_start|>assistant\n"
+        salt = uuid.uuid4().hex
+        sid = self.post("/open_session", capacity_of_str_len=4096, streaming=True)
+        try:
+            turns, rid = [], None
+            for text, turn_images in (
+                (self.PROMPT, images[:1]),
+                ("<|im_end|>\n<|im_start|>user\n" + more, []),
+                ("<|im_end|>\n" + self.PROMPT, images[1:]),
+                ("<|im_end|>\n<|im_start|>user\n" + more, []),
+            ):
+                turn = self.post(
+                    "/generate",
+                    text=text,
+                    image_data=turn_images or None,
+                    session_params={"id": sid, "rid": rid, "share_history": True},
+                    cache_salt=salt,
+                    sampling_params=self.SAMPLING,
+                )
+                turns.append(turn)
+                rid = turn["meta_info"]["id"]
+            # The second turn ran under the first image alone, so it shared.
+            fork = self.post(
+                "/generate",
+                text="<|im_end|>\n<|im_start|>user\n" + more,
+                session_params={
+                    "id": sid,
+                    "rid": turns[1]["meta_info"]["id"],
+                    "offset": -len(turns[1]["output_ids"]),
+                },
+                cache_salt=salt,
+                sampling_params=self.SAMPLING,
+            )
+            # Without share_history only the first prompt is in the tree.
+            self.assertGreater(
+                fork["meta_info"]["cached_tokens"],
+                turns[0]["meta_info"]["prompt_tokens"],
+            )
+        finally:
+            self.post("/close_session", session_id=sid)
+        # Strict memory checking runs when the scheduler goes idle.
+        time.sleep(2)
+        self.assertEqual(
+            requests.get(self.base_url + "/health", timeout=10).status_code, 200
+        )
 
 
 if __name__ == "__main__":

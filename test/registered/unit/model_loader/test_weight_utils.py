@@ -1,21 +1,29 @@
-"""Unit tests for srt/model_loader/weight_utils.py shard-index consistency."""
+"""Unit tests for weight loading, shard indexes, and GGUF tensor decoding."""
 
+import io
 import json
 import os
+import pickle
+import tarfile
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
+import torch
+from huggingface_hub.errors import GatedRepoError
+
+import sglang.srt.model_loader.weight_utils as weight_utils
 from sglang.srt.model_loader.weight_utils import (
+    _load_pt_file,
+    download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
-    maybe_add_mtp_safetensors,
+    gguf_quant_weights_iterator,
 )
-from sglang.srt.utils import runai_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 INDEX_NAME = "model.safetensors.index.json"
 
@@ -143,60 +151,124 @@ class TestFilterDuplicateSafetensorsFiles(CustomTestCase):
 
         self.assertEqual(result, [first])
 
-    def test_single_file_model_no_index_returns_unchanged(self):
-        # No index on disk (single-file / dummy / object-storage): early return.
-        single = _touch(self.folder, "model.safetensors")
 
-        result = filter_duplicate_safetensors_files(
-            hf_weights_files=[single],
-            hf_folder=self.folder,
-            index_file=INDEX_NAME,
+class TestDownloadSafetensorsIndexFile(CustomTestCase):
+    def test_gated_repo_without_token_is_skipped(self):
+        response = httpx.Response(
+            401, request=httpx.Request("GET", "https://huggingface.co/x")
         )
-        self.assertEqual(result, [single])
-
-
-class TestMaybeAddMtpSafetensors(CustomTestCase):
-    def test_remote_mtp_guards(self):
-        folder = "s3://bucket/model"
-        model = f"{folder}/model.safetensors"
-        mtp = f"{folder}/mtp.safetensors"
-        cases = (
-            ("Glm4MoeForCausalLM", 1, [model, mtp], [model, mtp], False),
-            ("Glm4MoeForCausalLM", 1, [model], [model], True),
-            ("Glm4MoeForCausalLM", 0, [model], [model, mtp], False),
-            ("LlamaForCausalLM", 1, [model], [model, mtp], False),
-        )
-        for arch, nextn, selected, available, may_list in cases:
-            with (
-                self.subTest(arch=arch, nextn=nextn, selected=selected),
-                patch.object(
-                    runai_utils, "list_safetensors", return_value=available
-                ) as listing,
-            ):
-                config = SimpleNamespace(
-                    architectures=[arch], num_nextn_predict_layers=nextn
-                )
-                self.assertEqual(
-                    maybe_add_mtp_safetensors(selected, folder, INDEX_NAME, config),
-                    selected,
-                )
-                if not may_list:
-                    listing.assert_not_called()
-
-    def test_local_unindexed_mtp(self):
-        with tempfile.TemporaryDirectory() as folder:
-            model = _touch(folder, "model.safetensors")
-            mtp = _touch(folder, "mtp.safetensors")
-            config = SimpleNamespace(
-                architectures=["Glm4MoeLiteForCausalLMNextN"],
-                num_nextn_predict_layers=1,
+        err = GatedRepoError("401 Client Error", response=response)
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(weight_utils, "hf_hub_download", side_effect=err),
+        ):
+            download_safetensors_index_file_from_hf(
+                "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
             )
-            with patch.object(runai_utils, "list_safetensors") as listing:
-                self.assertEqual(
-                    maybe_add_mtp_safetensors([model], folder, INDEX_NAME, config),
-                    [model, mtp],
+
+    def test_other_hub_errors_still_raise(self):
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.object(
+                weight_utils, "hf_hub_download", side_effect=RuntimeError("boom")
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                download_safetensors_index_file_from_hf(
+                    "meta-llama/Llama-3.2-1B", INDEX_NAME, cache_dir
                 )
-                listing.assert_not_called()
+
+
+class _OpenOnUnpickle:
+    def __init__(self, marker):
+        self.marker = marker
+
+    def __reduce__(self):
+        return (open, (self.marker, "w"))
+
+
+def _write_legacy_tar_checkpoint(path, payload):
+    members = {
+        "storages": pickle.dumps(0) + pickle.dumps([]),
+        "tensors": pickle.dumps(0),
+        "pickle": pickle.dumps(payload),
+    }
+    with tarfile.open(path, "w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+
+class TestLoadPtFile(CustomTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.folder = self._tmp.name
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_legacy_tar_pickle_payload_is_not_executed(self):
+        marker = os.path.join(self.folder, "pwned")
+        path = os.path.join(self.folder, "pytorch_model.bin")
+        _write_legacy_tar_checkpoint(path, _OpenOnUnpickle(marker))
+        with self.assertRaises(RuntimeError):
+            _load_pt_file(path)
+        self.assertFalse(os.path.exists(marker))
+
+
+class TestGGUFTensors(CustomTestCase):
+    def test_unquantized_gguf_tensors_preserve_values_and_logical_shape(self):
+        import gguf
+
+        for dtype, quant_type in (
+            (torch.bfloat16, gguf.GGMLQuantizationType.BF16),
+            (torch.float16, gguf.GGMLQuantizationType.F16),
+            (torch.float32, gguf.GGMLQuantizationType.F32),
+        ):
+            with self.subTest(dtype=dtype), tempfile.TemporaryDirectory() as directory:
+                expected = torch.tensor([[1.5, -2.0], [0.25, 4.0]], dtype=dtype)
+                data = (
+                    expected.view(torch.uint8).numpy()
+                    if dtype == torch.bfloat16
+                    else expected.numpy()
+                )
+                path = os.path.join(directory, "weights.gguf")
+                writer = gguf.GGUFWriter(path, "llama")
+                writer.add_tensor("blk.0.ffn_down.weight", data, raw_dtype=quant_type)
+                writer.write_header_to_file()
+                writer.write_kv_data_to_file()
+                writer.write_tensors_to_file()
+                writer.close()
+                weights = dict(
+                    gguf_quant_weights_iterator(
+                        path, {"blk.0.ffn_down.weight": "model.proj.weight"}
+                    )
+                )
+                name = (
+                    "model.proj.weight"
+                    if dtype == torch.float32
+                    else "model.proj.qweight"
+                )
+                torch.testing.assert_close(weights[name], expected, rtol=0, atol=0)
+
+                from sglang.srt.layers.quantization.gguf import (
+                    apply_gguf_embedding,
+                    fused_mul_mat_gguf,
+                )
+
+                inputs = torch.tensor([[2.0, -1.0]], dtype=dtype)
+                output = fused_mul_mat_gguf(inputs, weights[name], quant_type)
+                torch.testing.assert_close(
+                    output, torch.tensor([[5.0, -3.5]], dtype=dtype), rtol=0, atol=0
+                )
+                token_ids = torch.tensor([1, 0, 1])
+                embeddings = apply_gguf_embedding(
+                    token_ids, weights[name], quant_type, hidden_size=2
+                )
+                torch.testing.assert_close(
+                    embeddings, expected[token_ids], rtol=0, atol=0
+                )
 
 
 if __name__ == "__main__":
