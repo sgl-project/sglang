@@ -99,8 +99,14 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
+from sglang.srt.managers.decode_rank_binder import (
+    keeps_home_rank,
+    late_rank_bind_enabled,
+)
+from sglang.srt.managers.io_struct import DecodeRankBindOutput, DecodeRankBindReq
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.scheduler_components.exit_ledger import record_send
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
     kv_private_window_tokens,
@@ -488,6 +494,15 @@ class DecodeRequest:
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
 
+    # Late decode-rank binding: the prefill is complete and the DP controller
+    # has been asked which rank decodes this request.
+    rank_bind_pending: bool = False
+    # Its receiver failed while the question was out; the answer decides who
+    # reports the failure (this rank on "stay", the target on "move").
+    rank_bind_failed: bool = False
+    # The controller bound the request to this rank (kept here or moved in).
+    late_bound: bool = False
+
 
 class _PendingPublish(msgspec.Struct, frozen=True):
     allocated: torch.cuda.Event
@@ -525,6 +540,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     published_destinations: int = 0
     prefix_destinations: int = 0
     prefix_destination_tokens: int = 0
+    # Late decode-rank binding; set in __init__ when enabled.
+    late_rank_bind: bool = False
+    num_late_bound_reqs: int = 0
 
     def __init__(
         self,
@@ -604,6 +622,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.retracted_queue = IndexedReqList(
             ListKind.PD_RETRACTED, abort=self._abort_retracted
         )
+        # Late decode-rank binding (SGLANG_DISAGG_DECODE_LATE_RANK_BIND).
+        self.late_rank_bind = late_rank_bind_enabled()
+        # Keyed by (rid, bootstrap_room): a retry may reuse the rid.
+        self._rank_bind_pending: Dict[Tuple[str, int], DecodeRequest] = {}
+        self._moved_in_rids: set = set()
+        # Controller binds this rank has taken into its bound count (cumulative).
+        self.num_late_bound_reqs = 0
         # In-flight authoritative room -> DP-rank lookups, consumed below.
         self._prefill_dp_rank_queries: Dict[
             str, Tuple[Tuple[int, ...], Future[Dict[str, int]]]
@@ -1194,6 +1219,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # request owns a host KV backup that `retracted_queue` releases, and by
         # this point carries none of the markers `is_unadmitted_reject` reads,
         # so take the caller's word for it rather than sniffing.
+        # getattr: the door is also driven with a stand-in for the queue.
+        moved_in = getattr(self, "late_rank_bind", False) and (
+            (req.rid, req.bootstrap_room) in self._moved_in_rids
+        )
+        if moved_in:
+            self._moved_in_rids.discard((req.rid, req.bootstrap_room))
+            # Counted even when refused below, so the controller stops
+            # counting the bind as in flight.
+            self.num_late_bound_reqs += 1
         if not is_retracted and not is_rebootstrap and is_unadmitted_reject(req):
             self.request_retirer.retire_unadmitted(req)
             return
@@ -1211,9 +1245,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req.retraction_mb_id = None
             move([req], self.retracted_queue)
         else:
+            if moved_in:
+                self._drop_prefill_info_that_cannot_rebind(req)
             decode_req = self._create_receiver_and_enqueue(
                 req, is_rebootstrap=is_rebootstrap
             )
+            if moved_in:
+                # Its prefill is complete: take the room over from the rank
+                # that waited for it.
+                decode_req.late_bound = True
+                decode_req.kv_receiver.rebind = True
 
             # NOTE: fake transfer does not need to resolve prefill dp rank in the pending queue
             if _is_fake_transfer(req):
@@ -1257,6 +1298,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return self._build_decode_prefix_match(
             req, result, max_prefix_len=max_prefix_len
         )
+
+    def _drop_prefill_info_that_cannot_rebind(self, req: Req) -> None:
+        """A moved-in request takes the room over with BOOTSTRAP_REBIND. This
+        rank may hold a version negotiated before the prefill was upgraded,
+        one without the message, while the home rank negotiated a newer one.
+        Drop that entry, and the rank endpoints cached with it (the prefill may
+        have restarted on new ports): the request then takes the slow path,
+        which asks the prefill's /route again before the receiver's init()
+        reads the table, and init() fetches the endpoints afresh."""
+        addr = _bootstrap_addr(req)
+        info = self.kv_manager.prefill_info_table.get(addr)
+        if info is not None and not self.kv_manager.can_rebind_with(info):
+            self.kv_manager.forget_prefill(addr)
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
         prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
@@ -1533,6 +1587,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.gloo_group,
             )
 
+        late_rank_bind = self.late_rank_bind
         for decode_req, poll in zip(self.queue.items(), polls):
             if poll is None:
                 continue
@@ -1542,9 +1597,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
-                decode_req.waiting_for_input = True
-                decode_req.req.time_stats.set_bootstrap_done_time()
+                if late_rank_bind and self._may_rank_bind(decode_req):
+                    if decode_req.kv_receiver.can_rebind():
+                        self._ask_rank_bind(decode_req)
+                    else:
+                        # The prefill cannot move the room: stay here, and let
+                        # the controller drop its copy now.
+                        self._release_rank_bind(decode_req)
+                if not (late_rank_bind and decode_req.rank_bind_pending):
+                    decode_req.waiting_for_input = True
+                    decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
+                if decode_req.rank_bind_pending:
+                    # The controller may be moving the request already; then
+                    # the target reports the failure. Abort here only after
+                    # an answer to stay.
+                    decode_req.rank_bind_failed = True
+                    continue
                 error_message = f"Decode handshake failed for request rank={self.tp_rank} {decode_req.req.rid=} {decode_req.req.bootstrap_room=}"
                 is_propagated = False
                 try:
@@ -1714,6 +1783,92 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
+
+    def _may_rank_bind(self, decode_req: DecodeRequest) -> bool:
+        """A request the controller parked a copy of, at its first readiness."""
+        return (
+            not decode_req.late_bound
+            and not decode_req.rank_bind_pending
+            and not decode_req.waiting_for_input
+            and not decode_req.is_rebootstrap
+            and not _is_fake_transfer(decode_req.req)
+            and not keeps_home_rank(decode_req.req)
+            # No socket to the controller (e.g. not launched by it).
+            and self.scheduler._rank_bind_socket is not None
+        )
+
+    def _release_rank_bind(self, decode_req: DecodeRequest) -> None:
+        """Tell the DP controller this rank keeps the request; no answer."""
+        req = decode_req.req
+        self.scheduler.send_rank_bind_query(
+            DecodeRankBindReq(
+                rid=req.rid,
+                home_rank=self.scheduler.dp_rank_for_bind,
+                bootstrap_room=req.bootstrap_room,
+                release=True,
+            )
+        )
+
+    def _ask_rank_bind(self, decode_req: DecodeRequest) -> None:
+        """The prefill is complete: ask the DP controller which rank decodes."""
+        req = decode_req.req
+        decode_req.rank_bind_pending = True
+        self._rank_bind_pending[(req.rid, req.bootstrap_room)] = decode_req
+        self.scheduler.send_rank_bind_query(
+            DecodeRankBindReq(
+                rid=req.rid,
+                home_rank=self.scheduler.dp_rank_for_bind,
+                bootstrap_room=req.bootstrap_room,
+                prefill_dp_rank=decode_req.req.disagg_prefill_dp_rank,
+            )
+        )
+
+    def on_rank_bind(self, msg: DecodeRankBindOutput) -> None:
+        """The DP controller's answer, or the notice that a request moves in."""
+        key = (msg.rid, msg.bootstrap_room)
+        if msg.moved_in:
+            self._moved_in_rids.add(key)
+            return
+        stays = msg.target_rank == self.scheduler.dp_rank_for_bind
+        if stays:
+            self.num_late_bound_reqs += 1
+        decode_req = self._rank_bind_pending.pop(key, None)
+        if decode_req is None or decode_req.req.owner_list is not self.queue:
+            # Aborted here while the question was out.
+            return
+        decode_req.rank_bind_pending = False
+        if stays:
+            decode_req.late_bound = True
+            # A receiver that failed meanwhile is aborted on the next poll.
+            if (
+                decode_req.kv_receiver is not None
+                and not decode_req.rank_bind_failed
+                and not isinstance(decode_req.req.finished_reason, FINISH_ABORT)
+            ):
+                decode_req.waiting_for_input = True
+                decode_req.req.time_stats.set_bootstrap_done_time()
+            return
+        # Another rank decodes it: drop it here without an output and without
+        # telling prefill; the target's receiver rebinds the room (and gets
+        # the failure, if prefill failed). Nothing was allocated or published
+        # from this rank.
+        if decode_req.kv_receiver is not None:
+            decode_req.kv_receiver.detach()
+            decode_req.kv_receiver = None
+        req = decode_req.req
+        self.request_retirer.release(req, checkpoint=False)
+        record_send(req, "rank_rebind")
+
+    @property
+    def num_bound_waiting(self) -> int:
+        """Queue entries this rank will decode: ready or moved in, waiting for
+        memory. Entries still waiting for their prefill or for the controller's
+        answer are not bound to this rank yet."""
+        return sum(
+            1
+            for decode_req in self.queue.items()
+            if decode_req.waiting_for_input or decode_req.late_bound
+        )
 
     def move_preallocated(
         self,

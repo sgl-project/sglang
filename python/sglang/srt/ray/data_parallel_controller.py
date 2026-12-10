@@ -47,6 +47,10 @@ class RayDataParallelController(DataParallelController):
     reuses the parent's event_loop, dispatching, and ZMQ routing.
     """
 
+    # Late decode-rank binding is not wired for Ray actors (they may sit on any
+    # node): they get no question socket, so park nothing for them.
+    parks_for_late_rank_bind = False
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -81,6 +85,9 @@ class RayDataParallelController(DataParallelController):
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
             tmp_port_args.detokenizer_ipc_name = port_args.detokenizer_ipc_name
             tmp_port_args.instance_id = port_args.instance_id
+            # init_new names a fresh bind socket that nobody binds; a rank with
+            # no name never asks the controller.
+            tmp_port_args.dp_rank_bind_ipc_name = ""
 
             # Hold NCCL port so the next DP rank gets a different one
             sockets.append(bind_port(tmp_port_args.nccl_port))

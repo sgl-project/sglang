@@ -846,6 +846,12 @@ class PortArgs:
     # empty when IPC mode derives the address from instance_id).
     load_collector_ipc_name: str = ""
 
+    # zmq address of the DP controller's socket for late decode-rank bind queries
+    # from the DP ranks (SGLANG_DISAGG_DECODE_LATE_RANK_BIND); empty when unused.
+    # Plain DP: an ipc name set here. DP attention: the controller binds a free
+    # port and fills this in for each scheduler it launches.
+    dp_rank_bind_ipc_name: str = ""
+
     # Stable token shared by all processes in one server instance, used to
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
@@ -900,6 +906,11 @@ class PortArgs:
                 metrics_ipc_name=f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}",
                 tokenizer_worker_ipc_name=tokenizer_worker_ipc_name,
                 decoupled_spec_ipc_config=decoupled_spec_ipc_config,
+                dp_rank_bind_ipc_name=(
+                    f"ipc://{tempfile.NamedTemporaryFile(delete=False).name}"
+                    if envs.SGLANG_DISAGG_DECODE_LATE_RANK_BIND.get()
+                    else ""
+                ),
                 instance_id=instance_id,
             )
         else:

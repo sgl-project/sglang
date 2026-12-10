@@ -79,6 +79,34 @@ destination registration. Older decode workers do not enforce this check. Keep
 `early` on both sides until every worker has been upgraded, then enable the new
 policy on both sides.
 
+### Choosing the decode DP rank at prefill completion
+
+With several decode DP ranks, the DP controller picks a request's rank when the
+request arrives. Under `prefill_complete` the request holds no decode KV until
+its prefill is done, which can be seconds later, so the rank picked at arrival
+says little about that rank's load when the request starts to decode. Set
+`SGLANG_DISAGG_DECODE_LATE_RANK_BIND=1` on the decode server (default off) to
+pick again at that moment: when prefill reports readiness, the rank that waited
+for it asks the DP controller, which keeps the request there or re-sends it to
+the rank bound to the fewest requests. The new rank takes over the bootstrap
+room with one control message to prefill; nothing was allocated or published on
+the first rank.
+
+- `SGLANG_DISAGG_DECODE_LATE_RANK_BIND_STAY_SLACK` (default 0): keep the arrival
+  rank when it holds at most this many requests more than the least loaded rank.
+- `SGLANG_DISAGG_DECODE_LATE_RANK_BIND_PIN_CAP` (default 16): a request the
+  router pinned to a rank (`routed_dp_rank`) leaves it only when that rank
+  already holds this many requests.
+
+It applies to a decode server with more than one DP rank, attention TP and CP
+size one, no decode context parallelism and pipeline size one, launched by the Python entrypoint, without
+runtime PD role switching or elastic EP; elsewhere the variable has no effect.
+It needs the Mooncake transfer backend and is ignored, with a warning, with
+another backend or under Ray. The hand-over message is part of Mooncake's
+control-plane Transport Ver 2, which a decode server offers only with this
+variable set. Requests whose prefill worker negotiated an older version, and
+multimodal or session requests, stay on the rank they arrived on.
+
 ## Profiling in PD Disaggregation Mode
 
 When you need to profile prefill or decode workers in PD disaggregation mode, please refer to the [Profile In PD Disaggregation Mode](../developer_guide/benchmark_and_profiling#profile-in-pd-disaggregation-mode) section in the Benchmark and Profiling guide. Due to torch profiler limitations, prefill and decode workers must be profiled separately using dedicated command-line options.

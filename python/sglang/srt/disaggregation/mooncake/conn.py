@@ -94,6 +94,7 @@ from sglang.srt.disaggregation.mooncake.utils import (
 )
 from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.mooncake.wire import v1 as mooncake_v1
+from sglang.srt.disaggregation.mooncake.wire import v2 as mooncake_v2
 from sglang.srt.disaggregation.mooncake.wire.legacy import (
     AuxData,
     DecodeInbound,
@@ -114,6 +115,7 @@ from sglang.srt.disaggregation.utils import (
 )
 from sglang.srt.distributed.parallel_state import get_mooncake_transfer_engine
 from sglang.srt.environ import envs
+from sglang.srt.managers.decode_rank_binder import late_rank_bind_enabled
 from sglang.srt.observability.mooncake_trace import (
     MooncakeRequestStage,
     mooncake_trace_func,
@@ -252,8 +254,19 @@ def _uses_flat_entry_layout(
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
-    wire_bodies = mooncake_v1.BODIES
+    supported_versions = {0: (0, 0), 1: (1, 2)}
+    wire_bodies = {**mooncake_v1.BODIES, **mooncake_v2.BODIES}
+
+    @classmethod
+    def offered_versions(cls, disaggregation_mode):
+        # tv2 only adds BOOTSTRAP_REBIND to tv1. A prefill always accepts it;
+        # a decode offers it only when it may send one, so the version every
+        # other pair negotiates stays tv1.
+        if disaggregation_mode == DisaggregationMode.DECODE and not (
+            late_rank_bind_enabled()
+        ):
+            return {0: (0, 0), 1: (1, 1)}
+        return cls.supported_versions
 
     # Implements teardown() below, so runtime PD role switching is supported.
     supports_role_switch = True

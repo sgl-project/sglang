@@ -47,6 +47,7 @@ class MsgType(enum.IntEnum):
     WATERMARK = 0x09
     AUX_DATA = 0x0A
     BOOTSTRAP = 0x0B
+    BOOTSTRAP_REBIND = 0x0C
 
 
 def has_wire_header(frame0: bytes) -> bool:
@@ -114,6 +115,10 @@ class WireCodec:
                 )
                 self._headers[(body, version)] = header
                 self._by_header[header[1:]] = (version, decoder)
+
+    def speaks(self, body: Type[msgspec.Struct], version: WireVersion) -> bool:
+        """Whether ``version`` defines a message with this body."""
+        return (body, version) in self._headers
 
     def encode(
         self,

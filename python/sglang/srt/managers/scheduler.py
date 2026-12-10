@@ -155,6 +155,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers.decode_rank_binder import late_rank_bind_enabled
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -177,6 +178,8 @@ from sglang.srt.managers.io_struct import (
     ConfigureLoggingReq,
     ContinueGenerationReqInput,
     ControlAckOutput,
+    DecodeRankBindOutput,
+    DecodeRankBindReq,
     DestroyWeightsUpdateGroupReqInput,
     DetachHiCacheStorageReqInput,
     DetachHiCacheStorageReqOutput,
@@ -968,12 +971,27 @@ class Scheduler(
 
         self.load_snapshot_writer = None
         self.recv_from_tokenizer = None
+        self.dp_rank_for_bind = 0
+        self._rank_bind_socket = None
 
         if not is_rank_zero:
             return
 
         self.recv_from_tokenizer = self.ipc_channels.recv_from_tokenizer
         dp_rank = get_parallel().dp_rank if get_parallel().dp_rank is not None else 0
+        self.dp_rank_for_bind = dp_rank
+        if late_rank_bind_enabled() and port_args.dp_rank_bind_ipc_name:
+            # Late decode-rank binding: questions to the DP controller.
+            import zmq
+
+            from sglang.srt.utils.network import get_zmq_socket
+
+            self._rank_bind_socket = get_zmq_socket(
+                zmq.Context.instance(),
+                zmq.PUSH,
+                port_args.dp_rank_bind_ipc_name,
+                False,
+            )
         try:
             self.load_snapshot_writer = create_load_snapshot_writer(
                 port_args,
@@ -983,6 +1001,15 @@ class Scheduler(
             )
         except Exception as e:
             logger.warning("load snapshot writer init failed: %s", e)
+
+    def send_rank_bind_query(self, query: DecodeRankBindReq) -> None:
+        from sglang.srt.managers.io_struct import sock_send
+
+        sock_send(self._rank_bind_socket, query)
+
+    def handle_decode_rank_bind(self, recv_req: DecodeRankBindOutput) -> None:
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            self.disagg_decode_prealloc_queue.on_rank_bind(recv_req)
 
     def init_idle_sleeper(self) -> None:
         if (
@@ -2215,6 +2242,7 @@ class Scheduler(
                 (AttachHiCacheStorageReqInput, self.attach_hicache_storage_wrapped),
                 (DetachHiCacheStorageReqInput, self.detach_hicache_storage_wrapped),
                 (AbortReq, self.abort_request),
+                (DecodeRankBindOutput, self.handle_decode_rank_bind),
                 (OpenSessionReqInput, self.open_session),
                 (CloseSessionReqInput, self.close_session),
                 (ReleaseUocrDocReqInput, self.release_uocr_doc),
