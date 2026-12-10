@@ -12,14 +12,16 @@ against itself.
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=60, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -80,6 +82,15 @@ def _pinned_host_pool(host_pool_cls, device_pool, **kwargs):
         )
     finally:
         ALLOC_MEMORY_FUNCS[DEVICE] = original
+
+
+def _check_zero_copy_page_meta(host_pool, host_indices):
+    """Zero-copy backends address the same page block the flat page API copies."""
+    ptrs, sizes = host_pool.get_page_buffer_meta(host_indices)
+    pages = [host_pool.get_data_page(int(index)) for index in host_indices[::PAGE_SIZE]]
+    assert ptrs == [page.data_ptr() for page in pages]
+    assert sizes == [host_pool.page_unified_layout.bytes_per_page] * len(pages)
+    assert all(page.nbytes == size for page, size in zip(pages, sizes))
 
 
 def _restore_storage_pages(host_pool, host_indices):
@@ -188,6 +199,7 @@ def test_mha_page_unified(head_num, head_group_num, dtype, preallocate):
         device_pool, host_indices_cpu, device_indices, "kernel"
     )
     torch.cuda.synchronize()
+    _check_zero_copy_page_meta(host_pool, host_indices_cpu)
     host_indices_cpu = _restore_storage_pages(host_pool, host_indices_cpu)
 
     for layer in range(LAYERS):
@@ -263,6 +275,7 @@ def test_mla_page_unified(kv_lora_rank, qk_rope_head_dim, dtype, preallocate):
         device_pool, host_indices_cpu, device_indices, "kernel"
     )
     torch.cuda.synchronize()
+    _check_zero_copy_page_meta(host_pool, host_indices_cpu)
     host_indices_cpu = _restore_storage_pages(host_pool, host_indices_cpu)
     for layer in range(LAYERS):
         device_pool.kv_buffer[layer].zero_()
@@ -279,6 +292,93 @@ def test_mla_page_unified(kv_lora_rank, qk_rope_head_dim, dtype, preallocate):
             device_pool.kv_buffer[layer][device_indices],
             original[layer][device_indices],
         ), f"latent KV mismatch at layer {layer}"
+
+
+@pytest.mark.parametrize(
+    "kind,dtype",
+    [
+        ("paged", torch.uint8),
+        ("paged", torch.bfloat16),
+        ("paged", torch.float32),
+        ("state", torch.bfloat16),
+        ("state", torch.float32),
+    ],
+)
+def test_dsv4_native_page_unified(kind, dtype):
+    """Native page widths are bytes even when the device stores FP16/FP32."""
+    from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
+    from sglang.srt.mem_cache.memory_pool_host import (
+        DeepSeekV4PagedHostPool,
+        DeepSeekV4StateHostPool,
+    )
+    from sglang.srt.mem_cache.pool_host.common import (
+        ALLOC_MEMORY_FUNCS,
+        alloc_with_pin_memory,
+    )
+
+    row_bytes, pages, layers = 128, 8, 3
+    buffers = [
+        (
+            (
+                torch.arange(pages * row_bytes // dtype.itemsize, device=DEVICE)
+                + layer * 17
+            )
+            % 97
+        )
+        .to(dtype)
+        .reshape(pages, -1)
+        for layer in range(layers)
+    ]
+    originals = [buffer.clone() for buffer in buffers]
+    with patch.dict(ALLOC_MEMORY_FUNCS, {DEVICE: alloc_with_pin_memory}):
+        common = dict(
+            pool_name="deepseek_v4_c4_state" if kind == "state" else "deepseek_v4_c4",
+            num_host_pages=pages,
+            layout="page_unified",
+            pin_memory=True,
+        )
+        if kind == "state":
+            host = DeepSeekV4StateHostPool(
+                state_infos=[
+                    DSV4StateBufferInfo(
+                        pages=buffer.view(torch.uint8), ring_size=8, dtype=dtype
+                    )
+                    for buffer in buffers
+                ],
+                swa_page_size=PAGE_SIZE,
+                **common,
+            )
+        else:
+            host = DeepSeekV4PagedHostPool(
+                device_buffers=buffers,
+                item_bytes=row_bytes,
+                slot_page_size=PAGE_SIZE,
+                page_aligned_only=True,
+                **common,
+            )
+
+    device_indices = _page_indices([2, 4], PAGE_SIZE).to(DEVICE)
+    # Staged write-back reads destination indices on the CPU.
+    host_index_device = "cpu" if host.can_use_write_back_jit else DEVICE
+    host_indices = _page_indices([1, 3], PAGE_SIZE).to(host_index_device)
+    host.backup_from_device_all_layer(None, host_indices, device_indices, "kernel")
+    torch.cuda.synchronize()
+    stored = [host.get_data_page(page * PAGE_SIZE).clone() for page in (1, 3)]
+    host.kv_buffer.zero_()
+    for page, data in zip((6, 2), stored):
+        host.set_from_flat_data_page(page * PAGE_SIZE, data)
+    for buffer in buffers:
+        buffer.zero_()
+
+    restored_host = _page_indices([6, 2], PAGE_SIZE).to(DEVICE)
+    restored_device = _page_indices([5, 6], PAGE_SIZE).to(DEVICE)
+    for layer in range(layers):
+        host.load_to_device_per_layer(
+            None, restored_host, restored_device, layer, "kernel"
+        )
+    torch.cuda.synchronize()
+    for actual, expected in zip(buffers, originals):
+        assert torch.equal(actual[[5, 6]], expected[[2, 4]])
 
 
 if __name__ == "__main__":

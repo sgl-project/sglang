@@ -450,6 +450,11 @@ class DSAInterleaveCPIndexerOverlap:
         )
 
     def _can_overlap(self):
+        # Function-local: dsa_backend imports sglang.srt.layers.cp, which imports this.
+        from sglang.srt.layers.attention.dsa_backend import (
+            DeepseekSparseAttnBackend,
+            uses_raw_fp8_dsa_kv_layout,
+        )
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.utils import is_cuda
 
@@ -462,9 +467,10 @@ class DSAInterleaveCPIndexerOverlap:
             return False
         if not attention._fuse_rope_for_trtllm_mla(self.forward_batch):
             return True
-        backend = get_attn_backend()
+        backend = get_attn_backend().resolve(self.forward_batch.forward_mode)
         return (
-            getattr(backend, "dsa_prefill_impl", None) == "trtllm"
+            isinstance(backend, DeepseekSparseAttnBackend)
+            and uses_raw_fp8_dsa_kv_layout(backend.dsa_prefill_impl)
             and not backend.use_mha
         )
 

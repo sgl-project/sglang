@@ -1,6 +1,7 @@
 // Decode/verify mHC post + next combine + RMSNorm (+ optional MXFP8 of the normed row).
 // A row is split over a cluster of Split CTAs (blockIdx.x is the rank, blockIdx.y the row; Split 1 uses blockIdx.x);
-// each thread owns kVPT 8-element vectors of the 5120 hidden columns.
+// each thread owns kVPT 8-element vectors of the 5120 hidden columns. Split > 1 needs thread-block clusters (SM90+);
+// Split 1 uses none of the cluster instructions and also runs on SM80.
 #pragma once
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
@@ -21,12 +22,6 @@
 namespace sglang {
 
 namespace device::ptx {
-
-SGL_DEVICE uint32_t mapa_shared(uint32_t addr, uint32_t rank) {
-  uint32_t result;
-  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(result) : "r"(addr), "r"(rank));
-  return result;
-}
 
 SGL_DEVICE void st_async_f32(uint32_t remote_addr, float x, uint32_t remote_bar) {
   asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [%0], %1, [%2];" ::"r"(remote_addr),
@@ -70,6 +65,7 @@ __global__ __launch_bounds__(Threads) void mhc_post_combine_norm_decode_kernel(
   constexpr int kPool = Split * kWarps;
   constexpr bool kPrefetchWeight = Split > 1 || kVPT == 1;
   static_assert(kVPT * Threads * Split == 640 && Threads % 32 == 0 && kPool <= 32);
+  static_assert(Split == 1 || SGL_ARCH_HOPPER_OR_GREATER, "Split > 1 uses thread-block clusters (SM90+)");
   constexpr int kGroups = 5120 / 32;
   constexpr int64_t kTileBytes = ((kGroups + 3) / 4) * 512;
   __shared__ float pool[kPool];
@@ -188,6 +184,7 @@ __global__ __launch_bounds__(Threads) void mhc_post_combine_norm_decode_kernel(
   asm("div.full.f32 %0, %1, %2;" : "=f"(mean) : "f"(total), "f"(5120.f));
   asm("add.f32 %0, %1, %2;" : "=f"(mean) : "f"(mean), "f"(p.eps));
   asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv_rms) : "f"(mean));
+  PDLTriggerSecondary<true>();
 
 #pragma unroll
   for (int j = 0; j < kVPT; ++j) {

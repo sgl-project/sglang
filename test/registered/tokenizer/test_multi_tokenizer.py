@@ -19,8 +19,8 @@ from sglang.test.test_utils import (
     write_github_step_summary,
 )
 
-register_cuda_ci(est_time=310, stage="base-b", runner_config="2-gpu-large")
-register_amd_ci(est_time=355, suite="stage-b-test-2-gpu-large-amd")
+register_cuda_ci(est_time=332, stage="base-b", runner_config="2-gpu-large")
+register_amd_ci(est_time=355, suite="base-b-test-2-gpu-large-amd")
 
 
 class TestMultiTokenizer(CustomTestCase, MMLUMixin):
