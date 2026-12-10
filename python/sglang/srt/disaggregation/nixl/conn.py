@@ -293,6 +293,10 @@ class _NixlPostError(RuntimeError):
     pass
 
 
+class _NixlAuxNotCreated(RuntimeError):
+    """The aux write never posted; the worker still owns all earlier handles."""
+
+
 def _raise_if_not_created(
     handles: List[NixlHandle], *, error_type: type, error_msg: str
 ) -> None:
@@ -460,7 +464,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
 
     _local_shm_pending_drains: Optional[
-        List[Tuple[TransferKVChunk, List[LocalShmTransfer]]]
+        List[Tuple[TransferKVChunk, List[LocalShmTransfer], List[Handle]]]
     ] = None
 
     enable_unified_memory: bool = False
@@ -1252,7 +1256,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             with self._local_shm_lock:
                 if any(
                     chunk.room == room
-                    for chunk, _ in self._local_shm_pending_drains or ()
+                    for chunk, _, _ in self._local_shm_pending_drains or ()
                 ):
                     return
             targets = self._deferred_ack_targets.get(room)
@@ -1277,18 +1281,27 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._maybe_ack_drained_abort(room)
 
     def _defer_local_shm_drain(
-        self, chunk: TransferKVChunk, handles: List[Handle]
+        self,
+        chunk: TransferKVChunk,
+        handles: List[Handle],
+        *,
+        aux_not_created: bool = False,
     ) -> bool:
         if not self.local_shm_enabled or not handles:
             return False
         local_handles = []
+        pending_native = []
         for handle in handles:
             if isinstance(handle, LocalShmTransfer):
                 if handle.event is None:
                     return False
                 local_handles.append(handle)
-            elif self.transport.status(handle).status is not Status.DONE:
-                return False
+            else:
+                status = self.transport.status(handle).status
+                if aux_not_created and status is Status.PENDING:
+                    pending_native.append(handle)
+                elif status is not Status.DONE:
+                    return False
         if not local_handles or chunk.room in self._deferred_ack_poisoned_rooms:
             return False
         for handle in local_handles:
@@ -1296,7 +1309,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         with self._local_shm_lock:
             if self._local_shm_shutdown.is_set():
                 return False
-            self._local_shm_pending_drains.append((chunk, local_handles))
+            self._local_shm_pending_drains.append(
+                (chunk, local_handles, pending_native)
+            )
         return True
 
     def _reap_local_shm_drains(self) -> None:
@@ -1305,10 +1320,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         with self._local_shm_lock:
             pending = list(self._local_shm_pending_drains)
         for entry in pending:
-            chunk, handles = entry
+            chunk, local_handles, pending_native = entry
             try:
                 with torch.cuda.device(self.kv_args.gpu_id):
-                    if any(handle.poll() == "PROC" for handle in handles):
+                    if any(handle.poll() == "PROC" for handle in local_handles):
+                        continue
+                    if any(
+                        self.transport.status(h).status is not Status.DONE
+                        for h in pending_native
+                    ):
                         continue
             except Exception:
                 logger.exception(
@@ -2209,12 +2229,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # than telling it those pages are free.
                     self.record_failure(room, str(e))
                     self.update_status(room, KVPoll.Failed)
-                    # Only proven native completion can hand remaining SHM
-                    # writes to the reaper. Otherwise keep the room poisoned.
+                    # If aux creation failed before posting, earlier state writes
+                    # still have handles the reaper can poll to completion.
                     try:
                         deferred = not isinstance(
                             e, _NixlPostError
-                        ) and self._defer_local_shm_drain(kv_chunk, handles)
+                        ) and self._defer_local_shm_drain(
+                            kv_chunk,
+                            handles,
+                            aux_not_created=isinstance(e, _NixlAuxNotCreated),
+                        )
                     except Exception:
                         logger.exception(
                             "Cannot establish SHM drain ownership for room %s", room
@@ -3233,8 +3257,17 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                 )
             )
+        handles = self._transfer_copies(peer_name, copies)
+        # All aux buffers are host-to-host, so they form a single NIXL write.
+        if self.local_shm_enabled and len(handles) == 1 and handles[0].xfer is None:
+            error = handles[0].error
+            raise _NixlAuxNotCreated(
+                str(error)
+                if error is not None
+                else "KVSender failed to create transfer"
+            ) from error
         return _require_posted(
-            self._transfer_copies(peer_name, copies),
+            handles,
             create_msg="KVSender failed to create transfer",
             post_msg="KVSender failed to post transfer",
         )

@@ -218,7 +218,13 @@ class TestNixlAbortNotification(
         self.agent = MagicMock()
         self.agent.make_prepped_xfer.side_effect = lambda *args: object()
         attach_nixl_transport(
-            manager, self.agent, kv=[0x1000], peers=agent_names, peer_kv=[0x2000]
+            manager,
+            self.agent,
+            kv=[0x1000],
+            aux=[0x3000],
+            peers=agent_names,
+            peer_kv=[0x2000],
+            peer_aux=[0x4000],
         )
         manager._init_equal_tp_prep_handle("", manager._local_keys.kv, num_slots=4)
         manager.decode_kv_args_table = {}
@@ -255,16 +261,17 @@ class TestNixlAbortNotification(
 
     def test_unfinished_shm_copy_acks_only_after_reaper_drains(self):
         """A failed room must ACK late DMA completion, never unknown native writes."""
-        from sglang.srt.disaggregation.transport.base import Result, Status
-
-        for native_state, reused in (
-            (Status.DONE, False),
-            (Status.FAILED, False),
-            (Status.DONE, True),
+        for initial, final, reused in (
+            ("DONE", "DONE", False),
+            ("DONE", "DONE", True),
+            ("ERR", "ERR", False),
+            ("PROC", "DONE", False),
+            ("PROC", "ERR", False),
+            ("PROC", RuntimeError("state unreadable"), False),
         ):
-            with self.subTest(native_state=native_state, reused=reused):
+            with self.subTest(initial=initial, final=final, reused=reused):
                 manager = _manager(status=KVPoll.Transferring)
-                self._prepare_worker(manager, num_peers=2)
+                self._prepare_worker(manager, num_peers=1)
                 manager.local_shm_enabled = True
                 manager._local_shm_lock = threading.Lock()
                 manager._staging_lock = threading.Lock()
@@ -278,11 +285,24 @@ class TestNixlAbortNotification(
                 notify = MagicMock()
                 handle = LocalShmTransfer(owner, event, object(), notify)
                 owner.pending.add(handle)
-                manager.send_kvcache = MagicMock(
-                    side_effect=([handle, "state"], RuntimeError("next peer failed"))
-                )
-                manager.transport.status = MagicMock(return_value=Result(native_state))
+                manager.send_kvcache = MagicMock(return_value=[handle])
+                state = nixl_conn.NixlHandle(xfer=object())
+                manager.maybe_send_extra = MagicMock(return_value=[state])
+                manager.aux_writer_tp = (1, 0)
+                dst = manager.decode_kv_args_table["decode-0"]
+                dst.decode_tp_rank = 0
+                dst.dst_state_data_ptrs = [[0x5000]]
+                dst.dst_state_item_lens = [[16]]
+                dst.dst_state_dim_per_tensor = dst.dst_state_layer_ids = None
+                req = manager.transfer_infos[ROOM]["decode-0"]
+                req.dst_state_indices = [[0]]
+                req.dst_aux_index = 0
+                self.agent.initialize_xfer.return_value = None
+                self.agent.check_xfer_state.return_value = initial
                 chunk = _chunk()
+                chunk.is_last_chunk = True
+                chunk.prefill_aux_index = 0
+                chunk.state_indices = [[0]]
                 chunk.send_record = manager.send_record(ROOM)
                 manager.note_send_enqueued(ROOM)
                 queue = SimpleNamespace(
@@ -291,6 +311,7 @@ class TestNixlAbortNotification(
                 with patch.object(nixl_conn, "NIXL_ERR_SETTLE_TIMEOUT_S", 0):
                     with self.assertRaises(KeyboardInterrupt):
                         manager.transfer_worker(queue)
+                self.agent.initialize_xfer.assert_called_once()
                 if reused:
                     manager._forget_sends(ROOM)
                     manager.note_send_enqueued(ROOM)
@@ -321,8 +342,18 @@ class TestNixlAbortNotification(
                         self.assertEqual(manager.send_counts(ROOM), (1, 1))
                     event.query.return_value = True
                     manager._reap_local_shm_mappings()
+                    if initial == "PROC":
+                        self.assertEqual(manager._sent, [])
+                        self.assertEqual(manager._staging_outstanding[ROOM], 1)
+                        self.assertNotIn(ROOM, manager._deferred_ack_poisoned_rooms)
+                        self.assertTrue(manager._local_shm_pending_drains)
+                        if isinstance(final, Exception):
+                            self.agent.check_xfer_state.side_effect = final
+                        else:
+                            self.agent.check_xfer_state.return_value = final
+                        manager._reap_local_shm_mappings()
                     manager._reap_local_shm_mappings()
-                if native_state is Status.DONE:
+                if final == "DONE":
                     self.assertEqual(
                         manager._sent,
                         [(ROOM, AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION))],
@@ -331,8 +362,11 @@ class TestNixlAbortNotification(
                     self.assertFalse(owner.pending)
                 else:
                     self.assertEqual(manager._sent, [])
-                    self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
+                    self.assertEqual(manager._staging_outstanding[ROOM], 1)
+                    if initial == "ERR":
+                        self.assertIn(ROOM, manager._deferred_ack_poisoned_rooms)
                 notify.assert_not_called()
+                self.assertEqual(manager.request_status[ROOM], KVPoll.Failed)
 
     def test_shm_ack_backpressure_does_not_block_other_rooms(self):
         """Retry a backpressured ACK without stalling DMA or sending it twice."""
@@ -386,7 +420,7 @@ class TestNixlAbortNotification(
             chunk = _chunk()
             chunk.room = room
             chunk.staging_counted = True
-            return chunk, [handle]
+            return chunk, [handle], []
 
         manager._local_shm_pending_drains = [
             completed_chunk(ROOM),
