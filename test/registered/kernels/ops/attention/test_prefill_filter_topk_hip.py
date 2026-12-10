@@ -271,7 +271,9 @@ def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
     )
 
     def usable(seq_lens, extend_lens):
-        batch = SimpleNamespace(seq_lens_cpu=seq_lens, extend_seq_lens_cpu=extend_lens)
+        batch = SimpleNamespace(
+            seq_lens_cpu=torch.tensor(seq_lens), extend_seq_lens_cpu=extend_lens
+        )
         n_kv = sum(seq_lens)
         return dsa_indexer_hip.filter_topk_usable(indexer, metadata, batch, n_kv)
 

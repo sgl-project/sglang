@@ -641,9 +641,8 @@ def filter_topk_usable(indexer, metadata, forward_batch, n_kv: int) -> bool:
     # batch's average, not its shortest row, which costs the filter little
     rows = keys = 0
     for seq_len, extend_len in zip(
-        forward_batch.seq_lens_cpu, forward_batch.extend_seq_lens_cpu
+        forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
     ):
-        seq_len, extend_len = int(seq_len), int(extend_len)
         rows += extend_len
         keys += extend_len * (seq_len - extend_len // 2)
     return rows > 0 and keys >= rows * _FILTER_TOPK_MIN_KEYS
