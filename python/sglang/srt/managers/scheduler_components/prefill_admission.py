@@ -1319,6 +1319,7 @@ class PrefillAdder:
             for r in reqs
             if not self._exact_length(r)
         )
+
     def _decoding_requests(self, reqs: List[Req]) -> List[DecodingRequest]:
         """Only input prefixes are shared: the tree prefix is the lock's path;
         the rest of the prompt and the output are the request's own."""
