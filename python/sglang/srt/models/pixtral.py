@@ -108,6 +108,13 @@ class PixtralForConditionalGeneration(nn.Module):
             return 0
         return MistralLarge3ForCausalLM.num_fusable_shared_experts(text_config)
 
+    @staticmethod
+    def get_hf_to_sglang_mapper(hf_config):
+        # Quark names modules by checkpoint tensor; the text model maps them.
+        if getattr(hf_config.text_config, "model_type", "") == "mistral_large_4":
+            return MistralLarge4ForCausalLM.get_hf_to_sglang_mapper(hf_config)
+        return None
+
     def __init__(self, *, config, prefix: str = "", **kwargs):
         super().__init__()
         self.config = config
