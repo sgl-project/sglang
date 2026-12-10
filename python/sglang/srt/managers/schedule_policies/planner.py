@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence, Set
 
 import torch
 
@@ -46,6 +46,7 @@ from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
     from sglang.srt.managers.req import Req
 
 logger = logging.getLogger(__name__)
@@ -87,8 +88,10 @@ class SchedulePlanner:
         enable_uniboost_gamma_ada: bool = False,
         uniboost_rank_invariant: bool = False,
         uniboost_step_clock: Optional[Callable[[], int]] = None,
+        detached_hicache: Optional[DetachedHiCachePrefill] = None,
     ):
         self.on_bounded_lpm_state_change: Optional[Callable[[bool], None]] = None
+        self._detached_hicache = detached_hicache
         try:
             policy_enum = SchedulePolicy(policy)
         except ValueError:
@@ -314,13 +317,29 @@ class SchedulePlanner:
         if self._bounded is not None:
             self._bounded.mark_skipped(req)
 
-    def admission_candidates(self, waiting: Iterable[Req]) -> Iterable[Req]:
+    def admission_candidates(
+        self, waiting: Sequence[Req], *, free_rows: int = 0
+    ) -> Iterable[Req]:
         """The requests admission may try, in order: the whole queue, or under
-        bounded LPM its current batch and at most one fallback batch."""
-        if not self.bounded_lpm_active:
-            yield from waiting
+        bounded LPM its current batch and at most one fallback batch. With
+        detached HiCache admission and ``free_rows`` request rows to fill, a
+        request with no host hit may precede a head that needs a host restore."""
+        if self.bounded_lpm_active:
+            yield from self._bounded.candidates(waiting)
             return
-        yield from self._bounded.candidates(waiting)
+        if self._detached_hicache is not None:
+            waiting = self._detached_hicache.order(
+                waiting,
+                free_rows=free_rows,
+                # On a fast-match cache calc_priority matched every waiting request.
+                match=(
+                    None
+                    if self._matches_unranked_waiting()
+                    else self._match_for_ranking
+                ),
+                scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
+            )
+        yield from waiting
 
     def allows_admission(self, req: Req) -> bool:
         return self._bounded is None or self._bounded.allows_admission(req)

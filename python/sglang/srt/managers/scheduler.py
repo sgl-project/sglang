@@ -1722,6 +1722,7 @@ class Scheduler(
             uniboost_rank_invariant=get_parallel().tp_size > 1
             or get_parallel().pp_size > 1,
             uniboost_step_clock=lambda: self.forward_ct,
+            detached_hicache=self.detached_hicache,
         )
         self.schedule_planner.on_bounded_lpm_state_change = lambda active: (
             self.waiting_queue.set_on_leave(
@@ -5454,14 +5455,14 @@ class Scheduler(
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.schedule_planner.bounded_lpm_active
         candidates = (
-            self.schedule_planner.admission_candidates(self.waiting_queue)
-            if bounded_active
+            self.schedule_planner.admission_candidates(
+                self.waiting_queue,
+                # A continuing chunk keeps the queue in arrival order.
+                free_rows=num_allocatable_reqs if self.chunked_req is None else 0,
+            )
+            if bounded_active or self.detached_hicache is not None
             else self.waiting_queue
         )
-        if self.detached_hicache is not None and self.chunked_req is None:
-            candidates = self.detached_hicache.order(
-                candidates, available_rows=num_allocatable_reqs
-            )
         # Rebuild the reservation from this pass. Removing a queued owner (e.g.
         # on abort) releases its row even when the physical copy is still pending.
         reserve_hicache_row = False

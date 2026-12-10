@@ -63,17 +63,6 @@ class TestDetachedHiCachePrefill(CustomTestCase):
         cache.ongoing_load_back.pop(17)
         self.assertFalse(policy.waiting(partial))
 
-    def test_fcfs_head_can_only_be_bypassed_once(self):
-        policy = DetachedHiCachePrefill(None, "split", 2, 8)
-        head, a, b = [_make_req(str(i), "", range(10)) for i in range(3)]
-        with patch.object(
-            policy, "_probe", side_effect=lambda req: 8 if req is head else 0
-        ):
-            queue = [head, a, b]
-            self.assertEqual(list(policy.order(queue, available_rows=1)), [head, a, b])
-            self.assertEqual(list(policy.order(queue, available_rows=2)), [a, head, b])
-            self.assertEqual(list(policy.order(queue, available_rows=2)), [head, a, b])
-
     def test_split_requires_enough_admitted_work_and_eligible_host_tokens(self):
         cache = SimpleNamespace(
             cache_controller=SimpleNamespace(load_queue=[], ack_load_queue=[]),

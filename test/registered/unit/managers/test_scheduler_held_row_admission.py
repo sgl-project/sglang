@@ -116,7 +116,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.schedule_planner = Mock(
             bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
-            admission_candidates=lambda waiting: iter(waiting),
+            admission_candidates=lambda waiting, **_: iter(waiting),
         )
         s.schedule_planner.chunked_req_limit.return_value = None
         s.processed_tokens_counter = 0
@@ -220,7 +220,6 @@ class TestHeldRowAdmission(CustomTestCase):
                 batch = ScheduleBatch(reqs=running)
                 s = self._scheduler(running, None, waiting)
                 s.detached_hicache = SimpleNamespace(
-                    order=lambda reqs, available_rows: reqs,
                     waiting=lambda req: (
                         phase in ("spare rows", "in flight") and req is owner
                     ),

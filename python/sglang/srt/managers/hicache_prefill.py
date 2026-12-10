@@ -1,6 +1,9 @@
 """Admission for one detached dense HiCache transfer on a single GPU."""
 
-from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
+
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -11,6 +14,9 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
 
 
 class DetachedHiCachePrefill:
@@ -29,6 +35,7 @@ class DetachedHiCachePrefill:
         self.pending_anchor = None
         self.pending_prefix = None
         self.pending_handle = None
+        self.bypassed_head_rid = None
 
     @classmethod
     def for_cache(cls, cache, *, uses_speculation, uses_diffusion, is_multimodal):
@@ -75,17 +82,19 @@ class DetachedHiCachePrefill:
             and req.beam_group is None
         )
 
-    def _probe(self, req):
-        tokens = req.origin_input_ids
-        key = RadixKey.from_req(
-            req, tokens, limit=req._compute_max_prefix_len(len(tokens))
-        )
-        return self.cache.match_prefix(MatchPrefixParams(key=key)).host_hit_length
-
-    def order(self, candidates, available_rows):
-        # Let the first ready request precede a heavy FCFS head once. Recheck
-        # actual admission before detaching the head, including its token budget.
-        if available_rows < 2 or len(candidates) < 2:
+    def order(
+        self,
+        candidates: Sequence[Req],
+        *,
+        free_rows: int,
+        match: Optional[Callable[[Req], None]],
+        scan_limit: int,
+    ) -> Sequence[Req]:
+        """Put the first request with no host hit, among the first ``scan_limit``,
+        ahead of a head that needs a host restore, once per head. ``match``
+        refreshes a request's prefix match; None means the caller matched every
+        candidate this pass. Returns ``candidates`` itself unless it reorders."""
+        if free_rows < 2 or len(candidates) < 2:
             return candidates
         if (
             self.pending_anchor is not None
@@ -94,15 +103,23 @@ class DetachedHiCachePrefill:
             return candidates
         head = candidates[0]
         if (
-            head.hicache_bypassed_once
+            head.rid == self.bypassed_head_rid
             or head.hicache_split_once
             or not self._ordinary(head)
-            or not self.min_tokens <= self._probe(head) <= self.max_tokens
         ):
             return candidates
-        for index, req in enumerate(candidates):
-            if index and self._ordinary(req) and not self._probe(req):
-                head.hicache_bypassed_once = True
+        if match is not None:
+            match(head)
+        if not self.min_tokens <= head.host_hit_length <= self.max_tokens:
+            return candidates
+        for index in range(1, min(len(candidates), scan_limit)):
+            req = candidates[index]
+            if not self._ordinary(req):
+                continue
+            if match is not None:
+                match(req)
+            if req.host_hit_length == 0:
+                self.bypassed_head_rid = head.rid
                 ordered = list(candidates)
                 ordered.insert(0, ordered.pop(index))
                 return ordered
@@ -140,11 +157,12 @@ class DetachedHiCachePrefill:
             and self._ordinary(req)
             and not req.hicache_split_once
             and self.min_tokens <= req.host_hit_length <= self.max_tokens
-            and self.cache.full_load_back_tokens(req.best_match_node)
-            == req.host_hit_length
             and not cc.load_queue
             and not cc.ack_load_queue
             and self.cache.has_free_load_back_slot()
+            # Concatenates the path's host indices, so after the cheap checks.
+            and self.cache.full_load_back_tokens(req.best_match_node)
+            == req.host_hit_length
         )
 
     def submit(self, req, loaded):

@@ -577,7 +577,6 @@ class Req(ReqDllmMixin):
         # admission; less than host_hit_length when the load-back was declined
         # or the staged splice dropped (that shortfall is re-prefilled).
         self.host_loaded_length = 0
-        self.hicache_bypassed_once = False
         self.hicache_split_once = False
         self.hicache_prefetched_span: Optional[tuple[int, int]] = None
         # Buffer-mode host memory is transport staging, not an L2 cache tier.

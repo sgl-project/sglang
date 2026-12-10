@@ -1,7 +1,8 @@
-"""A detached HiCache restore on a real tree, controller and prefill adder:
-who waits for the copy, what an aborted owner leaves behind, and how the
-restored tokens are credited at re-admission. CPU only: the transfer engine is
-faked, and a host-to-device copy finishes when the test says so."""
+"""A detached HiCache restore on a real tree, controller, planner and prefill
+adder: which request the planner lets pass a restoring head, who waits for the
+copy, what an aborted owner leaves behind, and how the restored tokens are
+credited at re-admission. CPU only: the transfer engine is faked, and a
+host-to-device copy finishes when the test says so."""
 
 import contextlib
 import unittest
@@ -12,6 +13,7 @@ import sglang.test.kits.unified_radix_cache.fixtures as _fixtures
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
 from sglang.srt.managers.hicache_prefill import DetachedHiCachePrefill
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -147,13 +149,16 @@ class TestDetachedRestoreOnRealCache(UnifiedRadixCacheFixtures, CustomTestCase):
             cache=self.cache, mode="prefetch", min_tokens=PAGE, max_tokens=HEAD + TAIL
         )
 
-    def _req(self, rid, tokens):
-        req = Req(
+    def _queued(self, rid, tokens):
+        return Req(
             rid=rid,
             origin_input_text="",
             origin_input_ids=array("q", tokens),
             sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
         )
+
+    def _req(self, rid, tokens):
+        req = self._queued(rid, tokens)
         req.init_next_round_input(self.cache)
         return req
 
@@ -192,6 +197,30 @@ class TestDetachedRestoreOnRealCache(UnifiedRadixCacheFixtures, CustomTestCase):
 
     def _unlocked_rows(self):
         return self.allocator.available_size() + self.cache.evictable_size()
+
+    def test_planner_lets_one_ready_request_pass_a_restoring_head_once(self):
+        planner = SchedulePlanner(
+            policy="fcfs",
+            tree_cache=self.cache,
+            enable_hierarchical_cache=True,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            detached_hicache=self.policy,
+        )
+        # None of the three has been matched: the planner does that.
+        head = self._queued("head", PREFIX + [2] * PAGE)
+        restoring_too = self._queued("restoring-too", PREFIX + [3] * PAGE)
+        ready = self._queued("ready", range(1, 1 + HEAD))
+        queue = [head, restoring_too, ready]
+
+        def order(free_rows):
+            candidates = planner.admission_candidates(queue, free_rows=free_rows)
+            return [req.rid for req in candidates]
+
+        # The passing request and the head both need a row in this pass.
+        self.assertEqual(order(1), ["head", "restoring-too", "ready"])
+        self.assertEqual(order(2), ["ready", "head", "restoring-too"])
+        self.assertEqual(order(2), ["head", "restoring-too", "ready"])
 
     def test_owner_abort_keeps_sharers_waiting_until_the_ack_and_holds_nothing(self):
         adder = self._adder_with_ready_work()
