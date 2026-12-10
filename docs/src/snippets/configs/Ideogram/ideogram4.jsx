@@ -52,10 +52,15 @@ export const config = (() => {
         flags.push("--component-residency all=resident");
       }
     }
+    if (s.hw === "mi350x" && ["dev46", "dev46fp8"].includes(s.checkpoint)) {
+      flags.push("--component-residency all=resident");
+    }
+    if (s.hw === "mi350x" && ["nf4", "dev46nf4"].includes(s.checkpoint))
+      errors.push("The NF4 checkpoints need bitsandbytes, which this ROCm recipe does not cover.");
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
     if (s.checkpoint?.startsWith("dev46") && ["xeon", "arc_b"].includes(s.hw))
-      errors.push("Choose an NVIDIA GPU for the Ideogram 4.6 dev recipes.");
+      errors.push("Choose a GPU for the Ideogram 4.6 dev recipes.");
     if (s.mode === "edit" && !s.checkpoint?.startsWith("dev46"))
       errors.push("Ordered multi-image editing requires an Ideogram 4.6 dev checkpoint.");
     if (s.checkpoint === "fast")
@@ -77,7 +82,7 @@ export const config = (() => {
   };
   const config = {
     modelName: "Ideogram 4",
-    supportedHardware: ["cuda", "h200", "b200", "rtx5090", "xeon", "arc_b"],
+    supportedHardware: ["cuda", "h200", "b200", "rtx5090", "mi350x", "xeon", "arc_b"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
       { id: "h200", label: "H200", vram: "141 GB", vendor: "hopper" },
@@ -147,6 +152,12 @@ export const config = (() => {
           ),
           ...["dev46", "dev46fp8"].flatMap((checkpoint) =>
             ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "mi350x", checkpoint, mode, id: "mi350x-" + checkpoint + "-" + mode,
+              default: checkpoint === "dev46" && mode === "t2i",
+            })),
+          ),
+          ...["dev46", "dev46fp8"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
               ...defaults, hw: "rtx5090", gpus_per_node: 2, tp_size: 2, checkpoint, mode,
               id: "rtx5090-2gpu-" + checkpoint + "-" + mode, default: false,
             })),
@@ -181,7 +192,8 @@ export const config = (() => {
         const verified =
           errors.length === 0 &&
           ((["h200", "rtx5090"].includes(s.hw) && ["fp8", "nf4"].includes(s.checkpoint)) ||
-            (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)));
+            (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)) ||
+            (s.hw === "mi350x" && ["dev46", "dev46fp8"].includes(s.checkpoint)));
         const status = errors.length ? "error" : verified ? "verified" : "unverified";
         const flags = [...p.flags];
         if (!flags.some((flag) => flag.startsWith("--port "))) flags.push("--port {{PORT}}");

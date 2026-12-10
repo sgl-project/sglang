@@ -27,7 +27,7 @@ Set `HF_TOKEN` with access to the gated Ideogram repositories. Install `bitsandb
 
 <a id="2-prerequisites" />
 
-- NVIDIA CUDA GPU.
+- NVIDIA CUDA GPU, or AMD Instinct MI350X with ROCm for the Ideogram 4.6 dev checkpoints.
 - SGLang installed with diffusion dependencies.
 - `bitsandbytes>=0.46.1` and `accelerate>=1.1.0` for the NF4 checkpoint and the fal variants' shared NF4 text encoder.
 - `HF_TOKEN` with access to the Ideogram 4 gated repositories.
@@ -180,6 +180,39 @@ For FP8 `TP=2`, replace the model ID with `ideogram-ai/Ideogram-4.6-dev-fp8` and
 
 - **2048×2048 single-GPU headroom**: all three single-RTX 5090 recipes above also clear 2048×2048 generation (BF16: 28.76 s at 29.70 GiB peak reserved across 2048×2048 requests, FP8: 28.15 s at 29.84 GiB, NF4: 28.57 s at 28.84 GiB). Moving to 2× RTX 5090 `TP=2` cuts 2048×2048 latency to 19.57 s (BF16) and 18.61 s (FP8) while dropping BF16 host offloading.
 - **PCIe topology tradeoff**: on non-NVLink PCIe RTX 5090 pairs, `--tp-size 2` speeds up both 1024×1024 (~1.4×) and 2048×2048 (~1.5×) generation. `--ulysses-degree 2` keeps the 18.56 GB DiT replicated on each GPU, retains text-encoder offloading, and pays heavy PCIe all-to-all overhead, making it slower than a single card.
+
+#### Single MI350X recipe and latency
+
+One 288 GB MI350X keeps every component resident for both the BF16 and FP8 4.6 dev checkpoints. Select **MI350X** in the deployment picker above, or launch BF16 directly:
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --component-residency all=resident \
+  --port 30010
+```
+
+`--performance-mode auto` selects the aiter attention backend on ROCm. The DiT runs aiter's head-dim-256 MHA v4 kernel, and the default `lossless` quality mounts the FP32-math fused norm/gate kernels and the FLUX.2 VAE decoder fast paths.
+
+At 1024×1024, batch size 1 and `V4_6_TURBO_12`, warm HTTP medians (12 requests for BF16, 5-6 for the FP8 rows) on one MI350X (ROCm 10.0, PyTorch 2.11, aiter 0.1.30) were:
+
+| Checkpoint and mode | 1024×1024 T2I | 1024×1024 2-image edit | Notes |
+| --- | ---: | ---: | --- |
+| BF16 | 1.18 s | 1.66 s | Lossless default |
+| FP8 | 1.18 s | 1.67 s | Default FP8 dequantization cache |
+| FP8, approximate W8A8 | 0.90 s | 1.26 s | `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` |
+
+The timing protocol matches the RTX 5090 tables: distinct prompts on every request, seed 42, and Base64 PNG decoding. The edit used a 1024×1024 primary image and a 512×512 palette with snapback.
+
+- **Approximate W8A8:** on gfx950, activations are quantized per token and hipBLASLt applies both scale vectors in its GEMM epilogue. Against weight-only FP8 at seed 42, T2I SSIM was 0.79-0.85 and edit SSIM 0.998. Like on CUDA, it is opt-in.
+- **Approximate MXFP8 attention:** add `--component-attention-backends transformer=aiter_quant --attention-backend-config format=mxfp8` on top of W8A8. It changed latency only slightly (0.89 s T2I, 1.23 s edit), so it is not recommended by default.
+- **Not faster on MI350X at 1024×1024:**
+  - Breakable CUDA Graph (1.46 s T2I).
+  - `--enable-torch-compile` (1.23 s).
+  - Multi-GPU layouts, which are limited by the TP all-reduce or by Ulysses attention: TP=2 took 1.24 s, TP=3 1.06 s on three GPUs, and Ulysses=2 2.68 s.
+- **NF4:** the NF4 checkpoints need `bitsandbytes`, which this recipe does not cover.
 
 #### Optional Magic Prompt
 

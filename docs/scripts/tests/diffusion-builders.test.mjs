@@ -608,6 +608,17 @@ test("structured prompts and realtime protocols remain model-specific", () => {
       }
     }
   }
+  for (const checkpoint of ["dev46", "dev46fp8"]) {
+    for (const mode of ["t2i", "edit"]) {
+      const mi350x = resolve(ideogram, { hw: "mi350x", checkpoint, mode });
+      assert.equal(mi350x.verified, true);
+      assert.deepEqual(mi350x.builder.errors, []);
+      assert.ok(mi350x.flags.includes("--component-residency all=resident"));
+      assert.equal(mi350x.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"), false);
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "mi350x", checkpoint: "dev46nf4" }).builder.errors.length);
+  assert.equal(resolve(ideogram, { hw: "mi350x", checkpoint: "fp8" }).verified, false);
   assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
   const gpuLimit = ideogram.commandBuilder.resource.limits.gpus_per_node;
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
