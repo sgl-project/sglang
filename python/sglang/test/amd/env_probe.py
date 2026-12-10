@@ -1,7 +1,6 @@
 """The versions of what an AMD CI job runs on: the image and the components
-docker/rocm.Dockerfile pins in it. Run as a script it prints them, which
-amd_ci_install_dependency.sh does for every job's log; the fixed-length bench
-puts the same list in its report. Standard library only.
+docker/rocm.Dockerfile pins in it. amd_ci_install_dependency.sh runs this
+file to print them in every job's log. Standard library only.
 """
 
 import importlib.metadata

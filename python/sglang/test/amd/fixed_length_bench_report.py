@@ -3,13 +3,8 @@
 The record is a list with one entry per server cell, as
 ``fixed_length_bench_common`` writes it: the cell's GSM8K gate and the
 ``bench_serving`` result of each (ISL, OSL, concurrency) point it ran.
-Needs only the standard library and ``env_probe``.
+Standard library only.
 """
-
-import html
-import shlex
-
-from sglang.test.amd.env_probe import COMPONENTS
 
 POINT_HEADER = (
     "| conc | server | total tok/s/GPU | output tok/s/GPU | tok/s/user "
@@ -37,18 +32,6 @@ def _cell_text(text: str) -> str:
     return " ".join(text.split()).replace("|", "/")
 
 
-def _linked(text: str, url: str) -> str:
-    return f"[`{text}`]({url})" if text != "?" else "`?`"
-
-
-def _version_line(name: str, repo: str, version: str) -> str:
-    """A 40-character version is a commit, linked when its repo is known."""
-    if repo and len(version) == 40:
-        url = f"https://github.com/{repo}/commit/{version}"
-        return f"| {name} | {_linked(text=version[:10], url=url)} |\n"
-    return f"| {name} | `{version or '?'}` |\n"
-
-
 def _server_line(record: dict) -> str:
     gsm8k = record.get("gsm8k") or {}
     if record.get("error"):
@@ -56,7 +39,11 @@ def _server_line(record: dict) -> str:
     else:
         mark = "✅" if gsm8k.get("passed") else "❌"
         status = f"{mark} {_num(gsm8k.get('accuracy'), '.3f')}"
-    return f"| {record['cell']} | {status} | {_num(gsm8k.get('threshold'), '.2f')} |\n"
+    return (
+        f"| {record['cell']} | {status} | {_num(gsm8k.get('threshold'), '.2f')} "
+        f"| `{record.get('image') or '?'}` "
+        f"| `{(record.get('sglang_commit') or '?')[:10]}` |\n"
+    )
 
 
 def _point_line(record: dict, point: dict) -> str:
@@ -86,51 +73,6 @@ def _point_line(record: dict, point: dict) -> str:
     )
 
 
-def _server_words(record: dict) -> list:
-    """The env assignments, then one word per option with its values."""
-    words = [f"{k}={shlex.quote(v)}" for k, v in record["server_env"].items()]
-    options = []
-    for arg in record["server_args"]:
-        if arg.startswith("--") or not options:
-            options.append([arg])
-        else:
-            options[-1].append(arg)
-    return words + [shlex.join(option) for option in options]
-
-
-def _config_block(records: list) -> str:
-    """The server command, collapsed: what every cell shares as one command,
-    then one line per cell with what only it adds."""
-    words = {record["cell"]: _server_words(record) for record in records}
-    shared = [
-        word
-        for word in words[records[0]["cell"]]
-        if all(word in other for other in words.values())
-    ]
-    command = f"sglang serve --model-path {shlex.quote(records[0]['model'])}"
-    lines = [
-        " \\\n  ".join(
-            [word for word in shared if not word.startswith("--")]
-            + [command]
-            + [word for word in shared if word.startswith("--")]
-        )
-    ]
-    if any(word not in shared for cell_words in words.values() for word in cell_words):
-        width = max(len(cell) for cell in words)
-        lines.append("# Each server adds these env vars and flags:")
-        lines += [
-            f"# {cell.ljust(width)}  "
-            + " ".join(word for word in cell_words if word not in shared)
-            for cell, cell_words in words.items()
-        ]
-    text = html.escape("\n".join(lines), quote=False)
-    # <pre> after a blank line is a raw HTML block, so only HTML needs escaping.
-    return (
-        "\n<details><summary>Server command and env</summary>\n\n"
-        f"<pre>\n{text}\n</pre>\n\n</details>\n"
-    )
-
-
 def _server_order(record: dict) -> tuple:
     """By the cell's lowest concurrency, so tp4-c8 sorts before tp4-c16."""
     concs = [point["conc"] for point in record.get("points", [])]
@@ -138,42 +80,21 @@ def _server_order(record: dict) -> tuple:
 
 
 def render_markdown(records: list) -> str:
-    """The software versions, the GSM8K gate and the command of each server,
-    then one table per workload with every concurrency, whichever server cell
-    measured it."""
+    """The GSM8K gate of each server, then one table per workload with every
+    concurrency, whichever server cell measured it."""
     if not records:
         return "No fixed-length results.\n"
     head = records[0]
-
-    def first(key: str) -> str:
-        return next((r[key] for r in records if r.get(key)), "?")
-
-    model, revision, image = head["model"], first("model_revision"), first("image")
-    image_repo, _, tag = image.partition(":")
-    # Only a plain Docker Hub name is linked; one with a registry host is not.
-    on_docker_hub = image_repo.count("/") == 1 and tag and "@" not in image
-    image_url = f"https://hub.docker.com/r/{image_repo}/tags?name={tag}"
-    revision_url = f"https://huggingface.co/{model}/tree/{revision}"
-    versions = next((r["versions"] for r in records if r.get("versions")), {})
+    revision = next(
+        (r["model_revision"] for r in records if r.get("model_revision")), "?"
+    )
     out = [
         "tok/s/user = 1000 / median TPOT. Per GPU = divided by the server's TP size.\n"
-        f"\n## {head['title']}\n\n[`{model}`](https://huggingface.co/{model}) @ "
-        f"{_linked(text=revision[:10], url=revision_url)}\n\n"
-        "| component | version |\n"
-        "| --- | --- |\n"
-        f"| image | {_linked(text=image, url=image_url) if on_docker_hub else f'`{image}`'} |\n",
-        _version_line(
-            name="sglang", repo="sgl-project/sglang", version=first("sglang_commit")
-        ),
+        f"\n## {head['title']}\n\n`{head['model']}` @ `{revision[:10]}`\n\n"
+        "| server | GSM8K | threshold | image | sglang |\n"
+        "| --- | ---: | ---: | --- | --- |\n"
     ]
-    out += [
-        _version_line(name=name, repo=repo, version=versions.get(name) or "")
-        for name, repo, _ in COMPONENTS
-    ]
-    out.append("\n| server | GSM8K | threshold |\n| --- | ---: | ---: |\n")
-    by_server = sorted(records, key=_server_order)
-    out += [_server_line(record) for record in by_server]
-    out.append(_config_block(by_server))
+    out += [_server_line(record) for record in sorted(records, key=_server_order)]
     points = [(r, p) for r in records for p in r.get("points", [])]
     for isl, osl in sorted({(p["isl"], p["osl"]) for _, p in points}):
         rows = sorted(
