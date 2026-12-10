@@ -5443,6 +5443,42 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         else:
             self.kv_buffer[layer_id - self.start_layer][loc] = cache_k
 
+    @cached_property
+    def _fused_dsa_kv_store(self):
+        """The gfx950 fused DSA prologue's fp8_ds_mla write (Kimi-K3.1 rows: power-of-two
+        tile scales) when its kv part is on, else None; resolved on the first write, so
+        with the switch off nothing is imported."""
+        if not (
+            _is_hip
+            and self.use_dsa
+            and self.kv_scale_ue8m0
+            and envs.SGLANG_ENABLE_ROCM_K3_DSA_FUSED_PROLOGUE.get()
+        ):
+            return None
+        from sglang.srt.layers.attention.dsa import dsa_prologue_hip
+
+        if not dsa_prologue_hip.part_enabled("kv"):
+            return None
+        return dsa_prologue_hip.fp8_ds_mla_store
+
+    @cached_property
+    def _fused_front_kv_capture(self):
+        """The gfx950 fused DSA verify front's record of a Kimi-K3.1 fp8_ds_mla write
+        (dsa_fused_front_hip.capture_kv_write) when the front is enabled, else None;
+        resolved on the first write, so with the switch off nothing is imported."""
+        if not (
+            _is_hip
+            and self.use_dsa
+            and self.kv_scale_ue8m0
+            and envs.SGLANG_OPT_K3_DSA_FUSED_FRONT.get()
+        ):
+            return None
+        from sglang.srt.layers.attention.dsa import dsa_fused_front_hip
+
+        if not dsa_fused_front_hip.front_enabled():  # gfx950 only
+            return None
+        return dsa_fused_front_hip.capture_kv_write
+
     def _write_mla_kv_buffer(
         self,
         dst_buffer: torch.Tensor,
@@ -5473,6 +5509,18 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 dcp_rank=get_parallel().attn_dcp_rank,
             )
         elif self.dsa_kv_cache_store_fp8:
+            front_capture = self._fused_front_kv_capture
+            if front_capture is not None and front_capture(
+                self, dst_buffer, loc, cache_k_nope, cache_k_rope
+            ):
+                # gfx950 DSA fused verify front: recorded here, launched by the indexer
+                return
+            fused_store = self._fused_dsa_kv_store
+            if fused_store is not None and fused_store(
+                self, dst_buffer, loc, cache_k_nope, cache_k_rope
+            ):
+                # gfx950 fused DSA prologue: tile quant + DCP-owner scatter, one launch
+                return
             # OPTIMIZATION: Quantize k_nope and k_rope separately to avoid concat overhead
             # This also enables reuse of set_mla_kv_buffer_triton two-tensor write path
             # quantize_k_cache_separate returns (nope_part, rope_part) as uint8 bytes
