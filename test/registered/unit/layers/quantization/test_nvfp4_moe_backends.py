@@ -6,6 +6,7 @@ reference. Single GPU, tp=ep=1.
 """
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -338,6 +339,225 @@ class TestNvFp4MoeBackends(CustomTestCase):
     def test_flashinfer_cutedsl_swiglu_limit(self):
         """The limit sits inside the GEMM1 outputs' spread (std ~0.3), so the clamp binds."""
         self._run_backend("flashinfer_cutedsl", swiglu_limit=0.1)
+
+    @staticmethod
+    def _capture_nvfp4_quant_info(backend: MoeRunnerBackend):
+        """Run CompressedTensorsW4A4Nvfp4MoE.apply_weights with a captured runner.
+
+        Returns the layer's top-k fusion flag and the quant payload the runner
+        would receive, i.e. exactly what the real forward path sees.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            compressed_tensors_w4a4_nvfp4_moe as nvfp4_mod,
+        )
+
+        scheme = object.__new__(nvfp4_mod.CompressedTensorsW4A4Nvfp4MoE)
+        scheme.use_flashinfer_trtllm = backend.is_flashinfer_trtllm()
+        scheme.moe_runner_config = SimpleNamespace(
+            apply_router_weight_on_input=False,
+            activation="silu",
+            gemm1_clamp_limit=None,
+            swiglu_limit=None,
+        )
+        fused_in_topk = _fuses_routed_scaling_factor_in_topk(scheme, backend)
+
+        layer = torch.nn.Module()
+        layer.should_fuse_routed_scaling_factor_in_topk = fused_in_topk
+        layer.routing_method_type = 0
+        layer.num_experts = E
+        layer.num_local_experts = E
+        layer.moe_ep_rank = 0
+        layer.intermediate_size_per_partition = I
+        layer.w13_weight_packed = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight_packed = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.zeros((E, 2, 2), dtype=torch.uint8), requires_grad=False
+        )
+        layer.w13_weight_global_scale = torch.nn.Parameter(
+            torch.ones((E, 2), dtype=torch.float32), requires_grad=False
+        )
+        layer.w2_weight_global_scale = torch.nn.Parameter(
+            torch.ones((E,), dtype=torch.float32), requires_grad=False
+        )
+        layer.w13_input_global_scale = torch.nn.Parameter(
+            torch.ones((E, 2), dtype=torch.float32), requires_grad=False
+        )
+        layer.w2_input_global_scale = torch.nn.Parameter(
+            torch.ones((E,), dtype=torch.float32), requires_grad=False
+        )
+
+        with (
+            mock.patch.object(nvfp4_mod, "swizzle_blockscale", side_effect=lambda x: x),
+            mock.patch.object(
+                nvfp4_mod,
+                "prepare_static_weights_for_trtllm_fp4_moe",
+                side_effect=lambda w13, w2, s13, s2, *_: (
+                    w13.data,
+                    s13.data,
+                    w2.data,
+                    s2.data,
+                ),
+            ),
+        ):
+            scheme.process_weights_after_loading(layer)
+
+        z = torch.empty(0, dtype=torch.bfloat16)
+        captured = {}
+        scheme.runner = SimpleNamespace(
+            run=lambda dispatch_output, quant_info: captured.setdefault("q", quant_info)
+        )
+        scheme.apply_weights(layer, SimpleNamespace(hidden_states=z))
+        return fused_in_topk, captured["q"]
+
+    def test_compressed_tensors_nvfp4_routed_scaling_factor_exactly_once(self):
+        """routed_scaling_factor must be applied once, in the top-k or the runner.
+
+        flashinfer_cutlass does not fuse it into the top-k, so it must receive
+        apply_routed_scaling_factor=True and honor it in _run_flashinfer_cutlass
+        for quant_type='fp4'; flashinfer_trtllm fuses it into the top-k and owns
+        no runner-side post-scale.
+        """
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.layers.moe.topk import TopKConfig, select_experts
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsConfig,
+        )
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            CompressedTensorsW4A4Nvfp4MoE,
+        )
+
+        for backend, expect_fused_in_topk in (
+            (MoeRunnerBackend.FLASHINFER_CUTLASS, False),
+            (MoeRunnerBackend.FLASHINFER_TRTLLM, True),
+            (MoeRunnerBackend.CUTLASS, False),
+            (MoeRunnerBackend.TRITON, False),
+        ):
+            with self.subTest(backend=backend.value):
+                fused_in_topk, quant_info = self._capture_nvfp4_quant_info(backend)
+                self.assertIs(fused_in_topk, expect_fused_in_topk)
+                if backend.is_flashinfer_trtllm():
+                    # No post-scale hook on the TRT-LLM payload: no double-scale.
+                    self.assertFalse(hasattr(quant_info, "apply_routed_scaling_factor"))
+                    runner_scales = False
+                else:
+                    self.assertTrue(quant_info.apply_routed_scaling_factor)
+                    runner_scales = quant_info.apply_routed_scaling_factor
+                self.assertEqual(int(fused_in_topk) + int(runner_scales), 1)
+
+        # End-to-end B200 forward through CompressedTensorsW4A4Nvfp4MoE ->
+        # _run_flashinfer_cutlass(quant_type="fp4"): comparing factors 1.0 and
+        # 2.5 on the same layer and inputs catches a skipped runner post-scale.
+        torch.manual_seed(7)
+        nvfp4_weights = {
+            "num_bits": 4,
+            "type": "float",
+            "symmetric": True,
+            "strategy": "tensor_group",
+            "group_size": 16,
+            "dynamic": False,
+        }
+        quant_config = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "nvfp4-pack-quantized",
+                "config_groups": {
+                    "group_0": {
+                        "targets": ["Linear"],
+                        "weights": nvfp4_weights,
+                        "input_activations": dict(nvfp4_weights, dynamic=True),
+                    }
+                },
+                "ignore": [],
+            }
+        )
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+                runner_backend_explicit=True,
+            ),
+            get_parallel().override(
+                moe_ep_size=1,
+                moe_ep_rank=0,
+                moe_tp_size=1,
+                moe_tp_rank=0,
+                tp_size=1,
+                tp_rank=0,
+            ),
+        ):
+            layer = FusedMoE(
+                num_experts=E,
+                hidden_size=H,
+                intermediate_size=I,
+                layer_id=0,
+                top_k=TOPK,
+                params_dtype=torch.bfloat16,
+                quant_config=quant_config,
+                prefix="model.layers.0.block_sparse_moe.experts",
+                inplace=False,
+                routed_scaling_factor=1.0,
+                gate_up_interleaved=False,
+            ).cuda()
+            self.assertIsInstance(layer.scheme, CompressedTensorsW4A4Nvfp4MoE)
+            self.assertFalse(layer.should_fuse_routed_scaling_factor_in_topk)
+
+            act_gs = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX
+            for e in range(E):
+                w1 = torch.randn(I, H, dtype=torch.bfloat16, device="cuda") / 10
+                w3 = torch.randn(I, H, dtype=torch.bfloat16, device="cuda") / 10
+                w2 = torch.randn(H, I, dtype=torch.bfloat16, device="cuda") / 10
+                amax = torch.maximum(w1.abs().max(), w3.abs().max())
+                gs13 = FLOAT8_E4M3_MAX * FLOAT4_E2M1_MAX / amax.to(torch.float32)
+                w1_q, s1, _, _ = quantize_nvfp4_shard(w1, gs=gs13)
+                w3_q, s3, _, _ = quantize_nvfp4_shard(w3, gs=gs13)
+                w2_q, s2, gs2, _ = quantize_nvfp4_shard(w2)
+                layer.w13_weight_packed.data[e, :I] = w3_q
+                layer.w13_weight_packed.data[e, I:] = w1_q
+                layer.w13_weight_scale.data[e, :I] = s3
+                layer.w13_weight_scale.data[e, I:] = s1
+                layer.w13_weight_global_scale.data[e] = gs13
+                layer.w13_input_global_scale.data[e] = act_gs
+                layer.w2_weight_packed.data[e] = w2_q
+                layer.w2_weight_scale.data[e] = s2
+                layer.w2_weight_global_scale.data[e] = gs2
+                layer.w2_input_global_scale.data[e] = act_gs
+
+            layer.quant_method.process_weights_after_loading(layer)
+            self.assertTrue(layer._cutlass_apply_routed_scaling_factor)
+
+            x = torch.randn(M, H, dtype=torch.bfloat16, device="cuda") / 10
+            router_logits = torch.randn(M, E, dtype=torch.float32, device="cuda")
+            topk_output = select_experts(
+                hidden_states=x,
+                router_logits=router_logits,
+                topk_config=TopKConfig(top_k=TOPK, renormalize=True),
+            )
+
+            def _run(factor: float) -> torch.Tensor:
+                layer.moe_runner_config.routed_scaling_factor = factor
+                out = layer.forward(x.clone(), topk_output)
+                if not isinstance(out, torch.Tensor):
+                    out = out[0] if isinstance(out, tuple) else out.hidden_states
+                return out
+
+            out_1 = _run(1.0)
+            out_25 = _run(2.5)
+            self.assertGreater(out_1.float().norm().item(), 0.0)
+            torch.testing.assert_close(
+                out_25.float(), out_1.float() * 2.5, rtol=2e-2, atol=2e-2
+            )
+            norm_ratio = (out_25.float().norm() / out_1.float().norm()).item()
+            self.assertLess(abs(norm_ratio - 2.5), 0.05)
 
 
 if __name__ == "__main__":

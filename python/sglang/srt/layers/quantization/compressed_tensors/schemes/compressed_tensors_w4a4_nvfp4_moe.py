@@ -290,6 +290,12 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
                 int(layer.num_local_experts),
                 layer.w13_weight.device,
             )
+            # The top-k weights already carry the routed scaling factor when
+            # the layer fuses it there; otherwise the runner must apply it.
+            # Resolve once after loading rather than negating on every forward.
+            layer._cutlass_apply_routed_scaling_factor = (
+                not layer.should_fuse_routed_scaling_factor_in_topk
+            )
 
     def create_moe_runner(
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
@@ -372,6 +378,6 @@ class CompressedTensorsW4A4Nvfp4MoE(CompressedTensorsMoEScheme):
                 swiglu_alpha=swiglu_alpha,
                 swiglu_beta=swiglu_beta,
                 swiglu_limit=swiglu_limit,
-                apply_routed_scaling_factor=False,
+                apply_routed_scaling_factor=layer._cutlass_apply_routed_scaling_factor,
             )
             return self.runner.run(dispatch_output, quant_info)
