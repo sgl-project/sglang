@@ -137,16 +137,6 @@ def candidate_request_length_bound(
 
 class TargetVerifyExecutor:
     _rejection_noise = None
-    _simulated_acc_len_draw: Optional[SimulatedAccLenDraw] = None
-    _sim_seed_cpu_buf: Optional[torch.Tensor] = None
-    _sim_seed_cpu_np = None
-    _pending_simulated_correct_len: Optional[int] = None
-    _sim_step_raw: Optional[torch.Tensor] = None
-    _sim_step_host_ring: Optional[torch.Tensor] = None
-    _sim_step_host_slots = None
-    _sim_step_np_correct = None
-    _sim_step_np_seed = None
-    _sim_step_ring_idx: int = 0
 
     def __init__(
         self,
@@ -191,6 +181,7 @@ class TargetVerifyExecutor:
         self._sim_seed_cpu_np = self._sim_seed_cpu_buf.numpy()
         self._pending_simulated_correct_len: Optional[int] = None
         self._sim_step_raw = sim_step_raw
+        self._sim_step_host_ring: Optional[torch.Tensor] = None
         self._sim_step_host_slots = None
         self._sim_step_np_correct = None
         self._sim_step_np_seed = None

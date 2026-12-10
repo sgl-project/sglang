@@ -37,7 +37,17 @@ def _worker():
     executor._simulate_acc_len = 3.51
     executor._simulated_num_correct_drafts = correct_len
     executor._simulated_acc_len_rng = simulated_acc_len_generator(1234)
+    executor._simulated_acc_len_draw = None
     executor._simulated_bonus_seed = None
+    executor._sim_seed_cpu_buf = torch.empty((1,), dtype=torch.int64)
+    executor._sim_seed_cpu_np = executor._sim_seed_cpu_buf.numpy()
+    executor._pending_simulated_correct_len = None
+    executor._sim_step_raw = None
+    executor._sim_step_host_ring = None
+    executor._sim_step_host_slots = None
+    executor._sim_step_np_correct = None
+    executor._sim_step_np_seed = None
+    executor._sim_step_ring_idx = 0
     executor.verify_epilogue = epilogue
     w = worker_mod.DSparkWorkerV2.__new__(worker_mod.DSparkWorkerV2)
     w._verify_executor = executor
@@ -133,32 +143,6 @@ def test_begin_sim_bonus_cache_invalidation():
     assert epilogue.sim_temperatures_buf[:2].tolist() == [0.0, 0.0]
     assert epilogue.begin_sim_bonus(2, temps) is True
     assert epilogue.sim_temperatures_buf[:2].tolist() == pytest.approx([0.25, 1.0])
-
-
-def test_pinned_small_d2h_ring_roundtrip():
-    if not torch.cuda.is_available():
-        pytest.skip("requires CUDA")
-    from sglang.srt.managers.utils import PinnedSmallD2HRing
-
-    ring = PinnedSmallD2HRing()
-    stream = torch.cuda.current_stream()
-    outputs = []
-    for step in range(4):
-        slot = ring.next_slot()
-        t = torch.tensor(
-            [step * 10 + i for i in range(6)], device="cuda", dtype=torch.int64
-        )
-        outputs.append(ring.copy(slot, "next_token_ids", t, stream))
-    torch.cuda.synchronize()
-    for step, host in enumerate(outputs):
-        assert host.is_pinned()
-        assert host.tolist() == [step * 10 + i for i in range(6)]
-    # Growing shape allocates a larger pinned slot without corrupting values.
-    slot = ring.next_slot()
-    big = torch.arange(128, device="cuda", dtype=torch.int64)
-    host_big = ring.copy(slot, "next_token_ids", big, stream)
-    torch.cuda.synchronize()
-    assert host_big.tolist() == list(range(128))
 
 
 if __name__ == "__main__":

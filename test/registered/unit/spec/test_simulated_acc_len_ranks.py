@@ -22,6 +22,17 @@ def _dspark_draw(monkeypatch):
     executor._simulate_acc_len = 3.5
     executor._simulated_num_correct_drafts = torch.zeros((1,), dtype=torch.int64)
     executor._simulated_acc_len_rng = simulated_acc_len_generator(17)
+    executor._simulated_acc_len_draw = None
+    executor._simulated_bonus_seed = None
+    executor._sim_seed_cpu_buf = torch.empty((1,), dtype=torch.int64)
+    executor._sim_seed_cpu_np = executor._sim_seed_cpu_buf.numpy()
+    executor._pending_simulated_correct_len = None
+    executor._sim_step_raw = None
+    executor._sim_step_host_ring = None
+    executor._sim_step_host_slots = None
+    executor._sim_step_np_correct = None
+    executor._sim_step_np_seed = None
+    executor._sim_step_ring_idx = 0
     executor.verify_epilogue = None
 
     def draw():
