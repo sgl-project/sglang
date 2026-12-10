@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from enum import Enum
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_model
+
+if TYPE_CHECKING:
+    import torch
+
+    from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 
 
 def pp_spec_stable_rows_enabled() -> bool:
@@ -93,8 +99,20 @@ def bound_linear_attn_backends() -> LinearAttnBackends:
 
 
 def select_verify_intermediate_state_indices(
-    default_indices, req_pool_indices, valid, pool_size: int
+    default_indices,
+    req_pool_indices,
+    valid,
+    pool_size: int,
+    request_scratch_rows=None,
 ):
+    """The verify scratch row each request's writer addresses.
+
+    ``request_scratch_rows`` is the forward's ``verify_scratch_rows``: set only
+    when the pool keeps verify scratch per request unit, and then the rows every
+    writer and commit use. Otherwise fixed scratch: stable request rows under PP
+    spec, else ``default_indices`` (batch positions)."""
+    if request_scratch_rows is not None:
+        return request_scratch_rows
     if not pp_spec_stable_rows_enabled():
         return default_indices
 
@@ -107,6 +125,28 @@ def select_verify_intermediate_state_indices(
     req_rows = req_pool_indices[: valid.shape[0]]
     # padded entries still write a scratch row; row 0 is the one no request holds
     return torch.where(valid, req_rows, torch.zeros_like(req_rows)).to(torch.int32)
+
+
+def verify_scratch_source_rows(
+    *,
+    by_request_unit: bool,
+    state_slots: Optional[ForwardStateSlots],
+    request_rows: Optional[torch.Tensor],
+    num_requests: int,
+) -> Optional[torch.Tensor]:
+    """The verify scratch row each committed request reads; None: its batch position.
+
+    Request-unit scratch: the units ``state_slots`` carries, padding on the sink
+    unit 0, since the conv-window scatter does not skip a negative source row.
+    Fixed scratch: stable request rows under PP spec, else batch positions."""
+    if by_request_unit:
+        assert state_slots is not None and state_slots.request_units is not None, (
+            "request-unit verify scratch needs the request units its verify resolved"
+        )
+        return state_slots.request_units[:num_requests].clamp(min=0)
+    if pp_spec_stable_rows_enabled() and request_rows is not None:
+        return request_rows[:num_requests]
+    return None
 
 
 def max_verify_batch_size(pool_size: int) -> int:
