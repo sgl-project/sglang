@@ -164,13 +164,17 @@ def test_logs_skip_warmup_and_health_checks(tmp_path):
         f"[t] {finished('b', [2])}\n"
         '[t] {"event": "request.received", "obj": {"text": "server_args= in a prompt"}}\n'
         f"[t] {finished('c', [3])}\n"
+        "[t] server_args={'model_path': 'm'}\n"  # a multi-worker launch
+        f"[t] {finished('warm3', [6])}\n"
+        "INFO:     The server is fired up and ready to roll!\n"
+        f"[t] {finished('d', [7])}\n"
     )
     stats = CountStats()
     counts, stats = count_outputs(
         iter_request_log_outputs([str(log)], stats), 8, stats=stats
     )
-    assert counts.tolist() == [0, 1, 1, 1, 0, 0, 0, 0]
-    assert stats.skipped_warmup == 3 and stats.requests == 3
+    assert counts.tolist() == [0, 1, 1, 1, 0, 0, 0, 1]
+    assert stats.skipped_warmup == 4 and stats.requests == 4
 
 
 def test_special_ids_include_added_and_tiktoken_tokens():
@@ -393,7 +397,7 @@ def test_counting_folds_ids_in_bounded_chunks(monkeypatch):
     assert counts.tolist() == [0, 10, 0, 0] and stats.tokens == 10
 
 
-def test_effective_token_map_drops_a_whole_vocabulary_record(tmp_path):
+def test_effective_token_map_drops_a_whole_vocabulary_record(tmp_path, monkeypatch):
     from sglang.srt.speculative.token_frequency import effective_token_map
 
     rec = str(tmp_path / "rec.pt")
@@ -404,7 +408,36 @@ def test_effective_token_map_drops_a_whole_vocabulary_record(tmp_path):
     assert effective_token_map(rec, 2) == rec
     assert effective_token_map(plain, 65536) == plain
     assert effective_token_map(None, 65536) is None
+    # A record on a model hub is resolved (downloaded) the way load_token_map does.
+    monkeypatch.setattr(token_frequency, "resolve_token_map_path", lambda p: rec)
+    assert effective_token_map("org/repo/record.pt", 65536) is None
+
+    def offline(p):
+        raise OSError("no network")
+
+    monkeypatch.setattr(token_frequency, "resolve_token_map_path", offline)
     assert effective_token_map("org/repo/map.pt", 65536) == "org/repo/map.pt"
+
+
+def test_finishing_the_record_waits_for_dump_writes_without_an_event_loop():
+    import concurrent.futures
+    import threading
+
+    from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+
+    release, order = threading.Event(), []
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    write = pool.submit(lambda: (release.wait(5), order.append("dump written")))
+    tm = SimpleNamespace(
+        dump_requests_folder="/run",
+        dump_write_futures={write},
+        _write_token_map_record=lambda: order.append("record written"),
+    )
+    threading.Timer(0.2, release.set).start()
+    TokenizerControlMixin.finish_token_map_record(tm)
+    TokenizerControlMixin.finish_token_map_record(tm)  # written once
+    assert order == ["dump written", "record written"]
+    pool.shutdown()
 
 
 @pytest.mark.parametrize(

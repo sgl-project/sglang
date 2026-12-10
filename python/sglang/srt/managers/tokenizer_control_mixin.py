@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import hashlib
 import logging
@@ -525,19 +526,19 @@ class TokenizerControlMixin:
             self.dump_requests_folder,
         )
 
-    async def finish_token_map_record(self: TokenizerManager) -> None:
+    def finish_token_map_record(self: TokenizerManager) -> None:
         """Wait for the dump files still being written, then count this run's dumps
         plus the batch not yet written into the --speculative-token-map record.
-        Reached from SIGTERM draining, the HTTP server's shutdown and
-        ``Engine.shutdown``; the record is written once."""
+        Synchronous (run it off the event loop); reached from SIGTERM draining,
+        the HTTP server's shutdown and ``Engine.shutdown``, written once."""
         if (
             getattr(self, "_token_map_record_written", False)
             or not self.dump_requests_folder
         ):
             return
         self._token_map_record_written = True
-        await asyncio.gather(*getattr(self, "dump_write_tasks", ()))
-        await asyncio.to_thread(self._write_token_map_record)
+        concurrent.futures.wait(list(getattr(self, "dump_write_futures", ())))
+        self._write_token_map_record()
 
     def _write_token_map_record(self: TokenizerManager) -> None:
         from sglang.srt.speculative.token_frequency import write_record_from_dumps

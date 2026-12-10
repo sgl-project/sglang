@@ -2,12 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
 
 import torch
-from huggingface_hub import snapshot_download
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import can_softmax_sample
@@ -50,6 +48,7 @@ from sglang.srt.speculative.token_frequency import (
     check_record_tokenizer,
     is_token_frequency_record,
     load_server_tokenizer,
+    resolve_token_map_path,
     token_map_from_record,
 )
 from sglang.srt.utils import (
@@ -741,31 +740,7 @@ def load_token_map(
 ) -> Optional[torch.Tensor]:
     """The draft's token table, or None when a token frequency record selects the
     whole vocabulary (the caller then takes its no-map path)."""
-    if not os.path.exists(token_map_path):
-        repo_id = os.path.dirname(token_map_path)
-        file_name = os.path.basename(token_map_path)
-
-        cache_dir = None
-        if envs.SGLANG_USE_MODELSCOPE.get():
-            from modelscope.utils.file_utils import get_model_cache_root
-
-            cached_repo_path = os.path.join(get_model_cache_root(), repo_id)
-            if os.path.exists(cached_repo_path):
-                cache_dir = cached_repo_path
-
-        if cache_dir is None:
-            if envs.SGLANG_USE_MODELSCOPE.get():
-                from modelscope.hub.snapshot_download import (
-                    snapshot_download as download_func,
-                )
-            else:
-                download_func = snapshot_download
-            cache_dir = download_func(
-                repo_id,
-                ignore_patterns=["*.bin", "*.safetensors"],
-            )
-
-        token_map_path = os.path.join(cache_dir, file_name)
+    token_map_path = resolve_token_map_path(token_map_path)
     hot_token_id = torch.load(token_map_path, weights_only=True)
     spec = get_spec()
     if is_token_frequency_record(hot_token_id):

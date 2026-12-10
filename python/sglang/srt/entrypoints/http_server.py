@@ -486,7 +486,9 @@ async def lifespan(fast_api_app: FastAPI):
         if tool_server is not None and hasattr(tool_server, "aclose"):
             await tool_server.aclose()
         if get_spec().speculative_token_map_record:
-            await _global_state.tokenizer_manager.finish_token_map_record()
+            await asyncio.to_thread(
+                _global_state.tokenizer_manager.finish_token_map_record
+            )
         if warmup_thread is not None:
             warmup_thread.join()
 

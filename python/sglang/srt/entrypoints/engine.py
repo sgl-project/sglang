@@ -1517,13 +1517,15 @@ class Engine(EngineScoreMixin, EngineBase):
                 pass
             self._multi_tokenizer_shm = None
             unlink_pushed_counts(self.port_args.instance_id)
+        record_error = None
+        if get_spec().speculative_token_map_record and isinstance(
+            self.tokenizer_manager, TokenizerManager
+        ):
+            try:
+                self.tokenizer_manager.finish_token_map_record()
+            except Exception as e:  # Raised after teardown, so no GPU stays held.
+                record_error = e
         try:
-            if get_spec().speculative_token_map_record and isinstance(
-                self.tokenizer_manager, TokenizerManager
-            ):
-                self.loop.run_until_complete(
-                    self.tokenizer_manager.finish_token_map_record()
-                )
             if (
                 self.tokenizer_manager is not None
                 and self.tokenizer_manager._subprocess_watchdog is not None
@@ -1545,6 +1547,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 if mm_processor is not None:
                     mm_processor.shutdown()
                 self.tokenizer_manager.cuda_vmm_feature_transport.shutdown()
+        if record_error is not None:
+            raise record_error
 
     def __enter__(self):
         return self

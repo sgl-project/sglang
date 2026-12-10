@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import dataclasses
 import gc
@@ -657,6 +658,12 @@ def _requested_token_ids(obj: GenerateReqInput) -> Optional[list]:
     if obj.token_ids_logprob is not None:
         return obj.token_ids_logprob
     return obj.token_ids_logprob_rows
+
+
+# Writes request dumps in order, off the event loop.
+_DUMP_WRITER = concurrent.futures.ThreadPoolExecutor(
+    1, thread_name_prefix="dump-writer"
+)
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -4503,10 +4510,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._server_args_for_dump(),
             self._dump_config_snapshot(),
         )
-        task = asyncio.create_task(asyncio.to_thread(save_request_dump, filename, data))
-        # Kept so a shutdown that reads the dumps can wait for the last write.
-        self.__dict__.setdefault("dump_write_tasks", set()).add(task)
-        task.add_done_callback(self.dump_write_tasks.discard)
+        # A future, not an asyncio task, so a shutdown that reads the dumps can
+        # wait for the last write from any thread, inside an event loop or not.
+        future = _DUMP_WRITER.submit(save_request_dump, filename, data)
+        self.__dict__.setdefault("dump_write_futures", set()).add(future)
+        future.add_done_callback(self.dump_write_futures.discard)
 
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
@@ -4641,7 +4649,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 break
 
         if get_spec().speculative_token_map_record and not forced:
-            await self.finish_token_map_record()
+            await asyncio.to_thread(self.finish_token_map_record)
 
         # Stop the watchdog: child exits are expected during shutdown, not crashes.
         if self._subprocess_watchdog is not None:

@@ -1554,9 +1554,14 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         is_hip=get_platform().is_hip,
         use_rejection_sampling=cfg.speculative_use_rejection_sampling,
         algorithm=cfg.speculative_algorithm,
-        # A record covering the whole vocabulary loads as no token map.
-        token_map=effective_token_map(
-            cfg.speculative_token_map, cfg.speculative_token_map_size
+        # A record covering the whole vocabulary loads as no token map. Resolved
+        # (possibly downloaded) only on ROCm, the one platform this decides for.
+        token_map=(
+            effective_token_map(
+                cfg.speculative_token_map, cfg.speculative_token_map_size
+            )
+            if get_platform().is_hip
+            else cfg.speculative_token_map
         ),
         eagle_topk=cfg.speculative_eagle_topk,
         accept_threshold_single=cfg.speculative_accept_threshold_single,

@@ -136,7 +136,8 @@ def iter_request_log_outputs(
                     message = _strip_log_prefix(line)
                     if message.startswith(_LAUNCH_MARK):
                         warming_up = True
-                    elif message.startswith(_READY_MARK):
+                    elif _READY_MARK in message and '"event"' not in message:
+                        # Also "INFO:  The server is fired up..." from a worker.
                         warming_up = False
                     continue
                 try:
@@ -301,13 +302,41 @@ def write_record_from_dumps(
     return path
 
 
-def effective_token_map(path: Optional[str], size: int) -> Optional[str]:
-    """``path``, or None when it is a local record whose vocabulary ``size``
-    covers: ``load_token_map`` then drafts without a token map."""
-    if path is None or not os.path.isfile(path):
+def resolve_token_map_path(path: str) -> str:
+    """A local ``--speculative-token-map`` file, downloading ``<repo>/<file>``
+    from the Hugging Face Hub (or ModelScope) when it is not a local path."""
+    if os.path.exists(path):
         return path
+    from sglang.srt.environ import envs
+
+    repo_id, file_name = os.path.dirname(path), os.path.basename(path)
+    cache_dir = None
+    if envs.SGLANG_USE_MODELSCOPE.get():
+        from modelscope.utils.file_utils import get_model_cache_root
+
+        cached_repo_path = os.path.join(get_model_cache_root(), repo_id)
+        if os.path.exists(cached_repo_path):
+            cache_dir = cached_repo_path
+    if cache_dir is None:
+        if envs.SGLANG_USE_MODELSCOPE.get():
+            from modelscope.hub.snapshot_download import (
+                snapshot_download as download_func,
+            )
+        else:
+            from huggingface_hub import snapshot_download as download_func
+        cache_dir = download_func(repo_id, ignore_patterns=["*.bin", "*.safetensors"])
+    return os.path.join(cache_dir, file_name)
+
+
+def effective_token_map(path: Optional[str], size: int) -> Optional[str]:
+    """``path``, or None when it is a record (local or on a model hub) whose
+    vocabulary ``size`` covers: ``load_token_map`` then drafts without a map."""
+    if path is None:
+        return None
     try:
-        obj = torch.load(path, weights_only=True, map_location="cpu")
+        obj = torch.load(
+            resolve_token_map_path(path), weights_only=True, map_location="cpu"
+        )
     except Exception:
         return path
     if is_token_frequency_record(obj) and size >= obj["counts"].numel():
