@@ -2792,6 +2792,18 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 build_sm90_mega_moe_experts_weights(layer)
                 return
 
+            if get_moe_a2a_backend().is_flashinfer_megamoe() and get_platform().is_sm90:
+                from sglang.srt.layers.moe.flashinfer_megamoe_sm90 import (
+                    prepare_sm90_fp8_block_weights_for_flashinfer_megamoe,
+                    prepare_sm90_mxfp4_weights_for_flashinfer_megamoe,
+                )
+
+                if self.is_fp4_expert:
+                    prepare_sm90_mxfp4_weights_for_flashinfer_megamoe(layer)
+                else:
+                    prepare_sm90_fp8_block_weights_for_flashinfer_megamoe(layer)
+                return
+
             if not self.is_fp4_expert:
                 for weight, weight_scale, weight_block_size in (
                     (
@@ -3843,7 +3855,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 ensure_mxfp8_moe_layer_for_flashinfer_megamoe,
             )
 
-            if self.use_mxfp8:
+            if get_platform().is_sm90:
+                from sglang.srt.layers.moe.flashinfer_megamoe_sm90 import (
+                    ensure_sm90_moe_layer_for_flashinfer_megamoe,
+                )
+
+                ensure_megamoe_layer = ensure_sm90_moe_layer_for_flashinfer_megamoe
+            elif self.use_mxfp8:
                 ensure_megamoe_layer = ensure_mxfp8_moe_layer_for_flashinfer_megamoe
             elif self.is_fp4_expert:
                 ensure_megamoe_layer = ensure_fp4_moe_layer_for_flashinfer_megamoe

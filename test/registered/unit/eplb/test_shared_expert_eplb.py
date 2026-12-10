@@ -1,4 +1,4 @@
-"""Unit tests for Waterfill and EPLB updater compatibility."""
+"""Unit tests for Shared-expert routing and EPLB updater compatibility."""
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.test_utils import CustomTestCase
 
 
-class TestWaterfillEPLB(CustomTestCase):
+class TestSharedExpertEPLB(CustomTestCase):
     def test_topk_recorder_ids_exclude_per_rank_fused_shared_slots(self):
         topk_ids = torch.tensor([[0, 33, 263, 256]], dtype=torch.int32)
         topk_weights = torch.ones_like(topk_ids, dtype=torch.float32)

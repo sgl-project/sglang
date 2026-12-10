@@ -35,9 +35,103 @@ from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_pha
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
-from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
+from sglang.srt.utils.device import is_gfx1250_supported, is_sm90_supported, is_sm100_supported
 
 logger = logging.getLogger(__name__)
+
+
+def handle_moe_load_balancer(server_args: Any):
+    """Resolve ``--moe-load-balancer-algorithm`` (EvenMoE) when it is set.
+
+    Without the flag, native EPLB dispatch does not import ``evenmoe``.
+    """
+    cfg = resolving_view(server_args)
+    from sglang.srt.eplb.moe_load_balancer_glue import (
+        get_moe_load_balancer_pipeline,
+        refreshes_placement_per_layer,
+        uses_coupled_placement,
+    )
+
+    pipeline = get_moe_load_balancer_pipeline(cfg.moe_load_balancer_algorithm)
+    if pipeline is None:
+        return
+    capabilities = pipeline.capabilities
+    if cfg.ep_dispatch_algorithm is not None:
+        raise ValueError(
+            "--moe-load-balancer-algorithm cannot be combined with --ep-dispatch-algorithm"
+        )
+    if not capabilities.supports_concurrent_microbatches and (
+        cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap
+    ):
+        raise ValueError(
+            "The selected EvenMoE pipeline does not support overlapping microbatches."
+        )
+    if cfg.elastic_ep_backend is not None and capabilities.requires_placement_state:
+        # Placement-state routers (LPLB, Metro) keep the EP size they were built
+        # with across placement commits; nothing rebuilds them on an EP resize.
+        raise ValueError(
+            "The selected EvenMoE pipeline keeps routing state sized for the "
+            "initial EP group and does not support --elastic-ep-backend."
+        )
+    if refreshes_placement_per_layer(pipeline):
+        _check_layer_refresh(cfg)
+    if uses_coupled_placement(pipeline):
+        _check_coupled_placement(cfg)
+    declare_resolution(
+        server_args,
+        "_handle_moe_load_balancer",
+        moe_load_balancer_algorithm=pipeline.name,
+    )
+
+
+def _check_placement_graph_stability(server_args: Any, pipeline: Any) -> None:
+    """Reject captured graphs that an EPLB update would leave pointing at
+    replaced routing buffers."""
+    if (
+        pipeline is None
+        or pipeline.capabilities.graph_stability != "realloc_on_placement_change"
+    ):
+        return
+    view = resolved_view(server_args)
+    if not view.enable_eplb:
+        return
+    # Resolved per-phase backends, not --disable-cuda-graph: per-phase flags
+    # override that legacy input, and A2A resolution may disable a phase.
+    cg_config = view.cuda_graph_config
+    captured = [
+        phase
+        for phase in (Phase.DECODE, Phase.PREFILL)
+        if cg_config is None or cg_config[phase].backend != Backend.DISABLED
+    ]
+    if captured:
+        raise ValueError(
+            "The selected EvenMoE pipeline changes routing buffers after placement "
+            "updates; --enable-eplb requires CUDA graphs disabled, but "
+            f"{'/'.join(captured)} still captures. Pass "
+            "--cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled."
+        )
+
+
+def _check_layer_refresh(cfg: Any) -> None:
+    """SGLang limits for per-layer placement refresh, which moves one layer's
+    expert weights inside the forward."""
+    if cfg.elastic_ep_backend is not None or cfg.pp_size != 1:
+        raise ValueError(
+            "Per-layer EvenMoE placement refresh requires a fixed EP group and PP=1."
+        )
+
+
+def _check_coupled_placement(cfg: Any) -> None:
+    """Coupled routing needs its placement's routing state, which only a recorded
+    plan or an online refresh provides. The policy's own layout preconditions
+    are checked by EvenMoE at model load, as for every other pipeline."""
+    if not cfg.enable_eplb and cfg.init_expert_location == "trivial":
+        raise ValueError(
+            "Coupled EvenMoE placement requires --enable-eplb or recorded placement statistics."
+        )
+    # Its placement policy plans from each source rank's own counts.
+    if cfg.expert_distribution_recorder_mode not in (None, "stat"):
+        raise ValueError("Coupled EvenMoE placement requires the stat expert recorder.")
 
 
 def _flashinfer_a2a_topology_is_supported(
@@ -292,8 +386,17 @@ def validate_flashinfer_megamoe_model(server_args: Any) -> None:
         )
 
     quantization = resolved_view(server_args).quantization
+    sm90_fp8_block = (
+        is_sm90_supported()
+        and quantization in ("fp8", "blockwise_int8", None)
+        and getattr(model_config.hf_quant_config, "get", lambda *_: None)(
+            "weight_block_size"
+        )
+        == [128, 128]
+    )
     supports_megamoe_quantization = (
         quantization in ("mxfp8", "modelopt_fp4")
+        or sm90_fp8_block
         or (
             quantization == "nvfp4_online"
             and envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
@@ -379,12 +482,19 @@ def handle_a2a_moe(server_args: Any):
 
     cfg = resolving_view(server_args)
 
-    # Check the requested backend before Waterfill's backend override. Waterfill
-    # currently supports DeepEP/MegaMOE only; otherwise the override below would
-    # hide an explicitly incompatible ascend_ops selection.
-    if cfg.enable_waterfill and cfg.moe_a2a_backend == "ascend_ops":
+    from sglang.srt.eplb.moe_load_balancer_glue import get_moe_load_balancer_pipeline
+
+    pipeline = get_moe_load_balancer_pipeline(cfg.moe_load_balancer_algorithm)
+    # EvenMoE routing runs on NVIDIA CUDA only; ascend_ops is an NPU backend.
+    platform = get_platform()
+    if pipeline is not None and (
+        not platform.is_cuda
+        or platform.is_hip
+        or platform.is_musa
+        or cfg.moe_a2a_backend == "ascend_ops"
+    ):
         raise ValueError(
-            "--enable-waterfill is incompatible with --moe-a2a-backend ascend_ops."
+            "--moe-load-balancer-algorithm is only supported on NVIDIA CUDA."
         )
 
     run_post_process_pass(server_args, _a2a_backend_overrides)
@@ -397,11 +507,19 @@ def handle_a2a_moe(server_args: Any):
     run_post_process_pass(server_args, validate_ascend_ops_config)
 
     a2a_backend = resolved_view(server_args).moe_a2a_backend
-    if cfg.enable_waterfill:
+    if pipeline is not None and pipeline.capabilities.requires_post_topk_routing:
+        if a2a_backend == "none":
+            raise ValueError(
+                "--moe-load-balancer-algorithm requires a MoE A2A backend "
+                "to dispatch each token to its selected physical replica."
+            )
+    if pipeline is not None and pipeline.capabilities.routes_shared_expert:
         declare_resolution(
             server_args, "_handle_a2a_moe", enforce_shared_experts_fusion=True
         )
-        logger.info(f"Waterfill is enabled with moe_a2a_backend='{a2a_backend}'.")
+        logger.info(
+            f"EvenMoE shared-expert routing uses moe_a2a_backend='{a2a_backend}'."
+        )
 
     if a2a_backend != "flashinfer_nvlink_one_sided" and (
         cfg.flashinfer_a2a_dispatch_type not in (None, "auto")
@@ -431,10 +549,10 @@ def handle_a2a_moe(server_args: Any):
         assert resolved_view(server_args).moe_runner_backend == "flashinfer_megamoe", (
             "FlashInfer MegaMOE a2a backend requires --moe-runner-backend flashinfer_megamoe"
         )
-        if not is_sm100_supported():
+        if not (is_sm100_supported() or is_sm90_supported()):
             raise ValueError(
-                "FlashInfer MegaMOE currently requires an SM100-family "
-                "CUDA device for all supported quantization formats."
+                "FlashInfer MegaMOE requires an SM90 (Hopper) or SM100-family "
+                "CUDA device."
             )
         if cfg.nnodes == 1 and (
             cfg.speculative_algorithm is None
@@ -557,7 +675,7 @@ def handle_a2a_moe(server_args: Any):
         )
 
     # The resolving view, not the field: `_a2a_backend_overrides` may have
-    # moved this already (waterfill forces `deepep`).
+    # moved this already (a routing pipeline can require `deepep`).
     a2a_now = resolved_view(server_args).moe_a2a_backend
 
     if a2a_now == "flashinfer_nvlink_one_sided":
@@ -711,6 +829,9 @@ def handle_a2a_moe(server_args: Any):
                 "must be >= the per-rank pplx dispatch tokens "
                 "(chunked_prefill_size, or the decode cuda-graph batch size)"
             )
+
+    # After the A2A writes above, which may disable a graph phase.
+    _check_placement_graph_stability(server_args, pipeline)
 
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:

@@ -323,7 +323,6 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_backend",
     "enable_elastic_expert_backup",
     "mooncake_ib_device",
-    "enable_waterfill",
     "ep_join_mode",
     "ep_join_rank_offset",
     "elastic_ep_initial_size",
@@ -605,5 +604,6 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "moe_load_balancer_algorithm",
 )
 # fmt: on
