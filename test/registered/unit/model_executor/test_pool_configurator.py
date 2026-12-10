@@ -641,7 +641,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
         *,
         needs_dequant_workspace=False,
         has_native_fp4_access=True,
-        per_layer_q_heads=None,
+        hf_text_config=None,
         draft_kv_cache_dtype=None,
         draft_model_config=None,
         **layout,
@@ -662,10 +662,8 @@ class TestHybridSWAConfigurator(CustomTestCase):
         )
         mr.kv_cache_dtype = torch.float4_e2m1fn_x2
         mr.kv_cache_dtype_str = "nvfp4"
-        if per_layer_q_heads is not None:
-            mr.model_config.hf_text_config = SimpleNamespace(
-                num_attention_heads_per_layer=per_layer_q_heads
-            )
+        if hf_text_config is not None:
+            mr.model_config.hf_text_config = SimpleNamespace(**hf_text_config)
         if draft_kv_cache_dtype is not None:
             mr.spec_algorithm.is_eagle.return_value = True
             mr.spec_algorithm.is_none.return_value = False
@@ -749,9 +747,32 @@ class TestHybridSWAConfigurator(CustomTestCase):
         """The native NVFP4 output buffer has one query head count, so a model
         whose layers differ (Laguna: 48 full, 64 sliding-window) is rejected."""
         with self.assertRaisesRegex(NotImplementedError, "query head counts"):
-            self._nvfp4_swa_pool_sizes(per_layer_q_heads=[48, 48, 64, 64, 64])
+            self._nvfp4_swa_pool_sizes(
+                hf_text_config={"num_attention_heads_per_layer": [48, 48, 64, 64, 64]}
+            )
         # Uniform per-layer heads are fine.
-        self._nvfp4_swa_pool_sizes(per_layer_q_heads=[48] * 5)
+        self._nvfp4_swa_pool_sizes(
+            hf_text_config={"num_attention_heads_per_layer": [48] * 5}
+        )
+
+    def test_nvfp4_rejects_step3p5_sliding_window_query_heads(self):
+        """Step3p5 reads its sliding-window query heads from
+        attention_other_setting. With the same KV layout on both pools but 64
+        full and 96 sliding-window query heads, the check must still reject."""
+        with self.assertRaisesRegex(NotImplementedError, "query head counts"):
+            self._nvfp4_swa_pool_sizes(
+                hf_text_config={
+                    "num_attention_heads": 64,
+                    "attention_other_setting": {"num_attention_heads": 96},
+                }
+            )
+        # Matching query heads are fine.
+        self._nvfp4_swa_pool_sizes(
+            hf_text_config={
+                "num_attention_heads": 64,
+                "attention_other_setting": {"num_attention_heads": 64},
+            }
+        )
 
     def test_nvfp4_prices_bf16_draft_at_its_own_dtype(self):
         """A BF16 EAGLE draft under an FP4 target allocates 2 bytes per element,

@@ -472,16 +472,22 @@ def check_fp4_hybrid_swa_supported(
             "flashinfer prefill backend, is not supported with the hybrid SWA "
             "pool yet."
         )
-    per_layer_q_heads = getattr(
-        getattr(model_config, "hf_text_config", None),
-        "num_attention_heads_per_layer",
-        None,
-    )
-    if per_layer_q_heads and len(set(per_layer_q_heads)) > 1:
+    hf_text_config = getattr(model_config, "hf_text_config", None)
+    q_heads = set(getattr(hf_text_config, "num_attention_heads_per_layer", None) or ())
+    # Step3p5 gives its sliding-window layers their own query head count.
+    other_setting = getattr(hf_text_config, "attention_other_setting", None)
+    if (
+        isinstance(other_setting, dict)
+        and other_setting.get("num_attention_heads") is not None
+    ):
+        q_heads |= {
+            hf_text_config.num_attention_heads,
+            other_setting["num_attention_heads"],
+        }
+    if len(q_heads) > 1:
         raise NotImplementedError(
             "FP4 KV cache with the hybrid SWA pool does not support layers with "
-            "different query head counts yet (num_attention_heads_per_layer "
-            f"has {sorted(set(per_layer_q_heads))})."
+            f"different query head counts yet ({sorted(q_heads)})."
         )
     swa_layout = (
         model_config.get_swa_num_kv_heads(attn_tp_size),

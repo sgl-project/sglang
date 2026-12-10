@@ -495,9 +495,17 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
             model if hasattr(model, "layers") else resolve_language_model(model)
         )
 
-        # Some causal-LM wrappers (e.g. Llama4ForCausalLM, which
-        # Llama4ForConditionalGeneration holds as language_model) keep the
-        # decoder stack under .model and expose it through get_layers().
+        # VLM wrappers often hold a *ForCausalLM as language_model, whose
+        # decoder stack sits under .model (Gemma3ForConditionalGeneration).
+        seen = set()
+        while (
+            not hasattr(language_model, "layers")
+            and getattr(language_model, "model", None) is not None
+            and id(language_model) not in seen
+        ):
+            seen.add(id(language_model))
+            language_model = language_model.model
+        # Others expose it only through get_layers() (Llama4ForCausalLM).
         decoder_layers = (
             language_model.layers
             if hasattr(language_model, "layers")

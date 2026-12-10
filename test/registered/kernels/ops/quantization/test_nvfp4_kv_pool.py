@@ -59,7 +59,15 @@ def test_hybrid_swa_pool_stores_native_fp4_per_sub_pool():
     write_loc = KVWriteLoc(
         loc, window_locs={SWAKVPool.WINDOW_SUB_POOL: loc}, physical=True
     )
-    for layer_id in (*full_ids, *swa_ids):
+    # Full layers go through SWAKVPool.set_kv_buffer, which drops the layer and
+    # leaves the sub-pool to map its index back through model_layer_ids.
+    # Sliding-window layers go through the router, which keeps the layer.
+    # Both pass no write scales, as the backends do for a global-scale method.
+    for layer_id in full_ids:
+        pool.set_kv_buffer(
+            SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
+        )
+    for layer_id in swa_ids:
         pool.layer_router.layer(layer_id).store(
             SimpleNamespace(layer_id=layer_id), write_loc, k, v, None, None
         )
