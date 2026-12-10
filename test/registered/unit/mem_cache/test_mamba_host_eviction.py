@@ -586,7 +586,7 @@ class TestMambaHostEviction(CustomTestCase):
         core = self._make_core(use_state_cost=True, host_only=True)
         for i in range(32):
             key = [1000 + i, 2000 + i, 3000 + i, 4000 + i]
-            self._insert_host_only_checkpoint(core, key, slot_id=i + 1)
+            self._insert_host_checkpoint(core, key, slot_id=i + 1)
 
         mamba = core.components_by_type[ComponentType.MAMBA]
         self.assertEqual(len(mamba._host_cost.heap), 32)
