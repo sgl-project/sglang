@@ -42,6 +42,7 @@ from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
     MooncakeKVManager,
+    MooncakeKVReceiver,
     PeerBuffers,
 )
 from sglang.srt.disaggregation.mooncake.peer_info import (
@@ -2732,6 +2733,53 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                         legacy_info.dst_device_kv_indices.tolist(),
                         tv1_info.dst_device_kv_indices.tolist(),
                     )
+
+    def test_send_metadata_on_the_negotiated_header(self):
+        """BUG REGRESSION. send_metadata used to pass destination=DEVICE to
+        every builder; Mooncake's v1 encoder has no such parameter, so an
+        ordinary device publish raised TypeError before writing a frame. This
+        drives the public path through the real codec on hv1/tv1."""
+        manager = self._manager()
+        manager.enable_staging = False
+        manager._peer_sessions = {("10.0.0.2", 7000): "10.0.0.2:16000"}
+        receiver = object.__new__(MooncakeKVReceiver)
+        receiver.kv_mgr = manager
+        receiver.bootstrap_room = 17
+        receiver.bootstrap_addr = "10.0.0.2:7000"
+        receiver.required_dst_info_num = 2
+        receiver.init_time = None
+        receiver.abort_notified = False
+        receiver._abort_generation = None
+        receiver.conclude_state = None
+        receiver.chunk_staging_infos = []
+        receiver.prefill_info = SimpleNamespace(header_ver=1, transport_ver=1)
+        receiver.bootstrap_infos = [
+            {"rank_ip": "10.0.0.2", "rank_port": 7000 + i, "is_dummy": False}
+            for i in range(2)
+        ]
+        sent = []
+        receiver._connect_to_bootstrap_server = lambda info: (
+            SimpleNamespace(send_multipart=lambda frames: sent.append(frames)),
+            threading.Lock(),
+        )
+
+        receiver.send_metadata(
+            np.array([3, 4, 5], dtype=np.int32),
+            aux_index=7,
+            state_indices=[[9], [1, 2]],
+            decode_prefix_len=128,
+        )
+
+        self.assertIsNotNone(receiver.init_time)
+        self.assertEqual(len(sent), 2)
+        for frames in sent:
+            info = manager._parse_prefill_inbound(frames)
+            self.assertIsInstance(info, TransferInfo)
+            self.assertEqual(info.room, 17)
+            self.assertEqual(info.dst_kv_indices.tolist(), [3, 4, 5])
+            self.assertEqual(info.dst_aux_index, 7)
+            self.assertEqual(info.dst_state_indices, [[9], [1, 2]])
+            self.assertEqual(info.decode_prefix_len, 128)
 
     def test_hv1_bytes_are_pinned(self):
         """The exact frames hv1/tv1 puts on the wire, which a round trip alone

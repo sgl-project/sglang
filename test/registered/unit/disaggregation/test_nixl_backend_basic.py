@@ -12,7 +12,11 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import requests
 
-from sglang.srt.disaggregation.base.conn import KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KVPoll,
+    KVTransferDestination,
+    StateType,
+)
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
@@ -24,11 +28,16 @@ from sglang.srt.disaggregation.nixl.buffers import (
     NixlBufferKey,
 )
 from sglang.srt.disaggregation.nixl.conn import (
+    _KV_HOST_LAYOUT,
+    _KV_LAYOUT,
     _STATE_LAYOUT,
     GUARD,
     KVArgsRegisterInfo,
     NixlKVManager,
+    NixlKVReceiver,
     TransferInfo,
+    host_kv_geometry,
+    host_receive_supported,
 )
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
@@ -939,6 +948,65 @@ class TestNixlTransferWorker(CustomTestCase):
 
         self.assertEqual(order, ["bind:3", "wait", "gather"])
 
+    def test_a_host_request_is_refused_on_every_path_without_a_host_dlist(self):
+        """Only the prepared equal-TP dlist has a host twin. A HOST request that
+        reached any other send path would write the decode's device pool, which
+        holds live KV, so each path must fail the room instead of sending."""
+        room = 31
+        senders = (
+            "send_kvcache",
+            "send_kvcache_mixed",
+            "send_kvcache_slice",
+            "send_kvcache_dcp",
+            "_send_packed_kvcache",
+        )
+        paths = (
+            ("dcp_relayout", {"requires_dcp_relayout": True}, False),
+            ("mixed_memory_kinds", {"kv_xfer_segments": [object()]}, False),
+            ("kv_packing", {"decode_tp_size": 2}, True),
+            ("tp_slice", {"decode_tp_size": 2}, False),
+        )
+        for name, peer_attrs, packing in paths:
+            with self.subTest(path=name):
+                mgr = self._make_manager(room)
+                mgr.transfer_infos[room][
+                    "agent"
+                ].destination = KVTransferDestination.HOST
+                vars(mgr.decode_kv_args_table["agent"]).update(peer_attrs)
+                mgr.enable_kv_packing = packing
+                mgr._kv_packers = [MagicMock()] if packing else []
+                mgr._reload_invalidated_peers = MagicMock()
+                for sender in senders:
+                    setattr(mgr, sender, MagicMock())
+
+                self._run_worker_once(
+                    mgr, self._make_chunk(room, [1], is_last_chunk=False)
+                )
+
+                self.assertEqual(mgr.request_status[room], KVPoll.Failed)
+                self.assertIn("host KV destinations", mgr.failure_records[room])
+                for sender in senders:
+                    getattr(mgr, sender).assert_not_called()
+
+    def test_a_host_request_is_sent_through_the_host_dlist(self):
+        """The worker must hand the request's own destination to the sender. A
+        call site that fell back to the device pool would write rows the decode
+        never reserved under host receive, corrupting another request's KV."""
+        room = 32
+        mgr = self._make_manager(room)
+        mgr.transfer_infos[room]["agent"].destination = KVTransferDestination.HOST
+        vars(mgr.decode_kv_args_table["agent"]).update(
+            dst_host_kv_ptrs=[0x9000], dst_host_num_slots=8
+        )
+        mgr.send_kvcache = MagicMock(return_value=[MagicMock()])
+
+        self._run_worker_once(mgr, self._make_chunk(room, [1], is_last_chunk=False))
+
+        mgr.send_kvcache.assert_called_once()
+        call = mgr.send_kvcache.call_args
+        self.assertEqual(call.args[0], "agent")
+        self.assertEqual(call.kwargs["destination"], KVTransferDestination.HOST)
+
 
 class TestNixlNodeFailure(CustomTestCase):
     def _make_manager(self):
@@ -1540,6 +1608,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
             dst_kv_mem_kinds=["VRAM"],
             dst_state_item_lens=[[128], [512]],
             dst_state_data_ptrs=[[0x40000], [0x40000]],
+            dst_host_kv_ptrs=None,
         )
 
     def test_registration_roundtrip_and_legacy_marker(self):
@@ -1680,6 +1749,679 @@ class TestNixlPrefillComplete(CustomTestCase):
         self.assertEqual(len(puts), 2)
         self.assertIs(puts[1][1], threading.current_thread())
         self.assertEqual(mgr.send_counts(2), (1, 0))
+
+
+class HostDestinationFakeAgent:
+    """Records registered memory and prepared dlists, so a test can check the
+    geometry the host twin is built with and the rows it writes."""
+
+    def __init__(self, name="decode-agent"):
+        self.name = name
+        self.registered = []
+        # (peer_name, np.ndarray, mem_kind) per prepared dlist.
+        self.calls = []
+        self.prepared = {}
+        self.xfers = []
+        self._next = 0
+
+    def get_agent_metadata(self):
+        return b"decode-meta"
+
+    def register_memory(self, addrs, mem_type):
+        self.registered.append((mem_type, list(addrs)))
+        return [f"desc-{mem_type}"]
+
+    def add_remote_agent(self, metadata):
+        return metadata.decode("ascii")
+
+    def check_remote_metadata(self, name):
+        return True
+
+    def prep_xfer_dlist(self, name, descs, mem_kind):
+        self._next += 1
+        handle = f"dlist-{self._next}"
+        descs = np.asarray(descs)
+        self.calls.append((name, descs, mem_kind))
+        self.prepared[handle] = (name, descs.tolist(), mem_kind)
+        return handle
+
+    def make_prepped_xfer(self, op, src, src_indices, dst, dst_indices, notif=b""):
+        self.xfers.append((src, dst, list(src_indices), list(dst_indices)))
+        return ("xfer", src, dst)
+
+    def transfer(self, handle):
+        return "PROC"
+
+
+# The prefill writes 16 bytes per slot; the decode's host pool strides 32 and
+# holds 8 slots, so a dlist built from device geometry is visibly wrong.
+_SRC_PTRS = [0x1000, 0x2000]
+_DST_PTRS = [0x3000, 0x4000]
+_HOST_PTRS = [0x9000, 0xA000]
+_HOST_ITEM_LENS = [32, 32]
+_HOST_NUM_SLOTS = 8
+
+
+class TestNixlHostDestination(CustomTestCase):
+    """Host KV destinations: the decode advertises a second, host-resident
+    destination pool and binds a request to it per transfer."""
+
+    def _make_prefill_manager(self, host_peer=True, decode_only_spec_dec=False):
+        mgr = object.__new__(NixlKVManager)
+        self.agent = HostDestinationFakeAgent()
+        dst_kv_ptrs = list(_DST_PTRS)
+        dst_kv_item_lens = [16, 16]
+        host_ptrs, host_item_lens = list(_HOST_PTRS), list(_HOST_ITEM_LENS)
+        if decode_only_spec_dec:
+            # A decode that also runs speculative decoding registers more KV
+            # regions than the prefill writes.
+            dst_kv_ptrs = dst_kv_ptrs + [0x5000]
+            dst_kv_item_lens = dst_kv_item_lens + [16]
+            host_ptrs = host_ptrs + [0xB000]
+            host_item_lens = host_item_lens + [32]
+        attach_nixl_transport(
+            mgr,
+            self.agent,
+            kv=list(_SRC_PTRS),
+            peers=("agent",),
+            peer_kv=dst_kv_ptrs,
+            peer_host_kv=host_ptrs if host_peer else (),
+        )
+        mgr.customized_info_enabled = False
+        mgr.exchange_aux_item_lens = False
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = False
+        mgr.attn_tp_size = 1
+        mgr.pp_size = 1
+        mgr.src_mem_kind = "VRAM"
+        mgr._num_slots_src = 4
+        mgr._prepared_state_plans = {}
+        mgr._prepared_state_components = frozenset()
+        mgr._state_layout_rejections = {}
+        mgr._host_layout_rejections = {}
+        mgr.kv_args = SimpleNamespace(
+            gpu_id=0,
+            engine_rank=0,
+            num_draft_entries=0,
+            kv_layer_ids=[],
+            kv_data_ptrs=list(_SRC_PTRS),
+            kv_data_lens=[64, 64],
+            kv_item_lens=[16, 16],
+            kv_data_mem_kinds=["VRAM", "VRAM"],
+            aux_data_ptrs=[],
+            aux_item_lens=[],
+            mla_compression_ratios=None,
+        )
+        info = KVArgsRegisterInfo(
+            room="None",
+            endpoint="127.0.0.1",
+            dst_port=5555,
+            agent_name="agent",
+            agent_metadata=b"agent",
+            dst_kv_ptrs=dst_kv_ptrs,
+            dst_kv_mem_kinds=["VRAM"] * len(dst_kv_ptrs),
+            dst_aux_ptrs=[0],
+            dst_aux_item_lens=None,
+            dst_state_data_ptrs=[],
+            gpu_id=0,
+            decode_tp_size=1,
+            decode_tp_rank=0,
+            dst_kv_item_len=16,
+            dst_kv_item_lens=dst_kv_item_lens,
+            dst_num_slots=4,
+            dst_host_kv_ptrs=host_ptrs if host_peer else None,
+            dst_host_kv_item_lens=host_item_lens if host_peer else None,
+            dst_host_num_slots=_HOST_NUM_SLOTS if host_peer else 0,
+            dst_num_draft_entries=1 if decode_only_spec_dec else 0,
+        )
+        mgr.decode_kv_args_table = {"agent": info}
+        return mgr, info
+
+    def _make_decode_manager(self, state_ptrs=(), host_state=None):
+        mgr = object.__new__(NixlKVManager)
+        agent = HostDestinationFakeAgent()
+        mgr.transport = NixlTransport(agent=agent)
+        mgr.customized_info_enabled = False
+        mgr.exchange_aux_item_lens = False
+        mgr.disaggregation_mode = DisaggregationMode.DECODE
+        mgr.local_ip = "127.0.0.1"
+        mgr.rank_port = 6000
+        mgr.attn_tp_size = 1
+        mgr.dcp_size = 1
+        mgr.dcp_rank = 0
+        mgr.enable_staging = False
+        mgr.enable_deferred_decode_kv_release = True
+        mgr.is_mla_backend = False
+        mgr.is_hybrid_mla_backend = False
+        mgr.kv_args = SimpleNamespace(
+            # Non-zero so a host region registered under the GPU id, instead of
+            # NIXL's device 0 for host memory, is distinguishable.
+            gpu_id=3,
+            engine_rank=0,
+            page_size=1,
+            draft_rows_dcp_collapsed=False,
+            num_draft_entries=0,
+            kv_layer_ids=[0, 1],
+            kv_data_ptrs=list(_DST_PTRS),
+            kv_data_lens=[64, 64],
+            kv_item_lens=[16, 16],
+            kv_data_mem_kinds=["VRAM", "VRAM"],
+            host_kv_data_ptrs=list(_HOST_PTRS),
+            host_kv_data_lens=[
+                item_len * _HOST_NUM_SLOTS for item_len in _HOST_ITEM_LENS
+            ],
+            host_kv_item_lens=list(_HOST_ITEM_LENS),
+            host_state_data_ptrs=host_state,
+            aux_data_ptrs=[0x7000],
+            aux_data_lens=[64],
+            aux_item_lens=[16],
+            state_types=[],
+            state_wire_keys=[],
+            state_data_ptrs=list(state_ptrs),
+            state_data_lens=[[64]] * len(state_ptrs),
+            state_item_lens=[[16]] * len(state_ptrs),
+            state_layer_ids=[[0]] * len(state_ptrs),
+            state_dim_per_tensor=[[0]] * len(state_ptrs),
+        )
+        mgr.host_kv_geometry = host_kv_geometry(mgr.kv_args)
+        mgr.supports_host_destination = host_receive_supported(mgr.kv_args)
+        mgr._local_keys = BufferKeys.for_buffers(
+            mgr.kv_args.kv_data_ptrs,
+            mgr.kv_args.aux_data_ptrs,
+            mgr.kv_args.state_data_ptrs,
+            mgr.kv_args.host_kv_data_ptrs,
+        )
+        return mgr, agent
+
+    def test_target_only_host_pool_with_draft_entries_uses_device(self):
+        from sglang.srt.disaggregation.decode import _host_pool_covers_transfer
+        from sglang.srt.disaggregation.utils import TransferBackend
+
+        args = SimpleNamespace(
+            kv_data_ptrs=[1, 2, 3, 4],
+            kv_data_lens=[128] * 4,
+            kv_item_lens=[8] * 4,
+            num_draft_entries=2,
+            state_types=[],
+        )
+        target = ([1, 2], [128, 128], [8, 8])
+        self.assertFalse(_host_pool_covers_transfer(args, target, TransferBackend.NIXL))
+        with self.assertRaisesRegex(ValueError, "must match"):
+            _host_pool_covers_transfer(
+                args, ([3, 4], *target[1:]), TransferBackend.NIXL
+            )
+
+    def test_dense_mha_pp_maps_both_k_and_v_without_layer_ids(self):
+        mgr, info = self._make_prefill_manager()
+        mgr.pp_size = 2
+        mgr.kv_args.kv_item_lens = [16] * 36
+        mgr.kv_args.state_data_ptrs = []
+        info.dst_kv_item_lens = [16] * 72
+        info.dst_num_draft_entries = 0
+
+        for start in (0, 18):
+            with self.subTest(start=start):
+                mgr.kv_args.prefill_start_layer = start
+                mgr.kv_args.prefill_end_layer = start + 18
+                actual = mgr._build_transfer_dst_indices(
+                    peer_info=info, n_src=36, n_dst=72
+                )
+                self.assertEqual(
+                    actual,
+                    list(range(start, start + 18))
+                    + list(range(36 + start, 54 + start)),
+                )
+
+        # An extra or unknown draft tail makes splitting the decode list in
+        # half ambiguous. Keep the ordinary layer-metadata check in that case.
+        for draft_entries in (None, 2):
+            with self.subTest(draft_entries=draft_entries):
+                info.dst_num_draft_entries = draft_entries
+                with self.assertRaisesRegex(RuntimeError, "requires layer ids"):
+                    mgr._build_transfer_dst_indices(peer_info=info, n_src=36, n_dst=72)
+
+    def test_host_dlist_uses_the_peer_host_stride_and_slot_count(self):
+        """The host twin must be prepared from the host pool's own stride and
+        slot count, with the prefill's per-slot transfer length. Reusing the
+        device geometry would write at the wrong offsets inside the host pool."""
+        mgr, info = self._make_prefill_manager()
+        mgr._prepare_payload_xfer(info)
+
+        host_calls = [call for call in self.agent.calls if call[2] == "DRAM"]
+        self.assertEqual(len(host_calls), 1)
+        name, descs, mem_kind = host_calls[0]
+        self.assertEqual(name, "agent")
+        self.assertEqual(mem_kind, "DRAM")
+        # (addr, transfer len, device id, stride, slot count) per KV region.
+        self.assertEqual(
+            descs.tolist(),
+            [
+                [_HOST_PTRS[0], 16, 0, _HOST_ITEM_LENS[0], _HOST_NUM_SLOTS],
+                [_HOST_PTRS[1], 16, 0, _HOST_ITEM_LENS[1], _HOST_NUM_SLOTS],
+            ],
+        )
+        # The device twin stays addressable as the peer's plain KV dlist.
+        device_calls = [
+            call
+            for call in self.agent.calls
+            if call[0] == "agent" and call[2] == "VRAM"
+        ]
+        self.assertEqual(len(device_calls), 1)
+        self.assertEqual(device_calls[0][1].tolist()[0], [_DST_PTRS[0], 16, 0, 16, 4])
+
+    def test_no_host_dlist_without_a_host_peer(self):
+        """A decode that never advertised a host pool must not get a host twin,
+        so the gate cannot degrade into always preparing one."""
+        mgr, info = self._make_prefill_manager(host_peer=False)
+        mgr._prepare_payload_xfer(info)
+        remote = mgr._peers["agent"].remote
+        self.assertFalse(
+            mgr.transport.is_prepared(remote=remote, layout=_KV_HOST_LAYOUT)
+        )
+        self.assertTrue(mgr.transport.is_prepared(remote=remote, layout=_KV_LAYOUT))
+
+    def test_host_peer_with_decode_only_spec_dec_is_rejected_without_failing_prefill(
+        self,
+    ):
+        """A decode-only speculative-decoding peer has draft regions this rank
+        does not write. Refuse its host twin, but keep the peer's device
+        destination working: raising out of registration would kill the
+        bootstrap thread for every request to this rank."""
+        mgr, info = self._make_prefill_manager(decode_only_spec_dec=True)
+        mgr._prepare_payload_xfer(info)
+
+        remote = mgr._peers["agent"].remote
+        self.assertFalse(
+            mgr.transport.is_prepared(remote=remote, layout=_KV_HOST_LAYOUT)
+        )
+        self.assertTrue(mgr.transport.is_prepared(remote=remote, layout=_KV_LAYOUT))
+        with self.assertRaisesRegex(RuntimeError, "decode-only speculative"):
+            mgr._resolve_kv_destination(
+                peer_name="agent", destination=KVTransferDestination.HOST
+            )
+        # The device destination this peer needs is still addressable.
+        device = mgr._resolve_kv_destination(
+            peer_name="agent", destination=KVTransferDestination.DEVICE
+        )
+        self.assertEqual(device.layout, _KV_LAYOUT)
+
+    def _pp_prefill_manager(self, *, is_mla):
+        """A prefill stage that owns model layer 1 only, peered with a pp=1
+        decode that owns layers 0 and 1."""
+        mgr = object.__new__(NixlKVManager)
+        self.agent = HostDestinationFakeAgent()
+        attach_nixl_transport(
+            mgr,
+            self.agent,
+            kv=[_SRC_PTRS[1]],
+            peers=("agent",),
+            peer_kv=list(_DST_PTRS),
+            peer_host_kv=list(_HOST_PTRS),
+        )
+        mgr._host_layout_rejections = {}
+        mgr.customized_info_enabled = False
+        mgr.exchange_aux_item_lens = False
+        mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        mgr.is_mla_backend = is_mla
+        mgr.is_hybrid_mla_backend = False
+        mgr.attn_tp_size = 1
+        mgr.pp_size = 2
+        mgr.src_mem_kind = "VRAM"
+        mgr._num_slots_src = 4
+        mgr._prepared_state_plans = {}
+        mgr._prepared_state_components = frozenset()
+        mgr._state_layout_rejections = {}
+        mgr.kv_args = SimpleNamespace(
+            gpu_id=0,
+            engine_rank=0,
+            num_draft_entries=0,
+            # MLA maps by PP layer span; MHA maps by layer ids.
+            kv_layer_ids=[] if is_mla else [1],
+            prefill_start_layer=1,
+            kv_data_ptrs=[_SRC_PTRS[1]],
+            kv_data_lens=[64],
+            kv_item_lens=[16],
+            kv_data_mem_kinds=["VRAM"],
+            aux_data_ptrs=[],
+            aux_item_lens=[],
+            mla_compression_ratios=None,
+        )
+        info = KVArgsRegisterInfo(
+            room="None",
+            endpoint="127.0.0.1",
+            dst_port=5555,
+            agent_name="agent",
+            agent_metadata=b"agent",
+            dst_kv_ptrs=list(_DST_PTRS),
+            dst_kv_mem_kinds=["VRAM", "VRAM"],
+            dst_aux_ptrs=[0],
+            dst_aux_item_lens=None,
+            dst_state_data_ptrs=[],
+            gpu_id=0,
+            decode_tp_size=1,
+            decode_tp_rank=0,
+            dst_kv_item_len=16,
+            dst_kv_item_lens=[16, 16],
+            dst_kv_layer_ids=[] if is_mla else [0, 1],
+            dst_num_slots=4,
+            dst_host_kv_ptrs=list(_HOST_PTRS),
+            dst_host_kv_item_lens=list(_HOST_ITEM_LENS),
+            dst_host_num_slots=_HOST_NUM_SLOTS,
+            # The host frames always state the draft count, so PP is not read
+            # as an old message with no draft information.
+            dst_num_draft_entries=0,
+        )
+        mgr.decode_kv_args_table = {"agent": info}
+        return mgr, info
+
+    def _assert_pp_host_twin_uses_layer_one(self, is_mla):
+        mgr, info = self._pp_prefill_manager(is_mla=is_mla)
+        mgr._prepare_payload_xfer(info)
+
+        host_calls = [call for call in self.agent.calls if call[2] == "DRAM"]
+        self.assertEqual(len(host_calls), 1)
+        # Layer 1 maps to the decode's second region, not the first.
+        self.assertEqual(
+            host_calls[0][1].tolist(),
+            [[_HOST_PTRS[1], 16, 0, _HOST_ITEM_LENS[1], _HOST_NUM_SLOTS]],
+        )
+
+    def test_a_pp_prefill_stage_prepares_the_host_twin_from_its_layer_mapping(self):
+        """A prefill PP stage registers fewer regions than a pp=1 decode. Its
+        device dlist maps its layers into the decode's pool; the host twin must
+        use those same destination indices, not the first n_src host regions."""
+        self._assert_pp_host_twin_uses_layer_one(is_mla=False)
+
+    def test_a_pp_mla_prefill_stage_prepares_the_host_twin_from_its_layer_span(self):
+        """MLA maps a PP stage by layer span rather than layer ids; the host
+        twin must follow that span into the decode's pool."""
+        self._assert_pp_host_twin_uses_layer_one(is_mla=True)
+
+    def test_registration_message_round_trips_the_host_geometry(self):
+        """The host frames ride at the end of the registration message, so a
+        frame inserted mid-message would silently shift them."""
+        mgr, _ = self._make_decode_manager()
+        msg = mgr.build_receiver_registration_message()[1:]
+        info = KVArgsRegisterInfo.from_zmq(msg)
+        self.assertEqual(info.dst_host_kv_ptrs, list(_HOST_PTRS))
+        self.assertEqual(info.dst_host_kv_item_lens, list(_HOST_ITEM_LENS))
+        self.assertEqual(info.dst_host_num_slots, _HOST_NUM_SLOTS)
+        self.assertEqual(info.dst_num_draft_entries, 0)
+        # The device geometry must survive unchanged next to it.
+        self.assertEqual(info.dst_kv_ptrs, list(_DST_PTRS))
+        self.assertEqual(info.dst_kv_item_lens, [16, 16])
+
+    def test_registration_message_without_host_frames_reads_as_device_only(self):
+        """A peer running a build that predates host destinations sends no host
+        frames; this rank must read that as 'no host pool', not as zeros."""
+        mgr, _ = self._make_decode_manager()
+        mgr.enable_unified_memory = True
+        msg = mgr.build_receiver_registration_message()[1:]
+        # Cut after the draft-rows frame and after the unified-memory frame:
+        # both are messages a host-unaware peer can send.
+        for cut in (26, 27):
+            with self.subTest(cut=cut):
+                info = KVArgsRegisterInfo.from_zmq(msg[:cut])
+                self.assertIsNone(info.dst_host_kv_ptrs)
+                self.assertEqual(info.dst_host_num_slots, 0)
+
+    def test_inconsistent_host_geometry_is_rejected_on_both_sides(self):
+        """A host pool that does not line up with the device regions would turn
+        into RDMA writes at the wrong addresses, so the decode refuses to build
+        it and the prefill refuses to read it, rather than prepare a dlist."""
+        mgr, _ = self._make_decode_manager()
+        msg = mgr.build_receiver_registration_message()[1:]
+        with self.subTest(side="prefill reads a registration"):
+            truncated = list(msg)
+            truncated[27] = truncated[27][:8]
+            with self.assertRaises(ValueError):
+                KVArgsRegisterInfo.from_zmq(truncated)
+        with self.subTest(side="decode builds its geometry"):
+            for field in (
+                "host_kv_data_ptrs",
+                "host_kv_data_lens",
+                "host_kv_item_lens",
+            ):
+                setattr(mgr.kv_args, field, getattr(mgr.kv_args, field)[:1])
+            with self.assertRaises(ValueError):
+                host_kv_geometry(mgr.kv_args)
+
+    def test_a_state_carrying_pool_does_not_advertise_host_destinations(self):
+        """A state component has no host twin yet, so a pool carrying one keeps
+        device receive instead of splitting a request across two pools."""
+        for kwargs in ({"state_ptrs": [[0xC000]]}, {"host_state": [[0xC000]]}):
+            with self.subTest(**kwargs):
+                mgr, _ = self._make_decode_manager(**kwargs)
+                self.assertFalse(mgr.supports_host_destination)
+                msg = mgr.build_receiver_registration_message()[1:]
+                self.assertIsNone(KVArgsRegisterInfo.from_zmq(msg).dst_host_kv_ptrs)
+
+    def test_host_buffers_are_registered_as_dram(self):
+        """Both pools must reach the NIXL agent: an unregistered host pool makes
+        the peer's write fail at transfer time instead of at startup."""
+        mgr, agent = self._make_decode_manager()
+        mgr.register_buffer_to_engine()
+        # DRAM is registered twice (host KV pool, then aux); keying by kind
+        # would keep only the last call.
+        host_addrs = [
+            (ptr, length, dev)
+            for kind, addrs in agent.registered
+            if kind == "DRAM"
+            for ptr, length, dev, _ in addrs
+            if ptr in _HOST_PTRS
+        ]
+        # Host memory is not device-attached; NIXL addresses it as device 0.
+        self.assertEqual(
+            host_addrs,
+            [
+                (_HOST_PTRS[0], _HOST_ITEM_LENS[0] * _HOST_NUM_SLOTS, 0),
+                (_HOST_PTRS[1], _HOST_ITEM_LENS[1] * _HOST_NUM_SLOTS, 0),
+            ],
+        )
+
+    def test_transfer_info_round_trips_the_destination(self):
+        """The destination rides in a trailing frame; a decode that predates it
+        must read as DEVICE rather than as an unset enum."""
+        mgr, _ = self._make_decode_manager()
+        for destination in KVTransferDestination:
+            msg = mgr.build_receiver_metadata_message(
+                bootstrap_room=7,
+                required_dst_info_num=1,
+                kv_indices=np.array([1, 2], dtype=np.int32),
+                aux_index=0,
+                state_indices=None,
+                decode_prefix_len=None,
+                is_dummy=False,
+                destination=destination,
+            )[1:]
+            self.assertEqual(TransferInfo.from_zmq(msg).destination, destination)
+            legacy = TransferInfo.from_zmq(msg[:10])
+            self.assertEqual(legacy.destination, KVTransferDestination.DEVICE)
+
+    def test_resolve_kv_destination_picks_the_requested_pool(self):
+        """A HOST request must resolve to the host keys and the host dlist;
+        resolving to the device pool would overwrite live decode KV."""
+        mgr, info = self._make_prefill_manager()
+        mgr._prepare_payload_xfer(info)
+        peer_keys = mgr._peers["agent"].keys
+
+        device = mgr._resolve_kv_destination(
+            peer_name="agent", destination=KVTransferDestination.DEVICE
+        )
+        # A device request takes exactly the path it took before host receive.
+        self.assertEqual(device.keys, peer_keys.kv)
+        self.assertEqual(device.layout, _KV_LAYOUT)
+        self.assertEqual(device.num_slots, 4)
+
+        host = mgr._resolve_kv_destination(
+            peer_name="agent", destination=KVTransferDestination.HOST
+        )
+        self.assertEqual(host.keys, peer_keys.host_kv)
+        self.assertEqual(host.layout, _KV_HOST_LAYOUT)
+        self.assertEqual(host.num_slots, _HOST_NUM_SLOTS)
+
+    def test_resolve_rejects_a_host_request_from_a_device_only_peer(self):
+        """The two sides must not disagree silently: a HOST request with no
+        prepared host dlist has to fail the transfer, not write the device pool."""
+        mgr, info = self._make_prefill_manager(host_peer=False)
+        mgr._prepare_payload_xfer(info)
+        with self.assertRaises(RuntimeError):
+            mgr._resolve_kv_destination(
+                peer_name="agent", destination=KVTransferDestination.HOST
+            )
+
+    def test_the_host_pool_is_addressed_with_its_own_slot_count(self):
+        """A destination row is flat index layer * num_slots + page, so writing
+        the host pool with the device's slot count lands every layer after the
+        first on the wrong rows: silent KV corruption, not an error."""
+        mgr, info = self._make_prefill_manager()
+        mgr._prepare_payload_xfer(info)
+        prefill_pages = np.array([1, 3], dtype=np.int32)
+        decode_pages = np.array([2, 5], dtype=np.int32)
+
+        for destination, mem_kind, slots in (
+            (KVTransferDestination.DEVICE, "VRAM", 4),
+            (KVTransferDestination.HOST, "DRAM", _HOST_NUM_SLOTS),
+        ):
+            with self.subTest(destination=destination):
+                self.agent.xfers.clear()
+                (handle,) = mgr.send_kvcache(
+                    "agent",
+                    prefill_pages,
+                    decode_pages,
+                    destination=destination,
+                )
+                self.assertIsNotNone(handle.xfer)
+                src_dlist, dst_dlist, _, dst_rows = self.agent.xfers[-1]
+                self.assertEqual(self.agent.prepared[src_dlist][2], "VRAM")
+                self.assertEqual(self.agent.prepared[dst_dlist][2], mem_kind)
+                self.assertEqual(dst_rows, [2, 5, slots + 2, slots + 5])
+
+    def _make_receiver(self, mgr, peer_attn_tp=1, ranks=None):
+        receiver = object.__new__(NixlKVReceiver)
+        receiver.kv_mgr = mgr
+        receiver.prefill_info = SimpleNamespace(
+            attn_tp_size=peer_attn_tp,
+            pp_size=1,
+        )
+        receiver.bootstrap_infos = (
+            [
+                {
+                    "rank_ip": "127.0.0.1",
+                    "rank_port": 6000,
+                    "decode_host_destination": True,
+                    "num_draft_entries": 0,
+                }
+            ]
+            if ranks is None
+            else ranks
+        )
+        return receiver
+
+    def test_receiver_gate_rejects_every_path_without_a_host_twin(self):
+        """Only the equal-TP/MLA prepared path gets a host dlist. A gate that
+        degraded to always-true would send host addresses the peer cannot use."""
+        mgr, _ = self._make_decode_manager()
+        self.assertTrue(self._make_receiver(mgr).supports_host_destination)
+
+        # Before init() resolves the peer, the geometry is still unknown.
+        unresolved = self._make_receiver(mgr)
+        unresolved.prefill_info = None
+        self.assertFalse(unresolved.supports_host_destination)
+
+        # A pool whose peer runs a different attention TP is sliced or staged.
+        self.assertFalse(
+            self._make_receiver(mgr, peer_attn_tp=2).supports_host_destination
+        )
+        # MLA reaches the same prepared path, but host receive is unvalidated
+        # there, so an unequal TP must stay on device destinations.
+        mgr.is_mla_backend = True
+        self.assertFalse(
+            self._make_receiver(mgr, peer_attn_tp=2).supports_host_destination
+        )
+
+        # A decode running DCP can make the peer relayout the destination.
+        mgr.is_mla_backend = False
+        mgr.dcp_size = 2
+        self.assertFalse(self._make_receiver(mgr).supports_host_destination)
+
+    def test_receiver_gate_requires_every_prefill_rank_to_report_host(self):
+        """The destination is published to every rank, so one rank that cannot
+        host (or an older rank whose report omits the flag) keeps the whole
+        request on device instead of splitting it across two pools."""
+        mgr, _ = self._make_decode_manager()
+        capable = {
+            "rank_ip": "127.0.0.1",
+            "rank_port": 6000,
+            "decode_host_destination": True,
+            "num_draft_entries": 0,
+        }
+        older = {"rank_ip": "127.0.0.1", "rank_port": 6001}
+        explicit_false = {
+            **capable,
+            "rank_port": 6002,
+            "decode_host_destination": False,
+        }
+
+        self.assertTrue(
+            self._make_receiver(
+                mgr, ranks=[capable, {**capable, "rank_port": 6001}]
+            ).supports_host_destination
+        )
+        for ranks in ([capable, older], [capable, explicit_false]):
+            with self.subTest(ranks=ranks):
+                self.assertFalse(
+                    self._make_receiver(mgr, ranks=ranks).supports_host_destination
+                )
+
+    def test_registration_advertises_only_the_negotiated_pool(self):
+        mgr, _ = self._make_decode_manager()
+        receiver = self._make_receiver(mgr)
+        advertised = KVArgsRegisterInfo.from_zmq(receiver._registration_frames()[1:])
+        self.assertEqual(advertised.dst_host_kv_ptrs, list(_HOST_PTRS))
+
+        receiver.bootstrap_infos = [{"rank_ip": "127.0.0.1", "rank_port": 6000}]
+        legacy = KVArgsRegisterInfo.from_zmq(receiver._registration_frames()[1:])
+        self.assertIsNone(legacy.dst_host_kv_ptrs)
+        self.assertEqual(legacy.dst_kv_ptrs, advertised.dst_kv_ptrs)
+
+    def test_receiver_gate_requires_local_drain_and_matching_draft(self):
+        """A decode without the drain ack could free host rows before a remote
+        write stops; a decode with draft entries a rank does not send is
+        decode-only speculative decoding, which host receive refuses."""
+        mgr, _ = self._make_decode_manager()
+        mgr.enable_deferred_decode_kv_release = False
+        self.assertFalse(self._make_receiver(mgr).supports_host_destination)
+        mgr.enable_deferred_decode_kv_release = True
+
+        mgr.kv_args.num_draft_entries = 1
+        self.assertFalse(self._make_receiver(mgr).supports_host_destination)
+        ranked = [
+            {
+                "rank_ip": "127.0.0.1",
+                "rank_port": 6000,
+                "decode_host_destination": True,
+                "num_draft_entries": 1,
+            }
+        ]
+        self.assertTrue(
+            self._make_receiver(mgr, ranks=ranked).supports_host_destination
+        )
+
+    def test_a_pp_prefill_stage_is_not_mistaken_for_decode_only_spec(self):
+        """A prefill stage registers fewer layers than the decode's pool, but
+        that PP slicing is mapped by layer ids, not draft KV, so host receive
+        stays available (a stateful peer's draft count is already 0 here)."""
+        mgr, _ = self._make_decode_manager()
+        receiver = self._make_receiver(mgr)
+        receiver.prefill_info.pp_size = 2
+        self.assertTrue(receiver.supports_host_destination)
+
+    def test_receiver_gate_follows_the_manager_capability(self):
+        """A decode with no host pool must never offer host destinations."""
+        mgr, _ = self._make_decode_manager(state_ptrs=[[0xC000]])
+        self.assertFalse(self._make_receiver(mgr).supports_host_destination)
 
 
 if __name__ == "__main__":

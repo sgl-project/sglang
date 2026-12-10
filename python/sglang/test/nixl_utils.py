@@ -4,7 +4,8 @@ from sglang.srt.disaggregation.nixl.transport import NixlTransport, Registration
 
 
 def _device(key: NixlBufferKey, gpu_id: int) -> int:
-    return -1 if key.kind == BufferKind.AUX else gpu_id
+    # Aux buffers and a host KV pool are page-locked host memory.
+    return -1 if key.kind in (BufferKind.AUX, BufferKind.HOST_KV) else gpu_id
 
 
 def attach_nixl_transport(
@@ -15,17 +16,19 @@ def attach_nixl_transport(
     kv=(),
     aux=(),
     state=(),
+    host_kv=(),
     peers=(),
     peer_kv=(),
     peer_aux=(),
     peer_state=(),
+    peer_host_kv=(),
     peer_gpu_id=0,
 ):
     """Give `manager` a real NixlTransport over `agent`: this side's buffers
     registered, and every agent name in `peers` importing the peer's buffers.
     Aux buffers are host memory; the others sit on the given GPU."""
     transport = NixlTransport(agent=agent)
-    local = (list(kv), list(aux), [list(s) for s in state])
+    local = (list(kv), list(aux), [list(s) for s in state], list(host_kv))
     local_keys = BufferKeys.for_buffers(*local)
     transport.register_all(
         [
@@ -33,7 +36,12 @@ def attach_nixl_transport(
             for key, ptr in local_keys.pair(*local)
         ]
     )
-    peer = (list(peer_kv), list(peer_aux), [list(s) for s in peer_state])
+    peer = (
+        list(peer_kv),
+        list(peer_aux),
+        [list(s) for s in peer_state],
+        list(peer_host_kv),
+    )
     peer_keys = BufferKeys.for_buffers(*peer)
     peer_bases = dict(peer_keys.pair(*peer))
     manager.transport = transport

@@ -212,6 +212,25 @@ class _HostStagedAdmissionStats:
     retracted_tokens: Optional[Tuple[int, Dict[str, int]]] = None
 
 
+def _host_pool_covers_transfer(
+    kv_args, device_buffers, backend: TransferBackend
+) -> bool:
+    transfer = (kv_args.kv_data_ptrs, kv_args.kv_data_lens, kv_args.kv_item_lens)
+    if device_buffers == transfer:
+        return True
+    draft_entries = kv_args.num_draft_entries
+    if (
+        backend == TransferBackend.NIXL
+        and 0 < draft_entries < len(kv_args.kv_data_ptrs)
+        and not kv_args.state_types
+        and device_buffers == tuple(items[:-draft_entries] for items in transfer)
+    ):
+        # This host pool backs the target only. The draft still needs the
+        # device registration, so keep the entire receive on the device.
+        return False
+    raise ValueError("Host receive buffers must match the KV transfer layout")
+
+
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
@@ -984,6 +1003,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             corrector_context=self.corrector_context,
             empty_corrector_context=self.corrector_on_wire,
         )
+        host_covers_transfer = True
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool
             group = self.tree_cache.host_pool_group
@@ -1074,19 +1094,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             device_buffers, host_buffers = group.get_contiguous_buf_infos(
                 pool_names(PoolName.KV)
             )
-            if device_buffers != (
-                kv_args.kv_data_ptrs,
-                kv_args.kv_data_lens,
-                kv_args.kv_item_lens,
-            ):
-                raise ValueError(
-                    "Host receive buffers must match the KV transfer layout"
-                )
-            (
-                kv_args.host_kv_data_ptrs,
-                kv_args.host_kv_data_lens,
-                kv_args.host_kv_item_lens,
-            ) = host_buffers
+            host_covers_transfer = _host_pool_covers_transfer(
+                kv_args, device_buffers, self.transfer_backend
+            )
+            if host_covers_transfer:
+                (
+                    kv_args.host_kv_data_ptrs,
+                    kv_args.host_kv_data_lens,
+                    kv_args.host_kv_item_lens,
+                ) = host_buffers
             # (host pool name, host pool, retraction reserve tokens, window length),
             # one per window state entry, in state entry order.
             window_lengths = storage.retained_window_lengths()
@@ -1140,6 +1156,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if (
             get_disagg().disaggregation_decode_host_receive_threshold < 1
+            and host_covers_transfer
             and not kv_manager.supports_host_destination
         ):
             raise ValueError(
