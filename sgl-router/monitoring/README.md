@@ -160,3 +160,61 @@ polls (`/healthz` and `/readyz`, their aliases `/health`, `/liveness`, and
 bury real traffic; a *failing* probe keeps the INFO line. For a stream the line
 is written when the response head is ready, so `status=200` there does not mean
 the stream finished — `sgl_router_stream_outcome_total` carries that.
+
+## Distributed tracing
+
+The router exports OpenTelemetry spans to a collector over OTLP gRPC. Export is
+off by default; nothing is created, sent or logged until it is enabled.
+
+```bash
+./target/release/sgl-router \
+  --model-id qwen3 \
+  --worker-urls http://worker-0:30000 \
+  --enable-trace \
+  --otlp-traces-endpoint http://otel-collector:4317
+```
+
+| Flag | Meaning |
+|---|---|
+| `--enable-trace` | Export spans. |
+| `--otlp-traces-endpoint` | OTLP gRPC endpoint (an `http://` URL; TLS is not supported). Unset, the exporter reads `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`, then defaults to `http://localhost:4317`. |
+| `--trace-sampler-ratio` | Fraction of requests whose spans are exported, `0.0` to `1.0`. A request that arrives with a sampled `traceparent` is always exported. Unset, the sampler comes from `OTEL_TRACES_SAMPLER` and `OTEL_TRACES_SAMPLER_ARG`. |
+
+`OTEL_SERVICE_NAME` names the service (default `sgl-router`) and
+`OTEL_RESOURCE_ATTRIBUTES` adds resource attributes.
+
+### Context propagation
+
+The router reads the W3C `traceparent` and `tracestate` request headers, so a
+request traced by the caller continues that trace. Every request the router
+sends to a worker carries a `traceparent` for the span it was sent under,
+and a `tracestate` when that span has one, replacing the caller's headers, so
+spans exported by the worker join the router's trace.
+
+### Spans
+
+| Span | Covers |
+|---|---|
+| `router.http` | One HTTP exchange, from the request until the response body has ended. |
+| `router.grpc` | One served `SglangService.Generate` call. |
+| `router.dispatch` | One attempt to send a request to a worker, up to its response. |
+| `router.prefill` | The prefill leg of a PD request. |
+
+A request that is retried has one `router.dispatch` span per attempt. The
+prefill span and the span of the worker that answers are both children of
+`router.dispatch`.
+
+Attributes on `router.http` and `router.grpc` follow OpenTelemetry semantic
+conventions (`http.request.method`, `url.path`, `http.route`,
+`http.response.status_code`; `rpc.system`, `rpc.service`, `rpc.method`,
+`rpc.grpc.status_code`, the gRPC status code). `router.dispatch` carries `gen_ai.request.model`,
+`sgl_router.worker.url` and, in PD mode, `sgl_router.prefill.worker.url`.
+A response with HTTP status 5xx, or a gRPC status other than `OK`, marks the
+span as an error.
+
+Successful requests to `/healthz`, `/readyz` and their aliases, `/metrics` and
+`/health_generate` are not traced, because they are polled continuously.
+
+The access log and the gRPC request log carry `trace_id` and `span_id` fields.
+They are `-` when the request has no trace context, which includes every
+request while export is off.
