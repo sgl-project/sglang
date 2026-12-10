@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -16,11 +17,18 @@ from sglang.kernels.ops.moe.fill_padded_rows import _fill_padded_rows
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import (
+    dp_gather_width,
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
 )
+from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import (
+    batch_has_images,
+    forward_gate,
+)
+from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.utils import is_gfx1250_supported
 
@@ -33,6 +41,9 @@ logger = logging.getLogger(__name__)
 _MORI_SHMEM_READY = False
 _MEGA_MOE_INSTANCE: dict = {}
 _is_gfx1250 = is_gfx1250_supported()
+# Large-input slots past the target stack's: an MTP stack shares its instance and
+# has one layer.
+_MTP_LAYER_SLOTS = 1
 
 
 def _import_aiter_megamoe():
@@ -106,8 +117,7 @@ def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
     """The capacity this forward runs with; every EP rank must pick the same one.
 
     Local token counts, graph buckets and graph-vs-eager can differ across
-    ranks (DP counts are gathered only under require_mlp_tp_gather), so only
-    the step kind decides.
+    ranks, so only the step kind decides.
     """
     mtpr = _mtpr()
     decode_mtpr = _decode_mtpr()
@@ -119,6 +129,76 @@ def _select_mtpr(forward_batch: ForwardBatch | None) -> int:
         return decode_mtpr
     # is_extend_in_batch is max-reduced over the DP group.
     return mtpr if get_is_extend_in_batch() else decode_mtpr
+
+
+@functools.cache
+def _forward_params(op_cls) -> frozenset[str]:
+    return frozenset(inspect.signature(op_cls.forward).parameters)
+
+
+def _routes_per_call(op_cls) -> bool:
+    """Whether this MegaMoEv2 picks a staged, small- or large-input route per call."""
+    return "max_tokens" in _forward_params(op_cls)
+
+
+def _row_bound_kwargs(mega, run_tokens: int, mtpr: int) -> dict[str, int]:
+    """The source-row count of the widest EP rank, as MegaMoEv2 takes it.
+
+    Every rank must plan a call alike, idle ranks with zero rows included, or
+    the collective dispatch hangs. aiter takes the bound as ``max_tokens``,
+    which picks the route (small-input, large-input or staged). Builds without
+    it, and prefill CP, whose DP counts are not per-rank rows, keep aiter's
+    per-call default.
+    ``max_tokens`` is the gathered DP max alone: a rank whose own rows exceed it
+    makes aiter raise rather than plan a route its peers do not.
+    The route follows from the rows alone, captured or eager, and a graph bakes
+    the route of its bucket's rows. So the ranks of one call must read the same
+    DP counts. On a decode step the DP group replays the graph on every rank or
+    runs eagerly on every rank. On a prefill step the ranks replay one shared
+    bucket (prefill_graph_tolerates_sum_len), an idle rank padded to it, or all
+    run eagerly.
+    A batch without a count per DP rank (a DP-local draft, a skipped MLP
+    all-gather) names this rank's rows alone, so it keeps the default too.
+    """
+    if not _routes_per_call(type(mega)) or is_dsa_enable_prefill_cp():
+        return {}
+    global_num_tokens = get_dp_global_num_tokens()
+    dp_width = dp_gather_width()
+    if dp_width > 1 and len(global_num_tokens or ()) < dp_width:
+        return {}
+    # The DP counts include graph padding; without them (attention TP) every
+    # rank runs the same rows.
+    tokens = max(global_num_tokens) if global_num_tokens else run_tokens
+    rows = min(tokens, mtpr)
+    if rows <= 0:
+        return {}
+    return {"max_tokens": rows}
+
+
+def _layer_slot(moe) -> int:
+    """This layer's large-input protocol slot: its layer_id, and past the target
+    stack's slots for a layer of an MTP stack, whose layer_ids restart at 0."""
+    if moe.is_nextn:
+        return moe.config.num_hidden_layers + moe.layer_id
+    return moe.layer_id
+
+
+def _select_layer_slot(mega, slot: int) -> None:
+    """Point a shared instance's large-input route at a layer's protocol slot."""
+    # Only a build that routes per call was sized with a slot per layer; older aiter
+    # builds hold a single slot, or have no large-input route at all.
+    if _routes_per_call(type(mega)) and mega.large_m_available:
+        mega.select_layer_state(slot)
+
+
+def _takes_fused_route(mega, forward_kwargs: dict[str, int]) -> bool:
+    """Whether aiter routes this call to a small- or large-input kernel."""
+    max_tokens = forward_kwargs.get("max_tokens")
+    if max_tokens is None:
+        return False
+    # route_for: a small capacity that covers max_tokens, else the large route when
+    # it is built, else staged.
+    return max_tokens <= mega.small_m_mtpr or mega.large_m_available
 
 
 def _ep_rank_world():
@@ -215,6 +295,7 @@ def _get_or_build_mega_moe(
     quant: str,
     swiglu_limit: float,
     mtpr: int,
+    num_layers: int,
 ):
     rank, world = _ep_rank_world()
     shape_key = (rank, world, model_dim, inter_dim, experts, topk, quant, swiglu_limit)
@@ -223,6 +304,17 @@ def _get_or_build_mega_moe(
         return mega
     _ensure_mori_shmem()
     backend = _import_aiter_megamoe()
+    extra = {}
+    if _routes_per_call(backend.op):
+        # routed builds every fused route the layout and capacity support.
+        extra["routed"] = True
+        # Slots cost memory only on a capacity that builds the large-input route.
+        extra["large_m_state_slots"] = num_layers + _MTP_LAYER_SLOTS
+    else:
+        logger.warning(
+            "Aiter MegaMoE: this aiter's MegaMoEV2.forward takes no max_tokens, so "
+            "every call runs the staged route"
+        )
     # Construction synchronizes the device and barriers every EP rank, so all
     # capacities are built together on the first (eager) call, in the same order
     # on every rank: a capacity first used later could be inside graph capture.
@@ -244,7 +336,11 @@ def _get_or_build_mega_moe(
             w2_scale=layer._mega_w2_scale,
             max_tok_per_rank=capacity,
             swiglu_limit=swiglu_limit,
+            **extra,
         )
+        # Load every route's kernels now, on every rank together: a first-use load
+        # mid-serving stalls the peers already waiting inside a MegaMoE kernel.
+        _MEGA_MOE_INSTANCE[key].preload_aot_bundles()
         logger.info("Aiter MegaMoE: built capacity max_tok_per_rank=%d", capacity)
     return _MEGA_MOE_INSTANCE[(*shape_key, mtpr)]
 
@@ -361,7 +457,24 @@ def forward_mega_moe(
     input_ids_global: torch.Tensor | None = None,
 ) -> torch.Tensor:
     num_tokens = hidden_states.shape[0]
-    overlap = _should_overlap_shared_and_routed(moe, num_tokens)
+    if _is_gfx1250:
+        # MegaMoEGfx1250 has no fused small-/large-input route to plan.
+        plan = None
+        fused_route = False
+    else:
+        plan = _mega_call_plan(moe, num_tokens, forward_batch)
+        fused_route = _takes_fused_route(plan[0], plan[2])
+    shared_in = (
+        _shared_expert_input(moe, plan[0], hidden_states) if fused_route else None
+    )
+    if shared_in is not None:
+        # aiter returns routed + shared.
+        return _run_mega_routed(
+            moe, hidden_states, forward_batch, input_ids_global, plan, shared_in
+        )
+    overlap = _should_overlap_shared_and_routed(
+        moe, num_tokens, fused_route=fused_route
+    )
     if overlap:
         current_stream = torch.cuda.current_stream()
         moe.alt_stream.wait_stream(current_stream)
@@ -372,7 +485,9 @@ def forward_mega_moe(
         stream_context = nullcontext()
 
     with stream_context:
-        output = _run_mega_routed(moe, hidden_states, forward_batch, input_ids_global)
+        output = _run_mega_routed(
+            moe, hidden_states, forward_batch, input_ids_global, plan
+        )
     if overlap:
         current_stream.wait_stream(moe.alt_stream)
     if shared_output is not None:
@@ -383,8 +498,15 @@ def forward_mega_moe(
 def _should_overlap_shared_and_routed(
     moe: DeepseekV2MoE,
     num_tokens: int,
+    *,
+    fused_route: bool,
 ) -> bool:
     if envs.SGLANG_AITER_MEGA_RANK_SYNC.get():
+        return False
+    # The fused small-/large-input kernels need their whole grid resident while they
+    # wait on the peer ranks; a shared-expert kernel beside them on the other stream
+    # can keep CTAs out and deadlock the call.
+    if fused_route:
         return False
     return (
         moe.alt_stream is not None
@@ -394,80 +516,167 @@ def _should_overlap_shared_and_routed(
     )
 
 
+def _shared_expert_input(moe: DeepseekV2MoE, mega, hidden_states: torch.Tensor):
+    """The shared expert of these rows as aiter's ``forward(shared_in=)`` takes it,
+    or None when the layer runs it beside the routed call.
+
+    aiter computes it inside a fused-route kernel where it can and otherwise calls
+    back into the dense launches; either way the call returns routed + shared.
+    """
+    if "shared_in" not in _forward_params(type(mega)) or not hidden_states.shape[0]:
+        return None
+    # The FFN norm's fp8 + ue8m0 of these rows, which the dense gate_up reads too.
+    operand = getattr(hidden_states, "_hip_mxfp8_operand", None)
+    if operand is None or not _shared_expert_fits_shared_in(moe):
+        return None
+    from aiter.ops.flydsl.kernels.mega_moe.weights import SharedExpertInput
+
+    gate_up, down = moe.shared_experts.gate_up_proj, moe.shared_experts.down_proj
+    return SharedExpertInput(
+        x_fp8=operand.q,
+        x_scale=operand.scale,
+        gate_up=gate_up.weight,
+        gate_up_scale=gate_up.weight_scale_mx_e8m0,
+        down=down.weight,
+        down_scale=down.weight_scale_mx_e8m0,
+        dense=lambda: moe._forward_shared_experts(hidden_states),
+    )
+
+
+def _shared_expert_fits_shared_in(moe: DeepseekV2MoE) -> bool:
+    """What aiter's shared_in cannot check of the layer: an unfused shared expert
+    on (16, 16)-preshuffled MXFP8 weights without bias, and a routed scale folded
+    into the top-k weights, since nothing may scale routed + shared afterwards."""
+    fits = getattr(moe, "_mega_shared_in_fits", None)
+    if fits is None:
+        mlp = getattr(moe, "shared_experts", None)
+        fits = moe._mega_shared_in_fits = bool(
+            mlp is not None
+            and moe.num_fused_shared_experts == 0
+            and moe.routed_scaling_factor_fused_in_topk
+            and all(
+                getattr(proj, "mxfp8_aiter_preshuffled", False) and proj.bias is None
+                for proj in (mlp.gate_up_proj, mlp.down_proj)
+            )
+        )
+    return fits
+
+
+def _mega_call_plan(moe: DeepseekV2MoE, num_rows: int, forward_batch):
+    """This call's instance, its MTPR and the route-bound kwargs of its forward."""
+    hidden_size = moe.config.hidden_size
+    inter_dim = moe.config.moe_intermediate_size
+    experts = moe.experts.num_experts
+    selected_mtpr = _select_mtpr(forward_batch)
+    mega = _get_or_build_mega_moe(
+        moe.experts,
+        model_dim=hidden_size,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=moe.config.num_experts_per_tok + moe.num_fused_shared_experts,
+        quant=envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4",
+        swiglu_limit=float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0),
+        mtpr=selected_mtpr,
+        num_layers=moe.config.num_hidden_layers,
+    )
+    forward_kwargs = _row_bound_kwargs(mega, num_rows, selected_mtpr)
+    return mega, selected_mtpr, forward_kwargs
+
+
 def _run_mega_routed(
     moe: DeepseekV2MoE,
     hidden_states: torch.Tensor,
     forward_batch: ForwardBatch | None,
     input_ids_global: torch.Tensor | None,
+    plan: tuple | None = None,
+    shared_in=None,
 ) -> torch.Tensor:
+    """``plan`` is the caller's _mega_call_plan of these rows, when it made one;
+    with ``shared_in`` (_shared_expert_input) the output is routed + shared."""
     num_tokens = hidden_states.shape[0]
     hidden_size = moe.config.hidden_size
     topk = moe.config.num_experts_per_tok + moe.num_fused_shared_experts
     experts = moe.experts.num_experts
     if num_tokens:
-        router_logits = moe.gate(hidden_states, forward_batch=forward_batch)
-        topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
-        topk_output = moe.topk(
-            hidden_states,
-            router_logits,
-            **topk_kwargs,
+        use_vision_topk = (
+            not moe.is_hash
+            and getattr(moe.gate, "e_score_correction_bias_vl", None) is not None
+            and batch_has_images(forward_batch)
         )
+        router_logits, router_logits_partials = forward_gate(
+            moe, hidden_states, None, fused_gate=not use_vision_topk
+        )
+        if use_vision_topk:
+            topk_output = vision_topk(moe, router_logits, input_ids_global)
+            topk_masked_padded_rows = False
+        else:
+            topk_kwargs = {"input_ids": input_ids_global} if moe.is_hash else {}
+            if router_logits_partials is not None:
+                topk_kwargs["router_logits_partials"] = router_logits_partials
+            with megamoe_routing():
+                topk_output = moe.topk(hidden_states, router_logits, **topk_kwargs)
+                topk_masked_padded_rows = (
+                    not moe.is_hash
+                    and megamoe_topk_masks_padded_rows(moe.topk.topk_config)
+                )
         x_in = hidden_states
         topk_ids = topk_output.topk_ids.to(torch.int32)
         topk_weights = topk_output.topk_weights.to(torch.float32)
         num_token_non_padded, _ = moe.topk.routing_inputs()
         # gfx1250 dispatch sends each id to its owner rank and has no sentinel.
-        if not _is_gfx1250 and num_token_non_padded is not None:
+        if (
+            not _is_gfx1250
+            and num_token_non_padded is not None
+            and not topk_masked_padded_rows
+        ):
             _fill_padded_rows(
                 topk_ids,
                 num_token_non_padded,
                 experts,
             )
-    else:
+    elif _is_gfx1250:
+        # MegaMoEGfx1250 has no zero-row entry: an idle rank still dispatches
+        # one dummy row on its own experts.
         rank_sync = envs.SGLANG_AITER_MEGA_RANK_SYNC.get()
         x_in = (
             hidden_states.new_ones((1, hidden_size))
             if rank_sync
             else hidden_states.new_zeros((1, hidden_size))
         )
-        if rank_sync or _is_gfx1250:
-            ep_rank, ep_world = _ep_rank_world()
-            local_experts = experts // ep_world
-            # Keep the dummy ids on this rank even when topk > local_experts.
-            topk_ids = (
-                ep_rank * local_experts
-                + torch.arange(topk, device=hidden_states.device, dtype=torch.int32)
-                % local_experts
-            ).unsqueeze(0)
-            topk_weights = (
-                hidden_states.new_full((1, topk), 1.0 / topk, dtype=torch.float32)
-                if rank_sync
-                else hidden_states.new_zeros((1, topk), dtype=torch.float32)
-            )
-        else:
-            topk_ids = torch.full(
-                (1, topk),
-                experts,
-                device=hidden_states.device,
-                dtype=torch.int32,
-            )
-            topk_weights = hidden_states.new_zeros((1, topk), dtype=torch.float32)
+        ep_rank, ep_world = _ep_rank_world()
+        local_experts = experts // ep_world
+        # Keep the dummy ids on this rank even when topk > local_experts.
+        topk_ids = (
+            ep_rank * local_experts
+            + torch.arange(topk, device=hidden_states.device, dtype=torch.int32)
+            % local_experts
+        ).unsqueeze(0)
+        topk_weights = (
+            hidden_states.new_full((1, topk), 1.0 / topk, dtype=torch.float32)
+            if rank_sync
+            else hidden_states.new_zeros((1, topk), dtype=torch.float32)
+        )
+    else:
+        # An idle rank still enters the collective dispatch; MegaMoEv2 takes
+        # zero source rows.
+        x_in = hidden_states
+        topk_ids = hidden_states.new_empty((0, topk), dtype=torch.int32)
+        topk_weights = hidden_states.new_empty((0, topk), dtype=torch.float32)
 
-    selected_mtpr = _select_mtpr(forward_batch)
     x_in = x_in.contiguous()
     topk_ids = topk_ids.contiguous()
     topk_weights = topk_weights.contiguous()
-    assert x_in.shape[0] <= selected_mtpr, (
-        f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
-    )
-    swiglu_limit = float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0)
     if _is_gfx1250:
+        selected_mtpr = _select_mtpr(forward_batch)
+        assert x_in.shape[0] <= selected_mtpr, (
+            f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
+        )
         mega = _get_or_build_mega_moe_gfx1250(
             moe.experts,
             model_dim=hidden_size,
             experts=experts,
             topk=topk,
-            swiglu_limit=swiglu_limit,
+            swiglu_limit=float(getattr(moe.config, "swiglu_limit", 0.0) or 0.0),
             mtpr=selected_mtpr,
         )
         _, ep_world = _ep_rank_world()
@@ -484,20 +693,24 @@ def _run_mega_routed(
             ),
         )[:num_tokens]
     else:
-        mega = _get_or_build_mega_moe(
-            moe.experts,
-            model_dim=hidden_size,
-            inter_dim=moe.config.moe_intermediate_size,
-            experts=experts,
-            topk=topk,
-            quant=envs.SGLANG_AMD_FLYDSL_MEGA_QUANT.get() or "a8w4",
-            swiglu_limit=swiglu_limit,
-            mtpr=selected_mtpr,
+        mega, selected_mtpr, forward_kwargs = plan or _mega_call_plan(
+            moe, x_in.shape[0], forward_batch
+        )
+        assert x_in.shape[0] <= selected_mtpr, (
+            f"Aiter MegaMoE local tokens {x_in.shape[0]} exceed MTPR {selected_mtpr}"
         )
         _swap_layer_weights(mega, moe.experts)
-        output = mega.forward(x_in, topk_weights, topk_ids, slice_output=False)[
-            :num_tokens
-        ]
+        _select_layer_slot(mega, _layer_slot(moe))
+        if shared_in is not None:
+            forward_kwargs = dict(forward_kwargs, shared_in=shared_in)
+        output = mega.forward(
+            x_in,
+            topk_weights,
+            topk_ids,
+            # The large-input route takes shared_in only into a sliced output.
+            slice_output=shared_in is not None,
+            **forward_kwargs,
+        )[:num_tokens]
 
     if not moe.routed_scaling_factor_fused_in_topk:
         output.mul_(moe.routed_scaling_factor)
