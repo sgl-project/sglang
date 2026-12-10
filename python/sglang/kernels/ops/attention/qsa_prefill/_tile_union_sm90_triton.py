@@ -480,23 +480,14 @@ def _row_kernel(
     TOPK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SLOTS: tl.constexpr,
-    ALL_ROWS: tl.constexpr,
+    MODE: tl.constexpr,
 ):
     # The per-row body of sparse_attn._sparse_gqa_chunk_prefill (BLOCK_M = 16 holds the
-    # 8 heads of one KV head, q pre-scaled in bf16), for every row of a per-row call
-    # (or of a tiny call, ALL_ROWS).
-    if not ALL_ROWS:
-        if tl.load(cnt_ptr) * 2 < n_tiles:
-            return  # union call
+    # 8 heads of one KV head, q pre-scaled in bf16), for every row of a tiny call (MODE 0)
+    # or of a per-row call (MODE 1, 2). MODE 2 / 3 also redo, after a union call, a row the
+    # union made non-finite: masked keys enter P.V with p = 0, and 0 * NaN is NaN.
     row = tl.program_id(0)
     g = tl.program_id(1)
-    b, toff = _locate(cu_q, n_req, row, G_, False)
-    q0 = tl.load(cu_q + b)
-    j = (row - q0).to(tl.int32)
-    q_len = (tl.load(cu_q + b + 1) - q0).to(tl.int32)
-    visible = tl.load(kv_lens + b) - q_len + j + 1
-    row_topk = tl.minimum(TOPK, visible)
-    row_limit = tl.minimum(TOPK, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
     BM: tl.constexpr = 16
     SQ: tl.constexpr = NKV * H * HD
     SK: tl.constexpr = NKV * HD
@@ -504,6 +495,21 @@ def _row_kernel(
     h_ok = offs_h < H
     offs_d = tl.arange(0, HD)
     q_off = row.to(tl.int64) * SQ + (g * H + offs_h[:, None]) * HD + offs_d[None, :]
+    if MODE != 0:
+        redo = (tl.load(cnt_ptr) * 2 >= n_tiles).to(tl.int32)  # per-row call
+        if MODE != 1:
+            o = tl.load(o_ptr + q_off, mask=h_ok[:, None], other=0.0).to(tl.float32)
+            bad = tl.max(tl.max(tl.where(tl.abs(o) < float("inf"), 0, 1), 1), 0)
+            redo = redo | bad if MODE == 2 else (1 - redo) & bad
+        if redo == 0:
+            return
+    b, toff = _locate(cu_q, n_req, row, G_, False)
+    q0 = tl.load(cu_q + b)
+    j = (row - q0).to(tl.int32)
+    q_len = (tl.load(cu_q + b + 1) - q0).to(tl.int32)
+    visible = tl.load(kv_lens + b) - q_len + j + 1
+    row_topk = tl.minimum(TOPK, visible)
+    row_limit = tl.minimum(TOPK, ((row_topk + BLOCK_N - 1) // BLOCK_N) * BLOCK_N)
     q = tl.load(q_ptr + q_off, mask=h_ok[:, None], other=0.0)
     q = (q * scale * 1.4426950408).to(q.dtype)
     if SLOTS:

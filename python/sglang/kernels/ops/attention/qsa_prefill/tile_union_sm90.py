@@ -18,7 +18,7 @@ is a 64-row MMA tile. Tiles are numbered ragged (request b owns
   0. counter memset + _wide_kernel: counts tiles whose neighbouring rows share almost
      no blocks; with at least half the tiles like that (independent selections) the
      call is a per-row call: steps 1-3 exit at once and _row_kernel computes every row,
-     otherwise _row_kernel exits at once.
+     otherwise _row_kernel only redoes rows the union left non-finite (step 4).
   1. _scatter_kernel: ORs every entry into its tile's row of the persistent all-zero
      bitmap [tiles, NB] (bit row * 4 + pos % 4 of word pos // 4).
   2. _compact_kernel: per tile, the ascending union of blocks + 32-bit membership
@@ -26,7 +26,8 @@ is a 64-row MMA tile. Tiles are numbered ragged (request b owns
   3. union attention: the CuTe kernel (_tile_union_sm90_cute) for calls with at least
      two tiles per SM, else _attn_kernel (split over the union walk + _merge_kernel
      when there are few tiles).
-  4. _row_kernel on a side stream, overlapping 1-3.
+  4. _row_kernel after 3 (calls of SIDE_STREAM_MIN_ROWS rows also run it on a side stream,
+     overlapping 1-3, for a per-row call).
 Tiny extends over short contexts run _row_kernel alone.
 
 Scratch (``TileUnionScratch``) is caller-owned and fixed; ``tile_union_plan`` says
@@ -551,7 +552,7 @@ def _direct(plan: TileUnionPlan, a: _CallArgs, ctx: Optional[_LaunchCtx]) -> Non
         tk._row_kernel, (plan.num_tokens, HKV), ctx,
         a.q, a.k, a.v, a.o, a.idx, a.cu_q, a.cu_q, a.cu_k, a.kv_lens, a.r2t, a.r2t_stride, a.req_idx,
         plan.num_requests, 0, a.scale,
-        G_=G, H=GROUP, HD=D, NKV=HKV, TOPK=TOPK, BLOCK_N=bn, SLOTS=plan.slots, ALL_ROWS=True,
+        G_=G, H=GROUP, HD=D, NKV=HKV, TOPK=TOPK, BLOCK_N=bn, SLOTS=plan.slots, MODE=0,
         num_warps=warps, num_stages=stages,
     )  # fmt: skip
 
@@ -586,7 +587,7 @@ def _union_call(
     )  # fmt: skip
     row_kw = dict(
         G_=G, H=GROUP, HD=D, NKV=HKV, TOPK=TOPK, BLOCK_N=ROW_CFG["BLOCK_N"], SLOTS=plan.slots,
-        ALL_ROWS=False, num_warps=ROW_CFG["num_warps"], num_stages=ROW_CFG["num_stages"],
+        num_warps=ROW_CFG["num_warps"], num_stages=ROW_CFG["num_stages"],
     )  # fmt: skip
     if use_side:
         # after the scatter: its no-op programs (union call) overlap the scatter, not the compaction
@@ -596,7 +597,7 @@ def _union_call(
             else msgspec.structs.replace(ctx, stream=s.side_stream.cuda_stream)
         )
         with torch.cuda.stream(s.side_stream):
-            _launch(tk._row_kernel, (T, HKV), side_ctx, *row_args, **row_kw)
+            _launch(tk._row_kernel, (T, HKV), side_ctx, *row_args, **row_kw, MODE=1)
     ccfg = COMPACT_CFG if n_tiles >= s.num_sms else COMPACT_CFG_FEW
     _launch(
         tk._compact_kernel, (n_tiles,), ctx,
@@ -618,10 +619,13 @@ def _union_call(
         _cute_attention(plan, a, s)
     else:
         _triton_attention(plan, a, s, ctx)
-    if use_side:
-        main.wait_stream(s.side_stream)
-    else:
-        _launch(tk._row_kernel, (T, HKV), ctx, *row_args, **row_kw)
+    if not use_side:  # a per-row call, or rows the union made non-finite
+        _launch(tk._row_kernel, (T, HKV), ctx, *row_args, **row_kw, MODE=2)
+        return
+    main.wait_stream(s.side_stream)
+    _launch(
+        tk._row_kernel, (T, HKV), ctx, *row_args, **row_kw, MODE=3
+    )  # non-finite rows
 
 
 def _cute_attention(plan: TileUnionPlan, a: _CallArgs, s: TileUnionScratch) -> None:
