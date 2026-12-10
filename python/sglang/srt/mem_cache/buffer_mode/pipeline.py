@@ -36,6 +36,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HICACHE_WRITE_STAGING_POOL_FRACTION
+from sglang.srt.mem_cache.allocator.page_interleave import new_chain_rotation_base
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -1384,8 +1385,8 @@ class BufferModePipeline:
     def _prefetch_start_owner(self, request: CacheRequestHandle) -> Optional[int]:
         """Logical-page KV sharding: the owner class of the bounce's first page.
         It continues the owner rotation of the device prefix the fetch extends
-        (UnifiedTreeNode.rotation_base); a new chain starts on the least-full
-        host class."""
+        (UnifiedTreeNode.rotation_base); a new chain starts where
+        new_chain_rotation_base puts it, else on the least-full host class."""
         host_pool = self._kv_shard_host_pool()
         if host_pool is None:
             return None
@@ -1395,6 +1396,9 @@ class BufferModePipeline:
             self.prefetch_prefix_key(request)
         )
         base = tree_core.rotation_base_of(node_id) if matched_len else None
+        info = self._cache.ongoing_prefetch.get(request)
+        if base is None and (prefix_tokens or info is not None):
+            base = new_chain_rotation_base(prefix_tokens or info.prefetch_key.token_ids)
         if base is None:
             base = host_pool.least_full_class()
         return base + len(prefix_tokens) // self._cache.page_size

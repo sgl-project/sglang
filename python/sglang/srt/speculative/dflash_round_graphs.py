@@ -444,13 +444,13 @@ class DFlashRoundGraphs:
         live = [commit_lens, seq_lens_pre_verify, slots.working[:bs], req_pool_indices]
         if has_track:
             live.append(slots.track[:bs])
-        if slots.ring is not None:
-            live.append(slots.ring[:bs])
+        if slots.request_units is not None:
+            live.append(slots.request_units[:bs])
         interval = mamba_track_grid(batch.tree_cache.page_size) if has_track else 1
         key = (
             bs,
             has_track,
-            slots.ring is not None,
+            slots.request_units is not None,
             interval,
             tuple((t.dtype, tuple(t.shape[1:])) for t in live),
         )
@@ -461,7 +461,7 @@ class DFlashRoundGraphs:
             live = [t.clone() for t in live]
             try:
                 entry = self._capture_commit(
-                    key, live, bs, has_track, slots.ring is not None, interval
+                    key, live, bs, has_track, slots.request_units is not None, interval
                 )
             except Exception as e:  # pragma: no cover - device specific
                 self.disable("KDA commit", e)
@@ -470,7 +470,7 @@ class DFlashRoundGraphs:
         entry.graph.replay()
         return True
 
-    def _capture_commit(self, key, live, bs, has_track, has_ring, interval):
+    def _capture_commit(self, key, live, bs, has_track, has_units, interval):
         from sglang.kernels.ops.speculative.dflash import _prepare_dflash_mamba_commit
         from sglang.srt.layers.attention.mamba.mamba2_metadata import (
             ForwardStateSlots,
@@ -481,13 +481,13 @@ class DFlashRoundGraphs:
         names = ["commit.lens", "commit.pre", "commit.working", "commit.rpi"]
         if has_track:
             names.append("commit.track")
-        if has_ring:
-            names.append("commit.ring")
+        if has_units:
+            names.append("commit.request_units")
         static_bufs = [self._static_like(n, t) for n, t in zip(names, live)]
         commit_s, pre_s, working_s, rpi_s = static_bufs[:4]
         rest = static_bufs[4:]
         track_s = rest.pop(0) if has_track else None
-        ring_s = rest.pop(0) if has_ring else None
+        units_s = rest.pop(0) if has_units else None
         last = self._buf("commit.last", (self.max_bs,), torch.int64)[:bs]
         steps = self._buf("commit.steps", (self.max_bs,), torch.int64)[:bs]
         # Null rows: every commit kernel skips slot -1 and step -1, and a zero
@@ -498,8 +498,8 @@ class DFlashRoundGraphs:
         rpi_s.zero_()
         if track_s is not None:
             track_s.fill_(-1)
-        if ring_s is not None:
-            ring_s.fill_(-1)
+        if units_s is not None:
+            units_s.fill_(-1)
 
         def run():
             _prepare_dflash_mamba_commit(
@@ -511,16 +511,18 @@ class DFlashRoundGraphs:
                 mamba_steps_to_track=steps if has_track else None,
                 model=model,
                 req_pool_indices=rpi_s,
-                state_slots=ForwardStateSlots(working_s, track_s, ring_s),
+                state_slots=ForwardStateSlots(
+                    working=working_s, track=track_s, request_units=units_s
+                ),
             )
 
         graph, _ = self._capture(run, self._commit_pool, warmup=True)
         entry = _Captured(graph, tuple(static_bufs), None)
         self._commit[key] = entry
         logger.info(
-            "DFLASH KDA commit CUDA graph captured bs=%d track=%s ring=%s",
+            "DFLASH KDA commit CUDA graph captured bs=%d track=%s request_units=%s",
             bs,
             has_track,
-            has_ring,
+            has_units,
         )
         return entry

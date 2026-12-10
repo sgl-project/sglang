@@ -2,6 +2,8 @@
 """Bit-exact GPU RGB resampling with optional crop, normalization and patch layout."""
 
 import math
+import threading
+from collections import OrderedDict, deque
 from functools import lru_cache
 
 import numpy as np
@@ -113,34 +115,122 @@ def _normalization(mean: tuple[float, float, float], std: tuple[float, float, fl
     )[:, None]
 
 
-def _upload(arrays: list[np.ndarray], device: torch.device) -> list[torch.Tensor]:
-    """Copy int32/float32 tables to the device in one pinned transfer.
-
-    Every table starts on a 16-byte boundary: Triton specializes pointer
-    arguments on 16-byte alignment, so unaligned views would compile another
-    kernel variant for some table sizes. The tables are not cached on the
-    device: callers may run inside a temporary CUDA memory pool, and a cached
-    tensor would pin its segments.
-    """
+def _pack(arrays: list[np.ndarray]) -> tuple[torch.Tensor, list[int]]:
+    """Pinned int32 copy of int32/float32 tables, and where each starts."""
     starts, end = [], 0
     for array in arrays:
         starts.append(end)
-        end += -(-array.size // 4) * 4
-    packed = np.zeros(end, dtype=np.int32)
-    for array, start in zip(arrays, starts):
-        packed[start : start + array.size] = array.ravel().view(np.int32)
-    packed = torch.from_numpy(packed).pin_memory().to(device, non_blocking=True)
-    views = []
-    for array, start in zip(arrays, starts):
-        view = packed[start : start + array.size]
-        views.append(view.view(torch.float32) if array.dtype == np.float32 else view)
-    return views
+        end += array.size
+    pieces = [array.reshape(-1).view(np.int32) for array in arrays]
+    return torch.from_numpy(np.concatenate(pieces)).pin_memory(), starts
 
 
+_pools: dict[int, torch.cuda.MemPool] = {}
+_pools_lock = threading.Lock()
+
+
+class _TableRing:
+    """Recent calls' tables in one device buffer, overwritten oldest first.
+
+    Each thread keeps a ring per device and stream and is its only writer, so
+    every kernel reading a slot is enqueued on that stream before the copy
+    that overwrites it. The buffer comes from a memory pool of its own:
+    callers may run inside a temporary pool, whose segment it would hold. It
+    is a normal tensor even when the first call runs in inference mode, so
+    later calls outside it can still write.
+    """
+
+    # At most 1 MiB, so rings share the allocator's 2 MiB small segments.
+    size = 1 << 20
+    entries = 512
+
+    def __init__(self, device: torch.device):
+        with _pools_lock:
+            pool = _pools.get(device.index)
+            if pool is None:
+                with torch.cuda.device(device):
+                    pool = _pools[device.index] = torch.cuda.MemPool()
+        with (
+            torch.inference_mode(False),
+            torch.cuda.use_mem_pool(pool, device=device),
+        ):
+            self.buffer = torch.empty(self.size // 4, dtype=torch.int32, device=device)
+            self.floats = self.buffer.view(torch.float32)
+        self.head = 0
+        self.tables: dict[tuple, list[int]] = {}
+        # (key, start) in write order: slots of the previous lap, at or after
+        # head, come before the slots of this lap.
+        self.slots: deque = deque()
+
+    def get(
+        self, key: tuple, arrays: list[np.ndarray]
+    ) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+        starts = self.tables.get(key)
+        if starts is not None:
+            return self.buffer, self.floats, starts
+        host, starts = _pack(arrays)
+        count = host.numel()
+        # Tables over a quarter of the ring are uploaded for this call only.
+        if count > self.buffer.numel() // 4:
+            packed = host.to(self.buffer.device, non_blocking=True)
+            return packed, packed.view(torch.float32), starts
+        if self.head + count > self.buffer.numel():
+            self._forget_before(self.buffer.numel())
+            self.head = 0
+        end = self.head + count
+        self._forget_before(end)
+        self.buffer[self.head : end].copy_(host, non_blocking=True)
+        starts = self.tables[key] = [self.head + start for start in starts]
+        self.slots.append((key, self.head))
+        self.head = end
+        if len(self.slots) > self.entries:
+            del self.tables[self.slots.popleft()[0]]
+        return self.buffer, self.floats, starts
+
+    def _forget_before(self, end: int) -> None:
+        """Forget the slots of the previous lap that start in [head, end)."""
+        while self.slots and self.head <= self.slots[0][1] < end:
+            del self.tables[self.slots.popleft()[0]]
+
+
+class _Rings(threading.local):
+    def __init__(self):
+        self.rings: OrderedDict = OrderedDict()
+
+
+_rings = _Rings()
+
+
+def _device_tables(
+    key: tuple, arrays: list[np.ndarray], device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, list[int]]:
+    """``arrays`` on the device: an int32 buffer, its float32 view, and offsets.
+
+    The copy is reused while ``key`` stays in the calling thread's ring.
+    """
+    rings = _rings.rings
+    ring_key = (device.index, torch._C._cuda_getCurrentRawStream(device.index))
+    ring = rings.get(ring_key)
+    if ring is None:
+        ring = rings[ring_key] = _TableRing(device)
+        if len(rings) > 4:
+            rings.popitem(last=False)
+    elif len(rings) > 1:
+        rings.move_to_end(ring_key)
+    return ring.get(key, arrays)
+
+
+# Table offsets change with every image size; specializing them would compile
+# new kernel variants while serving.
 @triton.jit(
     do_not_specialize=[
+        "weights_at",
+        "bounds_at",
+        "lut_at",
         "output_height",
         "output_width",
+        "canvas_height",
+        "canvas_width",
         "y_offset",
         "x_offset",
         "stride_batch",
@@ -155,11 +245,15 @@ def _upload(arrays: list[np.ndarray], device: torch.device) -> list[torch.Tensor
 def _resample_pass(
     src,
     dst,
-    weights,
-    bounds,
+    tables,
     lut,
+    weights_at,
+    bounds_at,
+    lut_at,
     output_height,
     output_width,
+    canvas_height,
+    canvas_width,
     y_offset,
     x_offset,
     stride_batch,
@@ -170,19 +264,29 @@ def _resample_pass(
     taps,
     precision,
     horizontal: tl.constexpr,
+    channels: tl.constexpr,
+    premultiply: tl.constexpr,
+    unpremultiply: tl.constexpr,
     normalize: tl.constexpr,
     patch: tl.constexpr,
     merge: tl.constexpr,
     temporal: tl.constexpr,
     block: tl.constexpr,
 ):
-    """One separable pass along x or y; offsets select the crop of the source."""
+    """One separable pass along x or y; offsets select the crop of the source.
+
+    The pass writes a canvas_height x canvas_width canvas whose pixels beyond
+    the output_height x output_width image are zero. For RGBA, premultiply
+    applies Pillow's RGBA to RGBa conversion while loading and unpremultiply
+    its RGBa to RGBA conversion before storing.
+    """
     batch = tl.program_id(1).to(tl.int64)
     index = tl.program_id(0) * block + tl.arange(0, block)
-    valid = index < output_height * output_width * 3
-    channel = index % 3
-    out_x = index // 3 % output_width
-    out_y = index // (3 * output_width)
+    valid = index < canvas_height * canvas_width * channels
+    channel = index % channels
+    out_x = index // channels % canvas_width
+    out_y = index // (channels * canvas_width)
+    inside = valid & (out_y < output_height) & (out_x < output_width)
     if horizontal:
         position = out_x + x_offset
         tap_stride = stride_x
@@ -191,19 +295,38 @@ def _resample_pass(
         position = out_y + y_offset
         tap_stride = stride_y
         base = (out_x + x_offset) * stride_x
-    first = tl.load(bounds + position * 2, valid, 0)
-    count = tl.load(bounds + position * 2 + 1, valid, 0)
+    weights = tables + weights_at
+    bounds = tables + bounds_at
+    first = tl.load(bounds + position * 2, inside, 0)
+    count = tl.load(bounds + position * 2 + 1, inside, 0)
     pixels = src + batch * stride_batch + base + channel * stride_channel
+    alphas = src + batch * stride_batch + base + 3 * stride_channel
+    color = channel < 3
     total = tl.full((block,), 1, tl.int32) << (precision - 1)
+    alpha_total = total
     for tap in range(taps):
-        weight = tl.load(weights + position * taps + tap, valid, 0)
-        value = tl.load(
-            pixels + (first + tap) * tap_stride, valid & (tap < count), 0
-        ).to(tl.int32)
+        weight = tl.load(weights + position * taps + tap, inside, 0)
+        used = inside & (tap < count)
+        value = tl.load(pixels + (first + tap) * tap_stride, used, 0).to(tl.int32)
+        if premultiply or unpremultiply:
+            alpha = tl.load(alphas + (first + tap) * tap_stride, used, 0).to(tl.int32)
+        if premultiply:
+            # Pillow's MULDIV255: (t + (t >> 8)) >> 8 with t = value * alpha + 128.
+            scaled = value * alpha + 128
+            value = tl.where(color, ((scaled >> 8) + scaled) >> 8, value)
         total += value * weight
+        if unpremultiply:
+            alpha_total += alpha * weight
     pixel = tl.minimum(tl.maximum(total >> precision, 0), 255)
+    if unpremultiply:
+        # Each color lane resamples alpha itself, as the alpha lane does.
+        alpha = tl.minimum(tl.maximum(alpha_total >> precision, 0), 255)
+        restored = tl.minimum(255 * pixel // tl.maximum(alpha, 1), 255)
+        keep = (alpha == 0) | (alpha == 255) | (channel == 3)
+        pixel = tl.where(keep, pixel, restored)
+    pixel = tl.where(inside, pixel, 0)
     if normalize:
-        value = tl.load(lut + channel * 256 + pixel)
+        value = tl.load(lut + lut_at + channel * 256 + pixel)
     else:
         value = pixel.to(tl.uint8)
     out = dst + batch * dst_stride_batch
@@ -215,7 +338,7 @@ def _resample_pass(
         grid_y = out_y // patch
         grid_x = out_x // patch
         row = (
-            (grid_y // merge * (output_width // (patch * merge)) + grid_x // merge)
+            (grid_y // merge * (canvas_width // (patch * merge)) + grid_x // merge)
             * merge
             + grid_y % merge
         ) * merge + grid_x % merge
@@ -225,7 +348,9 @@ def _resample_pass(
             tl.store(out + offset + frame * patch * patch, value, valid)
 
 
-def _check_options(image, height, width, filter, reference, crop, mean, std, lut):
+def _check_options(
+    image, height, width, filter, reference, crop, mean, std, lut, patches, pad
+):
     if reference not in _REFERENCE_FILTERS:
         raise ValueError(f"reference must be one of {tuple(_REFERENCE_FILTERS)}")
     if filter not in _REFERENCE_FILTERS[reference]:
@@ -235,8 +360,25 @@ def _check_options(image, height, width, filter, reference, crop, mean, std, lut
         )
     if not image.is_cuda or torch.version.hip is not None:
         raise ValueError("RGB resampling requires a CUDA tensor")
-    if image.dtype != torch.uint8 or image.ndim not in (3, 4) or image.shape[-1] != 3:
-        raise ValueError("RGB input must be uint8 with shape [H, W, 3] or [N, H, W, 3]")
+    if (
+        image.dtype != torch.uint8
+        or image.ndim not in (3, 4)
+        or image.shape[-1] not in (3, 4)
+    ):
+        raise ValueError(
+            "input must be uint8 RGB or RGBA with shape [H, W, C] or [N, H, W, C]"
+        )
+    if image.shape[-1] == 4 and (
+        reference != "pillow"
+        or mean is not None
+        or lut is not None
+        or patches is not None
+        or pad is not None
+    ):
+        raise ValueError(
+            "RGBA input supports only the pillow reference without "
+            "normalization, patches or padding"
+        )
     if height <= 0 or width <= 0 or any(size <= 0 for size in image.shape):
         raise ValueError("RGB input and output dimensions must be positive")
     if crop is None:
@@ -253,6 +395,10 @@ def _check_options(image, height, width, filter, reference, crop, mean, std, lut
         or left + output_w > width
     ):
         raise ValueError("crop must be a positive rectangle within the resized image")
+    if pad is None:
+        pad = (0, 0)
+    if len(pad) != 2 or min(pad) < 0:
+        raise ValueError("pad must be non-negative (bottom, right)")
     if (mean is None) != (std is None):
         raise ValueError("mean and std must be provided together")
     if mean is not None:
@@ -271,7 +417,7 @@ def _check_options(image, height, width, filter, reference, crop, mean, std, lut
         raise ValueError(
             "lut must be a float32 [3, 256] tensor on the CPU or input device"
         )
-    return crop, mean, std
+    return crop, pad, mean, std
 
 
 def resize_rgb(
@@ -282,19 +428,23 @@ def resize_rgb(
     filter: str,
     reference: str,
     crop: tuple[int, int, int, int] | None = None,
+    pad: tuple[int, int] | None = None,
     mean: tuple[float, float, float] | None = None,
     std: tuple[float, float, float] | None = None,
     lut: torch.Tensor | None = None,
     patches: tuple[int, int, int] | None = None,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Resize CUDA uint8 HWC/NHWC RGB to ``height x width`` bit-exactly.
+    """Resize CUDA uint8 HWC/NHWC RGB or RGBA to ``height x width`` bit-exactly.
 
     ``reference`` names the CPU implementation the output equals bit for bit;
     callers choose it, the kernel never substitutes one for another:
 
     - ``"pillow"``: the installed Pillow ``Image.resize`` with ``filter`` in lanczos,
       bicubic or bilinear (22-bit integer weights). Pillow <13 is supported.
+      RGBA input follows ``Image.resize`` on mode RGBA: it resamples
+      alpha-premultiplied values and returns RGBA, and returns the input
+      unchanged when the size does not change.
     - ``"torchvision"``: ``torchvision.transforms.v2.functional.resize`` on a
       CPU uint8 tensor with ``antialias=True`` (int16 weights), for bicubic or
       bilinear. Torchvision's CUDA path resizes in float32 and differs.
@@ -304,24 +454,30 @@ def resize_rgb(
     depend on accumulation order.
 
     Optional ``crop=(top, left, height, width)`` selects an in-bounds rectangle
-    of the resized image. ``mean`` and ``std`` fuse ``(pixel / 255 - mean) /
+    of the resized image, and ``pad=(bottom, right)`` appends zero pixels below
+    and to the right of it. ``mean`` and ``std`` fuse ``(pixel / 255 - mean) /
     std``; ``lut`` instead maps each (channel, pixel) through a float32
     ``[3, 256]`` table (on the CPU or the input device), for normalization
     formulas that round differently. Either returns float32.
 
-    By default the output is contiguous ``[..., height, width, 3]``.
+    By default the output is contiguous ``[..., height, width, C]``.
     ``patches=(patch_size, merge_size, temporal_patch_size)`` writes the
     Qwen2-VL ``patchify`` layout instead: ``[N * grid_h * grid_w, 3 *
     temporal_patch_size * patch_size**2]``, each pixel repeated over the
-    temporal axis; the output size must divide by ``patch_size * merge_size``.
-    ``out`` receives the result when given (contiguous, matching shape and
-    dtype). Batched inputs share all parameters and may have padded strides.
-    The input is borrowed until the kernels finish on the current CUDA stream.
+    temporal axis; the padded size must divide by ``patch_size * merge_size``.
+    With ``merge_size`` and ``temporal_patch_size`` 1 this is the NaViT layout
+    ``[N * grid_h * grid_w, 3, patch_size, patch_size]``. Normalization,
+    patches and padding take RGB input. ``out`` receives the result when
+    given (contiguous, matching shape and dtype). Batched inputs share all
+    parameters and may have padded strides. The input is borrowed until the
+    kernels finish on the current CUDA stream.
     """
-    crop, mean, std = _check_options(
-        image, height, width, filter, reference, crop, mean, std, lut
+    crop, pad, mean, std = _check_options(
+        image, height, width, filter, reference, crop, mean, std, lut, patches, pad
     )
     top, left, output_h, output_w = crop
+    canvas_h, canvas_w = output_h + pad[0], output_w + pad[1]
+    channels = image.shape[-1]
     normalize = mean is not None or lut is not None
     if mean is not None:
         lut = _normalization(mean, std)
@@ -329,16 +485,16 @@ def resize_rgb(
         lut = lut.contiguous().numpy()
     patch, merge, temporal = patches or (0, 1, 1)
     if patches is not None and (
-        min(patches) <= 0 or output_h % (patch * merge) or output_w % (patch * merge)
+        min(patches) <= 0 or canvas_h % (patch * merge) or canvas_w % (patch * merge)
     ):
-        raise ValueError("patches needs an output size divisible by patch * merge")
+        raise ValueError("patches needs a padded size divisible by patch * merge")
 
     batch_size = image.shape[0] if image.ndim == 4 else 1
-    per_image = output_h * output_w * 3 * temporal
+    per_image = canvas_h * canvas_w * channels * temporal
     if patches is None:
-        shape = (*image.shape[:-3], output_h, output_w, 3)
+        shape = (*image.shape[:-3], canvas_h, canvas_w, channels)
     else:
-        rows = output_h * output_w // (patch * patch)
+        rows = canvas_h * canvas_w // (patch * patch)
         shape = (batch_size * rows, 3 * temporal * patch * patch)
     dtype = torch.float32 if normalize else torch.uint8
     if out is None:
@@ -369,7 +525,12 @@ def resize_rgb(
     )
     target = {"x": width, "y": height}
     source_size = {"x": source_w, "y": source_h}
-    passes = [axis for axis in order if source_size[axis] != target[axis]] or ["y"]
+    passes = [axis for axis in order if source_size[axis] != target[axis]]
+    if not passes and channels == 4:
+        # Image.resize returns a copy, skipping the premultiplied round trip.
+        out.copy_(image[..., top : top + output_h, left : left + output_w, :])
+        return out
+    passes = passes or ["y"]
     offset = {"x": left, "y": top}
     extent = {"x": output_w, "y": output_h}
 
@@ -378,11 +539,20 @@ def resize_rgb(
         for axis in passes
     ]
     uploads = [array for table in tables for array in table[:2]]
+    lut_key = None
+    if mean is not None:
+        lut_key = (mean, std)
+    elif isinstance(lut, np.ndarray):
+        lut_key = lut.tobytes()
     if isinstance(lut, np.ndarray):
         uploads.append(lut)
-    device_arrays = _upload(uploads, image.device)
+    sizes = tuple((source_size[axis], target[axis]) for axis in passes)
+    table_buffer, float_buffer, starts = _device_tables(
+        (filter, reference, sizes, lut_key), uploads, image.device
+    )
+    lut_at = 0
     if isinstance(lut, np.ndarray):
-        lut = device_arrays[-1]
+        lut, lut_at = float_buffer, starts[-1]
     elif lut is not None:
         lut = lut.contiguous()
 
@@ -401,31 +571,43 @@ def resize_rgb(
         last = step == len(passes) - 1
         if last:
             dst = out
+            canvas_rows, canvas_cols = canvas_h, canvas_w
         else:
-            if rows * cols * 3 > _MAX_INDEX:
+            if rows * cols * channels > _MAX_INDEX:
                 raise ValueError("RGB resampling indexes each image with int32 offsets")
             dst = torch.empty(
-                (batch_size, rows, cols, 3), dtype=torch.uint8, device=image.device
+                (batch_size, rows, cols, channels),
+                dtype=torch.uint8,
+                device=image.device,
             )
+            canvas_rows, canvas_cols = rows, cols
         _, _, taps, precision = tables[step]
-        weights, bounds = device_arrays[2 * step : 2 * step + 2]
         # Triton launches on the current device, which need not be the input's.
         with torch.cuda.device(image.device):
-            _resample_pass[(triton.cdiv(rows * cols * 3, 256), batch_size)](
+            _resample_pass[
+                (triton.cdiv(canvas_rows * canvas_cols * channels, 256), batch_size)
+            ](
                 src,
                 dst,
-                weights,
-                bounds,
+                table_buffer,
                 lut if last else None,
+                starts[2 * step],
+                starts[2 * step + 1],
+                lut_at,
                 rows,
                 cols,
+                canvas_rows,
+                canvas_cols,
                 offset["y"] if axis == "y" else other_offset,
                 offset["x"] if axis == "x" else other_offset,
                 *strides,
-                per_image if last else rows * cols * 3,
+                per_image if last else rows * cols * channels,
                 taps,
                 precision,
                 axis == "x",
+                channels,
+                channels == 4 and step == 0,
+                channels == 4 and last,
                 normalize and last,
                 patch if last else 0,
                 merge,
@@ -433,5 +615,5 @@ def resize_rgb(
                 256,
             )
         src = dst
-        strides = (rows * cols * 3, cols * 3, 3, 1)
+        strides = (rows * cols * channels, cols * channels, channels, 1)
     return out

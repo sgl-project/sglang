@@ -455,7 +455,6 @@ class TestCommitGraph(CustomTestCase):
 
 class TestRoundGraphSwitch(CustomTestCase):
     _AUX = (
-        envs.SGLANG_OPT_DFLASH_AUX_GRAPH,
         envs.SGLANG_OPT_DFLASH_AUX_OVERLAP,
         envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY,
     )
