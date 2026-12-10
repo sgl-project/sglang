@@ -34,7 +34,9 @@ logger = logging.getLogger(__name__)
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Prefill admission: `PrefillAdder` and its helpers."""
+"""Prefill admission: fits waiting requests, in the order the schedule planner
+gives, into one prefill batch within the token, KV, request, and state-slot
+budgets. Nothing here depends on the schedule policy."""
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
