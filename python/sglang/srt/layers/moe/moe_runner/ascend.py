@@ -41,7 +41,7 @@ from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
 )
 from sglang.srt.hardware_backend.npu.utils import (
     get_grouped_matmul_swiglu_quant,
-    is_npu_arch22, 
+    is_npu_arch22,
     is_npu_arch35,
 )
 from sglang.srt.runtime_context import get_parallel, process_model_config
