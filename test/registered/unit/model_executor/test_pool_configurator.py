@@ -66,6 +66,7 @@ def _make_model_runner(
     swa_num_kv_heads=None,
     swa_head_dim=None,
     swa_v_head_dim=None,
+    is_hybrid_swa_compress=False,
     swa_full_tokens_ratio=0.5,
     page_size=1,
     mambaish_config=None,
@@ -116,6 +117,7 @@ def _make_model_runner(
     mc.swa_qk_rope_head_dim = swa_qk_rope_head_dim
     mc.attention_arch = AttentionArch.MLA if use_mla_backend else AttentionArch.MHA
     mc.is_hybrid_swa = is_hybrid_swa
+    mc.is_hybrid_swa_compress = is_hybrid_swa_compress
     mc.full_attention_layer_ids = (
         full_attention_layer_ids
         if full_attention_layer_ids is not None
@@ -190,6 +192,7 @@ def _make_model_runner(
         eagle_draft_num_layers=None,
         eagle_draft_swa_num_layers=None,
         dflash_draft_num_layers=None,
+        draft_model_config=None,
     )
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
@@ -632,6 +635,178 @@ class TestHybridSWAConfigurator(CustomTestCase):
         self.assertEqual(full_tokens, expected_full_tokens)
         self.assertLessEqual(allocation_bytes(full_tokens), available)
         self.assertGreater(allocation_bytes(full_tokens + page_size), available)
+
+    def _nvfp4_swa_pool_sizes(
+        self,
+        *,
+        needs_dequant_workspace=False,
+        has_native_fp4_access=True,
+        per_layer_q_heads=None,
+        draft_kv_cache_dtype=None,
+        draft_model_config=None,
+        swa_kv_cache_dtype="auto",
+        **layout,
+    ):
+        """Size an FP4 hybrid SWA pool (2 full + 3 sliding-window layers) for a
+        100 MB budget, with a fake FP4 method that costs 3 bytes per element
+        plus a 1000-byte-per-head workspace. ``draft_kv_cache_dtype`` adds a
+        one-full-layer EAGLE draft that resolves that KV dtype, with
+        ``draft_model_config`` as its own checkpoint config if given, and
+        ``swa_kv_cache_dtype`` as --swa-kv-cache-dtype."""
+        layout = {"num_kv_heads": 4, "head_dim": 64, **layout}
+        mr = _make_model_runner(
+            self,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0, 1],
+            swa_attention_layer_ids=[2, 3, 4],
+            page_size=16,
+            **layout,
+        )
+        mr.kv_cache_dtype = torch.float4_e2m1fn_x2
+        mr.kv_cache_dtype_str = "nvfp4"
+        if swa_kv_cache_dtype != "auto":
+            _publish_config(self, swa_kv_cache_dtype=swa_kv_cache_dtype)
+        if per_layer_q_heads is not None:
+            mr.model_config.hf_text_config = SimpleNamespace(
+                num_attention_heads_per_layer=per_layer_q_heads
+            )
+        if draft_kv_cache_dtype is not None:
+            mr.spec_algorithm.is_eagle.return_value = True
+            mr.spec_algorithm.is_none.return_value = False
+            mr.spec_aux_config.eagle_draft_num_layers = 1
+            mr.spec_aux_config.draft_model_config = draft_model_config
+
+        method = MagicMock()
+        method.compute_cell_size.side_effect = self._fp4_cell_size
+        method.needs_dequant_workspace.return_value = needs_dequant_workspace
+        method.has_native_fp4_access.return_value = has_native_fp4_access
+        with (
+            mock_cpu_env(kv_size=1),
+            patch(
+                "torch._utils._element_size",
+                side_effect=lambda dtype: 2 if dtype == torch.bfloat16 else 1,
+            ),
+            # The real check also requires CUDA, which the CPU runner lacks.
+            patch(
+                "sglang.srt.model_executor.pool_configurator.is_float4_e2m1fn_x2",
+                side_effect=lambda dtype: dtype == torch.float4_e2m1fn_x2,
+            ),
+            patch(
+                "sglang.srt.layers.quantization.fp4_kv_cache_quant_method."
+                "get_kv_cache_quant_method",
+                return_value=method,
+            ),
+            patch(
+                "sglang.srt.model_executor.pool_configurator."
+                "_eagle_draft_kv_cache_dtype",
+                return_value=draft_kv_cache_dtype,
+            ),
+        ):
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
+            )
+
+            cfg = create_memory_pool_configurator(mr)
+            return cfg.calculate_pool_sizes(100_000_000, page_size=16)
+
+    @staticmethod
+    def _fp4_cell_size(head_num, head_dim, num_layers, kv_size):
+        return 3 * head_num * head_dim * num_layers + 1000 * head_num
+
+    def test_nvfp4_prices_each_sub_pool_with_the_fp4_method(self):
+        """An FP4 hybrid SWA pool is priced by the KV quant method (packed data,
+        block scales, and its once-per-pool workspace), not one byte per element."""
+        config = self._nvfp4_swa_pool_sizes()
+
+        used = config.full_max_total_num_tokens * self._fp4_cell_size(
+            4, 64, 2, 1
+        ) + config.swa_max_total_num_tokens * self._fp4_cell_size(4, 64, 3, 1)
+        self.assertLessEqual(used, 100_000_000)
+        self.assertGreater(used, 100_000_000 * 0.99)
+
+    def test_nvfp4_rejects_sliding_window_layout_unlike_full(self):
+        """Both FP4 sub-pools are allocated with the full-attention layout, so a
+        sliding-window layout that differs (Step3p5's head count, Gemma 4's
+        head_dim) is rejected instead of priced at a size it won't get."""
+        for layout in (
+            {"swa_num_kv_heads": 2},
+            {"swa_head_dim": 128, "swa_v_head_dim": 128},
+            {"is_hybrid_swa_compress": True},
+        ):
+            with self.subTest(**layout):
+                with self.assertRaisesRegex(NotImplementedError, "head layout"):
+                    self._nvfp4_swa_pool_sizes(**layout)
+
+    def test_nvfp4_rejects_non_native_attention(self):
+        """Only native NVFP4 attention reads the hybrid SWA pool: FlashInfer
+        dequant-workspace prefill (SM120, or the flashinfer prefill backend)
+        and recipes without native FP4 access (fp4_mx_block16) are rejected."""
+        for flags in (
+            {"needs_dequant_workspace": True},
+            {"has_native_fp4_access": False},
+        ):
+            with self.subTest(**flags):
+                with self.assertRaisesRegex(NotImplementedError, "native FP4"):
+                    self._nvfp4_swa_pool_sizes(**flags)
+
+    def test_nvfp4_rejects_per_layer_query_heads(self):
+        """The native NVFP4 output buffer has one query head count, so a model
+        whose layers differ (Laguna: 48 full, 64 sliding-window) is rejected."""
+        with self.assertRaisesRegex(NotImplementedError, "query head counts"):
+            self._nvfp4_swa_pool_sizes(per_layer_q_heads=[48, 48, 64, 64, 64])
+        # Uniform per-layer heads are fine.
+        self._nvfp4_swa_pool_sizes(per_layer_q_heads=[48] * 5)
+
+    def test_nvfp4_prices_bf16_draft_at_its_own_dtype(self):
+        """A BF16 EAGLE draft under an FP4 target allocates 2 bytes per element,
+        so the sizer charges its full-layer rows at that rate, not the target's
+        FP4 rate."""
+        config = self._nvfp4_swa_pool_sizes(draft_kv_cache_dtype=torch.bfloat16)
+
+        draft_full_per_token = 4 * (64 + 64) * 2
+        used = config.full_max_total_num_tokens * (
+            self._fp4_cell_size(4, 64, 2, 1) + draft_full_per_token
+        ) + config.swa_max_total_num_tokens * self._fp4_cell_size(4, 64, 3, 1)
+        self.assertLessEqual(used, 100_000_000)
+        self.assertGreater(used, 100_000_000 * 0.99)
+
+    def test_nvfp4_prices_draft_at_its_own_geometry(self):
+        """An EAGLE draft with its own checkpoint (8 KV heads of 128) under a
+        4-head FP4 target allocates its own rows, so the sizer charges those:
+        8 * (128 + 128) bytes at FP8, not the target's 4 * (64 + 64)."""
+        draft = SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            head_dim=128,
+            v_head_dim=128,
+            swa_head_dim=128,
+            swa_v_head_dim=128,
+            get_num_kv_heads=lambda tp_size: 8,
+            get_swa_num_kv_heads=lambda tp_size: 8,
+        )
+        config = self._nvfp4_swa_pool_sizes(
+            draft_kv_cache_dtype=torch.float8_e4m3fn, draft_model_config=draft
+        )
+
+        draft_full_per_token = 8 * (128 + 128) * 1
+        used = config.full_max_total_num_tokens * (
+            self._fp4_cell_size(4, 64, 2, 1) + draft_full_per_token
+        ) + config.swa_max_total_num_tokens * self._fp4_cell_size(4, 64, 3, 1)
+        self.assertLessEqual(used, 100_000_000)
+        self.assertGreater(used, 100_000_000 * 0.99)
+
+    def test_nvfp4_with_fp8_swa_layers_prices_swa_rows_at_one_byte(self):
+        """--swa-kv-cache-dtype fp8_e4m3: the full sub-pool is priced by the FP4
+        method, the sliding-window sub-pool at one byte per element and no
+        block scales or workspace."""
+        config = self._nvfp4_swa_pool_sizes(swa_kv_cache_dtype="fp8_e4m3")
+
+        fp8_swa_row = 4 * (64 + 64) * 3
+        used = (
+            config.full_max_total_num_tokens * self._fp4_cell_size(4, 64, 2, 1)
+            + config.swa_max_total_num_tokens * fp8_swa_row
+        )
+        self.assertLessEqual(used, 100_000_000)
+        self.assertGreater(used, 100_000_000 * 0.99)
 
     @patch(
         "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",

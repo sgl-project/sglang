@@ -448,6 +448,59 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
     return dcp_size // execution_width
 
 
+def check_fp4_hybrid_swa_supported(
+    model_config: ModelConfig, quant_method, attn_tp_size: int
+) -> None:
+    """Reject hybrid SWA setups that the FP4 KV pools cannot serve yet.
+
+    Only native NVFP4 attention (trtllm_mha on SM100) is wired up for the
+    hybrid SWA pool. FlashInfer's dequant-workspace prefill (SM120, or a
+    FlashInfer prefill backend) reads one pool through one page table, which
+    neither SWAKVPool nor FlashInfer's sliding-window planner provides.
+    Both FP4 sub-pools are allocated with the full-attention head layout, so
+    sliding-window layers must share it, and the native NVFP4 output buffer
+    is sized for one query head count, so every layer must share that too.
+    """
+    if (
+        quant_method.needs_dequant_workspace()
+        or not quant_method.has_native_fp4_access()
+    ):
+        raise NotImplementedError(
+            "FP4 KV cache with the hybrid SWA pool needs --kv-cache-dtype nvfp4 "
+            "with a prefill backend that reads native FP4 (trtllm_mha on SM100). "
+            "FlashInfer dequant-workspace prefill, used on SM120 and by the "
+            "flashinfer prefill backend, is not supported with the hybrid SWA "
+            "pool yet."
+        )
+    per_layer_q_heads = getattr(
+        getattr(model_config, "hf_text_config", None),
+        "num_attention_heads_per_layer",
+        None,
+    )
+    if per_layer_q_heads and len(set(per_layer_q_heads)) > 1:
+        raise NotImplementedError(
+            "FP4 KV cache with the hybrid SWA pool does not support layers with "
+            "different query head counts yet (num_attention_heads_per_layer "
+            f"has {sorted(set(per_layer_q_heads))})."
+        )
+    swa_layout = (
+        model_config.get_swa_num_kv_heads(attn_tp_size),
+        model_config.swa_head_dim,
+        model_config.swa_v_head_dim,
+    )
+    full_layout = (
+        model_config.get_num_kv_heads(attn_tp_size),
+        model_config.head_dim,
+        model_config.v_head_dim,
+    )
+    if model_config.is_hybrid_swa_compress or swa_layout != full_layout:
+        raise NotImplementedError(
+            "FP4 KV cache does not support SWA layers with their own head "
+            f"layout yet (sliding-window heads, head_dim, v_head_dim {swa_layout}; "
+            f"full attention {full_layout})."
+        )
+
+
 @dataclass(slots=True, kw_only=True)
 class KVCacheConfigurator:
     device: str
@@ -3007,6 +3060,28 @@ class KVCacheConfigurator:
             if self.kv_cache_dtype_str == "mxfp8"
             else mha_pool_class
         )
+        # FP4 recipes own packed data and block scales; both sub-pools share one
+        # method, whose per-layer global scales are indexed by global layer id.
+        # Only FP4 is wired here: other quant methods keep the existing pools.
+        quant_method = self._build_fp4_quant_method(
+            num_layers=self.layer_info.num_effective_layers
+        )
+        if quant_method is not None:
+            check_fp4_hybrid_swa_supported(
+                self.model_config, quant_method, get_parallel().attn_tp_size
+            )
+            kwargs["quant_method"] = quant_method
+        swa_dtype = None
+        if get_exec().kernel.swa_kv_cache_dtype == "fp8_e4m3":
+            if quant_method is None or self.is_hybrid_swa_compress:
+                raise NotImplementedError(
+                    "--swa-kv-cache-dtype fp8_e4m3 needs an NVFP4 KV cache and "
+                    "SWA layers with the full layers' head geometry."
+                )
+            # FP8 SWA layers are plain MHA rows; only the full sub-pool holds
+            # NVFP4 data and block scales.
+            swa_dtype = torch.float8_e4m3fn
+            swa_pool_class = MHATokenToKVPool
         swa_attention_layer_ids = self.layer_info.swa_attention_layer_ids
         full_attention_layer_ids = self.layer_info.full_attention_layer_ids
         # The draft SWA ring must cover the target allocator's full token capacity.
@@ -3020,7 +3095,7 @@ class KVCacheConfigurator:
             size_swa=size_swa,
             page_size=self.pool_page_size,
             dtype=self.kv_cache_dtype,
-            post_capture_active=self.post_capture_kv_active,
+            post_capture_active=self.post_capture_kv_active and quant_method is None,
             head_num=self.model_config.get_num_kv_heads(
                 get_parallel().attn_tp_size, get_parallel().attn_dcp_size
             ),
@@ -3031,6 +3106,8 @@ class KVCacheConfigurator:
             enable_kv_cache_copy=(get_spec().speculative_algorithm is not None),
             token_to_kv_pool_class=swa_pool_class,
             enable_memory_saver=get_exec().features.enable_memory_saver,
+            swa_dtype=swa_dtype,
+            full_kv_pool_class=mha_pool_class if swa_dtype is not None else None,
             **kwargs,
         )
         return token_to_kv_pool

@@ -147,6 +147,35 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         self.assertAlmostEqual(k_scale, 0.012)
         self.assertAlmostEqual(v_scale, 0.018)
 
+    def test_scale_loading_reads_layers_through_get_layers(self):
+        """Llama4ForConditionalGeneration holds a Llama4ForCausalLM as
+        language_model, which has no .layers and exposes get_layers()."""
+        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+            NVFP4KVCacheMethod,
+        )
+
+        attention = SimpleNamespace(
+            layer_id=1,
+            k_scale=torch.tensor(0.002),
+            v_scale=torch.tensor(0.003),
+        )
+        decoder_layers = [SimpleNamespace(self_attn=SimpleNamespace(attn=attention))]
+        model = SimpleNamespace(
+            language_model=SimpleNamespace(get_layers=lambda: decoder_layers)
+        )
+        method = NVFP4KVCacheMethod(num_layers=2, device="cpu")
+
+        with patch(
+            "sglang.srt.layers.quantization.fp4_kv_cache_quant_method.get_platform",
+            return_value=SimpleNamespace(is_sm100=True),
+        ):
+            method.load_scales_from_model(model)
+
+        self.assertEqual(method.get_bmm_scales(0), (1.0, 1.0))
+        k_scale, v_scale = method.get_bmm_scales(1)
+        self.assertAlmostEqual(k_scale, 0.012)
+        self.assertAlmostEqual(v_scale, 0.018)
+
 
 class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):
     """Test the existing block-16 FP4 FP4MXBlock16KVQuantizeUtil roundtrip."""

@@ -495,8 +495,17 @@ class NVFP4KVCacheMethod(KVCacheQuantMethodBase):
             model if hasattr(model, "layers") else resolve_language_model(model)
         )
 
+        # Some causal-LM wrappers (e.g. Llama4ForCausalLM, which
+        # Llama4ForConditionalGeneration holds as language_model) keep the
+        # decoder stack under .model and expose it through get_layers().
+        decoder_layers = (
+            language_model.layers
+            if hasattr(language_model, "layers")
+            else language_model.get_layers()
+        )
+
         attention_layers = []
-        for layer in language_model.layers:
+        for layer in decoder_layers:
             if hasattr(layer, "self_attn"):
                 if hasattr(layer.self_attn, "attn"):
                     attention_layers.append(layer.self_attn.attn)

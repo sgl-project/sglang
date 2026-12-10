@@ -47,7 +47,16 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 "--prefill-kv-cache-dequant-dtype applies only with "
                 "--kv-cache-dtype=nvfp4."
             )
+        if cfg.swa_kv_cache_dtype != "auto":
+            raise ValueError(
+                "--swa-kv-cache-dtype applies only with --kv-cache-dtype=nvfp4."
+            )
         return
+
+    if cfg.swa_kv_cache_dtype != "auto" and cfg.enable_unified_memory:
+        raise ValueError(
+            "--swa-kv-cache-dtype does not support --enable-unified-memory."
+        )
 
     # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
     # runs after the deterministic backend check, so reject the combination here
@@ -79,6 +88,11 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
         )
 
     target_prefill_backend = _NVFP4_PREFILL_BACKEND[requested_dtype]
+    if cfg.swa_kv_cache_dtype != "auto" and target_prefill_backend != "trtllm_mha":
+        raise ValueError(
+            "--swa-kv-cache-dtype requires the trtllm_mha attention backend "
+            "for both prefill and decode (native NVFP4 prefill)."
+        )
     explicit_prefill_backend = cfg.prefill_attention_backend
     if (
         explicit_prefill_backend is not None
@@ -380,6 +394,19 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "SM100 native NVFP4 with trtllm_mha does not yet support "
                 "hierarchical KV cache or LMCache because their host pools do "
                 "not preserve the physical block-scale layout."
+            )
+        # Native NVFP4 prefill raises on a CP batch (trtllm_mha forward_extend);
+        # stop here instead of on the first prompt long enough to shard.
+        if (
+            uses_sm100_trtllm_nvfp4
+            and prefill_backend == "trtllm_mha"
+            and cfg.enable_prefill_cp
+            and cfg.attn_cp_size > 1
+        ):
+            raise ValueError(
+                "SM100 native NVFP4 prefill with trtllm_mha does not yet support "
+                "prefill context parallelism (--enable-prefill-cp with "
+                f"--attn-cp-size {cfg.attn_cp_size})."
             )
 
         if prefill_backend != decode_backend and prefill_backend != "fa4":
