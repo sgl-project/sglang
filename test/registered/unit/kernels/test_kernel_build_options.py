@@ -3,10 +3,11 @@ with: the default build keeps its JIT module, the option adds one define."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from sglang.kernels.ops.attention.dsv4 import topk as topk_module
 from sglang.kernels.ops.communication import sp_collective
+from sglang.kernels.ops.communication.comm_registry import CommRegistry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -46,6 +47,29 @@ class TestKernelBuildOptions(CustomTestCase):
                 "-DSGL_SP_WAIT_TIMEOUT_NS=20000000000ull",
             ],
         )
+
+
+class TestSpCollectiveSetup(CustomTestCase):
+    def test_precompile_builds_the_module_launches_use(self):
+        build = MagicMock()
+        with patch.object(sp_collective, "_jit_module", build):
+            sp_collective.precompile(4, wait_timeout_ns=20_000_000_000)
+            sp_collective.precompile(2)
+        self.assertEqual(build.call_args_list, [call(4, 20_000_000_000), call(2, 0)])
+
+    def test_a_second_communicator_of_one_size_is_declined_without_assert(self):
+        """Under python -O an assert-only check would let it replace the first,
+        and the ops would then run on the wrong group's planes."""
+        registry = CommRegistry("test")
+
+        def provider(name):
+            return lambda: SimpleNamespace(world_size=4, name=name)
+
+        first, second = provider("first"), provider("second")
+        self.assertTrue(registry.try_register(first, world_size=4))
+        self.assertTrue(registry.try_register(first, world_size=4))
+        self.assertFalse(registry.try_register(second, world_size=4))
+        self.assertEqual(registry.get(4).name, "first")
 
 
 if __name__ == "__main__":
