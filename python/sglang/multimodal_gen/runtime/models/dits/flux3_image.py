@@ -80,7 +80,7 @@ from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import set_mixed_precision_policy
 from sglang.srt.environ import envs
-from sglang.srt.utils import add_prefix
+from sglang.srt.layers.utils.common import add_prefix
 
 logger = init_logger(__name__)
 
@@ -211,21 +211,6 @@ def pack(
     )
 
 
-def pack_cfg(
-    text: list[tuple[Tensor, Tensor]],
-    condition: tuple[Tensor, Tensor] | None,
-    image: tuple[Tensor, Tensor],
-    channels: dict[str, int],
-) -> Packed:
-    return pack(
-        [
-            {TEXT: text_tokens, "image_cond": condition, "image": image}
-            for text_tokens in text
-        ],
-        channels,
-    )
-
-
 def flux3_dit_layer_names(module: nn.Module) -> list[str]:
     """Layerwise ModuleList paths. Expand each ModuleDict group per key."""
     names = ["single_blocks", "txt_mode_blocks"]
@@ -289,9 +274,9 @@ _QKV_PARAM_NAMES_MAPPING: dict[str, str | tuple[str, int, int]] = {
     r"(.*)\.q_proj\.input_scale$": (r"\1.to_qkv.input_scale", 0, 3),
     r"(.*)\.k_proj\.input_scale$": (r"\1.to_qkv.input_scale", 1, 3),
     r"(.*)\.v_proj\.input_scale$": (r"\1.to_qkv.input_scale", 2, 3),
-    r"(.*)\.q_proj\.(lora_A|lora_B)$": (r"\1.to_qkv.\2", 0, 3),
-    r"(.*)\.k_proj\.(lora_A|lora_B)$": (r"\1.to_qkv.\2", 1, 3),
-    r"(.*)\.v_proj\.(lora_A|lora_B)$": (r"\1.to_qkv.\2", 2, 3),
+    r"(.*)\.q_proj\.(lora_A|lora_B|alpha)$": (r"\1.to_qkv.\2", 0, 3),
+    r"(.*)\.k_proj\.(lora_A|lora_B|alpha)$": (r"\1.to_qkv.\2", 1, 3),
+    r"(.*)\.v_proj\.(lora_A|lora_B|alpha)$": (r"\1.to_qkv.\2", 2, 3),
 }
 
 

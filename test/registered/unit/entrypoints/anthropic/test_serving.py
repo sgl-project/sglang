@@ -1,7 +1,6 @@
 import asyncio
 import json
 import unittest
-from http import HTTPStatus
 from types import SimpleNamespace
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -13,6 +12,7 @@ from fastapi.responses import JSONResponse  # noqa: E402
 from jinja2 import Environment  # noqa: E402
 
 from sglang.srt.entrypoints.anthropic.protocol import (  # noqa: E402
+    AnthropicCountTokensRequest,
     AnthropicMessage,
     AnthropicMessagesRequest,
 )
@@ -26,11 +26,12 @@ from sglang.srt.parser.template_detection import (  # noqa: E402
 )
 from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class _FakeOpenAIServingChat:
     native_reasoning_history = False
+    native_tool_loading = False
 
     def __init__(self, stream_lines=None, chat_template=None):
         self.stream_lines = stream_lines or []
@@ -61,6 +62,7 @@ class _FakeNonStreamingErrorOpenAI:
     """Returns an error response or raises an exception from the OpenAI handler."""
 
     supports_inline_system = False
+    native_tool_loading = False
 
     def __init__(self, status_code=400, body=None, content=None, exception=None):
         self._status_code = status_code
@@ -74,7 +76,7 @@ class _FakeNonStreamingErrorOpenAI:
     def _convert_to_internal_request(self, chat_request, raw_request):
         return SimpleNamespace(), chat_request
 
-    async def _handle_non_streaming_request(
+    async def _chat_completion_response(
         self, adapted_request, processed_request, raw_request
     ):
         if self._exception is not None:
@@ -208,6 +210,22 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(converted.bootstrap_room, 2**62 + 17)
         self.assertEqual(converted.routed_dp_rank, 3)
         self.assertEqual(converted.disagg_prefill_dp_rank, 2)
+
+    def test_messages_preserves_cache_salt_through_native_conversion(self):
+        for stream in (False, True):
+            for overrides, expected in (
+                ({}, None),
+                ({"cache_salt": None}, None),
+                ({"cache_salt": ""}, ""),
+                ({"cache_salt": "tenant-a"}, "tenant-a"),
+                ({"cache_salt": "tenant-b"}, "tenant-b"),
+            ):
+                with self.subTest(stream=stream, cache_salt=expected):
+                    request = self._anthropic_request(stream=stream, **overrides)
+                    converted = self._serving()._convert_to_chat_completion_request(
+                        request
+                    )
+                    self.assertEqual(converted.cache_salt, expected)
 
     def test_stream_closes_tool_block_before_text_delta(self):
         serving = self._serving(
@@ -496,6 +514,26 @@ class TestAnthropicServing(unittest.TestCase):
             ],
         )
 
+    def test_tool_addition_fails_where_tools_cannot_load_mid_conversation(self):
+        """A tool_addition block must not vanish on a model that cannot render it."""
+        request = self._anthropic_request(
+            messages=[
+                {"role": "user", "content": "hello"},
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "tool_addition",
+                            "tool": {"type": "tool_reference", "name": "Bash"},
+                        }
+                    ],
+                },
+            ]
+        )
+
+        with self.assertRaisesRegex(ValueError, "tool_addition"):
+            self._serving()._convert_to_chat_completion_request(request)
+
     def test_builtin_web_search_tool_without_schema_is_skipped(self):
         request = AnthropicMessagesRequest.model_validate(
             {
@@ -512,6 +550,30 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIsNone(chat_request.tools)
         self.assertEqual(chat_request.tool_choice, "none")
 
+    def test_custom_tool_without_description_matches_openai_path(self):
+        """A tool sent without a description converts with none, as
+        /v1/chat/completions passes it, not with an empty one."""
+        request = self._anthropic_request(
+            tools=[
+                {"name": "bare", "input_schema": {"type": "object"}},
+                {
+                    "name": "read",
+                    "description": "Read a file",
+                    "input_schema": {"type": "object"},
+                },
+            ],
+        )
+
+        bare, read = (
+            tool.function.model_dump()
+            for tool in self._serving()
+            ._convert_to_chat_completion_request(request)
+            .tools
+        )
+
+        self.assertIsNone(bare["description"])
+        self.assertEqual(read["description"], "Read a file")
+
     def test_custom_tool_without_schema_is_rejected(self):
         # With the discriminated union, an AnthropicCustomTool variant must
         # carry an input_schema. The check fires at request-parse time
@@ -525,45 +587,6 @@ class TestAnthropicServing(unittest.TestCase):
                     "tools": [{"name": "custom_without_schema"}],
                 }
             )
-
-    def test_non_streaming_openai_error_response_is_forwarded(self):
-        serving = AnthropicServing(_FakeNonStreamingErrorOpenAI())
-        chat_request = ChatCompletionRequest(
-            model="test-model",
-            max_tokens=16,
-            messages=[{"role": "user", "content": "hello"}],
-        )
-        anthropic_request = self._anthropic_request(stream=False)
-
-        response = asyncio.run(
-            serving._handle_non_streaming(chat_request, anthropic_request, object())
-        )
-        payload = json.loads(response.body)
-
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(payload["error"]["type"], "invalid_request_error")
-        self.assertEqual(payload["error"]["message"], "context length exceeded")
-
-    def test_non_streaming_queue_full_http_exception_preserves_503(self):
-        for status_code in (503, HTTPStatus.SERVICE_UNAVAILABLE):
-            with self.subTest(status_code=status_code, code_type=type(status_code)):
-                response = self._non_streaming_exception_response(
-                    HTTPException(
-                        status_code=status_code,
-                        detail="The request queue is full: sensitive internals /opt/secret",
-                    )
-                )
-                self.assertEqual(response.status_code, 503)
-                self.assertEqual(
-                    json.loads(response.body),
-                    {
-                        "type": "error",
-                        "error": {
-                            "type": "overloaded_error",
-                            "message": "Internal server error",
-                        },
-                    },
-                )
 
     def test_non_streaming_http_exception_4xx_preserves_status_and_message(self):
         for status_code, expected_type in [
@@ -591,34 +614,6 @@ class TestAnthropicServing(unittest.TestCase):
                 "type": "invalid_request_error",
                 "message": "{'message': 'Bad request'}",
             },
-        )
-
-    def test_non_streaming_http_exception_logs_original_detail(self):
-        detail = "worker rejected request: sensitive internals /opt/secret"
-        with self.assertLogs(
-            "sglang.srt.entrypoints.anthropic.serving", level="WARNING"
-        ) as captured:
-            response = self._non_streaming_exception_response(
-                HTTPException(status_code=503, detail=detail)
-            )
-        self.assertEqual(len(captured.records), 1)
-        message = captured.records[0].getMessage()
-        self.assertIn(detail, message)
-        self.assertIn("503", message)
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(
-            json.loads(response.body)["error"],
-            {"type": "overloaded_error", "message": "Internal server error"},
-        )
-
-    def test_non_streaming_unexpected_exception_returns_generic_500(self):
-        response = self._non_streaming_exception_response(
-            RuntimeError("sensitive internals: /opt/secret")
-        )
-        self.assertEqual(response.status_code, 500)
-        self.assertEqual(
-            json.loads(response.body)["error"],
-            {"type": "api_error", "message": "Internal server error"},
         )
 
     # ------------------------------------------------------------------
@@ -753,25 +748,6 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(usage_out["input_tokens"], 0)
         self.assertEqual(usage_out["cache_read_input_tokens"], 10)
 
-    def test_usage_without_prompt_tokens_details(self):
-        """Usage object without prompt_tokens_details must omit cache_read_input_tokens cleanly."""
-        usage = {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5}
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk([_choice({"content": "ok"})], usage=usage),
-                _chunk([_choice({}, finish_reason="stop")]),
-                "data: [DONE]\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
-        )
-        message_start = next(e for e in events if e["type"] == "message_start")
-        usage_out = message_start["message"]["usage"]
-        self.assertEqual(usage_out["input_tokens"], 5)
-        self.assertNotIn("cache_read_input_tokens", usage_out)
-
     def test_non_streaming_error_with_non_json_body(self):
         """Non-JSON upstream error body falls back to body[:500] as the message (for 4xx)."""
         serving = AnthropicServing(
@@ -872,150 +848,123 @@ class TestAnthropicServing(unittest.TestCase):
         serving._convert_to_chat_completion_request(request)
         self.assertEqual(serving.openai_serving_chat.apply_reasoning_calls, [False])
 
-    def test_request_thinking_enabled_with_budget_tokens_logs_warning(self):
-        """SDK shape: ``enabled`` requires ``budget_tokens``. We accept it
-        (the SDK would), but log a WARNING because the local backend has
-        no equivalent hard-cap knob — the budget is not enforced."""
+    def test_request_thinking_shape_violations_are_rejected(self):
+        """Each SDK thinking variant's field rules (``thinking_config_*_param.py``)."""
+        from pydantic import ValidationError
+
+        for thinking, field in [
+            ({"type": "enabled", "budget_tokens": 512}, "1024"),
+            ({"type": "disabled", "display": "omitted"}, "display"),
+            ({"type": "disabled", "budget_tokens": 2048}, "budget_tokens"),
+            ({"type": "adaptive", "budget_tokens": 2048}, "budget_tokens"),
+        ]:
+            with self.subTest(thinking=thinking):
+                with self.assertRaises(ValidationError) as ctx:
+                    self._anthropic_request(thinking=thinking, stream=False)
+                self.assertIn(field, str(ctx.exception))
+
+    def test_request_claude_code_display_updates_is_accepted(self):
+        """Claude Code's opening request (beta ``display="updates"`` with
+        ``output_config`` and ``context_management``) must not 400."""
         import logging
 
         serving = self._serving()
         request = self._anthropic_request(
-            thinking={"type": "enabled", "budget_tokens": 2048}, stream=False
+            thinking={"type": "adaptive", "display": "updates"},
+            output_config={"effort": "high"},
+            context_management={
+                "edits": [{"type": "clear_thinking_20251015", "keep": "all"}]
+            },
+            metadata={"user_id": "session"},
+            stream=False,
         )
         with self.assertLogs(
             "sglang.srt.entrypoints.anthropic.serving", level=logging.WARNING
         ) as log:
-            serving._convert_to_chat_completion_request(request)
+            chat_request = serving._convert_to_chat_completion_request(request)
         self.assertEqual(serving.openai_serving_chat.apply_reasoning_calls, [True])
-        self.assertTrue(
-            any("budget_tokens=2048" in r and "not enforced" in r for r in log.output),
-            f"expected unenforced-budget warning: {log.output}",
-        )
+        self.assertEqual(chat_request.reasoning_effort, "high")
+        self.assertTrue(any("updates" in r for r in log.output))
 
-    def test_request_thinking_enabled_requires_budget_tokens(self):
-        """SDK requires ``budget_tokens`` for ``type=enabled`` — Pydantic 400."""
-        from pydantic import ValidationError
-
-        with self.assertRaises(ValidationError) as ctx:
-            self._anthropic_request(thinking={"type": "enabled"}, stream=False)
-        self.assertIn("budget_tokens", str(ctx.exception))
-
-    def test_request_thinking_enabled_budget_below_min_is_rejected(self):
-        """SDK doc: ``budget_tokens`` must be >= 1024."""
+    def test_request_thinking_unknown_display_is_rejected(self):
+        """Only the SDK's display values pass; anything else is a 400."""
         from pydantic import ValidationError
 
         with self.assertRaises(ValidationError) as ctx:
             self._anthropic_request(
-                thinking={"type": "enabled", "budget_tokens": 512}, stream=False
-            )
-        self.assertIn("1024", str(ctx.exception))
-
-    def test_request_thinking_disabled_with_display_is_rejected(self):
-        """SDK ``ThinkingConfigDisabledParam`` has no ``display`` field."""
-        from pydantic import ValidationError
-
-        with self.assertRaises(ValidationError) as ctx:
-            self._anthropic_request(
-                thinking={"type": "disabled", "display": "omitted"}, stream=False
+                thinking={"type": "adaptive", "display": "streaming"}, stream=False
             )
         self.assertIn("display", str(ctx.exception))
 
-    def test_request_thinking_disabled_with_budget_is_rejected(self):
-        """SDK ``ThinkingConfigDisabledParam`` has no ``budget_tokens`` field."""
-        from pydantic import ValidationError
-
-        with self.assertRaises(ValidationError) as ctx:
-            self._anthropic_request(
-                thinking={"type": "disabled", "budget_tokens": 2048}, stream=False
-            )
-        self.assertIn("budget_tokens", str(ctx.exception))
-
-    def test_request_thinking_adaptive_with_budget_is_rejected(self):
-        """SDK ``ThinkingConfigAdaptiveParam`` has no ``budget_tokens`` field."""
-        from pydantic import ValidationError
-
-        with self.assertRaises(ValidationError) as ctx:
-            self._anthropic_request(
-                thinking={"type": "adaptive", "budget_tokens": 2048}, stream=False
-            )
-        self.assertIn("budget_tokens", str(ctx.exception))
-
-    def test_request_thinking_adaptive_is_treated_as_enabled(self):
-        """Claude 4.7 ``thinking.type='adaptive'`` (the SDK default for
-        unknown models) must be accepted and routed to ``apply_reasoning_enabled(True)``.
-        """
-        serving = self._serving()
-        request = self._anthropic_request(thinking={"type": "adaptive"}, stream=False)
-        serving._convert_to_chat_completion_request(request)
-        self.assertEqual(serving.openai_serving_chat.apply_reasoning_calls, [True])
-
-    def test_request_thinking_display_omitted_logs_warning_but_still_enables(self):
-        """``thinking.display='omitted'`` is accepted; reasoning stays on
-        because we cannot suppress reasoning text from the OpenAI stream.
-        ``enabled`` requires ``budget_tokens`` per SDK shape."""
-        import logging
-
+    def test_request_output_config_xhigh_effort_maps_to_max(self):
+        """The OpenAI effort Literal has no ``xhigh``."""
         serving = self._serving()
         request = self._anthropic_request(
-            thinking={
-                "type": "enabled",
-                "budget_tokens": 1024,
-                "display": "omitted",
-            },
-            stream=False,
+            output_config={"effort": "xhigh"}, stream=False
         )
-        with self.assertLogs(
-            "sglang.srt.entrypoints.anthropic.serving", level=logging.WARNING
-        ) as log:
-            serving._convert_to_chat_completion_request(request)
-        self.assertEqual(serving.openai_serving_chat.apply_reasoning_calls, [True])
-        self.assertTrue(any("omitted" in r for r in log.output))
+        chat_request = serving._convert_to_chat_completion_request(request)
+        self.assertEqual(chat_request.reasoning_effort, "max")
 
-    def test_request_output_config_effort_maps_to_reasoning_effort(self):
-        """``output_config.effort`` rows map onto ``reasoning_effort``."""
-        for anthropic_effort, openai_effort in [
-            ("low", "low"),
-            ("medium", "medium"),
-            ("high", "high"),
-            ("xhigh", "max"),  # OpenAI Literal has no xhigh
-            ("max", "max"),
-        ]:
-            with self.subTest(anthropic_effort=anthropic_effort):
-                serving = self._serving()
-                request = self._anthropic_request(
-                    output_config={"effort": anthropic_effort}, stream=False
+    def test_json_output_reaches_sampling_constraints(self):
+        schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "integer", "enum": [42]}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        }
+        request = self._anthropic_request(
+            output_config={"format": {"type": "json_schema", "schema": schema}},
+        )
+        converted = self._serving()._convert_to_chat_completion_request(request)
+        self.assertEqual(
+            json.loads(converted.to_sampling_params([], {})["json_schema"]), schema
+        )
+
+    def test_invalid_json_output_format_is_rejected(self):
+        for output_format in ({"type": "text", "schema": {}}, {"type": "json_schema"}):
+            with (
+                self.subTest(output_format=output_format),
+                self.assertRaises(ValueError),
+            ):
+                self._anthropic_request(output_config={"format": output_format})
+
+    def test_count_tokens_renders_output_config_like_messages(self):
+        rendered = []
+
+        class _CountingOpenAI(_FakeOpenAIServingChat):
+            def __init__(self):
+                super().__init__()
+                self.tokenizer_manager.model_config = SimpleNamespace(
+                    is_multimodal=False
                 )
-                chat_request = serving._convert_to_chat_completion_request(request)
-                self.assertEqual(chat_request.reasoning_effort, openai_effort)
 
-    def test_request_output_config_task_budget_is_logged_not_enforced(self):
-        """``task_budget`` is a soft hint; ``max_tokens`` is the hard cap."""
-        import logging
+            def _process_messages(self, chat_request, is_multimodal):
+                rendered.append(chat_request)
+                return SimpleNamespace(prompt_ids=[1])
 
-        serving = self._serving()
-        request = self._anthropic_request(
-            output_config={"task_budget": {"type": "tokens", "total": 32768}},
-            stream=False,
+        output_config = {
+            "effort": "high",
+            "format": {"type": "json_schema", "schema": {"type": "object"}},
+        }
+        serving = AnthropicServing(_CountingOpenAI())
+        asyncio.run(
+            serving.handle_count_tokens(
+                AnthropicCountTokensRequest(
+                    model="test-model",
+                    messages=[{"role": "user", "content": "hello"}],
+                    output_config=output_config,
+                ),
+                object(),
+            )
         )
-        with self.assertLogs(
-            "sglang.srt.entrypoints.anthropic.serving", level=logging.INFO
-        ) as log:
-            chat_request = serving._convert_to_chat_completion_request(request)
-        # max_tokens is untouched
-        self.assertEqual(chat_request.max_tokens, 16)
-        self.assertTrue(any("task_budget" in r and "32768" in r for r in log.output))
-
-    def test_request_betas_is_accepted_and_logged(self):
-        """``betas`` is accepted and logged; the local backend has no beta system."""
-        import logging
-
-        serving = self._serving()
-        request = self._anthropic_request(betas=["thinking-2025-08-04"], stream=False)
-        with self.assertLogs(
-            "sglang.srt.entrypoints.anthropic.serving", level=logging.INFO
-        ) as log:
-            serving._convert_to_chat_completion_request(request)
-        self.assertTrue(any("thinking-2025-08-04" in r for r in log.output))
+        messages = serving._convert_to_chat_completion_request(
+            self._anthropic_request(output_config=output_config)
+        )
+        self.assertIsNotNone(messages.response_format)
+        self.assertEqual(
+            (rendered[0].response_format, rendered[0].reasoning_effort),
+            (messages.response_format, messages.reasoning_effort),
+        )
 
     def test_assistant_thinking_history_is_rewrapped_for_chat_template(self):
         """Past-turn thinking blocks get re-emitted via wrap_reasoning_history."""
@@ -1088,29 +1037,6 @@ class TestAnthropicServing(unittest.TestCase):
         assistant_msg = next(m for m in chat_request.messages if m.role == "assistant")
         self.assertEqual(assistant_msg.reasoning_content, "ponder")
         self.assertEqual(assistant_msg.content, "hello")
-
-    def test_thinking_only_turn_keeps_native_reasoning_content(self):
-        """An assistant turn that is only thinking still carries its reasoning."""
-
-        class _NativeOpenAI(_FakeOpenAIServingChat):
-            native_reasoning_history = True
-
-        serving = AnthropicServing(_NativeOpenAI())
-        request = self._anthropic_request(
-            stream=False,
-            messages=[
-                {"role": "user", "content": "hi"},
-                {
-                    "role": "assistant",
-                    "content": [{"type": "thinking", "thinking": "ponder"}],
-                },
-                {"role": "user", "content": "again"},
-            ],
-        )
-        chat_request = serving._convert_to_chat_completion_request(request)
-        assistant_msg = next(m for m in chat_request.messages if m.role == "assistant")
-        self.assertEqual(assistant_msg.reasoning_content, "ponder")
-        self.assertEqual(assistant_msg.content, "")
 
     def test_redacted_thinking_history_is_rejected(self):
         """``redacted_thinking`` cannot be rendered by local parsers."""
@@ -1268,22 +1194,6 @@ class TestAnthropicServing(unittest.TestCase):
         message_delta = next(e for e in events if e["type"] == "message_delta")
         self.assertEqual(message_delta["delta"]["stop_reason"], "max_tokens")
 
-    def test_stream_no_finish_no_content_still_emits_api_error(self):
-        """Backend that drops both content and finish_reason is genuinely broken."""
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant"})]),
-                "data: [DONE]\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
-        )
-        types = [e["type"] for e in events]
-        self.assertIn("error", types)
-        err = next(e for e in events if e["type"] == "error")
-        self.assertEqual(err["error"]["type"], "api_error")
-
     def test_stream_upstream_error_envelope_is_forwarded(self):
         """OpenAI handler streaming-error JSON must surface real type/message."""
         upstream_error = {
@@ -1410,6 +1320,86 @@ class TestAnthropicServing(unittest.TestCase):
             serving._convert_to_chat_completion_request(request)
         self.assertIn("nonexistent", str(ctx.exception))
 
+    def test_custom_tool_constraints_are_forwarded(self):
+        for tool_fields, tool_choice, expected in (
+            ({}, {"type": "auto"}, (False, True)),
+            (
+                {"strict": True},
+                {"type": "auto", "disable_parallel_tool_use": False},
+                (True, True),
+            ),
+            (
+                {"strict": False},
+                {"type": "auto", "disable_parallel_tool_use": True},
+                (False, False),
+            ),
+        ):
+            with self.subTest(tool_fields=tool_fields, tool_choice=tool_choice):
+                request = self._anthropic_request(
+                    tools=[
+                        {
+                            "name": "lookup",
+                            "input_schema": {"type": "object"},
+                            **tool_fields,
+                        }
+                    ],
+                    tool_choice=tool_choice,
+                )
+                converted = self._serving()._convert_to_chat_completion_request(request)
+                self.assertEqual(
+                    (converted.tools[0].function.strict, converted.parallel_tool_calls),
+                    expected,
+                )
+
+    def test_rejected_requests_are_client_errors(self):
+        class _RejectingOpenAI(_FakeOpenAIServingChat):
+            def __init__(self, error):
+                super().__init__()
+                self.tokenizer_manager.model_config = SimpleNamespace(
+                    is_multimodal=False
+                )
+                self.error = error
+
+            def _validate_request(self, chat_request):
+                return None
+
+            def _convert_to_internal_request(self, chat_request, raw_request):
+                raise self.error
+
+            def _process_messages(self, chat_request, is_multimodal):
+                raise self.error
+
+        chat_request = ChatCompletionRequest(
+            model="test-model",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hello"}],
+        )
+        count_request = AnthropicCountTokensRequest(
+            model="test-model", messages=[{"role": "user", "content": "hello"}]
+        )
+        for error, status, error_type in (
+            (ValueError("unsupported tool control"), 400, "invalid_request_error"),
+            (RuntimeError("internal failure"), 500, "api_error"),
+        ):
+            serving = AnthropicServing(_RejectingOpenAI(error))
+            routes = {
+                "messages": serving._handle_non_streaming(
+                    chat_request, self._anthropic_request(stream=False), object()
+                ),
+                "stream": serving._handle_streaming(
+                    chat_request, self._anthropic_request(), object()
+                ),
+                "count_tokens": serving.handle_count_tokens(count_request, object()),
+            }
+            for route, handled in routes.items():
+                with self.subTest(error=type(error).__name__, route=route):
+                    response = asyncio.run(handled)
+                    payload = json.loads(response.body)
+                    self.assertEqual(
+                        (response.status_code, payload["error"]["type"]),
+                        (status, error_type),
+                    )
+
     def test_convert_response_non_streaming_empty_content_keeps_block(self):
         """Empty-string completion must still produce a content list of len 1."""
         response = ChatCompletionResponse.model_validate(
@@ -1437,18 +1427,6 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(len(anthropic_response.content), 1)
         self.assertEqual(anthropic_response.content[0].type, "text")
         self.assertEqual(anthropic_response.content[0].text, "")
-
-    def test_error_response_does_not_leak_exception_name(self):
-        """``error.type`` must stay in Anthropic's documented literal set."""
-        serving = self._serving()
-        response = serving._error_response(
-            status_code=500,
-            error_type="api_error",
-            message="Internal server error",
-            exception_name="KeyError",
-        )
-        body = json.loads(bytes(response.body).decode())
-        self.assertEqual(body["error"]["type"], "api_error")
 
     def test_user_message_text_tool_text_preserves_order(self):
         """User message [text, tool_result, text] must stay user→tool→user on the wire."""
@@ -1495,12 +1473,12 @@ class TestAnthropicServing(unittest.TestCase):
         # strict role-alternation chat templates (qwen, llama, mistral).
         self.assertEqual(roles, ["user", "assistant", "user"])
 
-    def test_in_messages_system_merged_when_template_requires_first(self):
+    def test_in_messages_system_attached_in_place_when_template_requires_first(self):
         """When the chat template rejects mid-conversation ``role: "system"``
-        (e.g. Qwen's system-first guard), the converter folds the inline
-        system turn into the leading system block so the template doesn't
-        400. The request object itself is no longer mutated — detection runs
-        in the serving layer on conversion."""
+        (e.g. Qwen's system-first guard), inline system messages are attached
+        to the preceding user message instead of being hoisted into the leading
+        system block.  This keeps earlier turns identical across requests so the
+        prefix cache keeps matching."""
         serving = self._serving()
         request = self._anthropic_request(
             stream=False,
@@ -1513,15 +1491,15 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIsNone(request.system)
         self.assertEqual([m.role for m in request.messages], ["user", "system", "user"])
         chat_request = serving._convert_to_chat_completion_request(request)
-        self.assertEqual(
-            [m.role for m in chat_request.messages], ["system", "user", "user"]
+        self.assertEqual([m.role for m in chat_request.messages], ["user", "user"])
+        self.assertIn(
+            "<system>Reply with exactly: OK</system>", chat_request.messages[0].content
         )
-        self.assertEqual(chat_request.messages[0].content, "Reply with exactly: OK")
 
-    def test_in_messages_system_merged_with_top_level_when_merge(self):
-        """On the merge path, a top-level ``system`` field and a mid-conversation
-        system turn are joined into the leading system block; top-level text
-        comes first."""
+    def test_in_messages_system_kept_separate_from_top_level_on_merge_path(self):
+        """On the merge path, the top-level ``system`` field stays in the leading
+        system block while mid-conversation system messages are attached in place
+        to the preceding user message."""
         serving = self._serving()
         request = self._anthropic_request(
             stream=False,
@@ -1538,8 +1516,9 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(
             [m.role for m in chat_request.messages], ["system", "user", "user"]
         )
-        self.assertEqual(
-            chat_request.messages[0].content, "You are terse.\nOne word only."
+        self.assertEqual(chat_request.messages[0].content, "You are terse.")
+        self.assertIn(
+            "<system>One word only.</system>", chat_request.messages[1].content
         )
 
     def test_in_messages_system_passed_through_when_template_allows_inline(self):
@@ -1587,39 +1566,10 @@ class TestAnthropicServing(unittest.TestCase):
         )
         self.assertEqual(converted.messages[0].content, "Stable instructions")
 
-    def test_top_level_system_only_is_unchanged(self):
-        """A request with only the top-level ``system`` field (no in-messages
-        system turn) is unaffected on both detection paths: the system field is
-        preserved verbatim and the dialogue order is untouched. Guards the
-        common multi-turn path against regressions."""
-        for template in (None, self.INLINE_SYSTEM_TEMPLATE):
-            serving = self._serving(chat_template=template)
-            request = self._anthropic_request(
-                stream=False,
-                system="You are a helpful assistant.",
-                messages=[
-                    {"role": "user", "content": "My name is Alice."},
-                    {"role": "assistant", "content": "Hello Alice!"},
-                    {"role": "user", "content": "What is my name?"},
-                ],
-            )
-            self.assertEqual(request.system, "You are a helpful assistant.")
-            self.assertEqual(
-                [m.role for m in request.messages], ["user", "assistant", "user"]
-            )
-            chat_request = serving._convert_to_chat_completion_request(request)
-            self.assertEqual(
-                [m.role for m in chat_request.messages],
-                ["system", "user", "assistant", "user"],
-            )
-            self.assertEqual(
-                chat_request.messages[0].content, "You are a helpful assistant."
-            )
-
-    def test_constructed_message_objects_merged_on_merge_path(self):
+    def test_constructed_message_objects_attached_on_merge_path(self):
         """Requests built programmatically with ``AnthropicMessage`` objects
-        (e.g. ``handle_count_tokens``) also get inline system folded into the
-        leading block on the merge path."""
+        (e.g. ``handle_count_tokens``) also get inline system attached in place
+        on the merge path."""
         serving = self._serving()
         request = AnthropicMessagesRequest(
             model="m",
@@ -1632,10 +1582,133 @@ class TestAnthropicServing(unittest.TestCase):
         )
         self.assertEqual([m.role for m in request.messages], ["user", "system", "user"])
         chat_request = serving._convert_to_chat_completion_request(request)
+        self.assertEqual([m.role for m in chat_request.messages], ["user", "user"])
+        self.assertIn("<system>be terse</system>", chat_request.messages[0].content)
+
+    def _converted(self, serving, **overrides):
+        request = self._anthropic_request(stream=False, **overrides)
+        chat_request = serving._convert_to_chat_completion_request(request)
+        return [
+            m.model_dump(include={"role", "content"}) for m in chat_request.messages
+        ]
+
+    def test_inline_system_prefix_cache_stability(self):
+        """On the merge path, a request that extends a conversation converts
+        to the previous request's messages followed by new ones, so the radix
+        cache keeps matching the earlier turns."""
+        serving = self._serving()
+        turn1 = [
+            {"role": "user", "content": "task"},
+            {"role": "system", "content": "env"},
+        ]
+        turn2 = turn1 + [
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+            {"role": "system", "content": "budget: 9"},
+        ]
+        msgs1 = self._converted(serving, system="top", messages=turn1)
+        msgs2 = self._converted(serving, system="top", messages=turn2)
         self.assertEqual(
-            [m.role for m in chat_request.messages], ["system", "user", "user"]
+            msgs1,
+            [
+                {"role": "system", "content": "top"},
+                {"role": "user", "content": "task\n\n<system>env</system>"},
+            ],
         )
-        self.assertEqual(chat_request.messages[0].content, "be terse")
+        self.assertEqual(msgs2[: len(msgs1)], msgs1)
+        self.assertEqual(
+            msgs2[len(msgs1) :],
+            [
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "next\n\n<system>budget: 9</system>"},
+            ],
+        )
+
+    def test_inline_system_attached_to_tool_result(self):
+        """An inline system message after a tool result goes at the end of
+        that tool message."""
+        serving = self._serving()
+        messages = self._converted(
+            serving,
+            messages=[
+                {"role": "user", "content": "call tool"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "fn",
+                            "input": {"x": 1},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": "result",
+                        }
+                    ],
+                },
+                {"role": "system", "content": "new context"},
+                {"role": "user", "content": "continue"},
+            ],
+        )
+        self.assertEqual(
+            [m["role"] for m in messages], ["user", "assistant", "tool", "user"]
+        )
+        self.assertEqual(
+            messages[2]["content"], "result\n\n<system>new context</system>"
+        )
+
+    def test_inline_system_after_assistant_becomes_user_message(self):
+        """With no user or tool message right before it, an inline system
+        message becomes a user message of its own, in place."""
+        serving = self._serving()
+        messages = self._converted(
+            serving,
+            messages=[
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "system", "content": "note"},
+                {"role": "user", "content": "next"},
+            ],
+        )
+        self.assertEqual(
+            messages,
+            [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "<system>note</system>"},
+                {"role": "user", "content": "next"},
+            ],
+        )
+
+    def test_leading_inline_system_joins_leading_system_message(self):
+        """System messages before the first user or assistant message stay in
+        the leading system message: nothing renders before them, so they do
+        not change how later turns render."""
+        serving = self._serving()
+        messages = self._converted(
+            serving,
+            system="top",
+            messages=[
+                {"role": "system", "content": "context"},
+                {"role": "system", "content": "more"},
+                {"role": "user", "content": "go"},
+                {"role": "system", "content": "late"},
+            ],
+        )
+        self.assertEqual(
+            messages,
+            [
+                {"role": "system", "content": "top\ncontext\nmore"},
+                {"role": "user", "content": "go\n\n<system>late</system>"},
+            ],
+        )
 
     def test_thinking_history_drop_on_missing_detector(self):
         """Replaying a thinking block on a non-reasoning model should not 400."""

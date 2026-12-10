@@ -25,14 +25,12 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.bailing_moe_v3 import (
@@ -41,7 +39,6 @@ from sglang.srt.models.bailing_moe_v3 import (
 from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
 from sglang.srt.multimodal.mm_utils import materialize_multimodal_features
 from sglang.srt.runtime_context import get_mm, get_parallel
-from sglang.srt.utils import add_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +63,16 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
         return BailingMoeV3ForCausalLM.shared_experts_fusion_disable_reason(
             hf_config.text_config, quant_config
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config.text_config)
+
+    @staticmethod
+    def shared_experts_unfused_layers(hf_config):
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(
+            hf_config.text_config
         )
 
     def __init__(

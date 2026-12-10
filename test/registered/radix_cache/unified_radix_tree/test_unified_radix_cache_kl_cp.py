@@ -11,7 +11,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=346, stage="extra-b", runner_config="4-gpu-h100")
+register_cuda_ci(est_time=222, stage="extra-b", runner_config="4-gpu-h100")
 
 QWEN3_32B_MODEL = "Qwen/Qwen3-32B"
 
@@ -22,6 +22,8 @@ class TestUnifiedQwen3HiCacheCP(UnifiedRadixTreeTestMixin, CustomTestCase):
     hicache_io_backend = "kernel"
     hicache_mem_layout = "page_first"
     max_running_requests = 32
+    # Leave room for the few-shot prompt in the deliberately small KV pool.
+    gsm8k_max_new_tokens = 9000
     kl_threshold = 0.005
     gsm8k_threshold = 0.7
 

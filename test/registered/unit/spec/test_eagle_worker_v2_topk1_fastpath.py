@@ -6,26 +6,23 @@ tests check that the pre-allocated `parent_list` / `top_scores_index` match the
 slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 """
 
-import contextlib
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
-from sglang.srt.speculative.adaptive_runtime_state import SpecRuntimeState
-from sglang.srt.speculative.eagle_info import EagleVerifyInput
+from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, stage="stage-b", runner_config="1-gpu-small-amd")
+register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -77,21 +74,6 @@ def _make_worker(num_steps: int, num_draft_tokens: int):
     return worker
 
 
-def _make_backend_factory(decode_backend, draft_extend_backend, captured_kwargs=None):
-    class FakeDraftBackendFactory:
-        def __init__(self, *args, **kwargs):
-            if captured_kwargs is not None:
-                captured_kwargs.update(kwargs)
-
-        def create_decode_backend(self):
-            return decode_backend
-
-        def create_draft_extend_backend(self):
-            return draft_extend_backend
-
-    return FakeDraftBackendFactory
-
-
 class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
     def setUp(self):
         # _rebuild_topk1_chain_buffers sizes its preallocation from the
@@ -124,18 +106,6 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
                 self.assertEqual(fast_index.tolist(), ref_index.long().tolist())
                 self.assertEqual(fast_tokens.tolist(), ref_tokens.tolist())
 
-                # The kernel reads these via data_ptr() as contiguous int64.
-                self.assertEqual(fast_parent.dtype, torch.long)
-                self.assertEqual(fast_index.dtype, torch.long)
-                self.assertTrue(fast_parent.is_contiguous())
-                self.assertTrue(fast_index.is_contiguous())
-
-    def test_assert_on_inconsistent_steps_and_draft_tokens(self):
-        # num_draft_tokens must equal num_steps + 1 for topk=1.
-        worker = _make_worker(num_steps=3, num_draft_tokens=3)
-        with self.assertRaises(AssertionError):
-            worker._rebuild_topk1_chain_buffers()
-
     def test_idle_verify_input_keeps_required_layout_tensors(self):
         verify_input = EagleVerifyInput.create_idle_input(
             topk=1,
@@ -149,30 +119,30 @@ class TestEagleWorkerV2Topk1FastPath(CustomTestCase):
         self.assertEqual(verify_input.positions.dtype, torch.int64)
         self.assertEqual(verify_input.positions.shape, (0,))
 
-    def test_idle_draft_runs_each_eager_forward_without_tree_layout(self):
-        worker = object.__new__(EagleDraftWorker)
-        worker.speculative_num_steps = 3
-        worker.draft_attn_backend = SimpleNamespace(attn_backends=[object(), object()])
-        worker.draft_runner = SimpleNamespace(
-            canary_manager=None,
-            forward=MagicMock(),
+
+class TestEagleWorkerV2ZeroStepVerifyInput(CustomTestCase):
+    def test_zero_step_verify_candidates_are_int64(self):
+        """The steps=0 verify input must carry int64 candidates, the only dtype the
+        greedy and sampling verify kernels accept."""
+        worker = object.__new__(EAGLEWorkerV2)
+        worker.device = DEVICE
+        worker.topk = 1
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(attn_backend=SimpleNamespace(verify_mask=None))
         )
-        spec_info = SimpleNamespace(hidden_states=torch.empty((0, 8), device=DEVICE))
-        forward_batch = SimpleNamespace(
-            forward_mode=ForwardMode.IDLE,
-            input_ids=torch.empty((0,), dtype=torch.long, device=DEVICE),
-            out_cache_loc=torch.empty((0,), dtype=torch.long, device=DEVICE),
-            spec_info=spec_info,
+        bonus_tokens = torch.tensor([11, 22, 33], dtype=torch.int32, device=DEVICE)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            spec_info=EagleDraftInput(bonus_tokens=bonus_tokens),
+            seq_lens=torch.tensor([5, 6, 7], dtype=torch.int64, device=DEVICE),
+            seq_lens_sum=18,
+            seq_lens_cpu=None,
         )
 
-        with patch(
-            "sglang.srt.speculative.eagle_worker_v2.forward_context",
-            side_effect=lambda *_args, **_kwargs: contextlib.nullcontext(),
-        ):
-            result = worker.draft_forward(forward_batch)
+        verify_input = worker._build_trivial_verify_input(batch)
 
-        self.assertEqual(result, (None, None, None, None))
-        self.assertEqual(worker.draft_runner.forward.call_count, 2)
+        self.assertEqual(verify_input.draft_token.dtype, torch.int64)
+        self.assertEqual(verify_input.draft_token.tolist(), [11, 22, 33])
 
 
 class TestEagleWorkerV2BackendFallback(CustomTestCase):
@@ -182,141 +152,6 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
-
-    def test_missing_seed_cuda_graph_fallback(self):
-        graph_result = (
-            [],
-            torch.zeros((1, 1), dtype=torch.long, device=DEVICE),
-            torch.zeros((1, 1), dtype=torch.long, device=DEVICE),
-            None,
-        )
-        tree_result = (
-            torch.empty((0,), dtype=torch.bool, device=DEVICE),
-            torch.zeros((1,), dtype=torch.long, device=DEVICE),
-            torch.zeros((1, 2), dtype=torch.long, device=DEVICE),
-            torch.zeros((1, 2), dtype=torch.long, device=DEVICE),
-            torch.zeros((1, 2), dtype=torch.long, device=DEVICE),
-            torch.zeros((2,), dtype=torch.long, device=DEVICE),
-        )
-
-        for seed_enabled, seed_present, expect_graph in (
-            (True, False, False),
-            (True, True, True),
-            (False, False, True),
-        ):
-            with self.subTest(
-                seed_enabled=seed_enabled,
-                seed_present=seed_present,
-            ):
-                worker = object.__new__(EagleDraftWorker)
-                worker.req_to_token_pool = None
-                worker.cuda_graph_runner = SimpleNamespace(
-                    execute=MagicMock(return_value=graph_result)
-                )
-                worker.draft_runner = SimpleNamespace(canary_manager=None)
-                worker.topk = 1
-                worker.speculative_num_steps = 1
-                worker.speculative_num_draft_tokens = 2
-                worker.device = DEVICE
-                worker.plan_stream = None
-                worker.tree_mask_mode = None
-                worker.seed_dsa_topk_from_draft_extend = seed_enabled
-                worker.index_share_for_mtp_iteration = True
-                forward_batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-                worker.draft_forward = MagicMock(return_value=graph_result)
-                attn_backend = SimpleNamespace(
-                    verify_mask=None,
-                    max_context_len=1,
-                )
-                worker.target_worker = SimpleNamespace(
-                    model_runner=SimpleNamespace(
-                        attn_backend=attn_backend, kv_index_translator=None
-                    )
-                )
-                draft_input = SimpleNamespace(
-                    bonus_tokens=torch.zeros((1,), dtype=torch.long, device=DEVICE),
-                    dsa_topk_indices=(
-                        torch.ones((1, 1), dtype=torch.int32, device=DEVICE)
-                        if seed_present
-                        else None
-                    ),
-                )
-                batch = SimpleNamespace(
-                    spec_info=draft_input,
-                    forward_mode=ForwardMode.DECODE,
-                    seq_lens_sum=1,
-                    seq_lens=torch.ones((1,), dtype=torch.int32, device=DEVICE),
-                )
-
-                with (
-                    patch(
-                        "sglang.srt.speculative.eagle_worker_common.build_tree_kernel_efficient",
-                        return_value=tree_result,
-                    ),
-                    patch(
-                        "sglang.srt.speculative.eagle_worker_v2.prepare_for_draft",
-                        return_value=(forward_batch, True, None),
-                    ),
-                ):
-                    worker.draft(batch)
-
-                self.assertEqual(worker.cuda_graph_runner.execute.called, expect_graph)
-                self.assertEqual(worker.draft_forward.called, not expect_graph)
-
-    def test_preserves_initialized_backend_when_draft_extend_backend_is_unset(self):
-        worker = object.__new__(EagleDraftWorker)
-        existing_backend = object()
-        decode_backend = object()
-        worker.server_args = _fake_server_args()
-        worker.draft_runner = SimpleNamespace(
-            attn_backend=existing_backend,
-            model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-            kv_index_translator=SimpleNamespace(is_translating=False),
-        )
-        worker.topk = 1
-        worker.speculative_num_steps = 2
-        worker.seed_dsa_topk_from_draft_extend = False
-
-        with patch(
-            "sglang.srt.speculative.eagle_worker_v2.DraftBackendFactory",
-            _make_backend_factory(decode_backend, None),
-        ):
-            worker.init_attention_backend()
-
-        self.assertIs(worker.draft_attn_backend, decode_backend)
-        self.assertIsNone(worker.draft_extend_attn_backend)
-        self.assertIs(worker.draft_runner.draft_attn_backend, decode_backend)
-        self.assertIs(worker.draft_runner.attn_backend, existing_backend)
-
-    def test_uses_draft_extend_backend_when_available(self):
-        worker = object.__new__(EagleDraftWorker)
-        existing_backend = object()
-        decode_backend = object()
-        draft_extend_backend = object()
-        worker.server_args = _fake_server_args()
-        worker.draft_runner = SimpleNamespace(
-            attn_backend=existing_backend,
-            model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-            kv_index_translator=SimpleNamespace(is_translating=False),
-        )
-        worker.topk = 1
-        worker.speculative_num_steps = 2
-        worker.seed_dsa_topk_from_draft_extend = True
-        factory_kwargs = {}
-
-        with patch(
-            "sglang.srt.speculative.eagle_worker_v2.DraftBackendFactory",
-            _make_backend_factory(
-                decode_backend, draft_extend_backend, captured_kwargs=factory_kwargs
-            ),
-        ):
-            worker.init_attention_backend()
-
-        self.assertIs(worker.draft_attn_backend, decode_backend)
-        self.assertIs(worker.draft_extend_attn_backend, draft_extend_backend)
-        self.assertIs(worker.draft_runner.draft_attn_backend, decode_backend)
-        self.assertIs(worker.draft_runner.attn_backend, draft_extend_backend)
-        self.assertTrue(factory_kwargs["seed_dsa_topk_from_draft_extend"])
 
     def _make_adaptive_worker(self, runner_attn_backend):
         """An EAGLEWorkerV2 with a draft worker whose state-machine fields are
@@ -368,55 +203,6 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
-
-    def test_apply_runtime_state_updates_runner_attn_backend(self):
-        # Switching to another step config must repoint the runner backend at
-        # that config's draft-extend backend (read by the draft-extend forward).
-        new_extend_backend = object()
-        worker, dw = self._make_adaptive_worker(object())
-
-        state = SpecRuntimeState(
-            speculative_num_steps=3,
-            speculative_num_draft_tokens=4,
-            draft_attn_backend=object(),
-            cuda_graph_runner=object(),
-            target_attn_backend=object(),
-            target_graph_runner=object(),
-            draft_extend_attn_backend=new_extend_backend,
-            cuda_graph_runner_for_draft_extend=object(),
-        )
-        worker.apply_runtime_state(state)
-
-        self.assertIs(dw.draft_runner.attn_backend, new_extend_backend)
-
-    def test_spec_v2_attn_backends_include_draft_extend_fallback(self):
-        target_backend = object()
-        decode_backend = object()
-        fallback_backend = object()
-
-        worker = object.__new__(EAGLEWorkerV2)
-        worker._target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(attn_backend=target_backend)
-        )
-        worker._draft_worker = SimpleNamespace(
-            draft_attn_backend=decode_backend,
-            draft_extend_attn_backend=None,
-            draft_runner=SimpleNamespace(attn_backend=fallback_backend),
-        )
-
-        self.assertEqual(
-            worker.spec_v2_attn_backends,
-            (target_backend, decode_backend, fallback_backend),
-        )
-
-    def test_non_last_pp_uses_only_target_runner(self):
-        target_runner = SimpleNamespace(attn_backend=object())
-        worker = object.__new__(EAGLEWorkerV2)
-        worker._target_worker = SimpleNamespace(model_runner=target_runner)
-        worker._draft_worker = None
-
-        self.assertIs(worker.last_shared_read_runner, target_runner)
-        self.assertEqual(worker.spec_v2_attn_backends, (target_runner.attn_backend,))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@
 //
 // Every datacenter recipe on this page is single-node: BF16 and FP8 run TP4 (so
 // four GPUs of an 8-GPU H200/B200/B300 host, or a whole 4-GPU GB300 node).
-// Both RadixArk and NVIDIA NVFP4 recipes use TP1. The AMD cells run TP8.
+// Both RadixArk and NVIDIA NVFP4 recipes use TP1. The AMD BF16 and FP8 cells run
+// TP8; AMD's Quark MXFP4 checkpoint (116 GiB) fits one MI355X, so its cells run TP1.
 // That fits because 6B active
 // params keeps compute small and the N-gram table is the only large weight block.
 // The one multi-node shape is NVFP4 on a pair of DGX Sparks (GB10): the 126 GiB
@@ -27,13 +28,13 @@
 export const config = {
   modelName: "Qwen3.8-Flash-Next",
 
-  supportedHardware: ["h200", "b200", "b300", "gb300", "rtx6000", "dgx-spark", "mi350x", "mi355x"],
+  supportedHardware: ["h200", "b200", "b300", "gb300", "rtxpro6000", "dgx-spark", "mi350x", "mi355x"],
 
   // RTX PRO 6000 (SM120, Blackwell workstation) is not in the shared
   // HARDWARE_CATALOG, so it carries a local vendor override here (same id and
   // label as the Qwen3.8-27B page).
   hardware: [
-    { id: "rtx6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
+    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
   ],
 
   variants: [
@@ -41,7 +42,9 @@ export const config = {
   ],
   // Checkpoint precisions. NVFP4 is SGLang's own Blackwell-only quantization of
   // the BF16 weights (RadixArk), so it has no H200 or AMD cell — SM90 and CDNA4
-  // have no NVFP4 path. AMD serves the upstream BF16 and FP8 repos.
+  // have no NVFP4 path. AMD serves the upstream BF16 and FP8 repos, and on MI355X
+  // also its own Quark MXFP4 export (MXFP4 MoE experts, FP8 attention, FP8 N-gram
+  // table), which is why MXFP4 has no NVIDIA or MI350X cell.
   // Two NVFP4 exports exist: RadixArk's (routed experts NVFP4, everything else
   // BF16 with an FP8 N-gram table) and NVIDIA's ModelOpt MIXED_PRECISION export
   // (NVFP4 experts, FP8 N-gram table, FP8 block-scaled MTP experts). The NVIDIA
@@ -51,10 +54,13 @@ export const config = {
     { id: "fp8",        label: "FP8"          },
     { id: "nvfp4",      label: "NVFP4 (RDXA)" },
     { id: "nvfp4-nvda", label: "NVFP4 (NVDA)" },
+    { id: "mxfp4",      label: "MXFP4"        },
   ],
   // BF16, FP8 and NVFP4 each ship two operating points, low latency adding the
   // in-checkpoint MTP head (NEXTN 3/1/4) on top of the high-throughput shape.
-  // The two AMD platforms ship one recipe each, which parks under `balanced`.
+  // The AMD BF16 and FP8 cells ship one recipe each, which parks under `balanced`;
+  // the MI355X MXFP4 cells ship a low-latency (concurrency 1-2, monokernel) and a
+  // balanced (concurrency 12-24, FP8 KV) point, both with MTP.
   strategies: [
     { id: "low-latency",     label: "Low Latency"     },
     { id: "balanced",        label: "Balanced"        },
@@ -99,8 +105,8 @@ export const config = {
       default: "auto",
       options: [
         { id: "auto", label: "Auto",
-          disabled: (sel) => sel.hw === "dgx-spark" || sel.hw === "rtx6000",
-          disableReason: (sel) => sel.hw === "rtx6000"
+          disabled: (sel) => sel.hw === "dgx-spark" || sel.hw === "rtxpro6000",
+          disableReason: (sel) => sel.hw === "rtxpro6000"
             ? "RTX PRO 6000 (96 GB) only fits this checkpoint with the 47.7 GiB FP8 N-gram table in pinned host RAM; the verified cells pass --ple-offload-embedding explicitly, so On is the only pick."
             : "DGX Spark is unified memory: PLE offload to RAM frees nothing (the pinned table shares the 128 GB pool with the weights). The verified settings are Off for the two-node cells and On (NVMe file) for a single Spark.",
           hints: (sel) => sel.hw === "gb300" && sel.quant === "nvfp4-nvda" && sel.strategy === "low-latency"
@@ -113,7 +119,7 @@ export const config = {
             ? ["--ple-offload-embedding"] : [],
           flags: ["--ple-offload-embedding"] },
         { id: "off",  label: "Off",
-          disabled: (sel) => sel.hw === "rtx6000" || (sel.hw === "dgx-spark" && sel.nodes === "single"),
+          disabled: (sel) => sel.hw === "rtxpro6000" || (sel.hw === "dgx-spark" && sel.nodes === "single"),
           disableReason: (sel) => sel.hw === "dgx-spark"
             ? "A single DGX Spark cannot hold the 126 GiB checkpoint in its 128 GB of unified memory; the verified single-Spark cells keep the 47.7 GiB FP8 N-gram table in a file on the local NVMe (On (NVMe file))."
             : "RTX PRO 6000 (96 GB) cannot hold the 47.7 GiB FP8 N-gram table alongside the other 78 GiB of the checkpoint; the table must be offloaded to pinned host RAM (On).",
@@ -146,6 +152,8 @@ export const config = {
     "default|fp8":   "Qwen/Qwen3.8-Flash-Next-FP8",
     "default|nvfp4": "RadixArk/Qwen3.8-Flash-Next-NVFP4",
     "default|nvfp4-nvda": "nvidia/Qwen3.8-Flash-Next-NVFP4",
+    // AMD's Quark export; the cells pass --quantization quark.
+    "default|mxfp4": "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8",
   },
 
   placeholders: {
@@ -166,7 +174,7 @@ export const config = {
   // exactly rather than drawing a range, so runs stay comparable.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -184,9 +192,10 @@ export const config = {
     ["mmmu_pro_pct", "MMMU-Pro", "%"],
   ],
 
-  // Launch images — this is a day-0 model with no release cut, so both tags are
-  // purpose-built rather than a version. The ROCm build targets CDNA4 (gfx950)
-  // and is not interchangeable with the CUDA one.
+  // Launch images — the CUDA datacenter cells run the v0.5.22 release (the first
+  // with --qsa-indexer-dtype); DGX Spark, RTX PRO 6000 and ROCm keep their
+  // purpose-built tags. The ROCm build targets CDNA4 (gfx950) and is not
+  // interchangeable with the CUDA one.
   // Prepended as `# ...` comments above multi-node commands.
   multiNodeHints: {
     "dgx-spark": [
@@ -199,22 +208,22 @@ export const config = {
   },
 
   dockerImages: {
-    h200:   "lmsysorg/sglang:qwen38flashnext",
+    h200:   "lmsysorg/sglang:latest",
     // DGX Spark and RTX PRO 6000 recipes need the qwen4-main-squashed build
     // (4ccff141db: #38121 mixed-precision loader, file-backed PLE table, and the
     // #36811/#38290 router PDL fix for the GB10 MTP collapse); none of them run
     // on the qwen38flashnext image.
     "dgx-spark": "lmsysorg/sglang:dev-qwen38-next-local",
-    rtx6000: "lmsysorg/sglang:dev-qwen38-next-local",
-    b200:   "lmsysorg/sglang:qwen38flashnext",
-    "b200|nvfp4-nvda": "lmsysorg/sglang:latest",
-    b300:   "lmsysorg/sglang:qwen38flashnext",
-    "b300|nvfp4-nvda": "lmsysorg/sglang:latest",
-    gb300:  "lmsysorg/sglang:qwen38flashnext",
-    "gb300|nvfp4-nvda": "lmsysorg/sglang:latest",
-    "gb300|nvfp4-nvda|low-latency": "lmsysorg/sglang:v0.5.21-cu130@sha256:1f176b3a1dd1205d2a462ab80ea9fc17769a32e53cb6f3c690efa2dc2c384977",
+    rtxpro6000: "lmsysorg/sglang:dev-qwen38-next-local",
+    b200:   "lmsysorg/sglang:latest",
+    b300:   "lmsysorg/sglang:latest",
+    gb300:  "lmsysorg/sglang:latest",
     mi350x: "lmsysorg/sglang-rocm:qwen38flashnext",
     mi355x: "lmsysorg/sglang-rocm:qwen38flashnext",
+    // The MXFP4 cells are the InferenceX-tested ROCm 10 nightly (SGLang 00112d6981,
+    // AITER 581579ab, sgl-amd-mono 48b650ef), which carries the FlyDSL kernels and
+    // the monokernel the cells use.
+    "mi355x|mxfp4": "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261202",
   },
 
   github: {
@@ -264,10 +273,15 @@ export const config = {
     // The in-checkpoint MTP head, trained with multiple steps. Spelled NEXTN
     // with the same 3/1/4 numbers the low-latency cells carry, so the chip
     // derives as already-on there instead of showing a phantom diff.
+    // The MI355X MXFP4 low-latency cell runs `--enable-amd-monokernel`, which
+    // only serves NEXTN 3/1/4, so greedy is disabled there instead of leaving
+    // a command that stops at startup.
     speculative: {
       options: [
         { id: "current", label: "Inherited from base" },
-        { id: "off",     label: "Off (greedy)" },
+        { id: "off",     label: "Off (greedy)",
+          disable: { hw: ["mi355x"], quant: ["mxfp4"], strategy: ["low-latency"] },
+          disableReason: "The MI355X MXFP4 Low Latency recipe runs the FlyDSL monokernel (--enable-amd-monokernel), which needs NEXTN 3/1/4; pick Balanced for a command without speculative decoding." },
         { id: "mtp",     label: "NEXTN / MTP",
           flags: ["--speculative-algorithm NEXTN", "--speculative-num-steps 3",
                   "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4"] },
@@ -301,6 +315,8 @@ export const config = {
         "--linear-attn-decode-backend flashinfer",
         "--linear-attn-verify-backend triton",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -325,6 +341,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -342,6 +360,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -365,6 +385,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -382,6 +404,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -405,6 +429,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -423,6 +449,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -446,6 +474,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -470,6 +500,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -488,6 +520,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -506,6 +540,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -524,6 +560,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -543,6 +581,8 @@ export const config = {
         "--linear-attn-decode-backend flashinfer",
         "--linear-attn-verify-backend triton",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -565,6 +605,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -587,6 +629,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -609,6 +653,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -642,6 +688,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -661,6 +709,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -676,6 +726,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -695,6 +747,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -710,6 +764,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -729,6 +785,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -738,7 +796,7 @@ export const config = {
     {
       match: { hw: "b200", variant: "default", quant: "nvfp4-nvda", strategy: "low-latency", nodes: "single" },
       verified: false,
-      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export. Quantization and MoE backends are selected automatically from the checkpoint.",
+      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export, and v0.5.22 or later for --qsa-indexer-dtype. Quantization and MoE backends are selected automatically from the checkpoint.",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -746,6 +804,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -759,7 +819,7 @@ export const config = {
     {
       match: { hw: "b200", variant: "default", quant: "nvfp4-nvda", strategy: "high-throughput", nodes: "single" },
       verified: false,
-      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export. Quantization and MoE backends are selected automatically from the checkpoint.",
+      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export, and v0.5.22 or later for --qsa-indexer-dtype. Quantization and MoE backends are selected automatically from the checkpoint.",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -767,6 +827,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -775,7 +837,7 @@ export const config = {
     {
       match: { hw: "b300", variant: "default", quant: "nvfp4-nvda", strategy: "low-latency", nodes: "single" },
       verified: false,
-      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export. Quantization and MoE backends are selected automatically from the checkpoint.",
+      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export, and v0.5.22 or later for --qsa-indexer-dtype. Quantization and MoE backends are selected automatically from the checkpoint.",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -783,6 +845,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--speculative-algorithm NEXTN",
         "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
@@ -795,7 +859,7 @@ export const config = {
     {
       match: { hw: "b300", variant: "default", quant: "nvfp4-nvda", strategy: "high-throughput", nodes: "single" },
       verified: false,
-      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export. Quantization and MoE backends are selected automatically from the checkpoint.",
+      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export, and v0.5.22 or later for --qsa-indexer-dtype. Quantization and MoE backends are selected automatically from the checkpoint.",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -803,6 +867,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -812,7 +878,7 @@ export const config = {
       match: { hw: "gb300", variant: "default", quant: "nvfp4-nvda", strategy: "low-latency", nodes: "single" },
       verified: true,
       verificationStatus: (sel) => sel.pleOffload === "off" ? "unverified" : "verified",
-      warn: "Long-context recipe: reserve 224 GiB of host RAM for HiCache, approximately 48 GiB for pinned PLE offload, and loading headroom. See the [Agentic Long-Context Deployment](#agentic-long-context-deployment) section for the qualified launch. The Docker wrapper is adapted from the qualified Slurm/Enroot launch.",
+      warn: "Long-context recipe: reserve 224 GiB of host RAM for HiCache, approximately 48 GiB for pinned PLE offload, and loading headroom. See the [Agentic Long-Context Deployment](#agentic-long-context-deployment) section for the qualified launch. The Docker wrapper is adapted from the qualified Slurm/Enroot launch, which ran v0.5.21 with a BF16 KV cache and BF16 QSA indexer; this recipe uses FP8 for both.",
       env: [
         "PYTHONNOUSERSITE=1",
         "PYTHONUNBUFFERED=1",
@@ -820,7 +886,7 @@ export const config = {
         "SGLANG_TIMEOUT_KEEP_ALIVE=1800",
         "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE=0",
       ],
-      // Omit defaults from the pinned v0.5.21 build: TP/PP/DP/EP=1,
+      // Omit defaults: TP/PP/DP/EP=1,
       // model-name and draft-MoE inheritance, full decode graphs, and
       // the standard Mamba, HiCache, PLE, tokenizer and scheduler settings.
       flags: [
@@ -837,6 +903,8 @@ export const config = {
         "--linear-attn-decode-backend flashinfer",
         "--linear-attn-verify-backend triton",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--mamba-radix-cache-strategy extra_buffer_lazy",
         "--max-mamba-cache-size 480",
         "--mem-fraction-static 0.88",
@@ -851,8 +919,6 @@ export const config = {
         "--cuda-graph-backend-prefill disabled",
         "--cuda-graph-max-bs-decode 96",
         "--cuda-graph-bs-decode 1 2 4 8 16 24 32 40 48 56 64 72 80 88 96",
-        "--kv-cache-dtype bfloat16",
-        "--speculative-draft-kv-cache-dtype bfloat16",
         "--enable-hierarchical-cache",
         "--hicache-size 224",
         "--hicache-write-policy write_back",
@@ -871,7 +937,7 @@ export const config = {
     {
       match: { hw: "gb300", variant: "default", quant: "nvfp4-nvda", strategy: "high-throughput", nodes: "single" },
       verified: false,
-      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export. Quantization and MoE backends are selected automatically from the checkpoint.",
+      warn: "Requires SGLang v0.5.20 or later for this NVIDIA ModelOpt MIXED_PRECISION export, and v0.5.22 or later for --qsa-indexer-dtype. Quantization and MoE backends are selected automatically from the checkpoint.",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -879,6 +945,8 @@ export const config = {
         "--linear-attn-prefill-backend flashinfer",
         "--linear-attn-decode-backend flashinfer",
         "--mamba-ssm-dtype bfloat16",
+        "--kv-cache-dtype fp8_e4m3",
+        "--qsa-indexer-dtype fp8_e4m3",
         "--reasoning-parser auto",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
@@ -1023,7 +1091,7 @@ export const config = {
     // at 8, 19.3 ms at 16 (vs 11.4 / - / 25.6 without MTP); MTP accept length
     // 3.3 of 4 on GSM8K / random prompts, 2.9 on long-form ShareGPT answers.
     {
-      match: { hw: "rtx6000", variant: "default", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "low-latency", nodes: "single" },
       verified: true,
       warn: "Single RTX PRO 6000 (96 GB). Use the lmsysorg/sglang:dev-qwen38-next-local image, the build this cell is verified on. The FP8 N-gram table lives in pinned host RAM: keep >= 64 GB of host memory free and run Docker with --ulimit memlock=-1. The KV pool is ~78k tokens (~4.9k per request at 16 concurrent); lower --max-running-requests for long-context work. See [RTX PRO 6000 notes](#rtx6000-note).",
       env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1"],
@@ -1059,7 +1127,7 @@ export const config = {
     // every check with a 138k-token pool and 2.3 GB at peak, if more KV per
     // request matters than headroom.)
     {
-      match: { hw: "rtx6000", variant: "default", quant: "nvfp4", strategy: "high-throughput", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "high-throughput", nodes: "single" },
       verified: true,
       warn: "Single RTX PRO 6000 (96 GB). Use the lmsysorg/sglang:dev-qwen38-next-local image, the build this cell is verified on. The FP8 N-gram table lives in pinned host RAM: keep >= 64 GB of host memory free and run Docker with --ulimit memlock=-1. At 64 concurrent requests the KV pool is ~98k tokens (~1.5k per request when full); lower --max-running-requests for long-context workloads. See [RTX PRO 6000 notes](#rtx6000-note).",
       env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1"],
@@ -1300,7 +1368,7 @@ export const config = {
     // The smaller fp8 draft leaves a
     // ~170k-token KV pool with MTP (vs ~78k for the RDXA cell).
     {
-      match: { hw: "rtx6000", variant: "default", quant: "nvfp4-nvda", strategy: "low-latency", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4-nvda", strategy: "low-latency", nodes: "single" },
       verified: true,
       warn: "Single RTX PRO 6000 (96 GB). Use the lmsysorg/sglang:dev-qwen38-next-local image: this ModelOpt MIXED_PRECISION export needs the loader from [sgl-project/sglang#38121](https://github.com/sgl-project/sglang/pull/38121), which the qwen38flashnext image does not have. The FP8 N-gram table lives in pinned host RAM: keep >= 64 GB of host memory free and run Docker with --ulimit memlock=-1. The KV pool is ~170k tokens (~10k per request at 16 concurrent). See [RTX PRO 6000 notes](#rtx6000-note).",
       env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1"],
@@ -1328,7 +1396,7 @@ export const config = {
       ],
     },
     {
-      match: { hw: "rtx6000", variant: "default", quant: "nvfp4-nvda", strategy: "high-throughput", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4-nvda", strategy: "high-throughput", nodes: "single" },
       verified: true,
       warn: "Single RTX PRO 6000 (96 GB). Use the lmsysorg/sglang:dev-qwen38-next-local image: this ModelOpt MIXED_PRECISION export needs the loader from [sgl-project/sglang#38121](https://github.com/sgl-project/sglang/pull/38121), which the qwen38flashnext image does not have. The FP8 N-gram table lives in pinned host RAM: keep >= 64 GB of host memory free and run Docker with --ulimit memlock=-1. At 64 concurrent requests the KV pool is ~98k tokens (~1.5k per request when full); lower --max-running-requests for long-context workloads. See [RTX PRO 6000 notes](#rtx6000-note).",
       env: ["PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", "SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK=1"],
@@ -1431,6 +1499,122 @@ export const config = {
         "--mem-fraction-static 0.9",
         "--model-loader-extra-config '{\"enable_multithread_load\": true}'",
         "--trust-remote-code",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    // ==== MXFP4 (AMD Quark export) on MI355X ====
+    // One MI355X (TP1): the 116 GiB checkpoint holds MXFP4 MoE experts (the MTP
+    // head's included), FP8 attention and an FP8 N-gram table. Both cells run
+    // NEXTN MTP with `--attention-backend aiter --page-size 64`, as measured in
+    // SemiAnalysis InferenceX (the "MI355X deployment measured with SemiAnalysis
+    // InferenceX" section of this page lists the higher-concurrency HiCache points).
+    // `SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1` keeps `--mem-fraction-static` as
+    // given instead of the aiter backend's 0.85 scaling for long-context models;
+    // `AITER_GDR_FLYDSL=1` runs the GDN recurrence on the FlyDSL kernels.
+    // `SGLANG_USE_AITER=1` is the ROCm image's default, but a native install
+    // leaves it unset, and it gates the FlyDSL QSA sparse decode and causal conv1d
+    // prefill on gfx950.
+    //
+    // Low latency: concurrency 1-2 on the FlyDSL monokernel (`--enable-amd-monokernel`),
+    // which runs MTP target verify and every draft step for up to 8 running requests.
+    // It needs NEXTN 3/1/4 and this checkpoint, reads the N-gram table on the GPU (no
+    // PLE offload), writes the per-draft SSM states itself (no
+    // `--enable-linear-replayssm-spec`), and takes admission equal to the concurrency.
+    // It reads the experts padded to 768, so `SGLANG_AITER_K3_OPT` stays unset here.
+    {
+      match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "low-latency", nodes: "single" },
+      verified: true,
+      env: [
+        "SGLANG_USE_AITER=1",
+        "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
+        "AITER_GDR_FLYDSL=1",
+      ],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--trust-remote-code",
+        "--tp-size 1",
+        "--quantization quark",
+        "--attention-backend aiter",
+        "--page-size 64",
+        "--kv-cache-dtype auto",
+        "--mamba-ssm-dtype bfloat16",
+        "--json-model-override-args '{\"text_config\": {\"ple_embedding_dtype\": \"float8_e4m3fn\"}}'",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--enable-amd-monokernel",
+        "--mem-fraction-static 0.9",
+        "--chunked-prefill-size 16384",
+        "--max-running-requests 2",
+        "--cuda-graph-max-bs-decode 2",
+        "--scheduler-recv-interval 10",
+        "--stream-interval 50",
+        "--tokenizer-worker-num 6",
+        "--reasoning-parser qwen3",
+        "--tool-call-parser qwen3_coder",
+        "--model-loader-extra-config '{\"enable_multithread_load\": true}'",
+        "--watchdog-timeout 1200",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    // Balanced: concurrency 12-24 on the default path, MTP with ReplaySSM, the N-gram
+    // table offloaded to pinned host memory (`--ple-offload-embedding`, about 82 GB of
+    // weights stay on the GPU; offloading this checkpoint needs the
+    // `--json-model-override-args` value, which declares the table's FP8 storage), FP8
+    // E4M3 target and draft KV caches on the aiter unified-attention kernel, and
+    // admission at twice the concurrency so bursts still decode in a captured graph
+    // (48 for concurrency 24; use 24 at concurrency 12). The Mamba checkpoint interval
+    // of 262144 tokens gives a prompt no interior checkpoints, and the breakable
+    // prefill CUDA graph backend captures the GDN prefill per bucket.
+    // `SGLANG_AITER_K3_OPT=1` keeps the MXFP4 experts at their native width of 640
+    // instead of zero-padding them to 768, so AITER's tuned fused-MoE rows for this
+    // checkpoint bind.
+    {
+      match: { hw: "mi355x", variant: "default", quant: "mxfp4", strategy: "balanced", nodes: "single" },
+      verified: true,
+      env: [
+        "SGLANG_USE_AITER=1",
+        "SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION=1",
+        "AITER_GDR_FLYDSL=1",
+        "SGLANG_USE_AITER_UNIFIED_ATTN=1",
+        "SGLANG_AITER_K3_OPT=1",
+      ],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--trust-remote-code",
+        "--tp-size 1",
+        "--quantization quark",
+        "--attention-backend aiter",
+        "--page-size 64",
+        "--kv-cache-dtype fp8_e4m3",
+        "--mamba-ssm-dtype bfloat16",
+        "--ple-offload-embedding",
+        "--json-model-override-args '{\"text_config\": {\"ple_embedding_dtype\": \"float8_e4m3fn\"}}'",
+        "--speculative-algorithm NEXTN",
+        "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1",
+        "--speculative-num-draft-tokens 4",
+        "--speculative-draft-kv-cache-dtype fp8_e4m3",
+        "--enable-linear-replayssm-spec",
+        "--mem-fraction-static 0.88",
+        "--chunked-prefill-size 16384",
+        "--max-running-requests 48",
+        "--cuda-graph-max-bs-decode 48",
+        "--max-mamba-cache-size 960",
+        "--mamba-radix-cache-strategy extra_buffer_lazy",
+        "--mamba-track-interval 262144",
+        "--cuda-graph-backend-prefill breakable",
+        "--scheduler-recv-interval 10",
+        "--stream-interval 50",
+        "--tokenizer-worker-num 6",
+        "--reasoning-parser qwen3",
+        "--tool-call-parser qwen3_coder",
+        "--model-loader-extra-config '{\"enable_multithread_load\": true}'",
+        "--watchdog-timeout 1200",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

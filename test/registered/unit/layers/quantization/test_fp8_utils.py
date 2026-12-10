@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.fp8 import (
     Fp8MoEMethod,
@@ -25,7 +26,82 @@ from sglang.srt.runtime_context import get_platform
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=9, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
+
+
+class TestFlashinferBmmPrequantContract(unittest.TestCase):
+    def test_e4m3_rows_bypass_quantization_and_restore_producer_dtype(self):
+        for output_dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(output_dtype=output_dtype):
+                self._assert_prequantized_dtype(output_dtype)
+
+    def _assert_prequantized_dtype(self, output_dtype):
+        qinput = torch.empty((2, 4), dtype=torch.float8_e4m3fn, device="cpu")
+        weight = torch.empty((4, 3), dtype=torch.float8_e4m3fn, device="cpu")
+        input_scale = torch.tensor([0.02], device="cpu")
+        weight_scale = torch.tensor([0.01], device="cpu")
+        expected = torch.empty((2, 3), dtype=output_dtype, device="cpu")
+
+        with (
+            patch.object(fp8_utils, "static_quant_fp8") as quantize,
+            patch.object(
+                fp8_utils,
+                "flashinfer_bmm_fp8",
+                return_value=expected,
+                create=True,
+            ) as bmm,
+        ):
+            actual = fp8_utils.apply_fp8_linear_bmm_flashinfer(
+                qinput,
+                weight,
+                weight_scale,
+                input_scale,
+                pre_quant_output_dtype=output_dtype,
+            )
+
+        quantize.assert_not_called()
+        bmm.assert_called_once()
+        got_input, got_weight, got_input_scale, got_weight_scale, got_dtype = (
+            bmm.call_args.args
+        )
+        self.assertEqual(got_input.data_ptr(), qinput.data_ptr())
+        self.assertEqual(tuple(got_input.shape), tuple(qinput.shape))
+        self.assertIs(got_weight, weight)
+        self.assertIs(got_input_scale, input_scale)
+        self.assertIs(got_weight_scale, weight_scale)
+        self.assertIs(got_dtype, output_dtype)
+        self.assertEqual(actual.data_ptr(), expected.data_ptr())
+        self.assertEqual(tuple(actual.shape), (2, 3))
+
+
+class TestFlashinferBmmBiasEpilogueGate(unittest.TestCase):
+    def test_bias_epilogue_starts_at_min_rows(self):
+        """Biased calls below the threshold keep bmm_fp8 + add, which a tuned bmm_fp8
+        makes faster there; both paths give the same output, so only this catches a
+        gate that always or never takes the epilogue."""
+        min_rows = fp8_utils._FP8_BIAS_EPILOGUE_MIN_ROWS
+        for rows, uses_epilogue in ((min_rows - 1, False), (min_rows, True)):
+            with self.subTest(rows=rows):
+                self.assertIs(self._uses_epilogue(rows), uses_epilogue)
+
+    def _uses_epilogue(self, rows):
+        output = torch.zeros((rows, 3), dtype=torch.bfloat16)
+        with (
+            patch.object(
+                fp8_utils, "flashinfer_bmm_fp8", return_value=output, create=True
+            ) as bmm,
+            patch.object(torch, "_scaled_mm", return_value=output) as scaled_mm,
+        ):
+            fp8_utils.apply_fp8_linear_bmm_flashinfer(
+                input=torch.empty((rows, 4), dtype=torch.float8_e4m3fn),
+                weight=torch.empty((4, 3), dtype=torch.float8_e4m3fn),
+                weight_scale=torch.tensor([0.01]),
+                input_scale=torch.tensor([0.02]),
+                bias=torch.zeros(3, dtype=torch.bfloat16),
+                pre_quant_output_dtype=torch.bfloat16,
+            )
+        self.assertNotEqual(bmm.called, scaled_mm.called)
+        return scaled_mm.called
 
 
 class TestMxfp8MoeScaleLayout(CustomTestCase):
@@ -447,6 +523,111 @@ class TestApplyFp8LinearPrequantOutputDtype(CustomTestCase):
 
     def test_prequant_output_dtype(self):
         for dtype in self.DTYPES:
+            with self.subTest(dtype=dtype):
+                self._run(dtype)
+
+
+class TestApplyFp8LinearBmmFlashinferBias(CustomTestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not (
+            torch.cuda.is_available()
+            and fp8_utils.flashinfer_per_tensor_fp8_supported()
+        ):
+            raise unittest.SkipTest(
+                "FlashInfer per-tensor FP8 GEMM needs SM90 or newer"
+            )
+
+    def test_bias_matches_separate_add(self):
+        torch.manual_seed(0)
+        m, k, n = fp8_utils._FP8_BIAS_EPILOGUE_MIN_ROWS, 1024, 3072
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                input = torch.randn(m, k, dtype=dtype, device="cuda")
+                weight = (
+                    torch.randn(n, k, device="cuda")
+                    .mul_(32)
+                    .to(torch.float8_e4m3fn)
+                    .t()
+                )
+                weight_scale = torch.tensor(0.02, dtype=torch.float32, device="cuda")
+                input_scale = torch.tensor(0.025, dtype=torch.float32, device="cuda")
+                bias = torch.randn(n, dtype=dtype, device="cuda")
+
+                args = dict(
+                    input=input,
+                    weight=weight,
+                    weight_scale=weight_scale,
+                    input_scale=input_scale,
+                )
+                out = fp8_utils.apply_fp8_linear_bmm_flashinfer(**args, bias=bias)
+                ref = fp8_utils.apply_fp8_linear_bmm_flashinfer(**args)
+                self.assertEqual(out.dtype, dtype)
+                # The epilogue adds the bias before rounding and the reference after it,
+                # so outputs of magnitude ~20 may differ by one rounding step.
+                torch.testing.assert_close(
+                    out.float(), ref.float() + bias.float(), rtol=1.6e-2, atol=0.5
+                )
+
+
+class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
+    """The SAIL channelwise branch runs DeepGEMM into a bf16 workspace and casts
+    the result back to ``pre_quant_output_dtype``; without that cast every layer
+    of an FP16 model came back as bf16. Pin both activation dtypes plus the bf16
+    fallback, since the CUDA test above never enters this branch."""
+
+    FP8_DTYPE = torch.float8_e4m3fn
+
+    def _run(self, output_dtype):
+        M, K, N = 4, 128, 64
+        qinput = torch.zeros(M, K, dtype=self.FP8_DTYPE, device="cpu")
+        # apply_fp8_linear takes the weight as [K, N] and hands its transpose to
+        # the NT GEMM.
+        weight = torch.zeros(K, N, dtype=self.FP8_DTYPE, device="cpu")
+        # A per-output-channel weight scale is what selects the SAIL branch.
+        weight_scale = torch.ones(N, dtype=torch.float32, device="cpu")
+        input_scale = torch.tensor([1.0], dtype=torch.float32, device="cpu")
+
+        gemm_calls = []
+
+        def fake_gemm_nt_f8f8bf16(a, a_scale, b, b_scale, out):
+            gemm_calls.append((a, b, out))
+            out.fill_(1.0)
+
+        with (
+            patch.object(fp8_utils, "_is_sail", True),
+            patch.object(fp8_utils.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+            patch.object(fp8_utils, "get_device_sm", lambda: 90),
+            patch.object(
+                fp8_utils,
+                "get_platform",
+                lambda: SimpleNamespace(is_sm90=False, is_sm100=False, is_sm120=False),
+            ),
+            patch.object(fp8_utils, "gemm_nt_f8f8bf16", fake_gemm_nt_f8f8bf16),
+            envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
+        ):
+            out = fp8_utils.apply_fp8_linear(
+                input=qinput,
+                weight=weight,
+                weight_scale=weight_scale,
+                input_scale=input_scale,
+                cutlass_fp8_supported=True,
+                pre_quant_output_dtype=output_dtype,
+            )
+
+        expected_dtype = output_dtype if output_dtype is not None else torch.bfloat16
+        self.assertEqual(out.dtype, expected_dtype)
+        self.assertEqual(tuple(out.shape), (M, N))
+
+        self.assertEqual(len(gemm_calls), 1)
+        gemm_a, gemm_b, gemm_out = gemm_calls[0]
+        self.assertEqual(tuple(gemm_a.shape), (M, K))
+        self.assertEqual(tuple(gemm_b.shape), (N, K))
+        # DeepGEMM always accumulates into bf16; only the return is cast.
+        self.assertEqual(gemm_out.dtype, torch.bfloat16)
+
+    def test_prequant_output_dtype(self):
+        for dtype in (torch.bfloat16, torch.float16, None):
             with self.subTest(dtype=dtype):
                 self._run(dtype)
 

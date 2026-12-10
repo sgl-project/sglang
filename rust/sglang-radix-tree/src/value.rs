@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// Implementations should make [`Self::shallow_clone`] cheap. Values are index
 /// descriptors rather than mutable KV data, so sharing immutable storage is
 /// safe for CPU simulation backends.
-pub trait RadixValue: Debug + Sized + 'static {
+pub trait RadixValue: Debug + Send + Sized + 'static {
     /// Number of logical radix atoms represented by this value.
     fn len(&self) -> usize;
 
@@ -19,8 +19,8 @@ pub trait RadixValue: Debug + Sized + 'static {
     }
 
     /// Validate a flat device-index value before publishing it into the tree.
-    /// Backends with a dtype or device must also match the supplied empty value.
-    fn validate_device_indices(&self, len: usize, _device_empty: &Self) -> Result<(), String> {
+    /// Backends with a dtype also check it; the caller checks device placement.
+    fn validate_device_indices(&self, len: usize) -> Result<(), String> {
         if self.len() != len {
             return Err(format!(
                 "size mismatch: got {} for {len} indices",
@@ -47,13 +47,24 @@ pub trait RadixValue: Debug + Sized + 'static {
     /// Concatenate values in path order.
     fn concat(values: &[Self]) -> Self;
 
-    /// Empty value; `UnifiedTreeCore::new` also uses it as the shared empty
-    /// device indices. A backend whose empties need a placement exposes its
-    /// own constructor (Tensor: `new_on_device`).
+    /// Empty value; the default `CacheInitParams::empty_device_indices`. A
+    /// backend whose empties need a placement supplies its own there.
     fn empty() -> Self;
 
     /// Materialize the indices as integers for inspection and canary walks.
     fn to_i64_vec(&self) -> Vec<i64>;
+
+    /// Device indices as a host-pool transfer addresses them. Backends with a
+    /// dtype convert here (Tensor: int64); the default is a handle clone.
+    fn to_transfer_indices(&self) -> Self {
+        self.shallow_clone()
+    }
+
+    /// The Python object the PyO3 binding hands to the cache for this value.
+    #[cfg(feature = "python-extension")]
+    fn into_py_value(self, py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+        pyo3::IntoPyObjectExt::into_py_any(self.to_i64_vec(), py)
+    }
 }
 
 /// Immutable, cheaply sliced list suitable for simulated KV page identifiers.
@@ -104,7 +115,7 @@ impl<T> From<Vec<T>> for PageValue<T> {
 
 impl<T> RadixValue for PageValue<T>
 where
-    T: Copy + Debug + TryInto<i64> + 'static,
+    T: Copy + Debug + Send + Sync + TryInto<i64> + 'static,
 {
     fn len(&self) -> usize {
         self.range.len()
@@ -188,12 +199,9 @@ impl RadixValue for tch::Tensor {
         self.size()[0] as usize
     }
 
-    fn validate_device_indices(&self, len: usize, device_empty: &Self) -> Result<(), String> {
-        if self.kind() != tch::Kind::Int64 || self.device() != device_empty.device() {
-            return Err(format!(
-                "requires int64 values on {:?}",
-                device_empty.device()
-            ));
+    fn validate_device_indices(&self, len: usize) -> Result<(), String> {
+        if self.kind() != tch::Kind::Int64 {
+            return Err("requires int64 values".to_owned());
         }
         if self.size() != [len as i64] {
             return Err(format!(
@@ -234,7 +242,17 @@ impl RadixValue for tch::Tensor {
     }
 
     fn to_i64_vec(&self) -> Vec<i64> {
-        Vec::<i64>::try_from(&self.to(tch::Device::Cpu)).expect("failed to copy radix value to CPU")
+        Vec::<i64>::try_from(&self.to(tch::Device::Cpu))
+            .expect("device values are 1-D int64 tensors")
+    }
+
+    fn to_transfer_indices(&self) -> Self {
+        self.to_kind(tch::Kind::Int64)
+    }
+
+    #[cfg(feature = "python-extension")]
+    fn into_py_value(self, py: pyo3::Python<'_>) -> pyo3::PyResult<pyo3::Py<pyo3::PyAny>> {
+        pyo3::IntoPyObjectExt::into_py_any(crate::python_bindings::PyTensor(self), py)
     }
 }
 

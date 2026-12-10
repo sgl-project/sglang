@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use sglang_radix_tree::{
-    BackupKV, CacheAction, CacheInitParams, ComponentSet, DecLockRefParams, FULL, IncLockRefResult,
+    BackupKV, CacheInitParams, ComponentSet, DecLockRefParams, FULL, IncLockRefResult,
     InsertParams, InsertResult, KeyNamespaceRef, MAMBA, MatchPrefixParams, PageValue, RadixValue,
     SWA, TreeCoreRuntimeError, UnifiedTreeCore,
 };
@@ -18,7 +18,7 @@ fn core(eviction_policy: &str) -> TestCore {
     )
 }
 
-fn insert(core: &mut TestCore, key: &[i64], values: &[u32]) -> InsertResult<PageValue<u32>> {
+fn insert(core: &mut TestCore, key: &[i64], values: &[u32]) -> InsertResult {
     core.insert(&InsertParams {
         rotation_base: None,
         key: &key.to_vec(),
@@ -29,6 +29,8 @@ fn insert(core: &mut TestCore, key: &[i64], values: &[u32]) -> InsertResult<Page
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
         mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
         inserted_len: 0,
         priority: 0,
         track_adopted_ranges: false,
@@ -86,6 +88,8 @@ fn page_value_core_supports_read_only_match_and_continuation_insert() {
             prev_prefix_len: 2,
             swa_evicted_seqlen: 0,
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             inserted_len: 0,
             priority: 0,
             track_adopted_ranges: false,
@@ -178,6 +182,8 @@ fn continuation_insert_rejects_a_host_only_anchor() {
                 prev_prefix_len: 2,
                 swa_evicted_seqlen: 0,
                 mamba_value: None,
+                mamba_host_value: None,
+                allow_missing_mamba: false,
                 inserted_len: 0,
                 priority: 0,
                 track_adopted_ranges: false,
@@ -213,6 +219,8 @@ fn full_kv_prefix_len_is_the_full_hit_not_the_admitted_prefix_on_mamba_trees() {
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
         mamba_value: Some(PageValue::from_vec(vec![7])),
+        mamba_host_value: None,
+        allow_missing_mamba: false,
         inserted_len: 0,
         priority: 0,
         track_adopted_ranges: false,
@@ -237,7 +245,7 @@ fn continuation(
     key: &[i64],
     values: &[u32],
     inserted_len: usize,
-) -> InsertResult<PageValue<u32>> {
+) -> InsertResult {
     tree.insert_suffix_from_node(
         anchor,
         2,
@@ -251,6 +259,8 @@ fn continuation(
             prev_prefix_len: 2,
             swa_evicted_seqlen: 0,
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             inserted_len,
             priority: 0,
             track_adopted_ranges: false,
@@ -258,14 +268,11 @@ fn continuation(
     )
 }
 
-fn backups(result: &InsertResult<PageValue<u32>>) -> Vec<&BackupKV> {
+fn backups(result: &InsertResult) -> Vec<&BackupKV> {
     result
         .cache_actions
         .iter()
-        .filter_map(|action| match action {
-            CacheAction::BackupKV(backup) => Some(backup),
-            _ => None,
-        })
+        .filter_map(|action| action.as_any().downcast_ref::<BackupKV>())
         .collect()
 }
 
@@ -340,12 +347,14 @@ fn continuation_hit_watermarks_match_root_inserts_across_retained_nodes() {
             swa_evicted_seqlen: 0,
             swa_branching_seqlen: None,
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             inserted_len,
             priority: 0,
             track_adopted_ranges: false,
         });
         let suffix_result = continuation(&mut tree, anchor, &key, &[3, 4], inserted_len);
-        let backed_nodes = |result: &InsertResult<PageValue<u32>>| {
+        let backed_nodes = |result: &InsertResult| {
             backups(result)
                 .into_iter()
                 .flat_map(|backup| backup.node_ids.iter().copied())
@@ -366,6 +375,62 @@ fn continuation_hit_watermarks_match_root_inserts_across_retained_nodes() {
             "watermark {inserted_len}, probe length {probe_len}"
         );
     }
+}
+
+#[test]
+fn continuation_backup_chains_match_root_inserts_in_buffer_mode() {
+    // Buffer-only host memory never marks a node backed up, so each chain ends
+    // where the walk's previous one did; the replayed prefix counts as one.
+    let build_tree = || {
+        let mut tree = TestCore::new(
+            CacheInitParams {
+                enable_hicache: true,
+                write_through_threshold: 1,
+                ..Default::default()
+            },
+            vec![FULL],
+        );
+        tree.set_host_memory_buffer_only();
+        let anchor = insert(&mut tree, &[10, 20], &[1, 2])
+            .last_device_node_id
+            .unwrap();
+        (tree, anchor)
+    };
+    let (mut root_tree, _) = build_tree();
+    let (mut tree, anchor) = build_tree();
+    let key = [10, 20, 30, 40];
+    let root_result = insert(&mut root_tree, &key, &[1, 2, 3, 4]);
+    let suffix_result = continuation(&mut tree, anchor, &key, &[3, 4], 0);
+    let chains = |result: &InsertResult| {
+        backups(result)
+            .into_iter()
+            .map(|backup| backup.node_ids.clone())
+            .collect::<Vec<_>>()
+    };
+    let leaf = suffix_result.last_device_node_id.unwrap();
+    assert_eq!(chains(&suffix_result), vec![vec![anchor], vec![leaf]]);
+    assert_eq!(chains(&suffix_result), chains(&root_result));
+}
+
+#[test]
+fn empty_suffix_continuation_reports_the_replayed_backup() {
+    let mut tree = TestCore::new(
+        CacheInitParams {
+            enable_hicache: true,
+            write_through_threshold: 2,
+            ..Default::default()
+        },
+        vec![FULL],
+    );
+    let anchor = insert(&mut tree, &[10, 20], &[1, 2])
+        .last_device_node_id
+        .unwrap();
+    // Nothing is inserted, but the retained prefix still counts its second hit.
+    let result = continuation(&mut tree, anchor, &[10, 20], &[], 0);
+    assert_eq!((result.prefix_len, result.total_len), (2, 2));
+    assert_eq!(result.last_device_node_id, Some(anchor));
+    assert!(result.mamba_exist);
+    assert_eq!(backups(&result)[0].node_ids, vec![anchor]);
 }
 
 #[test]
@@ -391,6 +456,8 @@ fn empty_insert_leaves_the_donated_mamba_slot_with_the_caller() {
         prev_prefix_len: 0,
         swa_evicted_seqlen: 0,
         mamba_value: Some(PageValue::from_vec(vec![7])),
+        mamba_host_value: None,
+        allow_missing_mamba: false,
         inserted_len: 0,
         priority: 0,
         track_adopted_ranges: false,
@@ -402,7 +469,16 @@ fn empty_insert_leaves_the_donated_mamba_slot_with_the_caller() {
 #[test]
 fn every_eviction_policy_operates_without_torch() {
     for policy in [
-        "lru", "lfu", "fifo", "mru", "filo", "priority", "slru", "tlru",
+        "lru",
+        "lfu",
+        "fifo",
+        "mru",
+        "filo",
+        "priority",
+        "slru",
+        "tlru",
+        "joint_lru",
+        "state_cost",
     ] {
         let mut tree = core(policy);
         insert(&mut tree, &[10, 20], &[1, 2]);
@@ -451,6 +527,8 @@ fn inserted_values_do_not_retain_the_caller_buffer() {
             prev_prefix_len: 2,
             swa_evicted_seqlen: 0,
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             inserted_len: 0,
             priority: 0,
             track_adopted_ranges: false,
@@ -491,6 +569,8 @@ fn continuation_insert_preserves_rotation_checks_before_prefix_side_effects() {
         swa_evicted_seqlen: 0,
         swa_branching_seqlen: None,
         mamba_value: None,
+        mamba_host_value: None,
+        allow_missing_mamba: false,
         inserted_len: 0,
         priority: 0,
         track_adopted_ranges: true,
@@ -546,6 +626,8 @@ fn page_value_swa_window_validates_and_attaches_loaded_indices() {
             swa_evicted_seqlen: 4,
             swa_branching_seqlen: None,
             mamba_value: None,
+            mamba_host_value: None,
+            allow_missing_mamba: false,
             inserted_len: 0,
             priority: 0,
             track_adopted_ranges: false,

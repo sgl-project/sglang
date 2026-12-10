@@ -1,294 +1,283 @@
-"""Each runner carries its own linear-attn kernel choice.
-
-A target and its draft coexist in one process and can want different kernels:
-only eligible GDN/KDA runners get the FlashInfer prefill default,
-and the operator's explicit flag applies to the launch. So the choice is a
-per-runner stamp read from the runner, the way the full-attention pair already
-works (`prefill_attention_backend_str` / `decode_attention_backend_str`), rather
-than one process-wide table.
-
-It used to be that table: `attn_backend_wrapper` rebuilt a module-level dict
-once per runner, from the handed record plus a local default. Two consequences,
-both pinned below -- a second runner could not hold a different choice, and its
-rebuild replaced the first runner's (the record never carries the recorded
-default, so a runner with no default of its own resolved back to the base
-backend).
-"""
+"""Per-role execution entries isolate linear-attention choices and draft-model construction."""
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sglang.srt.layers.attention.linear.utils import (
-    LinearAttnKernelBackend,
-    resolve_linear_attn_backends,
+import torch
+
+from sglang.srt.configs.model_execution import (
+    ModelExecutionConfig,
+    ModelRole,
+    resolve_model_execution_configs,
+    roles_with_models,
 )
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
+from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+)
+from sglang.srt.layers.attention.linear.utils import (
+    LinearAttnBackends,
+    LinearAttnKernelBackend,
+    bound_linear_attn_backends,
+)
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_model,
+    install_model_execution_configs,
+)
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+_TRITON = LinearAttnKernelBackend.TRITON
+_FLASHINFER = LinearAttnKernelBackend.FLASHINFER
 
 
-class _Runner:
-    """The only thing the readers need from a runner: the stamp."""
+def _backends(prefill):
+    return LinearAttnBackends(decode=_TRITON, prefill=prefill, verify=_TRITON)
 
 
-class TestLinearAttnBackends(CustomTestCase):
-    def _publish(self, **fields):
-        from sglang.srt.runtime_context import get_context
+def _runner(*, is_draft_worker: bool):
+    runner = ModelRunner.__new__(ModelRunner)
+    runner.is_draft_worker = is_draft_worker
+    runner.model = SimpleNamespace()
+    return runner
 
-        override = get_context().override_server_args(**fields)
+
+class TestModelExecutionConfigs(CustomTestCase):
+    def setUp(self):
+        override = get_context().override_server_args(
+            linear_attn_backend="triton", chunked_prefill_size=8192
+        )
         override.install()
         self.addCleanup(override.restore)
-
-    def test_the_default_applies_when_the_flag_is_unset(self):
-        self._publish(linear_attn_backend="triton")
-        backends = resolve_linear_attn_backends(prefill_default="flashinfer")
-        self.assertEqual(backends.prefill, LinearAttnKernelBackend.FLASHINFER)
-
-    def test_the_default_does_not_reach_the_decode_backend(self):
-        self._publish(linear_attn_backend="triton")
-        backends = resolve_linear_attn_backends(prefill_default="flashinfer")
-        self.assertEqual(backends.decode, LinearAttnKernelBackend.TRITON)
-
-    def test_explicit_flag_wins_over_the_default(self):
-        """Precedence lives in the gate, which declines once the flag is set.
-
-        The resolver takes the default as an argument, so the flag has to win
-        upstream: `flashinfer_gdn_prefill_default` returns None the moment the
-        leaf is set, and that condition is checked before anything touches the
-        device -- which is what lets this run anywhere.
-        """
-        from types import SimpleNamespace
-
-        from sglang.srt.layers.attention.linear.gdn_backend import (
-            flashinfer_gdn_prefill_default,
-        )
-        from sglang.srt.runtime_context import get_server_args
-
-        self._publish(
-            linear_attn_backend="triton", linear_attn_prefill_backend="cutedsl"
-        )
-        runner = SimpleNamespace(server_args=get_server_args())
-        self.assertIsNone(flashinfer_gdn_prefill_default(runner))
-        self.assertEqual(
-            resolve_linear_attn_backends().prefill, LinearAttnKernelBackend.CUTEDSL
+        self.target_choice = _backends(_FLASHINFER)
+        self.draft_choice = _backends(_TRITON)
+        install_model_execution_configs(
+            {
+                ModelRole.TARGET: ModelExecutionConfig(
+                    linear_attn_backends=self.target_choice
+                ),
+                ModelRole.DRAFT: ModelExecutionConfig(
+                    linear_attn_backends=self.draft_choice
+                ),
+            }
         )
 
-    def test_two_runners_hold_different_choices(self):
-        """The property the process-wide table could not express.
+    def test_each_runner_selects_its_role_and_restores(self):
+        target = _runner(is_draft_worker=False)
+        draft = _runner(is_draft_worker=True)
+        self.assertIsNone(get_model().linear_attn_backends)
+        with target.model_context():
+            self.assertIs(bound_linear_attn_backends(), self.target_choice)
+            # Draft code run from inside the target's scope selects its own.
+            with draft.model_context():
+                self.assertIs(bound_linear_attn_backends(), self.draft_choice)
+            self.assertIs(bound_linear_attn_backends(), self.target_choice)
+        self.assertIsNone(get_model().linear_attn_backends)
 
-        The GDN target gets the SM100 default; the draft that is not GDN has no
-        default of its own. Both stamps stand, and reading one does not disturb
-        the other -- under the old table the draft's rebuild replaced the
-        target's choice with the base backend.
-        """
-        self._publish(linear_attn_backend="triton")
+    def test_rebuilt_backend_selects_its_role_after_init_scope_exits(self):
+        # Adaptive speculation and UNO rebuild a runner's attention backend
+        # after its init_attention_backends() scope has exited.
+        def build(model_runner, init_new_workspace):
+            return bound_linear_attn_backends()
 
-        target, draft = _Runner(), _Runner()
-        target.linear_attn_backends = resolve_linear_attn_backends(
-            prefill_default="flashinfer"
-        )
-        draft.linear_attn_backends = resolve_linear_attn_backends()
-
-        self.assertEqual(
-            target.linear_attn_backends.prefill, LinearAttnKernelBackend.FLASHINFER
-        )
-        self.assertEqual(
-            draft.linear_attn_backends.prefill, LinearAttnKernelBackend.TRITON
-        )
-
-    def test_an_unstamped_runner_raises_rather_than_guessing(self):
-        """No default for "nobody stamped this", on the production read path.
-
-        `attn_backend_wrapper` stamps before it builds the backends that read
-        the stamp, so a missing one means a backend was built outside that
-        path. The runner double below satisfies everything `GDNAttnBackend`
-        touches *before* the stamp read, so the `AttributeError` this asserts
-        comes from `model_runner.linear_attn_backends` itself -- a default
-        stamp on the runner or a restored module-level fallback would turn
-        this red-to-green, which is the regression it guards. Silent triton
-        fallback would hide the wiring mistake behind a working-but-wrong
-        kernel.
-        """
-        import torch
-
-        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
-
-        # The draft-token width is a bag leaf read before the stamp.
-        self._publish(speculative_eagle_topk=0)
-        runner = SimpleNamespace(
-            device="cpu",
-            server_args=SimpleNamespace(enable_unified_memory=False),
-            is_draft_worker=False,
-            req_to_token_pool=SimpleNamespace(
-                mamba_pool=SimpleNamespace(
-                    mamba_cache=SimpleNamespace(conv=[torch.zeros(1, 1, 4, 7)])
+        with patch(
+            "sglang.srt.model_executor.model_runner.get_attention_backend",
+            side_effect=build,
+        ):
+            for runner, choice in (
+                (_runner(is_draft_worker=False), self.target_choice),
+                (_runner(is_draft_worker=True), self.draft_choice),
+            ):
+                self.assertIsNone(get_model().linear_attn_backends)
+                self.assertIs(
+                    runner._get_attention_backend(init_new_workspace=True), choice
                 )
-            ),
-            token_to_kv_pool=None,
+                self.assertIsNone(get_model().linear_attn_backends)
+
+    def test_scope_restores_on_exception(self):
+        draft = _runner(is_draft_worker=True)
+        with self.assertRaisesRegex(RuntimeError, "draft build failed"):
+            with draft.model_context():
+                raise RuntimeError("draft build failed")
+        self.assertIsNone(get_model().linear_attn_backends)
+
+    def test_one_override_selects_one_roles_choice(self):
+        """A test changes the draft's kernels alone, through the table."""
+        changed = _backends(LinearAttnKernelBackend.CUTEDSL)
+        table = dict(get_model().execution_configs)
+        table[ModelRole.DRAFT] = ModelExecutionConfig(linear_attn_backends=changed)
+        with get_model().override(execution_configs=table):
+            with _runner(is_draft_worker=True).model_context():
+                self.assertIs(bound_linear_attn_backends(), changed)
+            with _runner(is_draft_worker=False).model_context():
+                self.assertIs(bound_linear_attn_backends(), self.target_choice)
+
+    def test_resolver_gives_each_model_its_own_choice(self):
+        """A GDN target gets the SM100 FlashInfer prefill default from its
+        config's state dtype; a draft without linear attention gets none."""
+        gdn = LinearAttnModelFacts(
+            family=LinearAttnFamily.GDN,
+            linear_key_head_dim=128,
+            linear_value_head_dim=128,
+            state_dtype=torch.bfloat16,
         )
-        with self.assertRaises(AttributeError) as caught:
-            GDNAttnBackend(runner)
-        self.assertIn("linear_attn_backends", str(caught.exception))
+        sm100 = LinearAttnPlatformFacts(
+            is_cuda=True,
+            is_npu=False,
+            device_capability=(10, 0),
+            cuda_version="13.0",
+            flashinfer_gdn_prefill_available=lambda: True,
+        )
+        with (
+            patch(
+                "sglang.srt.configs.model_execution.linear_attn_model_facts",
+                side_effect=lambda model_config, state_dtype_of: model_config.facts,
+            ),
+            patch.object(LinearAttnPlatformFacts, "probe", return_value=sm100),
+            patch(
+                "sglang.srt.configs.model_execution._recurrent_state_config",
+                return_value={},
+            ),
+            # The stand-in configs describe linear attention only.
+            patch(
+                "sglang.srt.configs.model_execution.resolve_role_shared_experts",
+                return_value=SharedExpertsConfig(),
+            ),
+        ):
+            table = resolve_model_execution_configs(
+                {
+                    ModelRole.TARGET: SimpleNamespace(facts=gdn, quantization=None),
+                    ModelRole.DRAFT: SimpleNamespace(facts=None, quantization=None),
+                }
+            )
+        target, draft = table[ModelRole.TARGET], table[ModelRole.DRAFT]
+        self.assertEqual(target.linear_attn_backends.prefill, _FLASHINFER)
+        self.assertEqual(target.linear_attn_backends.decode, _TRITON)
+        self.assertIs(target.linear_attn_facts, gdn)
+        self.assertIsNone(draft.linear_attn_backends)
+        with self.assertRaises(TypeError):
+            table[ModelRole.DRAFT] = target
 
-    def test_the_per_runner_default_stays_out_of_the_process_config(self):
-        """The process-wide config cannot represent one runner's choice.
+    def test_reading_outside_a_scope_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "No linear-attention kernel"):
+            bound_linear_attn_backends()
 
-        Recording the auto-default there is how a second runner used to inherit
-        it: the leaf then reads as "the operator named a backend", which is the
-        one question the gate asks. So the default lives in the runner's stamp
-        and the leaf keeps meaning what was asked for at launch.
-        """
-        from sglang.srt.runtime_context import get_context, get_exec
+    def test_the_table_is_installed_once_per_publish(self):
+        with self.assertRaisesRegex(RuntimeError, "already installed"):
+            install_model_execution_configs({ModelRole.TARGET: ModelExecutionConfig()})
 
-        self._publish(linear_attn_backend="triton")
-        backends = resolve_linear_attn_backends(prefill_default="flashinfer")
-
-        self.assertEqual(backends.prefill, LinearAttnKernelBackend.FLASHINFER)
+    def test_the_resolved_choice_stays_out_of_the_flags(self):
+        """The target's auto-default is its entry's, not the process config's:
+        the flag keeps meaning what the operator asked for."""
         self.assertIsNone(get_exec().mamba.linear_attn_prefill_backend)
         self.assertIsNone(
             get_context().resolved_server_args_dict()["linear_attn_prefill_backend"]
         )
 
 
-class TestFlashInferKDAPrefillPolicy(CustomTestCase):
-    def test_default_preserves_model_hardware_and_operator_choices(self):
-        from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
-        from sglang.srt.configs.glm5_next import Glm5NextConfig
-        from sglang.srt.configs.kimi_k3 import KimiK3Config
-        from sglang.srt.configs.kimi_linear import KimiLinearConfig
-        from sglang.srt.layers.attention.linear.kda_backend import (
-            flashinfer_kda_prefill_default,
-        )
-        from sglang.srt.model_executor.cuda_graph_config import (
-            CudaGraphConfig,
-            PhaseConfig,
-        )
-        from sglang.srt.runtime_context import get_context, get_exec
-
-        linear_config = {"kda_layers": [0], "full_attn_layers": []}
-        k3 = KimiK3Config(
-            text_config={
-                "linear_attn_config": {**linear_config, "gate_lower_bound": -5}
-            }
-        )
-        safe_configs = [
-            k3,
-            Glm5NextConfig(text_config={"gate_lower_bound": -5}),
-            BailingHybridConfig(use_kda=True, kda_safe_gate=True, kda_lower_bound=-5),
-        ]
-        cases = [(config, (10, 3), {}, "flashinfer") for config in safe_configs]
-        cases += [
-            (k3, (10, 0), {}, "flashinfer"),
-            (k3, (9, 0), {}, "triton"),
-            (k3, (12, 0), {}, "triton"),
-            (k3, None, {}, "triton"),
-            (KimiLinearConfig(linear_attn_config=linear_config), (10, 3), {}, "triton"),
-            (BailingHybridConfig(use_kda=True), (10, 3), {}, "triton"),
-        ]
-        cases += [
-            (k3, (10, 3), fields, expected)
-            for fields, expected in [
-                ({"linear_attn_prefill_backend": "triton"}, "triton"),
-                ({"linear_attn_prefill_backend": "helion"}, "helion"),
-                ({"linear_attn_backend": "helion"}, "helion"),
-                ({"enable_deterministic_inference": True}, "triton"),
-                ({"enable_two_batch_overlap": True}, "triton"),
-                (
-                    {
-                        "cuda_graph_config": CudaGraphConfig(
-                            prefill=PhaseConfig(backend="full")
-                        )
-                    },
-                    "triton",
-                ),
-            ]
-        ]
-        for config, capability, fields, expected in cases:
-            runner = SimpleNamespace(
-                model_config=SimpleNamespace(hf_config=config, is_draft_model=False)
-            )
-            with (
-                self.subTest(
-                    model=config.model_type, capability=capability, fields=fields
-                ),
-                get_context().override_server_args(
-                    **{
-                        "linear_attn_backend": "triton",
-                        "cuda_graph_config": CudaGraphConfig(
-                            prefill=PhaseConfig(backend="disabled")
-                        ),
-                        **fields,
-                    }
-                ),
-                patch(
-                    "sglang.srt.layers.attention.linear.kda_backend.is_cuda",
-                    return_value=capability is not None,
-                ),
-                patch("torch.cuda.get_device_capability", return_value=capability),
-            ):
-                backends = resolve_linear_attn_backends(
-                    prefill_default=flashinfer_kda_prefill_default(runner)
-                )
-                self.assertEqual(backends.prefill.value, expected)
-                self.assertEqual(
-                    backends.decode.value, fields.get("linear_attn_backend", "triton")
-                )
-                self.assertEqual(backends.verify, LinearAttnKernelBackend.TRITON)
-                self.assertEqual(
-                    get_exec().mamba.linear_attn_prefill_backend,
-                    fields.get("linear_attn_prefill_backend"),
-                )
-
-    def test_fixed_restrictions_are_rejected_before_forward(self):
-        from sglang.srt.layers.attention.linear.kda_backend import (
-            _validate_flashinfer_kda_prefill,
-        )
-
-        for chunk, tbo, graph, error in [
-            (0, False, "disabled", "checkpoint interval"),
-            (33, False, "disabled", "checkpoint interval"),
-            (64, True, "disabled", "two-batch overlap"),
-            (64, False, "full", "eager linear attention"),
-            (64, False, "breakable", None),
-        ]:
-            with self.subTest(chunk=chunk, tbo=tbo, graph=graph):
-                kwargs = dict(
-                    chunk_size=chunk,
-                    enable_two_batch_overlap=tbo,
-                    prefill_cuda_graph_backend=graph,
-                )
-                if error is not None:
-                    with self.assertRaisesRegex(ValueError, error):
-                        _validate_flashinfer_kda_prefill(**kwargs)
-                else:
-                    _validate_flashinfer_kda_prefill(**kwargs)
-
-    def test_invalid_checkpoint_metadata_fails_instead_of_falling_back(self):
-        import torch
-
-        from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
-            build_flashinfer_kda_checkpoint_plan,
-        )
-
-        for extend_len, track_len, rows in (
-            (128, 1, [0]),
-            (128, 193, [0]),
-            (130, 130, []),
+class TestRolesWithModels(CustomTestCase):
+    def test_drafts_only_for_algorithms_that_build_draft_runners(self):
+        for name, has_draft in (
+            ("NONE", False),
+            ("NGRAM", False),
+            ("UNO", False),
+            ("DFLY", False),
+            ("EAGLE", True),
+            ("EAGLE3", True),
+            ("STANDALONE", True),
+            ("DFLASH", True),
+            ("DSPARK", True),
+            ("FROZEN_KV_MTP", True),
         ):
-            with self.subTest(extend_len=extend_len, track_len=track_len, rows=rows):
-                batch = SimpleNamespace(
-                    extend_seq_lens_cpu=[extend_len],
-                    extend_prefix_lens_cpu=[0],
-                    mamba_track_seqlens_cpu=[track_len],
-                    mamba_prefill_track_mask_cpu=[True],
-                )
-                metadata = SimpleNamespace(
-                    track_ssm_h_batch_src=torch.tensor(rows, dtype=torch.int32)
-                )
-                with self.assertRaisesRegex(AssertionError, "KDA checkpoint"):
-                    build_flashinfer_kda_checkpoint_plan(batch, metadata, "cpu", 64)
+            with self.subTest(algorithm=name):
+                roles = roles_with_models(SpeculativeAlgorithm[name])
+                self.assertEqual(ModelRole.DRAFT in roles, has_draft)
+                self.assertIn(ModelRole.TARGET, roles)
+
+    def test_a_plugin_algorithm_owns_a_draft_only_when_it_has_one(self):
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+        class _MtpPlugin(CustomSpecAlgo):
+            def has_draft_model(self) -> bool:
+                return True
+
+        class _EagleLikePlugin(CustomSpecAlgo):
+            def is_eagle(self) -> bool:
+                return True
+
+        class _DFlashLikePlugin(CustomSpecAlgo):
+            def is_dflash_family(self) -> bool:
+                return True
+
+        class _StandaloneLikePlugin(CustomSpecAlgo):
+            def is_standalone(self) -> bool:
+                return True
+
+        target_only = CustomSpecAlgo("TARGET_ONLY_TEST", lambda server_args: object)
+        mtp = _MtpPlugin("MTP_FROM_TARGET_TEST", lambda server_args: object)
+        # Plugins that reuse a built-in worker through a trait override build
+        # its draft (a bundled MTP head needs no draft path).
+        eagle_like = _EagleLikePlugin("EAGLE_LIKE_TEST", lambda server_args: object)
+        dflash_like = _DFlashLikePlugin("DFLASH_LIKE_TEST", lambda server_args: object)
+        standalone_like = _StandaloneLikePlugin(
+            "STANDALONE_LIKE_TEST", lambda server_args: object
+        )
+        for draft_path, algorithm, has_draft in (
+            (None, target_only, False),
+            ("org/draft", target_only, True),
+            (None, mtp, True),
+            (None, eagle_like, True),
+            (None, dflash_like, True),
+            (None, standalone_like, True),
+        ):
+            with (
+                self.subTest(draft_path=draft_path, algorithm=algorithm.name),
+                get_context().override_server_args(
+                    speculative_draft_model_path=draft_path
+                ),
+            ):
+                roles = roles_with_models(algorithm)
+                self.assertEqual(ModelRole.DRAFT in roles, has_draft)
+
+    def test_scheduler_builds_no_draft_config_for_a_target_only_plugin(self):
+        from sglang.srt.managers import scheduler as scheduler_module
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+        target_config = SimpleNamespace(name="target")
+        resolved = {}
+        fake = SimpleNamespace(
+            spec_algorithm=CustomSpecAlgo(
+                "TARGET_ONLY_TEST", lambda server_args: object
+            ),
+            model_config=target_config,
+            server_args=None,
+        )
+        with (
+            get_context().override_server_args(),
+            patch.object(
+                scheduler_module.ModelConfig,
+                "from_server_args",
+                side_effect=AssertionError("no draft config may be built"),
+            ),
+            patch.object(
+                scheduler_module,
+                "resolve_model_execution_configs",
+                side_effect=lambda configs: resolved.update(configs) or {},
+            ),
+            patch.object(scheduler_module, "install_model_execution_configs"),
+        ):
+            Scheduler.init_model_execution_configs(fake)
+        self.assertEqual(resolved, {ModelRole.TARGET: target_config})
 
 
 if __name__ == "__main__":

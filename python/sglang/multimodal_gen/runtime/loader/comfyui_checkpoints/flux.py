@@ -35,6 +35,12 @@ def _build_dit_config(server_args: ServerArgs) -> FluxConfig:
 
 
 def _checkpoint_has_guidance_embeds(model_path: str) -> bool:
+    if model_path.endswith(".gguf"):
+        from sglang.multimodal_gen.runtime.loader.gguf_weights import (
+            read_gguf_tensor_meta,
+        )
+
+        return "guidance_in.in_layer.weight" in read_gguf_tensor_meta(model_path)
     with safe_open(model_path, framework="pt", device="cpu") as checkpoint:
         return "guidance_in.in_layer.weight" in checkpoint.keys()
 
@@ -261,6 +267,9 @@ register_comfyui_checkpoint(
         build_dit_config=_build_dit_config,
         param_names_mapping=_PARAM_NAMES_MAPPING,
         convert_weights=_convert_weights,
+        # Only splits and swaps whole rows, so packed GGUF tensors take it too.
+        gguf_convert_weights=_convert_weights,
+        gguf_name_pattern=r"^double_blocks\.\d+\.img_attn\.qkv\.weight$",
         # ComfyUI Flux checkpoints ship without the optional attention biases.
         strict=False,
         # FluxConfig's own mapping reads the same BFL names this spec does, but

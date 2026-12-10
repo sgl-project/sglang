@@ -32,12 +32,15 @@ from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.bailing_moe import BailingMoEBlock, BailingMoEForCausalLM
 from sglang.srt.models.bailing_moe_linear import (
     BailingMoELinearDecoderLayer,
@@ -49,9 +52,8 @@ from sglang.srt.models.bailing_moe_v3 import (
 from sglang.srt.models.bailing_moe_v3 import (
     BailingMoeV3ForCausalLM,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import BumpAllocator, add_prefix
+from sglang.srt.utils import BumpAllocator
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +73,6 @@ class BailingMoEModelNextN(nn.Module):
         config: PretrainedConfig,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
-        num_fused_shared_experts: int = 0,
     ) -> None:
         super().__init__()
         self.layer_group_size = 1
@@ -79,7 +80,6 @@ class BailingMoEModelNextN(nn.Module):
         self.end_layer = 1
         self.total_num_layers = 1
         self.vocab_size = config.vocab_size
-        config.for_nextn_model = True
 
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             logger.debug(
@@ -122,9 +122,6 @@ class BailingMoEModelNextN(nn.Module):
                 }
                 if _is_bailing_moe_v3_config(config):
                     decoder_layer_cls = BailingMoeV3DecoderLayer
-                    decoder_kwargs["num_fused_shared_experts"] = (
-                        num_fused_shared_experts
-                    )
                 self.decoder = decoder_layer_cls(config, **decoder_kwargs)
             else:
                 self.decoder = BailingMoEBlock(
@@ -215,6 +212,19 @@ class BailingMoeForCausalLMNextN(nn.Module):
             expected_architecture="BailingMoeForCausalLMNextN",
         )
 
+    @classmethod
+    def num_fusable_shared_experts(cls, hf_config) -> int:
+        if not _is_bailing_moe_v3_config(hf_config):
+            return 0
+        return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config)
+
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        # The MTP layer's limits sit after the target decoder layers' entries.
+        if not _is_bailing_moe_v3_config(hf_config):
+            return ()
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(hf_config)
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -224,19 +234,16 @@ class BailingMoeForCausalLMNextN(nn.Module):
         nn.Module.__init__(self)
         self.config = config
         self.quant_config = quant_config
-        self.num_fused_shared_experts = 0
+        # The weight loader reads this after the build.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         is_bailing_moe_v3 = _is_bailing_moe_v3_config(config)
         if is_bailing_moe_v3:
-            BailingMoeV3ForCausalLM.determine_num_fused_shared_experts(self)
-        elif hasattr(self, "determine_num_fused_shared_experts"):
-            # Asystem has determine_num_fused_shared_experts but theta does not.
-            self.determine_num_fused_shared_experts("BailingMoeForCausalLMNextN")
+            BailingMoeV3ForCausalLM.log_shared_experts_fusion(self)
 
         self.model = BailingMoEModelNextN(
             config,
             quant_config,
             prefix=add_prefix("model", prefix),
-            num_fused_shared_experts=self.num_fused_shared_experts,
         )
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -266,6 +273,11 @@ class BailingMoeForCausalLMNextN(nn.Module):
         # is_linear_layer(0, 1) is False), but keep this forward so a future change
         # that enables KDA-style layers on NextN doesn't hit AttributeError.
         BailingMoeV3ForCausalLM.weight_direct_load(param, loaded_weight)
+
+    def _resolve_shared_expert_weight_name(self, weight_name: str) -> str:
+        return BailingMoeV3ForCausalLM._resolve_shared_expert_weight_name(
+            self, weight_name
+        )
 
     @torch.no_grad()
     def forward(

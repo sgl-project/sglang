@@ -1,3 +1,4 @@
+import itertools
 import random
 import unittest
 
@@ -15,19 +16,21 @@ from sglang.kernels.ops.attention.extend_attention import (
     build_unified_kv_indices,
     extend_attention_fwd,
     extend_attention_fwd_unified,
-    redundant_attention,
 )
 from sglang.kernels.ops.attention.prefill_attention import (
     context_attention_fwd,
 )
+from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import get_device
 from sglang.srt.utils.common import temp_set_env
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kernels.extend_attention import redundant_attention
 from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
 
 # Triton attention kernel unit tests (decode, extend, prefill)
-register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-large")
-register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=55, stage="base-b", runner_config="1-gpu-large")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 
 
 def extend_attention_fwd_torch(
@@ -639,6 +642,85 @@ class TestTritonAttention(CustomTestCase):
                 19, 12331, 64, 8, 128, window_size
             )
 
+    def _test_extend_attention_block_bidirectional_once(
+        self, H_Q, H_KV, D, prefix_lens, extend_lens, boundaries
+    ):
+        dtype = torch.bfloat16
+        device = get_device()
+
+        def indptr(lens):
+            return torch.cat([lens.new_zeros(1), torch.cumsum(lens, 0)]).int()
+
+        prefix = torch.tensor(prefix_lens, dtype=torch.int32, device=device)
+        extend = torch.tensor(extend_lens, dtype=torch.int32, device=device)
+        kv_indptr, qo_indptr = indptr(prefix), indptr(extend)
+        n_kv, n_ext = int(prefix.sum()), int(extend.sum())
+        k_buffer = torch.randn((n_kv, H_KV, D), dtype=dtype, device=device) * 0.2
+        v_buffer = torch.randn_like(k_buffer)
+        q_extend = torch.randn((n_ext, H_Q, D), dtype=dtype, device=device) * 0.2
+        k_extend = torch.randn((n_ext, H_KV, D), dtype=dtype, device=device) * 0.2
+        v_extend = torch.randn_like(k_extend)
+        o = torch.empty_like(q_extend)
+        extend_attention_fwd(
+            q_extend=q_extend,
+            k_extend=k_extend,
+            v_extend=v_extend,
+            o_extend=o,
+            k_buffer=k_buffer,
+            v_buffer=v_buffer,
+            qo_indptr=qo_indptr,
+            kv_indptr=kv_indptr,
+            kv_indices=torch.arange(n_kv, dtype=torch.int32, device=device),
+            custom_mask=None,
+            is_causal=True,
+            mask_indptr=None,
+            max_len_extend=int(extend.max()),
+            k_scale=1.0,
+            v_scale=1.0,
+            sm_scale=D**-0.5,
+            block_boundaries=torch.tensor(boundaries, dtype=torch.int32, device=device),
+        )
+        for i, (P, E) in enumerate(boundaries):
+            P0, L = prefix_lens[i], prefix_lens[i] + extend_lens[i]
+            qs = slice(qo_indptr[i], qo_indptr[i + 1])
+            ks = slice(kv_indptr[i], kv_indptr[i + 1])
+            k = torch.cat([k_buffer[ks], k_extend[qs]]).repeat_interleave(
+                H_Q // H_KV, dim=1
+            )
+            v = torch.cat([v_buffer[ks], v_extend[qs]]).repeat_interleave(
+                H_Q // H_KV, dim=1
+            )
+            q_abs = torch.arange(P0, L, device=device)[:, None]
+            k_abs = torch.arange(L, device=device)[None, :]
+            mask = (k_abs <= q_abs) | (
+                (P >= 0) & ((k_abs < P) | ((q_abs >= P) & (k_abs < E)))
+            )
+            s = torch.einsum("qhd,khd->qhk", q_extend[qs].float(), k.float())
+            s = (s * D**-0.5).masked_fill(~mask[:, None, :], float("-inf"))
+            ref = torch.einsum("qhk,khd->qhd", F.softmax(s, dim=-1), v.float())
+            torch.testing.assert_close(o[qs].float(), ref, rtol=1e-2, atol=1e-2)
+
+    def test_extend_attention_block_bidirectional(self):
+        # Causal, fully bidirectional, state end at or past the cached prefix end,
+        # and a retracted request whose question block ends before its outputs (E < L).
+        self._test_extend_attention_block_bidirectional_once(
+            H_Q=8,
+            H_KV=2,
+            D=128,
+            prefix_lens=[0, 0, 96, 100, 37],
+            extend_lens=[150, 200, 70, 90, 131],
+            boundaries=[(-1, -1), (0, 200), (96, 166), (130, 190), (90, 140)],
+        )
+        # Qwen3.5-shaped heads, tile-aligned (1088 = 17 * 64) and unaligned boundaries.
+        self._test_extend_attention_block_bidirectional_once(
+            H_Q=16,
+            H_KV=4,
+            D=256,
+            prefix_lens=[0, 0, 0, 0],
+            extend_lens=[1150, 1157, 3128, 1150],
+            boundaries=[(-1, -1), (1088, 1157), (3059, 3128), (1088, 1120)],
+        )
+
     def _test_context_attention_once(self, head_dim, is_causal):
         # Set up a simple test case
         device = get_device()
@@ -678,6 +760,84 @@ class TestTritonAttention(CustomTestCase):
             )
             self.assertTrue(cos_sim.item() > 1 - (1e-5))
             self.assertTrue(torch.allclose(o[start:end], o_torch, atol=1e-2))
+
+    def test_extend_attention_int32_kv_indices_above_2g(self):
+        """Regression for int32 KV offset overflow in the extend kernels.
+
+        With int32 kv_indices, slot * stride wraps once slot >= 2**31 / stride.
+        Slots sit just below 2**32 / stride so a wrapped offset lands on the
+        zero rows in front of the buffer and shows up as a mismatch, not a
+        fault. Needs ~8.6 GB.
+        """
+        device = get_device()
+        dtype = torch.bfloat16
+        B, P, E, H_Q, D = 2, 64, 16, 8, 128
+        pad, num_slots = 256, 2**32 // D
+        big = torch.zeros(pad + num_slots, 1, D, dtype=dtype, device=device)
+        kv_buffer = big[pad:]
+
+        q = torch.randn(B * E, H_Q, D, dtype=dtype, device=device)
+        kv = torch.randn(B, P + E, 1, D, dtype=dtype, device=device)
+        k_ext = kv[:, P:].reshape(B * E, 1, D)
+        slots = torch.arange(B * (P + E), dtype=torch.int32, device=device)
+        high_slots = slots + (num_slots - pad)
+        kv_buffer[high_slots.long()] = kv.flatten(0, 1)
+        ref_buffer = kv.flatten(0, 1)
+
+        qo_indptr = torch.arange(0, (B + 1) * E, E, dtype=torch.int32, device=device)
+        prefix_indptr = torch.arange(
+            0, (B + 1) * P, P, dtype=torch.int32, device=device
+        )
+        unified_indptr = torch.arange(
+            0, (B + 1) * (P + E), P + E, dtype=torch.int32, device=device
+        )
+        prefix_lens = torch.full((B,), P, dtype=torch.int32, device=device)
+
+        def run(buf, idx, unified):
+            o = torch.empty_like(q)
+            if unified:
+                extend_attention_fwd_unified(
+                    q,
+                    o,
+                    buf,
+                    buf,
+                    1.0,
+                    1.0,
+                    qo_indptr,
+                    unified_indptr,
+                    idx,
+                    prefix_lens,
+                    max_len_extend=E,
+                )
+            else:
+                prefix_idx = idx.view(B, P + E)[:, :P].flatten()
+                extend_attention_fwd(
+                    q,
+                    k_ext,
+                    k_ext,
+                    o,
+                    buf,
+                    buf,
+                    qo_indptr,
+                    prefix_indptr,
+                    prefix_idx,
+                    None,
+                    True,
+                    None,
+                    E,
+                    1.0,
+                    1.0,
+                )
+            return o
+
+        for unified in (False, True):
+            with self.subTest(unified=unified):
+                torch.testing.assert_close(
+                    run(kv_buffer, high_slots, unified),
+                    run(ref_buffer, slots, unified),
+                    atol=1e-2,
+                    rtol=1e-2,
+                )
 
     def test_context_attention(self):
         head_dim = [128, 96, 80, 13]
@@ -760,6 +920,14 @@ class TestTritonAttention(CustomTestCase):
 
         for B, H_Q, H_KV, D in configs:
             self._test_decode_attention_once(B, H_Q, H_KV, D)
+
+    def test_decode_attention_gqa_group_above_tile(self):
+        """Every query head reads its own KV head when a GQA group is wider than
+        the grouped kernel's 16-head tile, also when it is not a multiple of 16."""
+        # groups of 24 (GLM-4-32B at TP 1) and 20, then 8, 16 and 32
+        for H_Q, H_KV in ((48, 2), (40, 2), (16, 2), (32, 2), (64, 2)):
+            with self.subTest(H_Q=H_Q, H_KV=H_KV):
+                self._test_decode_attention_once(2, H_Q, H_KV, 128)
 
     def _test_grouped_decode_attention_once(self, B, S, H_Q, H_KV, D, D_V):
         dtype = torch.bfloat16
@@ -863,6 +1031,240 @@ class TestTritonAttention(CustomTestCase):
         for S in seq_lens:
             for B, H_Q, H_KV, D, D_V in configs:
                 self._test_grouped_decode_attention_once(B, S, H_Q, H_KV, D, D_V)
+
+    def test_grouped_decode_attention_v_tokens_last_bitwise(self):
+        """The V_TOKENS_LAST form of the grouped kernel matches the default form bitwise:
+        shuffled kv_indices and a partial last tile, with and without paged addressing."""
+        from unittest import mock
+
+        from sglang.kernels.ops.attention import decode_attention as da
+
+        if is_in_amd_ci():
+            self.skipTest("V_TOKENS_LAST is not enabled on AMD")
+        device = get_device()
+        dtype = torch.bfloat16
+        # 1000 tokens = 31 tiles of 32 and a partial one
+        H_Q, H_KV, D, seq_len, splits = 64, 8, 64, 1000, 4
+        torch.manual_seed(0)
+        q = torch.randn(1, H_Q, D, dtype=dtype, device=device)
+        k_buffer = torch.randn(2 * seq_len, H_KV, D, dtype=dtype, device=device)
+        v_buffer = torch.randn(2 * seq_len, H_KV, D, dtype=dtype, device=device)
+        kv_indices = torch.randperm(2 * seq_len, device=device)[:seq_len]
+        kv_indptr = torch.tensor([0, seq_len], dtype=torch.int32, device=device)
+        num_kv_splits = torch.full((1,), splits, dtype=torch.int32, device=device)
+
+        def run(v_tokens_last, page_size):
+            o = torch.zeros(1, H_Q, D, dtype=dtype, device=device)
+            mid_o = torch.empty(1, H_Q, splits, D, dtype=torch.float32, device=device)
+            mid_lse = torch.empty(1, H_Q, splits, dtype=torch.float32, device=device)
+            with mock.patch.object(da, "_v_tokens_last", return_value=v_tokens_last):
+                decode_attention_fwd_grouped(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    o,
+                    kv_indptr,
+                    kv_indices,
+                    mid_o,
+                    mid_lse,
+                    num_kv_splits,
+                    splits,
+                    D**-0.5,
+                    1.0,
+                    page_size=page_size,
+                )
+            return o, mid_lse
+
+        for page_size in (1, 16):
+            (o_new, lse_new), (o_ref, lse_ref) = (
+                run(True, page_size),
+                run(False, page_size),
+            )
+            self.assertTrue(torch.equal(o_new, o_ref), f"page_size={page_size}")
+            self.assertTrue(torch.equal(lse_new, lse_ref), f"page_size={page_size}")
+
+    def test_grouped_decode_attention_split_programs_bitwise(self):
+        """Above _MAX_SPLIT_PROGRAMS splits (deterministic mode sizes the split budget
+        by the context length) stage 1 can run fewer blocks that loop over the
+        splits. With and without stage 2 stopping at each request's own count
+        (deterministic mode's stop_at_request_splits), the output must be bitwise
+        the same as with one block per split."""
+        from sglang.kernels.ops.attention import decode_attention as da
+
+        device = get_device()
+        dtype = torch.bfloat16
+        H_Q, H_KV, D, tile, max_kv_splits = 64, 8, 64, 256, 128
+        seq_lens = [1, 255, 1500, 2049, 8000, 20000]
+        B = len(seq_lens)
+        torch.manual_seed(0)
+        lens = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+        total = int(lens.sum())
+        q = torch.randn(B, H_Q, D, dtype=dtype, device=device)
+        k_buffer = torch.randn(total, H_KV, D, dtype=dtype, device=device)
+        v_buffer = torch.randn(total, H_KV, D, dtype=dtype, device=device)
+        kv_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
+        kv_indptr[1:] = torch.cumsum(lens, dim=0)
+        kv_indices = torch.randperm(total, device=device)
+        num_kv_splits = ((lens + tile - 1) // tile).to(torch.int32)
+        sinks = torch.randn(H_Q, dtype=torch.float32, device=device)
+
+        def run(max_split_programs, stop_at_request_splits):
+            old = da._MAX_SPLIT_PROGRAMS, da._device_core_count
+            # One core: the block count is _MAX_SPLIT_PROGRAMS, whatever the device.
+            da._MAX_SPLIT_PROGRAMS = max_split_programs
+            da._device_core_count = lambda device_index: 1
+            try:
+                o = torch.zeros(B, H_Q, D, dtype=dtype, device=device)
+                attn_logits = torch.empty(
+                    (B, H_Q, max_kv_splits, D), dtype=torch.float32, device=device
+                )
+                attn_lse = torch.empty(
+                    (B, H_Q, max_kv_splits), dtype=torch.float32, device=device
+                )
+                decode_attention_fwd_grouped(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    o,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    attn_lse,
+                    num_kv_splits,
+                    max_kv_splits,
+                    D**-0.5,
+                    1.0,
+                    sinks=sinks,
+                    stop_at_request_splits=stop_at_request_splits,
+                )
+                return o
+            finally:
+                da._MAX_SPLIT_PROGRAMS, da._device_core_count = old
+
+        for stop in (False, True):
+            one_block_per_split = run(max_kv_splits, stop)
+            for programs in (1, 8, 32):
+                self.assertTrue(
+                    torch.equal(run(programs, stop), one_block_per_split),
+                    f"{programs} blocks per request and head tile differ "
+                    f"(stop_at_request_splits={stop})",
+                )
+
+    def test_grouped_decode_split_programs_cover_the_device(self):
+        """Stage 1 loops over splits only while the blocks still cover the device: a
+        budget sized by the core count (normal-mode MLA) keeps one block per split at
+        small batch, and a large batch still gets _MAX_SPLIT_PROGRAMS blocks."""
+        from sglang.kernels.ops.attention.decode_attention import _split_programs
+
+        # (batch, head_tiles, max_kv_splits, core_count, expected)
+        for batch, tiles, budget, cores, expected in [
+            (1, 1, 256, 256, 0),  # MLA, 16 heads per rank, batch 1: one per split
+            (2, 1, 256, 256, 128),
+            (8, 1, 256, 256, 32),
+            (64, 4, 512, 256, 32),  # deterministic budget at a large batch
+            (1, 4, 512, 256, 64),
+            (1, 1, 32, 256, 0),
+        ]:
+            with self.subTest(batch=batch, tiles=tiles, budget=budget, cores=cores):
+                self.assertEqual(_split_programs(batch, tiles, budget, cores), expected)
+
+    def test_decode_attention_uneven_batch_graph_replay(self):
+        """One captured decode graph replayed over uniform, padded and ragged batches.
+
+        TritonAttnBackend refreshes num_kv_splits and the uneven_batch flag in place
+        before each replay, and the captured stage-1 kernels read the flag at run time,
+        so every replay must see its own flag and match an eager run without rotation.
+        """
+        device = get_device()
+        dtype = torch.bfloat16
+        bs, pool, D, max_kv_splits = 8, 8192, 128, 8
+        rounds = [
+            ([600] * bs, 0),
+            ([600, 610, 620, 630, 640, 1, 1, 1], 1),  # CUDA-graph padding rows
+            ([600] * bs, 0),
+            ([1000] + [64] * (bs - 1), 1),
+            ([700] * bs, 0),
+        ]
+        for H_Q, H_KV in ((8, 8), (16, 2)):
+            backend = TritonAttnBackend.__new__(TritonAttnBackend)
+            backend.num_head, backend.num_kv_head = H_Q, H_KV
+            backend.max_kv_splits = max_kv_splits
+            backend.device_core_count = torch.cuda.get_device_properties(
+                device
+            ).multi_processor_count
+            backend.static_kv_splits = False
+            backend.enable_deterministic = False
+            backend.split_tile_size = None
+            backend.decode_split_min_tokens = 0
+            backend.cuda_graph_num_kv_splits = torch.zeros(
+                bs, dtype=torch.int32, device=device
+            )
+            backend.cuda_graph_uneven_batch = torch.zeros(
+                1, dtype=torch.int32, device=device
+            )
+            backend._update_decode_kv_buffers = lambda plan, n, lens, req: (None, lens)
+
+            seq_lens = torch.zeros(bs, dtype=torch.int32, device=device)
+            kv_indptr = torch.zeros(bs + 1, dtype=torch.int32, device=device)
+            kv_indices = torch.zeros(pool, dtype=torch.int64, device=device)
+            q = torch.randn(bs, H_Q, D, dtype=dtype, device=device)
+            k_buffer = torch.randn(pool, H_KV, D, dtype=dtype, device=device)
+            v_buffer = torch.randn(pool, H_KV, D, dtype=dtype, device=device)
+            o = torch.empty(bs, H_Q, D, dtype=dtype, device=device)
+            attn_logits = torch.empty(
+                bs, H_Q, max_kv_splits, D, dtype=torch.float32, device=device
+            )
+            attn_lse = torch.empty(
+                bs, H_Q, max_kv_splits, dtype=torch.float32, device=device
+            )
+
+            def update(lens):
+                seq_lens.copy_(torch.tensor(lens, dtype=torch.int32))
+                kv_indptr[1:] = torch.cumsum(seq_lens, 0)
+                kv_indices[: sum(lens)] = torch.randperm(pool, device=device)[
+                    : sum(lens)
+                ]
+                backend._apply_cuda_graph_metadata(
+                    None, bs, None, seq_lens, ForwardMode.DECODE, None
+                )
+
+            def decode(out, uneven_batch):
+                decode_attention_fwd(
+                    q,
+                    k_buffer,
+                    v_buffer,
+                    out,
+                    kv_indptr,
+                    kv_indices,
+                    attn_logits,
+                    attn_lse,
+                    backend.cuda_graph_num_kv_splits,
+                    max_kv_splits,
+                    D**-0.5,
+                    1.0,
+                    1.0,
+                    enable_lean=False,
+                    uneven_batch=uneven_batch,
+                )
+
+            update(rounds[1][0])
+            decode(o, backend.cuda_graph_uneven_batch)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                decode(o, backend.cuda_graph_uneven_batch)
+            flag_ptr = backend.cuda_graph_uneven_batch.data_ptr()
+            for lens, uneven in rounds:
+                with self.subTest(H_Q=H_Q, H_KV=H_KV, lens=lens):
+                    update(lens)
+                    graph.replay()
+                    ref = torch.empty_like(o)
+                    decode(ref, None)
+                    self.assertEqual(
+                        backend.cuda_graph_uneven_batch.data_ptr(), flag_ptr
+                    )
+                    self.assertEqual(backend.cuda_graph_uneven_batch.item(), uneven)
+                    self.assertTrue(torch.equal(o, ref))
 
     def test_decode_attention_large_batch_int64_offset(self):
         """Regression for int32 Mid_O offset overflow (PR #28788).
@@ -1072,6 +1474,56 @@ class TestTritonAttention(CustomTestCase):
                     B, N_CTX, H_Q, H_KV, D
                 )
 
+    def test_extend_attention_unified_gfx950_tile_bitwise(self):
+        """Deterministic mode relies on the gfx950 unified-kernel tile keeping the reduction
+        order: its output must equal the default tile's output bit for bit."""
+        from sglang.kernels.ops.attention import extend_attention as ea
+
+        if not ea._is_gfx95:
+            self.skipTest("gfx950-only tile")
+        device = get_device()
+        torch.manual_seed(0)
+        prefix_lens, extend_lens = [0, 1500, 4096], [700, 2048, 333]
+        for H_Q, H_KV, D in ((32, 8, 128), (64, 8, 64)):
+            seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
+            q = torch.randn(
+                sum(extend_lens), H_Q, D, dtype=torch.bfloat16, device=device
+            )
+            k = torch.randn(sum(seq_lens), H_KV, D, dtype=torch.bfloat16, device=device)
+            v = torch.randn_like(k)
+            qo_indptr = torch.tensor(
+                [0, *itertools.accumulate(extend_lens)],
+                dtype=torch.int32,
+                device=device,
+            )
+            kv_indptr = torch.tensor(
+                [0, *itertools.accumulate(seq_lens)], dtype=torch.int32, device=device
+            )
+            kv_indices = torch.arange(sum(seq_lens), dtype=torch.int64, device=device)
+            prefix = torch.tensor(prefix_lens, dtype=torch.int32, device=device)
+
+            def run():
+                o = torch.empty_like(q)
+                extend_attention_fwd_unified(
+                    q,
+                    o,
+                    k,
+                    v,
+                    1.0,
+                    1.0,
+                    qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    prefix,
+                    max_len_extend=max(extend_lens),
+                )
+                return o
+
+            o_tuned = run()
+            with unittest.mock.patch.object(ea, "_is_gfx95", False):
+                o_default = run()
+            self.assertTrue(torch.equal(o_tuned, o_default), f"head_dim {D}")
+
     def test_build_unified_kv_indices(self):
         """Test build_unified_kv_indices correctness."""
         B = 4
@@ -1175,6 +1627,217 @@ class TestTritonAttention(CustomTestCase):
             return o
 
         self.assertTrue(torch.equal(run(prefix), run(0)[prefix:]))
+
+    def test_unified_sliding_window_tree_mask_matches_reference(self):
+        """A speculative tree mask has full-length rows. On a sliding-window layer
+        the rail holds only the last `window` prefix keys, so the kernel must read
+        the mask with the full row stride, starting at the window's first column."""
+        torch.manual_seed(0)
+        device = get_device()
+        window, num_draft, heads, head_dim = 64, 4, 8, 64
+        parents = [-1, 0, 0, 1]
+        i32 = lambda *x: torch.tensor(x, dtype=torch.int32, device=device)
+        arange = lambda lo, hi: torch.arange(lo, hi, device=device)
+
+        for prefix_len in (window - 8, window, window + 1, 3 * window + 7):
+            with self.subTest(prefix_len=prefix_len):
+                total = prefix_len + num_draft
+                q = torch.randn(
+                    num_draft, heads, head_dim, dtype=torch.bfloat16, device=device
+                )
+                k = torch.randn(
+                    total, heads, head_dim, dtype=torch.bfloat16, device=device
+                )
+                v = torch.randn_like(k)
+
+                mask = torch.zeros(num_draft, total, dtype=torch.bool)
+                mask[:, :prefix_len] = True
+                for row in range(num_draft):
+                    node = row
+                    while node != -1:
+                        mask[row, prefix_len + node] = True
+                        node = parents[node]
+                mask = mask.to(device)
+
+                sm_scale = head_dim**-0.5
+                scores = torch.einsum("qhd,khd->qhk", q.float(), k.float()) * sm_scale
+                q_pos = prefix_len + arange(0, num_draft)
+                k_pos = arange(0, total)
+                allowed = mask & (q_pos[:, None] <= k_pos[None, :] + window)
+                scores = scores.masked_fill(~allowed[:, None, :], float("-inf"))
+                expected = torch.einsum(
+                    "qhk,khd->qhd", torch.softmax(scores, dim=-1), v.float()
+                )
+
+                rail_len = min(prefix_len, window)
+                kv_indptr, kv_indices, kv_prefix_lens = build_unified_kv_indices(
+                    i32(0, rail_len),
+                    arange(prefix_len - rail_len, prefix_len),
+                    i32(0),
+                    i32(num_draft),
+                    arange(prefix_len, total),
+                    1,
+                )
+                o = torch.empty_like(q)
+                extend_attention_fwd_unified(
+                    q,
+                    o,
+                    k,
+                    v,
+                    1.0,
+                    1.0,
+                    i32(0, num_draft),
+                    kv_indptr,
+                    kv_indices,
+                    kv_prefix_lens.to(torch.int32),
+                    num_draft,
+                    custom_mask=mask.flatten(),
+                    mask_indptr=torch.tensor(
+                        [0, num_draft * total], dtype=torch.int64, device=device
+                    ),
+                    sm_scale=sm_scale,
+                    sliding_window_size=window,
+                    window_start_pos=i32(prefix_len - rail_len),
+                )
+                torch.testing.assert_close(o.float(), expected, atol=3e-2, rtol=3e-2)
+
+    def test_unified_sliding_window_tree_mask_batched_and_aligned(self):
+        """Batches of requests with different prefix lengths, with the window rail
+        either exact or padded to the tile boundary by align_window_kv_to_tiles,
+        with more draft nodes than one query block, and with grouped-query heads
+        in fp16 as well as the default multi-head bf16."""
+        device = get_device()
+        window, head_dim, tile = 64, 64, 128
+        i32 = lambda x: torch.tensor(x, dtype=torch.int32, device=device)
+        arange = lambda lo, hi: torch.arange(lo, hi, device=device)
+        mha = (8, 8, torch.bfloat16)  # query heads, kv heads, dtype
+        gqa = (16, 4, torch.float16)
+        cases = [
+            ([56, 65, 199], 4, False, mha),
+            ([56, 65, 199], 4, True, mha),
+            ([300, 135, 64], 4, True, mha),
+            ([199, 300], 80, False, mha),
+            ([199, 300], 80, True, mha),
+            ([56, 65, 199], 4, False, gqa),
+            ([199, 300], 80, True, gqa),
+        ]
+        for prefixes, num_draft, aligned, (heads, kv_heads, dtype) in cases:
+            with self.subTest(
+                prefixes=prefixes,
+                num_draft=num_draft,
+                aligned=aligned,
+                heads=heads,
+                kv_heads=kv_heads,
+                dtype=dtype,
+            ):
+                torch.manual_seed(1)
+                rng = random.Random(1)
+                bs = len(prefixes)
+                totals = [p + num_draft for p in prefixes]
+                bases = [sum(totals[:i]) for i in range(bs)]
+                k = torch.randn(
+                    sum(totals), kv_heads, head_dim, dtype=dtype, device=device
+                )
+                v = torch.randn_like(k)
+                q = torch.randn(
+                    bs * num_draft, heads, head_dim, dtype=dtype, device=device
+                )
+                sm_scale = head_dim**-0.5
+
+                masks, expected = [], []
+                for i, prefix_len in enumerate(prefixes):
+                    parents = [-1] + [rng.randrange(-1, n) for n in range(1, num_draft)]
+                    mask = torch.zeros(num_draft, totals[i], dtype=torch.bool)
+                    mask[:, :prefix_len] = True
+                    for row in range(num_draft):
+                        node = row
+                        while node != -1:
+                            mask[row, prefix_len + node] = True
+                            node = parents[node]
+                    masks.append(mask)
+                    qi = q[i * num_draft : (i + 1) * num_draft]
+                    group = heads // kv_heads
+                    ki = k[bases[i] : bases[i] + totals[i]].repeat_interleave(
+                        group, dim=1
+                    )
+                    vi = v[bases[i] : bases[i] + totals[i]].repeat_interleave(
+                        group, dim=1
+                    )
+                    scores = (
+                        torch.einsum("qhd,khd->qhk", qi.float(), ki.float()) * sm_scale
+                    )
+                    q_pos = prefix_len + arange(0, num_draft)
+                    k_pos = arange(0, totals[i])
+                    allowed = mask.to(device) & (
+                        q_pos[:, None] <= k_pos[None, :] + window
+                    )
+                    scores = scores.masked_fill(~allowed[:, None, :], float("-inf"))
+                    expected.append(
+                        torch.einsum(
+                            "qhk,khd->qhd", torch.softmax(scores, dim=-1), vi.float()
+                        )
+                    )
+                expected = torch.cat(expected)
+
+                rail_lens = [min(p, window) for p in prefixes]
+                rail_indptr = i32([0, *torch.tensor(rail_lens).cumsum(0).tolist()])
+                rail_indices = torch.cat(
+                    [
+                        bases[i] + arange(prefixes[i] - rail_lens[i], prefixes[i])
+                        for i in range(bs)
+                    ]
+                )
+                window_start = i32([p - r for p, r in zip(prefixes, rail_lens)])
+                if aligned:
+                    rail_indptr, rail_indices = align_window_kv_to_tiles(
+                        rail_indptr, rail_indices, window_start, bs, tile
+                    )
+                    window_start = i32(prefixes) - (rail_indptr[1:] - rail_indptr[:-1])
+                kv_indptr, kv_indices, kv_prefix_lens = build_unified_kv_indices(
+                    rail_indptr,
+                    rail_indices,
+                    i32([i * num_draft for i in range(bs)]),
+                    i32([num_draft] * bs),
+                    torch.cat(
+                        [
+                            bases[i] + prefixes[i] + arange(0, num_draft)
+                            for i in range(bs)
+                        ]
+                    ),
+                    bs,
+                )
+                mask_flat = torch.cat([m.flatten() for m in masks]).to(device)
+                mask_indptr = torch.tensor(
+                    [
+                        0,
+                        *torch.tensor([num_draft * t for t in totals])
+                        .cumsum(0)
+                        .tolist(),
+                    ],
+                    dtype=torch.int64,
+                    device=device,
+                )
+                o = torch.empty_like(q)
+                extend_attention_fwd_unified(
+                    q,
+                    o,
+                    k,
+                    v,
+                    1.0,
+                    1.0,
+                    i32([i * num_draft for i in range(bs + 1)]),
+                    kv_indptr,
+                    kv_indices,
+                    kv_prefix_lens.to(torch.int32),
+                    num_draft,
+                    custom_mask=mask_flat,
+                    mask_indptr=mask_indptr,
+                    sm_scale=sm_scale,
+                    sliding_window_size=window,
+                    window_start_pos=window_start,
+                )
+                tol = 3e-2 if dtype == torch.bfloat16 else 4e-3
+                torch.testing.assert_close(o.float(), expected, atol=tol, rtol=tol)
 
 
 if __name__ == "__main__":
