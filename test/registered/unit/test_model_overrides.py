@@ -2423,5 +2423,52 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
+class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
+    """Hybrid FP8+NVFP4 DeepSeek-V4 checkpoints must not reach the routed
+    TRT-LLM runner on SM110/SM120, whose cubins are SM100-family only."""
+
+    def _overrides(self, moe_runner_backend="auto", **platform):
+        from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
+            _deepseek_v4_overrides,
+        )
+
+        server_args = SimpleNamespace(
+            device="cuda",
+            swa_full_tokens_ratio=0.5,
+            moe_a2a_backend="none",
+            moe_runner_backend=moe_runner_backend,
+            _model_config=SimpleNamespace(
+                is_fp4_experts=True,
+                nvfp4_moe_meta={"group_size": 16, "exclude_modules": ["mtp.*"]},
+            ),
+        )
+        hf_config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+        with (
+            envs.SGLANG_DSV4_FP4_DEQUANT.override(False),
+            override_platform(**platform),
+        ):
+            return _deepseek_v4_overrides(server_args, hf_config)
+
+    def test_sm100_keeps_routed_trtllm(self):
+        overrides = self._overrides(is_sm100=True, is_sm110=False, is_sm120=False)
+        self.assertEqual(overrides["moe_runner_backend"], "flashinfer_trtllm_routed")
+
+    def test_sm110_and_sm120_use_flashinfer_cutlass(self):
+        for platform in ("is_sm110", "is_sm120"):
+            with self.subTest(platform=platform):
+                overrides = self._overrides(
+                    is_sm100=False,
+                    is_sm110=platform == "is_sm110",
+                    is_sm120=platform == "is_sm120",
+                )
+                self.assertEqual(overrides["moe_runner_backend"], "flashinfer_cutlass")
+
+    def test_explicit_backend_is_respected(self):
+        overrides = self._overrides(
+            "flashinfer_trtllm_routed", is_sm100=False, is_sm110=False, is_sm120=True
+        )
+        self.assertNotIn("moe_runner_backend", overrides)
+
+
 if __name__ == "__main__":
     unittest.main()
