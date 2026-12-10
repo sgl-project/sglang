@@ -3157,8 +3157,10 @@ class DeepseekV4AttnBackend(
             use_early_verify = self._uses_early_verify_metadata(
                 ragged_layout=ragged_layout
             )
+            # Rebuild on capture so each variant warms up with fresh FlashMLA schedules.
             if (
-                use_early_verify
+                not in_capture
+                and use_early_verify
                 and not self.needs_cpu_seq_lens
                 and self._try_refresh_early_verify_metadata_inplace(
                     graph_key=graph_key,
@@ -3167,8 +3169,6 @@ class DeepseekV4AttnBackend(
                     out_cache_loc=out_cache_loc_padded,
                 )
             ):
-                if in_capture:
-                    self._current_capture_raw = None
                 return
             temp_metadata = self.init_forward_metadata_target_verify(
                 max_seq_len=chosen_max_seq_len,
