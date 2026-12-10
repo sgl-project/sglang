@@ -107,6 +107,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         default_unset_prefill_decode_interval,
         handle_aux_hidden_state_capture,
         validate_experimental_sgl_marlin,
+        validate_long_prefill_kv_quota,
         validate_prefill_decode_interval,
         validate_response_store,
         validate_sampling_mask_max_tokens,
@@ -134,6 +135,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
         run_post_process_pass(server_args, resolve_boundary_reduction)
         finalize_prefill_token_budget(server_args)
+        validate_long_prefill_kv_quota(server_args)
         return
 
     from sglang.srt.arg_groups.model_path_hook import (
@@ -423,6 +425,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # The chunk size is final here, after attention-DP division and alignment.
     finalize_prefill_token_budget(server_args)
+    validate_long_prefill_kv_quota(server_args)
 
     # Validate after all batch-size declarations are visible.
     run_hook(validate_deepep_v2_speculative_draft, server_args)

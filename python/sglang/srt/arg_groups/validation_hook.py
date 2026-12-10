@@ -1019,6 +1019,31 @@ def validate_prefill_decode_interval(server_args: Any):
         raise ValueError("--prefill-decode-interval must be non-negative.")
     if cfg.prefill_decode_interval_min_bs < 0:
         raise ValueError("--prefill-decode-interval-min-bs must be non-negative.")
+    if cfg.long_prefill_token_threshold <= 0:
+        raise ValueError("--long-prefill-token-threshold must be positive.")
+    if cfg.long_prefill_kv_quota_ratio is not None and not (
+        0.0 < cfg.long_prefill_kv_quota_ratio <= 1.0
+    ):
+        raise ValueError(
+            "--long-prefill-kv-quota-ratio must be in (0, 1], "
+            f"got {cfg.long_prefill_kv_quota_ratio}."
+        )
+
+
+def validate_long_prefill_kv_quota(server_args: Any):
+    """Validate --long-prefill-kv-quota-ratio once disaggregation/hisparse resolve."""
+    cfg = resolving_view(server_args)
+    if cfg.long_prefill_kv_quota_ratio is None:
+        return
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            "--long-prefill-kv-quota-ratio is not supported with "
+            "--disaggregation-mode (colocated serving only)."
+        )
+    if cfg.enable_hisparse:
+        raise ValueError(
+            "--long-prefill-kv-quota-ratio is not supported with --enable-hisparse."
+        )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):

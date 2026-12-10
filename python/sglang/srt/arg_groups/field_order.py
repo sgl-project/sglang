@@ -608,5 +608,7 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "long_prefill_kv_quota_ratio",
+    "long_prefill_token_threshold",
 )
 # fmt: on

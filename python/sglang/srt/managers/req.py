@@ -606,6 +606,7 @@ class Req(ReqDllmMixin):
         self.is_retracted = False
         # Indicates if the req has ever been retracted.
         self.retracted_stain = False
+        self.long_prefill_kv_reservation: int = 0
 
         self.weight_version_events: List[WeightVersionEvent] = []
         self.prefill_weight_versions: Optional[WeightVersionSpans] = None
@@ -1529,6 +1530,7 @@ class Req(ReqDllmMixin):
         # Increment retraction count before resetting other state. We should not reset this
         # since we are tracking the total number of retractions for each request.
         self.retraction_count += 1
+        self.long_prefill_kv_reservation = 0
 
         self.prefix_len = 0
         self.routed_experts = None

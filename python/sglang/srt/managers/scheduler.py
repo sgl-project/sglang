@@ -322,6 +322,9 @@ from sglang.srt.managers.scheduler_components.load_publisher import (
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.long_prefill_guard import (
+    LongPrefillKvQuotaGuard,
+)
 from sglang.srt.managers.scheduler_components.memory_usage import (
     combine_graph_memory_usage,
 )
@@ -1610,6 +1613,19 @@ class Scheduler(
         self._pending_chunked_abort_req = None
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
+        )
+        self.init_long_prefill_guard()
+
+    def init_long_prefill_guard(self) -> None:
+        ratio = get_schedule().long_prefill_kv_quota_ratio
+        if ratio is None:
+            self.long_prefill_guard: Optional[LongPrefillKvQuotaGuard] = None
+            return
+        self.long_prefill_guard = LongPrefillKvQuotaGuard(
+            quota_ratio=ratio,
+            token_threshold=get_schedule().long_prefill_token_threshold,
+            max_total_num_tokens=self.max_total_num_tokens,
+            context_len=self.model_config.context_len,
         )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
@@ -5475,6 +5491,17 @@ class Scheduler(
         )
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
+        defer_cow_slot = state_aware_admission or shares_memory(
+            self.token_to_kv_pool_allocator
+        )
+        long_prefill_guard = getattr(self, "long_prefill_guard", None)
+        long_prefill_pass = (
+            long_prefill_guard.begin_pass(
+                self.chunked_reqs, self.prefill_launched_reqs, self.running_reqs
+            )
+            if long_prefill_guard is not None
+            else None
+        )
         for req in candidates:
             if bounded_active and not self.schedule_planner.allows_admission(req):
                 break
@@ -5515,10 +5542,29 @@ class Scheduler(
             ):
                 running_batch.batch_is_full = True
 
+            matched_for_long_quota = False
+            planned_long_res = 0
             if running_batch.batch_is_full:
+                if (
+                    self.enable_priority_preemption
+                    and long_prefill_pass is not None
+                    and long_prefill_pass.may_exceed_quota(req)
+                ):
+                    req.init_next_round_input(
+                        self.tree_cache, defer_cow_slot=defer_cow_slot
+                    )
+                    matched_for_long_quota = True
+                    allowed, planned_long_res = long_prefill_pass.can_admit(req)
+                    if not allowed:
+                        self._drop_unadmitted_match(req)
+                        if bounded_active:
+                            self.schedule_planner.mark_admission_skipped(req)
+                        continue
                 if not self.enable_priority_preemption or not adder.preempt_to_schedule(
                     req, self.request_retirer
                 ):
+                    if matched_for_long_quota:
+                        self._drop_unadmitted_match(req)
                     break
 
             if (
@@ -5531,6 +5577,8 @@ class Scheduler(
                 )
                 req.time_stats.observe_storage_prefetch_ready(prefetch_done)
                 if not prefetch_done:
+                    if matched_for_long_quota:
+                        self._drop_unadmitted_match(req)
                     # skip staging requests that are ongoing prefetch
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
@@ -5546,14 +5594,24 @@ class Scheduler(
                     # Cache-mode host memory is a resident L2 tier. Buffer mode
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
+                    if matched_for_long_quota:
+                        self._drop_unadmitted_match(req)
+                        matched_for_long_quota = False
 
             # On a shared memory or state-aware pool, the match takes no state
             # slot: admission prices it, and the slot is bound with the row. A
             # request this pass leaves queued drops the copy its match staged.
-            defer_cow_slot = state_aware_admission or shares_memory(
-                self.token_to_kv_pool_allocator
-            )
-            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            if not matched_for_long_quota:
+                req.init_next_round_input(
+                    self.tree_cache, defer_cow_slot=defer_cow_slot
+                )
+                if long_prefill_pass is not None:
+                    allowed, planned_long_res = long_prefill_pass.can_admit(req)
+                    if not allowed:
+                        self._drop_unadmitted_match(req)
+                        if bounded_active:
+                            self.schedule_planner.mark_admission_skipped(req)
+                        continue
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
@@ -5582,6 +5640,8 @@ class Scheduler(
                 truncation_align_size=self.truncation_align_size,
             )
             if len(adder.can_run_list) > prev_can_run_len:
+                if long_prefill_pass is not None:
+                    long_prefill_pass.record_committed(req, planned_long_res)
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:
