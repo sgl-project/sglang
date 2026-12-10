@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
+from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.exit_ledger import record_exit
@@ -11,8 +12,10 @@ from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
+    evict_from_tree_cache,
     release_kv_cache,
 )
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import get_disagg
 
 logger = logging.getLogger(__name__)
@@ -114,9 +117,29 @@ class RequestRetirer:
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 
-    def retract(self, req: Req, *, offload_kv: bool, checkpoint: bool = False) -> bool:
-        """Release a retracted request's memory; return whether it can resume. With
-        ``checkpoint`` the tree first keeps its KV, so it resumes from that cache."""
+    def retract(
+        self,
+        req: Req,
+        *,
+        evict_for_req_count: int,
+        offload_kv: bool,
+        checkpoint: bool = False,
+    ) -> bool:
+        """Release a retracted request's KV and reset it for re-admission.
+
+        Time-slicing checkpoints KV for reuse. Under decode memory pressure,
+        evict space for the remaining requests' next decode steps.
+        """
+        if req.beam_group is not None:
+            # Before the leader's release: the member rows are found through its
+            # lockstep allocated length.
+            free_member_rows(
+                req.beam_group,
+                kv_storage_of(
+                    self.tree_cache.req_to_token_pool,
+                    self.tree_cache.token_to_kv_pool_allocator,
+                ),
+            )
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
 
@@ -136,6 +159,12 @@ class RequestRetirer:
             resumable = req.resumable_by_rebootstrap
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+        if evict_for_req_count:
+            # Use the newly evictable memory for the next decode steps.
+            num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
+            evict_from_tree_cache(self.tree_cache, num_tokens)
+
+        req.reset_for_retract()
         return resumable
 
     def abort_retracted(self, req: Req, *, reason: FINISH_ABORT) -> None:
@@ -180,10 +209,35 @@ class RequestRetirer:
         # Counted before the media goes: the output sent after still reports it.
         req.get_mm_token_counts()
         req.release_mm_inputs_on_abort()
-        if req.session is not None and req.session.streaming:
-            req.session.abort_req()
+        if req.session is not None:
+            if req.session.streaming:
+                req.session.abort_req()
+            elif req.dllm_config is not None and req.session.turns.get(req.rid) is req:
+                req.session.turns.pop(req.rid, None)
         if self.uocr_runtime is not None:
             self.uocr_runtime.on_req_dropped(req)
+
+
+def stream_then_release(
+    stream: Callable[[], None],
+    reqs: Sequence[Req],
+    release_ops: List[Callable[[], None]],
+) -> None:
+    """Send reqs, then run release_ops with each req's pre-send finished_len."""
+    lens_before = [req.finished_len for req in reqs]
+    stream()
+    lens_sent = [req.finished_len for req in reqs]
+    for req, finished_len in zip(reqs, lens_before):
+        req.finished_len = finished_len
+    run_release_ops(release_ops)
+    for req, finished_len in zip(reqs, lens_sent):
+        req.finished_len = finished_len
+
+
+def run_release_ops(release_ops: List[Callable[[], None]]) -> None:
+    for op in release_ops:
+        op()
+    release_ops.clear()
 
 
 def _leave_owner_list(req: Req) -> None:

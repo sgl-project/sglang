@@ -20,7 +20,6 @@ from sglang.srt.layers.sampler import top_k_top_p_min_p_filter_sorted_probs_torc
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.srt.sampling.sampling_pipeline import VerifyStep
 from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
@@ -64,6 +63,7 @@ def _case(device, logits, top_ks, *, need_top_p, seed, temperature=None):
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device=device),
         top_ps=0.5 + 0.5 * torch.rand((bs,), generator=g, device=device),
         facts=SamplingFacts(need_top_k=True, need_top_p=need_top_p),
+        sampling_seeds=None,
     )
     uniform = top_ks[0] if len(set(top_ks)) == 1 else None
     return dict(
@@ -247,8 +247,8 @@ def test_eagle_dense_verify_applies_min_p():
         facts=SamplingFacts(need_min_p=True),
         min_ps=torch.tensor([0.2, 0.0]),
         temperatures=torch.ones((bs, 1)),
-        sampling_seed=None,
-        step_penalties=None,
+        sampling_seeds=None,
+        penalties=None,
         logit_bias=None,
     )
     verify_input = SimpleNamespace(
@@ -270,12 +270,6 @@ def test_eagle_dense_verify_applies_min_p():
     logits_output = SimpleNamespace(
         next_token_logits=probs.log(), next_token_logits_vocab_shard=None
     )
-    verify = VerifyStep(
-        batch=batch,
-        facts=info.facts,
-        watermark=None,
-        watermark_full_mask=True,
-    )
 
     class _Stop(Exception):
         pass
@@ -291,7 +285,14 @@ def test_eagle_dense_verify_applies_min_p():
         patch.object(eagle_utils, "tree_speculative_sampling_target_only", sample),
         pytest.raises(_Stop),
     ):
-        eagle_utils.eagle_sample(verify_input, verify, logits_output)
+        eagle_utils.eagle_sample(
+            verify_input,
+            batch,
+            logits_output,
+            logits_output.next_token_logits,
+            info,
+            watermark=False,
+        )
     want = _sampler_min_p(probs, torch.repeat_interleave(info.min_ps, width))
     assert torch.equal(seen[0] > 0, want > 0)
     torch.testing.assert_close(seen[0], want)
@@ -316,7 +317,7 @@ def test_dspark_accept_min_p_does_not_depend_on_the_batch():
             top_ps=torch.ones(bs, device=device),
             min_ps=torch.tensor([0.2, 0.0][:bs], device=device),
             facts=SamplingFacts(need_top_k=bs == 2, need_min_p=True),
-            sampling_seed=None,
+            sampling_seeds=None,
         )
         seen = []
 

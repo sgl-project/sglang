@@ -16,7 +16,7 @@ from sglang.srt.managers.decode_preemption import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policy import CLIP_MAX_NEW_TOKENS
+from sglang.srt.managers.scheduler_components.prefill_admission import CLIP_MAX_NEW_TOKENS
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,

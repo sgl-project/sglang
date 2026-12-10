@@ -22,8 +22,6 @@ from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_device_sm,
-    get_hip_version,
     is_cpu,
     is_cuda,
     is_gfx95_supported,
@@ -44,19 +42,15 @@ _is_npu = is_npu()
 _is_musa = is_musa()
 _is_sail = is_sail()
 _is_fp8_fnuz = is_fp8_fnuz()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
-_device_sm = get_device_sm()
 _is_gfx95_supported = is_gfx95_supported()
 # gfx1250 reuses the gfx95 (CDNA4) code paths for MXFP4 q/k-norm kernels, but it
 # runs sglang's rope modules, which lack the separate cos_cache/sin_cache buffers
 # the gfx95 fused-rope decode path expects. This flag lets gfx1250 carve out of
 # that fused-rope path.
 _is_gfx1250_supported = is_gfx1250_supported()
-_use_aiter_gfx95 = _use_aiter and _is_gfx95_supported
-_use_aiter_bpreshuffle_gfx95 = _use_aiter_gfx95 and get_hip_version() >= (7, 2, 0)
 
 _is_cublas_ge_129 = is_nvidia_cublas_version_ge_12_9()
 
@@ -83,14 +77,24 @@ def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     """Return True if proj uses block-scale fp8 quantization.
 
     Per-channel fp8 has weight_scale shape [N, 1] (one scale per output row).
-    Block-scale fp8 has weight_scale shape [N, K/block_size] (multiple columns).
+    Block-scale fp8 has weight_scale shape [N, K/block_size] (multiple columns);
+    Fp8LinearMethod stores it as an fp32 weight_scale_inv instead, and only its
+    [128, 128] blocks match the fused kernels' 128-wide activation groups.
     The fused gfx95 kernels (fused_rms_fp8_group_quant, fused_flatten_fp8_group_quant)
     are only compatible with block-scale layouts — per-channel layers must fall
     through to the plain bf16 path instead.
     """
     if not hasattr(proj, "weight") or proj.weight.dtype != torch.float8_e4m3fn:
         return False
-    weight_scale = getattr(proj, "weight_scale", None)
+    weight_scale = getattr(proj, "weight_scale_inv", None)
+    if weight_scale is not None:
+        block_size = getattr(
+            getattr(proj, "quant_method", None), "weight_block_size", None
+        )
+        if weight_scale.dtype != torch.float32 or list(block_size or ()) != [128, 128]:
+            return False
+    if weight_scale is None:
+        weight_scale = getattr(proj, "weight_scale", None)
     if weight_scale is None or weight_scale.dim() != 2:
         return False
     return weight_scale.shape[-1] > 1
@@ -207,16 +211,6 @@ def fuse_qkv_a_proj_tensors(
     return torch.cat([q_a, kv_a], dim=1 if packed_outputs_last else 0)
 
 
-def quant_blocks_shared_experts_fusion(
-    quant_config: Optional[QuantizationConfig],
-) -> bool:
-    """Whether the quantization keeps shared experts at a higher precision than
-    the routed experts, which would require shared expert fusion to be disabled.
-    """
-    can_fuse_fn = getattr(quant_config, "can_fuse_shared_expert", None)
-    return can_fuse_fn is not None and not can_fuse_fn()
-
-
 def _get_llama_4_scaling(
     original_max_position_embeddings: int, scaling_beta: float, positions: torch.Tensor
 ) -> torch.Tensor:
@@ -224,18 +218,3 @@ def _get_llama_4_scaling(
         1 + torch.floor(positions / original_max_position_embeddings)
     )
     return scaling[..., None, None]
-
-
-def tiny_router_gemm_max_tokens(
-    *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
-) -> int:
-    """Rows up to which the tiny GEMM beats cuBLAS for the router, -1 when the
-    shape or the device rules it out."""
-    if not _is_cuda or _device_sm < 90 or weight_dtype != torch.bfloat16:
-        return -1
-
-    from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm
-
-    if not can_use_tiny_gemm(num_experts, hidden_size):
-        return -1
-    return 16
