@@ -405,6 +405,20 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         self.assertIs(static_batch.input_candidate_selectors, selectors)
         self.assertEqual(static_batch.token_ids_logprobs, [[7]])
 
+    def test_breakable_static_batch_carries_bidir_blocks_and_req_pool_indices_cpu(self):
+        runner = _load_batch_runner(
+            BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
+        )
+        bidir_blocks = [(2, 3)]
+        forward_batch = _three_token_extend(
+            runner, bidir_blocks=bidir_blocks, req_pool_indices_cpu=[7]
+        )
+
+        static_batch, _ = runner.load_batch(forward_batch)
+
+        self.assertEqual(static_batch.bidir_blocks, bidir_blocks)
+        self.assertEqual(static_batch.req_pool_indices_cpu, [7])
+
     def test_prefix_chunk_capacity_is_aggregate_and_can_be_overridden(self):
         graph_config = SimpleNamespace(
             prefill=SimpleNamespace(full_prefill_prefix_chunk_tokens=None, max_bs=8)
