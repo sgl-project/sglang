@@ -308,6 +308,15 @@ class CommonKVManager(BaseKVManager):
         "Failed to get kvcache from prefill instance, it might be dead"
     )
 
+    @staticmethod
+    def _max_header_ver() -> Optional[int]:
+        if get_memory().enable_unified_memory and get_parallel().pp_size > 1:
+            # A PP stage places its rows by the decode's entry layer ids
+            # (`MooncakeKVManager._stage_spans_into`), which only the legacy
+            # REGISTER carries.
+            return 0
+        return envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get()
+
     def __init__(
         self,
         args: KVArgs,
@@ -333,8 +342,7 @@ class CommonKVManager(BaseKVManager):
         self.kv_cache_dtype_str = args.kv_cache_dtype_str
         self.transfer_backend = get_disagg().disaggregation_transfer_backend
         self.supported_versions = cap_versions(
-            self.supported_versions,
-            envs.SGLANG_DISAGGREGATION_MAX_HEADER_VER.get(),
+            self.supported_versions, self._max_header_ver()
         )
         self.wire_codec = WireCodec(
             transport=TransportId[self.transfer_backend.upper()],

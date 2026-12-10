@@ -1051,8 +1051,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return {}, (
                 "A pipeline-parallel prefill with --enable-unified-memory needs "
                 "the decode to publish the layers of each transfer entry; the "
-                "decode published none (an older version, no unified memory, or "
-                "the hv1 wire, whose REGISTER does not carry them)."
+                "decode published none (an older version, or no unified memory)."
             )
         if len(info.dst_entry_layer_ids) != len(layers):
             return {}, (
