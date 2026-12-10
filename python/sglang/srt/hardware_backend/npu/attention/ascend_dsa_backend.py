@@ -4,12 +4,19 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import torch
-
 from sglang.srt.configs.model_config import get_dsa_index_kpool
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMultiStepDraftBackend,
     ForwardMetadata,
+)
+from sglang.srt.hardware_backend.npu.attention.page_table_utils import (
+    div_pow2,
+    is_pow2,
+    mod_pow2,
+    page_ids_from_token_table,
+    page_table_fastpath,
+    query_lens_all_ones,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.kpool_plan import (
@@ -116,6 +123,8 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
         # Physical page-table sizing still uses the existing host length mirror.
         self.needs_cpu_seq_lens = True
+        # Constant ramp reused by the decode fast path; grown on demand.
+        self._ones_cumsum_buf: Optional[torch.Tensor] = None
         hf_config = model_runner.model_config.hf_config
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
 
@@ -323,6 +332,24 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         forward_batch.dsa_cp_local_positions = local_positions
         forward_batch.dsa_cp_metadata_prepared = True
 
+    def _query_lens_all_ones(
+        self, forward_batch: ForwardBatch, mode: ForwardMode
+    ) -> bool:
+        """Whether `_query_lens_device` gives every row exactly one query token."""
+        return query_lens_all_ones(
+            mode,
+            getattr(forward_batch, "num_padding", 0),
+            getattr(forward_batch, "actual_forward_mode", None),
+        )
+
+    def _ones_cumsum(self, batch: int, device) -> torch.Tensor:
+        """`torch.arange(1, batch + 1, int64)` on `device`, cached per size."""
+        buf = self._ones_cumsum_buf
+        if buf is None or buf.numel() < batch or buf.device != device:
+            buf = torch.arange(1, batch + 1, dtype=torch.int64, device=device)
+            self._ones_cumsum_buf = buf
+        return buf[:batch]
+
     def _replay_dsa_metadata(self, forward_batch: ForwardBatch):
         """Refresh captured metadata in place without replacing its buffers."""
         metadata = self.forward_metadata
@@ -330,14 +357,24 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         query_lens = self._query_lens_device(forward_batch)
         batch_max_kv_len = self._batch_max_kv_len(forward_batch)
         batch = forward_batch.batch_size
+        mode = forward_batch.forward_mode
+        fastpath = page_table_fastpath()
 
         # prepare page table
-        token_table = self.req_to_token_pool.req_to_token[
-            forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
-        ]
-        page_table = (token_table[:, :: self.page_size] // self.page_size).to(
-            torch.int32
-        )
+        if fastpath:
+            page_table = page_ids_from_token_table(
+                self.req_to_token_pool.req_to_token,
+                forward_batch.req_pool_indices[:batch],
+                max(1, batch_max_kv_len),
+                self.page_size,
+            )
+        else:
+            token_table = self.req_to_token_pool.req_to_token[
+                forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
+            ]
+            page_table = (token_table[:, :: self.page_size] // self.page_size).to(
+                torch.int32
+            )
 
         # --- update real_page_table metadata ---
         metadata.cache_lens_int32.copy_(cache_lens)
@@ -346,17 +383,35 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # --- update kpool metadata ---
         if self.dsa_index_kpool > 1:
             ratio = self.dsa_index_kpool
+            pow2_ratio = is_pow2(ratio)
 
             # --- update pooled_key_indexer metadata ---
-            metadata.pool_query_ends.copy_(query_lens.cumsum(0, dtype=torch.int64))
-            metadata.pool_key_lens.copy_(cache_lens // ratio)
-            metadata.pool_tail_lens.copy_(cache_lens % ratio)
-            metadata.pool_page_table.copy_(
-                metadata.real_page_table[:, ::ratio] // ratio
-            )
+            if (
+                fastpath
+                and pow2_ratio
+                and self._query_lens_all_ones(forward_batch, mode)
+            ):
+                # Plain decode queries one token per row, so the cumsum is the
+                # constant ramp [1, 2, ..., batch]; reuse it instead of summing.
+                metadata.pool_query_ends.copy_(
+                    self._ones_cumsum(batch, query_lens.device)
+                )
+            else:
+                metadata.pool_query_ends.copy_(query_lens.cumsum(0, dtype=torch.int64))
+            if fastpath and pow2_ratio:
+                metadata.pool_key_lens.copy_(div_pow2(cache_lens, ratio))
+                metadata.pool_tail_lens.copy_(mod_pow2(cache_lens, ratio))
+                metadata.pool_page_table.copy_(
+                    div_pow2(metadata.real_page_table[:, ::ratio], ratio)
+                )
+            else:
+                metadata.pool_key_lens.copy_(cache_lens // ratio)
+                metadata.pool_tail_lens.copy_(cache_lens % ratio)
+                metadata.pool_page_table.copy_(
+                    metadata.real_page_table[:, ::ratio] // ratio
+                )
 
             # --- update compress_write_npu metadata ---
-            mode = forward_batch.forward_mode
             if mode.is_target_verify() or mode.is_draft_extend_v2():
                 self._mtp_update_metadata(forward_batch)
 

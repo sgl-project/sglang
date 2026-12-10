@@ -39,6 +39,10 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_fia_nz,
     is_mla_preprocess_enabled,
 )
+from sglang.srt.hardware_backend.npu.attention.page_table_utils import (
+    page_ids_from_token_table,
+    page_table_fastpath,
+)
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
     build_dcp_extend_gather_plan,
@@ -1305,6 +1309,43 @@ class AscendAttnBackend(AttentionBackend):
         self.graph_metadata[bs] = metadata
         return metadata
 
+    def _write_block_tables(
+        self,
+        metadata,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        num_tokens: int,
+        num_pages: int,
+    ) -> None:
+        """Write this step's `num_pages` page-id columns for the first `bs` rows.
+
+        Both branches below write the same values: `num_pages ==
+        ceil(num_tokens / page_size)` page-leading slots divided by `page_size`.
+        The fast path samples the page-leading token inside the index instead of
+        materialising the whole token row, and shifts instead of dividing a
+        power-of-two page size. The tail clear is skipped when the slice is
+        empty, which leaves the buffer unchanged either way.
+        """
+        dst = metadata.block_tables
+        if page_table_fastpath():
+            dst[:bs, :num_pages].copy_(
+                page_ids_from_token_table(
+                    self.req_to_token,
+                    req_pool_indices[:bs],
+                    num_tokens,
+                    self.page_size,
+                )
+            )
+        else:
+            dst[:bs, :num_pages].copy_(
+                self.req_to_token[
+                    req_pool_indices[:bs], 0 : num_tokens : self.page_size
+                ]
+                // self.page_size
+            )
+        if num_pages < dst.shape[1]:
+            dst[:bs, num_pages:].fill_(0)
+
     def _apply_cuda_graph_metadata(
         self,
         bs: int,
@@ -1382,13 +1423,9 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.swa_mask[bs:, :, :].fill_(True)
 
             if not self.dense_mla_dcp_target:
-                metadata.block_tables[:bs, :max_seq_pages].copy_(
-                    self.req_to_token[
-                        req_pool_indices[:bs], 0 : max_len : self.page_size
-                    ]
-                    // self.page_size
+                self._write_block_tables(
+                    metadata, bs, req_pool_indices, max_len, max_seq_pages
                 )
-                metadata.block_tables[:bs, max_seq_pages:].fill_(0)
         elif max_seq_len_host is not None and not self.dense_mla_dcp_target:
             # Mirrorless replay (e.g. DSA models): the scheduler publishes the
             # host-side max of the page-aligned allocated seq lens (>= committed
@@ -1406,24 +1443,21 @@ class AscendAttnBackend(AttentionBackend):
             # clamp max_len to it or the copy shapes diverge.
             max_len = min(max_len, self.max_kv_len)
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
-            metadata.block_tables[:bs, :max_seq_pages].copy_(
-                self.req_to_token[req_pool_indices[:bs], 0 : max_len : self.page_size]
-                // self.page_size
+            self._write_block_tables(
+                metadata, bs, req_pool_indices, max_len, max_seq_pages
             )
-            metadata.block_tables[:bs, max_seq_pages:].fill_(0)
         elif not self.dense_mla_dcp_target:
             total_pages = min(
                 metadata.block_tables.shape[1],
                 self.max_num_pages,
             )
-            metadata.block_tables[:bs, :total_pages].copy_(
-                self.req_to_token[
-                    req_pool_indices[:bs],
-                    0 : total_pages * self.page_size : self.page_size,
-                ]
-                // self.page_size
+            self._write_block_tables(
+                metadata,
+                bs,
+                req_pool_indices,
+                total_pages * self.page_size,
+                total_pages,
             )
-            metadata.block_tables[:bs, total_pages:].fill_(0)
 
         if self.dense_mla_dcp_target:
             assert seq_lens_cpu is not None, "MLA DCP requires seq_lens_cpu"
@@ -1488,7 +1522,8 @@ class AscendAttnBackend(AttentionBackend):
                 dcp_pages = dcp_block_tables.shape[1]
                 metadata.dcp_block_tables[:bs, :dcp_pages].copy_(dcp_block_tables)
                 metadata.dcp_block_tables[:bs, dcp_pages:].fill_(0)
-        metadata.block_tables[bs:, :].fill_(0)
+        if bs < metadata.block_tables.shape[0]:
+            metadata.block_tables[bs:, :].fill_(0)
 
         if self.use_flash_mla or self.use_paged_mtp or self.use_quant_flash_attn:
             self.graph_mode = True
@@ -3825,9 +3860,9 @@ class AscendAttnBackend(AttentionBackend):
                 # V2 consumes it with BNSD queries; keep the cache unchanged.
                 batch_size = len(actual_seq_lengths_kv)
                 query_seq_len = self.speculative_num_draft_tokens
-                assert q_nope.shape[0] == batch_size * query_seq_len, (
-                    "FIAS V2 target verify requires one fixed draft block per request"
-                )
+                assert (
+                    q_nope.shape[0] == batch_size * query_seq_len
+                ), "FIAS V2 target verify requires one fixed draft block per request"
                 if batch_size == 0:
                     attn_output = torch.empty_like(
                         q_nope,
