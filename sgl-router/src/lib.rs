@@ -16,5 +16,6 @@ pub(crate) mod protocol;
 pub mod proxy;
 pub mod server;
 pub mod state;
+pub mod telemetry;
 pub mod tokenizer;
 pub mod workers;

@@ -314,7 +314,7 @@ pub(crate) fn classify_stream_end(end: StreamEnd) -> StreamOutcome {
 }
 
 impl StreamOutcome {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::StreamErrorEvent => "stream_error_event",

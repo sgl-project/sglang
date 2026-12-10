@@ -112,9 +112,10 @@ impl AppContext {
     }
 
     /// Construct an [`AppContext`] with an explicit [`RouterInflightLoadRegistry`].
-    /// Production wires the default (5-minute timeout, SystemTimeClock)
-    /// via [`Self::new`]; tests that exercise the janitor pass a registry
-    /// built with a `MockClock`.
+    /// Production passes one built from the configured stale-request timeout;
+    /// [`Self::new`] falls back to the default (10-minute timeout,
+    /// SystemTimeClock) for tests that need none, and tests that exercise the
+    /// janitor pass a registry built with a `MockClock`.
     pub fn with_router_inflight_load(
         config: Config,
         tokenizers: Arc<TokenizerRegistry>,

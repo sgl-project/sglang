@@ -10,3 +10,4 @@ pub mod inflight;
 pub mod metrics;
 pub mod routes;
 pub mod shutdown;
+pub mod spans;
