@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import patch
 
 import torch
+
 from sglang.kernels.jit.utils import common
 from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype, fp8_max
 from sglang.srt.utils import is_gfx95_supported, is_hip

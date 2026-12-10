@@ -181,6 +181,7 @@ class TestRocmArchFallback(CustomTestCase):
 class TestRecoveredFp8Format(CustomTestCase):
     def test_empty_torch_arch_uses_one_format_for_jit_and_readers(self):
         import triton.language as tl
+
         from sglang.kernels.ops.attention.dsv4 import dequant_k_cache
         from sglang.kernels.ops.attention.dsv4.triton_sparse_decode import (
             triton_mla_kernels_decode_fused as sparse_decode,
