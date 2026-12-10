@@ -5406,10 +5406,7 @@ class Scheduler(
 
         mamba_allocator = self.token_to_kv_pool_allocator.state_slots
         # State-aware admission binds copy-on-write slots with the request row.
-        state_aware_admission = (
-            getattr(getattr(adder, "memory_budget", None), "has_state_slots", False)
-            is True
-        )
+        state_aware_admission = adder.memory_budget.has_state_slots
         use_mamba_alloc_group = (
             mamba_allocator is not None
             and not state_aware_admission

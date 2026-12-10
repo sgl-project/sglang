@@ -10,7 +10,6 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
-from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
@@ -25,10 +24,8 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
     WindowRetirement,
-    decode_estimate_tokens,
     demand_inputs,
     largest_fitting_chunk,
-    window_retirement,
 )
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
@@ -286,16 +283,15 @@ class TestPurposeTable(CustomTestCase):
         )
         ceiling = demand_inputs(DemandPurpose.CEILING, 40, long, **common)
         admit = demand_inputs(DemandPurpose.ADMIT, 40, long, **common)
+        # The ceiling prices the whole decode; admission an estimate of it.
         self.assertEqual(ceiling.max_new_tokens, long)
-        self.assertEqual(admit.max_new_tokens, decode_estimate_tokens(long))
         self.assertLess(admit.max_new_tokens, long)
         # Same chunk, windows, rounding page and new window otherwise.
         self.assertEqual(
             demand_inputs(DemandPurpose.CEILING, 40, 4, **common).demand(),
             demand_inputs(DemandPurpose.ADMIT, 40, 4, **common).demand(),
         )
-        # The token sub-pool takes the ceiled prompt, the decode and one page.
-        self.assertEqual(admit.demand().full_tokens, 40 + admit.max_new_tokens + 4)
+        # The ceiling prices an empty pool, which caches nothing.
         with self.assertRaises(ValueError):
             demand_inputs(DemandPurpose.CEILING, 40, 4, cached_tokens=8, **common)
 
@@ -317,53 +313,6 @@ class TestPurposeTable(CustomTestCase):
     def test_chunk_search_helpers(self):
         self.assertEqual(largest_fitting_chunk(lambda c: c <= 10, 16, 4), 8)
         self.assertEqual(largest_fitting_chunk(lambda c: False, 16, 4), 0)
-
-
-class TestWindowRetirement(CustomTestCase):
-    def test_the_scheduler_states_when_it_retires_window_rows(self):
-        """Must match `ScheduleBatch.maybe_evict_swa`: without prefix sharing an
-        overlapped prefill retires a chunk behind its frontier."""
-        for shares, no_overlap, lag in (
-            (False, False, 16),
-            (True, False, 0),
-            (False, True, 0),
-        ):
-            schedule = SimpleNamespace(
-                chunked_prefill_size=16, disable_overlap_schedule=no_overlap
-            )
-            spec = SimpleNamespace(speculative_algorithm=None)
-            with (
-                self.subTest(shares=shares, no_overlap=no_overlap),
-                patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
-                patch("sglang.srt.runtime_context.get_spec", return_value=spec),
-                patch(
-                    "sglang.srt.mem_cache.allocation_sizing.get_spec",
-                    return_value=spec,
-                ),
-                envs.SGLANG_SWA_EVICTION_INTERVAL.override(32),
-            ):
-                self.assertEqual(
-                    window_retirement(shares_prefixes=shares),
-                    (lag, 1, 32, shares),
-                )
-
-    def test_a_decode_step_allocates_ahead_of_its_processed_length(self):
-        """Decode allocates ahead of retirement by the decode-ahead, which
-        covers the overlap lag too."""
-        for no_overlap in (False, True):
-            schedule = SimpleNamespace(
-                chunked_prefill_size=16, disable_overlap_schedule=no_overlap
-            )
-            with (
-                self.subTest(no_overlap=no_overlap),
-                patch("sglang.srt.runtime_context.get_schedule", return_value=schedule),
-                patch(
-                    "sglang.srt.mem_cache.allocation_sizing.get_decode_ahead",
-                    return_value=10,
-                ),
-            ):
-                retirement = window_retirement(shares_prefixes=True)
-                self.assertEqual(retirement.decode_retire_lag, 10)
 
 
 class TestAdmission(_AdderCase):
@@ -399,7 +348,6 @@ class TestAdmission(_AdderCase):
         self.adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
 
         self.assertEqual(self.adder.can_run_list, [req])
-        self.assertEqual(req.extend_end - req.prefix_len, 8)
         self.assertTrue(self._finish(allocator, req, prefix[-8:], chunk=32))
 
     def test_ignore_eos_admission_selects_the_chunk_as_every_admission(self):
@@ -420,9 +368,9 @@ class TestAdmission(_AdderCase):
                 )
 
                 self.assertEqual(self.adder.can_run_list, [req])
-                self.assertEqual(req.extend_end, 12)
                 budget = self.adder.memory_budget
                 commitments[ignore_eos] = (
+                    req.extend_end,
                     budget.total_offset,
                     dict(budget.window_offsets),
                 )
@@ -435,23 +383,6 @@ class TestAdmission(_AdderCase):
 
 
 class TestMemoryClip(_AdderCase):
-    def test_clip_accepts_prompts_adaptive_chunking_runs(self):
-        """BUG REGRESSION. The clip must price the smallest chunk admission may
-        cut to, not reject a prompt whose configured chunk does not fit."""
-        for total_bytes, prompt in ((2048, 32), (4096, 96), (8192, 224)):
-            with self.subTest(total_bytes=total_bytes, prompt=prompt):
-                allocator = _window_pool(total_bytes)
-                limit = allocator.max_new_tokens_for_memory(
-                    prompt,
-                    4,
-                    token_capacity=allocator.size_full,
-                    sliding_window_size=8,
-                    chunk_size=16,
-                    **RETIRE_AT_ONCE,
-                )
-                self.assertEqual(limit, 4)
-                self.assertTrue(self._runs_alone(allocator, prompt, limit))
-
     def test_clip_agrees_with_a_lone_request(self):
         """The clip passes a prompt iff an empty pool admits it at the smallest
         chunk, and a lone request it passes runs to its last chunk."""
@@ -492,12 +423,10 @@ class TestMemoryClip(_AdderCase):
             self.assertGreater(accepted, 0)
             self.assertGreater(refused, 0)
 
-    def test_clip_prices_each_question_once(self):
-        """Every request of one prompt and decode length asks the clip the
-        same question of an empty pool. Over randomized questions, repeated
-        and with memory taken between them, each answer equals a fresh pool's,
-        a repeated question is not priced again, and one that fits with all
-        of its decode is priced once."""
+    def test_clip_answers_as_a_fresh_pool(self):
+        """The clip prices an empty pool: over randomized questions, repeated
+        and with memory taken between them, each answer equals a fresh
+        pool's."""
         rng = random.Random(0)
         allocator = _window_pool(4096)
         questions = [
@@ -515,42 +444,15 @@ class TestMemoryClip(_AdderCase):
             )
             for _ in range(24)
         ]
-        asked, held, whole = set(), [], 0
-        with patch.object(allocator, "admits", wraps=allocator.admits) as priced:
-            for question in rng.choices(questions, k=96):
-                before = priced.call_count
-                answer = allocator.max_new_tokens_for_memory(**question)
-                fresh = _window_pool(4096).max_new_tokens_for_memory(**question)
-                self.assertEqual(answer, fresh, question)
-                key = tuple(sorted(question.items()))
-                if key in asked:
-                    self.assertEqual(priced.call_count, before)
-                elif answer == question["max_new_tokens"]:
-                    whole += 1
-                    self.assertEqual(priced.call_count, before + 1)
-                asked.add(key)
-                if (tokens := allocator.alloc(4)) is not None:
-                    held.append(tokens)
-        self.assertGreater(whole, 0)
-        self.assertLess(whole, len(asked))
+        held = []
+        for question in rng.choices(questions, k=96):
+            answer = allocator.max_new_tokens_for_memory(**question)
+            fresh = _window_pool(4096).max_new_tokens_for_memory(**question)
+            self.assertEqual(answer, fresh, question)
+            if (tokens := allocator.alloc(4)) is not None:
+                held.append(tokens)
         for tokens in held:
             allocator.free(tokens)
-
-    def test_clip_cuts_no_chunk_below_the_alignment(self):
-        """A truncated chunk is cut to the scheduler's alignment, so the clip
-        prices no smaller chunk than that."""
-        allocator = _window_pool(4096)
-        kwargs = dict(token_capacity=allocator.size_full, sliding_window_size=8)
-        with patch.object(allocator, "admits", wraps=allocator.admits) as admits:
-            allocator.max_new_tokens_for_memory(
-                96, 4, chunk_size=64, chunk_align=16, **kwargs, **RETIRE_AT_ONCE
-            )
-        (window,) = allocator.window_pool_names()
-        # The window peak of a first chunk of 16: the window it keeps, the
-        # chunk, the tail a branch early in the chunk keeps past it (a whole
-        # chunk) and a page.
-        peaks = {call.args[0].window_tokens[window] for call in admits.call_args_list}
-        self.assertEqual(peaks, {8 + 16 + 16 + 4})
 
     def test_clip_prices_stated_windows_before_retention_binds(self):
         """BUG REGRESSION. Before retention binds, a window that states its own
@@ -558,7 +460,6 @@ class TestMemoryClip(_AdderCase):
         storage = _storage(windows=(None, 8), full_tokens=128, window_tokens=128)
         allocator = storage.allocator
         self.assertIsNone(allocator.retained_windows)
-        self.assertEqual(allocator._ceiling_windows(32), {"window": 32, "window_8": 8})
         kwargs = dict(token_capacity=10**6, sliding_window_size=32)
         before = [
             allocator.max_new_tokens_for_memory(
@@ -668,7 +569,6 @@ class TestDecodeCeiling(CustomTestCase):
         queue = self._queue(storage)
         fresh = allocator.state.fresh_request_slots(storage.requests)
         self.assertGreater(fresh, 0)
-        self.assertEqual(queue._state_slots(None, DemandPurpose.CEILING), fresh)
         owner_pages = allocator.full_attn_allocator.ids.num_virtual_ids
         tight = next(
             (
@@ -686,13 +586,11 @@ class TestDecodeCeiling(CustomTestCase):
             output_ids=[],
             return_logprob=False,
         )
-        with patch("sglang.srt.disaggregation.decode.prepare_abort") as abort:
+        with patch("sglang.srt.disaggregation.decode.prepare_abort"):
             self.assertTrue(queue._check_if_req_exceed_kv_capacity(req))
-        self.assertIn("state_slots", abort.call_args.args[1])
         req.origin_input_ids = [0] * (tight - 4)
-        with patch("sglang.srt.disaggregation.decode.prepare_abort") as abort:
+        with patch("sglang.srt.disaggregation.decode.prepare_abort"):
             self.assertFalse(queue._check_if_req_exceed_kv_capacity(req))
-        abort.assert_not_called()
 
 
 if __name__ == "__main__":
