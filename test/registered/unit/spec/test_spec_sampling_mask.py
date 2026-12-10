@@ -123,7 +123,7 @@ def test_unbounded_capture_uses_server_cap(monkeypatch):
         bs=1,
     )
     output = capture.build_output(
-        accept_tokens=torch.tensor([[0]]), accept_lens=torch.tensor([1])
+        accept_tokens=capture.target_probs.argmax(-1), accept_lens=torch.tensor([1])
     )
     assert output.token_ids.shape[-1] == 2
     assert output.statuses.item() == SamplingMaskStatus.OVERFLOW
