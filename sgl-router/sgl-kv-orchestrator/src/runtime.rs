@@ -23,6 +23,7 @@ use std::{
 use tokio::sync::mpsc;
 
 const IDLE_CAPABILITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const CAPABILITY_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
 fn prefetch_backoff(poll_ms: u64) -> Duration {
     Duration::from_millis(poll_ms.saturating_mul(4).clamp(100, 1000))
@@ -592,13 +593,22 @@ impl Actor {
         let interval = Duration::from_millis(self.config.poll_ms);
         for url in self.candidates(None) {
             if !active.contains(&url) {
-                // Capabilities RPCs run on the Engine scheduler, even when no
-                // application has submitted a control action.
-                self.discover(&url, interval.max(IDLE_CAPABILITY_POLL_INTERVAL));
+                let idle = if self.caps(&url).is_some() {
+                    CAPABILITY_REFRESH_INTERVAL
+                } else {
+                    IDLE_CAPABILITY_POLL_INTERVAL
+                };
+                self.discover(&url, interval.max(idle));
             }
         }
         for url in active {
-            self.discover(&url, interval);
+            // Capabilities RPCs run on the Engine scheduler. Keep fast polls for discovery and recovery.
+            let retry = if self.caps(&url).is_some() {
+                interval.max(CAPABILITY_REFRESH_INTERVAL)
+            } else {
+                interval
+            };
+            self.discover(&url, retry);
         }
         self.dispatch();
     }

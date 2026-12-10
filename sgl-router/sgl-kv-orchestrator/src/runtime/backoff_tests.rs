@@ -69,6 +69,29 @@ fn under_pressure(code: &str) -> Actor {
 }
 
 #[test]
+fn active_discovery_retries_fast_only_when_unavailable() {
+    let mut actor = under_pressure("capacity");
+    route(&mut actor, "b", 2);
+    assert!(actor.busy.contains("b"));
+    let tick = Duration::from_millis(actor.config.poll_ms);
+    for age in [tick, IDLE_CAPABILITY_POLL_INTERVAL] {
+        actor.owners.get_mut("b").unwrap().discovery = Some(Instant::now() - age);
+        actor.pump();
+        assert!(!actor.owners["b"].discovering);
+    }
+
+    actor.owners.get_mut("b").unwrap().discovery =
+        Some(Instant::now() - CAPABILITY_REFRESH_INTERVAL);
+    actor.pump();
+    assert!(actor.owners["b"].discovering);
+
+    actor.complete(Poll::Discovery("b".into(), Err("unavailable".into())));
+    actor.owners.get_mut("b").unwrap().discovery = Some(Instant::now() - tick);
+    actor.pump();
+    assert!(actor.owners["b"].discovering);
+}
+
+#[test]
 fn pressure_suppresses_only_speculation_and_success_reopens_it() {
     let mut actor = under_pressure("queue_pressure");
     discover(&mut actor, "a", "1");
