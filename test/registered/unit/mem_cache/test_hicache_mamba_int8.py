@@ -6,6 +6,7 @@ from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.mamba.mamba_int8_hicache import can_use_triton_mamba_int8
 from sglang.srt.mem_cache.device_pool_info import (
     DevicePoolInfo,
     MambaStateBufferInfo,
@@ -108,66 +109,86 @@ class TestHiCacheMambaInt8(CustomTestCase):
     def test_cuda_d2h_and_h2d_round_trip_matches_int8_reference(self):
         """Backup (D2H quantize) and load (H2D dequantize) match
         `Int8CheckpointStore` bit-for-bit on the CUDA `kernel` IO backend
-        and preserve conv1d state bit-exact."""
-        info = _make_mamba_buffers(
-            num_layers=4,
-            num_slots=6,
-            H=8,
-            d_v=32,
-            d_k=32,
-            temporal_dtype=torch.float32,
-            device="cuda",
-        )
-        torch.manual_seed(123)
-        # Varying per-(head, k-channel) scale matching realistic GDN decay
-        col_scale = torch.exp(torch.randn((4, 2, 8, 1, 32), device="cuda") * 1.1)
-        src_temporal = (
-            torch.randn((4, 2, 8, 32, 32), device="cuda", dtype=torch.float32)
-            * col_scale
-        )
-        src_conv = torch.randn((4, 2, 3, 64), device="cuda", dtype=torch.bfloat16)
-        src_slots = torch.tensor([1, 4], device="cuda", dtype=torch.int64)
-        dst_slots = torch.tensor([2, 5], device="cuda", dtype=torch.int64)
-        info.temporal[:, src_slots] = src_temporal
-        info.conv[0][:, src_slots] = src_conv
+        and preserve conv1d state bit-exact across fp32/bf16 (Triton) and
+        fp16 (`Int8CheckpointStore` fallback)."""
+        for temporal_dtype, expect_triton in (
+            (torch.float32, True),
+            (torch.bfloat16, True),
+            (torch.float16, False),
+        ):
+            with self.subTest(temporal_dtype=temporal_dtype):
+                info = _make_mamba_buffers(
+                    num_layers=4,
+                    num_slots=6,
+                    H=8,
+                    d_v=32,
+                    d_k=32,
+                    temporal_dtype=temporal_dtype,
+                    device="cuda",
+                )
+                self.assertEqual(
+                    can_use_triton_mamba_int8(info.temporal.device, temporal_dtype, 32),
+                    expect_triton,
+                )
+                torch.manual_seed(123)
+                # Varying per-(head, k-channel) scale matching realistic GDN decay
+                col_scale = torch.exp(
+                    torch.randn((4, 2, 8, 1, 32), device="cuda") * 1.1
+                )
+                src_temporal = (
+                    torch.randn((4, 2, 8, 32, 32), device="cuda", dtype=torch.float32)
+                    * col_scale
+                ).to(temporal_dtype)
+                src_conv = torch.randn(
+                    (4, 2, 3, 64), device="cuda", dtype=torch.bfloat16
+                )
+                src_slots = torch.tensor([1, 4], device="cuda", dtype=torch.int64)
+                dst_slots = torch.tensor([2, 5], device="cuda", dtype=torch.int64)
+                info.temporal[:, src_slots] = src_temporal
+                info.conv[0][:, src_slots] = src_conv
 
-        host_pool = MambaPoolHost(
-            info,
-            host_to_device_ratio=2.0,
-            host_size=0,
-            device_capacity=6,
-            layout="page_first",
-            temporal_quant="int8",
-        )
-        self.addCleanup(host_pool.destroy)
+                host_pool = MambaPoolHost(
+                    info,
+                    host_to_device_ratio=2.0,
+                    host_size=0,
+                    device_capacity=6,
+                    layout="page_first",
+                    temporal_quant="int8",
+                )
+                try:
+                    host_slots = torch.tensor([0, 3], device="cuda", dtype=torch.int64)
+                    host_pool.backup_from_device_all_layer(
+                        None,
+                        host_slots,
+                        src_slots,
+                        io_backend="kernel",
+                    )
+                    for layer_id in range(4):
+                        host_pool.load_to_device_per_layer(
+                            None,
+                            host_slots,
+                            dst_slots,
+                            layer_id,
+                            io_backend="kernel",
+                        )
+                    torch.cuda.synchronize()
+                finally:
+                    host_pool.destroy()
 
-        host_slots = torch.tensor([0, 3], device="cuda", dtype=torch.int64)
-        host_pool.backup_from_device_all_layer(
-            None,
-            host_slots,
-            src_slots,
-            io_backend="kernel",
-        )
-        for layer_id in range(4):
-            host_pool.load_to_device_per_layer(
-                None,
-                host_slots,
-                dst_slots,
-                layer_id,
-                io_backend="kernel",
-            )
-        torch.cuda.synchronize()
-
-        q_ref, s_ref = Int8CheckpointStore.quantize(src_temporal)
-        ref_temporal = Int8CheckpointStore.dequantize(q_ref, s_ref, torch.float32)
-        got_temporal = info.temporal[:, dst_slots]
-        got_conv = info.conv[0][:, dst_slots]
-        self.assertTrue(torch.equal(got_temporal, ref_temporal))
-        self.assertTrue(torch.equal(got_conv, src_conv))
-        cos = torch.nn.functional.cosine_similarity(
-            src_temporal.flatten(), got_temporal.flatten(), dim=0
-        ).item()
-        self.assertGreater(cos, 0.9999)
+                q_ref, s_ref = Int8CheckpointStore.quantize(src_temporal)
+                ref_temporal = Int8CheckpointStore.dequantize(
+                    q_ref, s_ref, temporal_dtype
+                )
+                got_temporal = info.temporal[:, dst_slots]
+                got_conv = info.conv[0][:, dst_slots]
+                self.assertTrue(torch.equal(got_temporal, ref_temporal))
+                self.assertTrue(torch.equal(got_conv, src_conv))
+                cos = torch.nn.functional.cosine_similarity(
+                    src_temporal.float().flatten(),
+                    got_temporal.float().flatten(),
+                    dim=0,
+                ).item()
+                self.assertGreater(cos, 0.9999)
 
     def test_flat_l3_page_and_zero_copy_meta_round_trip(self):
         """Whole-page serialization (`file` L3) and zero-copy pointers
