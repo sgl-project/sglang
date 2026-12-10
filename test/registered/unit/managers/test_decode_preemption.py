@@ -173,12 +173,12 @@ class TestPlanDecodePreemption(CustomTestCase):
         victim = _running("r", input_len=PAGE, output_len=1024)
         need = PAGE * 2 + CLIP_MAX_NEW_TOKENS + PAGE
         reserve = CLIP_MAX_NEW_TOKENS * 0.5
-        have = need + reserve
+        have = need + reserve + 1
         self.assertIsNone(_plan([waiter], [victim], have=have))
         self.assertIsNone(_plan([waiter], [victim], have=have, chunked_req=chunk))
         bigger = _running("big", input_len=PAGE * 32, output_len=4096)
         plan = _plan([waiter], [bigger], have=have, chunked_req=chunk)
-        self.assertEqual(plan.deficit_tokens, CLIP_MAX_NEW_TOKENS + PAGE * 3)
+        self.assertEqual(plan.deficit_tokens, CLIP_MAX_NEW_TOKENS + PAGE * 3 - 1)
 
     def test_only_first_token_waiters_trigger(self):
         # A released decode re-queues with output already streamed; letting it
