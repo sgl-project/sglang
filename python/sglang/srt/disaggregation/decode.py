@@ -359,6 +359,9 @@ class DecodeReqToTokenPool:
         assert self._on_alloc_rows is None
         self._on_alloc_rows = hook
 
+    def register_resident_row_lifecycle(self, lifecycle: ResidentRowLifecycle) -> None:
+        self.resident_row_lifecycle = lifecycle
+
 
 class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
     def __init__(

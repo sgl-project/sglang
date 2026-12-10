@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import torch
 from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
@@ -84,10 +84,11 @@ class FusedSparseKVCacheManager:
         )
 
         if self.resident_pool.request_to_resident is None:
-            self._install_req_alloc_hook(req_to_token_pool)
+            req_to_token_pool.register_on_alloc_rows(self.resident_pool.reset_rows)
         else:
-            decode_pool = cast("DecodeReqToTokenPool", req_to_token_pool)
-            decode_pool.resident_row_lifecycle = self.resident_pool
+            if TYPE_CHECKING:
+                assert isinstance(req_to_token_pool, DecodeReqToTokenPool)
+            req_to_token_pool.register_resident_row_lifecycle(self.resident_pool)
 
     @staticmethod
     def _load_copy_sfa_operator():
@@ -230,11 +231,6 @@ class FusedSparseKVCacheManager:
             host_token_capacity=self.host_token_capacity,
             dram_rope_dev_ptr=self.rope_dev_ptr_list[layer_idx],
         )
-
-    def _install_req_alloc_hook(
-        self, req_to_token_pool: ReqToTokenPool | DecodeReqToTokenPool
-    ) -> None:
-        req_to_token_pool.register_on_alloc_rows(self.resident_pool.reset_rows)
 
     def prepare_offload_rows(
         self, tokens: int, forward_batch: ForwardBatch
