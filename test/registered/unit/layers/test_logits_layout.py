@@ -189,6 +189,26 @@ class TestLogitsLayout(CustomTestCase):
         self.assertIs(got_logits, exchanged_tensor)
         self.assertEqual(got_layout, expected_layout)
 
+    def test_instance_patched_get_logits_intercepts_forward(self):
+        from sglang.test.test_utils import published_topology
+
+        with published_topology():
+            lp = LogitsProcessor(SimpleNamespace(vocab_size=4))
+            meta = LogitsMetadata(
+                forward_mode=ForwardMode.DECODE,
+            )
+            expected = torch.ones((2, 4), dtype=torch.float32)
+            with mock.patch.object(lp, "_get_logits", return_value=expected) as m:
+                out = lp(
+                    torch.zeros(2, dtype=torch.long),
+                    torch.zeros((2, 3), dtype=torch.float32),
+                    None,
+                    meta,
+                )
+            m.assert_called_once()
+            self.assertIs(out.next_token_logits, expected)
+            self.assertIsNone(out.next_token_logits_layout)
+
 
 if __name__ == "__main__":
     unittest.main()

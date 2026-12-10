@@ -785,16 +785,19 @@ class LogitsProcessor(nn.Module):
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
 
+    def _uses_base_get_logits(self) -> bool:
+        """Whether ``self._get_logits`` is the unmodified base method."""
+        return (
+            getattr(self._get_logits, "__func__", None) is LogitsProcessor._get_logits
+        )
+
     def set_verify_exchange(self, exchange: Optional[VerifyLogitsExchange]) -> None:
         """Install (or clear) a target-verify logits exchange strategy.
 
         Subclasses that override ``_get_logits`` cannot safely host an exchange
         hook because their custom post-processing expects full-vocab logits.
         """
-        if (
-            exchange is not None
-            and type(self)._get_logits is not LogitsProcessor._get_logits
-        ):
+        if exchange is not None and not self._uses_base_get_logits():
             raise TypeError(
                 f"{type(self).__name__} overrides _get_logits and does not support "
                 "VerifyLogitsExchange"
@@ -1003,7 +1006,7 @@ class LogitsProcessor(nn.Module):
             beam_normalizer = None
             logits_layout: Optional[LogitsLayout] = None
             if self.beam_trie_output_head is None:
-                if type(self)._get_logits is LogitsProcessor._get_logits:
+                if self._uses_base_get_logits():
                     logits, logits_layout = self._get_logits_with_layout(
                         pruned_states, lm_head, logits_metadata
                     )
