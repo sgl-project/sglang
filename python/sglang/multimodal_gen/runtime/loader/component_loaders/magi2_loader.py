@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pickle
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -153,6 +154,107 @@ def _read_weight_map(checkpoint_dir: str) -> dict[str, str]:
         )
     with safe_open(single_path, framework="pt") as handle:
         return {name: single_path for name in handle.keys()}  # noqa: SIM118
+
+
+_LAYER_KEY = re.compile(r"^block\.layers\.(\d+)\.(.+)$")
+
+
+def _checkpoint_shapes(checkpoint_dir: str) -> dict[str, tuple[int, ...]]:
+    """Tensor shapes from the safetensors headers; no tensor data is read."""
+    by_file: dict[str, list[str]] = defaultdict(list)
+    for name, path in _read_weight_map(checkpoint_dir).items():
+        by_file[path].append(name)
+    shapes: dict[str, tuple[int, ...]] = {}
+    for path, names in by_file.items():
+        with safe_open(path, framework="pt") as handle:
+            for name in names:
+                shapes[name] = tuple(handle.get_slice(name).get_shape())
+    return shapes
+
+
+def infer_magi2_arch(shapes: dict[str, tuple[int, ...]]) -> dict[str, object]:
+    """The arch fields a MAGI-2 DiT checkpoint pins down through its tensor shapes.
+
+    Hyperparameters that no weight carries (top-k, route scale, Sinkhorn
+    iterations, RoPE span, block-window radii, VAE stride) are not covered."""
+    layers: dict[int, dict[str, tuple[int, ...]]] = defaultdict(dict)
+    for name, shape in shapes.items():
+        match = _LAYER_KEY.match(name)
+        if match:
+            layers[int(match.group(1))][match.group(2)] = shape
+    if not layers:
+        raise ValueError("MAGI-2 DiT checkpoint has no block.layers.* tensors")
+    hidden = layers[0]["attention.linear_qkv.weight"][1]
+    widths = {i: t["attention.pre_norm.weight"][0] for i, t in layers.items()}
+    # Multi-modality layers carry one norm (and projection) per modality.
+    mm_layers = tuple(sorted(i for i, w in widths.items() if w != hidden))
+    plain = layers[next(i for i in sorted(layers) if i not in mm_layers)]
+    head_dim = plain["attention.q_norm.weight"][0]
+    heads = plain["attention.linear_g.weight"][0]
+    arch: dict[str, object] = {
+        "num_layers": len(layers),
+        "hidden_size": hidden,
+        "head_dim": head_dim,
+        "num_attention_heads": heads,
+        "num_query_groups": (
+            plain["attention.linear_qkv.weight"][0] // head_dim - heads
+        )
+        // 2,
+        "mm_layers": mm_layers,
+        "num_modality": max(widths.values()) // hidden,
+        "residual_stream_dim": shapes["pre_adapter.video_embedder.weight"][0],
+        "rope_bands": shapes["pre_adapter.rope.bands"][0],
+        "video_in_channels": shapes["pre_adapter.video_embedder.weight"][1],
+        "audio_in_channels": shapes["pre_adapter.audio_embedder.weight"][1],
+        "text_in_channels": shapes["pre_adapter.text_embedder.weight"][1],
+    }
+    if "attention.sinks" in plain:
+        arch["sink_token_num"] = plain["attention.sinks"][0]
+    if "mhc_bias_pre_attn" in plain:
+        arch["num_stream"] = plain["mhc_bias_pre_attn"][0]
+    if mm_layers:
+        dense = layers[mm_layers[0]]["mlp.down_proj.weight"][1]
+        arch["dense_intermediate_size"] = dense
+        arch["ffn_hidden_size"] = dense
+    elif "mlp.down_proj.weight" in plain:
+        arch["ffn_hidden_size"] = plain["mlp.down_proj.weight"][1]
+    moe = next((t for t in layers.values() if "mlp.moe_mlp.W_gate" in t), None)
+    if moe is not None:
+        total, moe_head_dim, inter = moe["mlp.moe_mlp.W_gate"]
+        moe_heads = hidden // moe_head_dim
+        arch.update(
+            moe_num_heads=moe_heads,
+            moe_num_experts=total // moe_heads,
+            moe_expert_intermediate_size=inter,
+            moe_shared_expert_intermediate_size=moe["mlp.shared_expert_fc1.weight"][0]
+            // 2,
+            moe_modality_expert_intermediate_size=moe[
+                "mlp.modality_specific_shared_expert_fc1.weight"
+            ][0]
+            // (2 * arch["num_modality"]),
+        )
+    return arch
+
+
+def check_magi2_arch(arch_config, checkpoint_dir: str) -> None:
+    """Fail before building the model when the arch config disagrees with the
+    checkpoint's shapes, naming every field that differs."""
+    inferred = infer_magi2_arch(_checkpoint_shapes(checkpoint_dir))
+    mismatched = [
+        f"{field}: config {getattr(arch_config, field)!r}, checkpoint {value!r}"
+        for field, value in inferred.items()
+        if hasattr(arch_config, field)
+        and _as_tuple(getattr(arch_config, field)) != _as_tuple(value)
+    ]
+    if mismatched:
+        raise ValueError(
+            f"{type(arch_config).__name__} does not match the checkpoint at "
+            f"{checkpoint_dir}:\n  " + "\n  ".join(mismatched)
+        )
+
+
+def _as_tuple(value):
+    return tuple(value) if isinstance(value, (list, tuple)) else value
 
 
 def _target_name(source_name: str, mapping_fn) -> str:
@@ -405,6 +507,7 @@ def load_magi2_preview_dit(
     max_workers: int = 8,
 ) -> Magi2PreviewDiT:
     arch: Magi2PreviewArchConfig = config.arch_config
+    check_magi2_arch(arch, component_path)
     shard = Magi2ExpertShard.from_group(
         ep_group=ep_group,
         num_heads=arch.moe_num_heads,
@@ -443,6 +546,7 @@ def load_magi2_refiner_dit(
 ) -> Magi2RefinerDiT:
     """No experts, so the refiner is replicated on every rank and the shard degenerates to a full read."""
     arch: Magi2RefinerArchConfig = config.arch_config
+    check_magi2_arch(arch, component_path)
     attention = Magi2BlockGridAttention(
         num_heads=arch.num_attention_heads,
         head_dim=arch.head_dim,

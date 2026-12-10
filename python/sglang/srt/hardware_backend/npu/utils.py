@@ -2,6 +2,7 @@ import functools
 import logging
 import sys
 from enum import IntEnum
+from inspect import signature
 from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
@@ -25,13 +26,38 @@ indexer_weight_stream = None
 gva_is_inited = False
 
 
+def is_npu_op_supported(operator: Callable) -> bool:
+    """Check whether the default implementation is registered on this NPU."""
+    from sgl_kernel_npu.operators.utils.registry import (
+        UnsupportedGenerationError,
+        get_impl,
+    )
+
+    try:
+        get_impl(operator, "auto")
+    except UnsupportedGenerationError:
+        return False
+    return True
+
+
 def _is_npu_arch(arch: int) -> bool:
     if not is_npu():
         return False
 
-    import acl
+    try:
+        import acl
 
-    return acl.rt.get_device_info(0, 601) == (arch, 0)
+        arch_id, ret = acl.rt.get_device_info(0, 601)
+    except Exception:
+        pass
+    else:
+        if ret == 0:
+            return arch_id == arch
+
+    # The kernel registry also recognizes SoC families when ACL lacks attribute 601.
+    from sgl_kernel_npu.operators.utils.generation import get_hardware
+
+    return get_hardware().arch_id == arch
 
 
 @functools.lru_cache(maxsize=1)
@@ -44,6 +70,35 @@ def is_npu_arch22() -> bool:
 def is_npu_arch35() -> bool:
     """Whether the runtime is on NPU architecture 35."""
     return _is_npu_arch(3510)
+
+
+@functools.lru_cache(maxsize=2)
+def get_grouped_matmul_swiglu_quant(*, require_w4a8: bool) -> Optional[Callable]:
+    """Find the opted-in fused GMM operator for the requested weight format."""
+    if not envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() or not is_npu_arch22():
+        return None
+    try:
+        import sgl_kernel_npu
+    except ImportError:
+        return None
+
+    manifest = getattr(sgl_kernel_npu, "_manifest", {})
+    native_ops = manifest.get("operators_by_type", {}).get("cann", ())
+    if "grouped_matmul_swiglu_quant" not in native_ops and not any(
+        "sgl_grouped_matmul_swiglu_quant" in item.get("ops", ())
+        for item in manifest.get("third_party", ())
+    ):
+        return None
+    from sgl_kernel_npu.operators.moe import grouped_matmul_swiglu_quant
+
+    # The first version of this operator only supports W8A8.
+    if (
+        require_w4a8
+        and "weight_assist_matrix"
+        not in signature(grouped_matmul_swiglu_quant).parameters
+    ):
+        return None
+    return grouped_matmul_swiglu_quant
 
 
 # SoC version reported by Ascend 950 (Atlas A5) devices; later aclnn-only
@@ -310,6 +365,7 @@ def init_npu_backend():
 
     # The A3 bundle registers overlapping Torch schemas (e.g. sparse_flash_mla).
     # Don't register them again through the standalone CANN wheel.
+    # Select A5's vendor bindings after device selection. A3 uses sgl-kernel-npu.
     torch_npu.npu._lazy_call(register_dsv41_vendor_ops)
 
     # These imports lead to unpredictable behavior in diffusion models
@@ -378,8 +434,9 @@ def npu_format_cast(
             ``customize_dtype=torch.float8_e4m3fn``,
             ``input_dtype=torch.float4_e2m1fn_x2``). When either is set the unpack
             kwargs are forwarded to the op and the ``_is_nz_aligned`` ND fallback
-            is skipped: the FP4 matmul strictly requires FRACTAL_NZ, so a silent
-            ND fallback would corrupt results.
+            is skipped to preserve those callers' explicit unpack/NZ contract.
+            This does not imply that every FP4 GMM requires NZ; W4A4 uses a
+            separate packed-byte storage contract.
 
     Returns:
         torch.Tensor: The tensor cast to the specified NPU ACL format.
@@ -403,11 +460,12 @@ def npu_format_cast(
     if tensor.device.type == "meta":
         return tensor
 
-    # Packed-FP4 → FRACTAL_NZ: forward the unpack kwargs to the op, and skip the
-    # _is_nz_aligned ND fallback — the FP4 matmul strictly requires NZ, so a
-    # silent ND fallback would corrupt results.
+    # Forward explicit packed-FP4 unpack kwargs without the _is_nz_aligned
+    # fallback: these callers must not silently lose their requested layout.
     if customize_dtype is not None or input_dtype is not None:
-        return torch.ops.npu.npu_format_cast(
+        from sgl_kernel_npu.operators.data_move import format_cast
+
+        return format_cast(
             tensor,
             int(acl_format),
             customize_dtype=customize_dtype,
@@ -426,7 +484,9 @@ def npu_format_cast(
         )
         return tensor
 
-    return torch.ops.npu.npu_format_cast(tensor, acl_format.value)
+    from sgl_kernel_npu.operators.data_move import format_cast
+
+    return format_cast(tensor, acl_format.value)
 
 
 def get_indexer_weight_stream():
@@ -527,7 +587,6 @@ def lazy_init_zbal_gva_mem(
 
 
 share_stream = None
-routed_stream = None
 
 
 def get_share_stream():
@@ -542,27 +601,8 @@ def set_share_stream(stream):
     # torch.npu.set_stream_limit(share_stream, 8, 16)
 
 
-def get_routed_stream():
-    global routed_stream
-    return routed_stream
-
-
-def set_routed_stream(stream):
-    global routed_stream
-    routed_stream = stream
-    # TODO LKL: set stream limit has impact on precision
-    # torch.npu.set_stream_limit(routed_stream, 16, 32)
-
-
 def wait_share_stream():
     stream = get_share_stream()
-    if stream is not None:
-        cur_stream = torch.get_device_module().current_stream()
-        cur_stream.wait_stream(stream)
-
-
-def wait_routed_stream():
-    stream = get_routed_stream()
     if stream is not None:
         cur_stream = torch.get_device_module().current_stream()
         cur_stream.wait_stream(stream)
@@ -576,15 +616,4 @@ def process_shared_expert(hidden_states, forward_func):
     stream.wait_stream(torch.get_device_module().current_stream())
     with torch.get_device_module().stream(stream):
         shared_output = forward_func(hidden_states)
-    return shared_output
-
-
-def process_routed_expert(hidden_states, topk_output, forward_func):
-    stream = get_routed_stream()
-    if stream is None:
-        stream = torch.get_device_module().Stream()
-        set_routed_stream(stream)
-    stream.wait_stream(torch.get_device_module().current_stream())
-    with torch.get_device_module().stream(stream):
-        shared_output = forward_func(hidden_states, topk_output)
     return shared_output

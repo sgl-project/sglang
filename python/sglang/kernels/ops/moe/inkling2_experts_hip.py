@@ -20,6 +20,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_expert_block_metadata,
     compute_grouped_gemm_metadata,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip
 
 
@@ -351,6 +352,9 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
     MFMA-order weights run experts_gluon, whose width is fixed. mfma_order: weights in
     experts_gluon's MFMA order, which take other prefill tiles with the same K split
     (bitwise)."""
+    if is_batch_invariant_mode_enabled():
+        # one tile and K order for every batch
+        return GemmConfig(16, 64, 256, 1, 4, 1)
     # MTP verify at c1 is 64 rows (8 draft tokens x top-8); above 64 rows the
     # consumers' reads of the FP32 partials cost more than splitting K saves
     if rows <= 64:

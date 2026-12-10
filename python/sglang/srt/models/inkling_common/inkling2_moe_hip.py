@@ -14,6 +14,7 @@ from sglang.kernels.ops.moe.inkling2_route_hip import (
     route_metadata_quantize,
     route_topk_metadata,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.models.inkling_common.inkling2_moe import (
     BF16_COMBINE_MIN_TOKENS,
     RoutedOutput,
@@ -145,7 +146,7 @@ def forward_experts(experts, x, weights, ids, combine, route=None, quantized=Non
     if experts.ep_size > 1:
         # Like Hopper: BF16 partial sums above BF16_COMBINE_MIN_TOKENS halve the
         # prefill traffic; the reduction itself accumulates in FP32.
-        if tokens > BF16_COMBINE_MIN_TOKENS:
+        if tokens > BF16_COMBINE_MIN_TOKENS and not is_batch_invariant_mode_enabled():
             sums = sums.to(torch.bfloat16)
         sums = get_parallel().moe_ep_group.all_reduce(sums)
     if not combine:
@@ -169,7 +170,7 @@ def gate_and_route(gate, experts, x):
     ROUTE_FUSED_MAX_TOKENS tokens, the experts' route and fake-quantized x from the
     same launch (route_topk_metadata, bitwise the separate kernels); otherwise
     (weights, ids, None, None)."""
-    if not (
+    if is_batch_invariant_mode_enabled() or not (
         1 <= x.shape[0] <= ROUTE_FUSED_MAX_TOKENS
         and gate.topk == 8
         and _route_partials(x, gate.weight)
