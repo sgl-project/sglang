@@ -1198,6 +1198,17 @@ class CommonKVManager(BaseKVManager):
         version = LEGACY_WIRE if info is None else info.negotiated_wire_version()
         return self.wire_codec.speaks(BootstrapRebind, version)
 
+    def forget_prefill(self, bootstrap_addr: str) -> None:
+        """Drop what this rank cached about a prefill: its negotiated info and
+        its ranks' endpoints. The next receiver for it asks the bootstrap
+        server again and registers its KV args with the ranks it finds."""
+        with self.connection_lock:
+            self.prefill_info_table.pop(bootstrap_addr, None)
+            for key in [
+                k for k in self.connection_pool if k.startswith(f"{bootstrap_addr}_")
+            ]:
+                del self.connection_pool[key]
+
     def _rebind_bootstrap_room(self, room: int, endpoint: Tuple[str, int]) -> None:
         # Late decode-rank binding: another decode rank takes the room over
         # after readiness; later status goes to it.
