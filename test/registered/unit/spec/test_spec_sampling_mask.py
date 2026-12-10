@@ -114,6 +114,7 @@ def test_unbounded_capture_uses_server_cap(monkeypatch):
         lambda: SimpleNamespace(features=SimpleNamespace(sampling_mask_max_tokens=2)),
     )
     info = _sampling_info([TOP_K_ALL], top_p=0.8, known_bound=True)
+    info.facts = SamplingFacts(need_top_p=True, max_bounded_top_k=0)
     logits = torch.zeros(1, 128)
     capture = SpeculativeSamplingMaskCapture.from_logits(
         info,
