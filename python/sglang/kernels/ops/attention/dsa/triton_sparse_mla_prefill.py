@@ -506,7 +506,7 @@ def sparse_mla_prefill(
         idx64 = kv.shape[0] > (2**31 - 1 - (d_qk - 1)) // d_qk
     else:
         idx64 = bool(int64_indexing)
-    block_h = min(16, max(16, triton.next_power_of_2(h)))
+    block_h = min(32, max(16, triton.next_power_of_2(h)))
     grid_h = triton.cdiv(h, block_h)
     for bn_try, ns_try in _tile_candidates("base", h, 0, q.device, bn, stages):
         try:
