@@ -2,7 +2,8 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
+from uuid import UUID
 
 from sglang.srt.layers.moe.token_dispatcher import deepep
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -21,6 +22,7 @@ class _FakeGroup:
 def _make_config(explicit: bool = False) -> deepep.DeepEPConfig:
     cfg = deepep.DeepEPConfig.__new__(deepep.DeepEPConfig)
     cfg.explicit = explicit
+    cfg.hopper_prefill_configs = None
     cfg.normal_dispatch_config = "explicit_d" if explicit else None
     cfg.normal_combine_config = "explicit_c" if explicit else None
     cfg.num_sms = 24 if explicit else 20
@@ -51,6 +53,7 @@ class TestDeepEPIntranodeTopology(unittest.TestCase):
         entries: list[object] | None = None,
         cfg: deepep.DeepEPConfig | None = None,
         is_tp_group: bool = True,
+        attn_dp_size: int = 8,
         full_nvlink: bool = True,
     ):
         cfg = cfg if cfg is not None else _make_config(explicit=explicit)
@@ -77,11 +80,14 @@ class TestDeepEPIntranodeTopology(unittest.TestCase):
             patch.object(deepep, "is_tbo_enabled", return_value=tbo),
             patch.object(deepep, "_host_identity", return_value=host),
             patch.object(
-                deepep, "get_parallel", return_value=SimpleNamespace(tp_group=tp_group)
+                deepep,
+                "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_group=tp_group, attn_dp_size=attn_dp_size
+                ),
             ),
-            patch(
-                "sglang.srt.distributed.device_communicators.custom_all_reduce_utils.in_one_nvlink_domain",
-                return_value=full_nvlink,
+            patch.object(
+                deepep, "_hopper_tp_has_full_nvlink", return_value=full_nvlink
             ) as nvlink,
             patch.object(deepep.torch.cuda, "current_device", return_value=0),
             patch.object(
@@ -224,14 +230,38 @@ class TestDeepEPIntranodeTopology(unittest.TestCase):
         gather.assert_called_once()
         nvlink.assert_called_once()
         self.assertEqual(captured, [(("host0", "boot0"), (9, 0))])
-        self.assertEqual(cfg.num_sms, 64)
-        self.assertEqual(cfg.normal_dispatch_config, ("cfg", (64, 6, 80, 6, 128)))
-        self.assertEqual(cfg.normal_combine_config, ("cfg", (64, 4, 80, 6, 128)))
+        self.assertEqual(cfg.num_sms, 20)
+        self.assertEqual(
+            cfg.hopper_prefill_configs,
+            (("cfg", (64, 6, 80, 6, 128)), ("cfg", (64, 4, 80, 6, 128))),
+        )
+
+    def test_sm90_prefill_uses_shared_unpadded_row_counts(self):
+        cfg, _, _, _ = self._run_resolve(major=9, sm_count=132)
+        cases = (
+            ("full", True, False, [128] * 8, cfg.hopper_prefill_configs),
+            ("decode", False, False, [128] * 8, (None, None)),
+            ("short", True, False, [1024] * 7 + [127], (None, None)),
+            ("padded", True, True, [128] * 8, (None, None)),
+            ("missing", True, False, None, (None, None)),
+            ("partial", True, False, [128], (None, None)),
+        )
+        for name, is_prefill, padded, row_counts, expected in cases:
+            with (
+                self.subTest(name=name),
+                patch.object(deepep, "get_is_extend_in_batch", return_value=is_prefill),
+                patch.object(deepep, "is_dp_max_padding", return_value=padded),
+                patch.object(
+                    deepep, "get_dp_global_num_tokens", return_value=row_counts
+                ),
+            ):
+                self.assertEqual(cfg.normal_configs_for_batch(), expected)
 
     def test_sm90_falls_back_for_other_width_or_topology(self):
         cases = (
             ("wrong_width", dict(hidden_size=6144), False),
             ("non_tp_group", dict(is_tp_group=False), False),
+            ("non_dep8", dict(attn_dp_size=4), False),
             ("non_nvlink", dict(full_nvlink=False), True),
         )
         for name, kwargs, needs_nvlink_check in cases:
@@ -245,6 +275,90 @@ class TestDeepEPIntranodeTopology(unittest.TestCase):
                 self.assertEqual(cfg.num_sms, 20)
                 self.assertIsNone(cfg.normal_dispatch_config)
                 self.assertIsNone(cfg.normal_combine_config)
+                self.assertIsNone(cfg.hopper_prefill_configs)
+
+
+class TestHopperNvlinkTopology(unittest.TestCase):
+    def setUp(self):
+        self.group = _FakeGroup(8)
+        self.device = deepep.torch.device("cuda", 0)
+        self.uuids = [f"GPU-{UUID(int=rank + 1)}" for rank in range(8)]
+        self.nvml = Mock(NVML_P2P_STATUS_OK=0, NVML_P2P_CAPS_INDEX_NVLINK=2)
+        self.nvml.nvmlDeviceGetHandleByUUID.side_effect = lambda uuid: uuid
+        self.nvml.nvmlDeviceGetP2PStatus.return_value = 0
+
+    def _check(self, device_uuid, gathered_values):
+        gathered_values = iter(gathered_values)
+
+        def fake_gather(out, value, *, group):
+            self.assertIs(group, self.group)
+            out[:] = next(gathered_values)
+
+        with (
+            patch.dict("sys.modules", {"pynvml": self.nvml}),
+            patch.object(
+                deepep.torch.cuda,
+                "get_device_properties",
+                return_value=SimpleNamespace(uuid=device_uuid),
+            ) as props,
+            patch.object(
+                deepep.dist, "all_gather_object", side_effect=fake_gather
+            ) as gather,
+        ):
+            result = deepep._hopper_tp_has_full_nvlink(self.group, self.device)
+
+        props.assert_called_once_with(self.device)
+        self.assertIsNone(next(gathered_values, None))
+        return result, [invocation.args[1] for invocation in gather.call_args_list]
+
+    def test_uuid_mask_checks_each_peer_from_the_local_device(self):
+        local_uuid = self.uuids[6]
+        with patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": local_uuid}):
+            result, submitted = self._check(
+                UUID(local_uuid.removeprefix("GPU-")), [self.uuids, [True] * 8]
+            )
+        self.assertTrue(result)
+        self.assertEqual(submitted, [local_uuid, True])
+        peers = [uuid for uuid in self.uuids if uuid != local_uuid]
+        self.assertEqual(
+            self.nvml.nvmlDeviceGetHandleByUUID.call_args_list,
+            [call(local_uuid), *(call(uuid) for uuid in peers)],
+        )
+        self.assertEqual(
+            self.nvml.nvmlDeviceGetP2PStatus.call_args_list,
+            [
+                call(local_uuid, uuid, self.nvml.NVML_P2P_CAPS_INDEX_NVLINK)
+                for uuid in peers
+            ],
+        )
+        self.nvml.nvmlShutdown.assert_called_once()
+
+    def test_unresolved_or_duplicate_uuid_falls_back_on_every_rank(self):
+        for local_uuid in ("invalid", self.uuids[1]):
+            resolved_uuid = "" if local_uuid == "invalid" else local_uuid
+            rank_uuids = [resolved_uuid, *self.uuids[1:]]
+            for reported, submitted_uuid in (
+                (local_uuid, resolved_uuid),
+                (self.uuids[1], self.uuids[1]),
+            ):
+                with self.subTest(local_uuid=local_uuid, reported=reported):
+                    result, submitted = self._check(reported, [rank_uuids])
+                    self.assertFalse(result)
+                    self.assertEqual(submitted, [submitted_uuid])
+                    self.nvml.nvmlInit.assert_not_called()
+
+    def test_nvml_error_falls_back_even_on_a_rank_with_full_nvlink(self):
+        verdicts = [False, *([True] * 7)]
+        self.nvml.nvmlDeviceGetP2PStatus.side_effect = RuntimeError("NVML query failed")
+        result, submitted = self._check(self.uuids[0], [self.uuids, verdicts])
+        self.assertFalse(result)
+        self.assertEqual(submitted, [self.uuids[0], False])
+        self.nvml.nvmlShutdown.assert_called_once()
+
+        self.nvml.nvmlDeviceGetP2PStatus.side_effect = None
+        result, submitted = self._check(self.uuids[1], [self.uuids, verdicts])
+        self.assertFalse(result)
+        self.assertEqual(submitted, [self.uuids[1], True])
 
 
 if __name__ == "__main__":

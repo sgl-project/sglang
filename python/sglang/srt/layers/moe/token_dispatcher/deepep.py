@@ -8,11 +8,16 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, List, NamedTuple, Optional, Tuple, Union
+from uuid import UUID
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
-from sglang.srt.layers.dp_attention import get_is_extend_in_batch
+from sglang.srt.layers.dp_attention import (
+    get_dp_global_num_tokens,
+    get_is_extend_in_batch,
+    is_dp_max_padding,
+)
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     BaseDispatcherConfig,
@@ -242,19 +247,21 @@ class DeepEPBuffer:
         state.num_experts = num_experts
 
         # Collective: every rank reaches this together, unlike the config constructor.
-        DeepEPConfig.get_instance().resolve_topology(
+        deepep_config = DeepEPConfig.get_instance()
+        deepep_config.resolve_topology(
             group, hidden_size=hidden_size, enable_normal=deepep_mode.enable_normal()
         )
 
         num_nvl_bytes, num_rdma_bytes = 0, 0
         if deepep_mode.enable_normal():
             hidden_bytes = hidden_size * param_bytes
-            for config in (
-                DeepEPConfig.get_instance().normal_dispatch_config
+            normal_configs = (
+                deepep_config.normal_dispatch_config
                 or Buffer.get_dispatch_config(group.size()),
-                DeepEPConfig.get_instance().normal_combine_config
+                deepep_config.normal_combine_config
                 or Buffer.get_combine_config(group.size()),
-            ):
+            )
+            for config in normal_configs + (deepep_config.hopper_prefill_configs or ()):
                 num_nvl_bytes = max(
                     config.get_nvl_buffer_size_hint(hidden_bytes, group.size()),
                     num_nvl_bytes,
@@ -301,7 +308,8 @@ class DeepEPBuffer:
             if (
                 (deepep_mode != DeepEPMode.LOW_LATENCY)
                 and not is_tbo_enabled()
-                and (DeepEPConfig.get_instance().num_sms < total_num_sms // 2)
+                and deepep_config.hopper_prefill_configs is None
+                and deepep_config.num_sms < total_num_sms // 2
             ):
                 logger.warning(
                     f"Only use {DeepEPConfig.get_instance().num_sms} SMs for DeepEP communication. "
@@ -362,6 +370,9 @@ class DeepEPBuffer:
 # 20-SM default leaves NVLink dispatch + combine SM-bound at ~2.5 ms per MoE layer;
 # 64 SMs keep the same NVL buffer (32 channels * 80 == 10 * 256 slots) and take ~0.85 ms.
 _INTRANODE_NORMAL_NUM_SMS = 64
+# The H4096 64-SM configuration reliably outperforms the default at 128+
+# tokens per rank. Decode and smaller prefills use the default pair.
+_HOPPER_NORMAL_MIN_PREFILL_ROWS = 128
 
 # Per TP group: the common CUDA capability on a single host, if any.
 _SINGLE_HOST_TP_ARCHS: dict = {}
@@ -409,7 +420,11 @@ def _single_host_tp_arch(group: dist.ProcessGroup) -> Optional[Tuple[int, int]]:
     key = id(group)
     if key in _SINGLE_HOST_TP_ARCHS:
         return _SINGLE_HOST_TP_ARCHS[key]
-    local_entry = (_host_identity(), _local_intranode_normal_arch())
+    try:
+        local_entry = (_host_identity(), _local_intranode_normal_arch())
+    except Exception:
+        logger.debug("Could not identify the DeepEP device", exc_info=True)
+        local_entry = (("", ""), None)
     gathered: List[object] = [None] * group.size()
     dist.all_gather_object(gathered, local_entry, group=group)
     # An unreadable boot id is not evidence of anything, and two containers on different
@@ -421,10 +436,54 @@ def _single_host_tp_arch(group: dist.ProcessGroup) -> Optional[Tuple[int, int]]:
     return arch
 
 
+def _hopper_tp_has_full_nvlink(group: dist.ProcessGroup, device: torch.device) -> bool:
+    """Collectively check the NVLink connectivity of an already local TP group."""
+    # CUDA reports the selected device UUID through either ordinal or UUID masks.
+    try:
+        cuda_uuid = str(torch.cuda.get_device_properties(device).uuid)
+        device_uuid = f"GPU-{UUID(cuda_uuid.removeprefix('GPU-'))}"
+    except Exception:
+        logger.debug("Could not resolve the CUDA UUID for DeepEP", exc_info=True)
+        device_uuid = ""
+
+    device_uuids = [""] * group.size()
+    dist.all_gather_object(device_uuids, device_uuid, group=group)
+    if "" in device_uuids or len(set(device_uuids)) != len(device_uuids):
+        return False
+
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        try:
+            local_handle = pynvml.nvmlDeviceGetHandleByUUID(device_uuid)
+            full_nvlink = all(
+                pynvml.nvmlDeviceGetP2PStatus(
+                    local_handle,
+                    pynvml.nvmlDeviceGetHandleByUUID(peer_uuid),
+                    pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
+                )
+                == pynvml.NVML_P2P_STATUS_OK
+                for peer_uuid in device_uuids
+                if peer_uuid != device_uuid
+            )
+        finally:
+            pynvml.nvmlShutdown()
+    except Exception:
+        logger.debug("Could not verify DeepEP NVLink connectivity", exc_info=True)
+        full_nvlink = False
+
+    # Per-rank NVML access may differ, so every rank must choose the same config.
+    gathered = [False] * group.size()
+    dist.all_gather_object(gathered, full_nvlink, group=group)
+    return all(gathered)
+
+
 class DeepEPConfig(BaseDispatcherConfig):
     _instance = None
 
     def __init__(self):
+        self.hopper_prefill_configs = None
         config_str = get_deepep_config()
         if config_str:
             config_parsed = load_json_config(config_str)
@@ -469,25 +528,32 @@ class DeepEPConfig(BaseDispatcherConfig):
         ):
             return
         arch = _single_host_tp_arch(group)
-        if arch == (10, 0):
-            dispatch_chunk, combine_chunk = 12, 6
-        elif arch == (9, 0) and hidden_size == 4096:
-            from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import (
-                in_one_nvlink_domain,
-            )
-
-            tp_group = get_parallel().tp_group
-            if group is not tp_group.device_group or not in_one_nvlink_domain(
-                tp_group.cpu_group, tp_group.device
+        if arch == (9, 0) and hidden_size == 4096:
+            parallel = get_parallel()
+            tp_group = parallel.tp_group
+            if (
+                group is not tp_group.device_group
+                or parallel.attn_dp_size != group.size()
+                or not _hopper_tp_has_full_nvlink(tp_group.cpu_group, tp_group.device)
             ):
                 return
             # 32 channels × 80 receive slots matches the default NVLink capacity.
-            dispatch_chunk, combine_chunk = 6, 4
-        else:
+            self.hopper_prefill_configs = (
+                Config(_INTRANODE_NORMAL_NUM_SMS, 6, 80, 6, 128),
+                Config(_INTRANODE_NORMAL_NUM_SMS, 4, 80, 6, 128),
+            )
+            if dist.get_rank() == 0:
+                logger.info(
+                    "DeepEP SM90 TP8: enable %d SMs for prefills with >= %d rows per rank.",
+                    _INTRANODE_NORMAL_NUM_SMS,
+                    _HOPPER_NORMAL_MIN_PREFILL_ROWS,
+                )
+            return
+        if arch != (10, 0):
             return
         self.num_sms = _INTRANODE_NORMAL_NUM_SMS
-        self.normal_dispatch_config = Config(self.num_sms, dispatch_chunk, 80, 6, 128)
-        self.normal_combine_config = Config(self.num_sms, combine_chunk, 80, 6, 128)
+        self.normal_dispatch_config = Config(self.num_sms, 12, 80, 6, 128)
+        self.normal_combine_config = Config(self.num_sms, 6, 80, 6, 128)
         if dist.get_rank() == 0:
             logger.info(
                 "Single-host SM%d%d TP%d: DeepEP normal dispatch/combine at %d SMs.",
@@ -495,6 +561,24 @@ class DeepEPConfig(BaseDispatcherConfig):
                 group.size(),
                 self.num_sms,
             )
+
+    def normal_configs_for_batch(self) -> Tuple[Optional[Config], Optional[Config]]:
+        if (
+            self.hopper_prefill_configs is not None
+            and get_is_extend_in_batch()
+            and not is_dp_max_padding()
+        ):
+            # This CPU list comes from the scheduler's DP sync. Local tensor
+            # shapes can differ and cannot decide the channel count.
+            rows_per_rank = get_dp_global_num_tokens()
+            if (
+                rows_per_rank is not None
+                and len(rows_per_rank) == 8
+                and min(rows_per_rank) >= _HOPPER_NORMAL_MIN_PREFILL_ROWS
+            ):
+                logger.info_once("Using the 64-SM DeepEP normal prefill configs.")
+                return self.hopper_prefill_configs
+        return self.normal_dispatch_config, self.normal_combine_config
 
     @classmethod
     def get_instance(cls):
@@ -718,6 +802,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         self.async_finish = async_finish
         self.src2dst = None
         self.quant_config = {}
+        self._combine_config = None
 
     def dispatch_a(
         self,
@@ -832,6 +917,9 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
 
         _deepep_precompile_tp_barrier()
         npu_quantization_opts = self._get_quantization_kwargs(buffer)
+        dispatch_config, self._combine_config = (
+            DeepEPConfig.get_instance().normal_configs_for_batch()
+        )
         (
             recv_x,
             recv_topk_ids,
@@ -851,7 +939,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             async_finish=self.async_finish,
             allocate_on_comm_stream=(previous_event is not None) and self.async_finish,
             expert_alignment=self._expert_alignment(),
-            config=DeepEPConfig.get_instance().normal_dispatch_config,
+            config=dispatch_config,
             **npu_quantization_opts,
         )
         get_global_expert_distribution_recorder().on_deepep_dispatch_normal(
@@ -889,6 +977,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         event.current_stream_wait() if self.async_finish else ()
         self.handle = None
         self.src2dst = None
+        self._combine_config = None
         return hidden_states
 
     def _combine_core(self, x: torch.Tensor, previous_event):
@@ -900,7 +989,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             async_finish=self.async_finish,
             previous_event=previous_event,
             allocate_on_comm_stream=previous_event is not None,
-            config=DeepEPConfig.get_instance().normal_combine_config,
+            config=self._combine_config,
         )
         return combined_x, event
 
