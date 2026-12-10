@@ -10,7 +10,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.utils.common import is_hip
+from sglang.srt.utils.common import is_hip, is_sm103
 
 logger = logging.getLogger(__name__)
 
@@ -1892,6 +1892,18 @@ def tilelang_qsa_mqa_decode(
 
         if verify_score_k21.applies(q_kernel, k_cache, rows_per_group, page_size):
             return verify_score_k21.score(
+                q_kernel, k_cache, page_table, context_lens, logits,
+                float(score_scale or math.sqrt(head_dim)), min_scored_len,
+            )
+    if not grouped4 and rows_per_group == 4 and is_sm103():
+        from sglang.srt.layers.attention.qsa import verify_score_rows4
+        from sglang.srt.layers.dp_attention import is_sm103_tep
+
+        if is_sm103_tep() and verify_score_rows4.applies(
+            q_kernel, k_cache, rows_per_group, page_size,
+            query_heads if num_query_heads is None else num_query_heads,
+        ):
+            return verify_score_rows4.score(
                 q_kernel, k_cache, page_table, context_lens, logits,
                 float(score_scale or math.sqrt(head_dim)), min_scored_len,
             )
