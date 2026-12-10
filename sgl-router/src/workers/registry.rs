@@ -231,6 +231,18 @@ impl WorkerRegistry {
         self.by_id.get(id).map(|w| Arc::clone(&w))
     }
 
+    /// Complete a callback only for the worker instance that served it.
+    /// Keep the registry entry locked through the write so removal always
+    /// clears placements written by the retiring instance. `f` must not
+    /// re-enter the registry.
+    pub(crate) fn with_current_worker(&self, worker: &Worker, f: impl FnOnce()) {
+        if let Some(entry) = self.by_id.get(&worker.id) {
+            if std::ptr::eq(entry.value().as_ref(), worker) {
+                f();
+            }
+        }
+    }
+
     /// Snapshot of every registered worker, across all models and modes,
     /// regardless of breaker state. Order is unspecified (iterates the
     /// underlying `DashMap`).

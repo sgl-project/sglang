@@ -770,6 +770,12 @@ impl Default for AffinityConfig {
 }
 
 impl AffinityConfig {
+    /// A placement-only hint has no matched prefix tokens.
+    pub(crate) fn allows_placement_only(&self) -> bool {
+        self.cache_affinity_min_match_ratio
+            .is_none_or(|min| min == 0.0)
+    }
+
     /// Balanced-mode minimum difference, in the `balanced_by` metric's unit.
     pub fn load_gap(&self) -> u64 {
         self.load_gap.unwrap_or(self.balanced_by.default_gap())

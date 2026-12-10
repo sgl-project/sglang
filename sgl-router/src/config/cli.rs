@@ -387,7 +387,9 @@ pub struct CacheArgs {
     /// image chats keep their worker and the pressure guard keeps an
     /// alternative; the match-ratio floor still applies. Under --dp-aware the
     /// remembered rank is preferred the same way, and the rendezvous rank only
-    /// breaks a tie among equally loaded ranks. 0 or unset disables it.
+    /// breaks a tie among equally loaded ranks. In bucket-first PD, Kimi
+    /// records a Prefill placement hint with no matched blocks. A positive
+    /// match-ratio floor disables that hint. 0 or unset disables media affinity.
     /// Requires the radix_tree provider.
     #[arg(long)]
     pub cache_media_affinity_ttl_ms: Option<u64>,
