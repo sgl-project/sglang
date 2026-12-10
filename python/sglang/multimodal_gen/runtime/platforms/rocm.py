@@ -257,6 +257,29 @@ class RocmPlatform(Platform):
                 )
 
         try:
+            from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+                has_vae_fast_path_gate,
+            )
+            from sglang.multimodal_gen.runtime.models.vaes.flux2_vae_cuda_opt import (
+                maybe_optimize_flux2_vae,
+            )
+
+            # quality-gated decoder fast paths (channels_last, Triton
+            # GroupNorm+SiLU, folded upsample conv, folded attention V/proj)
+            vae = maybe_optimize_flux2_vae(vae)
+            if has_vae_fast_path_gate(vae):
+                # PyTorch runs MIOpen convs in NHWC only under this flag (read
+                # per call); otherwise the channels_last convs return NCHW and
+                # every Triton GroupNorm+SiLU falls back to aten. The exact
+                # tier keeps NCHW tensors, which the flag does not affect.
+                os.environ.setdefault("PYTORCH_MIOPEN_SUGGEST_NHWC", "1")
+        except Exception:
+            logger.warning(
+                "Failed to apply the FLUX.2 VAE fast path; using the unmodified VAE.",
+                exc_info=True,
+            )
+
+        try:
             from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
                 MiniMaxH3ImageVAE,
             )

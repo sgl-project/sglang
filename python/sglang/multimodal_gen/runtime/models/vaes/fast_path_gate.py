@@ -47,6 +47,10 @@ def register_vae_fast_path_gate(vae: nn.Module, gate: VaeFastPathGate) -> None:
     _VAE_FAST_PATH_GATES[vae] = gate
 
 
+def has_vae_fast_path_gate(vae: nn.Module) -> bool:
+    return vae in _VAE_FAST_PATH_GATES
+
+
 @contextmanager
 def use_vae_fast_path(vae: nn.Module, enabled: bool, *, high: bool = False):
     """Enable an installed VAE fast path for one decode and always reset it."""
