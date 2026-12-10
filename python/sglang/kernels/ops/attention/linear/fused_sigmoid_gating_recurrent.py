@@ -781,6 +781,12 @@ def fused_sigmoid_gating_delta_rule_update(
     # Adaptive spec changes the runtime draft count without changing the
     # allocated per-request pitch, which is preserved in stride(0).
     if intermediate_states_buffer is not None:
+        # The kernel addresses a row at `row * cache_steps * HV*K*V`.
+        assert intermediate_states_buffer.stride(0) % (HV * K * V) == 0, (
+            f"intermediate_states_buffer row stride "
+            f"{intermediate_states_buffer.stride(0)} is not a whole number of "
+            f"{HV * K * V}-element steps"
+        )
         cache_stride_steps = intermediate_states_buffer.stride(0) // (HV * K * V)
     elif u_states_buffer is not None:
         # The tuple ring keeps the allocated per-request pitch in dim 1, which

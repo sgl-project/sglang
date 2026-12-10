@@ -588,10 +588,6 @@ POSITIONAL_FIELD_ORDER = (
     "cuda_graph_persistence_config",
     "enable_hi_engram",
     "hi_engram_config",
-    "shortest_prefill_boundary_halving_chunks",
-    "shortest_prefill_boundary_decay_start_chunks",
-    "shortest_prefill_budget_min_ratio",
-    "shortest_prefill_budget_doubling_chunks",
     "inkling2_loop_num_passes",
     "inkling2_loop_share_cache",
     "inkling2_tool_call_author_name_mode",
@@ -607,5 +603,7 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
+    "disaggregation_decode_radix_cache_prompt_only",
+    "checkpoint_prepare_on_startup",
 )
 # fmt: on
