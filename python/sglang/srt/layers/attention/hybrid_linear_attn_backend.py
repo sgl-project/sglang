@@ -1542,6 +1542,9 @@ def _reconstruct_ssm_from_tuples(
 class HybridLinearAttnBackend(AttentionBackend):
     """Manages a full and linear attention backend"""
 
+    # Off is main's cast path; __init__ turns it on for the ROCm Kimi-K3.1 master.
+    conv_scatter_raw_indices: bool = False
+
     def window_capacity_children(self) -> list:
         # Window layers attend through the full-attention child only.
         return [self.full_attn_backend]

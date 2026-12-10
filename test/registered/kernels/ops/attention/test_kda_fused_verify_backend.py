@@ -185,7 +185,6 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
             Mock(wraps=fused_kda_conv_gating_verify) if fused else None
         )
         hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
-        hybrid.conv_scatter_raw_indices = False
         hybrid.linear_attn_backend = backend
         return backend, hybrid, state
 
