@@ -169,8 +169,8 @@ SGL_DEVICE float4 load_state4(const StateT* ptr) {
     return *reinterpret_cast<const float4*>(ptr);
   } else {
     const uint2 packed = *reinterpret_cast<const uint2*>(ptr);
-    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.x));
-    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.y));
+    const auto lo = device::cast<fp32x2_t>(*reinterpret_cast<const bf16x2_t*>(&packed.x));
+    const auto hi = device::cast<fp32x2_t>(*reinterpret_cast<const bf16x2_t*>(&packed.y));
     return make_float4(lo.x, lo.y, hi.x, hi.y);
   }
 }

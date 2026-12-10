@@ -37,11 +37,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=0, suite="base-a-test-cpu")
 
+import contextlib
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention import kda_fused_decode
 from sglang.kernels.ops.attention.kda_fused_decode import (
     _CONV_STATE_W,
     covered,
@@ -100,11 +103,20 @@ def _make_strided_temporal_view(heads: int):
     return raw, temporal
 
 
+@contextlib.contextmanager
 def _report_cuda():
-    """Make tensors report CUDA so covered() reaches its shape/stride checks."""
-    return mock.patch.object(
-        torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+    """Make tensors report CUDA on an SM90 device so covered() reaches its
+    shape/stride checks."""
+    sm90 = SimpleNamespace(
+        is_sm_at_least=lambda major, minor=0: (9, 0) >= (major, minor)
     )
+    with (
+        mock.patch.object(
+            torch.Tensor, "is_cuda", new_callable=mock.PropertyMock, return_value=True
+        ),
+        mock.patch.object(kda_fused_decode, "current_arch", return_value=sm90),
+    ):
+        yield
 
 
 def _make_covered_side_args(batch: int, heads: int):
