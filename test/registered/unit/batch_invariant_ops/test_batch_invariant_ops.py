@@ -1,17 +1,23 @@
 # Adapted from https://github.com/thinking-machines-lab/batch_invariant_ops/blob/main/test_batch_invariance.py
 import math
 import unittest
+import unittest.mock
 
 import torch
 
 from sglang.srt.batch_invariant_ops import batch_invariant_ops
 from sglang.srt.batch_invariant_ops.batch_invariant_ops import set_batch_invariant_mode
+from sglang.srt.environ import envs
+from sglang.srt.utils.common import calc_diff
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 # Note: MI300 (gfx942) has 64KB shared memory limit but kernel needs 66KB
 # MI35x (gfx950/CDNA4) may have different limits - testing on MI35x only
 register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-large")
+# B200 routes BF16 GEMMs, MXFP8 quantization and the dense MXFP8 GEMM
+# through FlashInfer's batch-invariant kernels.
+register_cuda_ci(est_time=30, stage="nightly", runner_config="4-gpu-b200")
 register_amd_ci(est_time=10, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
 
 device_type = getattr(torch.accelerator.current_accelerator(), "type", "cpu")
@@ -20,6 +26,20 @@ torch.set_default_device(device_type)
 # Just to get the logging out of the way
 with set_batch_invariant_mode(True):
     pass
+
+
+def _cuda_kernel_names(fn):
+    """The CUDA kernel names one call of ``fn`` launches (torch.profiler)."""
+    from torch.profiler import ProfilerActivity, profile
+
+    fn()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as p:
+        fn()
+        torch.cuda.synchronize()
+    return [
+        e.name for e in p.events() if e.device_type == torch.autograd.DeviceType.CUDA
+    ]
 
 
 class TestBatchInvariantOps(CustomTestCase):
@@ -130,6 +150,216 @@ class TestBatchInvariantOps(CustomTestCase):
         finally:
             if original_mode is not None:
                 deep_gemm.use_deterministic_algorithms(original_mode)
+
+    def test_flashinfer_mxfp8_batch_invariance(self):
+        """On SM100-family parts the deterministic mode quantizes MXFP8
+        activations and runs the dense MXFP8 GEMM through FlashInfer's
+        batch-invariant kernels: the wrapper gives their bytes, a row's bits do
+        not depend on the batch it is in, and the dense linear launches exactly
+        those two kernels (the bits alone cannot tell the routes apart on parts
+        where the previous kernels are invariant too)."""
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.layers.quantization.batch_invariant_quant import (
+            flashinfer_bi_quant_supported,
+            use_flashinfer_bi_quantizers,
+        )
+
+        if not flashinfer_bi_quant_supported(torch.cuda.current_device()):
+            self.skipTest("FlashInfer batch-invariant MXFP8 kernels are unavailable")
+        from flashinfer import SfLayout, mm_mxfp8, mxfp8_quantize
+
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        K, N = 4096, 256
+        x = torch.randn(257, K, dtype=torch.bfloat16, generator=generator)
+        with set_batch_invariant_mode(True):
+            flag = use_flashinfer_bi_quantizers(x.device)
+            self.assertTrue(flag)
+            for swizzled in (True, False):
+                with self.subTest(swizzled=swizzled):
+                    q, sf = fp8_utils.flashinfer_mxfp8_quantize(
+                        x, swizzled, 32, batch_invariant=flag
+                    )
+                    q_ref, sf_ref = mxfp8_quantize(
+                        x,
+                        is_sf_swizzled_layout=swizzled,
+                        alignment=32,
+                        backend="auto",
+                        sf_swizzle_layout=(
+                            SfLayout.layout_128x4
+                            if swizzled
+                            else SfLayout.layout_linear
+                        ),
+                        batch_invariant=True,
+                    )
+                    torch.testing.assert_close(
+                        q.view(torch.uint8), q_ref.view(torch.uint8), rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        sf.view(torch.uint8), sf_ref.view(torch.uint8), rtol=0, atol=0
+                    )
+            # Row 0 alone against row 0 inside a batch; the scales are read in the
+            # linear layout (the swizzled layout places the same bytes).
+            q1, sf1 = fp8_utils.flashinfer_mxfp8_quantize(
+                x[:1], False, 32, batch_invariant=flag
+            )
+            for m in (16, 64, 257):
+                qm, sfm = fp8_utils.flashinfer_mxfp8_quantize(
+                    x[:m], False, 32, batch_invariant=flag
+                )
+                torch.testing.assert_close(
+                    qm[:1].view(torch.uint8), q1.view(torch.uint8), rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    sfm.view(torch.uint8).view(m, -1)[0],
+                    sf1.view(torch.uint8).view(1, -1)[0],
+                    rtol=0,
+                    atol=0,
+                )
+            # The dense linear: the batch-invariant quantizer, then the GEMM.
+            weight = torch.randn(N, K, dtype=torch.bfloat16, generator=generator)
+            w_q, w_sf = mxfp8_quantize(weight, is_sf_swizzled_layout=True)
+            outs = {
+                m: fp8_utils.flashinfer_mxfp8_blockscaled_linear(
+                    x[:m], w_q, w_sf, backend="cute-dsl"
+                )
+                for m in (1, 64, 257)
+            }
+            for m in (64, 257):
+                torch.testing.assert_close(outs[m][:1], outs[1], rtol=0, atol=0)
+            for m in (1, 64, 257):
+                names = _cuda_kernel_names(
+                    lambda: fp8_utils.flashinfer_mxfp8_blockscaled_linear(
+                        x[:m], w_q, w_sf, backend="cute-dsl"
+                    )
+                )
+                bi_kernels = [k for k in names if "batch_invariant" in k]
+                self.assertEqual(len(bi_kernels), 2, names)
+                self.assertEqual(len(set(bi_kernels)), 2, names)
+            x_q, x_sf = mxfp8_quantize(
+                x, is_sf_swizzled_layout=True, backend="auto", batch_invariant=True
+            )
+            expected = mm_mxfp8(
+                x_q,
+                w_q.t(),
+                x_sf,
+                w_sf,
+                out_dtype=torch.bfloat16,
+                backend="auto",
+                batch_invariant=True,
+            )
+            torch.testing.assert_close(outs[257], expected, rtol=0, atol=0)
+
+    def test_flashinfer_mxfp8_fallbacks(self):
+        """Under the mode, an input outside FlashInfer's batch-invariant kernels
+        raises FlashInfer's error before any launch (SGLang mirrors none of the
+        kernels' shape limits), and the env opt-out runs the previous kernels: the
+        output is the pinned path's bit for bit and no batch-invariant kernel is
+        launched (profiler kernel names)."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.quantization import fp8_utils
+        from sglang.srt.layers.quantization.batch_invariant_quant import (
+            flashinfer_bi_quant_supported,
+        )
+
+        if not flashinfer_bi_quant_supported(torch.cuda.current_device()):
+            self.skipTest("FlashInfer batch-invariant MXFP8 kernels are unavailable")
+        from flashinfer import mxfp8_quantize
+        from flashinfer.batch_invariant import BatchInvariantUnsupportedError
+
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        lin = fp8_utils.flashinfer_mxfp8_blockscaled_linear
+        with self.subTest(case="unsupported rows"):
+            # rows beyond the batch-invariant quantizer's row limit
+            x = torch.randn(16, 66048, dtype=torch.bfloat16, generator=generator)
+            weight = torch.randn(4096, 66048, dtype=torch.bfloat16, generator=generator)
+            w_q, w_sf = mxfp8_quantize(weight, is_sf_swizzled_layout=True)
+            with set_batch_invariant_mode(True):
+                with self.assertRaises(BatchInvariantUnsupportedError):
+                    lin(x, w_q, w_sf, backend="cute-dsl")
+        with self.subTest(case="opt-out"):
+            x = torch.randn(16, 4096, dtype=torch.bfloat16, generator=generator)
+            weight = torch.randn(256, 4096, dtype=torch.bfloat16, generator=generator)
+            w_q, w_sf = mxfp8_quantize(weight, is_sf_swizzled_layout=True)
+            with set_batch_invariant_mode(True):
+                with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(
+                    False
+                ):
+                    pinned = lin(x, w_q, w_sf, backend="cute-dsl", pin_tactic=True)
+                    out = lin(x, w_q, w_sf, backend="cute-dsl")
+                    names = _cuda_kernel_names(
+                        lambda: lin(x, w_q, w_sf, backend="cute-dsl")
+                    )
+            torch.testing.assert_close(out, pinned, rtol=0, atol=0)
+            bi_kernels = [k for k in names if "batch_invariant" in k]
+            self.assertFalse(bi_kernels, bi_kernels)
+
+    def test_flashinfer_bf16_batch_invariance(self):
+        """On SM100-family parts, mm and addmm in batch-invariant mode run
+        FlashInfer's batch-invariant BF16 class at every M: a row's bits do
+        not depend on the batch it is in, and are the class's bits."""
+        if not batch_invariant_ops._flashinfer_mm_bf16_supported(
+            torch.cuda.current_device()
+        ):
+            self.skipTest("FlashInfer batch-invariant BF16 GEMM is unavailable")
+        from flashinfer import mm_bf16
+
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        # An unsplit weight, and a narrow long-K weight (K >= 32 * N) that
+        # FlashInfer runs with a fixed split-K chunking.
+        for N, K in ((4096, 4096), (128, 8192)):
+            with self.subTest(N=N, K=K):
+                a = torch.randn(257, K, dtype=torch.bfloat16, generator=generator)
+                weight = torch.randn(N, K, dtype=torch.bfloat16, generator=generator)
+                bias = torch.randn(N, dtype=torch.bfloat16, generator=generator)
+                b = weight.T
+                self.assertTrue(
+                    batch_invariant_ops._can_use_flashinfer_mm_bf16(
+                        a, b, torch.bfloat16
+                    )
+                )
+                with set_batch_invariant_mode(True):
+                    ref_mm = torch.mm(a[:1], b)
+                    ref_addmm = torch.addmm(bias, a[:1], b)
+                    for batch_size in (16, 64, 257):
+                        out_mm = torch.mm(a[:batch_size], b)
+                        out_addmm = torch.addmm(bias, a[:batch_size], b)
+                        torch.testing.assert_close(out_mm[:1], ref_mm, rtol=0, atol=0)
+                        torch.testing.assert_close(
+                            out_addmm[:1], ref_addmm, rtol=0, atol=0
+                        )
+                expected = mm_bf16(a, b, backend="auto", batch_invariant=True)
+                torch.testing.assert_close(out_mm, expected, rtol=0, atol=0)
+                self.assertLess(calc_diff(out_mm, a.float() @ b.float()), 1e-4)
+
+    def test_flashinfer_bf16_opt_out(self):
+        """SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS=0 returns mm to the
+        previous DeepGEMM/Triton kernels, read per call."""
+        if not batch_invariant_ops._flashinfer_mm_bf16_supported(
+            torch.cuda.current_device()
+        ):
+            self.skipTest("FlashInfer batch-invariant BF16 GEMM is unavailable")
+        generator = torch.Generator(device=device_type).manual_seed(0)
+        a = torch.randn(64, 4096, dtype=torch.bfloat16, generator=generator)
+        b = torch.randn(4096, 4096, dtype=torch.bfloat16, generator=generator).T
+
+        def no_flashinfer(*args, **kwargs):
+            raise AssertionError("FlashInfer ran with the opt-out set")
+
+        with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False):
+            self.assertFalse(
+                batch_invariant_ops._can_use_flashinfer_mm_bf16(a, b, torch.bfloat16)
+            )
+            with (
+                unittest.mock.patch.object(
+                    batch_invariant_ops, "_matmul_persistent_flashinfer", no_flashinfer
+                ),
+                set_batch_invariant_mode(True),
+            ):
+                out = torch.mm(a, b)
+        self.assertLess(calc_diff(out, a.float() @ b.float()), 1e-4)
+        self.assertTrue(
+            batch_invariant_ops._can_use_flashinfer_mm_bf16(a, b, torch.bfloat16)
+        )
 
     def test_small_matrices(self):
         """Test batch invariance with small matrix sizes"""
@@ -273,6 +503,24 @@ class TestBatchInvariantOps(CustomTestCase):
                                 iters=5, B=B, M=M, K=K, N=N, dtype=dtype
                             )
                             self._assert_batch_invariant_results(difflist, dtype, name)
+
+
+class TestMeanDim(CustomTestCase):
+    def test_mean_over_a_middle_dim_of_a_large_tensor(self):
+        # 33.5M outputs: one program per output exceeds HIP's 2**32-thread launch
+        # limit (hyper-connection contraction at an 8k-token prefill).
+        x = torch.randn(8192, 4, 4096, dtype=torch.bfloat16)
+        out = batch_invariant_ops.mean_dim(x, dim=-2)
+        ref = x.float().mean(dim=-2)
+        torch.testing.assert_close(out.float(), ref, atol=1e-2, rtol=1e-2)
+
+    def test_rows_do_not_depend_on_the_batch(self):
+        x = torch.randn(8192, 4, 4096, dtype=torch.bfloat16)
+        full = batch_invariant_ops.mean_dim(x, dim=-2)
+        for m in (1, 7, 300, 4096):
+            self.assertTrue(
+                torch.equal(batch_invariant_ops.mean_dim(x[:m], dim=-2), full[:m])
+            )
 
 
 if __name__ == "__main__":

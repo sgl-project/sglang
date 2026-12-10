@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Self
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
+from typing_extensions import Self
 
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
 
@@ -39,8 +40,8 @@ class VerifyAccept(msgspec.Struct, frozen=True):
         ``accept_tokens`` came from."""
         raise NotImplementedError
 
-    def first_row_only(self, rows: torch.Tensor) -> Self:
-        """This accept with each request in ``rows`` cut to its first token,
+    def first_row_only(self, batch_indices: torch.Tensor) -> Self:
+        """This accept with each request in ``batch_indices`` cut to its first token,
         which sampling drew from the first row's own distribution. Returns new
         tensors and leaves this accept's as they are: they may be views of static
         graph or ring buffers."""
@@ -70,12 +71,12 @@ class TreeAccept(VerifyAccept):
     def accept_rows(self) -> torch.Tensor:
         return self.accept_index
 
-    def first_row_only(self, rows: torch.Tensor) -> Self:
+    def first_row_only(self, batch_indices: torch.Tensor) -> Self:
         accept_index = self.accept_index.clone()
-        accept_index[:, 1:].index_fill_(0, rows, -1)
+        accept_index[:, 1:].index_fill_(0, batch_indices, -1)
         return msgspec.structs.replace(
             self,
-            accept_lens=self.accept_lens.index_fill(0, rows, 1),
+            accept_lens=self.accept_lens.index_fill(0, batch_indices, 1),
             accept_index=accept_index,
         )
 
@@ -119,11 +120,11 @@ class BlockAccept(VerifyAccept):
             self.tokens.numel(), dtype=torch.int32, device=self.tokens.device
         ).view_as(self.tokens)
 
-    def first_row_only(self, rows: torch.Tensor) -> Self:
+    def first_row_only(self, batch_indices: torch.Tensor) -> Self:
         """Unlike the cutoff (``cap_trim_lens``), the verify ran the full width.
         ``num_correct_drafts`` stays whole: the acceptance estimators read it."""
         cut = torch.zeros_like(self.accept_lens, dtype=torch.bool)
-        cut.index_fill_(0, rows, True)
+        cut.index_fill_(0, batch_indices, True)
         return msgspec.structs.replace(
             self,
             accept_lens=torch.where(cut, 1, self.accept_lens),

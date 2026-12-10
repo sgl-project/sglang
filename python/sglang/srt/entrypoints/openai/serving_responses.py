@@ -94,11 +94,13 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     namespace_function_names,
     namespace_functions,
     response_tool_name,
+    tool_search_output_tools,
 )
 from sglang.srt.entrypoints.openai.responses_tools.beam import (
     BeamToolAdapter,
     ResponseToolChoiceError,
 )
+from sglang.srt.entrypoints.openai.responses_tools.minicpm import MiniCPMToolAdapter
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
     _incomplete_tool_call_indices,
@@ -153,6 +155,48 @@ APPLY_PATCH = "apply_patch"
 NAMESPACE_MEMBERS_ERROR = (
     "namespace tools must list function tools, each with a type and a name"
 )
+
+
+def _complete_function_arguments(raw: Any) -> bool:
+    """Whether ``function_call`` arguments are usable as a call: absent or blank
+    (a call without arguments), a dict, or a string holding a JSON object."""
+    if raw is None or isinstance(raw, dict):
+        return True
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        return isinstance(orjson.loads(raw), dict)
+    except orjson.JSONDecodeError:
+        return False
+
+
+def _invalid_function_call_arguments(items: Any) -> Optional[str]:
+    """Reject caller-supplied ``function_call`` arguments that are not a JSON
+    object, instead of rendering them as ``{}`` later. The server marks the calls
+    it emits with such arguments ``incomplete`` (or ``in_progress`` for a harmony
+    call cut off mid-stream), so string arguments on those stay lenient."""
+    if isinstance(items, str):
+        return None
+    for index, item in enumerate(items):
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            continue
+        raw = item.get("arguments")
+        if isinstance(raw, str) and item.get("status") in (
+            "incomplete",
+            "in_progress",
+        ):
+            continue
+        if _complete_function_arguments(raw):
+            continue
+        return (
+            f"input[{index}] (call_id={item.get('call_id')!r}): function_call "
+            "arguments must be a valid JSON object"
+        )
+    return None
 
 
 def _json_identity(value: Any) -> Any:
@@ -269,6 +313,11 @@ _TOOL_OUTPUT_MEDIA_PART_TYPES = (
     "input_audio",
 )
 
+_TOOL_ADAPTERS = {
+    "beam": BeamToolAdapter,
+    "minicpm5_moe": MiniCPMToolAdapter,
+}
+
 
 class OpenAIServingResponses(OpenAIServingChat):
     """Handler for /v1/responses requests"""
@@ -298,9 +347,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_server.has_tool("python") if tool_server else False
         )
         self.tool_server = tool_server
-        # Beam renders namespaced and built-in tools as flat function tools.
-        self._translates_tools = (
-            self.tokenizer_manager.model_config.hf_config.model_type == "beam"
+        self._tool_adapter_cls = _TOOL_ADAPTERS.get(
+            self.tokenizer_manager.model_config.hf_config.model_type
         )
         # Get from model config
         self.use_harmony = (
@@ -416,11 +464,32 @@ class OpenAIServingResponses(OpenAIServingChat):
         # Validate model
         if not self.tokenizer_manager:
             return self.create_error_response("Model not loaded")
+        if not self.enable_response_store and request.previous_response_id is not None:
+            return self._response_store_disabled_error("previous_response_id")
+
+        # Handle the previous response ID
+        prev_response_id = request.previous_response_id
+        if prev_response_id is not None:
+            if not prev_response_id.startswith("resp_"):
+                return self._make_invalid_id_error(prev_response_id)
+            async with self.response_store_lock:
+                prev_response = self.response_store.get(prev_response_id)
+            if prev_response is None:
+                return self._make_not_found_error(prev_response_id)
+        else:
+            prev_response = None
+
+        arguments_error = _invalid_function_call_arguments(request.input)
+        if arguments_error is not None:
+            return self.create_error_response(arguments_error, param="input")
+
         tool_adapter = None
-        if self._translates_tools:
+        if self._tool_adapter_cls is not None:
             try:
-                request, tool_adapter = BeamToolAdapter.from_request(
-                    request, tool_call_parser=self.tool_call_parser
+                request, tool_adapter = self._tool_adapter_cls.from_request(
+                    request,
+                    tool_call_parser=self.tool_call_parser,
+                    input_items=self._response_input_history(request),
                 )
             except ResponseToolChoiceError as exc:
                 return self.create_error_response(str(exc), param="tool_choice")
@@ -431,8 +500,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "Shell tools are not supported by this model", param="tools"
             )
 
-        if not self.enable_response_store and request.previous_response_id is not None:
-            return self._response_store_disabled_error("previous_response_id")
         if not self.enable_response_store and request.background:
             return self._response_store_disabled_error("background")
         if request.background and not request.store:
@@ -525,18 +592,6 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "with prefill-decode disaggregation",
                 param="tools",
             )
-
-        # Handle the previous response ID
-        prev_response_id = request.previous_response_id
-        if prev_response_id is not None:
-            if not prev_response_id.startswith("resp_"):
-                return self._make_invalid_id_error(prev_response_id)
-            async with self.response_store_lock:
-                prev_response = self.response_store.get(prev_response_id)
-            if prev_response is None:
-                return self._make_not_found_error(prev_response_id)
-        else:
-            prev_response = None
 
         try:
             model_name = request.model
@@ -637,6 +692,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                             sampling_params,
                             processed_messages.reasoning_end_token_ids,
                         )
+                    self._set_answer_frame_off(sampling_params)
                     # _process_messages set skip_special_tokens on a chat_request
                     # we then discard, so re-apply it to the engine sampling dict.
                     if processed_messages is not None and (
@@ -880,8 +936,16 @@ class OpenAIServingResponses(OpenAIServingChat):
             stop=request.stop,
             reasoning_effort=(request.reasoning.effort if request.reasoning else None),
             chat_template_kwargs=request.chat_template_kwargs,
+            # Only for a frame whose template states the format: other renderers
+            # and parsers read response_format, which /v1/responses never set.
+            response_format=(
+                request.chat_response_format()
+                if self._template_states_response_format
+                else None
+            ),
         )
         chat_request._template_tools = self._response_tools_to_template_tools(request)
+        self._prepare_reasoning_effort(chat_request)
         if native:
             self._prepare_native_responses_prompt(request, chat_request)
 
@@ -1414,9 +1478,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tool_names,
                 client_tool_search=client_tool_search,
             )
-            if (
-                isinstance(item, ResponseFunctionToolCall)
-                and call.tool_index in incomplete_calls
+            if isinstance(item, ResponseFunctionToolCall) and (
+                call.tool_index in incomplete_calls
+                or not _complete_function_arguments(item.arguments)
             ):
                 item.status = "incomplete"
             self._record_called_name(request, item.call_id, call.name)
@@ -1461,6 +1525,11 @@ class OpenAIServingResponses(OpenAIServingChat):
         )
         for msg in context.messages[num_init_messages:]:
             output_items.extend(parse_output_message(msg))
+        for item in output_items:
+            if isinstance(
+                item, ResponseFunctionToolCall
+            ) and not _complete_function_arguments(item.arguments):
+                item.status = "incomplete"
         # Handle the generation stopped in the middle (if any).
         last_items = parse_remaining_state(context.parser)
         if last_items:
@@ -1572,18 +1641,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         for item in self._history_items(request):
             if not isinstance(item, dict) or item.get("type") != "tool_search_output":
                 continue
-            tools = item.get("tools")
-            if not isinstance(tools, list) or not all(
-                isinstance(tool, dict)
-                and tool.get("type") in ("function", "namespace", "custom")
-                and isinstance(tool.get("name"), str)
-                and tool["name"]
-                for tool in tools
-            ):
-                return (
-                    "tool_search_output tools must be a list of function, namespace "
-                    "or custom tools, each with a name"
-                )
+            try:
+                tools = tool_search_output_tools(item)
+            except ValueError as exc:
+                return str(exc)
             for tool in tools:
                 if tool["type"] == "namespace":
                     if not _holds_function_tools(tool.get("tools")):
@@ -2582,6 +2643,10 @@ class OpenAIServingResponses(OpenAIServingChat):
             if done:
                 if "status" in snapshot:
                     snapshot["status"] = status
+                if item.type == "function_call" and not _complete_function_arguments(
+                    snapshot["arguments"]
+                ):
+                    snapshot["status"] = "incomplete"
                 if status == "completed" and item.type in (
                     "web_search_call",
                     "code_interpreter_call",
@@ -2738,6 +2803,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         created_time = created_time or int(time.time())
         sequence_number = 0
 
+        translate_event = (
+            tool_adapter.event if tool_adapter and tool_adapter.builtins else None
+        )
+
         def _send_event(event):
             nonlocal sequence_number
             if hasattr(event, "sequence_number"):
@@ -2746,9 +2815,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             payload = event.model_dump()
             if isinstance(getattr(event, "item", None), ResponseOutputMessage):
                 payload["item"] = event.item.model_dump()
-            if tool_adapter is not None:
+            if translate_event is not None:
                 # An event the adapter suppresses takes no sequence number.
-                payload = tool_adapter.event(payload)
+                payload = translate_event(payload)
                 if payload is None:
                     return ""
                 event_type = payload["type"]
@@ -3073,6 +3142,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 item_status = (
                     "incomplete"
                     if tool_index in _incomplete_tool_call_indices(tool_parser)
+                    or not _complete_function_arguments(arguments)
                     else "completed"
                 )
                 completed_item = ResponseFunctionToolCall(
@@ -3268,9 +3338,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 elif tool_parser is not None and not self._answer_started(
                     reasoning_parser_obj
                 ):
-                    segments = tool_parser.parse_stream_segments(delta)
-                    if flush:
-                        segments.append(tool_parser.parse_stream_end())
+                    segments = tool_parser.parse_stream_segments(delta, finished=flush)
                 else:
                     segments = [(delta, [])]
 

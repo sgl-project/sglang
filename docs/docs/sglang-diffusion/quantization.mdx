@@ -165,15 +165,15 @@ backend.
       <td><code>gguf</code></td>
       <td>One selected GGUF DiT or native encoder file</td>
       <td><code>--component-weights-paths.&lt;component&gt;</code></td>
-      <td>MiniMax-H3 original or pruned FL2VA / Ref2VA DiTs and its Qwen3-VL text encoder</td>
+      <td>MiniMax-H3 original or pruned FL2VA / Ref2VA DiTs and its Qwen3-VL text encoder; community DiT files for Z-Image-Turbo, FLUX.1-dev, FLUX.2, Qwen-Image (2512, Edit 2511, 2.1), Wan2.1, Wan2.2, HunyuanVideo and LTX-2.3</td>
       <td>None</td>
       <td>CUDA only and auto-detected; supports standard and K-quant GGML types. TP requires aligned GGML blocks; component/layerwise offload is supported and FSDP is not.</td>
     </tr>
     <tr>
       <td><code>comfy-fp8</code></td>
-      <td>One selected Comfy safetensors file with per-layer <code>comfy_quant</code> metadata</td>
+      <td>One selected Comfy safetensors file with per-layer <code>comfy_quant</code> metadata, or an older ComfyUI <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> file (one <code>scale_weight</code> per layer, or none)</td>
       <td><code>--component-weights-paths.&lt;component&gt;</code></td>
-      <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs</td>
+      <td>MiniMax-H3 pruned FL2VA / Ref2VA DiTs; Wan <code>fp8_scaled</code> / <code>fp8_e4m3fn</code> files (Comfy-Org and Kijai layouts)</td>
       <td>None</td>
       <td>CUDA; auto-detected; TP, sequence parallelism, and component/layerwise offload are supported, while FSDP is not. Checkpoint-marked <code>fc2</code> layers retain FP8 storage and use compute-dtype matmul.</td>
     </tr>
@@ -376,6 +376,60 @@ timestep, and output projections. See the
 [MiniMax-H3 cookbook](/cookbook/diffusion/MiniMax/MiniMax-H3#9-feature-contracts-and-advanced-recipes)
 for its distributed serving recipe.
 
+### NVFP4 Online Quantization
+
+`nvfp4` quantizes a BF16/FP16 DiT to NVFP4 W4A4 while it loads, for models
+without a published NVFP4 checkpoint. Each eligible linear stores E2M1 weights
+with one E4M3 scale per 16 inputs and one FP32 scale per layer, and each call
+quantizes its activation the same way before the FlashInfer FP4 GEMM. On
+B200/B300 and GB200/GB300 (SM100/SM103) the activation gets one FP32 scale per
+token, computed with the quantization in one kernel, and weights are rounded
+with the 4-over-6 MSE search, as in SRT's `nvfp4_online`. On RTX PRO 6000
+Blackwell, RTX 50 series and DGX Spark (SM12x), whose FP4 GEMMs take one
+activation scale, each call uses one scale from the activation's absolute
+maximum.
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --quantization nvfp4 \
+  --prompt "A corgi running along a sunny beach" \
+  --save-output
+```
+
+NVFP4 is approximate and is only used when selected. These linears keep their
+checkpoint precision by default. The quality numbers come from one-step paired
+tests on B200: a single denoising step from the same noise and prompt, so the
+difference to BF16 is one forward pass's error rather than a diverged sampling
+trajectory.
+
+| Kept in BF16 | Why |
+| --- | --- |
+| Linears outside the repeated transformer blocks: patch, text and timestep embedders, the final norm and projection | They run on a handful of rows or map between latent and hidden space, so quantizing them saves little memory and no time. Quantizing the one such linear Wan2.1 builds cost 1.0 dB. |
+| AdaLN modulation projections inside the blocks (`img_mod`, `txt_mod`, `norm1.linear`, `adaLN_modulation`) | Their output scales and shifts every token of the block, so their error is not averaged out the way a token-wise GEMM's is. Quantizing them in Qwen-Image-2512 cost 3.0 dB and 0.10 SSIM, the largest loss of any group. They hold 12.7 GiB of BF16 there; `--quantization fp8` is the smaller option when that matters. |
+| The first and last block of each block list | An error in the first block passes through every later block, and the last one feeds the output projection. Keeping them recovered 1.9 dB on Qwen-Image-2512 and 3.0 dB on Wan2.1-T2V-14B for 0.6–1.1 GiB, the most per byte of any group tested; keeping every projection of one kind (all attention outputs, all cross-attention or all MLP layers) recovered at most 2.7 dB while keeping 1.5–6.5 GB more weights in BF16. |
+| Linears whose widths are not a multiple of 32 (SM100/SM103) or whose input width is not a multiple of 16 (SM12x) | Kernel alignment |
+
+`--quantization-ignored-layers` keeps additional layers in BF16; each pattern
+matches a module path, for example `blocks.0` or `attn2`.
+
+Measured on one B200 with the default exclusions. Times are full requests
+without CUDA graphs; peak is the request's PyTorch peak; quality is the
+one-step paired PSNR / SSIM against BF16 (8 image or 4 video prompts).
+
+| Model, workload | BF16 | FP8 | NVFP4 | One-step quality, FP8 / NVFP4 |
+| --- | --- | --- | --- | --- |
+| Wan2.1-T2V-14B, 480x832, 81 frames, 20 steps | 52.0 s, 45.6 GiB | 47.3 s, 24.2 GiB | 45.7 s, 21.2 GiB | 36.7 dB / 32.5 dB (SSIM 0.970 / 0.967) |
+| Qwen-Image-2512, 1024x1024, 30 steps | 4.0 s, 57.1 GiB | 4.4 s, 26.6 GiB | 10.6 s, 28.1 GiB | 26.5 dB / 27.8 dB (0.918 / 0.958) |
+| Z-Image-Turbo, 1024x1024, 9 steps | 0.51 s, 22.1 GiB | 0.68 s, 9.9 GiB | 0.61 s, 8.5 GiB | 22.6 dB / 17.3 dB (0.881 / 0.757) |
+
+NVFP4 adds about 0.1 ms of host work per linear call, for the activation
+quantization and the FlashInfer GEMM dispatch. Long video sequences hide it and
+run faster than BF16 and FP8. At 1024x1024 the per-layer GEMMs are shorter
+than that, so eager Qwen-Image-2512 is host-bound and slower than BF16; use
+NVFP4 there to fit memory, not for speed. Few-step distilled models such as
+Z-Image-Turbo lose more quality than FP8 does.
+
 ### MXFP4 Online Quantization
 
 MXFP4 provides aggressive 4-bit compression with online quantization. **Note: Requires ROCm and MI350+ (gfx95x) GPU.**
@@ -528,6 +582,49 @@ sglang generate \
 ```
 
 Each pattern is matched against the full layer prefix (e.g. `layers.0.attention.to_q`). A layer is skipped and left unquantized if its prefix contains any of the given patterns.
+
+### Mixing Formats Per Layer
+
+`--quantization` picks one online format for every linear in the component.
+`--quantization-overrides` routes named layers to a different online format, so
+most of a transformer can run narrow while the layers that carry the most
+quality run wide:
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --quantization mxfp4 \
+  --quantization-overrides blocks.0=fp8 blocks.1=fp8 '*.ffn.fc_out=fp8' \
+  --prompt "a beautiful sunset" \
+  --save-output
+```
+
+Each entry is `<layer-pattern>=<format>`. A pattern without a glob character is
+matched the way `--quantization-ignored-layers` matches, on dotted path
+boundaries, so `blocks.1` claims `blocks.1.to_q` but not `blocks.10.to_q`. A
+pattern holding `*`, `?` or `[` is matched as a glob against the whole layer
+prefix, which is how a rule names a leaf across every block
+(`'*.ffn.fc_out=fp8'`).
+
+Some models fuse projections that the checkpoint stores separately, such as
+`to_q`, `to_k` and `to_v` into one `to_qkv` layer on Qwen-Image and FLUX.2. A
+pattern claims the fused layer when it matches its own name (`attn.to_qkv` or
+`'*.attn.to_qkv'`) or every one of its shards (`'*.attn.to_[qkv]'`). A fused
+layer takes one format, so a pattern that matches only some of its shards
+(`attn.to_q` or `'*.attn.to_q'`) is rejected.
+
+Entries are tried in order and the first match wins, so a specific rule placed
+ahead of a broader one overrides it. A layer no rule claims takes the
+`--quantization` format, and `--quantization-ignored-layers` outranks every
+rule.
+
+Both sides must be formats quantized after load (`fp8`, `mxfp4`,
+`convrot_int8`), because a pre-quantized checkpoint fixes each tensor's format
+on disk. The resolved plan is logged once per component after the model is
+built. It counts the layers each rule claimed, including those the routed
+format keeps in BF16 (ignored layers, or layers too small for the format), and
+warns about any pattern no layer matched. Malformed entries are rejected when
+the arguments are parsed.
 
 ## Transformers-managed Quantized Components
 
@@ -903,6 +1000,39 @@ component-loading instructions and hardware requirements.
   `quant_algo=NVFP4`; the `modelopt-nvfp4` label here is again a documentation
   family name rather than a serialized config key.
 
+## ComfyUI FP8 files
+
+ComfyUI distributes many DiTs as one FP8 safetensors file. Files written with
+`comfy_quant` metadata are covered by `comfy-fp8` in the table above. Older
+files carry no metadata: `fp8_scaled` releases (Comfy-Org's
+`wan2.1_t2v_14B_fp8_scaled.safetensors`, Kijai's `*_fp8_e4m3fn_scaled_KJ`) store
+one `scale_weight` per layer, and plain `fp8_e4m3fn` files store none. SGLang
+recognizes both from the tensor dtypes and names, so no `--quantization` flag is
+needed:
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --transformer-weights-path \
+    Comfy-Org/Wan-2.1/split_files/diffusion_models/wan2.1_t2v_14B_fp8_scaled.safetensors \
+  --prompt "A corgi running along a sunny beach" \
+  --height 480 --width 832 --num-frames 33 \
+  --save-output
+```
+
+On 1x RTX PRO 6000 Blackwell, Comfy-Org's Wan2.1 T2V 14B `fp8_scaled` file
+(13.3 GiB, 406 FP8 layers) produced 480x832, 33-frame video at 20.1 dB PSNR /
+0.78 SSIM against BF16 with the same seed, and Kijai's
+`Wan2_1-T2V-14B_fp8_e4m3fn_scaled_KJ` (one-element scales) 17.7 dB / 0.68.
+Comfy-Org's `qwen_image_2512_fp8_e4m3fn.safetensors` keeps every tensor in FP8
+under the `model.diffusion_model.` prefix; it loads with
+`--model-path Qwen/Qwen-Image-2512` at 23.8 dB / 0.88 for a 1024x1024 image.
+
+Linears inside the DiT run the FP8 GEMM with per-tensor weight scales and
+dynamic activation scales. Embedders and the final projection, which SGLang
+builds unquantized, load as `weight * scale_weight`. `float8_e5m2` files are
+rejected; use the e4m3fn release of the same checkpoint.
+
 ## GGUF
 
 GGUF loads a community-quantized transformer from a single `.gguf` file while
@@ -960,6 +1090,36 @@ Here `transformer` is H3's registered DiT component name. The
 `--quantization gguf` is not the selector: the quantization is read from the
 file itself, so passing the file is what enables the path.
 
+#### Community GGUF files
+
+Community GGUFs keep the tensor names of the checkpoint they were converted
+from: Diffusers names (Qwen-Image, LTX-2), the original repository names (Wan,
+HunyuanVideo), BFL names with fused `qkv` projections (FLUX.1, FLUX.2), or
+ComfyUI names (Z-Image). SGLang maps each file onto the native DiT before the
+model is built, so the same `--model-path` plus
+`--transformer-weights-path <file.gguf>` command serves all of them:
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.1-T2V-14B-Diffusers \
+  --transformer-weights-path city96/Wan2.1-T2V-14B-gguf/wan2.1-t2v-14b-Q4_K_M.gguf \
+  --prompt "A corgi running along a sunny beach" \
+  --height 480 --width 832 --num-frames 33 \
+  --save-output
+```
+
+Files that pick a GGML type per tensor (unsloth's dynamic `Q4_K_M`, for
+example, mixes Q2_K to Q8_0) load as-is: a fused layer whose shards use
+different types keeps every shard packed and dequantizes each with its own
+type. A fused BFL projection that the native model keeps as separate layers
+(FLUX.1 `qkv`, `linear1`) is split by rows, which preserves the packed blocks.
+Layers the native model builds without a quantized method (some embedders and
+final projections) are decoded to BF16 at load time.
+
+Two-expert Wan2.2 A14B takes one file per expert:
+`--component-weights-paths.transformer <HighNoise.gguf>` and
+`--component-weights-paths.transformer_2 <LowNoise.gguf>`.
+
 MiniMax-H3 GGUF checkpoints may use either the original timestep MLP or the
 pruned AdaLN curve architecture. Repositories often contain both FL2VA and
 Ref2VA files, so use the full Hub file reference instead of an ambiguous
@@ -1015,6 +1175,33 @@ startup rejects a degree that cuts a row-parallel matrix inside a GGML block.
 | MiniMax-H3 `fl2va`, pruned AdaLN curve | `minimax_h3_fl2va_pruned-Q4_K.gguf` | 2x GB300, TP2 (CUDA 13, PyTorch 2.13) | 2-step t2va 1344x768, 107 frames, H.264 + AAC; 7.55 s and 51.90 GB peak per rank |
 | Qwen-Image 2.1 | Private native-name Q4_0 exports; DiT 3.91 GiB, encoder 7.03 GiB | 1x B200; separate TP2 check | 1024px/40-step generation, editing, and transparent RGBA; each component and both together; combined offload matched resident pixels |
 | Qwen-Image 2.1 | Community ComfyUI-GGUF DiT [`abenzerps/Qwen-Image-2.1-Uncensored-GGUF`](https://huggingface.co/abenzerps/Qwen-Image-2.1-Uncensored-GGUF) `qwen-image-2.1-UC-Q4_K_M.gguf` (4.6 GB) | 1x RTX 5090 (32 GiB) | 1024px/40-step text-to-image; 8.25 GB peak vs 17.0 GB for the BF16 DiT, 0.47 vs 0.43-0.48 s/step |
+
+The most downloaded community file for each model below was checked on 1x RTX
+PRO 6000 Blackwell (SM 12.0, the RTX 5090 architecture). Peak is the request's
+PyTorch reserved peak; quality is PSNR / SSIM against the BF16 output with the
+same prompt and seed. The BF16 references of the larger models ran with DiT
+layerwise offload to stay within a 30 GB budget, while every GGUF run kept the
+DiT resident.
+
+| Model | Community file | Workload | Peak (GGUF) | PSNR / SSIM vs BF16 |
+| --- | --- | --- | ---: | --- |
+| Z-Image-Turbo | [`unsloth/Z-Image-Turbo-GGUF`](https://huggingface.co/unsloth/Z-Image-Turbo-GGUF) `Q4_K_M` (3.6 GiB, ComfyUI names) | 1024px, 9 steps | 8.0 GB (BF16 22.3 GB) | 19.9 dB / 0.78 |
+| FLUX.2 [klein] 4B | [`unsloth/FLUX.2-klein-4B-GGUF`](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF) `Q4_K_M` (2.4 GiB, BFL names) | 1024px | 5.0 GB (BF16 18.0 GB) | 20.8 dB / 0.81 |
+| FLUX.2-dev | [`unsloth/FLUX.2-dev-GGUF`](https://huggingface.co/unsloth/FLUX.2-dev-GGUF) `Q4_K_M` (18.6 GiB, BFL names) | 1024px, 28 steps | 25.8 GB | 25.4 dB / 0.92 |
+| FLUX.1-dev | [`city96/FLUX.1-dev-gguf`](https://huggingface.co/city96/FLUX.1-dev-gguf) `Q4_K_S` (6.8 GiB, BFL names) | 1024px | 17.4 GB | 22.3 dB / 0.81 |
+| Qwen-Image-2512 | [`unsloth/Qwen-Image-2512-GGUF`](https://huggingface.co/unsloth/Qwen-Image-2512-GGUF) `Q4_K_M` (12.4 GiB, Q2_K–Q8_0 mix) | 1024px | 20.9 GB | 29.6 dB / 0.96 |
+| Qwen-Image-Edit-2511 | [`unsloth/Qwen-Image-Edit-2511-GGUF`](https://huggingface.co/unsloth/Qwen-Image-Edit-2511-GGUF) `Q4_K_M` (12.0 GiB) | 1024px edit | 18.9 GB | 26.2 dB / 0.96 |
+| Wan2.2-TI2V-5B | [`QuantStack/Wan2.2-TI2V-5B-GGUF`](https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF) `Q4_K_M` (3.2 GiB, Wan names) | 480x832, 33 frames | 14.0 GB (BF16 14.0 GB) | 20.1 dB / 0.83 |
+| Wan2.2-T2V-A14B | [`QuantStack/Wan2.2-T2V-A14B-GGUF`](https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF) `HighNoise` + `LowNoise` `Q4_K_M` (9.0 GiB each) | 480x832, 33 frames | 15.0 GB | 24.7 dB / 0.75 |
+| Wan2.1-T2V-14B | [`city96/Wan2.1-T2V-14B-gguf`](https://huggingface.co/city96/Wan2.1-T2V-14B-gguf) `Q4_K_M` (9.4 GiB, Wan names) | 480x832, 33 frames | 14.5 GB | 19.7 dB / 0.75 |
+| HunyuanVideo | [`city96/HunyuanVideo-gguf`](https://huggingface.co/city96/HunyuanVideo-gguf) `Q4_K_M` (7.3 GiB, original names) | 480x832, 33 frames | 18.1 GB | 27.3 dB / 0.93 |
+| LTX-2.3 | [`unsloth/LTX-2.3-GGUF`](https://huggingface.co/unsloth/LTX-2.3-GGUF) `ltx-2.3-22b-dev-Q4_K_M` (13.3 GiB, Diffusers names) | 480x832, 33 frames, 20 steps | 26.8 GB (BF16 36.8 GB with DiT offload) | 21.1 dB / 0.77 |
+
+Every unsloth Z-Image-Turbo level loads and runs, from `Q2_K` (2.2 GiB, 6.5 GB
+peak, 13.7 dB) to `Q8_0` (6.9 GiB, 11.0 GB peak, 28.2 dB). For each GGML type in
+these files (Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1), the CUDA
+dequantization matches gguf-py on real tensors within 1e-3 relative, the FP16
+rounding of the kernel.
 
 The unpruned MiniMax-H3 DiT loads at 17.5 GiB against 61.7 GiB for the BF16 checkpoint. Weight
 fidelity was checked tensor-by-tensor against the BF16 reference: cosine

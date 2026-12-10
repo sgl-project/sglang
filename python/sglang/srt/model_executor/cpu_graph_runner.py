@@ -59,7 +59,6 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_flags,
     get_lora,
-    get_model,
     get_parallel,
     get_schedule,
     get_spec,
@@ -1362,9 +1361,7 @@ class CPUGraphRunner:
         )
 
     def capture(self) -> None:
-        with get_model().override(
-            shared_experts=self.model_runner.model.shared_experts_config
-        ):
+        with self.model_runner.model_context():
             self._capture()
 
     def _capture(self) -> None:
