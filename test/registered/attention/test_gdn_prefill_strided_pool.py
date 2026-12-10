@@ -185,7 +185,7 @@ def _backend(caches, slot_of_request, prefill_backend, state_ids):
     backend.device = torch.device("cuda")
     backend._mamba_chunk_size = CHUNK
     backend.conv_states_shape = caches[0].conv[0].shape
-    backend.accept_lens_pool = None
+    backend.accept_count = None
     backend.prefill_graph_metadata = None
     backend.kernel_dispatcher = GDNKernelDispatcher(
         LinearAttnKernelBackend.TRITON,

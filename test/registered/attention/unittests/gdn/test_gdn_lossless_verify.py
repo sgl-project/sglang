@@ -164,7 +164,7 @@ def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_R
     linear = types.SimpleNamespace(
         state_pool=state_pool,
         token_to_kv_pool=types.SimpleNamespace(layer_router=layer_router),
-        accept_lens_pool=None,
+        accept_count=None,
         verify_intermediate_state_indices=torch.arange(
             N + 1, dtype=torch.int32, device=DEVICE
         ),

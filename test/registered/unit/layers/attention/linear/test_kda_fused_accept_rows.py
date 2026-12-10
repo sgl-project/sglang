@@ -1,8 +1,9 @@
-"""KDA fused-accept keeps its scratch and accept lengths by request-table row.
+"""KDA fused-accept keeps its scratch and accept counts by scratch row.
 
-The scratch and ``accept_lens_pool`` have one row per request-table row, on the
-static and the unified pool alike, while mamba slot ids are sized separately and
-can exceed them.
+The scratch and ``accept_count`` have one row per request-table row on the
+static pool, and one per request unit on the unified pool, which keeps them in
+request entries. Mamba slot ids are sized separately and can exceed them, and
+request units differ from request rows.
 """
 
 import sys
@@ -17,7 +18,10 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
-from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+    ForwardMetadata,
+    ForwardStateSlots,
+)
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -57,22 +61,27 @@ def _static_pool():
 
 
 class _FusedAcceptRound:
-    """Three requests in rows 1..3 with slots past the scratch rows, plus an
-    eager padded entry (row 0, slot 0)."""
+    """Three requests in rows 1..3 at scratch rows ``keys`` (the request rows
+    on the static pool, request units on the unified one) with slots past
+    them, plus an eager padded entry (row 0, scratch row 0, slot 0)."""
 
-    def __init__(self, state_pool, high_slots, req_size):
+    def __init__(self, state_pool, high_slots, req_size, keys=None):
         self.state_pool = state_pool
         spec = state_pool.get_speculative_mamba2_params_all_layers()
         self.scratch_rows = spec.intermediate_ssm.shape[1]
-        assert int(high_slots.min()) >= self.scratch_rows, (high_slots, spec)
         self.rows = torch.tensor([1, 2, 3, 0])
+        self.keys = self.rows if keys is None else torch.tensor([*keys, 0])
+        assert int(high_slots.min()) > int(self.keys.max()), (high_slots, keys)
         self.slots = torch.cat([high_slots.to(torch.int64), torch.tensor([0])])
         self.query_start_loc = torch.arange(
             0, (len(self.rows) + 1) * _DRAFT_TOKENS, _DRAFT_TOKENS, dtype=torch.int32
         )
         kda = self.kda = object.__new__(KDAAttnBackend)
         kda.state_pool = state_pool
-        kda.accept_lens_pool = torch.full((req_size + 1,), 7, dtype=torch.int32)
+        kda.accept_count = torch.full((req_size + 1,), 7, dtype=torch.int32)
+        if state_pool.verify_scratch_by_request_unit:
+            kda.accept_count = state_pool.accept_count
+            kda.accept_count.fill_(7)
         self.hybrid = object.__new__(HybridLinearAttnBackend)
         self.hybrid.linear_attn_backend = kda
 
@@ -85,7 +94,7 @@ class _FusedAcceptRound:
             for slot in self.slots.tolist():
                 cache.temporal[slot] = float(slot + 100 * layer_id)
             self.kda._stage_fused_accept(
-                request_rows=self.rows,
+                scratch_rows=self.keys,
                 cache_indices=self.slots,
                 ssm_states=cache.temporal,
                 intermediate_ssm=cache.intermediate_ssm,
@@ -96,6 +105,7 @@ class _FusedAcceptRound:
             query_start_loc=self.query_start_loc,
             mamba_cache_indices=self.slots,
             request_rows=self.rows,
+            verify_scratch_rows=self.keys,
         )
         return self.kda._fused_accept_indices(
             cache_indices=self.slots,
@@ -112,13 +122,16 @@ class _FusedAcceptRound:
                 mamba_steps_to_track=None,
                 model=None,
                 req_pool_indices=self.rows[:_REQUESTS],
+                state_slots=ForwardStateSlots(
+                    working=self.slots[:_REQUESTS], request_units=self.keys[:_REQUESTS]
+                ),
             )
 
 
 class TestKDAFusedAcceptRequestRows(CustomTestCase):
-    def _check_round(self, state_pool, high_slots, req_size):
-        r = _FusedAcceptRound(state_pool, high_slots, req_size)
-        real_rows, real_slots = r.rows[:_REQUESTS], r.slots[:_REQUESTS]
+    def _check_round(self, state_pool, high_slots, req_size, keys=None):
+        r = _FusedAcceptRound(state_pool, high_slots, req_size, keys)
+        real_rows, real_slots = r.keys[:_REQUESTS], r.slots[:_REQUESTS]
 
         r.stage_extend()
         for layer_id in (0, 1):
@@ -129,13 +142,15 @@ class TestKDAFusedAcceptRequestRows(CustomTestCase):
                     cache.temporal[real_slots].to(cache.intermediate_ssm.dtype),
                 )
             )
-        self.assertEqual(r.kda.accept_lens_pool[real_rows].tolist(), [1, 1, 1])
+        self.assertEqual(r.kda.accept_count[real_rows].tolist(), [0, 0, 0])
 
         indices, nat = r.verify_indices()
         step = torch.arange(_DRAFT_TOKENS, dtype=torch.int32)
-        expected = real_rows.to(torch.int32)[:, None] * _DRAFT_TOKENS + step
+        scratch = r.layer(0).intermediate_ssm
+        pitch = scratch.stride(0) // scratch.stride(1)
+        expected = real_rows.to(torch.int32)[:, None] * pitch + step
         self.assertTrue(torch.equal(indices[:_REQUESTS], expected))
-        flat_rows = r.scratch_rows * r.layer(0).intermediate_ssm.shape[1]
+        flat_rows = (r.scratch_rows - 1) * pitch + scratch.shape[1]
         self.assertLess(int(indices.max()), flat_rows)
         self.assertTrue((indices[_REQUESTS] < 0).all(), "eager pad row is active")
         self.assertEqual(nat[:_REQUESTS].tolist(), [1, 1, 1])
@@ -149,12 +164,16 @@ class TestKDAFusedAcceptRequestRows(CustomTestCase):
         slots = pool.mamba_allocator.alloc(16)
         self._check_round(pool.mamba_pool, slots[-_REQUESTS:], pool.size)
 
-    def test_unified_pool_slots_past_scratch_rows(self):
+    def test_unified_pool_keys_on_request_units(self):
         storage, _, _ = _build(state=True, gamma=_DRAFT_TOKENS)
         alloc = storage.allocator
         alloc.state.bind_routes(alloc.get_kvcache().layer_router)
+        pool = alloc.state.pool
+        self.assertTrue(pool.verify_scratch_by_request_unit)
+        scratch = pool.mamba2_layer_cache(pool.mamba_layer_ids[0]).intermediate_ssm
+        self.assertGreater(scratch.stride(0), scratch.shape[1] * scratch.stride(1))
         slots = alloc.state_slots.alloc(14)
-        self._check_round(alloc.state.pool, slots[-_REQUESTS:], storage.requests.size)
+        self._check_round(pool, slots[-_REQUESTS:], storage.requests.size, (3, 1, 2))
 
 
 class TestFusedAcceptGraphRows(CustomTestCase):

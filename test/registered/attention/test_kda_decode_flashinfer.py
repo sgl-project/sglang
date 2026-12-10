@@ -312,13 +312,15 @@ def test_kda_target_verify_flashinfer_fused_accept_request_rows():
     scratch[0] = float("nan")
     for n in range(2):
         scratch[n + 1, nat[n] - 1] = seeds[n]
-    accept_lens_pool = torch.tensor([99, *nat], device="cuda", dtype=torch.int32)
+    accept_count = torch.tensor(
+        [99, *(n - 1 for n in nat)], device="cuda", dtype=torch.int32
+    )
     indices, num_accepted = build_fused_accept_indices(
-        request_rows=request_rows,
+        scratch_rows=request_rows,
         slots=slots,
-        scratch_steps=T,
+        scratch_pitch=T,
         draft_token_num=T,
-        accept_lens_pool=accept_lens_pool,
+        accept_count=accept_count,
     )
     out = fi.target_verify(
         A_log=d["A_log"],
@@ -350,6 +352,93 @@ def test_kda_target_verify_flashinfer_fused_accept_request_rows():
     assert s_err.max().item() < 1e-1, (
         f"fused checkpoint max diff {s_err.max().item():.2e}"
     )
+
+
+def _entry_pitched_scratch(rows, steps, pitch_steps, fill=float("nan")):
+    """``[rows, steps, HV, V, K]`` scratch whose rows sit ``pitch_steps`` steps
+    apart in one buffer, as request entries hold them on unified storage. The
+    buffer ends at the last row's steps, so nothing past them is addressable."""
+    step_elems = HV * V * K
+    flat = torch.full(
+        ((rows - 1) * pitch_steps + steps, HV, V, K),
+        fill,
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    view = flat.as_strided(
+        (rows, steps, HV, V, K),
+        (pitch_steps * step_elems, step_elems, V * K, K, 1),
+    )
+    return flat, view
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_kda_target_verify_flashinfer_entry_pitched_scratch_rows(fused):
+    """Verify writes and (fused) seeds each request at its own scratch row of
+    an entry-pitched scratch, rows != batch positions; padding and untouched
+    rows stay untouched, and the checkpoints match a contiguous verify."""
+    torch.manual_seed(77 + fused)
+    T, pitch = 4, 7
+    d = _make_verify_inputs(3, T)  # two requests + one padded entry
+    fi = FlashInferKDAKernel()
+    ref_scratch = d["intermediate_states"].clone()
+    ref_out = _verify(fi, d, d["ssm"].clone(), ref_scratch).float()
+
+    rows = torch.tensor([4, 2, 0], device="cuda", dtype=torch.int32)
+    slots = torch.tensor([0, 1, -1 if fused else 2], device="cuda", dtype=torch.int32)
+    flat, scratch = _entry_pitched_scratch(5, T, pitch)
+    kwargs = {}
+    if fused:
+        nat = [3, 1]
+        for n in range(2):
+            scratch[rows[n], nat[n] - 1] = d["ssm"][n]
+        accept_count = torch.zeros(5, device="cuda", dtype=torch.int32)
+        accept_count[rows[:2].long()] = (
+            torch.tensor(nat, device="cuda", dtype=torch.int32) - 1
+        )
+        indices, num_accepted = build_fused_accept_indices(
+            scratch_rows=rows,
+            slots=slots,
+            scratch_pitch=pitch,
+            draft_token_num=T,
+            accept_count=accept_count,
+        )
+        kwargs = dict(
+            fused_accept_state_indices=indices, fused_accept_num_accepted=num_accepted
+        )
+    out = fi.target_verify(
+        A_log=d["A_log"],
+        dt_bias=d["dt_bias"],
+        q=d["q"],
+        k=d["k"],
+        v=d["v"],
+        a=d["a"],
+        b=d["b"],
+        ssm_states=d["ssm"].clone(),
+        cache_indices=slots,
+        query_start_loc=d["qsl"],
+        intermediate_states_buffer=scratch,
+        intermediate_state_indices=rows,
+        cache_steps=T,
+        retrieve_parent_token=None,
+        **kwargs,
+    ).reshape(d["seq"], HV, V)
+    torch.cuda.synchronize()
+
+    real = slice(0, 2 * T)
+    o_err = (out[real].float() - ref_out[real]).abs()
+    assert o_err.max().item() < 1e-2, f"out max diff {o_err.max().item():.2e}"
+    for n in range(2):
+        s_err = (scratch[rows[n]].float() - ref_scratch[n].float()).abs()
+        assert s_err.max().item() < 1e-1, f"row {n} checkpoint diff {s_err.max():.2e}"
+    for untouched in (1, 3):
+        assert torch.isnan(scratch[untouched]).all(), f"row {untouched} was written"
+    gaps = torch.ones(flat.shape[0], dtype=torch.bool)
+    for r in range(5):
+        gaps[r * pitch : r * pitch + T] = False
+    assert torch.isnan(flat[gaps.cuda()]).all(), "a write landed between rows"
+    if fused:
+        assert torch.isnan(scratch[0]).all(), "the padded entry wrote row 0"
 
 
 def test_kda_target_verify_flashinfer_rejects_tree_spec():

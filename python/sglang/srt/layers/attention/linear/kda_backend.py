@@ -26,6 +26,7 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
 )
 from sglang.srt.layers.attention.linear.kernels.kda_flashinfer import (
     build_fused_accept_indices,
+    scratch_pitch,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import (
@@ -559,6 +560,11 @@ def ragged_verify_dense_scatter_indices(
 class KDAAttnBackend(MambaAttnBackendBase):
     """Attention backend for KDA (Kimi Delta Attention) linear attention."""
 
+    supports_request_scratch: bool = True
+
+    def request_scratch_verify_kernels(self) -> dict:
+        return {"verify": self.kernel_dispatcher.verify_kernel}
+
     # The verify kernel is varlen and the conv path scatters ragged tokens
     # to its dense layout, so ragged verify graphs are supported.
     supports_ragged_verify_graph: bool = True
@@ -627,6 +633,8 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
             and verify_backend.is_triton()
             and self.kernel_dispatcher.verify_kernel.supports_fused_chain_verify
+            # The one-kernel chains keep batch-position scratch.
+            and not self.state_pool.verify_scratch_by_request_unit
         ):
             from sglang.kernels.ops.attention.linear.fused_kda_conv_recurrent_verify import (
                 fused_kda_conv_gating_verify,
@@ -634,7 +642,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
             self._fused_chain_verify_fn = fused_kda_conv_gating_verify
             rank0_log("KDA fused chain-verify kernel enabled (topk==1 path).")
-        if is_gfx95_supported() and verify_backend.is_triton():
+        if (
+            is_gfx95_supported()
+            and verify_backend.is_triton()
+            and not self.state_pool.verify_scratch_by_request_unit
+        ):
             from sglang.srt.layers.attention.linear.kda_backend_hip import (
                 kda_chain_verify_gfx950,
             )
@@ -657,16 +669,21 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # Fused-accept spec path (flashinfer recurrent_kda): the next verify
         # seeds itself in-kernel from the accepted checkpoint slot
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
-        # accept_lens_pool holds last round's accept length per request-table
-        # row, as the scratch is indexed; extend stages fresh requests with 1
-        # (read step 0). Its presence is the signal that switches the
-        # post-verify commit to conv-only.
+        # accept_count holds last round's zero-based accepted-draft count, keyed
+        # as the scratch is: by request unit where the pool keeps verify scratch
+        # in request entries, by request-table row otherwise. Extend stages
+        # fresh requests with 0 (read step 0). Its presence is the signal that
+        # switches the post-verify commit to conv-only.
         if self._can_fuse_accept_state(verify_backend):
-            self.accept_lens_pool = torch.ones(
-                self.req_to_token_pool.size + 1,
-                dtype=torch.int32,
-                device=model_runner.device,
-            )
+            if self.state_pool.verify_scratch_by_request_unit:
+                self.accept_count = self.state_pool.accept_count
+                assert self.accept_count is not None
+            else:
+                self.accept_count = torch.zeros(
+                    self.req_to_token_pool.size + 1,
+                    dtype=torch.int32,
+                    device=model_runner.device,
+                )
 
     @staticmethod
     def _can_fuse_accept_state(verify_backend) -> bool:
@@ -706,7 +723,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
         intermediate_state_cache: torch.Tensor,
         draft_token_num: int,
     ):
-        """Request-row-indexed verify rows + accept lengths for this forward.
+        """Scratch-row-indexed verify rows + accept lengths for this forward.
 
         Every KDA layer of a forward verifies the same requests over the same
         draft window, so the build is hoisted onto the shared forward metadata:
@@ -716,16 +733,16 @@ class KDAAttnBackend(MambaAttnBackendBase):
         metadata = self.forward_metadata
         if metadata.fused_accept_state_indices is None:
             batch_size = query_start_loc.shape[0] - 1
-            assert metadata.request_rows is not None, "fused-accept needs request rows"
+            scratch_rows = self._fused_accept_rows(metadata)
             (
                 metadata.fused_accept_state_indices,
                 metadata.fused_accept_num_accepted,
             ) = build_fused_accept_indices(
-                request_rows=metadata.request_rows[:batch_size],
+                scratch_rows=scratch_rows[:batch_size],
                 slots=cache_indices[:batch_size],
-                scratch_steps=intermediate_state_cache.shape[1],
+                scratch_pitch=scratch_pitch(intermediate_state_cache),
                 draft_token_num=draft_token_num,
-                accept_lens_pool=self.accept_lens_pool,
+                accept_count=self.accept_count,
             )
         return (
             metadata.fused_accept_state_indices,
@@ -758,6 +775,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
             num_tokens < boundary <= bucket_tokens
         )
 
+    def _fused_accept_rows(self, metadata) -> torch.Tensor:
+        """The scratch rows fused accept keys on: request units (padding at
+        the sink unit 0) where the pool keeps verify scratch per request unit,
+        request-table rows (padding at row 0) otherwise."""
+        if self.state_pool.verify_scratch_by_request_unit:
+            assert metadata.verify_scratch_rows is not None, (
+                "fused-accept needs verify scratch rows"
+            )
+            return metadata.verify_scratch_rows
+        assert metadata.request_rows is not None, "fused-accept needs request rows"
+        return metadata.request_rows
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # warmup and capture share one metadata object; drop the previous run's
         # build so the capture records its own rather than tensors freed after
@@ -771,19 +800,19 @@ class KDAAttnBackend(MambaAttnBackendBase):
     def _stage_fused_accept(
         self,
         *,
-        request_rows: torch.Tensor,
+        scratch_rows: torch.Tensor,
         cache_indices: torch.Tensor,
         ssm_states: torch.Tensor,
         intermediate_ssm: torch.Tensor,
     ):
         """Copy each request's freshly written state into step 0 of its
-        request row's scratch and reset its accept length to 1, so the first
+        scratch row and reset its accepted-draft count to 0, so the first
         verify reads step 0. Padded entries land on row 0, which no request
         holds."""
-        rows = torch.where(cache_indices >= 0, request_rows.to(torch.int64), 0)
+        rows = torch.where(cache_indices >= 0, scratch_rows.to(torch.int64), 0)
         slots = cache_indices.to(torch.int64)
         intermediate_ssm[rows, 0] = ssm_states[slots].to(intermediate_ssm.dtype)
-        self.accept_lens_pool[rows] = 1
+        self.accept_count[rows] = 0
 
     def supports_prefill_graph_extend(self) -> bool:
         return (
@@ -798,7 +827,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 is not None
             )
             # Fused-accept staging (flashinfer verify) writes per extend.
-            and self.accept_lens_pool is None
+            and self.accept_count is None
         )
 
     def prefill_graph_extend_active(self) -> bool:
@@ -1429,11 +1458,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
             )
 
         if (
-            self.accept_lens_pool is not None
+            self.accept_count is not None
             and not forward_batch.forward_mode.is_draft_extend_v2()
         ):
             self._stage_fused_accept(
-                request_rows=self.forward_metadata.request_rows,
+                scratch_rows=self._fused_accept_rows(self.forward_metadata),
                 cache_indices=cache_indices,
                 ssm_states=ssm_states,
                 intermediate_ssm=mamba_cache_params.intermediate_ssm,
@@ -1731,7 +1760,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
                         ),
                     )
                 )
-                if self.accept_lens_pool is not None
+                if self.accept_count is not None
                 else {}
             ),
         )

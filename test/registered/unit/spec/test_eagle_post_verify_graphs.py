@@ -448,7 +448,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             verify_scratch_by_request_unit=by_request_unit,
             get_speculative_mamba2_params_all_layers=lambda: caches,
         )
-        linear.accept_lens_pool = None
+        linear.accept_count = None
         linear.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(part_view=lambda part: None)
         )
