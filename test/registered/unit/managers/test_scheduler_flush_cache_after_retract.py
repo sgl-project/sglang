@@ -6,11 +6,14 @@ import torch
 
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
@@ -27,7 +30,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 )
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _make_req(is_retracted: bool, holds_kv: bool = False) -> MagicMock:
@@ -50,6 +53,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
     in-flight requests)."""
 
     def _new_scheduler(self) -> Scheduler:
+        enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
         object.__setattr__(scheduler.request_receiver, "input_blocker", None)
@@ -61,7 +65,6 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.last_batch = None
         scheduler.cur_batch = None
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.is_empty.return_value = True
         scheduler.result_queue = deque()
@@ -84,7 +87,6 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.hisparse_coordinator = None
         scheduler.decode_offload_manager = None
         scheduler.deferred_responses = DeferredResponses(
-            disaggregation_mode=DisaggregationMode.NULL,
             output_streamer=None,
             request_retirer=None,
             send_abort=None,
@@ -95,7 +97,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.draft_worker = None
         scheduler.metrics_reporter = MagicMock()
         scheduler.invariant_checker = MagicMock()
-        scheduler.gc_freezer = MagicMock()
+        scheduler.gc_controller = MagicMock()
         return scheduler
 
     def test_flush_cache_succeeds_when_only_retracted_reqs_are_waiting(self):
@@ -104,7 +106,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
 
         self.assertTrue(scheduler.flush_cache())
         scheduler.tree_cache.reset.assert_called_once()
-        scheduler.gc_freezer.on_cache_reset.assert_called_once()
+        scheduler.gc_controller.on_cache_reset.assert_called_once()
         scheduler.req_to_token_pool.clear.assert_called_once()
         scheduler.token_to_kv_pool_allocator.clear.assert_called_once()
 
