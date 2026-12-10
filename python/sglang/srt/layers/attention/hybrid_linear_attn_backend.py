@@ -192,9 +192,10 @@ class MambaAttnBackendBase(AttentionBackend):
             md.conv_states_mask_indices = md.mamba_track_indices[
                 md.mamba_track_mask_indices
             ]
-        conv_states[md.conv_states_mask_indices] = inputs[md.track_conv_indices].to(
-            conv_states.dtype
-        )
+        tracked = inputs[md.track_conv_indices]
+        if tracked.dtype != conv_states.dtype:
+            tracked = tracked.to(conv_states.dtype)
+        conv_states[md.conv_states_mask_indices] = tracked
 
     def forward_state_slots(
         self, num_requests: int, track_ids: Optional[torch.Tensor]
