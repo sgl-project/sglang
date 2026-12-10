@@ -945,11 +945,15 @@ def _apply_pixtral_rotary_emb(
 
 
 def _native_qkv_backend() -> Optional[str]:
-    # FA3, FA4 and aiter take fp16/bf16 only; an fp32 model keeps SDPA unless the
-    # platform default (Triton) takes fp32.
+    # FA3, FA4 and aiter take fp16/bf16 only, and the Triton kernel's fp32 dots run in
+    # TF32; an fp32 model keeps SDPA unless the default is Triton and TF32 is allowed.
     if torch.get_default_dtype() != torch.float32:
         return None
-    return None if default_mm_attention_backend() in ("triton_attn", "sdpa") else "sdpa"
+    default = default_mm_attention_backend()
+    tf32_allowed = torch.get_float32_matmul_precision() != "highest"
+    if default == "sdpa" or (default == "triton_attn" and tf32_allowed):
+        return None
+    return "sdpa"
 
 
 class TransformerBlock(nn.Module):

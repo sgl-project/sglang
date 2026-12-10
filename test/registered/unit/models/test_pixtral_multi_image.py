@@ -253,18 +253,22 @@ def test_native_tower_prepares_rope_once_under_rl_on_policy(request, monkeypatch
 
 
 def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):
-    """FA4, FA3 and aiter reject fp32 inputs, so an fp32 model's native tower picks SDPA
-    where one of them is the default, and keeps a Triton default (A100) as is."""
+    """FA4, FA3 and aiter reject fp32 inputs and the Triton kernel's fp32 dots run in
+    TF32, so an fp32 model's native tower keeps a Triton default (A100) only when TF32
+    matmuls are allowed, and picks SDPA otherwise."""
     _publish_backend(request, None)
-    prev = torch.get_default_dtype()
-    for default, dtype, want_sdpa in (
-        ("fa4", torch.float32, True),
-        ("aiter_attn", torch.float32, True),
-        ("fa4", torch.bfloat16, False),
-        ("triton_attn", torch.float32, False),
+    prev_dtype = torch.get_default_dtype()
+    prev_precision = torch.get_float32_matmul_precision()
+    for default, dtype, precision, want_sdpa in (
+        ("fa4", torch.float32, "high", True),
+        ("aiter_attn", torch.float32, "high", True),
+        ("fa4", torch.bfloat16, "highest", False),
+        ("triton_attn", torch.float32, "high", False),
+        ("triton_attn", torch.float32, "highest", True),
     ):
         monkeypatch.setattr(pixtral, "default_mm_attention_backend", lambda: default)
         torch.set_default_dtype(dtype)
+        torch.set_float32_matmul_precision(precision)
         try:
             assert (pixtral._native_qkv_backend() == "sdpa") == want_sdpa
             if want_sdpa:
@@ -272,7 +276,8 @@ def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):
                     block = pixtral.TransformerBlock(_native_args())
                 assert block.attention.qkv_backend_name == "sdpa"
         finally:
-            torch.set_default_dtype(prev)
+            torch.set_default_dtype(prev_dtype)
+            torch.set_float32_matmul_precision(prev_precision)
 
 
 if __name__ == "__main__":
