@@ -564,6 +564,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Return request indices in depth-first, subtree-weight order."""
         return _dfs_weight_order(self.root_node, node_handles, self.resolve_node_handle)
 
+    def full_lock_path(self, node_handle: Any) -> list[tuple[int, int, int]]:
+        """Snapshot (node ID, FULL device tokens, FULL lock count) per edge."""
+        raise NotImplementedError
+
     def resolve_node_handle(self, node_handle: Any) -> Any:
         """Map a node handle to its node -- e.g. UnifiedRadixCache looks up the
         node object from its NodeId. Temporary API for the Unified Radix Cache

@@ -27,11 +27,15 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -56,7 +60,7 @@ def _req(rid, *, input_len, output_len=0, device_prefix=0, queued_at=None, ids=N
 def _edge(parent, tokens, refs=1):
     node = TreeNode()
     node.parent = parent
-    node.key = range(tokens)
+    node.key = node.value = range(tokens)
     node.lock_ref = refs
     return node
 
@@ -102,11 +106,11 @@ class TestPlanDecodePreemption(CustomTestCase):
         need = 100_000 - 40_000 + CLIP_MAX_NEW_TOKENS + PAGE
         running = [_running("r", input_len=90_000, output_len=4_000)]
         reserve = min(MAX_NEW - 4_000, CLIP_MAX_NEW_TOKENS) * 0.5
-        self.assertIsNone(_plan([waiter], running, have=int(need + reserve)))
-        plan = _plan([waiter], running, have=int(need + reserve) - 1)
+        self.assertIsNone(_plan([waiter], running, have=int(need + reserve) + 1))
+        plan = _plan([waiter], running, have=int(need + reserve))
         self.assertIsNotNone(plan)
         self.assertEqual(plan.target_rid, "w")
-        self.assertEqual(plan.deficit_tokens, 1)
+        self.assertEqual(plan.deficit_tokens, 0)
 
     def test_ignore_eos_decodes_reserve_their_full_remainder(self):
         # PrefillAdder reserves ratio 1.0 for ignore_eos requests; a planner
@@ -116,7 +120,7 @@ class TestPlanDecodePreemption(CustomTestCase):
         r = _running("r", input_len=20_000, output_len=1_000)
         r.sampling_params.ignore_eos = True
         reserve = min(MAX_NEW - 1_000, CLIP_MAX_NEW_TOKENS)
-        self.assertIsNone(_plan([waiter], [r], have=need + reserve))
+        self.assertIsNone(_plan([waiter], [r], have=need + reserve + 1))
         self.assertIsNotNone(_plan([waiter], [r], have=need + reserve - 1))
 
     def test_victims_are_the_minimal_longest_attained_prefix(self):
@@ -166,8 +170,8 @@ class TestPlanDecodePreemption(CustomTestCase):
         running = _running("r", input_len=PAGE, output_len=1024)
         running.last_node = node
         need = PAGE + CLIP_MAX_NEW_TOKENS + PAGE
-        self.assertIsNone(_plan([waiter], [running], have=need - 1025, tree_cache=tree))
-        plan = _plan([waiter], [running], have=need - 1024, tree_cache=tree)
+        self.assertIsNone(_plan([waiter], [running], have=need - 1024, tree_cache=tree))
+        plan = _plan([waiter], [running], have=need - 1023, tree_cache=tree)
         self.assertEqual(plan.victim_indices, (0,))
         self.assertEqual(node.lock_ref, 1)
 
@@ -211,6 +215,33 @@ class TestReleasedTokens(CustomTestCase):
         self.assertEqual(budget.release(victim), 104_000 - shared)
         self.assertEqual(budget.release(stays), 80_010)
         self.assertEqual(parent.lock_ref, 2)
+
+    def test_unified_cache_accounts_for_full_locks_by_node_id(self):
+        cache = UnifiedRadixCache(
+            params=CacheInitParams(
+                disable=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=PAGE,
+                tree_core_backend="python",
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+        key = RadixKey(array("q", range(PAGE)))
+        cache.insert(InsertParams(key=key, value=torch.arange(PAGE)))
+        match = cache.match_prefix(MatchPrefixParams(key=key))
+        node_id = match.last_device_node
+        self.assertIsInstance(node_id, int)
+        self.assertEqual(PrefixReleaseBudget(cache).retain_prefix(node_id), PAGE)
+
+        cache.inc_lock_ref(node_id)
+        cache.inc_lock_ref(node_id)
+        victim = _running("v", input_len=PAGE, output_len=4)
+        victim.last_node = node_id
+        budget = PrefixReleaseBudget(cache)
+        self.assertEqual(budget.release(victim), 4)
+        self.assertEqual(budget.release(victim), PAGE + 4)
+        self.assertEqual(PrefixReleaseBudget(cache).retain_prefix(node_id), 0)
 
     def test_distinct_cache_namespaces_do_not_share_locks(self):
         for extra_key, cache_salt in (("other-lora", None), (None, "other-salt")):
@@ -344,8 +375,8 @@ class TestDecodePreemptor(CustomTestCase):
         pre.on_preempted(_plan([waiter], [victim], have=0), [victim], now_s=100.0)
         queue = [victim, waiter]
         for _ in range(RESERVE_MAX_PASSES):
-            self.assertEqual(pre.promote_target(queue), [waiter, victim])
-        self.assertEqual(pre.promote_target(queue), queue)
+            self.assertEqual([r.rid for r in pre.promote_target(queue)], ["w", "v"])
+        self.assertEqual([r.rid for r in pre.promote_target(queue)], ["v", "w"])
 
 
 class TestPreemptDecodeRelease(CustomTestCase):

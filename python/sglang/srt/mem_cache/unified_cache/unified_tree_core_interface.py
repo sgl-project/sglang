@@ -156,9 +156,7 @@ if TYPE_CHECKING:
         CacheAction,
         ComponentAction,
     )
-    from sglang.srt.mem_cache.unified_cache.components import (
-        CacheTransferPhase,
-    )
+    from sglang.srt.mem_cache.unified_cache.components import CacheTransferPhase
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
         StorageBackupSpec,
         UnifiedTreeNode,
@@ -347,6 +345,11 @@ class UnifiedTreeCoreInterface(ABC):
     @abstractmethod
     def dfs_weight_order(self, node_ids: Sequence[NodeId]) -> list[int]:
         """Return input indices in depth-first, subtree-weight order."""
+        ...
+
+    @abstractmethod
+    def full_lock_path(self, node_id: NodeId) -> list[tuple[NodeId, int, int]]:
+        """Snapshot FULL device edges and their lock counts, excluding the root."""
         ...
 
     @abstractmethod
