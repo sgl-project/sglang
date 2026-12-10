@@ -3,6 +3,7 @@ title: FLUX
 description: "Deploy FLUX diffusion models with SGLang - 12B/32B rectified flow transformers for high-quality text-to-image generation."
 metatags:
     description: "Deploy FLUX diffusion models with SGLang - 12B/32B rectified flow transformers for high-quality text-to-image generation."
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -249,6 +250,21 @@ sglang generate \
 ```
 
 Keep the weight moderate. On top of the distilled guidance, CFG over-exposes FLUX.1-dev in diffusers as well as in SGLang: at 1024x1024 and 28 steps, about 45% of pixels clip to 0 or 255 at a weight of 4, and 8-15% at 1.5-2.
+
+#### 4.2.5 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path black-forest-labs/FLUX.1-dev \
+  --transformer-weights-path city96/FLUX.1-dev-gguf/flux1-dev-Q4_K_S.gguf \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+city96's files keep BFL tensor names; SGLang splits the fused `qkv` and `linear1` rows on load. Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 1024x1024: `Q4_K_S` (6.8 GiB) runs with the DiT resident at a 17.4 GB peak, 22.3 dB PSNR against BF16 with the same seed. FLUX.2 [klein] 4B loads [`unsloth/FLUX.2-klein-4B-GGUF`](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF) the same way: `Q4_K_M` peaks at 5.0 GB versus 18.0 GB for BF16, 20.8 dB.
 
 ## 5. Benchmark
 

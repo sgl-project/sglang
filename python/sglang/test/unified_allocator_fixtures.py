@@ -745,7 +745,7 @@ def build_test_unified_pools(
         enable_mamba_extra_buffer=enable_mamba_extra_buffer,
         enable_mamba_extra_buffer_lazy=enable_mamba_extra_buffer_lazy,
         speculative_num_draft_tokens=speculative_num_draft_tokens,
-        disable_overlap_schedule=disable_overlap_schedule,
+        launches_before_result=not disable_overlap_schedule,
         decode_pre_alloc_size=decode_pre_alloc_size,
         mamba_full_memory_ratio=mamba_full_memory_ratio,
     )
@@ -825,7 +825,6 @@ def build_unified_bundle(geometry: UnifiedGeometry):
         head_dim=g.head_dim,
         max_num_reqs=g.max_num_reqs,
         state_cache_params=cache_params,
-        disable_overlap_schedule=True,
     )
     return storage_parts(
         build_unified_pools(

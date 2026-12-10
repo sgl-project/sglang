@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.deepseek_v4 import COMPRESS_RATIO_NEXTN_LAYER
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import prime_rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
@@ -40,6 +41,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models.deepseek_common.utils import _is_cuda, _is_npu
 from sglang.srt.models.deepseek_v4 import (
@@ -47,12 +49,9 @@ from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
     wo_a_fp8_gemm_enabled,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
-
-COMPRESS_RATIO_NEXTN_LAYER = 0
 
 
 class DeepseekV4ModelNextN(nn.Module):
@@ -63,6 +62,7 @@ class DeepseekV4ModelNextN(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self.config = config
         self.vocab_size = config.vocab_size
 
@@ -167,7 +167,7 @@ class DeepseekV4ModelNextN(nn.Module):
         else:
             hidden_states = hidden_states.unsqueeze(1).repeat(1, self.hc_mult, 1)
 
-        if get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none():
+        if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
             input_ids_global = torch.empty(
                 (get_global_dp_buffer_len(), 1),
                 dtype=input_ids.dtype,

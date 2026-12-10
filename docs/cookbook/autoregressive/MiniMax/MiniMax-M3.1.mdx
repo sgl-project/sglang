@@ -2,6 +2,7 @@
 title: MiniMax-M3.1
 description: "Deploy MiniMax-M3.1-Flash with SGLang — the static-NVFP4 build of MiniMax's sparse-attention Mixture-of-Experts reasoning model, with its bundled DSpark draft or RadixArk's DFlash2 draft for speculative decoding, on NVIDIA and AMD."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment
@@ -31,12 +32,13 @@ uv pip install --prerelease=allow -e python
 cd ..
 ```
 
-On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the tested commit. SGLang imports them at startup, and the server fails without them. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites).
+On NVIDIA Blackwell (B300 / GB300 / B200), also install the MSA sparse-attention kernels at the commit SGLang pins (`ARG MSA_COMMIT` in `docker/Dockerfile.cu134`). SGLang imports them at startup, and the server fails without them; an older MSA commit fails too. Hopper and AMD do not use them. Some of these kernels are compiled at runtime and need a **CUDA toolkit (`nvcc`) >= 13.4** on the machine. The CUDA version of the PyTorch wheel (`cu130`) does not count. See [Blackwell prerequisites](#blackwell-prerequisites). The `submodule update` step fetches the CUTLASS headers that the MSA kernels compile against.
 
 ```bash Command
 git clone https://github.com/MiniMax-AI/MSA.git
 cd MSA
-git checkout c8e1013a16a708d2a7656805d5fc26f2b87715d1
+git checkout 1e7bf76f26a5f53cfc2d4d297e1ec2e40955e431
+git submodule update --init --recursive
 uv pip install --no-deps -e .
 cd ..
 ```
@@ -458,7 +460,6 @@ sgl-router \
   --model-id MiniMaxAI/MiniMax-M3.1-Flash \
   --no-tokenizer \
   --worker-urls http://<node-A>:30000 http://<node-B>:30100 \
-  --policy round_robin \
   --host 0.0.0.0 --port 8000
 ```
 

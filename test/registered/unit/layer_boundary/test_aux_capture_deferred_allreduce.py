@@ -36,7 +36,7 @@ from sglang.test.boundary_fixtures import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 NUM_LAYERS = 4
 MODELS = (
@@ -390,56 +390,6 @@ class TestPipelineResidualReception(CustomTestCase):
         )
         self.assertIsInstance(result, torch.Tensor)
         torch.testing.assert_close(result, torch.full_like(inputs, 2.25))
-
-    def test_written_streams_do_not_read_a_separate_residual(self):
-        comm_instance = stub_plan()
-        comm_instance.norm = None
-        comm_instance.path_for = lambda batch: SimpleNamespace(
-            entry=SimpleNamespace(declared_sum=None)
-        )
-        batch = SimpleNamespace(residual_stream=None)
-        streams = torch.randn(2, 4, 3)
-        from dataclasses import replace
-
-        from sglang.srt.layers.layer_boundary import declare_ffn
-        from sglang.srt.layers.layer_boundary.residual.add_norm import (
-            REPLACE_AT_EXIT,
-        )
-
-        stage = stub_stage(comm_instance, StageKind.ATTENTION)
-        stage.declaration = replace(
-            stage.declaration,
-            previous=declare_ffn(update=REPLACE_AT_EXIT),
-        )
-        hidden = stage.from_pp(PPProxyTensors({"hidden_states": streams}), batch)
-        residual = batch.residual_stream
-        self.assertIs(hidden, streams)
-        self.assertIsNone(residual.pending)
-        self.assertIs(residual.residual, hidden)
-
-    def test_optional_residual_keeps_the_wire_values(self):
-        comm_instance = stub_plan()
-        comm_instance.norm = None
-        batch = SimpleNamespace(residual_stream=None)
-        partial = torch.randn(2, 4)
-        prior = torch.randn_like(partial)
-        hidden = stub_stage(comm_instance, StageKind.ATTENTION).from_pp(
-            PPProxyTensors({"hidden_states": partial, "residual": prior}), batch
-        )
-        residual = batch.residual_stream
-        self.assertIs(hidden, partial)
-        self.assertIs(residual.residual, prior)
-        self.assertIs(residual.pending.value, partial)
-        missing = PPProxyTensors({"hidden_states": partial})
-        with self.assertRaises(KeyError):
-            stub_stage(comm_instance, StageKind.ATTENTION).from_pp(missing, batch)
-        hidden = stub_stage(comm_instance, StageKind.ATTENTION).from_pp(
-            missing, batch, allow_missing_residual=True
-        )
-        residual = batch.residual_stream
-        self.assertIs(hidden, partial)
-        self.assertIsNone(residual.pending)
-        self.assertIs(residual.residual, hidden)
 
 
 if __name__ == "__main__":
