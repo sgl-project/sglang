@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 _GATHER_BLOCK_SIZE = 64
 _SPEC_COPY_MAX_BUCKETS = 256
 _SPEC_COPY_WORKSPACE: dict[torch.device, torch.Tensor] = {}
+# A CUDA graph records the workspace pointer. Growing the allocation must not
+# return the previous storage to the caching allocator.
+_SPEC_COPY_WORKSPACE_HELD: list[torch.Tensor] = []
 
 
 def _spec_copy_workspace_bytes(batch: int, capacity: int) -> int:
@@ -41,13 +44,47 @@ def _spec_copy_workspace_bytes(batch: int, capacity: int) -> int:
     return cursor
 
 
+def _spec_copy_workspace_for(
+    state: HiSparseSpecState,
+    device: torch.device,
+    batch: int,
+    capacity: int,
+) -> torch.Tensor:
+    """Return the copy scratch for this call.
+
+    A workspace stored on ``state`` was sized for the maximum batch at init.
+    Replacing it would free a pointer that CUDA graphs may already have captured.
+    """
+    need = _spec_copy_workspace_bytes(batch, capacity)
+    buf = state.copy_workspace
+    if buf is None:
+        return _take_spec_copy_workspace(device, batch, capacity)
+    if (
+        buf.dtype != torch.uint8
+        or not buf.is_contiguous()
+        or buf.device != device
+        or buf.numel() < need
+    ):
+        raise ValueError(
+            "HiSparse spec copy workspace must be a contiguous uint8 buffer "
+            f"of at least {need} bytes on {device}."
+        )
+    return buf
+
+
 def _take_spec_copy_workspace(
     device: torch.device, batch: int, capacity: int
 ) -> torch.Tensor:
-    """Reuse one device buffer across layers. The pointer stays stable for CUDA graph replay."""
+    """Reuse one device buffer across layers.
+
+    A larger batch allocates a new buffer and keeps the previous one alive.
+    Graphs captured against the previous pointer keep a valid allocation.
+    """
     need = _spec_copy_workspace_bytes(batch, capacity)
     buf = _SPEC_COPY_WORKSPACE.get(device)
     if buf is None or buf.device != device or buf.numel() < need:
+        if buf is not None:
+            _SPEC_COPY_WORKSPACE_HELD.append(buf)
         buf = torch.empty(need, dtype=torch.uint8, device=device)
         _SPEC_COPY_WORKSPACE[device] = buf
     return buf
@@ -63,12 +100,16 @@ class HiSparseSpecState(NamedTuple):
 
     ``scratch_locs`` and ``scratch_state`` hold reusable miss locations,
     counters, and metadata shared by all layers.
+
+    ``copy_workspace`` is the address-sorted copy scratch. When set, it is
+    allocated once for the maximum batch and is never replaced.
     """
 
     cache_index: torch.Tensor
     cache_policy: torch.Tensor
     scratch_locs: torch.Tensor
     scratch_state: torch.Tensor
+    copy_workspace: torch.Tensor | None = None
 
 
 @cache_once
@@ -224,6 +265,12 @@ def load_cache_to_device_buffer_spec_mla(
     workspace_capacity = min(
         SPEC_SWAP_MAX_OCCURRENCES, state.scratch_state.size(1) // 5
     )
+    copy_workspace = _spec_copy_workspace_for(
+        state,
+        device_buffer.device,
+        top_k_tokens.size(0),
+        workspace_capacity,
+    )
     module = _jit_spec_module(
         item_size_bytes,
         _GATHER_BLOCK_SIZE,
@@ -237,9 +284,6 @@ def load_cache_to_device_buffer_spec_mla(
         workspace_capacity,
     )
     empty_device = torch.empty(0, device=device_buffer.device)
-    copy_workspace = _take_spec_copy_workspace(
-        device_buffer.device, top_k_tokens.size(0), workspace_capacity
-    )
 
     module.load_cache_to_device_buffer_spec(
         top_k_tokens,

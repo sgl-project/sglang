@@ -420,8 +420,8 @@ __device__ __forceinline__ bool try_get_extra_page_device_loc(
   return true;
 }
 
-// One block per request, matching DSA's probe: resolve every lookup, claim unique
-// misses, snapshot the copy plan, then install the hot-buffer directory in place.
+// One block per request: resolve every lookup, claim unique misses, and snapshot
+// the copy plan. Commit installs the hot-buffer directory afterwards.
 constexpr int kSpecProbeThreads = 1024;
 constexpr int kSpecProbeItems = 8;
 
@@ -1174,113 +1174,6 @@ inline int spec_copy_buckets(int groups) {
   return buckets;
 }
 
-__device__ __forceinline__ int32_t spec_next_scratch_epoch(uint32_t packed) {
-  uint32_t next = (packed & SCRATCH_EPOCH_MASK) + 1u;
-  if (next > SCRATCH_EPOCH_MASK) {
-    next = 1u;
-  }
-  return static_cast<int32_t>(next);
-}
-
-// Pack the scratch-resident misses into (host row, device row) and publish the address span.
-__global__ void spec_materialize_copy_plan(
-    const int64_t* __restrict__ req_pool_indices,
-    const int32_t* __restrict__ num_real_reqs,
-    const int64_t* __restrict__ host_cache_locs,
-    int64_t host_stride,
-    SpecMissWorkspace miss_workspace,
-    int capacity,
-    int hash_mask,
-    int64_t* __restrict__ raw_src,
-    int32_t* __restrict__ raw_dst,
-    uint64_t* __restrict__ req_min,
-    uint64_t* __restrict__ req_max,
-    int32_t* __restrict__ req_count,
-    uint64_t* __restrict__ global_min,
-    uint64_t* __restrict__ global_max) {
-  __shared__ int count_s;
-  __shared__ uint64_t warp_lo[32];
-  __shared__ uint64_t warp_hi[32];
-  const int bid = static_cast<int>(blockIdx.x);
-  const int real = num_real_reqs[0];
-  if (bid >= real) {
-    if (threadIdx.x == 0) {
-      req_count[bid] = 0;
-    }
-    return;
-  }
-
-  const int64_t rid = req_pool_indices[bid];
-  int32_t* req_scratch_tokens = miss_workspace.metadata + rid * miss_workspace.metadata_stride;
-  const auto* req_scratch_table = reinterpret_cast<const unsigned long long*>(req_scratch_tokens);
-  const int32_t* req_compact = req_scratch_tokens + 4 * capacity;
-  const int32_t* req_scratch_locs = miss_workspace.locs + rid * miss_workspace.loc_stride;
-  const int32_t* req_work_count = miss_workspace.counters + miss_workspace.counter_capacity + rid;
-  const int32_t* req_scratch_generation = miss_workspace.counters + 3 * miss_workspace.counter_capacity + rid;
-  const int32_t scratch_epoch = spec_next_scratch_epoch(static_cast<uint32_t>(*req_scratch_generation));
-  const int32_t miss_count = *req_work_count;
-  const int limit = miss_count < static_cast<int>(miss_workspace.loc_stride)
-                        ? miss_count
-                        : static_cast<int>(miss_workspace.loc_stride);
-  const int64_t* req_host_locs = host_cache_locs + rid * host_stride;
-
-  if (threadIdx.x == 0) {
-    count_s = 0;
-  }
-  __syncthreads();
-
-  uint64_t lo = ~uint64_t{0};
-  uint64_t hi = 0;
-  for (int i = static_cast<int>(threadIdx.x); i < limit; i += kSpecPlanThreads) {
-    const int32_t hash_pos = req_compact[i] & hash_mask;
-    const unsigned long long packed = req_scratch_table[hash_pos];
-    if (static_cast<uint32_t>(packed >> 32) != static_cast<uint32_t>(scratch_epoch)) {
-      continue;
-    }
-    const int64_t src = req_host_locs[static_cast<uint32_t>(packed)];
-    const int32_t dst = req_scratch_locs[i];
-    if (src < 0 || dst < 0) {
-      continue;
-    }
-    const int slot = atomicAdd(&count_s, 1);
-    raw_src[static_cast<int64_t>(bid) * capacity + slot] = src;
-    raw_dst[static_cast<int64_t>(bid) * capacity + slot] = dst;
-    const uint64_t src_u = static_cast<uint64_t>(src);
-    lo = spec_min_u64(lo, src_u);
-    hi = spec_max_u64(hi, src_u);
-  }
-
-  for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-    lo = spec_min_u64(lo, __shfl_xor_sync(FULL_WARP_MASK, lo, offset));
-    hi = spec_max_u64(hi, __shfl_xor_sync(FULL_WARP_MASK, hi, offset));
-  }
-  const int lane = threadIdx.x % WARP_SIZE;
-  const int warp = threadIdx.x / WARP_SIZE;
-  if (lane == 0) {
-    warp_lo[warp] = lo;
-    warp_hi[warp] = hi;
-  }
-  __syncthreads();
-  if (warp == 0) {
-    const int nwarps = kSpecPlanThreads / WARP_SIZE;
-    lo = lane < nwarps ? warp_lo[lane] : ~uint64_t{0};
-    hi = lane < nwarps ? warp_hi[lane] : 0;
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-      lo = spec_min_u64(lo, __shfl_xor_sync(FULL_WARP_MASK, lo, offset));
-      hi = spec_max_u64(hi, __shfl_xor_sync(FULL_WARP_MASK, hi, offset));
-    }
-    if (lane == 0) {
-      req_count[bid] = count_s;
-      req_min[bid] = lo;
-      req_max[bid] = hi;
-      if (count_s > 0) {
-        atomicMin(reinterpret_cast<unsigned long long*>(global_min), static_cast<unsigned long long>(lo));
-        atomicMax(reinterpret_cast<unsigned long long*>(global_max), static_cast<unsigned long long>(hi));
-      }
-    }
-  }
-}
-
 // Counting-sort one request's misses into host-index buckets. Empty requests write a zero row
 // so the copy kernel can treat every batch slot uniformly.
 __global__ void spec_bucket_copy_plan(
@@ -1534,8 +1427,10 @@ __global__ void spec_bucketed_copy(
 }
 
 // Commit only swaps directory metadata. The copy reads a snapshot, so the two
-// kernels can run together. A side stream is created on the first eager call;
-// CUDA-graph capture keeps both kernels on the capturing stream.
+// kernels can run together. A side stream is created on the first eager call.
+// CUDA-graph capture keeps both kernels on the capturing stream. The stream and
+// event APIs below are not aliased for USE_ROCM, so that build stays on one stream.
+#ifndef USE_ROCM
 struct SpecCommitOverlap {
   cudaStream_t stream;
   cudaEvent_t ready;
@@ -1558,6 +1453,12 @@ inline SpecCommitOverlap* spec_commit_overlap(int device) {
     return nullptr;
   }
   return slot;
+}
+#endif
+
+__global__ void spec_init_copy_span(unsigned long long* span) {
+  span[0] = ~unsigned long long{0};
+  span[1] = 0;
 }
 
 template <
@@ -1712,8 +1613,7 @@ void load_cache_to_device_buffer_spec(
   auto* global_min = reinterpret_cast<uint64_t*>(copy_bytes + copy_layout.global_min);
   auto* global_max = global_min + 1;
   const cudaStream_t stream = LaunchKernel::resolve_device(device);
-  CHECK_CUDA(cudaMemsetAsync(global_min, 0xFF, sizeof(uint64_t), stream));
-  CHECK_CUDA(cudaMemsetAsync(global_max, 0, sizeof(uint64_t), stream));
+  LaunchKernel(dim3(1), 1, stream)(spec_init_copy_span, reinterpret_cast<unsigned long long*>(global_min));
   const int copy_buckets = spec_copy_buckets(static_cast<int>(bs));
   const int copy_smem = spec_copy_smem_bytes(copy_buckets, static_cast<int>(bs));
   constexpr int hash_mask = CompactHashPosition<WORKSPACE_CAPACITY>::MASK;
@@ -1773,18 +1673,20 @@ void load_cache_to_device_buffer_spec(
       copy_offsets,
       WORKSPACE_CAPACITY,
       copy_buckets);
+  cudaStream_t commit_stream = stream;
+#ifndef USE_ROCM
   cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
   cudaStreamGetCaptureInfo(stream, &capture_status, nullptr);
   int device_index = 0;
   cudaGetDevice(&device_index);
   SpecCommitOverlap* overlap =
       capture_status == cudaStreamCaptureStatusNone ? spec_commit_overlap(device_index) : nullptr;
-  cudaStream_t commit_stream = stream;
   if (overlap != nullptr) {
     CHECK_CUDA(cudaEventRecord(overlap->ready, stream));
     CHECK_CUDA(cudaStreamWaitEvent(overlap->stream, overlap->ready, 0));
     commit_stream = overlap->stream;
   }
+#endif
   if constexpr (ITEM_SIZE_BYTES % 16 == 0) {
     LaunchKernel(dim3(kSpecCopyCtas), kSpecCopyThreads, stream, static_cast<size_t>(copy_smem))(
         spec_bucketed_copy<true>,
@@ -1845,10 +1747,12 @@ void load_cache_to_device_buffer_spec(
       buffer_stride_0,
       host_stride,
       plan_stride);
+#ifndef USE_ROCM
   if (overlap != nullptr) {
     CHECK_CUDA(cudaEventRecord(overlap->done, commit_stream));
     CHECK_CUDA(cudaStreamWaitEvent(stream, overlap->done, 0));
   }
+#endif
 }
 
 }  // namespace sglang

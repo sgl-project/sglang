@@ -667,6 +667,70 @@ class TestHiSparseSpec(CustomTestCase):
         _assert_output_matches_tokens(state, graph_out, top_k_tokens)
         self.assertTrue(graph_out.ge(0).all().item())
 
+    def test_cuda_graph_replay_survives_larger_eager_batch(self) -> None:
+        from sglang.kernels.ops.kvcache.hisparse import (
+            _SPEC_COPY_WORKSPACE,
+            _SPEC_COPY_WORKSPACE_HELD,
+        )
+
+        _SPEC_COPY_WORKSPACE.clear()
+        _SPEC_COPY_WORKSPACE_HELD.clear()
+        hot_size, page_size = 4096, 64
+        num_steps, top_k = 4, 2048
+        state = _make_state(
+            num_reqs=2,
+            hot_buffer_size=hot_size,
+            page_size=page_size,
+            scratch_size=hot_size,
+            seq_len=65536,
+            item_words=72,
+            metadata_occurrences=num_steps * top_k,
+        )
+
+        def tokens(batch: int) -> torch.Tensor:
+            top = torch.arange(top_k, dtype=torch.int32, device=DEVICE).repeat(
+                num_steps, 1
+            )
+            for step, miss_count in enumerate((164, 102, 61, 20)):
+                top[step, -miss_count:] = torch.arange(
+                    8192 + step * top_k,
+                    8192 + step * top_k + miss_count,
+                    dtype=torch.int32,
+                    device=DEVICE,
+                )
+            return top.unsqueeze(0).repeat(batch, 1, 1).contiguous()
+
+        small = tokens(1)
+        large = tokens(2)
+        small_lens = torch.tensor(
+            [65533, 65534, 65535, 65536], dtype=torch.int32, device=DEVICE
+        )
+        large_lens = small_lens.repeat(2)
+        _run_swap(top_k_tokens=small, seq_lens=small_lens, state=state)
+        torch.cuda.synchronize()
+        held_before = len(_SPEC_COPY_WORKSPACE_HELD)
+        graph_out = torch.full_like(small, -1)
+        small_reqs = torch.arange(1, dtype=torch.int64, device=DEVICE)
+        small_real = torch.tensor([1], dtype=torch.int32, device=DEVICE)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            _run_swap(
+                top_k_tokens=small,
+                seq_lens=small_lens,
+                state=state,
+                out=graph_out,
+                req_pool_indices=small_reqs,
+                num_real_reqs=small_real,
+            )
+
+        _run_swap(top_k_tokens=large, seq_lens=large_lens, state=state)
+        torch.cuda.synchronize()
+        self.assertGreater(len(_SPEC_COPY_WORKSPACE_HELD), held_before)
+        graph.replay()
+        torch.cuda.synchronize()
+        _assert_output_matches_tokens(state, graph_out, small)
+        self.assertTrue(graph_out.ge(0).all().item())
+
 
 @pytest.mark.parametrize("item_bytes", [656, 1152])
 @pytest.mark.parametrize("use_graph", [False, True])
