@@ -2040,12 +2040,13 @@ class Qwen4ExpLayerExtensionMixin:
             next_inject_weight=next_inject_weight if next_norm is not None else None,
             next_mix=next_mix if next_norm is not None else None,
         )
-        # A prepared norm can only follow its residual without row movement.
+        # A prepared norm can only follow its residual without row movement (GB300 TEP:
+        # the EP MoE output is all-reduced over TP, so its rows stay in place).
         self._hc_norms = (
             norms
             if get_parallel().attn_dp_size == 1
             and get_parallel().attn_cp_size == 1
-            and get_parallel().moe_ep_size == 1
+            and (get_parallel().moe_ep_size == 1 or is_sm103_tep())
             and not get_attn_tp_context().input_scattered
             and get_moe_a2a_backend().is_none()
             else None

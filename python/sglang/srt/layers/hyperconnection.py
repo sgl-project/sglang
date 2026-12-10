@@ -12,7 +12,14 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import is_sm103_tep
 from sglang.srt.runtime_context import get_parallel, new_forward_helper_stream
+
+
+def _tp1_hc_paths() -> bool:
+    # GB300 TEP: the HC rows are replicated and the block outputs arrive all-reduced, as at TP1.
+    return get_parallel().tp_size == 1 or is_sm103_tep()
+
 
 logger = logging.getLogger(__name__)
 
@@ -346,19 +353,19 @@ class GatedResidual(HyperConnectionBase):
 
             self._gate_stream = None
             self._splitk_mix_max_rows = (
-                _SPLITK_MIX_MAX_ROWS if get_parallel().tp_size == 1 else 24
+                _SPLITK_MIX_MAX_ROWS if _tp1_hc_paths() else 24
             )
             # Measured at TP1 with hc 4 only; 0 keeps the torch.compile chain above the 32-row pair.
             self._splitk_mix_wide_max_rows = (
                 _SPLITK_MIX_WIDE_MAX_ROWS
-                if get_parallel().tp_size == 1
+                if _tp1_hc_paths()
                 and self.hc_count == 4
                 and _SPLITK_MIX_WIDE_MAX_ROWS > self._splitk_mix_max_rows
                 else 0
             )
             self._macro_ok = (
                 _HC_MACRO
-                and get_parallel().tp_size == 1
+                and _tp1_hc_paths()
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -368,7 +375,7 @@ class GatedResidual(HyperConnectionBase):
             )
             self._fused_combine_ok = (
                 _FUSED_COMBINE_MAX_ROWS >= _FUSED_COMBINE_MIN_ROWS
-                and get_parallel().tp_size == 1
+                and _tp1_hc_paths()
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -456,7 +463,7 @@ class GatedResidual(HyperConnectionBase):
                 self._ks_boundary_max_rows = _KS_BOUNDARY_MAX_ROWS
             if (
                 _HC_RSTD_MIN_ROWS > 0
-                and get_parallel().tp_size == 1
+                and _tp1_hc_paths()
                 and use_mix
                 and self.hc_count == 4
                 and self.hidden_size == 2560
@@ -572,19 +579,19 @@ class GatedResidual(HyperConnectionBase):
 
             self._gate_stream = None
             self._splitk_mix_max_rows = (
-                _SPLITK_MIX_MAX_ROWS if get_parallel().tp_size == 1 else 24
+                _SPLITK_MIX_MAX_ROWS if _tp1_hc_paths() else 24
             )
             # Measured at TP1 with hc 4 only; 0 keeps the torch.compile chain above the 32-row pair.
             self._splitk_mix_wide_max_rows = (
                 _SPLITK_MIX_WIDE_MAX_ROWS
-                if get_parallel().tp_size == 1
+                if _tp1_hc_paths()
                 and self.hc_count == 4
                 and _SPLITK_MIX_WIDE_MAX_ROWS > self._splitk_mix_max_rows
                 else 0
             )
             self._macro_ok = (
                 _HC_MACRO
-                and get_parallel().tp_size == 1
+                and _tp1_hc_paths()
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
@@ -594,7 +601,7 @@ class GatedResidual(HyperConnectionBase):
             )
             self._fused_combine_ok = (
                 _FUSED_COMBINE_MAX_ROWS >= _FUSED_COMBINE_MIN_ROWS
-                and get_parallel().tp_size == 1
+                and _tp1_hc_paths()
                 and self.hc_count == 4
                 and self.hidden_size == 2560
                 and config.hc_per_branch_norm
