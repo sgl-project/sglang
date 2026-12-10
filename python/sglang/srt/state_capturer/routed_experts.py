@@ -63,6 +63,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         stage_start_layer: int,
         stage_end_layer: int,
         device: str,
+        max_decode_tokens: int = 0,
     ) -> Optional["RoutedExpertsCapturer"]:
         if not get_exec().features.enable_return_routed_experts:
             return None
@@ -76,6 +77,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             stage_start_layer=stage_start_layer,
             stage_end_layer=stage_end_layer,
             device=device,
+            max_decode_tokens=max_decode_tokens,
         )
 
     def __init__(
@@ -87,6 +89,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         stage_start_layer: int,
         stage_end_layer: int,
         device: str,
+        max_decode_tokens: int = 0,
     ):
         # Shared-expert columns of a captured row, after the routed ones.
         self.num_shared_columns = num_shared_columns
@@ -102,10 +105,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         # _get_local_slice indexes into [attention_dp_rank * cuda_graph_batch, ...)
         # and otherwise overflows on dp_rank > 0 when max_running_requests >
         # chunked_prefill_size.
-        # FIXME: spec decoding's num_verify_tokens is still not accounted for.
-        max_batch_size = max(
-            get_schedule().chunked_prefill_size * get_parallel().num_dp_ranks,
-            max_running_requests * get_parallel().num_dp_ranks,
+        max_batch_size = (
+            max(
+                get_schedule().chunked_prefill_size,
+                max_running_requests,
+                max_decode_tokens,
+            )
+            * get_parallel().num_dp_ranks
         )
 
         super().__init__(

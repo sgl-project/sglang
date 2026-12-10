@@ -18,7 +18,14 @@ from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ergo_mega_moe import (
+    allocate_ergo_mega_moe_buffer,
+    check_ergo_mega_moe_parallelism,
+    forward_ergo_mega_moe,
+    use_ergo_mega_moe,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
 from sglang.srt.layers.moe.token_dispatcher import base as _td
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
@@ -48,6 +55,8 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self.aux_capture_layer_ids: tuple[int, ...] = ()
+        if use_ergo_mega_moe() and c.num_experts:
+            self._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -229,6 +238,9 @@ class ErgoMoEFeedForward(nn.Module):
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
+        self.use_mega_moe = use_ergo_mega_moe()
+        if self.use_mega_moe:
+            check_ergo_mega_moe_parallelism()
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
@@ -266,7 +278,9 @@ class ErgoMoEFeedForward(nn.Module):
     def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
         sh, _ = self.shared_up_proj(x)
         sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
-        if self.attn_tp_size == 1:
+        if self.use_mega_moe:
+            routed = forward_ergo_mega_moe(self, x, forward_batch=fb)
+        elif self.attn_tp_size == 1:
             routed = self._run_routed_experts(x)
         else:
             q, rem = divmod(n := x.shape[0], self.attn_tp_size)
@@ -287,8 +301,20 @@ class ErgoMoEFeedForward(nn.Module):
         sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
         return (routed.float() + sh_n.float()).to(x.dtype)
 
+    def allocate_mega_moe_buffer(self):
+        return allocate_ergo_mega_moe_buffer(self)
+
+    def compute_router_logits(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        gate_weight: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        weight = self.gate_kernel.float() if gate_weight is None else gate_weight
+        return F.linear(hidden_states.float(), weight)
+
     def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
-        topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
+        topk_out = self.topk_router(x, self.compute_router_logits(x))
         disp = self.experts.dispatcher
         d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
         routes = self.experts.run_moe_core(dispatch_output=d_out)

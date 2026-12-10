@@ -39,11 +39,63 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["moe_runner_backend"] = "deep_gemm"
     if quant == "mxfp4" and not get_platform().is_sm100:
         raise ValueError("Ergo with --quantization mxfp4 requires a Blackwell GPU.")
+    if cfg.moe_a2a_backend == "megamoe":
+        if not get_platform().is_sm100:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires a Blackwell GPU."
+            )
+        if quant not in ("mxfp4", "mxfp8"):
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires mxfp4 or mxfp8 "
+                f"quantization; got {quant!r}."
+            )
+        if cfg.enable_w4a4_mxfp4_megamoe:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe does not support "
+                "--enable-w4a4-mxfp4-megamoe (ReLU2 MegaMoE uses FP8 activations)."
+            )
+        if cfg.attn_dp_size > 1:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe does not support attention DP "
+                f"(got --attn-dp-size {cfg.attn_dp_size})."
+            )
+        runner = overrides.get("moe_runner_backend", cfg.moe_runner_backend)
+        if runner != "deep_gemm":
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires "
+                f"--moe-runner-backend deep_gemm (or auto); got {runner!r}."
+            )
+        # lazy: arg_groups stays torch/model_config-free at import time
+        import torch
+
+        from sglang.srt.configs.model_config import _get_and_verify_dtype
+
+        dtype_cfg = hf_config
+        if (
+            dtype_cfg is not None
+            and not isinstance(dtype_cfg, dict)
+            and getattr(dtype_cfg, "dtype", None) is None
+            and (legacy_dtype := getattr(dtype_cfg, "__dict__", {}).get("torch_dtype"))
+            is not None
+        ):
+            dtype_cfg = {
+                "dtype": legacy_dtype,
+                "model_type": getattr(dtype_cfg, "model_type", ""),
+            }
+        resolved_dtype = _get_and_verify_dtype(dtype_cfg or {}, cfg.dtype)
+        if resolved_dtype != torch.bfloat16:
+            raise ValueError(
+                "Ergo with --moe-a2a-backend megamoe requires bfloat16 dtype; "
+                f"got {resolved_dtype} (from --dtype {cfg.dtype!r})."
+            )
     if cfg.ep_size > 1:
         if cfg.moe_a2a_backend == "none":
             overrides["moe_a2a_backend"] = "deepep_v2"
-        elif cfg.moe_a2a_backend != "deepep_v2":
-            msg = f"Ergo EP>1 requires deepep_v2; got {cfg.moe_a2a_backend!r}."
+        elif cfg.moe_a2a_backend not in ("deepep_v2", "megamoe"):
+            msg = (
+                "Ergo with --ep-size > 1 requires --moe-a2a-backend deepep_v2 "
+                f"(default) or megamoe; got {cfg.moe_a2a_backend!r}."
+            )
             raise ValueError(msg)
     if not cfg._speculative_draft_quantization_explicitly_set:
         overrides["speculative_draft_model_quantization"] = None

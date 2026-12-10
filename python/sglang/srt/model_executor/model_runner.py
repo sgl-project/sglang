@@ -1057,12 +1057,11 @@ class ModelRunner:
             self
         )
 
-    def max_decode_logits_rows(self) -> int:
-        """Rows the shared logits buffer needs."""
+    def _decode_draft_token_counts(self) -> list[Optional[int]]:
         # Resolution can turn speculative_adaptive off, so the effective value
         # lives in the bags while the startup record keeps the CLI input.
         spec = get_spec()
-        draft_token_counts = [max_speculative_num_draft_tokens()]
+        draft_token_counts: list[Optional[int]] = [max_speculative_num_draft_tokens()]
         if spec.speculative_adaptive:
             draft_token_counts.extend(
                 steps + 1
@@ -1070,9 +1069,12 @@ class ModelRunner:
                     spec.speculative_adaptive_config
                 )
             )
+        return draft_token_counts
 
+    def max_decode_logits_rows(self) -> int:
+        """Rows the shared logits buffer needs."""
         max_rows = 0
-        for draft_tokens in draft_token_counts:
+        for draft_tokens in self._decode_draft_token_counts():
             num_tokens_per_req = self.decode_num_tokens_per_req(
                 num_draft_tokens=draft_tokens
             )
@@ -1083,6 +1085,22 @@ class ModelRunner:
             )
             max_rows = max(max_rows, max(capture_bs) * num_tokens_per_req)
         return max_rows
+
+    def _max_decode_capture_tokens(self) -> int:
+        max_tokens_per_req = max(
+            self.decode_num_tokens_per_req(num_draft_tokens=draft_tokens)
+            for draft_tokens in self._decode_draft_token_counts()
+        )
+        max_tokens = self.max_running_requests * max_tokens_per_req
+        graph_cfg = get_exec().graph.cuda_graph_config
+        if (
+            not get_exec().graph.disable_cuda_graph
+            and graph_cfg is not None
+            and graph_cfg.decode.backend != Backend.DISABLED
+            and graph_cfg.decode.bs
+        ):
+            max_tokens = max(max_tokens, self.max_decode_logits_rows())
+        return max_tokens
 
     @property
     def preloaded_weights_bytes(self) -> int:
@@ -1457,6 +1475,7 @@ class ModelRunner:
                 stage_start_layer=self.layer_info.start_layer,
                 stage_end_layer=self.layer_info.end_layer,
                 device=self.device,
+                max_decode_tokens=self._max_decode_capture_tokens(),
             )
         )
 

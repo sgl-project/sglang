@@ -2522,6 +2522,94 @@ class TestErgoServingBundle(CustomTestCase):
                 vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
+    def test_megamoe_backend_validation(self):
+        from types import SimpleNamespace
+
+        from sglang.srt.arg_groups.model_override_base import dspark_dp_a2a_backends
+        from sglang.srt.arg_groups.model_overrides.ergo import _ergo_overrides
+        from sglang.srt.server_args import ServerArgs
+
+        self.assertNotIn("megamoe", dspark_dp_a2a_backends("ErgoForCausalLM"))
+
+        def run(is_sm100: bool, hf_config=None, **kwargs):
+            with override_platform(
+                is_cuda=True, is_sm90=not is_sm100, is_sm100=is_sm100
+            ):
+                sa = ServerArgs(model_path="dummy", skip_tokenizer_init=True, **kwargs)
+                sa.resolve_once()
+                return _ergo_overrides(sa, hf_config)
+
+        base = dict(ep_size=8, moe_a2a_backend="megamoe")
+        bf16_hf = SimpleNamespace(torch_dtype="bfloat16")
+        for pat, sm100, hf, kw in (
+            ("Blackwell GPU", False, bf16_hf, dict(quantization="mxfp4")),
+            ("mxfp4 or mxfp8", True, bf16_hf, {}),
+            (
+                "enable-w4a4-mxfp4-megamoe",
+                True,
+                bf16_hf,
+                dict(quantization="mxfp4", enable_w4a4_mxfp4_megamoe=True),
+            ),
+            (
+                "attention DP",
+                True,
+                bf16_hf,
+                dict(quantization="mxfp4", tp_size=8, attn_dp_size=2),
+            ),
+            (
+                "moe-runner-backend deep_gemm",
+                True,
+                bf16_hf,
+                dict(quantization="mxfp8", moe_runner_backend="flashinfer_trtllm"),
+            ),
+            (
+                "bfloat16 dtype",
+                True,
+                bf16_hf,
+                dict(quantization="mxfp4", dtype="float16"),
+            ),
+            (
+                "bfloat16 dtype",
+                True,
+                bf16_hf,
+                dict(quantization="mxfp4", dtype="half"),
+            ),
+            ("bfloat16 dtype", True, None, dict(quantization="mxfp4")),
+            ("bfloat16 dtype", True, SimpleNamespace(), dict(quantization="mxfp4")),
+            (
+                "bfloat16 dtype",
+                True,
+                SimpleNamespace(torch_dtype="float32"),
+                dict(quantization="mxfp4"),
+            ),
+            (
+                "bfloat16 dtype",
+                True,
+                SimpleNamespace(torch_dtype="float16"),
+                dict(quantization="mxfp4"),
+            ),
+            (
+                "bfloat16 dtype",
+                True,
+                SimpleNamespace(dtype="float16"),
+                dict(quantization="mxfp4"),
+            ),
+        ):
+            with self.subTest(pattern=pat, hf=hf, kw=kw):
+                with self.assertRaisesRegex(ValueError, pat):
+                    run(sm100, hf, **base, **kw)
+        for quant, hf, extra_kw in (
+            ("mxfp4", SimpleNamespace(torch_dtype="bfloat16"), {}),
+            ("mxfp8", SimpleNamespace(dtype="bfloat16"), {}),
+            ("mxfp4", None, dict(dtype="bfloat16")),
+            ("mxfp4", SimpleNamespace(), dict(dtype="bfloat16")),
+            ("mxfp8", SimpleNamespace(torch_dtype="float16"), dict(dtype="bfloat16")),
+        ):
+            with self.subTest(quantization=quant, hf=hf, extra_kw=extra_kw):
+                overrides = run(True, hf, **base, quantization=quant, **extra_kw)
+                self.assertEqual(overrides["moe_runner_backend"], "deep_gemm")
+                self.assertNotIn("moe_a2a_backend", overrides)
+
 
 if __name__ == "__main__":
     unittest.main()
