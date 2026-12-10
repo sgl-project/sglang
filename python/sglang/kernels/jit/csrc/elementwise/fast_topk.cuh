@@ -204,6 +204,13 @@ SGL_DEVICE void radix_select_threshold(
     __syncthreads();
     return;
   }
+  // The later rounds only keep subsets of this bin, so this is the one count that can
+  // overflow the candidate buffer. Dropped candidates would lose true top-k entries.
+  if (s_histogram[coarse_bin] - s_histogram[coarse_bin + 1] > int(SMEM_INPUT_SIZE)) {
+    exact_select_threshold<kTopK>(
+        input, row_start, length, s_histogram_buf[0], s_histogram_buf[1], s_threshold_bin_id, thr);
+    return;
+  }
   __syncthreads();
   if (tx < RADIX + 1) {
     s_histogram[tx] = 0;
@@ -234,15 +241,7 @@ SGL_DEVICE void radix_select_threshold(
   for (int round = 0; round < 4; ++round) {
     const auto r_idx = round % 2;
     const auto offset = 24 - round * 8;
-
-    // A threshold bin that overflowed the candidate buffer has dropped candidates, which
-    // would lose true top-k entries and depend on atomic order; redo the row exactly.
     const auto num_input = s_num_input[r_idx];
-    if (num_input > int(SMEM_INPUT_SIZE)) {
-      exact_select_threshold<kTopK>(
-          input, row_start, length, s_histogram_buf[0], s_histogram_buf[1], s_threshold_bin_id, thr);
-      return;
-    }
 
     run_cumsum();
     if (tx < RADIX && s_histogram[tx] > topk && s_histogram[tx + 1] <= topk) {
