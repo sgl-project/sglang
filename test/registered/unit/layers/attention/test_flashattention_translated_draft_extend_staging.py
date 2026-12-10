@@ -339,9 +339,7 @@ class TestStaticDraftExtendGraphCapture(CustomTestCase):
     def _backend(self, ps, use_swa):
         device = "cuda"
         width = self.PAGES * ps
-        req_to_token = torch.zeros(
-            (self.ROWS, width), dtype=torch.int32, device=device
-        )
+        req_to_token = torch.zeros((self.ROWS, width), dtype=torch.int32, device=device)
         for row in range(1, self.ROWS):
             req_to_token[row] = torch.arange(
                 row * width, (row + 1) * width, dtype=torch.int32, device=device
@@ -350,8 +348,8 @@ class TestStaticDraftExtendGraphCapture(CustomTestCase):
         if use_swa:
             slots = self.ROWS * width
             swa_map = (
-                (torch.arange(slots, dtype=torch.int64, device=device) * 3 + 1) % slots
-            )
+                torch.arange(slots, dtype=torch.int64, device=device) * 3 + 1
+            ) % slots
         spec = SimpleNamespace(num_tokens_per_req=self.WIDTH)
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
         backend.topk = 1
@@ -462,9 +460,7 @@ class TestStaticDraftExtendGraphCapture(CustomTestCase):
 
                     graph.replay()
                     torch.cuda.synchronize()
-                    expected = {
-                        name: torch.zeros_like(t) for name, t in tables.items()
-                    }
+                    expected = {name: torch.zeros_like(t) for name, t in tables.items()}
                     draft_extend_set_metadata(
                         cache_seqlens_int32=expected["cache_seqlens"],
                         cu_seqlens_k=expected["cu_seqlens_k"],
@@ -510,7 +506,11 @@ class TestStaticDraftExtendGraphCapture(CustomTestCase):
             flash_attn_with_kvcache=None,
             get_scheduler_metadata=None,
         )
-        extra = {} if "flash_attn_interface" in sys.modules else {"flash_attn_interface": stub}
+        extra = (
+            {}
+            if "flash_attn_interface" in sys.modules
+            else {"flash_attn_interface": stub}
+        )
         with mock.patch.dict(sys.modules, extra):
             from sglang.srt.hardware_backend.musa.attention.flashattention_backend import (
                 MusaFlashAttentionBackend,
