@@ -514,6 +514,9 @@ class TestPrologueHandOver(CustomTestCase):
     then never also runs the fused prologue's index prep."""
 
     def _forward(self, front, same_stream, front_out="front"):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        self.batch = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
         prologue = prologue_hip.RocmNoPEPrologue()
         prologue.fused_index_prep = True
         prologue.index_layer = "index-layer"
@@ -540,7 +543,7 @@ class TestPrologueHandOver(CustomTestCase):
                 prologue_hip, "indexer_q_quant_head_gate", return_value="stock"
             ),
         ):
-            out = prologue.forward(self.indexer, None, None, "batch", 3, None)
+            out = prologue.forward(self.indexer, None, None, self.batch, 3, None)
         self.assertIsNone(prologue.front_kv)  # consumed by this forward
         return out, front_prep.call_count, prep.call_count
 
@@ -559,7 +562,7 @@ class TestPrologueHandOver(CustomTestCase):
         front = front_hip.FrontKv(object(), object(), None, None)
         self.assertEqual(self._forward(front, True, front_out=None), ("stock", 1, 0))
         self.indexer._store_index_k_cache.assert_called_once_with(
-            "batch", 3, "normed k", act_quant=None
+            self.batch, 3, "normed k", act_quant=None
         )
 
 
