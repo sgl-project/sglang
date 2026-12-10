@@ -20,6 +20,9 @@ class FanOutCommunicator(Generic[T]):
       receive the same result when it completes.
 
     Only one request is in-flight at any time in either mode.
+
+    ``correlation_attr`` optionally rejects late responses from an abandoned
+    queueing call after its caller has timed out or been cancelled.
     """
 
     _STRAGGLER_WINDOW_S = 0.05
@@ -30,10 +33,12 @@ class FanOutCommunicator(Generic[T]):
         send: Callable[[T], None],
         fan_out: int,
         mode: str = "queueing",
+        correlation_attr: Optional[str] = None,
     ):
         self._send = send
         self._fan_out = fan_out
         self._mode = mode
+        self._correlation_attr = correlation_attr
         self._result_event: Optional[asyncio.Event] = None
         self._result_values: Optional[List[T]] = None
         # DP rank of each reply, None when the sender did not stamp one.
@@ -41,9 +46,11 @@ class FanOutCommunicator(Generic[T]):
         self._result_fan_out: Optional[int] = None
         # Replies from DP ranks at or above this are from retired ranks.
         self._live_senders: Optional[int] = None
+        self._result_correlation: Optional[object] = None
         self._queueing_lock = asyncio.Lock()
 
         assert mode in ["queueing", "watching"]
+        assert correlation_attr is None or mode == "queueing"
 
     async def queueing_call(self, obj: T):
         # asyncio.Lock is FIFO-fair: a new caller cannot acquire while earlier
@@ -51,16 +58,21 @@ class FanOutCommunicator(Generic[T]):
         # arrival order. It also releases on exception/cancellation, so a
         # failed caller never blocks the callers queued behind it.
         async with self._queueing_lock:
-            if obj is not None:
-                self._send(obj)
-
-            self._result_event = asyncio.Event()
+            event = asyncio.Event()
+            self._result_event = event
             self._result_values = []
             self._result_senders = []
             self._result_fan_out = self._fan_out
             requested = self._fan_out
+            self._result_correlation = (
+                getattr(obj, self._correlation_attr)
+                if obj is not None and self._correlation_attr is not None
+                else None
+            )
             try:
-                await self._result_event.wait()
+                if obj is not None:
+                    self._send(obj)
+                await event.wait()
                 # Snapshot: a straggler absorbed below must not reach the caller.
                 result_values = list(self._result_values)
                 # Absorb replies a set_fan_out shrink left owed, so the next call never
@@ -71,8 +83,10 @@ class FanOutCommunicator(Generic[T]):
                     await asyncio.sleep(self._STRAGGLER_POLL_S)
                 return result_values
             finally:
-                self._result_event = self._result_values = None
-                self._result_senders = self._result_fan_out = None
+                if self._result_event is event:
+                    self._result_event = self._result_values = None
+                    self._result_senders = self._result_fan_out = None
+                    self._result_correlation = None
 
     async def watching_call(self, obj):
         if self._result_event is None:
@@ -138,6 +152,17 @@ class FanOutCommunicator(Generic[T]):
             and sender >= self._live_senders
         ):
             logger.debug("Dropping a reply from retired DP rank %d", sender)
+            return
+        if (
+            self._correlation_attr is not None
+            and getattr(recv_obj, self._correlation_attr, None)
+            != self._result_correlation
+        ):
+            logger.debug(
+                "Dropping communicator response with stale %s: %s",
+                self._correlation_attr,
+                getattr(recv_obj, self._correlation_attr, None),
+            )
             return
         self._result_values.append(recv_obj)
         self._result_senders.append(sender)

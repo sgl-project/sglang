@@ -40,9 +40,57 @@ async def scale_elastic_ep(raw_request: Request):
         )
 
     operation_id = body.get("operation_id")
-    if operation_id is not None and not isinstance(operation_id, str):
+    if operation_id is not None and (
+        not isinstance(operation_id, str)
+        or not operation_id.strip()
+        or len(operation_id) > 128
+    ):
         return ORJSONResponse(
-            {"error": "operation_id must be a string"},
+            {
+                "error": "operation_id must be a non-empty string of at most 128 characters"
+            },
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+    expected_instance_id = body.get("expected_instance_id")
+    if expected_instance_id is not None and (
+        not isinstance(expected_instance_id, str) or not expected_instance_id.strip()
+    ):
+        return ORJSONResponse(
+            {"error": "expected_instance_id must be a non-empty string"},
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+
+    expected_joining_allocation_ids = body.get("expected_joining_allocation_ids")
+    expected_topology_token = body.get("expected_topology_token")
+    if expected_topology_token is not None and (
+        not isinstance(expected_topology_token, str)
+        or not expected_topology_token.strip()
+        or len(expected_topology_token) > 256
+    ):
+        return ORJSONResponse(
+            {"error": "expected_topology_token must contain 1–256 characters"},
+            status_code=HTTPStatus.BAD_REQUEST,
+        )
+    if expected_joining_allocation_ids is not None and (
+        not isinstance(expected_joining_allocation_ids, list)
+        or len(expected_joining_allocation_ids) != 1
+        or any(
+            not isinstance(allocation_id, str)
+            or not allocation_id.strip()
+            or len(allocation_id) > 256
+            for allocation_id in expected_joining_allocation_ids
+        )
+        or len(set(expected_joining_allocation_ids))
+        != len(expected_joining_allocation_ids)
+    ):
+        return ORJSONResponse(
+            {
+                "error": (
+                    "expected_joining_allocation_ids must contain exactly one "
+                    "non-empty string of at most 256 characters"
+                )
+            },
             status_code=HTTPStatus.BAD_REQUEST,
         )
 
@@ -56,16 +104,24 @@ async def scale_elastic_ep(raw_request: Request):
         )
 
     result = await _global_state.tokenizer_manager.scale_elastic_ep(
-        ScaleElasticEPReqInput(new_ep_size=new_ep_size, operation_id=operation_id)
+        ScaleElasticEPReqInput(
+            new_ep_size=new_ep_size,
+            operation_id=operation_id,
+            expected_instance_id=expected_instance_id,
+            expected_topology_token=expected_topology_token,
+            expected_joining_allocation_ids=expected_joining_allocation_ids,
+        )
     )
 
     if not result.success:
         return ORJSONResponse(
-            {"error": result.message},
+            {
+                "error": result.message,
+                "instance_id": result.instance_id,
+                "operation_id": result.operation_id,
+            },
             status_code=(
-                HTTPStatus.CONFLICT
-                if result.pending_ep_size is not None
-                else HTTPStatus.BAD_REQUEST
+                HTTPStatus.CONFLICT if result.conflict else HTTPStatus.BAD_REQUEST
             ),
         )
 
@@ -74,7 +130,10 @@ async def scale_elastic_ep(raw_request: Request):
             "message": result.message,
             "old_ep_size": result.old_ep_size,
             "new_ep_size": result.new_ep_size,
-            "operation_id": operation_id,
+            "instance_id": result.instance_id,
+            "operation_id": result.operation_id,
+            "pending_ep_size": result.pending_ep_size,
+            "scale_phase": result.scale_phase,
         }
     )
 
