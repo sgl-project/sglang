@@ -40,6 +40,8 @@ _PROMPTS = [
     "In 1969, humans first landed on",
     "Summarize the following notes. "
     + "The quarterly logistics report showed no material change in throughput. " * 120,
+    "Summarize the following notes. "
+    + "The quarterly logistics report showed no material change in throughput. " * 230,
 ]
 
 _LOGPROB_TOL = 0.05
@@ -121,7 +123,7 @@ class TestGlmMoeDsaDcpParityXPU(CustomTestCase):
 
     def test_logprob_parity(self):
         for prompt in _PROMPTS:
-            with self.subTest(prompt=prompt[:40]):
+            with self.subTest(prompt=prompt[:40], chars=len(prompt)):
                 base = _generate(self.non_dcp_url, prompt, 8)
                 dcp = _generate(self.dcp_url, prompt, 8)
                 self.assertTrue(dcp["ids"], "the DCP server produced no tokens")
