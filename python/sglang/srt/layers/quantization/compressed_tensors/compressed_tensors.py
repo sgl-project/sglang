@@ -83,7 +83,7 @@ from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
 )
 from sglang.srt.platforms.device_mixin import DeviceCapability
-from sglang.srt.runtime_context import get_platform
+from sglang.srt.runtime_context import get_exec, get_lora, get_platform
 from sglang.srt.utils import is_cpu, is_hip, is_npu, is_sail, is_xpu
 
 _is_cpu = is_cpu()
@@ -1076,6 +1076,12 @@ class CompressedTensorsConfig(QuantizationConfig):
                     if (
                         not get_moe_runner_backend().is_triton()
                         and XPUCompressedTensorsWNA16MoE.is_device_supported()
+                        and XPUCompressedTensorsWNA16MoE.supports_runner_config(
+                            layer.moe_runner_config
+                        )
+                        and not get_lora().enable_lora
+                        and not get_lora().lora_paths
+                        and not get_exec().moe.enable_eplb
                     ):
                         if not self._is_xpu_native_wna16_moe_supported(weight_quant):
                             raise ValueError(
@@ -1089,10 +1095,11 @@ class CompressedTensorsConfig(QuantizationConfig):
                         )
                     if not self._is_wna16_triton_moe_supported(weight_quant):
                         raise ValueError(
-                            "WNA16 MoE on XPU uses the Triton scheme with "
-                            "moe_runner_backend=triton or off Xe2, which supports "
-                            "only symmetric INT4 group quantization with "
-                            "group_size=32 or 128 and no actorder."
+                            "WNA16 MoE on XPU uses the Triton scheme here (off Xe2, "
+                            "with moe_runner_backend=triton, LoRA, EPLB or a runner "
+                            "option the native kernel lacks), which supports only "
+                            "symmetric INT4 group quantization with group_size=32 "
+                            "or 128 and no actorder."
                         )
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (XPU)")
                     return CompressedTensorsWNA16TritonMoE(

@@ -659,6 +659,18 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
 
         return is_xe2_arch()
 
+    @staticmethod
+    def supports_runner_config(moe_runner_config: MoeRunnerConfig) -> bool:
+        return (
+            moe_runner_config.is_gated
+            and moe_runner_config.activation in ("silu", "gelu")
+            and not moe_runner_config.no_combine
+            and not (
+                moe_runner_config.apply_router_weight_on_input
+                and moe_runner_config.top_k > 1
+            )
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if getattr(layer, "is_xpu_int4_converted", False):
             return
@@ -693,6 +705,9 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
 
         moe_runner_config = self.moe_runner_config
         x = dispatch_output.hidden_states
+        if x.shape[0] == 0:
+            return StandardCombineInput(hidden_states=torch.empty_like(x))
+        x = x.contiguous()
         topk_weights, topk_ids, _ = dispatch_output.topk_output
         if moe_runner_config.apply_router_weight_on_input:
             x = x * topk_weights.to(x.dtype)

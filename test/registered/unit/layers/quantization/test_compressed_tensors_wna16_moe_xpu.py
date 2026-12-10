@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -38,7 +39,7 @@ def _pack_int32_along_k(codes):
     "needs an Intel Xe2 GPU",
 )
 class TestXPUNativeWNA16MoE(CustomTestCase):
-    def _run(self, group_size, drop_slots=False):
+    def _run(self, group_size, drop_slots=False, tokens=16, strided=False):
         device = torch.device("xpu")
         torch.manual_seed(0)
         config = CompressedTensorsConfig.from_config(
@@ -61,13 +62,38 @@ class TestXPUNativeWNA16MoE(CustomTestCase):
                 "ignore": [],
             }
         )
-        with mock.patch.object(
-            compressed_tensors,
-            "get_moe_runner_backend",
-            return_value=MoeRunnerBackend.AUTO,
+        runner_config = MoeRunnerConfig(
+            num_experts=EXPERTS,
+            num_local_experts=EXPERTS,
+            hidden_size=HIDDEN,
+            intermediate_size_per_partition=INTERMEDIATE,
+            top_k=TOP_K,
+            params_dtype=torch.bfloat16,
+            activation="silu",
+            is_gated=True,
+            inplace=False,
+        )
+        selection_layer = torch.nn.Module()
+        selection_layer.moe_runner_config = runner_config
+        with (
+            mock.patch.object(
+                compressed_tensors,
+                "get_moe_runner_backend",
+                return_value=MoeRunnerBackend.AUTO,
+            ),
+            mock.patch.object(
+                compressed_tensors,
+                "get_lora",
+                return_value=SimpleNamespace(enable_lora=False, lora_paths=None),
+            ),
+            mock.patch.object(
+                compressed_tensors,
+                "get_exec",
+                return_value=SimpleNamespace(moe=SimpleNamespace(enable_eplb=False)),
+            ),
         ):
             scheme = config.get_moe_scheme(
-                torch.nn.Module(), layer_name="model.layers.0.mlp.experts"
+                selection_layer, layer_name="model.layers.0.mlp.experts"
             )
         self.assertIsInstance(scheme, XPUCompressedTensorsWNA16MoE)
 
@@ -92,23 +118,14 @@ class TestXPUNativeWNA16MoE(CustomTestCase):
             ).transpose(1, 2)
 
         scheme.process_weights_after_loading(layer)
-        scheme.create_moe_runner(
-            layer,
-            MoeRunnerConfig(
-                num_experts=EXPERTS,
-                num_local_experts=EXPERTS,
-                hidden_size=HIDDEN,
-                intermediate_size_per_partition=INTERMEDIATE,
-                top_k=TOP_K,
-                params_dtype=torch.bfloat16,
-                activation="silu",
-                is_gated=True,
-                inplace=False,
-            ),
-        )
+        scheme.create_moe_runner(layer, runner_config)
 
-        tokens = 16
-        x = torch.randn(tokens, HIDDEN, device=device, dtype=torch.bfloat16) * 0.5
+        if strided:
+            wide = torch.randn(tokens, 2 * HIDDEN, device=device, dtype=torch.bfloat16)
+            x = (wide * 0.5)[:, ::2]
+            self.assertFalse(x.is_contiguous())
+        else:
+            x = torch.randn(tokens, HIDDEN, device=device, dtype=torch.bfloat16) * 0.5
         logits = torch.randn(tokens, EXPERTS, device=device)
         weights, ids = torch.topk(torch.softmax(logits, -1), TOP_K, dim=-1)
         weights = weights / weights.sum(-1, keepdim=True)
@@ -123,6 +140,9 @@ class TestXPUNativeWNA16MoE(CustomTestCase):
                 topk_output=StandardTopKOutput(weights, ids.to(torch.int32), logits),
             ),
         ).hidden_states
+        if tokens == 0:
+            self.assertEqual(tuple(output.shape), (0, HIDDEN))
+            return
 
         expected = torch.zeros(tokens, HIDDEN, device=device)
         for t in range(tokens):
@@ -143,6 +163,14 @@ class TestXPUNativeWNA16MoE(CustomTestCase):
 
     def test_skips_dropped_expert_slots(self):
         self._run(group_size=128, drop_slots=True)
+
+    def test_zero_tokens_return_an_empty_output(self):
+        """An idle rank sends no tokens, which crashed the kernel with SIGFPE."""
+        self._run(group_size=128, tokens=0)
+
+    def test_strided_hidden_states_match_the_reference(self):
+        """A non-contiguous hidden_states view was read as contiguous and gave wrong output."""
+        self._run(group_size=128, strided=True)
 
 
 if __name__ == "__main__":
