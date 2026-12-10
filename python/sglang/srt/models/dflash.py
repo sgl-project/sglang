@@ -598,7 +598,7 @@ class DFlashAttention(nn.Module):
                     self.head_dim,
                     allow_inplace=not self.use_gemma_norm,
                 )
-                q, k = self.rotary_emb(positions, q, k)
+                q, k = self.apply_qk_rope(positions, q, k)
         if self.v_scale is not None:
             v = v * self.v_scale
         # save_kv_cache is passed only when off, so the default call stays as before.
@@ -617,6 +617,9 @@ class DFlashAttention(nn.Module):
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         return attn_output
+
+    def apply_qk_rope(self, positions, q, k):
+        return self.rotary_emb(positions, q, k)
 
     def kv_proj_only(
         self, hidden_states: torch.Tensor
@@ -1185,6 +1188,18 @@ class DFlashHCAttention(DFlashAttention):
         self, config, layer_id: int, quant_config=None, prefix: str = ""
     ) -> None:
         super().__init__(config, layer_id, quant_config=quant_config, prefix=prefix)
+        # Keep non-DMTP checkpoints and multimodal MRoPE on their original path.
+        from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+        rope = self.rotary_emb
+        self._native_bf16_text_rope = (
+            _is_cuda
+            and config.dflash_config.get("mtp_t1_residual", False)
+            and type(rope) is MRotaryEmbedding
+            and rope.head_size == 256
+            and rope.rotary_dim == 64
+            and rope.is_neox_style
+        )
         self.output_gate_proj = (
             ColumnParallelLinear(
                 self.hidden_size,
@@ -1196,6 +1211,34 @@ class DFlashHCAttention(DFlashAttention):
             if config.dflash_config.get("use_attn_output_gate", False)
             else None
         )
+
+    def _can_native_bf16_text_rope(self, positions, k):
+        return (
+            self._native_bf16_text_rope
+            and positions.ndim == 1
+            and k.is_cuda
+            and k.dtype == torch.bfloat16
+            and k.ndim == 2
+            and k.stride(1) == 1
+        )
+
+    def apply_qk_rope(self, positions, q, k):
+        if self._can_native_bf16_text_rope(positions, k) and q.stride(1) == 1:
+            from sglang.kernels.ops.attention.rotary_triton import native_bf16_rope
+
+            self.rotary_emb._match_cos_sin_cache_dtype(q)
+            return native_bf16_rope(positions, q, k, self.rotary_emb.cos_sin_cache)
+        return super().apply_qk_rope(positions, q, k)
+
+    def apply_k_rope(self, positions, k):
+        if self._can_native_bf16_text_rope(positions, k):
+            from sglang.kernels.ops.attention.rotary_triton import native_bf16_rope
+
+            self.rotary_emb._match_cos_sin_cache_dtype(k)
+            return native_bf16_rope(positions, None, k, self.rotary_emb.cos_sin_cache)[
+                1
+            ]
+        return super().apply_k_rope(positions, k)
 
     def apply_attention_output(
         self, attn_output: torch.Tensor, hidden_states: torch.Tensor
@@ -1755,7 +1798,9 @@ class DFlashDraftModel(nn.Module):
                 name for name in params_dict if not name.startswith("lm_head.")
             } - loaded_params
             if missing:
-                raise ValueError(f"DFLASH checkpoint is missing weights: {sorted(missing)}.")
+                raise ValueError(
+                    f"DFLASH checkpoint is missing weights: {sorted(missing)}."
+                )
         if self.projector_type == "domino":
             required = {
                 "prefix_gru.weight_ih_l0",
