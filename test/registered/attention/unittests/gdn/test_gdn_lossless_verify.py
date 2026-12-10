@@ -168,7 +168,10 @@ def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_R
             N + 1, dtype=torch.int32, device=DEVICE
         ),
     )
-    backend = types.SimpleNamespace(linear_attn_backend=linear)
+    # The real backend resolves the raw-index switch in __init__; off is main's cast path.
+    backend = types.SimpleNamespace(
+        linear_attn_backend=linear, conv_scatter_raw_indices=False
+    )
     backend._update_ple_state_after_mtp_verify = lambda *a: (
         hlab.HybridLinearAttnBackend._update_ple_state_after_mtp_verify(backend, *a)
     )
