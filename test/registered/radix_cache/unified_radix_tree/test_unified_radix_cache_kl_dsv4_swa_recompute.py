@@ -68,6 +68,8 @@ class TestDeepSeekV4FlashSWARecompute(CustomTestCase):
     def test_rebuilt_window_matches_a_fresh_prefill(self):
         """Hits on evicted windows are served by a rebuild and decode like a
         full prefill."""
+        # A retried attempt counts only the rebuilds it logged itself.
+        log_start = os.path.getsize(self.log_path)
         assert_prefill_cache_hit(
             self.base_url,
             {self.model: {"kl_div": 0.01}},
@@ -77,8 +79,9 @@ class TestDeepSeekV4FlashSWARecompute(CustomTestCase):
             trust_remote_code=True,
             max_prompt_tokens=24000,
         )
-        with open(self.log_path) as log:
-            rebuilds = log.read().count("#replay-token:")
+        with open(self.log_path, "rb") as log:
+            log.seek(log_start)
+            rebuilds = log.read().count(b"#replay-token:")
         self.assertGreaterEqual(rebuilds, NUM_PROMPTS // 2)
 
 
