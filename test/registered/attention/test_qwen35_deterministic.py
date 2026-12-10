@@ -32,8 +32,6 @@ class TestQwen35Fa3Deterministic(TestDeterministicBase):
             "--skip-server-warmup",
             "--mamba-radix-cache-strategy",
             "extra_buffer",
-            "--flashinfer-allreduce-fusion-backend",
-            "auto",
             "--tokenizer-worker-num",
             "6",
             "--mem-fraction-static",
