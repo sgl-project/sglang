@@ -760,6 +760,9 @@ class Envs:
     SGLANG_NEW_TOKEN_RATIO_DECAY_STEPS = EnvInt(600)
     SGLANG_RETRACT_DECODE_STEPS = EnvInt(20)
     SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION = EnvInt(4096)
+    # Scales the projected decode peak that admits an ignore_eos request; values
+    # below 1 count as 1, which admits by the projection as is.
+    SGLANG_DECODE_PROJECTION_HEADROOM = EnvFloat(1.0)
     SGLANG_MAX_NEW_TOKENS_LIMIT = EnvInt(None)
     SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR = EnvFloat(0.75)
     # Window for the token-weighted recent cache-hit rate used to estimate
@@ -2033,8 +2036,8 @@ class Envs:
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
-    # startup to off where it does not fit.
-    SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # startup to off where it does not fit, unless set explicitly.
+    SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
@@ -2380,7 +2383,8 @@ class Envs:
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)
     # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill
-    # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100.
+    # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100. DSA
+    # layers the in-repo kernel does not take (FlashIndexer's 8 heads, MXFP4 index K) use the optional HALOps wheel.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
     SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
@@ -2882,6 +2886,9 @@ class Envs:
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
+    # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
+    # SM103; other GPUs and layouts keep the Triton kernel.
+    SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
 
     # ===================================================================
     # Plugin system
