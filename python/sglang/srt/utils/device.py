@@ -1522,9 +1522,13 @@ def parse_lscpu_topology():
         raise RuntimeError(f"Unexpected error running 'lscpu': {e}")
 
     cpu_info = []
+    has_l3 = False
     for line in output.splitlines():
         # Parse only data lines (skip comments)
         if line.startswith("#"):
+            # The column header ends in L3 only when lscpu lists one; some hosts stop at L2.
+            if line.startswith("# CPU,"):
+                has_l3 = line.rstrip().endswith("L3")
             continue
         parts = line.split(",")
         numa_parts = parts[:4]  # CPU, Core, Socket, Node
@@ -1534,7 +1538,7 @@ def parse_lscpu_topology():
         # 5 elements expected: [cpu, core, socket, node, L3]
         for p in numa_parts:
             line_info.append(int(p) if p.isdigit() else 0)
-        l3_cache_index = int(cache_parts[-1]) if cache_parts[-1] else 0
+        l3_cache_index = int(cache_parts[-1]) if has_l3 and cache_parts[-1] else 0
         line_info.append(l3_cache_index)
         cpu_info.append(line_info)
 
