@@ -3,9 +3,18 @@ title: "CLI Guide"
 description: "Launch a model with its Cookbook command by running sglang serve with only the model name."
 ---
 
-`sglang serve MODEL_PATH` with no other arguments runs the CLI Guide. It detects your GPUs, picks the command the model's [Cookbook](/cookbook/intro) page recommends for them, prints it, and starts the server with exactly that command.
+Not sure which flags a model needs on your GPUs? Run `sglang serve MODEL_PATH` with no other arguments. This runs the CLI Guide: it detects your GPUs, picks the command the model's [Cookbook](/cookbook/intro) page recommends for them, prints it, lets you change any flag, and starts the server.
 
-Use it when you want the recommended deployment without copying flags from the Cookbook by hand.
+<video
+  controls
+  className="w-full aspect-video rounded-xl"
+  poster="/videos/cli_guide_poster.jpg"
+  src="/videos/cli_guide.mp4"
+>
+  Your browser does not support the video tag.
+</video>
+
+The video shows the Guide with one example model on a single NVIDIA RTX 5090: the printed command next to the same command on the Cookbook page, one flag changed at the prompt, and the first request.
 
 ## Start a server
 
@@ -42,7 +51,9 @@ The Guide runs these steps:
 4. **Let you change it.** See [Change flags](#change-flags).
 5. **Launch.** Press Enter and the server starts with the printed command.
 
-Press `Ctrl+C` at any prompt to cancel. Nothing is launched.
+Press `Ctrl+C` at the prompt to cancel. Nothing is launched, and the command exits with status 130.
+
+When the server logs `The server is fired up and ready to roll!`, it accepts requests. See [Sending a request](/docs/basic_usage/send_request).
 
 ## Preview the command
 
@@ -60,16 +71,44 @@ sglang serve MODEL_PATH --dry-run > launch.sh
 
 ## Change flags
 
-At the last prompt you can change the command before it launches. The Guide prints the updated command after each change and asks again.
+At the prompt you can change the command before it launches. The Guide prints the updated command after each change and asks again.
 
 | You type | Effect |
 | --- | --- |
-| `--port 8000` | Sets `--port`, or adds it when the command does not have it. |
+| `--port 8000` | Sets `--port`, or adds it when the command does not have it. `--port=8000` does the same. |
 | `!--port` | Removes `--port` from the command. |
+| `--port 8000 --host 127.0.0.1 !--trust-remote-code` | Applies several changes at once. |
 | `e` | Opens the whole command in your editor (`$VISUAL`, then `$EDITOR`, then `vi`). Save and quit to continue. |
 | Enter | Launches the command as shown. |
 
-Some Cookbook commands set environment variables. If you have already exported one of them, the Guide keeps your value and says so.
+For example, type `--port 8000` at the prompt of the command above. The Guide prints the command with the new port and asks again:
+
+```text
+sglang serve \
+  --trust-remote-code \
+  --model-path deepseek-ai/DeepSeek-V4-Flash \
+  --tp 8 \
+  --moe-runner-backend marlin \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 1 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 2 \
+  --host 0.0.0.0 \
+  --port 8000
+Change a flag ("--port 8000"), remove one ("!--port"), edit the whole command in your editor ("e"), or press Enter to launch:
+```
+
+If the Guide cannot apply what you typed, it says why, keeps the command as it was, and asks again:
+
+| Message | Cause |
+| --- | --- |
+| `Expected a flag such as "--port 8000", got 'port'.` | The input does not start with `--`. |
+| `--foo is not in the command.` | `!--foo` names a flag the command does not have. |
+| `!--port takes no value.` | A value follows a flag you are removing. |
+
+The prompt does not check flag names or values. The server checks them when it starts.
+
+In the editor, lines that start with `#` are ignored. Some Cookbook commands set environment variables as `KEY=VALUE` before `sglang serve`; you can change those in the editor too. If you have already exported one of them, the Guide keeps your value and says so.
 
 ## Use it from a script or an agent
 
@@ -84,7 +123,7 @@ The Guide still starts a server. It reports what is missing on standard error an
 | Message | Meaning |
 | --- | --- |
 | `The Cookbook has no command for MODEL yet` | Your SGLang version has no Cookbook command for this model. |
-| `The Cookbook has no command for MODEL on 2x NVIDIA H100 80GB HBM3 (it has 4x h200, 8x h100, ...)` | The model has commands, but none for your GPU model and count. The list shows the combinations that have one. |
+| `The Cookbook has no command for MODEL on 2x NVIDIA H100 80GB HBM3 (it has 4x h200, 8x h100, ...)` | The model has commands, but none for your GPU model and count. The list shows the combinations that have one, and the message names the variable that selects fewer GPUs. |
 | `Warning: the Cookbook has not verified this command yet` | A command matched, but the Cookbook marks it as unverified or in progress. The Guide still uses it. |
 
 <Note>
@@ -94,7 +133,7 @@ The Cookbook commands ship inside the SGLang package, so an installation only kn
 ## What the Guide covers
 
 - **Models:** language and vision-language models that have a Cookbook page, named by Hugging Face model ID. A local directory launches with the default flags. Diffusion models are not covered yet.
-- **GPUs:** NVIDIA GB300, B300, GB200, B200, H200, H100, H800, H20-3E, L20, RTX PRO 6000, RTX 5090, and DGX Spark; AMD MI355X, MI350X, MI325X, and MI300X.
+- **GPUs:** NVIDIA GB300, B300, GB200, B200, H200, H100, H800, H20-3E, A100 80GB, L20, RTX PRO 6000, RTX 5090, and DGX Spark; AMD MI355X, MI350X, MI325X, and MI300X.
 - **Deployments:** one node. Multi-node and prefill-decode disaggregation commands stay on the Cookbook page.
 
 ## Launch with your own flags
