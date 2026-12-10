@@ -7,6 +7,9 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang.kernels.ops.speculative.dspark.draft_params import (
+    resolve_draft_params_by_slot_triton,
+)
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     MarkovGreedyStep,
 )
@@ -15,7 +18,6 @@ from sglang.kernels.ops.speculative.dspark.markov_sample import (
     MarkovFold,
     MarkovSampleStep,
     markov_fold_step,
-    resolve_draft_params_by_slot_triton,
     use_fold,
 )
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution

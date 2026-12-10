@@ -4,13 +4,14 @@ register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-s
 register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 import unittest
+from unittest import mock
 
 import torch
 
-from sglang.kernels.ops.speculative.dspark.markov_sample import (
-    MarkovSampleStep,
+from sglang.kernels.ops.speculative.dspark.draft_params import (
     resolve_draft_params_by_slot_triton,
 )
+from sglang.kernels.ops.speculative.dspark.markov_sample import MarkovSampleStep
 from sglang.test.test_utils import CustomTestCase
 
 DEVICE = torch.device("cuda")
@@ -373,6 +374,7 @@ class TestMarkovSampleStep(CustomTestCase):
         self.assertTrue(torch.equal(got_st, torch.zeros((2,), device=DEVICE)))
 
     def test_resolve_draft_params_by_slot_cuda_dispatch(self):
+        from sglang.srt.sampling import sampling_params_pool as sp_pool
         from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
         from sglang.srt.speculative.dspark_components.dspark_draft import (
             DraftParams,
@@ -380,7 +382,8 @@ class TestMarkovSampleStep(CustomTestCase):
             resolve_greedy_rows_by_slot,
         )
 
-        table = SamplingParamsTable(num_rows=8, device=DEVICE)
+        with mock.patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            table = SamplingParamsTable(num_rows=8, device=DEVICE)
         temps_in = torch.tensor(
             [0.0, 1e-7, 0.5, 1.0, 2.0, 0.25, 0.75, 1.5],
             dtype=torch.float32,
