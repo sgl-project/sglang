@@ -3,7 +3,7 @@
 Ported from the TLX kernel in facebookexperimental/triton#5000. K/V are BF16 or FP8
 token-major caches [pages, PAGE, kv_heads, 64] with PAGE 16 or 64; every 64-key tile
 gathers 64 // PAGE pages. FP8 values dequantize exactly to BF16 after the LDS load; the
-K scale folds into Q once per tile and the V scale into the output.
+K scale multiplies the FP32 logits and the V scale folds into the output.
 
 Normalize the same BF16 probabilities used by PV; both sums accumulate in FP32.
 Abnormal ranges replay stable online softmax in smaller query chunks. The interior
@@ -68,13 +68,13 @@ def _dot(a, b, c):
 
 
 @triton.jit
-def _scale_online(scores, SCORE_SCALE: tl.constexpr):
+def _scale_online(scores, score_scale):
     # The max and exponent must use the same rounded FP32 scores. Prevent
     # fusion into score*scale-center after the maximum has been rounded.
     return tl.inline_asm_elementwise(
         "v_mul_f32 $0, $2, $1;",
         constraints="=v,v,v",
-        args=[scores, tl.full((), SCORE_SCALE, tl.float32)],
+        args=[scores, score_scale],
         dtype=tl.float32,
         is_pure=True,
         pack=1,
@@ -109,14 +109,14 @@ def _consume(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     FIXED: tl.constexpr,
-    SCORE_SCALE: tl.constexpr,
+    score_scale,
     MASK: tl.constexpr = True,
 ):
     scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32))
     if FIXED:
-        scores *= SCORE_SCALE
+        scores *= score_scale
     else:
-        scores = _scale_online(scores, SCORE_SCALE)
+        scores = _scale_online(scores, score_scale)
     if MASK:
         keys = key_start + tl.arange(0, 64)
         valid = (keys[None, :] <= rows[:, None] + SK - SQ) & (keys[None, :] < SK)
@@ -158,9 +158,9 @@ def _scores(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     SPLIT: tl.constexpr,
-    SCORE_SCALE: tl.constexpr,
+    score_scale,
 ):
-    scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32)) * SCORE_SCALE
+    scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32)) * score_scale
     partial = True
     if SPLIT:
         full = page * 64 + 63 <= first_q
@@ -197,12 +197,12 @@ def _prob(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     SPLIT: tl.constexpr,
-    SCORE_SCALE: tl.constexpr,
+    score_scale,
 ):
     # This helper consumes only the final two pages. They are entirely
     # above a 2048-token window's lower edge; only causality can mask them.
     scores = _scores(
-        q, k, rows, page, first_q, last_q, SQ, SK, 0, BM, SPLIT, SCORE_SCALE=SCORE_SCALE
+        q, k, rows, page, first_q, last_q, SQ, SK, 0, BM, SPLIT, score_scale=score_scale
     )
     return _finish(scores, denom, maximum, BM, q.dtype)
 
@@ -284,17 +284,13 @@ def _put(
 
 
 @triton.jit
-def _load_q(
-    qb, BM: tl.constexpr, GROUP: tl.constexpr, k_scale, HAS_SCALE: tl.constexpr
-):
+def _load_q(qb, BM: tl.constexpr, GROUP: tl.constexpr):
     rows: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for(
         [(GROUP * 64, 8)], [BM, 64], [1, 0]
     )
     q = tlx.local_load(
         tlx.local_reinterpret(tlx.local_view(qb, 0), tl.bfloat16, [BM, 64], layout=rows)
     )
-    if HAS_SCALE:
-        q = (q.to(tl.float32) * k_scale).to(tl.bfloat16)
     return q
 
 
@@ -411,7 +407,7 @@ def _pass(
     Vh = V + kv_head * 64
     Table = Tables + batch * TABLE_STRIDE
     valid_pages = tl.cdiv(SK, PAGE)
-    k_scale = tl.load(KScale) if HAS_SCALE else 1.0
+    score_scale = SCORE_SCALE * tl.load(KScale) if HAS_SCALE else SCORE_SCALE
 
     first_q = block * (BM // GROUP) + SK - SQ
     last_q = tl.minimum(first_q + BM // GROUP, SK)
@@ -437,7 +433,7 @@ def _pass(
         _put(Kh, kp, 0, Table, reference_first, NPAGES, valid_pages, KH, PAGE)
         _put(Kh, kp, 1, Table, reference_page, NPAGES, valid_pages, KH, PAGE)
         tlx.tdm_async_wait(2 * SUB)
-        q = _load_q(qb, BM, GROUP, k_scale, HAS_SCALE)
+        q = _load_q(qb, BM, GROUP)
         k_first = _get_k(kb, k16, 0, 1, SUB, FP8)
         first_scores = _scores(
             q,
@@ -451,7 +447,7 @@ def _pass(
             WINDOW,
             BM,
             True,
-            SCORE_SCALE=SCORE_SCALE,
+            score_scale=score_scale,
         )
         first_max = tl.max(first_scores, 1)
         k_last = _get_k(kb, k16, 1, 0, SUB, FP8)
@@ -467,7 +463,7 @@ def _pass(
             WINDOW,
             BM,
             True,
-            SCORE_SCALE=SCORE_SCALE,
+            score_scale=score_scale,
         )
         maximum = tl.maximum(first_max, tl.max(last_scores, 1))
         maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
@@ -487,12 +483,12 @@ def _pass(
         _put(Kh, kp, 1, Table, first_page + 1, NPAGES, valid_pages, KH, PAGE)
         _put(Vh, vp, 0, Table, first_page, NPAGES, valid_pages, KH, PAGE)
         tlx.tdm_async_wait(3 * SUB)
-        q = _load_q(qb, BM, GROUP, k_scale, HAS_SCALE)
+        q = _load_q(qb, BM, GROUP)
         tlx.workgroup_barrier()
         k = _get_k(kb, k16, 0, 2, SUB, FP8)
         tlx.workgroup_barrier()
         if BM // GROUP <= 64:
-            first_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32)) * SCORE_SCALE
+            first_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32)) * score_scale
             if WINDOW:
                 keys = first_page * 64 + tl.arange(0, 64)
                 first_scores = tl.where(
@@ -513,7 +509,7 @@ def _pass(
                 WINDOW,
                 BM,
                 SPLIT_MASK,
-                SCORE_SCALE=SCORE_SCALE,
+                score_scale=score_scale,
             )
         if SAMPLED:
             first_max = tl.max(first_scores, 1)
@@ -528,7 +524,7 @@ def _pass(
                 reference_k = _get_k(kb, k16, 0, 0, SUB, FP8)
             if BM // GROUP <= 64:
                 reference_scores = (
-                    _dot(q, reference_k, tl.zeros((BM, 64), tl.float32)) * SCORE_SCALE
+                    _dot(q, reference_k, tl.zeros((BM, 64), tl.float32)) * score_scale
                 )
             else:
                 reference_scores = _scores(
@@ -543,7 +539,7 @@ def _pass(
                     WINDOW,
                     BM,
                     True,
-                    SCORE_SCALE=SCORE_SCALE,
+                    score_scale=score_scale,
                 )
             if WINDOW:
                 keys = reference_page * 64 + tl.arange(0, 64)
@@ -572,7 +568,7 @@ def _pass(
             if not SAMPLED:
                 if BM // GROUP <= 64:
                     next_scores = (
-                        _dot(q, k, tl.zeros((BM, 64), tl.float32)) * SCORE_SCALE
+                        _dot(q, k, tl.zeros((BM, 64), tl.float32)) * score_scale
                     )
                     keys = (first_page + 1) * 64 + tl.arange(0, 64)
                     next_scores = tl.where(
@@ -593,7 +589,7 @@ def _pass(
                         WINDOW,
                         BM,
                         True,
-                        SCORE_SCALE=SCORE_SCALE,
+                        score_scale=score_scale,
                     )
             v = _get_v(vb, v16, 0, 2, SUB, FP8)
             _put(Kh, kp, 1, Table, first_page + 3, NPAGES, valid_pages, KH, PAGE)
@@ -614,7 +610,7 @@ def _pass(
             if BM // GROUP <= 64:
                 next_scores = (
                     _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32))
-                    * SCORE_SCALE
+                    * score_scale
                 )
             else:
                 next_scores = _scores(
@@ -629,7 +625,7 @@ def _pass(
                     WINDOW,
                     BM,
                     SPLIT_MASK,
-                    SCORE_SCALE=SCORE_SCALE,
+                    score_scale=score_scale,
                 )
             v = _get_v(vb, v16, slot, 2, SUB, FP8)
             _put(Kh, kp, 1 - slot, Table, page + 3, NPAGES, valid_pages, KH, PAGE)
@@ -657,7 +653,7 @@ def _pass(
             WINDOW,
             BM,
             SPLIT_MASK,
-            SCORE_SCALE=SCORE_SCALE,
+            score_scale=score_scale,
         )
         k = _get_k(kb, k16, slot, 1, SUB, FP8)
         _put(Vh, vp, slot, Table, v_tile, NPAGES, valid_pages, KH, PAGE)
@@ -678,7 +674,7 @@ def _pass(
             WINDOW,
             BM,
             SPLIT_MASK,
-            SCORE_SCALE=SCORE_SCALE,
+            score_scale=score_scale,
         )
         v = _get_v(vb, v16, slot, 0, SUB, FP8)
         if SK % 64:
@@ -689,7 +685,7 @@ def _pass(
         _put(Kh, kp, 0, Table, first_page, NPAGES, valid_pages, KH, PAGE)
         _put(Vh, vp, 0, Table, first_page, NPAGES, valid_pages, KH, PAGE)
         tlx.tdm_async_wait(2 * SUB)
-        q = _load_q(qb, BM, GROUP, k_scale, HAS_SCALE)
+        q = _load_q(qb, BM, GROUP)
         tlx.workgroup_barrier()
         for page in range(first_page, end_page):
             slot = (page - first_page) % 2
@@ -721,7 +717,7 @@ def _pass(
                         WINDOW,
                         BM,
                         FIXED,
-                        SCORE_SCALE=SCORE_SCALE,
+                        score_scale=score_scale,
                         MASK=False,
                     )
                 else:
@@ -739,7 +735,7 @@ def _pass(
                         WINDOW,
                         BM,
                         FIXED,
-                        SCORE_SCALE=SCORE_SCALE,
+                        score_scale=score_scale,
                     )
             else:
                 acc, maximum, denom = _consume(
@@ -756,7 +752,7 @@ def _pass(
                     WINDOW,
                     BM,
                     FIXED,
-                    SCORE_SCALE=SCORE_SCALE,
+                    score_scale=score_scale,
                 )
         tlx.tdm_async_wait(0)
     if FIXED:
