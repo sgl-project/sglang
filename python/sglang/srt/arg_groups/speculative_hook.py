@@ -1548,21 +1548,11 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
     # top_p. Default rejection sampling on -- it routes verify through the Triton
     # chain sampler -- for configs that support it. See
     # _should_auto_enable_hip_rejection_sampling for the cases we must not flip.
-    from sglang.srt.speculative.token_frequency import effective_token_map
-
     if _should_auto_enable_hip_rejection_sampling(
         is_hip=get_platform().is_hip,
         use_rejection_sampling=cfg.speculative_use_rejection_sampling,
         algorithm=cfg.speculative_algorithm,
-        # A record covering the whole vocabulary loads as no token map. Resolved
-        # (possibly downloaded) only on ROCm, the one platform this decides for.
-        token_map=(
-            effective_token_map(
-                cfg.speculative_token_map, cfg.speculative_token_map_size
-            )
-            if get_platform().is_hip
-            else cfg.speculative_token_map
-        ),
+        token_map=cfg.speculative_token_map,
         eagle_topk=cfg.speculative_eagle_topk,
         accept_threshold_single=cfg.speculative_accept_threshold_single,
         accept_threshold_acc=cfg.speculative_accept_threshold_acc,

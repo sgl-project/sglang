@@ -373,24 +373,21 @@ print(response.choices[0].message.content)
 
 ---
 
-#### Building the token map from served traffic
+#### Generating the token map from served traffic
 
-A published table was counted over someone else's corpus. To fit the table to what your model actually generates on your traffic, use two runs:
+A published table was counted over someone else's corpus. To make one from what your model actually generates on your traffic, run a profiling server with recording on, serve representative traffic (or a benchmark), and stop it:
 
 ```bash Command
-# 1. Profiling run: serve representative traffic (or a benchmark) with recording on.
 python3 -m sglang.launch_server ... --speculative-token-map-record \
-    --speculative-token-map-record-path /data/token_map_record.pt
-
-# 2. Serving run: load the record; the table keeps every special token, then the most frequent ids.
-python3 -m sglang.launch_server ... --speculative-token-map /data/token_map_record.pt --speculative-token-map-size 32768
+    --speculative-token-map-record-path /data/token_map.pt --speculative-token-map-size 32768
+# ... serve representative traffic, then stop it (Ctrl-C, or SIGTERM) ...
 ```
 
-During the profiling run the server turns on its existing request dumps once it is up (so its warm-up request is left out), into `<record path>.dumps/`. Stop it normally (Ctrl-C, or `kill`/SIGTERM, which first drains running requests); on shutdown it counts the generated ids in the dumps into the record. It skips health checks, aborted requests, and beam groups that returned nothing (beam search otherwise counts every returned sequence). If the server is killed without a graceful shutdown, the dumps stay and the offline tool below builds the same record from them. Nothing is added to the request path: the serving run, and any run without the flag, is unchanged per request. Outputs streamed with `--incremental-streaming-output` are incomplete in the dumps, so they are skipped and not counted. Recording needs a single tokenizer worker and the tokenizer (not `--skip-tokenizer-init`), and is not available with `SGLANG_RUST_SERVER=1`.
+On shutdown it writes `/data/token_map.pt`, a list in the same format `--speculative-token-map` already takes (every special token, then the most frequent generated ids), and the raw counts beside it in `/data/token_map.counts.pt`. Any later server, independently, can then use the list with `--speculative-token-map /data/token_map.pt`; choosing a list that fits that server (the same tokenizer, at least `--speculative-eagle-topk` ids) is up to you.
 
-The table holds `--speculative-token-map-size` ids (default 65536). If that covers the whole vocabulary, the server uses no table. The table must hold at least `--speculative-eagle-topk` ids, and a record from a different tokenizer is rejected at load.
+The profiling server turns on its existing request dumps once it is up, so its warm-up request is left out, into a folder of its own under `<path>.dumps/`. On shutdown it counts them. It skips health checks, aborted requests, and beam groups that returned nothing (beam search otherwise counts every returned sequence), and outputs streamed with `--incremental-streaming-output`, which are incomplete in the dumps. If a dump fails to write, it writes no list rather than a partial one. If the server is killed without a graceful shutdown, the dumps stay and the offline tool below builds the list from them. Recording needs a single tokenizer worker and the tokenizer (not `--skip-tokenizer-init`), and is not available with `SGLANG_RUST_SERVER=1`. It adds nothing to the request path.
 
-To combine several servers, or to count traffic that was logged without recording, the same record can be built offline from request dumps (`/configure_logging` with `dump_requests_folder`) or JSON request logs (`--log-requests --log-requests-level 3 --log-requests-format json`): `python -m sglang.srt.speculative.token_frequency --model-path <model> --request-dumps <folder> --request-logs <files> --records <records> --output record.pt`, optionally with `--prior corpus.pt --prior-weight 0.5` to blend in a corpus.
+To combine several servers, change the size, or count traffic logged without recording (request dumps from `/configure_logging` with `dump_requests_folder`, or JSON request logs from `--log-requests --log-requests-level 3 --log-requests-format json`), use the offline tool: `python -m sglang.srt.speculative.token_frequency --model-path <model> --request-dumps <folder> --request-logs <files> --counts <a.counts.pt> --size 32768 --output token_map.pt`, optionally with `--prior corpus.counts.pt --prior-weight 0.5` to blend in counts from a corpus. Counts from a different tokenizer are rejected when merging.
 
 ### EAGLE-3 Decoding
 

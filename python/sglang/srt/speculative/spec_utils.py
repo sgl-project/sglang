@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Optional, Tuple
 
 import torch
+from huggingface_hub import snapshot_download
 
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import can_softmax_sample
@@ -43,13 +45,6 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
     max_speculative_num_draft_tokens,
-)
-from sglang.srt.speculative.token_frequency import (
-    check_record_tokenizer,
-    is_token_frequency_record,
-    load_server_tokenizer,
-    resolve_token_map_path,
-    token_map_from_record,
 )
 from sglang.srt.utils import (
     is_cuda,
@@ -735,40 +730,34 @@ def generate_simulated_accept_index_device(
     return sim_accept_index
 
 
-def load_token_map(
-    token_map_path: str, vocab_size: Optional[int] = None
-) -> Optional[torch.Tensor]:
-    """The draft's token table, or None when a token frequency record selects the
-    whole vocabulary (the caller then takes its no-map path)."""
-    token_map_path = resolve_token_map_path(token_map_path)
-    hot_token_id = torch.load(token_map_path, weights_only=True)
-    spec = get_spec()
-    if is_token_frequency_record(hot_token_id):
-        check_record_tokenizer(hot_token_id, load_server_tokenizer())
-        if spec.speculative_token_map_size >= hot_token_id["counts"].numel():
-            logger.info(
-                "--speculative-token-map-size %d covers the whole %d-id vocabulary; "
-                "drafting without a token map.",
-                spec.speculative_token_map_size,
-                hot_token_id["counts"].numel(),
+def load_token_map(token_map_path: str) -> List[int]:
+    if not os.path.exists(token_map_path):
+        repo_id = os.path.dirname(token_map_path)
+        file_name = os.path.basename(token_map_path)
+
+        cache_dir = None
+        if envs.SGLANG_USE_MODELSCOPE.get():
+            from modelscope.utils.file_utils import get_model_cache_root
+
+            cached_repo_path = os.path.join(get_model_cache_root(), repo_id)
+            if os.path.exists(cached_repo_path):
+                cache_dir = cached_repo_path
+
+        if cache_dir is None:
+            if envs.SGLANG_USE_MODELSCOPE.get():
+                from modelscope.hub.snapshot_download import (
+                    snapshot_download as download_func,
+                )
+            else:
+                download_func = snapshot_download
+            cache_dir = download_func(
+                repo_id,
+                ignore_patterns=["*.bin", "*.safetensors"],
             )
-            return None
-        ids = token_map_from_record(
-            hot_token_id, spec.speculative_token_map_size, vocab_size
-        )
-    else:
-        ids = torch.as_tensor(hot_token_id, dtype=torch.int64)
-    min_size = spec.speculative_eagle_topk or 1
-    if ids.dim() != 1 or ids.numel() < min_size:
-        raise ValueError(
-            f"--speculative-token-map {token_map_path} has {ids.numel()} ids; the "
-            f"draft top-k needs at least {min_size}."
-        )
-    if vocab_size is not None and not bool(((ids >= 0) & (ids < vocab_size)).all()):
-        raise ValueError(
-            f"--speculative-token-map {token_map_path} has ids outside [0, {vocab_size})."
-        )
-    return ids
+
+        token_map_path = os.path.join(cache_dir, file_name)
+    hot_token_id = torch.load(token_map_path, weights_only=True)
+    return torch.tensor(hot_token_id, dtype=torch.int64)
 
 
 @contextmanager

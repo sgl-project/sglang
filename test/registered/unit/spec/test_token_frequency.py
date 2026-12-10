@@ -7,12 +7,12 @@ from unittest import mock
 import pytest
 import torch
 
-from sglang.srt.speculative import spec_utils, token_frequency
+from sglang.srt.speculative import token_frequency
 from sglang.srt.speculative.token_frequency import (
     blend_prior,
     build_token_map,
-    check_record_tokenizer,
     count_outputs,
+    counts_path,
     iter_request_dump_outputs,
     iter_request_log_outputs,
     load_record,
@@ -199,14 +199,6 @@ def test_fingerprint_follows_the_id_assignment_not_names():
     assert t != tokenizer_fingerprint(_tiktoken(ranks, {"<|eos|>": 10}))
 
 
-def test_record_must_match_the_target_tokenizer():
-    tok = _hf_tokenizer(("a", "b"))
-    record = make_record(torch.tensor([1, 2]), [], tokenizer_fingerprint(tok))
-    check_record_tokenizer(record, tok)
-    with pytest.raises(ValueError, match="wrong rows"):
-        check_record_tokenizer(record, _hf_tokenizer(("b", "a")))
-
-
 def test_map_keeps_specials_then_frequency_then_lowest_unused_ids():
     counts = torch.tensor([0, 5, 0, 9, 1, 0, 0, 3, 0, 0], dtype=torch.int64)
     token_map = build_token_map(counts, size=4, special_ids=[9, 42])
@@ -224,45 +216,10 @@ def test_map_rejects_impossible_sizes(size, special):
         build_token_map(torch.ones(10, dtype=torch.int64), size, special)
 
 
-def test_record_map_clamps_to_the_vocabulary_and_checks_the_target():
+def test_token_map_size_is_capped_at_the_vocabulary():
     record = make_record(torch.tensor([0, 9, 0, 4]), [0], "tok")
     assert token_map_from_record(record, 65536).tolist() == [0, 1, 2, 3]
-    with pytest.raises(ValueError, match="another tokenizer"):
-        token_map_from_record(record, 2, vocab_size=32000)
-
-
-def test_speculative_token_map_loads_records_and_plain_lists(tmp_path):
-    tok = _hf_tokenizer(("a", "b", "c", "d", "e"))
-    record_path = str(tmp_path / "record.pt")
-    torch.save(
-        make_record(torch.tensor([0, 9, 0, 4, 1]), [0], tokenizer_fingerprint(tok)),
-        record_path,
-    )
-    plain_path = str(tmp_path / "plain.pt")
-    torch.save([3, 1], plain_path)
-    spec = SimpleNamespace(speculative_token_map_size=3, speculative_eagle_topk=2)
-    with (
-        mock.patch.object(spec_utils, "get_spec", return_value=spec),
-        mock.patch.object(spec_utils, "load_server_tokenizer", return_value=tok),
-    ):
-        assert spec_utils.load_token_map(record_path, 5).tolist() == [0, 1, 3]
-        assert spec_utils.load_token_map(plain_path, 5).tolist() == [3, 1]
-        # A record selecting the whole vocabulary means no token map at all.
-        spec.speculative_token_map_size = 65536
-        assert spec_utils.load_token_map(record_path, 5) is None
-        spec.speculative_token_map_size = 3
-        with pytest.raises(ValueError, match="outside"):
-            spec_utils.load_token_map(plain_path, 2)
-        spec.speculative_eagle_topk = 4
-        with pytest.raises(ValueError, match="top-k"):
-            spec_utils.load_token_map(plain_path, 5)
-    other = _hf_tokenizer(("e", "d", "c", "b", "a"))
-    with (
-        mock.patch.object(spec_utils, "get_spec", return_value=spec),
-        mock.patch.object(spec_utils, "load_server_tokenizer", return_value=other),
-    ):
-        with pytest.raises(ValueError, match="wrong rows"):
-            spec_utils.load_token_map(record_path, 5)
+    assert token_map_from_record(record, 2).tolist() == [0, 1]
 
 
 def test_records_merge_and_blend_only_within_one_tokenizer():
@@ -286,7 +243,7 @@ def test_records_merge_and_blend_only_within_one_tokenizer():
         merge_records([a, make_record(torch.tensor([1, 2]), [], "tok")])
 
 
-def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
+def test_cli_writes_a_plain_token_map_and_its_counts(tmp_path):
     dump = tmp_path / "d.pkl"
     with open(dump, "wb") as f:
         pickle.dump({"requests": [(None, _out([1, 2, 2], 3), 0.0, 1.0)]}, f)
@@ -297,75 +254,65 @@ def test_cli_writes_a_record_from_dumps_logs_and_records(tmp_path):
         + json.dumps({"event": "request.finished", "obj": {}, "out": _out([0, 0], 2)})
         + "\n"
     )
-    old = tmp_path / "old.pt"
+    old = tmp_path / "old.counts.pt"
     tok = _hf_tokenizer(special=(5,))
     torch.save(
         make_record(torch.tensor([0, 0, 0, 7, 0, 0]), [], tokenizer_fingerprint(tok)),
         old,
     )
-    out = str(tmp_path / "record.pt")
-    with mock.patch(
-        "sglang.srt.hf_transformers.tokenizer.get_tokenizer", return_value=tok
-    ):
-        token_frequency.main(
-            [
-                "--model-path",
-                "m",
-                "--vocab-size",
-                "6",
-                "--request-dumps",
-                str(dump),
-                "--request-logs",
-                str(log),
-                "--records",
-                str(old),
-                "--preferred-sampling-params",
-                '{"beam_width": 2}',
-                "--output",
-                out,
-            ]
-        )
-    record = load_record(out)
-    # The dump carries no server defaults, so the CLI's beam_width=2 marks every
-    # request as a beam group without results; only the old record remains.
-    assert record["counts"].tolist() == [0, 0, 0, 7, 0, 0]
-    out2 = str(tmp_path / "record2.pt")
-    with mock.patch(
-        "sglang.srt.hf_transformers.tokenizer.get_tokenizer", return_value=tok
-    ):
-        token_frequency.main(
-            [
-                "--model-path",
-                "m",
-                "--vocab-size",
-                "6",
-                "--request-dumps",
-                str(dump),
-                "--request-logs",
-                str(log),
-                "--records",
-                str(old),
-                "--output",
-                out2,
-            ]
-        )
-    record = load_record(out2)
+
+    def run(out, *extra):
+        with mock.patch(
+            "sglang.srt.hf_transformers.tokenizer.get_tokenizer", return_value=tok
+        ):
+            token_frequency.main(
+                [
+                    "--model-path",
+                    "m",
+                    "--vocab-size",
+                    "6",
+                    "--request-dumps",
+                    str(dump),
+                    "--request-logs",
+                    str(log),
+                    "--counts",
+                    str(old),
+                    "--size",
+                    "3",
+                    "--output",
+                    out,
+                    *extra,
+                ]
+            )
+
+    # The dump carries no server defaults, so beam_width=2 marks every request as
+    # a beam group without results; only the old counts remain.
+    out = str(tmp_path / "beam.pt")
+    run(out, "--preferred-sampling-params", '{"beam_width": 2}')
+    assert load_record(counts_path(out))["counts"].tolist() == [0, 0, 0, 7, 0, 0]
+
+    out = str(tmp_path / "token_map.pt")
+    run(out)
+    # The list is the existing --speculative-token-map format: a 1-D id tensor.
+    token_map = torch.load(out, weights_only=True)
+    assert token_map.dtype == torch.int64 and token_map.tolist() == [0, 3, 5]
+    record = load_record(counts_path(out))
     assert record["counts"].tolist() == [2, 1, 2, 7, 1, 0]
     assert record["special_ids"].tolist() == [5]
-    assert token_map_from_record(record, 3).tolist() == [0, 3, 5]
+    assert counts_path(out) == str(tmp_path / "token_map.counts.pt")
 
 
-def test_profiling_run_record_counts_only_its_own_dumps(tmp_path):
+def test_profiling_run_writes_a_token_map_from_only_its_own_dumps(tmp_path):
     import os
 
     from sglang.srt.speculative.token_frequency import (
         record_dump_folder,
         record_run_dump_folder,
-        write_record_from_dumps,
+        write_token_map_from_dumps,
     )
 
     tok = _hf_tokenizer(vocab=("a", "b", "c", "d", "e", "f"), special=(5,))
-    path = str(tmp_path / "run1" / "record.pt")
+    path = str(tmp_path / "run1" / "token_map.pt")
     run = record_run_dump_folder(path)
     assert os.path.dirname(run) == record_dump_folder(path) == path + ".dumps"
     old_run = os.path.join(record_dump_folder(path), "earlier-run")
@@ -377,16 +324,19 @@ def test_profiling_run_record_counts_only_its_own_dumps(tmp_path):
         (_req(), _out([0, 0], 2)),  # beam_width=2 by server default: placeholders
         (_req(beam_width=1), _out([3], 1)),
     ]
-    assert (
-        write_record_from_dumps(path, run, pending, 6, tok, {"beam_width": 2}) == path
+    written = write_token_map_from_dumps(
+        path, run, pending, 6, tok, {"beam_width": 2}, size=3
     )
-    record = load_record(path)
+    assert written == path
     # The earlier run's dump (three 4s) is not counted.
+    assert torch.load(path, weights_only=True).tolist() == [1, 2, 5]
+    record = load_record(counts_path(path))
     assert record["counts"].tolist() == [0, 1, 2, 1, 0, 0]
-    assert record["special_ids"].tolist() == [5]
     assert record["tokenizer"] == tokenizer_fingerprint(tok)
     other = str(tmp_path / "other.pt")
-    assert write_record_from_dumps(other, run, [], 6, _hf_tokenizer(special=())) is None
+    assert (
+        write_token_map_from_dumps(other, run, [], 6, _hf_tokenizer(special=())) is None
+    )
     assert not os.path.exists(other)
 
 
@@ -395,28 +345,6 @@ def test_counting_folds_ids_in_bounded_chunks(monkeypatch):
     items = [(_req(), _out([1, 1], 2), None)] * 5
     counts, stats = count_outputs(items, vocab_size=4)
     assert counts.tolist() == [0, 10, 0, 0] and stats.tokens == 10
-
-
-def test_effective_token_map_drops_a_whole_vocabulary_record(tmp_path, monkeypatch):
-    from sglang.srt.speculative.token_frequency import effective_token_map
-
-    rec = str(tmp_path / "rec.pt")
-    torch.save(make_record(torch.tensor([1, 2, 3, 4]), []), rec)
-    plain = str(tmp_path / "plain.pt")
-    torch.save([1, 2], plain)
-    assert effective_token_map(rec, 65536) is None
-    assert effective_token_map(rec, 2) == rec
-    assert effective_token_map(plain, 65536) == plain
-    assert effective_token_map(None, 65536) is None
-    # A record on a model hub is resolved (downloaded) the way load_token_map does.
-    monkeypatch.setattr(token_frequency, "resolve_token_map_path", lambda p: rec)
-    assert effective_token_map("org/repo/record.pt", 65536) is None
-
-    def offline(p):
-        raise OSError("no network")
-
-    monkeypatch.setattr(token_frequency, "resolve_token_map_path", offline)
-    assert effective_token_map("org/repo/map.pt", 65536) == "org/repo/map.pt"
 
 
 def test_a_failed_dump_write_stops_the_record():
@@ -441,7 +369,7 @@ def test_a_failed_dump_write_stops_the_record():
     ):
         tm.dump_requests_folder = "/run"
         tm._write_token_map_record = lambda: written.append(True)
-        with pytest.raises(RuntimeError, match="no record was written") as e:
+        with pytest.raises(RuntimeError, match="no token map was written") as e:
             TokenizerControlMixin.finish_token_map_record(tm)
         assert isinstance(e.value.__cause__, OSError)
     assert written == []

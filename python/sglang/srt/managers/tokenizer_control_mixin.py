@@ -522,13 +522,13 @@ class TokenizerControlMixin:
         )
         logger.info(
             "Profiling run: dumping finished requests into %s; the token map "
-            "record is written at shutdown.",
+            "list is written at shutdown.",
             self.dump_requests_folder,
         )
 
     def finish_token_map_record(self: TokenizerManager) -> None:
         """Wait for the dump files still being written, then count this run's dumps
-        plus the batch not yet written into the --speculative-token-map record.
+        plus the batch not yet written into a --speculative-token-map list.
         Synchronous (run it off the event loop); reached from SIGTERM draining,
         the HTTP server's shutdown and ``Engine.shutdown``, written once."""
         if (
@@ -544,23 +544,24 @@ class TokenizerControlMixin:
         errors += [f.exception() for f in pending if f.exception() is not None]
         if errors:
             raise RuntimeError(
-                f"{len(errors)} request dump write(s) failed, so the token map record "
-                "would miss those requests; no record was written."
+                f"{len(errors)} request dump write(s) failed, so the token map "
+                "would miss those requests; no token map was written."
             ) from errors[0]
         self._write_token_map_record()
 
     def _write_token_map_record(self: TokenizerManager) -> None:
-        from sglang.srt.speculative.token_frequency import write_record_from_dumps
+        from sglang.srt.speculative.token_frequency import write_token_map_from_dumps
 
         pending = [(req[0], req[1]) for req in self.dump_request_list]
         self.dump_request_list = []
-        write_record_from_dumps(
+        write_token_map_from_dumps(
             get_spec().speculative_token_map_record_path,
             self.dump_requests_folder,
             pending,
             self.model_config.vocab_size,
             self.tokenizer,
             get_serving().preferred_sampling_params,
+            get_spec().speculative_token_map_size,
         )
 
     async def init_weights_update_group(

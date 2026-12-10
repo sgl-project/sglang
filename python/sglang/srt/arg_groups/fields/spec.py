@@ -129,24 +129,24 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_token_map: A[
         Optional[str],
-        "The path of the draft model's small vocab table, or a token frequency record "
-        "from `python -m sglang.srt.speculative.token_frequency` (the table is then built from it).",
+        "The path of the draft model's small vocab table.",
     ] = None
     speculative_token_map_record: A[
         bool,
         "Profiling run: dump finished requests once the server is up and, at "
-        "graceful shutdown, count their generated token ids into a token frequency "
-        "record. Pass the record to --speculative-token-map in the serving run.",
+        "graceful shutdown, write a --speculative-token-map list of their most "
+        "frequent generated token ids (plus the raw counts beside it).",
     ] = False
     speculative_token_map_record_path: A[
         Optional[str],
-        "Where --speculative-token-map-record writes the record "
-        "(default: speculative_token_map_record.pt in the working directory).",
+        "Where --speculative-token-map-record writes the token map list "
+        "(default: speculative_token_map.pt in the working directory); the counts "
+        "go to <path>.counts.pt.",
     ] = None
     speculative_token_map_size: A[
         int,
-        "Number of token ids in the table built from a token frequency record "
-        "passed as --speculative-token-map (at most the vocabulary).",
+        "Number of token ids in the list --speculative-token-map-record writes "
+        "(at most the vocabulary).",
     ] = 65536
     speculative_attention_mode: A[
         str,

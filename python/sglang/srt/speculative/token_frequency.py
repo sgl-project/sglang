@@ -1,20 +1,21 @@
-"""Profile-guided ``--speculative-token-map``.
+"""Generate a ``--speculative-token-map`` list from served traffic.
 
-Two runs. The profiling run adds ``--speculative-token-map-record`` (and
-optionally ``--speculative-token-map-record-path``): once the server is up it
-turns on the existing request dumps, and at graceful shutdown it counts the
-dumped requests' generated token ids into a record. The serving run passes that
-record to ``--speculative-token-map`` (and optionally
-``--speculative-token-map-size``); the table is built at load time: every
-special token, then the most frequent ids. Nothing runs per request beyond
-the existing request-dump path.
+The profiling run adds ``--speculative-token-map-record`` (and optionally
+``--speculative-token-map-record-path``): once the server is up it turns on the
+existing request dumps, and at graceful shutdown it counts the dumped requests'
+generated token ids and writes a token map list in the existing
+``--speculative-token-map`` format (every special token, then the most frequent
+ids), plus the raw counts beside it (``<path>.counts.pt``). Whether and when a
+later, independent server uses that list is up to the user; serving code is
+unchanged. Nothing runs per request beyond the existing request-dump path.
 
-The same record can also be counted offline from request dumps or JSON request
-logs, and records from several servers merged::
+The same counts can also be made offline from request dumps or JSON request
+logs, merged across servers, and turned into a list of any size::
 
     python -m sglang.srt.speculative.token_frequency --model-path <model> \\
         --request-dumps <dump folder or .pkl files> --request-logs <log files> \\
-        --output record.pt [--records old.pt] [--prior corpus.pt --prior-weight 0.5]
+        --counts old.counts.pt --size 65536 --output token_map.pt \\
+        [--prior corpus.counts.pt --prior-weight 0.5]
 """
 
 from __future__ import annotations
@@ -226,7 +227,15 @@ def _add_ids(counts: torch.Tensor, flat: List[int], stats: CountStats) -> None:
     stats.tokens += ids.numel()
 
 
-DEFAULT_RECORD_PATH = "speculative_token_map_record.pt"
+DEFAULT_RECORD_PATH = "speculative_token_map.pt"
+DEFAULT_MAP_SIZE = 65536
+COUNTS_SUFFIX = ".counts.pt"
+
+
+def counts_path(token_map_path: str) -> str:
+    """Where the raw counts behind a generated token map list are kept."""
+    root = token_map_path[:-3] if token_map_path.endswith(".pt") else token_map_path
+    return root + COUNTS_SUFFIX
 
 
 def record_dump_folder(record_path: Optional[str]) -> str:
@@ -253,22 +262,23 @@ def _load_dump(path: str, retries: int = 10) -> Optional[dict]:
     return None
 
 
-def write_record_from_dumps(
-    record_path: Optional[str],
+def write_token_map_from_dumps(
+    output_path: Optional[str],
     dump_folder: str,
     pending: Sequence[tuple],
     vocab_size: int,
     tokenizer,
     preferred_sampling_params: Optional[dict] = None,
+    size: int = DEFAULT_MAP_SIZE,
 ) -> Optional[str]:
     """End of a --speculative-token-map-record run: count the dumps in its own
     ``dump_folder`` plus the ``(request, output dict)`` pairs not yet dumped, and
-    write the record."""
-    path = os.path.abspath(record_path or DEFAULT_RECORD_PATH)
+    write the token map list (existing format) and its counts beside it."""
+    path = os.path.abspath(output_path or DEFAULT_RECORD_PATH)
     special_ids = tokenizer_special_ids(tokenizer)
     if not special_ids:
         logger.error(
-            "No token map record written: cannot read the special tokens of %s.",
+            "No token map written: cannot read the special tokens of %s.",
             type(tokenizer).__name__,
         )
         return None
@@ -284,64 +294,32 @@ def write_record_from_dumps(
 
     counts, stats = count_outputs(items(), vocab_size)
     record = make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    torch.save(record, path + ".tmp")
-    os.replace(path + ".tmp", path)
+    token_map = token_map_from_record(record, size)
+    save_token_map(path, token_map, record)
     logger.info(
-        "Token map record %s: %d requests, %d tokens, %d distinct ids; skipped %d "
-        "aborted or beam placeholders, %d partial. Serve with "
-        "--speculative-token-map %s.",
+        "Token map %s: %d ids from %d requests, %d tokens (%d distinct ids, "
+        "%.2f%% covered); skipped %d aborted or beam placeholders, %d partial. "
+        "Counts in %s.",
         path,
+        token_map.numel(),
         stats.requests,
         stats.tokens,
         int((counts > 0).sum()),
+        100 * map_coverage(counts, token_map),
         stats.skipped_aborted,
         stats.skipped_partial,
-        path,
+        counts_path(path),
     )
     return path
 
 
-def resolve_token_map_path(path: str) -> str:
-    """A local ``--speculative-token-map`` file, downloading ``<repo>/<file>``
-    from the Hugging Face Hub (or ModelScope) when it is not a local path."""
-    if os.path.exists(path):
-        return path
-    from sglang.srt.environ import envs
-
-    repo_id, file_name = os.path.dirname(path), os.path.basename(path)
-    cache_dir = None
-    if envs.SGLANG_USE_MODELSCOPE.get():
-        from modelscope.utils.file_utils import get_model_cache_root
-
-        cached_repo_path = os.path.join(get_model_cache_root(), repo_id)
-        if os.path.exists(cached_repo_path):
-            cache_dir = cached_repo_path
-    if cache_dir is None:
-        if envs.SGLANG_USE_MODELSCOPE.get():
-            from modelscope.hub.snapshot_download import (
-                snapshot_download as download_func,
-            )
-        else:
-            from huggingface_hub import snapshot_download as download_func
-        cache_dir = download_func(repo_id, ignore_patterns=["*.bin", "*.safetensors"])
-    return os.path.join(cache_dir, file_name)
-
-
-def effective_token_map(path: Optional[str], size: int) -> Optional[str]:
-    """``path``, or None when it is a record (local or on a model hub) whose
-    vocabulary ``size`` covers: ``load_token_map`` then drafts without a map."""
-    if path is None:
-        return None
-    try:
-        obj = torch.load(
-            resolve_token_map_path(path), weights_only=True, map_location="cpu"
-        )
-    except Exception:
-        return path
-    if is_token_frequency_record(obj) and size >= obj["counts"].numel():
-        return None
-    return path
+def save_token_map(path: str, token_map: torch.Tensor, record: dict) -> None:
+    """Write the list (the existing --speculative-token-map format) and its counts,
+    each atomically."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    for target, obj in ((counts_path(path), record), (path, token_map)):
+        torch.save(obj, target + ".tmp")
+        os.replace(target + ".tmp", target)
 
 
 def make_record(
@@ -407,16 +385,10 @@ def blend_prior(record: dict, prior: dict, weight: float) -> dict:
     )
 
 
-def token_map_from_record(
-    record: dict, size: int, vocab_size: Optional[int] = None
-) -> torch.Tensor:
-    """``size`` ids, at most the record's vocabulary; ``vocab_size`` is the target's."""
+def token_map_from_record(record: dict, size: int) -> torch.Tensor:
+    """``size`` ids (at most the counted vocabulary): every special id, then ids
+    by count."""
     record_vocab = record["counts"].numel()
-    if vocab_size is not None and record_vocab != vocab_size:
-        raise ValueError(
-            f"The token frequency record covers {record_vocab} token ids but the "
-            f"target vocabulary has {vocab_size}; it was recorded on another tokenizer."
-        )
     if size > record_vocab:
         logger.info(
             "Token map size %d exceeds the vocabulary; using all %d ids.",
@@ -500,33 +472,8 @@ def tokenizer_fingerprint(tokenizer) -> str:
     return hashlib.sha256(data.encode()).hexdigest()[:16]
 
 
-def check_record_tokenizer(record: dict, tokenizer) -> None:
-    """Reject a record counted under a different tokenizer than the target's."""
-    expected = record.get("tokenizer", "")
-    actual = tokenizer_fingerprint(tokenizer)
-    if expected != actual:
-        raise ValueError(
-            f"The token frequency record was counted with tokenizer {expected or '<none>'} "
-            f"but the target tokenizer is {actual}; its ids would select the wrong rows."
-        )
-
-
-def load_server_tokenizer():
-    """The target tokenizer, as the server resolves it."""
-    from sglang.srt.hf_transformers.tokenizer import get_tokenizer
-    from sglang.srt.runtime_context import get_model, get_serving
-
-    serving, model = get_serving(), get_model()
-    return get_tokenizer(
-        serving.tokenizer_path or model.model_path,
-        tokenizer_mode=serving.tokenizer_mode,
-        trust_remote_code=model.trust_remote_code,
-        tokenizer_revision=model.revision,
-    )
-
-
 def model_vocab_size(model_path: str, trust_remote_code: bool = False) -> int:
-    """The target's ``vocab_size``, the size ``--speculative-token-map`` is checked against."""
+    """The model's ``vocab_size``: one count slot per token id."""
     from sglang.srt.hf_transformers.config import get_config
 
     config = get_config(model_path, trust_remote_code=trust_remote_code)
@@ -538,7 +485,7 @@ def model_vocab_size(model_path: str, trust_remote_code: bool = False) -> int:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     parser = argparse.ArgumentParser(
-        description="Count logged generated tokens into a --speculative-token-map record."
+        description="Count logged generated tokens into a --speculative-token-map list."
     )
     parser.add_argument(
         "--model-path", required=True, help="Its tokenizer and vocabulary"
@@ -549,9 +496,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument(
         "--request-logs", nargs="*", default=[], help="JSON request log files"
     )
-    parser.add_argument("--records", nargs="*", default=[], help="Records to merge in")
     parser.add_argument(
-        "--prior", help="Record to blend in, e.g. counted over a corpus"
+        "--counts",
+        nargs="*",
+        default=[],
+        help="Counts files (<map>.counts.pt) to merge in",
+    )
+    parser.add_argument(
+        "--prior", help="Counts file to blend in, e.g. counted over a corpus"
     )
     parser.add_argument("--prior-weight", type=float, default=0.5)
     parser.add_argument("--vocab-size", type=int, help="Defaults to the model config's")
@@ -565,10 +517,17 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         type=json.loads,
         help="The server's --preferred-sampling-params, for request logs (dumps carry them)",
     )
-    parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--size", type=int, default=DEFAULT_MAP_SIZE, help="Ids in the list"
+    )
+    parser.add_argument(
+        "--output",
+        required=True,
+        help="Token map list; its counts go to <output>.counts.pt",
+    )
     args = parser.parse_args(argv)
-    if not (args.request_dumps or args.request_logs or args.records):
-        parser.error("give --request-dumps, --request-logs or --records")
+    if not (args.request_dumps or args.request_logs or args.counts):
+        parser.error("give --request-dumps, --request-logs or --counts")
 
     from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 
@@ -593,13 +552,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         outputs(), vocab_size, args.preferred_sampling_params, stats
     )
     records = [make_record(counts, special_ids, tokenizer_fingerprint(tokenizer))]
-    records += [load_record(p) for p in args.records]
+    records += [load_record(p) for p in args.counts]
     record = merge_records(records)
     if args.prior:
         record = blend_prior(record, load_record(args.prior), args.prior_weight)
-    torch.save(record, args.output)
+    token_map = token_map_from_record(record, args.size)
+    save_token_map(args.output, token_map, record)
     print(
-        f"{args.output}: {stats.requests} requests, {stats.tokens} tokens, "
+        f"{args.output}: {token_map.numel()} ids; counts in {counts_path(args.output)}: "
+        f"{stats.requests} requests, {stats.tokens} tokens, "
         f"{int((record['counts'] > 0).sum())} distinct ids, "
         f"{len(record['special_ids'])} special; skipped {stats.skipped_warmup} "
         f"warm-up or health-check, {stats.skipped_aborted} "
