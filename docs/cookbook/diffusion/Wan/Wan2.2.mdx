@@ -61,6 +61,173 @@ Wan2.2 also supports the optional [UMT5 padding trim](/cookbook/diffusion/Wan/Wa
 `bucket` change encoder shapes and can change the generated video for the
 same seed. They do not shorten the DiT's input or denoising work.
 
+### 3.3 Single RTX 5090 for T2V A14B
+
+Use the official T2V A14B Diffusers snapshot with one GPU. Stream the two
+BF16 DiT experts layer by layer and offload the text encoder and video VAE
+by component. For a generation request with the reference arithmetic, set
+`quality` to `"exact"`.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export SGLANG_CACHE_DIT_ENABLED=0
+sglang serve \
+  --model-path "$WAN22_PATH" --backend sglang \
+  --num-gpus 1 --tp-size 1 --attention-backend torch_sdpa \
+  --dit-layerwise-offload true --text-encoder-cpu-offload true --vae-cpu-offload true \
+  --enable-torch-compile false --warmup-mode off
+```
+
+Two single-RTX 5090 runs at 832×480, 81 frames, 16 fps and 40 denoising steps
+took 705.85 and 723.67 seconds, both peaking at 14,383 MiB by NVML after a
+9-frame, 4-step warm-up. The same request produced byte-identical MP4 files.
+
+The pinned official snapshot
+[`5be7df9`](https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B-Diffusers/tree/5be7df9619b54f4e2667b2755bc6a756675b5cd7)
+occupies about 117.53 GiB. Before downloading to a container mount, check the
+volume quota, the aggregate ephemeral-storage limit of the Pod, and the
+free bytes on the backing filesystem. Separate `emptyDir` mounts still count
+toward the Pod's shared limit. Leave headroom for conversion, service output,
+and CUDA traces.
+
+#### Optional BF16 linear-weight snapshot
+
+The native BF16 DiT casts the linear weights from the official FP32 expert
+shards at load time. To reduce storage and cold-read volume, prepare a
+derived local snapshot that already stores those weights as BF16. This tool
+supports the official T2V A14B two-expert layout. It preserves the remaining
+FP32 tensors and links the original scheduler, tokenizer, text encoder and
+VAE, so keep the input snapshot at its original path. The output directory
+must be new, and its filesystem needs about 53.3 GiB of additional space for
+the converted expert shards.
+
+SGLang selects the Wan2.2 T2V A14B pipeline configuration and sampling
+defaults from the model path name. The tool therefore requires the output
+directory name to contain `Wan2.2-T2V-A14B-Diffusers`. A directory without
+this name otherwise resolves to a different Wan configuration and produces
+different videos.
+
+```bash
+export WAN22_BF16_PATH=/path/to/Wan2.2-T2V-A14B-Diffusers-bf16
+python -m sglang.multimodal_gen.tools.prepare_wan22_bf16_checkpoint \
+  "$WAN22_PATH" "$WAN22_BF16_PATH"
+```
+
+Set `--model-path` to the derived directory. If you later move it to a path
+whose name lacks `Wan2.2-T2V-A14B-Diffusers`, also pass
+`--model-id Wan-AI/Wan2.2-T2V-A14B-Diffusers`. On one RTX PRO 6000 with the
+pinned snapshot, the two expert files went from 114.31 GB to 57.18 GB and
+cold expert loading from approximately 986 to 462 seconds on the local
+HDD. The generated MP4 matched the official snapshot byte for byte for the
+same 832×480, 81-frame, 40-step `quality="exact"` request. This is a storage
+and startup optimization for the native BF16 path.
+
+The same conversion reproduced all 81 frames and the MP4 byte for byte on
+one RTX 5090. In separate launches with the local cache conditions of this
+test, time to service readiness was 77.815 seconds for the official
+snapshot and 55.628 seconds for the prepared snapshot. Request latency
+for the two 40-step runs was 705.846 and 706.291 seconds.
+
+#### Optional BF16 video decode
+
+Add `--vae-decode-precision bf16` to the T2V server command to trade a small
+change in decoded pixels for lower decode latency. This flag selects the
+video VAE decoder's compute dtype across the entire request. Use the FP32
+decode path for pixel-exact comparisons.
+
+On one RTX PRO 6000, two FP32/BF16 decode comparisons used the same BF16
+DiT snapshot, 832×480 resolution, 81 frames, and 40 denoising steps. The
+two scenes used different prompts and seeds. BF16 decode took about
+1.89 seconds per request, compared with about 6.52 seconds for FP32. It
+reduced end-to-end latency by 5.51 and 5.63 seconds. Against FP32 decode,
+the lowest frame SSIM was 0.9768 and the lowest frame PSNR was 42.72 dB
+across both tests.
+
+### 3.4 Single H200 for T2V A14B
+
+On one NVIDIA H200, the T2V A14B snapshot above fits with both BF16 DiT
+experts resident. Use the reference Torch SDPA backend for both experts
+and send the request with `quality: "exact"`.
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+export SGLANG_CACHE_DIT_ENABLED=0
+sglang serve \
+  --model-path "$WAN22_PATH" --backend sglang --num-gpus 1 --tp-size 1 \
+  --performance-mode manual --component-residency all=resident \
+  --attention-backend torch_sdpa --disable-conditioning-cache \
+  --enable-torch-compile false --warmup-mode off
+```
+
+#### Optional FA3 for the low-noise expert
+
+For lower latency, add `--component-attention-backends transformer_2=fa` to
+the server command. SGLang uses BF16 FlashAttention 3 for self-attention
+and cross-attention on the low-noise expert and Torch SDPA on the high-noise
+expert. The test used CUDA 13.0, PyTorch 2.14.1, and
+[`sgl-fa3==0.1.0`](https://pypi.org/project/sgl-fa3/0.1.0/).
+
+The table compares 832×480, 81-frame, 16 fps T2V requests with 40 denoising
+steps. Each scene used the same prompt and seed for the Torch SDPA and FA3
+runs on the same physical H200, with the reference measured in a previous
+launch. The FA3 runs each peaked at 83,091 MiB by NVML.
+
+| Scene | Torch SDPA | Low-noise FA3 | Lowest frame SSIM | Lowest frame PSNR |
+| --- | ---: | ---: | ---: | ---: |
+| Forest raccoon, seed 42 | 301.208 s | 266.091 s | 0.9373 | 34.51 dB |
+| Streetcar in rain, seed 173 | 300.925 s | 266.326 s | 0.9729 | 38.17 dB |
+
+The backend choice changes the decoded pixels. Use the reference command
+when you need reproducible pixels relative to the Torch SDPA runs.
+
+For a smaller memory footprint, also add `--vae-decode-precision bf16`.
+With low-noise FA3 on H200, BF16 VAE decode reduced the sampled GPU peak
+from 83,091 to 80,597 MiB in both full scenes. Decode took about 1.22 seconds
+versus 1.85 seconds with FP32. End-to-end measurements were 267.80 and
+267.07 seconds. The lowest frame SSIM against the Torch SDPA and FP32
+decode reference was 0.9372 and 0.9729 for the two scenes.
+
+### 3.5 Two B200s for T2V A14B with serial CFG arithmetic
+
+Use two B200s to run the positive and negative CFG branches in parallel.
+Set `parallel_uses_serial_arithmetic` to combine the branches in the
+single-GPU BF16 operation order. Replicate the text encoder and decode
+the video on rank 0 so these stages also use the single-GPU arithmetic
+and layout. Use the pinned T2V A14B snapshot above and send the request
+with `quality: "exact"`.
+
+```bash
+cat > wan22-serial-cfg.json <<'JSON'
+{
+  "cfg_policy": {"parallel_uses_serial_arithmetic": true},
+  "vae_config": {"use_parallel_decode": false}
+}
+JSON
+
+export CUDA_VISIBLE_DEVICES=0,1
+export SGLANG_CACHE_DIT_ENABLED=0
+sglang serve \
+  --model-path "$WAN22_PATH" --backend sglang --num-gpus 2 --tp-size 1 \
+  --ulysses-degree 1 --enable-cfg-parallel --cfg-parallel-size 2 \
+  --encoder-parallel replicate --pipeline-config-path wan22-serial-cfg.json \
+  --performance-mode manual --attention-backend torch_cudnn_sdpa \
+  --dit-layerwise-offload false --dit-cpu-offload false \
+  --text-encoder-cpu-offload false --vae-cpu-offload false \
+  --allow-cudnn-tf32 true --allow-bf16-reduced-precision-reduction true \
+  --enable-torch-compile false --warmup-mode off
+```
+
+The measured 832×480 requests used 81 frames, 16 fps, and 40 denoising
+steps. Each two-GPU MP4 and all its decoded frames matched the corresponding
+single-GPU output byte for byte.
+
+| Scene | One B200, median of three runs | Two B200s, warmed runs |
+| --- | ---: | ---: |
+| Forest raccoon, seed 42 | 105.297 s | 53.317 s |
+| Streetcar in rain, seed 173 | 105.299 s | 53.325 / 53.328 s |
+
+Peak NVML memory was 86,194 MiB on rank 0 and 81,474 MiB on rank 1.
+
 ## 4. Model Invocation
 
 ### 4.1 Basic Usage
