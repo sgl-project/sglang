@@ -297,7 +297,7 @@ def test_worker_retains_reusable_model_outputs(monkeypatch):
     )
     buffer = torch.zeros(2)
 
-    def forward(req, args):
+    def forward(req):
         buffer.add_(1)
         req.latents = buffer
         return req
@@ -307,7 +307,7 @@ def test_worker_retains_reusable_model_outputs(monkeypatch):
     worker.role = SimpleNamespace(outputs=("latents",))
     worker.scheduler = SimpleNamespace(
         server_args=None,
-        worker=SimpleNamespace(pipeline=SimpleNamespace(forward=forward)),
+        worker=SimpleNamespace(forward_request=forward),
         _is_multi_rank=lambda: False,
     )
     first, _, _, peak = worker._execute(Req(prompt="first"))
@@ -560,7 +560,7 @@ def test_empty_partition_error_is_not_success(monkeypatch):
         raise RuntimeError("")
 
     scheduler = SimpleNamespace(
-        worker=SimpleNamespace(pipeline=SimpleNamespace(forward=fail)),
+        worker=SimpleNamespace(forward_request=fail),
         server_args=None,
         _is_multi_rank=lambda: False,
     )

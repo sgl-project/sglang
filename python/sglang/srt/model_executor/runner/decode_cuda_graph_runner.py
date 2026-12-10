@@ -83,6 +83,8 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
     _dp_tp_moe_masks_pad_rows,
+    _dp_tp_moe_skips_pad_rows,
+    _model_skips_dp_pad_rows,
     compute_local_num_token_non_padded,
     enable_num_token_non_padded,
     get_required_capture_hidden_mode,
@@ -279,6 +281,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     Owns: static input buffers (DecodeInputBuffers), capture-bs list,
     attention backend, two-batch-overlap plugin, DeepEP adapter, and the
     pluggable self.backend that handles the actual capture/replay.
+
+    Subclasses outside SGLang override private methods, so keep their signatures
+    and call points: the NVIDIA megakernel's DSpark graph runners (installed through
+    ``ModelRunner.decode_graph_runner_cls``) override ``_private_input_slots``,
+    ``_init_capture_attn_metadata``, ``_run_in_graph_metadata_prep``,
+    ``_run_capture_tail_hooks``, ``_glue_key``, ``_take_staged_inputs``,
+    ``_init_replay_attn_metadata`` and ``_process_output_after_replay``.
     """
 
     _restage_skip = False
@@ -312,6 +321,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     num_prefilled_input_skips = 0
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
+    # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
+    dp_real_rows: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -527,7 +538,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
 
         enable_mamba_track = (
-            get_exec().mamba.enable_mamba_extra_buffer
+            get_exec().mamba.enable_mamba_decode_tracking
             and self.model_runner.spec_algorithm.is_none()
         )
         # A verify's commit writes checkpoint slots that have no graph input;
@@ -586,11 +597,19 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             ),
             aux_hidden_states_width=self.model_runner.get_aux_hidden_states_width(),
         )
-        # The early verify metadata writes these slots beside the draft graph, which
-        # must not share their storage through the process-wide pool.
-        self.buffers.share_buffers(
-            exclude=STAGED_SLOTS if self._wants_early_verify_metadata() else ()
+        # Real rows in each DP rank's slot of the gathered MoE input, so routing
+        # skips the padding rows; refreshed on every replay (_set_dp_real_rows).
+        self.dp_real_rows = (
+            torch.empty(self.num_dp_ranks, dtype=torch.int64, device=self.device)
+            if self.require_mlp_tp_gather
+            and self.capture_forward_mode.is_decode()
+            and self.captured_req_width == 1
+            and not self.model_runner.spec_algorithm.is_speculative()
+            and _dp_tp_moe_skips_pad_rows()
+            and _model_skips_dp_pad_rows(self.model_runner)
+            else None
         )
+        self.buffers.share_buffers(exclude=self._private_input_slots())
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
@@ -694,6 +713,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raise Exception(
                 f"Capture cuda graph failed: {e}\n{CUDA_GRAPH_CAPTURE_FAILED_MSG}"
             )
+
+    def _private_input_slots(self) -> frozenset:
+        """Input slots kept out of the process-wide shared buffer pool."""
+        # The early verify metadata writes these slots beside the draft graph.
+        return STAGED_SLOTS if self._wants_early_verify_metadata() else frozenset()
 
     def _next_token_logits_buffer_capacity_rows(self, max_num_tokens: int) -> int:
         """Rows reserved for the largest shared logits output."""
@@ -1232,6 +1256,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             )
             buffers.global_num_tokens_gpu.copy_(num_tokens_tensor)
             buffers.global_num_tokens_for_logprob_gpu.copy_(num_tokens_tensor)
+            if self.dp_real_rows is not None:
+                self.dp_real_rows.fill_(bs)
         else:
             global_dp_buffer_len = None
 
@@ -1302,6 +1328,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             num_token_non_padded=(
                 buffers.num_token_non_padded if enable_num_token_non_padded() else None
             ),
+            dp_real_rows_gpu=self.dp_real_rows,
             attn_tp_sequence_sharded=attn_tp_sharded,
             global_forward_mode=self.capture_forward_mode,
             lora_ids=lora_ids,
@@ -1508,7 +1535,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if forward_batch.lora_ids is not None:
                 self.model_runner.lora_manager.prepare_lora_batch(forward_batch)
 
-            attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+            self._init_capture_attn_metadata(attn_backend, forward_batch)
 
             def run_once():
                 if self.uocr_graph_io is not None:
@@ -1579,8 +1606,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                             "The draft forward never joined its forked metadata prep; "
                             "unset SGLANG_OPT_DSV41_DSPARK_DRAFT_PREP_FORK."
                         )
-                    for capture_hook in self.model_runner.capture_tail_hooks:
-                        capture_hook(self, out, forward_batch, num_tokens)
+                    self._run_capture_tail_hooks(out, forward_batch, num_tokens)
                     return out
 
             self.deepep_adapter.capture(is_extend_in_batch=False)
@@ -1624,6 +1650,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     post_warmup_hook,
                 )
 
+    def _init_capture_attn_metadata(self, attn_backend, forward_batch) -> None:
+        """The attention backend's out-of-graph metadata prep for one capture."""
+        attn_backend.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+
+    def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
+        """The model runner's capture tail hooks, recorded after the forward."""
+        for capture_hook in self.model_runner.capture_tail_hooks:
+            capture_hook(self, out, forward_batch, num_tokens)
+
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach
         # the slot, leaving the previous replay's value; the model masks DP pad
@@ -1631,6 +1666,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         buf = self.buffers.num_token_non_padded
         if buf is not None and _dp_tp_moe_masks_pad_rows():
             buf.fill_(raw_num_token)
+
+    def _set_dp_real_rows(self, forward_batch: ForwardBatch) -> None:
+        # Each DP rank owns one bs-row slot of the gathered MoE input, and its
+        # first rows are real. Outside prepare_mlp_sync_batch (which the graph
+        # path skips), global_num_tokens_gpu still holds those per-rank counts.
+        if self.dp_real_rows is None:
+            return
+        counts = forward_batch.global_num_tokens_gpu
+        if counts is None or counts.shape != self.dp_real_rows.shape:
+            self.dp_real_rows.fill_(torch.iinfo(torch.int64).max)
+        else:
+            self.dp_real_rows.copy_(counts)
 
     def load_batch(
         self,
@@ -1676,6 +1723,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
                 self._stage_ragged_verify_layout(ragged_layout, graph_size_key)
             self._set_dp_real_num_tokens(self.raw_num_token)
+            self._set_dp_real_rows(forward_batch)
             self._copy_replay_inputs(forward_batch)
             if (
                 pp_proxy_tensors is not None
@@ -1753,9 +1801,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         glue_key = self._glue_key(
             bs, str(forward_batch.forward_mode), attention_variant
         )
-        early_staged = self._take_early_verify_metadata(
-            forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
+        staged_slots = self._take_staged_inputs(
+            forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, glue_key=glue_key
         )
+        early_staged = bool(staged_slots)
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=raw_bs,
@@ -1763,7 +1812,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             raw_num_tokens=raw_num_token,
             padded_num_tokens=padded_num_tokens,
             pp_proxy_tensors=pp_proxy_tensors,
-            skip_slots=STAGED_SLOTS if early_staged else frozenset(),
+            skip_slots=staged_slots,
         )
         if self._restage_skip and not early_staged:
             self._staged_inputs = self._staged_signature(forward_batch)
@@ -1785,6 +1834,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
         # from the planner already padded to the tier, invalid slots zeroed.
         self._set_dp_real_num_tokens(raw_num_token)
+        self._set_dp_real_rows(forward_batch)
         if self.enable_two_batch_overlap:
             self.tbo_plugin.replay_prepare(
                 forward_mode=self.capture_forward_mode,
@@ -2070,6 +2120,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         return True
 
+    def _take_staged_inputs(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        raw_bs: int,
+        bs: int,
+        is_ragged: bool,
+        glue_key: tuple,
+    ) -> frozenset:
+        """The input slots already filled for this replay; ``fill_from`` skips them."""
+        taken = self._take_early_verify_metadata(
+            forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
+        )
+        return STAGED_SLOTS if taken else frozenset()
+
     def _take_early_verify_metadata(
         self, forward_batch: ForwardBatch, *, raw_bs: int, bs: int, is_ragged: bool, key
     ) -> bool:
@@ -2296,7 +2361,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     dtype=self.model_runner.dtype,
                     device=self.model_runner.device,
                 )
-        elif self.model_runner.spec_algorithm.is_dflash_family():
+        elif self.model_runner.spec_algorithm.uses_block_verify():
             from sglang.srt.speculative.dflash_info import DFlashVerifyInput
             from sglang.srt.speculative.dflash_utils import (
                 resolve_dflash_verify_mask_policy,

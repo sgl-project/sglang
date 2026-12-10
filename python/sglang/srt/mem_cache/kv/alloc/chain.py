@@ -183,12 +183,6 @@ class ChainRoles(msgspec.Struct, frozen=True, kw_only=True):
     requests: Tuple[str, ...] = ()
 
 
-def _chain_order(bands: Sequence[Band]) -> Tuple[Band]:
-    """Low byte to high byte: the grow-up end, the floats, the grow-down end."""
-    rank = {"up": 0, "float": 1, "down": 2}
-    return tuple(sorted(bands, key=lambda band: rank[band.grow_direction]))
-
-
 def _wire_chain(chain: Sequence[Band]) -> None:
     if len(chain) == 2:
         low, high = chain
@@ -578,9 +572,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         if fresh == self._snapshot_memo:
             return []
         return [f"[chain] stale pricing snapshot: {self._snapshot_memo} != {fresh}"]
-
-    def _cap_full_available(self, tokens):
-        return self.full_attn_allocator.cap_available(tokens)
 
     # -- pipeline stages --
     #
@@ -1175,7 +1166,9 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         eviction_interval: int,
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
+        reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
+        shares_prefixes: bool = True,
     ) -> int | None:
         """The most new tokens, at most ``max_new_tokens``, a lone request of
         ``input_tokens`` can be admitted with in an empty pool; None when even
@@ -1204,6 +1197,8 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
             eviction_interval,
             checkpoint_interval,
             decode_retire_lag,
+            reprefill_tail_tokens,
+            shares_prefixes,
         )
         memo = self._max_new_tokens_memo
         if key in memo:
@@ -1228,8 +1223,10 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
                     eviction_interval=eviction_interval,
                     checkpoint_interval=checkpoint_interval,
                     decode_retire_lag=decode_retire_lag,
+                    reprefill_tail_tokens=reprefill_tail_tokens,
                     state_slots=state_slots,
                     request_rows=int(bool(self.request_allocators)),
+                    shares_prefixes=shares_prefixes,
                 ).demand(),
                 empty_pool=True,
             )
@@ -1402,11 +1399,6 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
         """Page-level virtual->physical table of the owner; kernels that build a
         block table straight from req_to_token gather through it."""
         return self.full_attn_allocator.ids.virtual_to_physical
-
-    @property
-    def full_p2v_page_table(self) -> torch.Tensor:
-        """Page-level physical->virtual table of the owner."""
-        return self.full_attn_allocator.ids.physical_to_virtual
 
     @property
     def swa_v2p_page_table(self) -> torch.Tensor:

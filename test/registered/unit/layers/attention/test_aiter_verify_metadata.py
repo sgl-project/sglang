@@ -1,4 +1,5 @@
-"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard."""
+"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard,
+the deterministic MLA decode startup check."""
 
 import unittest
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _BATCH_SIZE = 2
 _VERIFY_TOKENS_PER_REQ = 17
@@ -480,7 +481,11 @@ def _init_mha_backend(
         token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: pool),
     )
     spec = SimpleNamespace(
-        speculative_num_draft_tokens=None, speculative_num_steps=None
+        speculative_num_draft_tokens=None,
+        speculative_num_steps=None,
+        speculative_algorithm=(
+            None if spec_algorithm == SpeculativeAlgorithm.NONE else spec_algorithm.name
+        ),
     )
     parallel = SimpleNamespace(attn_tp_size=1, attn_dcp_size=1)
     exec_config = SimpleNamespace(
@@ -531,6 +536,43 @@ class TestAiterDSparkDraftInit(CustomTestCase):
             with self.subTest(**case):
                 with self.assertRaisesRegex(ValueError, "cannot run this DSpark draft"):
                     self._draft(**case)
+
+
+class TestDeterministicMlaDecodeCheck(CustomTestCase):
+    """Deterministic inference runs aiter MLA decode with a fixed split count only
+    where it was measured batch-invariant: 16 heads per GPU after padding, bf16
+    activations and a bf16 KV cache."""
+
+    @staticmethod
+    def _check(heads=16, input_dtype=torch.bfloat16, kv_dtype=torch.bfloat16):
+        aiter_backend._check_deterministic_mla_decode(
+            num_head=heads,
+            kernel_num_head_padded=heads,
+            input_dtype=input_dtype,
+            kv_cache_dtype=kv_dtype,
+        )
+
+    def test_sixteen_heads_bf16_pass(self):
+        self._check()
+
+    def test_other_head_counts_are_refused(self):
+        for heads in (32, 64, 128):
+            with self.subTest(heads=heads):
+                with self.assertRaisesRegex(ValueError, "only with 16 attention heads"):
+                    self._check(heads=heads)
+
+    def test_non_bf16_dtypes_are_refused(self):
+        # --dtype float16 with --kv-cache-dtype auto or bf16, and an fp8 KV cache.
+        for input_dtype, kv_dtype in (
+            (torch.float16, torch.float16),
+            (torch.float16, torch.bfloat16),
+            (torch.bfloat16, torch.float16),
+            (torch.bfloat16, torch.float8_e4m3fn),
+            (torch.bfloat16, torch.float8_e4m3fnuz),
+        ):
+            with self.subTest(input_dtype=input_dtype, kv_dtype=kv_dtype):
+                with self.assertRaisesRegex(ValueError, "bf16 activations"):
+                    self._check(input_dtype=input_dtype, kv_dtype=kv_dtype)
 
 
 if __name__ == "__main__":

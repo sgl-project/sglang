@@ -219,10 +219,6 @@ class PageAlignedLayout:
     def post_pages(self) -> int:
         return self.post_size // self.pool_granularity if self.pool_granularity else 0
 
-    @property
-    def remote_pages(self) -> int:
-        return self.pre_pages + self.post_pages
-
 
 class MnnvlHandleSet:
     def __init__(

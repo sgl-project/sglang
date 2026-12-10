@@ -2,6 +2,7 @@
 title: DeepSeek-V3.2
 metatags:
     description: "Deploy DeepSeek-V3.2 with SGLang - featuring DeepSeek Sparse Attention for efficient long-context processing and deep reasoning capabilities."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

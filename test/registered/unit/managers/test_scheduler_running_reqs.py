@@ -16,16 +16,19 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -33,12 +36,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _req(rid):
@@ -77,7 +81,6 @@ class _Scheduler(Scheduler):
 
 def _invariant_checker(s):
     return SchedulerInvariantChecker(
-        disaggregation_mode=DisaggregationMode.NULL,
         page_size=1,
         tree_cache=None,
         token_to_kv_pool_allocator=None,
@@ -96,7 +99,6 @@ def _scheduler():
     s.dllm_manager = SimpleNamespace(waiting_queue=IndexedReqList(ListKind.DLLM))
     s.running_batch = ScheduleBatch(reqs=[])
     s.invariant_checker = _invariant_checker(s)
-    s.disaggregation_mode = DisaggregationMode.NULL
     s.enable_hisparse = False
     # run_batch up to the forward
     s.scheduler_stage_metrics = None
@@ -283,12 +285,13 @@ class TestRunningReqsHooks(CustomTestCase):
         running = _batch([done, kept], ForwardMode.DECODE)
         running.spec_algorithm = SpeculativeAlgorithm.NGRAM
         running.has_grammar = True
+        # No custom logit processor: under NGRAM one would process every result early.
+        running.sampling_info.facts = SamplingFacts()
         s = Scheduler.__new__(Scheduler)
         empty_request_lists(s)
         s.running_batch = running
         s.last_batch = None
         move(running.reqs, s.running_reqs)
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.enable_hisparse = False
         s.invariant_checker = _invariant_checker(s)
         s._confidence_budget_prepare = None
@@ -300,13 +303,13 @@ class TestRunningReqsHooks(CustomTestCase):
         s.is_generation = True
         s.enable_unified_memory = False
         s._apply_war_barrier = Mock()
-        s.launch_batch_sample_if_needed = Mock()
         # Scheduling: no admission; every step decodes.
         s.scheduler_stage_metrics = None
         s.process_pending_chunked_abort = Mock()
         s._process_hicache_events = Mock()
         s.require_mlp_sync = False
         s.spec_algorithm = SpeculativeAlgorithm.NGRAM
+        s.is_mixed_chunk = False
         s._should_defer_prefill = Mock(return_value=False)
         s.get_new_batch_prefill = lambda b: NextBatchPlan(None, b)
         s.update_running_batch = lambda b: b
@@ -326,7 +329,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.scripted_scheduler_hook = None
         s.profiler_manager = MagicMock()
         s.forward_sleep_time = None
-        s.enable_overlap = True
         s.sampling_params_pool = SamplingParamsPool(
             num_rows=8, vocab_size=1, device="cpu"
         )
@@ -380,6 +382,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+                self.memory_budget = SimpleNamespace(has_state_slots=False)
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
@@ -387,7 +390,7 @@ class TestRunningReqsHooks(CustomTestCase):
             def budget_state(self):
                 return AddReqResult.CONTINUE
 
-            def preempt_to_schedule(self, req):
+            def preempt_to_schedule(self, req, request_retirer):
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
                 return True
 
@@ -400,11 +403,10 @@ class TestRunningReqsHooks(CustomTestCase):
         move([waiting], s.waiting_queue)
         s.min_free_slots_delayer = None
         s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
-        s.policy = Mock(
-            _bounded_active=False,
+        s.schedule_planner = Mock(
+            bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
-            prefill_token_budget=lambda **kwargs: None,
         )
         s.disagg_prefill_bootstrap_queue = None
         s.chunked_prefill_size = 8192
