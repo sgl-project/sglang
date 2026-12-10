@@ -71,12 +71,12 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
 
 
 def _rank_rows(seq_lens, extend_lens, *, cp_size, cp_rank):
-    """(visible keys, seq_len) of each row this rank holds, in order."""
+    """(visible keys, seq_len, request) of each row this rank holds, in order."""
     rows, q_offset = [], 0
-    for seq_len, extend_len in zip(seq_lens, extend_lens):
+    for request, (seq_len, extend_len) in enumerate(zip(seq_lens, extend_lens)):
         for i in range(extend_len):
             if (q_offset + i) % cp_size == cp_rank:
-                rows.append((seq_len - extend_len + 1 + i, seq_len))
+                rows.append((seq_len - extend_len + 1 + i, seq_len, request))
         q_offset += extend_len
     return rows
 
@@ -111,8 +111,9 @@ class TestEstimateRaggedWork(CustomTestCase):
                                 row_hi=row_hi,
                             ),
                             (
-                                sum(keys for keys, _ in scored),
-                                sum(seq_len for _, seq_len in scored),
+                                sum(keys for keys, _, _ in scored),
+                                sum(seq_len for _, seq_len, _ in scored),
+                                len({request for _, _, request in scored}),
                             ),
                         )
 
