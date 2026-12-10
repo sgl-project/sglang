@@ -509,6 +509,43 @@ class TestCustomTopK(CustomTestCase):
             torch.testing.assert_close(out_ids, ref_ids.to(torch.int32), rtol=0, atol=0)
             torch.testing.assert_close(out_weights, ref_weights, rtol=5e-4, atol=5e-4)
 
+    def test_sqrtsoftplus_topk(self):
+        for dtype in [torch.bfloat16, torch.float32]:
+            for M, E, topk in [(1, 128, 8), (17, 256, 8), (3, 600, 8)]:
+                for with_bias in [False, True]:
+                    for renormalize in [False, True]:
+                        logits = torch.randn(M, E, dtype=dtype) * 2.0
+                        bias = torch.randn(E, dtype=torch.float32) * 0.5 if with_bias else None
+
+                        w_ref_all = torch.nn.functional.softplus(logits.float()).sqrt()
+                        scores_ref = w_ref_all + bias if bias is not None else w_ref_all
+                        ref_scores, ref_ids = torch.topk(scores_ref, k=topk, dim=-1, sorted=True)
+                        ref_weights = w_ref_all.gather(1, ref_ids)
+                        if renormalize:
+                            ref_weights = ref_weights / ref_weights.sum(dim=-1, keepdim=True)
+
+                        out_weights, out_ids = torch.ops.sgl_kernel.sqrtsoftplus_topk_cpu(
+                            logits, bias, topk, renormalize
+                        )
+                        out_scores = scores_ref.gather(1, out_ids.long())
+                        torch.testing.assert_close(out_scores, ref_scores, rtol=1e-4, atol=1e-4)
+                        if dtype == torch.float32:
+                            torch.testing.assert_close(out_ids, ref_ids.to(torch.int32), rtol=0, atol=0)
+                        torch.testing.assert_close(out_weights, ref_weights, rtol=1e-4, atol=1e-4)
+
+    def test_sqrtsoftplus_topk_bias_selection_only(self):
+        logits = torch.tensor([[-100.0, -2.0, 0.0, 2.0, 100.0]])
+        bias = torch.tensor([0.0, 20.0, 0.0, 20.0, -20.0])
+        for renormalize in [False, True]:
+            weights, ids = torch.ops.sgl_kernel.sqrtsoftplus_topk_cpu(
+                logits, bias, 2, renormalize
+            )
+            self.assertEqual(set(ids[0].tolist()), {1, 3})
+            expected = torch.nn.functional.softplus(logits).sqrt().gather(1, ids.long())
+            if renormalize:
+                expected = expected / expected.sum(-1, keepdim=True)
+            torch.testing.assert_close(weights, expected, rtol=1e-5, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

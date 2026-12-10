@@ -874,3 +874,145 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
   });
   return std::make_tuple(topk_weights, topk_ids);
 }
+
+namespace {
+
+template <typename scalar_t>
+inline void sqrtsoftplus_row_impl(
+    float* __restrict__ weights,
+    float* __restrict__ scored,
+    const scalar_t* __restrict__ logits,
+    const float* __restrict__ bias,
+    int64_t E) {
+  using fVec = at::vec::Vectorized<float>;
+  constexpr int64_t kFVec = fVec::size();
+  const fVec zero_v(0.0f);
+
+  int64_t e = 0;
+  if constexpr (std::is_same_v<scalar_t, float>) {
+#pragma GCC unroll 4
+    for (; e + kFVec <= E; e += kFVec) {
+      fVec x = fVec::loadu(logits + e);
+      fVec w = (at::vec::maximum(x, zero_v) + x.abs().neg().exp().log1p()).sqrt();
+      w.store(weights + e);
+      (bias ? (w + fVec::loadu(bias + e)) : w).store(scored + e);
+    }
+  } else if constexpr (is_reduced_floating_point_v<scalar_t>) {
+    constexpr int64_t kBVec = 2 * kFVec;
+#pragma GCC unroll 4
+    for (; e + kBVec <= E; e += kBVec) {
+      auto [x0, x1] = load_float_vec2(logits + e);
+      fVec w0 = (at::vec::maximum(x0, zero_v) + x0.abs().neg().exp().log1p()).sqrt();
+      fVec w1 = (at::vec::maximum(x1, zero_v) + x1.abs().neg().exp().log1p()).sqrt();
+      w0.store(weights + e);
+      w1.store(weights + e + kFVec);
+      (bias ? (w0 + fVec::loadu(bias + e)) : w0).store(scored + e);
+      (bias ? (w1 + fVec::loadu(bias + e + kFVec)) : w1).store(scored + e + kFVec);
+    }
+  }
+  for (; e < E; ++e) {
+    const float x = static_cast<float>(logits[e]);
+    const float w = std::sqrt(std::max(x, 0.0f) + std::log1p(std::exp(-std::abs(x))));
+    weights[e] = w;
+    scored[e] = bias ? (w + bias[e]) : w;
+  }
+}
+
+template <typename scalar_t>
+void sqrtsoftplus_topk_kernel_impl(
+    float* __restrict__ w_out,
+    int32_t* __restrict__ id_out,
+    const scalar_t* __restrict__ logits,
+    const float* __restrict__ bias,
+    int64_t M,
+    int64_t E,
+    int64_t row_stride,
+    int64_t topk,
+    bool renormalize) {
+  using ScoreIdx = std::pair<float, int32_t>;
+  constexpr int64_t kMaxStackE = 512;
+  const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+  at::Tensor ws_f, ws_p;
+  if (E > kMaxStackE) {
+    ws_f = at::empty({num_threads, 2 * E}, at::TensorOptions().dtype(at::kFloat));
+    ws_p = at::empty({num_threads, E * static_cast<int64_t>(sizeof(ScoreIdx))}, at::TensorOptions().dtype(at::kByte));
+  }
+
+  at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
+    alignas(64) float weights_stack[kMaxStackE];
+    alignas(64) float scores_stack[kMaxStackE];
+    alignas(64) ScoreIdx scored_stack[kMaxStackE];
+    const int tid = at::get_thread_num();
+    float* weights_row = (E > kMaxStackE) ? (ws_f.data_ptr<float>() + tid * (2 * E)) : weights_stack;
+    float* scores_row = (E > kMaxStackE) ? (weights_row + E) : scores_stack;
+    ScoreIdx* scored =
+        (E > kMaxStackE)
+            ? reinterpret_cast<ScoreIdx*>(ws_p.data_ptr<uint8_t>() + tid * E * static_cast<int64_t>(sizeof(ScoreIdx)))
+            : scored_stack;
+
+    for (int64_t m = begin; m < end; ++m) {
+      sqrtsoftplus_row_impl(weights_row, scores_row, logits + m * row_stride, bias, E);
+      for (int64_t e = 0; e < E; ++e) {
+        scored[e] = {scores_row[e], static_cast<int32_t>(e)};
+      }
+      std::partial_sort(scored, scored + topk, scored + E, [](const auto& a, const auto& b) {
+        return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
+      });
+      float w_sum = 0.0f;
+      for (int64_t k = 0; k < topk; ++k) {
+        const int32_t idx = scored[k].second;
+        const float wk = weights_row[idx];
+        id_out[m * topk + k] = idx;
+        w_out[m * topk + k] = wk;
+        w_sum += wk;
+      }
+      if (renormalize && w_sum > 0.0f) {
+        const float inv = 1.0f / w_sum;
+        for (int64_t k = 0; k < topk; ++k) {
+          w_out[m * topk + k] *= inv;
+        }
+      }
+    }
+  });
+}
+
+}  // anonymous namespace
+
+std::tuple<at::Tensor, at::Tensor> sqrtsoftplus_topk_cpu(
+    const at::Tensor& logits, const std::optional<at::Tensor>& bias, int64_t topk, bool renormalize) {
+  CHECK_LAST_DIM_CONTIGUOUS_INPUT(logits);
+  CHECK_DIM(2, logits);
+  const int64_t M = logits.size(0);
+  const int64_t E = logits.size(1);
+  TORCH_CHECK(topk > 0 && topk <= E, "Invalid topk: ", topk);
+
+  at::Tensor out_weights = at::empty({M, topk}, logits.options().dtype(at::kFloat));
+  at::Tensor out_ids = at::empty({M, topk}, logits.options().dtype(at::kInt));
+  if (M == 0) {
+    return std::make_tuple(out_weights, out_ids);
+  }
+
+  at::Tensor bias_f;
+  const float* bias_ptr = nullptr;
+  if (bias.has_value()) {
+    CHECK_EQ(bias->numel(), E);
+    bias_f = bias->to(at::kFloat).contiguous();
+    bias_ptr = bias_f.const_data_ptr<float>();
+  }
+
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::kBFloat16, at::kHalf, logits.scalar_type(), "sqrtsoftplus_topk_cpu", [&] {
+        sqrtsoftplus_topk_kernel_impl<scalar_t>(
+            out_weights.data_ptr<float>(),
+            out_ids.data_ptr<int32_t>(),
+            logits.const_data_ptr<scalar_t>(),
+            bias_ptr,
+            M,
+            E,
+            logits.stride(0),
+            topk,
+            renormalize);
+      });
+
+  return std::make_tuple(out_weights, out_ids);
+}

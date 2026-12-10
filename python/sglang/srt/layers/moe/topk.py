@@ -3148,6 +3148,11 @@ def select_experts(
                 **({"dp_pad_rows": dp_pad_rows} if dp_pad_rows is not None else {}),
             )
             padded_rows_masked = route_quant_handoff.take_padded_rows_masked()
+    elif _is_cpu and topk_config.sqrtsoftplus_log1p and custom_routing_function is None:
+        fold_scale_after_routing = True
+        topk_weights, topk_ids = torch.ops.sgl_kernel.sqrtsoftplus_topk_cpu(
+            router_logits, correction_bias, top_k_for_gate, renormalize
+        )
     elif torch_native and custom_routing_function is None:
         fold_scale_after_routing = True
         topk_weights, topk_ids = fused_topk_native(
