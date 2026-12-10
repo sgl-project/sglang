@@ -1,11 +1,16 @@
 import unittest
 
-from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
+import requests
+
+from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME, check_role
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     AISBENCHMARK,
     AISBENCHMARK_DATASET_GSM8K,
     GLM_5_3_W8A8_MODEL_PATH,
+    GSM8K_DATASET_TEST_FILE,
     TestNpuPerfMultiNodePdSepTestCaseBase,
+    generate_gsm8k_dataset,
+    logger,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -191,11 +196,26 @@ GLM_5_3_PD_SEP_MODEL_CONFIG = {
     "router_envs": {},
 }
 
+# 16k/1k workload with a 0% prefix cache hit rate. run_aisbench.sh only enters
+# the aisbench prefix mode when repeat_rate > 0, so repeat_rate=0 runs the
+# standard perf mode, where every prompt is a different GSM8K question.
+GLM_5_3_16K_PREFIX0_WORKLOAD = {
+    "input_len": 16384,
+    "repeat_rate": 0,
+    "dataset_path": "/tmp/datasets/gsm8k_in16k/test.jsonl",
+    # No measured baseline yet for this workload, so only the TPOT baseline is checked.
+    "output_token_throughput": None,
+}
+
 
 class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d in128k out1k prefix90"""
+    """Test NPU performance for GLM-5.3-w8a8 PD separation 1p1d in128k out1k prefix90
+
+    The 128k/1k prefix90 and 16k/1k prefix cache 0 workloads share the PD
+    cluster started in setUpClass, and each one flushes the cache before it runs.
+    """
 
     model_config = GLM_5_3_PD_SEP_MODEL_CONFIG
     benchmark_tool = AISBENCHMARK
@@ -212,7 +232,44 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
 
     def test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms(self):
         """Run NPU performance test for GLM-5.3-w8a8 PD separation"""
+        self._run_workload()
+
+    def test_npu_glm_5_3_w8a8_1p1d_32p_in16k_out1k_prefix0_20ms(self):
+        """Run the 16k/1k prefix cache 0 workload."""
+        self._generate_prefix0_dataset()
+        self._run_workload(GLM_5_3_16K_PREFIX0_WORKLOAD)
+
+    def _run_workload(self, workload=None):
+        """Flush the cache, apply the workload overrides, then run the benchmark."""
+        self._flush_cache()
+        for name, value in (workload or {}).items():
+            setattr(self, name, value)
         self.run_throughput()
+
+    @check_role(allowed_roles=["router"])
+    def _generate_prefix0_dataset(self):
+        """Write the GSM8K dataset of the 16k/1k prefix cache 0 workload.
+
+        run_aisbench generates /tmp/datasets/test.jsonl only when the file is
+        missing, so that file keeps the input_len of the first workload run in
+        the job. A dedicated file keeps this workload independent of the order.
+        """
+        generate_gsm8k_dataset(
+            model_path=self.model_config.get("model_path"),
+            source_dataset_path=GSM8K_DATASET_TEST_FILE,
+            batch_size=self.num_prompts,
+            input_len=GLM_5_3_16K_PREFIX0_WORKLOAD["input_len"],
+            output_file=GLM_5_3_16K_PREFIX0_WORKLOAD["dataset_path"],
+        )
+
+    @check_role(allowed_roles=["router"])
+    def _flush_cache(self):
+        """Flush the KV cache of every prefill and decode worker."""
+        response = requests.post(
+            f"{self.base_url}/flush_cache", params={"timeout": 60}, timeout=180
+        )
+        response.raise_for_status()
+        logger.info("Flushed cache: %s", response.text)
 
 
 if __name__ == "__main__":

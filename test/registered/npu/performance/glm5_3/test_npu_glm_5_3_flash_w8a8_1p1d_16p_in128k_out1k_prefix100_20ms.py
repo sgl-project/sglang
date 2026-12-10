@@ -1,15 +1,12 @@
 import importlib.util
 import unittest
 
-import requests
-
-from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME, check_role
+from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     AISBENCHMARK,
     AISBENCHMARK_DATASET_GSM8K,
     GLM_5_3_FLASH_W8A8_MODEL_PATH,
     TestNpuPerfMultiNodePdSepTestCaseBase,
-    logger,
 )
 from sglang.test.ascend.test_ascend_utils import (
     append_ld_library_path,
@@ -199,48 +196,26 @@ GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG = {
     "router_envs": {},
 }
 
-# Per-workload benchmark parameters, applied onto the test instance before
-# run_throughput(). Parameters shared by both workloads are class attributes.
-# prefix100: every prompt reuses one shared 128k prefix (100% cache hit).
-GLM_5_3_FLASH_PREFIX100_WORKLOAD = {
-    "max_concurrency": 16,
-    "num_prompts": 64,
-    "request_rate": 3,
-    "repeat_rate": 1.0,
-    "prefix_num": 1,
-    "output_token_throughput": 670.56,
-}
-
-# prefix90: same 128k/1k shape as the GLM-5.3 32p case
-# (test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms.py). No measured
-# baseline yet for Flash, so throughput is reported only.
-GLM_5_3_FLASH_PREFIX90_WORKLOAD = {
-    "max_concurrency": 64,
-    "num_prompts": 256,
-    "request_rate": None,
-    "repeat_rate": 0.9,
-    "prefix_num": None,
-    "output_token_throughput": None,
-}
-
 
 class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix100_20ms(
     TestNpuPerfMultiNodePdSepTestCaseBase
 ):
-    """GLM-5.3-Flash-w8a8 PD separation 1p1d 16p perf tests: in128k out1k.
-
-    Both cache-hit workloads (prefix100 and prefix90) share one PD cluster
-    started in setUpClass, and each one flushes the cache before it runs.
-    """
+    """Test NPU performance for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p in128k out1k prefix100"""
 
     model_config = GLM_5_3_FLASH_PD_SEP_MODEL_CONFIG
     benchmark_tool = AISBENCHMARK
     dataset_type = AISBENCHMARK_DATASET_GSM8K
     dataset_path = None
+    max_concurrency = 16
+    num_prompts = 64
     input_len = 131072
     output_len = 1024
+    request_rate = 3
+    repeat_rate = 1.0
+    prefix_num = 1
     dp = 16
     tpot = 20
+    output_token_throughput = 670.56
 
     @classmethod
     def setUpClass(cls):
@@ -267,34 +242,8 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_In128k_Out1k_Prefix100_20ms(
         super().setUpClass()
 
     def test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix100_20ms(self):
-        """Run the 100% cache-hit workload."""
-        self._run_workload(GLM_5_3_FLASH_PREFIX100_WORKLOAD)
-
-    def test_npu_glm_5_3_flash_w8a8_1p1d_16p_in128k_out1k_prefix90_20ms(self):
-        """Run the 90% cache-hit workload."""
-        self._run_workload(GLM_5_3_FLASH_PREFIX90_WORKLOAD)
-
-    def _run_workload(self, workload):
-        """Flush the cache, then apply the workload and run the benchmark."""
-        self._flush_cache()
-        for name, value in workload.items():
-            setattr(self, name, value)
+        """Run NPU performance test for GLM-5.3-Flash-w8a8 PD separation 1p1d 16p"""
         self.run_throughput()
-
-    @check_role(allowed_roles=["router"])
-    def _flush_cache(self):
-        """Flush the KV cache of every prefill and decode worker.
-
-        The router fans POST /flush_cache out to all registered workers, and
-        ?timeout= lets the engines wait for in-flight requests to drain. A
-        worker that fails to flush makes the router return 502, so the test
-        fails instead of reporting a hit rate inflated by leftover KV.
-        """
-        response = requests.post(
-            f"{self.base_url}/flush_cache", params={"timeout": 60}, timeout=180
-        )
-        response.raise_for_status()
-        logger.info("Flushed cache: %s", response.text)
 
 
 if __name__ == "__main__":
