@@ -37,6 +37,7 @@ TOOL_CALL_PARSER_NAMES = [
     "pythonic",
     "qwen",
     "qwen3_coder",
+    "qwen4",
     "spark25",
     "step3",
     "step3p5",

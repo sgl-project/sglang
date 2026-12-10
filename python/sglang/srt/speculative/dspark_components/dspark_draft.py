@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bisect
 import functools
-from typing import TYPE_CHECKING, NamedTuple, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import msgspec
 import torch
@@ -527,6 +527,7 @@ class DraftBlockProposer:
         target_model,
         sampling_info,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftProposal:
         embed_module = unwrap_lora_layer(
             self.draft_model.embed_tokens
@@ -547,6 +548,7 @@ class DraftBlockProposer:
             draft_sampler=draft_sampler,
             sampling_info=sampling_info,
             anchor_prepared=anchor_prepared,
+            before_forward=before_forward,
         )
         draft_block_ids = fwd.draft_block_ids
 
@@ -677,18 +679,17 @@ class DraftBlockProposer:
         sampling_info,
         draft_sampler=None,
         anchor_prepared: bool = False,
+        before_forward: Optional[Callable] = None,
     ) -> DraftForwardResult:
         gamma = self.gamma
         query_token_num = self.query_token_num
         prefix_lens = batch.seq_lens
         positions_2d = verify_window.positions_2d
-        verify_cache_loc_2d = verify_window.verify_cache_loc_2d
 
         draft_block_ids = self.draft_block_ids_view(bs=bs, device=prefix_lens.device)
         if not anchor_prepared:
             draft_block_ids[:, 0].copy_(draft_input.bonus_tokens.view(-1))
         draft_positions = positions_2d[:, :query_token_num].reshape(-1)
-        draft_cache_loc = verify_cache_loc_2d[:, :query_token_num].reshape(-1)
 
         draft_owns_embed = envs.SGLANG_DSPARK_EMBED_IN_GRAPH.get() and hasattr(
             self.draft_model, "forward_embed"
@@ -714,7 +715,7 @@ class DraftBlockProposer:
             input_ids=draft_block_ids.flatten(),
             req_pool_indices=batch.req_pool_indices,
             seq_lens=prefix_lens,
-            out_cache_loc=draft_cache_loc,
+            out_cache_loc=None,
             seq_lens_sum=draft_seq_lens_sum,
             seq_lens_cpu=draft_seq_lens_cpu,
             # Hand-built batch bypasses init_new: carry the scheduler's host
@@ -740,9 +741,11 @@ class DraftBlockProposer:
         )
         if draft_sampler is not None:
             draft_sampler.prepare_step(bs=bs, sampling_info=sampling_info)
-        deferred_draft_kv = self.deferred_draft_kv
-        if deferred_draft_kv is not None:
-            deferred_draft_kv.before_draft_forward(
+        # A megakernel runtime's round passes its own; the stock round's is the store's.
+        if before_forward is None and self.deferred_draft_kv is not None:
+            before_forward = self.deferred_draft_kv.before_draft_forward
+        if before_forward is not None:
+            before_forward(
                 graph_bs=(
                     graph_runner.capture_bs[
                         bisect.bisect_left(graph_runner.capture_bs, bs)
@@ -755,7 +758,7 @@ class DraftBlockProposer:
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
         # before_draft_forward took runs_graph as whether the graph writes the staging.
-        assert deferred_draft_kv is None or draft_out.can_run_graph == runs_graph
+        assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output
         raw_hidden = logits_output.hidden_states
         if raw_hidden is None:

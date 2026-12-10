@@ -12,7 +12,7 @@ from test_prefill_memory_budget import (
 )
 
 from sglang.srt.environ import InvariantCheckLevel, envs
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     InsertParams,
 )
@@ -36,7 +36,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def setUpModule():

@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.models.dits.sana_video import (
     GLUMBTempConv,
     SanaVideoModulatedNorm,
     SanaVideoRotaryPosEmbed,
+    _positive_and_rotated_qk,
     apply_interleaved_rotary_emb,
     apply_interleaved_rotary_emb_pair,
 )
@@ -82,6 +83,21 @@ def test_select_sana_video_prompt_window_keeps_first_and_tail_tokens():
     selected = select_sana_video_prompt_window(tensor, max_sequence_length=4)
 
     assert selected.flatten().tolist() == [0, 7, 8, 9]
+
+
+def test_positive_and_rotated_qk_preserves_strided_cpu_and_gradients():
+    base = torch.randn(2, 7, 6, 12, requires_grad=True)
+    query, key = base[:, :, ::2], base[:, :, 1::2]
+    cos = torch.randn(1, 7, 1, 12, dtype=torch.float64)
+    sin = torch.randn_like(cos)
+    actual = _positive_and_rotated_qk(query, key, cos, sin)
+    positive = (F.relu(query), F.relu(key))
+    expected = (*positive, *apply_interleaved_rotary_emb_pair(*positive, cos, sin))
+    for observed, reference in zip(actual, expected, strict=True):
+        assert torch.equal(observed, reference)
+    observed_grad = torch.autograd.grad(sum(t.sum() for t in actual), base)[0]
+    expected_grad = torch.autograd.grad(sum(t.sum() for t in expected), base)[0]
+    assert torch.equal(observed_grad, expected_grad)
 
 
 def test_sana_video_rotary_embeddings_follow_video_token_order():

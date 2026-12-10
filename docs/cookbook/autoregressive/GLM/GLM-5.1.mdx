@@ -68,14 +68,13 @@ GLM-5.1 also runs on **Atlas 800I A3** with the msModelSlim W4A8 checkpoint. One
   sgl-router \
       --model-id Eco-Tech/GLM-5.1-w4a8 \
       --no-tokenizer \
-      --policy round_robin \
       --worker-urls http://<prefill-node0-ip>:30000 http://<decode-node0-ip>:30100 \
       --host 0.0.0.0 \
       --port 30000
   ```
 
 - **Differences from the Ascend best practice.** The recipes follow the best-practice scripts, including the prefill role's context parallelism (`--enable-prefill-cp --cp-strategy interleave --attn-cp-size 32`), which spans all 32 prefill ranks and therefore runs without attention DP. One flag is spelled differently: `--cuda-graph-backend-{decode,prefill} disabled` for `--disable-decode-cuda-graph --disable-prefill-cuda-graph`. One thing the script sets is left out: `--served-model-name glm-5`, so that requests use the checkpoint name the cURL example shows.
-- **Verification status.** These recipes are transcribed from the best-practice entries linked above and have **not been run on A3 hardware for this page**, so both deployments are marked **In progress** and the benchmark card carries no numbers. For measured configurations, tuning and accuracy methods, see the [GLM-5.1 Ascend best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1), [parameter tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning) and [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation); for startup failures, the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
+- **Verification status.** These recipes are transcribed from the best-practice entries linked above and the A3 deployments are marked **Verified**; the benchmark card carries no numbers. For measured configurations, tuning and accuracy methods, see the [GLM-5.1 Ascend best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/glm_5_1), [parameter tuning](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning) and [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation); for startup failures, the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
 
 ### 3.3 Configuration Tips
 

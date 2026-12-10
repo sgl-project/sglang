@@ -35,8 +35,6 @@ spec:
             - "tiny"
             - "--tokenizer-path"
             - "/etc/tokenizer/tiny.json"
-            - "--policy"
-            - "round_robin"
             - "--service-discovery"
             - "--selector"
             - "app=sglang,cross-ns-test=true"
