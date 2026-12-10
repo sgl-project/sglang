@@ -184,13 +184,15 @@ def build_load_spec(
     device: torch.device,
     draft_model_idx: Optional[int] = None,
     transport: Optional[str] = None,
+    any_transport: bool = False,
 ) -> LoadSpec:
     """Describe the weights this rank is about to load.
 
     Call it after the parallel groups and the GEMM backends are initialized, and
     before the model is built: construction and loading rewrite the HF and
     quantization configs. For IPC, pass the daemon's transport so HIP VMM
-    peers also compare the unquantized expert weight layout.
+    peers also compare the unquantized expert weight layout. A snapshot, which
+    any transport may serve, passes ``any_transport`` to compare it always.
     """
     quant_method, quant_config = resolve_cache_quantization(model_config)
     architectures = model_config.hf_config.architectures
@@ -221,6 +223,7 @@ def build_load_spec(
             quant_method,
             quant_config,
             transport=transport,
+            any_transport=any_transport,
             moe_runner_backend=moe_runner.value,
         ),
         quant_files_hash=_quant_files_hash(model_config, quant_method),

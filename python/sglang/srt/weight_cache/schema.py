@@ -93,6 +93,8 @@ class LoadSpec(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     # Environment: the process that post-processes the weights.
     device_capability: str
     torch_version: str
+    # sglang and the kernel libraries that repack weights, "name=version;...".
+    code_versions: str = ""
 
     def __post_init__(self):
         if not self.checkpoint_id:

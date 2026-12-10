@@ -8,7 +8,9 @@ GPU ids, and the socket paths and messages.
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import importlib.metadata
 import json
 import logging
 import os
@@ -257,15 +259,47 @@ def _recv_exact(sock, n: int) -> Optional[bytes]:
     return bytes(buf)
 
 
+# Distributions besides sglang whose code post-processes or repacks weights.
+_WEIGHT_CODE_DISTRIBUTIONS = (
+    "sglang-kernel",
+    "sgl-kernel",
+    "flashinfer-python",
+    "sgl-deep-gemm",
+    "amd-aiter",
+    "aiter",
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _code_versions() -> str:
+    """The sglang version and those of the installed _WEIGHT_CODE_DISTRIBUTIONS,
+    as "name=version" pairs joined by ";"."""
+    versions = []
+    try:
+        from sglang.version import __version__
+
+        versions.append(f"sglang={__version__}")
+    except Exception:
+        pass
+    for name in _WEIGHT_CODE_DISTRIBUTIONS:
+        try:
+            versions.append(f"{name}={importlib.metadata.version(name)}")
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    return ";".join(versions)
+
+
 def compute_env_stamp() -> Dict[str, str]:
     """Local environment fingerprint for the IPC weight cache.
 
-    Returns the device compute capability and torch version of the current
-    process. A daemon and a connecting client that differ on either may have run
-    different post-processing / kernel-selection branches, producing weights that
-    map cleanly over IPC yet serve garbage; stamping these into LoadSpec turns
-    that into a clean mismatch. Imported lazily so protocol.py stays cheap to
-    import and usable on CPU-only hosts (both fields degrade to "").
+    Returns the device compute capability, torch version and the versions of
+    the code that post-processes weights (sglang and its kernel libraries) in
+    the current process. A daemon and a connecting client that differ on any
+    may have run different post-processing / kernel-selection branches,
+    producing weights that map cleanly over IPC yet serve garbage; stamping
+    these into LoadSpec turns that into a clean mismatch, and a new release
+    starts cold. Imported lazily so protocol.py stays cheap to import and usable
+    on CPU-only hosts (the fields degrade to "").
     """
     device_capability = ""
     torch_version = ""
@@ -283,7 +317,11 @@ def compute_env_stamp() -> Dict[str, str]:
             device_capability = f"{cap.major}.{cap.minor}"
     except Exception:
         pass
-    return {"device_capability": device_capability, "torch_version": torch_version}
+    return {
+        "device_capability": device_capability,
+        "torch_version": torch_version,
+        "code_versions": _code_versions(),
+    }
 
 
 def compute_global_rank(tp_size: int, pp_rank: int, tp_rank: int) -> int:

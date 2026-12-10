@@ -135,61 +135,50 @@ def pre_load_check(
     group: Optional[GroupCoordinator],
     settings: Optional[SnapshotSettings] = None,
 ) -> Optional[SnapshotManifest]:
-    """Look up and vote, then preflight a hit and vote, before fetching or
-    loading raw.
+    """Pick a version and vote, look it up and vote, then preflight a hit and
+    vote, before fetching or loading raw.
 
     After it returns, every rank loads the same snapshot version, or every rank
-    loads raw. An owner publishes under the identity built here. ``group`` is
-    every rank that loads this model, and only those (utils.resolve_load_group),
-    the same on every one of them: a vote cannot repair a group the ranks
-    disagree on. None is a load that each rank decides alone. A load that
-    snapshot_support refuses skips the lookup and loads raw, after the source's
-    _check_raw_fallback. ``settings`` defaults to snapshot_settings(), read here
-    so that an error reading them reaches the vote.
+    loads raw. Only the leader (the group's first rank) reads the commit marker,
+    so an owner that announces or retracts while the ranks look up cannot split
+    them: every rank looks up the leader's version, and if any rank no longer
+    finds it, every rank loads raw. An owner publishes under the identity built
+    here. ``group`` is every rank that loads this model, and only those
+    (utils.resolve_load_group), the same on every one of them: a vote cannot
+    repair a group the ranks disagree on. None is a load that each rank decides
+    alone. A load that snapshot_support refuses skips the lookup and loads raw,
+    after the source's _check_raw_fallback. ``settings`` defaults to
+    snapshot_settings(), read here so that an error reading them reaches the
+    vote.
     """
     manifest, error = None, None
-    agree = b""
+    agree = payload = b""
+    leader = group is None or group.rank_in_group == 0
+    is_snapshot_loader = isinstance(loader, SnapshotLoader)
     try:
         spec = build_load_spec(
             model_config,
             checkpoint_id=checkpoint_id,
             device=device_config.device,
             draft_model_idx=loader.load_config.draft_model_idx,
+            any_transport=True,
         )
         if settings is None:
             settings = snapshot_settings()
         raw_only = snapshot_support(spec, settings=settings)
-        if raw_only is None:
-            if isinstance(loader, SnapshotLoader):
-                manifest = loader.lookup(
-                    spec=spec,
-                    device_config=device_config,
-                    shared_marker=_shares_marker(group),
-                )
-        else:
-            loader.close()  # drop any earlier lookup: every rank loads raw
-            if isinstance(loader, SnapshotLoader):
+        loader.close()  # drop any earlier lookup
+        version = None
+        if raw_only is not None:
+            if is_snapshot_loader:
                 loader._check_raw_fallback(spec=spec, device_config=device_config)
-        if manifest is not None:
-            if isinstance(loader, SnapshotLoader):
-                loader._check_manifest_spec(spec=spec, manifest=manifest)
-            elif manifest.spec_digest != spec.digest():
-                raise ValueError(
-                    f"Snapshot was published for LoadSpec {manifest.spec_digest}, "
-                    f"expected {spec.digest()}"
-                )
-            if manifest.policy_digest != SNAPSHOT_POLICY_DIGEST:
-                raise ValueError("Snapshot was published under another snapshot policy")
-            # Validate the attestation format BEFORE the lookup vote so an
-            # unknown/corrupt format stops every rank together before any rank
-            # enters _build_skeleton() (which may run constructor collectives).
-            validator.preflight(attestation=manifest.attestation)
-        version = manifest.version if manifest is not None else None
+        elif is_snapshot_loader and leader:
+            version = loader.committed_version(
+                spec=spec, shared_marker=_shares_marker(group)
+            )
         # Ranks that differ in ballot revision, policy or decision (a refused
         # rank next to an eligible miss would publish where its peer does not)
         # all stop.
         decision = "eligible" if raw_only is None else "raw_only"
-        is_snapshot_loader = isinstance(loader, SnapshotLoader)
         loader_role = (
             (
                 "snapshot",
@@ -199,44 +188,106 @@ def pre_load_check(
             if is_snapshot_loader
             else ("raw", False, _format_identity(loader.load_config.load_format))
         )
-        agree_extra = (
-            loader._lookup_agree_extra(spec=spec, manifest=manifest)
-            if is_snapshot_loader
-            else b""
-        )
-        if type(agree_extra) is not bytes:
-            raise TypeError(
-                "_lookup_agree_extra must return canonical bytes, "
-                f"got {type(agree_extra).__name__}"
-            )
         agree = msgspec.msgpack.encode(
             (
                 spec.digest(include_rank=False),
-                version,
                 BALLOT_REVISION,
                 SNAPSHOT_POLICY_DIGEST,
                 decision,
                 loader_role,
-                agree_extra,
             )
         )
+        payload = msgspec.msgpack.encode((BALLOT_REVISION, version or ""))
     except Exception as e:  # every rank must learn it before any rank moves on
         error = repr(e)
+    ballots = _vote_or_close(
+        loader=loader,
+        group=group,
+        ballot=Ballot(error=error, agree=agree, payload=payload),
+    )
+    try:
+        (version,) = ballot_values(ballots[:1], str)[0]  # the leader's choice
+    except Exception:
+        loader.close()
+        raise
+    if version:  # only a snapshot loader's leader reads a version
+        manifest = _lookup_version(
+            loader=loader,
+            spec=spec,
+            version=version,
+            device_config=device_config,
+            group=group,
+        )
     # Every rank agrees on the lookup before any rank builds the reader's
     # skeleton: a model's constructor may run collectives, which a rank that
     # missed would never join.
-    _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error, agree=agree))
-    if manifest is not None and isinstance(loader, SnapshotLoader):
+    if manifest is not None:
         try:
             loader._preflight(model_config=model_config, manifest=manifest, spec=spec)
         except Exception as e:
             error = repr(e)
         _vote_or_close(loader=loader, group=group, ballot=Ballot(error=error))
-    if error is None and isinstance(loader, SnapshotLoader):
+    if error is None and is_snapshot_loader:
         loader._prepared_spec = spec
         loader._publish_rejection = raw_only  # a raw-only owner cannot publish
         loader._prepared_group = group
         loader._ready_for_load = True
+    return manifest
+
+
+def _lookup_version(
+    *,
+    loader: SnapshotLoader,
+    spec: LoadSpec,
+    version: str,
+    device_config: DeviceConfig,
+    group: Optional[GroupCoordinator],
+) -> Optional[SnapshotManifest]:
+    """Every rank looks up the leader's ``version`` and votes. A rank that no
+    longer finds it (retracted or withdrawn since the leader read the marker)
+    makes every rank load raw; an error on any rank stops every rank."""
+    manifest, error, extra = None, None, b""
+    try:
+        manifest = loader.lookup(
+            spec=spec, device_config=device_config, version=version
+        )
+        if manifest is not None:
+            loader._check_manifest_spec(spec=spec, manifest=manifest)
+            if manifest.policy_digest != SNAPSHOT_POLICY_DIGEST:
+                raise ValueError("Snapshot was published under another snapshot policy")
+            # Validate the attestation format BEFORE the lookup vote so an
+            # unknown/corrupt format stops every rank together before any rank
+            # enters _build_skeleton() (which may run constructor collectives).
+            validator.preflight(attestation=manifest.attestation)
+            extra = loader._lookup_agree_extra(spec=spec, manifest=manifest)
+            if type(extra) is not bytes:
+                raise TypeError(
+                    "_lookup_agree_extra must return canonical bytes, "
+                    f"got {type(extra).__name__}"
+                )
+    except Exception as e:
+        error = repr(e)
+    ballots = _vote_or_close(
+        loader=loader,
+        group=group,
+        ballot=Ballot(
+            error=error,
+            agree=msgspec.msgpack.encode((version, BALLOT_REVISION)),
+            payload=msgspec.msgpack.encode(
+                (BALLOT_REVISION, manifest is not None, extra)
+            ),
+        ),
+    )
+    try:
+        found = ballot_values(ballots, bool, bytes)
+        if not all(hit for hit, _ in found):
+            loader.close()  # the version left before every rank found it
+            return None
+        if len({extra for _, extra in found}) > 1:
+            raise RuntimeError("Ranks found the snapshot with different source details")
+    except Exception:
+        loader.close()
+        raise
     return manifest
 
 
@@ -254,7 +305,8 @@ class Exported(msgspec.Struct, frozen=True, kw_only=True):
 class SnapshotLoader(BaseModelLoader):
     """Base of the loaders that can read a snapshot: cache daemon, store, peer.
 
-    Sources implement _find_once, private staging, and the shared commit marker.
+    Sources implement _find_committed, _find_once, private staging, and the
+    shared commit marker.
     A snapshot is installed without post-processing. After a miss, load_model
     uses the configured fallback loader. An owner records construction when
     loading from a supported checkpoint format. One object serves one load.
@@ -300,21 +352,34 @@ class SnapshotLoader(BaseModelLoader):
         self.has_shared_weights = False
 
     @abstractmethod
-    def _find_once(
-        self, *, tag: str, group_tag: str, device_config: DeviceConfig
-    ) -> Optional[Union[Found, Pending]]:
-        """One attempt to find this rank's manifest and transport under ``tag``;
-        lookup retries it while the owner is pending.
+    def _find_committed(self, *, group_tag: str) -> Optional[Union[str, Pending]]:
+        """Leader: one read of the shared commit marker under ``group_tag``;
+        committed_version retries it while the owner is pending.
 
-        Return None if absent (every rank loads raw), Pending while the owner is
-        still publishing, and raise if the source cannot serve this load (every
-        rank stops; none loads raw). Return only the version selected by the
-        shared commit marker under ``group_tag``. This is read-only and must
-        finish within a bounded time. A source that asks another process
-        checks that process's protocol version before it accepts any handle,
-        and no source returns a snapshot of another SNAPSHOT_POLICY_DIGEST to a
-        reader that cannot check it (a versioned handshake, or a namespace per
-        policy).
+        Return the version the marker selects, None if there is none (every
+        rank loads raw), Pending while the owner is still publishing, and raise
+        if the source cannot serve this load (every rank stops; none loads raw).
+        Only the leader calls it, once per load; every rank then looks up that
+        version with _find_once. This is read-only and must finish within a
+        bounded time.
+        """
+
+    @abstractmethod
+    def _find_once(
+        self, *, tag: str, version: str, device_config: DeviceConfig
+    ) -> Optional[Union[Found, Pending]]:
+        """One attempt to find this rank's manifest and transport under ``tag``
+        at exactly ``version``; lookup retries it while the owner is pending.
+
+        Return None if that version is gone, for example retracted or withdrawn
+        since the leader read the marker (every rank loads raw), Pending while
+        the owner is still publishing, and raise if the source cannot serve this
+        load (every rank stops; none loads raw). Never return another version.
+        This is read-only and must finish within a bounded time. A source that
+        asks another process checks that process's protocol version before it
+        accepts any handle, and no source returns a snapshot of another
+        SNAPSHOT_POLICY_DIGEST to a reader that cannot check it (a versioned
+        handshake, or a namespace per policy).
         """
 
     def _check_raw_fallback(
@@ -338,8 +403,9 @@ class SnapshotLoader(BaseModelLoader):
     def _lookup_agree_extra(
         self, *, spec: LoadSpec, manifest: Optional[SnapshotManifest]
     ) -> bytes:
-        """Optional source-specific canonical bytes included in the lookup
-        vote's ``agree`` value (e.g. transfer mode or Tier 1 source versions)."""
+        """Optional source-specific canonical bytes for a found ``manifest``
+        (e.g. transfer mode or Tier 1 source versions). Once every rank found
+        the version, ranks that return different bytes all stop."""
         return b""
 
     @abstractmethod
@@ -362,32 +428,45 @@ class SnapshotLoader(BaseModelLoader):
     def _withdraw(self, *, tag: str, manifest: SnapshotManifest) -> None:
         """Owner: discard this rank's private staging. Idempotent."""
 
+    def committed_version(
+        self, *, spec: LoadSpec, shared_marker: bool = True
+    ) -> Optional[str]:
+        """Leader: the version the commit marker selects for this load, None if
+        none; ``shared_marker`` as from _shares_marker."""
+        group_tag = _group_tag(spec, shared=shared_marker)
+        return self._until_published(lambda: self._find_committed(group_tag=group_tag))
+
     def lookup(
-        self,
-        *,
-        spec: LoadSpec,
-        device_config: DeviceConfig,
-        shared_marker: bool = True,
+        self, *, spec: LoadSpec, device_config: DeviceConfig, version: str
     ) -> Optional[SnapshotManifest]:
-        """Find this rank's snapshot; ``shared_marker`` as from _shares_marker."""
+        """Find this rank's snapshot at the leader's ``version``."""
         self.close()
-        tag, group_tag = spec.digest(), _group_tag(spec, shared=shared_marker)
+        tag = spec.digest()
+        found = self._until_published(
+            lambda: self._find_once(
+                tag=tag, version=version, device_config=device_config
+            )
+        )
+        if found is not None:
+            self._manifest, self._transport = found
+            if self._manifest.version != version:
+                raise RuntimeError(
+                    f"The source returned snapshot version {self._manifest.version}, "
+                    f"expected {version}"
+                )
+        return self._manifest
+
+    def _until_published(self, find):
+        """``find()``, retried while it returns Pending, up to max_pending_wait."""
         deadline = time.monotonic() + self._max_pending_wait
-        while isinstance(
-            found := self._find_once(
-                tag=tag, group_tag=group_tag, device_config=device_config
-            ),
-            Pending,
-        ):
+        while isinstance(found := find(), Pending):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError(
                     f"The owner did not publish within {self._max_pending_wait:g} s"
                 )
             time.sleep(min(found.retry_after, remaining))
-        if found is not None:
-            self._manifest, self._transport = found
-        return self._manifest
+        return found
 
     def load_model(
         self, *, model_config: ModelConfig, device_config: DeviceConfig

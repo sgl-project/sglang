@@ -661,12 +661,21 @@ def weight_cache_quant_hash(
     *,
     transport: Optional[str],
     moe_runner_backend: str,
+    any_transport: bool = False,
 ) -> str:
-    """Fingerprint HIP VMM's same-shape unquantized expert weight layouts."""
+    """Fingerprint HIP VMM's same-shape unquantized expert weight layouts.
+
+    ``any_transport``: the weights may come over any transport without
+    post-processing (a snapshot), so the layout counts whatever ``transport`` is.
+    """
     from sglang.srt.platforms import current_platform
 
     config_hash = hash_quant_config(quant_config)
-    if transport != VMM_FD_BACKEND or quant_method or not current_platform.is_rocm():
+    if (
+        (transport != VMM_FD_BACKEND and not any_transport)
+        or quant_method
+        or not current_platform.is_rocm()
+    ):
         return config_hash
 
     from sglang.srt.layers.moe.utils import resolve_moe_runner_backend

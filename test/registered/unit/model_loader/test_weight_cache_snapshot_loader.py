@@ -151,10 +151,16 @@ class _Source(snapshot_loader.SnapshotLoader):
     def download_model(self, model_config):
         pass
 
-    def _find_once(self, *, tag, group_tag, device_config):
+    def _find_committed(self, *, group_tag):
+        if self.found is not None:
+            if isinstance(self.found, snapshot_loader.Pending):
+                return self.found
+            return self.found[0].version
+        return self.commits.get(group_tag)
+
+    def _find_once(self, *, tag, version, device_config):
         if self.found is not None:
             return self.found
-        version = self.commits.get(group_tag)
         return self.staged.get((tag, version))
 
     def _stage(self, *, tag, manifest):
@@ -202,8 +208,9 @@ def _manifest(*, tp_rank=0, version="v1", storages=None):
     )
 
 
-def _vote_failing_at(failing_call=None, peer_payload=None):
-    """Two ranks; raises on an error ballot, or for a peer at ``failing_call``."""
+def _vote_failing_at(failing_call=None, peer_payload=None, *, peer_payload_at=None):
+    """Two ranks; raises on an error ballot, or for a peer at ``failing_call``.
+    The peer votes ``peer_payload`` at vote ``peer_payload_at`` (every vote if None)."""
     calls = []
 
     def vote(*, group, ballot):
@@ -212,7 +219,7 @@ def _vote_failing_at(failing_call=None, peer_payload=None):
             raise RuntimeError(ballot.error)
         if len(calls) == failing_call:
             raise RuntimeError(f"rank 1 failed at vote {failing_call}")
-        if peer_payload is None:
+        if peer_payload is None or peer_payload_at not in (None, len(calls)):
             return [ballot, ballot]
         return [ballot, Ballot(payload=peer_payload)]
 
@@ -653,16 +660,18 @@ class TestSnapshotLoader(CustomTestCase):
         self.transport.published = {"proj": torch.zeros(16, dtype=torch.uint8)}
         self.source = _Source(LoadConfig(), found=(manifest, self.transport))
         self.vote = _vote_failing_at(
-            failing_vote, msgspec.msgpack.encode((1, True)) if peer_maps else None
+            failing_vote,
+            msgspec.msgpack.encode((1, True)) if peer_maps else None,
+            peer_payload_at=4,  # the load
         )
         model_config = _model_config()
 
         def install(*, skeleton, manifest, storages, spec, dry_run=False):
             self.assertTrue(skeleton.proj.weight.is_meta)
             if dry_run:
-                # Every rank agreed on the lookup before any builds a skeleton,
-                # whose constructor may run collectives.
-                self.assertEqual(len(self.vote.calls), 1)
+                # Every rank agreed on the version and the lookup before any
+                # builds a skeleton, whose constructor may run collectives.
+                self.assertEqual(len(self.vote.calls), 2)
                 self.assertEqual(self.transport.fetches, 0)
                 self.assertTrue(storages["proj"].is_meta)
                 self.assertEqual(
@@ -672,7 +681,7 @@ class TestSnapshotLoader(CustomTestCase):
                 if preflight_error is not None:
                     raise preflight_error
                 return skeleton
-            self.assertEqual(len(self.vote.calls), 2)  # the lookup, the preflight
+            self.assertEqual(len(self.vote.calls), 3)  # version, lookup, preflight
             self.assertFalse(storages["proj"].is_meta)
             skeleton.proj.weight = nn.Parameter(
                 storages["proj"].view(torch.float32).reshape(2, 2)
@@ -711,7 +720,7 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertIs(model, self.preflight_skeleton)
         self.assertFalse(model.post_processed)
         self.assertFalse(model.proj.quant_method.processed)
-        self.assertEqual(len(self.vote.calls), 3)  # lookup, preflight, load
+        self.assertEqual(len(self.vote.calls), 4)  # version, lookup, preflight, load
         self.source.close()
         self.assertFalse(self.transport.closed)
         torch.testing.assert_close(model.proj.weight, torch.zeros(2, 2))
@@ -915,18 +924,18 @@ class TestSnapshotLoader(CustomTestCase):
         self.assertEqual(self.transport.fetches, 0)
         # Attestation format is rejected BEFORE the lookup vote so no peer rank
         # can enter _build_skeleton() and deadlock in a constructor collective.
-        self.assertEqual(len(self.vote.calls), 1)
+        self.assertEqual(len(self.vote.calls), 2)
+        self.assertIn("attestation format 9", self.vote.calls[1].error)
 
     def test_reader_preflight_failure_votes_before_fetch(self):
-        for failures, error in (
-            ({"preflight_error": ValueError("bad manifest")}, "bad manifest"),
-            ({"failing_vote": 1}, "vote 1"),
+        for failures, error, votes in (
+            ({"preflight_error": ValueError("bad manifest")}, "bad manifest", 3),
+            ({"failing_vote": 2}, "vote 2", 2),
         ):
             with self.subTest(failures=failures):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self._read(**failures)
-                # A failed preflight votes after the lookup's vote.
-                votes = 1 if "failing_vote" in failures else 2
+                # A failed preflight votes after the version's and lookup's votes.
                 self.assertEqual(len(self.vote.calls), votes)
                 self.assertEqual(self.transport.fetches, 0)
                 self.assertTrue(self.transport.closed)
@@ -950,7 +959,7 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "allocate accelerator memory"),
         ):
             self._read()
-        self.assertEqual(len(self.vote.calls), 2)  # lookup, preflight
+        self.assertEqual(len(self.vote.calls), 3)  # version, lookup, preflight
         self.assertEqual(self.transport.fetches, 0)
         self.assertTrue(self.transport.closed)
 
@@ -959,12 +968,13 @@ class TestSnapshotLoader(CustomTestCase):
             ({"fetch_error": RuntimeError("fetch")}, "fetch", False),
             ({"install_error": RuntimeError("install")}, "install", True),
             ({"validate_error": RuntimeError("validate")}, "validate", True),
-            ({"failing_vote": 3}, "vote 3", True),
+            ({"failing_vote": 4}, "vote 4", True),
         ):
             with self.subTest(failures=failures):
                 with self.assertRaisesRegex(RuntimeError, error):
                     self._read(zero_copy=True, **failures)
-                self.assertEqual(len(self.vote.calls), 3)  # lookup, preflight, load
+                # version, lookup, preflight, load
+                self.assertEqual(len(self.vote.calls), 4)
                 if failures.get("failing_vote") is None:
                     self.assertIn(error, self.vote.calls[-1].error)
                 self.source.close()
@@ -984,61 +994,52 @@ class TestSnapshotLoader(CustomTestCase):
             self.assertRaisesRegex(RuntimeError, "published for LoadSpec"),
         ):
             _pre_load(source, _model_config())
-        self.assertIn("published for LoadSpec", vote.calls[0].error)
+        self.assertIsNone(vote.calls[0].error)  # the version vote
+        self.assertIn("published for LoadSpec", vote.calls[1].error)
         self.assertEqual(transport.fetches, 0)
         self.assertTrue(transport.closed)
 
     def test_pre_load_check_votes_on_every_outcome_but_the_rank(self):
         ballots = []
-        manifest = _manifest(tp_rank=1)
+
+        def vote(*, group, ballot):
+            ballots.append(ballot)
+            if ballot.error is not None:
+                raise RuntimeError(ballot.error)
+            return [ballot, ballot]
+
         failing = _Source(LoadConfig())
-        failing._find_once = mock.Mock(side_effect=OSError("daemon socket refused"))
-        found = _Source(LoadConfig(), found=(manifest, _MemoryTransport()))
-        cases = [
-            (_Source(LoadConfig()), 0, 2),
-            (_Source(LoadConfig()), 1, 2),
-            (failing, 0, 2),
-            (found, 1, 2),
-            (_Source(LoadConfig()), 0, 4),
-        ]
-        with (
-            mock.patch.object(
-                snapshot_loader, "vote", lambda *, group, ballot: ballots.append(ballot)
-            ),
-            mock.patch.object(load_diff, "preflight"),
-            mock.patch.object(validator, "preflight"),
-            mock.patch.object(validator, "record_construction"),
-        ):
-            for loader, rank, size in cases:
+        failing._find_committed = mock.Mock(side_effect=OSError("daemon refused"))
+        with mock.patch.object(snapshot_loader, "vote", vote):
+            for loader, rank, size in (
+                (_Source(LoadConfig()), 0, 2),
+                (_Source(LoadConfig()), 1, 2),
+                (_Source(LoadConfig()), 0, 4),
+            ):
                 with _topology(rank, size):
-                    _pre_load(loader, _model_config())
-        for i in (0, 1, 3, 4):
-            self.assertIsNone(ballots[i].error)
+                    self.assertIsNone(_pre_load(loader, _model_config()))
+            with _topology(0, 2), self.assertRaisesRegex(RuntimeError, "refused"):
+                _pre_load(failing, _model_config())
+        # A miss votes once, and every rank but its own shard agrees.
+        self.assertEqual(len(ballots), 4)
         self.assertEqual(ballots[0].agree, ballots[1].agree)
-        self.assertIn("daemon socket refused", ballots[2].error)
-        # Rank 1 accepted its own manifest: the same load as rank 0, at version v1.
-        (
-            group,
-            version,
-            revision,
-            policy,
-            decision,
-            loader_role,
-            agree_extra,
-        ) = msgspec.msgpack.decode(ballots[3].agree)
+        self.assertNotEqual(ballots[2].agree, ballots[0].agree)
+        self.assertIn("daemon refused", ballots[3].error)
+        group, revision, policy, decision, loader_role = msgspec.msgpack.decode(
+            ballots[0].agree
+        )
+        self.assertEqual(group, _spec().digest(include_rank=False))
         self.assertEqual(
-            (revision, policy, decision, loader_role, agree_extra),
+            (revision, policy, decision, loader_role),
             (
                 1,
                 config.SNAPSHOT_POLICY_DIGEST,
                 "eligible",
                 ["snapshot", False, ["format", "auto"]],
-                b"",
             ),
         )
-        self.assertEqual(group, msgspec.msgpack.decode(ballots[0].agree)[0])
-        self.assertEqual(version, "v1")
-        self.assertNotEqual(ballots[4].agree, ballots[0].agree)
+        # The version is not agreed on: the leader's rides in its payload.
+        self.assertEqual(ballot_values(ballots[:1], str), [[""]])
 
         # Plain BaseModelLoader, SnapshotLoader(owner=False), and
         # SnapshotLoader(owner=True) must all disagree on lookup agree so ranks
@@ -1049,7 +1050,9 @@ class TestSnapshotLoader(CustomTestCase):
             mock.patch.object(
                 snapshot_loader,
                 "vote",
-                side_effect=lambda *, group, ballot: role_ballots.append(ballot),
+                side_effect=lambda *, group, ballot: (
+                    role_ballots.append(ballot) or [ballot, ballot]
+                ),
             ),
         ):
             for ldr in (
@@ -1060,20 +1063,134 @@ class TestSnapshotLoader(CustomTestCase):
                 _pre_load(ldr, _model_config())
         self.assertEqual(len({b.agree for b in role_ballots}), 3)
 
-        # When the ranks reject the load, a rank that found a snapshot releases it.
+        # When the ranks reject the lookup, a rank that found a snapshot releases it.
         transport = _MemoryTransport()
-        rejected = _Source(LoadConfig(), found=(manifest, transport))
+        rejected = _Source(LoadConfig(), found=(_manifest(), transport))
         with (
-            _topology(tp_rank=1),
-            mock.patch.object(load_diff, "preflight"),
+            _topology(tp_rank=0),
             mock.patch.object(validator, "preflight"),
-            mock.patch.object(validator, "record_construction"),
-            mock.patch.object(snapshot_loader, "vote", vote := _vote_failing_at(1)),
+            mock.patch.object(snapshot_loader, "vote", vote := _vote_failing_at(2)),
         ):
             with self.assertRaises(RuntimeError):
                 _pre_load(rejected, _model_config())
-        self.assertIsNone(vote.calls[0].error)  # rejected by a peer, not locally
+        self.assertIsNone(vote.calls[1].error)  # rejected by a peer, not locally
         self.assertTrue(transport.closed)
+
+    def _lookup_as_rank_1(self, source, *, leader_version="v1", peer=None):
+        """pre_load_check on rank 1, the leader (rank 0) having read
+        ``leader_version``; the leader votes ``peer`` on the lookup."""
+        calls = []
+
+        def vote(*, group, ballot):
+            calls.append(ballot)
+            if ballot.error is not None:
+                raise RuntimeError(ballot.error)
+            if len(calls) == 1:
+                leader = msgspec.msgpack.encode((1, leader_version))
+                return [Ballot(agree=ballot.agree, payload=leader), ballot]
+            if len(calls) == 2 and peer is not None:
+                return [Ballot(agree=ballot.agree, payload=peer), ballot]
+            return [ballot, ballot]
+
+        group = SimpleNamespace(rank_in_group=1, world_size=2)
+        with (
+            _topology(tp_rank=1),
+            mock.patch.object(snapshot_loader, "vote", vote),
+            mock.patch.object(load_diff, "preflight"),
+            mock.patch.object(validator, "preflight"),
+            mock.patch.object(validator, "record_construction"),
+        ):
+            return _pre_load(source, _model_config(), group=group), calls
+
+    def test_every_rank_looks_up_the_leaders_version(self):
+        # Rank 1's own marker already moved on to v2: it still loads the
+        # leader's v1, so an announce between the ranks' reads cannot split them.
+        v1, v2 = _manifest(tp_rank=1, version="v1"), _manifest(tp_rank=1, version="v2")
+        tag = _spec_digest(tp_rank=1)
+        source = _Source(
+            LoadConfig(),
+            staged={(tag, "v1"): (v1, _MemoryTransport()), (tag, "v2"): (v2, None)},
+            commits={_spec(tp_rank=1).digest(include_rank=False): "v2"},
+        )
+        source._find_committed = mock.Mock(wraps=source._find_committed)
+        manifest, calls = self._lookup_as_rank_1(source)
+        self.assertIs(manifest, v1)
+        source._find_committed.assert_not_called()  # only the leader reads it
+        self.assertEqual(len(calls), 3)  # version, lookup, preflight
+        self.assertEqual(msgspec.msgpack.decode(calls[1].agree), ["v1", 1])
+        self.assertEqual(ballot_values(calls[1:2], bool, bytes), [[True, b""]])
+
+    def test_a_version_gone_before_every_rank_found_it_loads_raw(self):
+        tag = _spec_digest(tp_rank=1)
+        for name, staged, peer in (
+            # The owner retracted v1 after the leader read it.
+            ("this rank misses", {}, None),
+            ("a peer misses", None, msgspec.msgpack.encode((1, False, b""))),
+        ):
+            with self.subTest(name):
+                transport = _MemoryTransport()
+                if staged is None:
+                    staged = {(tag, "v1"): (_manifest(tp_rank=1), transport)}
+                source = _Source(LoadConfig(), staged=staged)
+                manifest, calls = self._lookup_as_rank_1(source, peer=peer)
+                self.assertIsNone(manifest)
+                self.assertEqual(len(calls), 2)  # no preflight: every rank is raw
+                self.assertTrue(source._ready_for_load)
+                self.assertIsNone(source._manifest)
+                self.assertEqual(transport.closed, bool(staged))
+
+    def test_ranks_that_find_the_version_through_different_sources_stop(self):
+        tag = _spec_digest(tp_rank=1)
+        transport = _MemoryTransport()
+        source = _Source(
+            LoadConfig(), staged={(tag, "v1"): (_manifest(tp_rank=1), transport)}
+        )
+        source._lookup_agree_extra = lambda *, spec, manifest: b"vmm_fd"
+        peer = msgspec.msgpack.encode((1, True, b"torch_ipc"))
+        with self.assertRaisesRegex(RuntimeError, "different source details"):
+            self._lookup_as_rank_1(source, peer=peer)
+        self.assertTrue(transport.closed)
+
+    def test_a_source_must_return_the_version_asked_for(self):
+        transport = _MemoryTransport()
+        source = _Source(
+            LoadConfig(), found=(_manifest(tp_rank=1, version="v2"), transport)
+        )
+        with self.assertRaisesRegex(RuntimeError, "version v2, expected v1"):
+            self._lookup_as_rank_1(source)
+        self.assertTrue(transport.closed)
+
+    def test_a_snapshot_spec_records_the_rocm_moe_layout_whatever_the_transport(self):
+        from sglang.srt.layers.quantization import unquant
+        from sglang.srt.platforms import current_platform
+        from sglang.srt.weight_cache.transport import weight_cache_quant_hash
+
+        def quant_hash(**kwargs):
+            return weight_cache_quant_hash(
+                "", None, transport=None, moe_runner_backend="auto", **kwargs
+            )
+
+        with (
+            mock.patch.object(current_platform, "is_rocm", return_value=True),
+            mock.patch.object(unquant, "_skip_aiter_unquant", False),
+        ):
+            with mock.patch.object(unquant, "_use_aiter", True):
+                shuffled = quant_hash(any_transport=True)
+            with mock.patch.object(unquant, "_use_aiter", False):
+                row_major = quant_hash(any_transport=True)
+                ipc = quant_hash()
+        self.assertNotEqual(shuffled, row_major)
+        # Without a vmm_fd transport the IPC fingerprint stays as it was.
+        self.assertNotIn(ipc, (shuffled, row_major))
+        with (
+            _topology(),
+            mock.patch.object(snapshot_loader, "vote", _vote_failing_at()),
+            mock.patch.object(
+                snapshot_loader, "build_load_spec", wraps=build_load_spec
+            ) as build,
+        ):
+            _pre_load(_Source(LoadConfig()), _model_config())
+        self.assertIs(build.call_args.kwargs["any_transport"], True)
 
     def test_pre_load_check_votes_on_build_failure_before_lookup(self):
         source = _Source(LoadConfig())
@@ -1206,8 +1323,8 @@ class TestSnapshotLoader(CustomTestCase):
                 settings=config.SnapshotSettings(elastic_ep=True),
             )
         eligible, refused = (msgspec.msgpack.decode(b.agree) for b in vote.calls)
-        self.assertEqual(eligible[:4], refused[:4])
-        self.assertEqual((eligible[4], refused[4]), ("eligible", "raw_only"))
+        self.assertEqual(eligible[:3], refused[:3])
+        self.assertEqual((eligible[3], refused[3]), ("eligible", "raw_only"))
 
     def test_a_settings_error_reaches_the_vote(self):
         vote = _vote_failing_at()
@@ -1286,7 +1403,22 @@ class TestSnapshotLoader(CustomTestCase):
             side_effect=[snapshot_loader.Pending(1.0), (manifest, transport)]
         )
         with mock.patch.object(snapshot_loader.time, "sleep") as sleep:
-            self.assertIs(source.lookup(spec=_spec(), device_config=_CPU), manifest)
+            self.assertIs(
+                source.lookup(spec=_spec(), device_config=_CPU, version="v1"),
+                manifest,
+            )
+        sleep.assert_called_once_with(1.0)
+        source._find_once.assert_called_with(
+            tag=_spec().digest(), version="v1", device_config=_CPU
+        )
+
+    def test_the_leader_waits_for_a_pending_marker(self):
+        source = _Source(LoadConfig(), max_pending_wait=10)
+        source._find_committed = mock.Mock(
+            side_effect=[snapshot_loader.Pending(1.0), "v1"]
+        )
+        with mock.patch.object(snapshot_loader.time, "sleep") as sleep:
+            self.assertEqual(source.committed_version(spec=_spec()), "v1")
         sleep.assert_called_once_with(1.0)
 
     def test_lookup_waits_on_pending_until_the_deadline(self):
@@ -1303,24 +1435,29 @@ class TestSnapshotLoader(CustomTestCase):
             ) as sleep,
             self.assertRaisesRegex(RuntimeError, "did not publish within 12 s"),
         ):
-            source.lookup(spec=_spec(), device_config=_CPU)
+            source.lookup(spec=_spec(), device_config=_CPU, version="v1")
         # It uses the time left, and never sleeps past the deadline.
         self.assertEqual([c.args[0] for c in sleep.call_args_list], [5.0, 5.0, 2.0])
 
     def test_a_source_that_cannot_serve_stops_every_rank(self):
-        source = _Source(LoadConfig())
-        source._find_once = mock.Mock(side_effect=RuntimeError("daemon out of memory"))
-        vote = _vote_failing_at()
-        with (
-            _topology(),
-            mock.patch.object(snapshot_loader, "vote", vote),
-            self.assertRaisesRegex(RuntimeError, "out of memory"),
-        ):
-            _pre_load(source, _model_config())
-        self.assertIn("out of memory", vote.calls[0].error)
-        # No rank falls back to a raw load.
-        with self.assertRaisesRegex(RuntimeError, "pre_load_check"):
-            source.load_model(model_config=_model_config(), device_config=_CPU)
+        oom = RuntimeError("daemon out of memory")
+        for failing, at in (("_find_committed", 0), ("_find_once", 1)):
+            with self.subTest(failing=failing):
+                source = _Source(LoadConfig())
+                source._find_committed = mock.Mock(return_value="v1")
+                setattr(source, failing, mock.Mock(side_effect=oom))
+                vote = _vote_failing_at()
+                with (
+                    _topology(),
+                    mock.patch.object(snapshot_loader, "vote", vote),
+                    self.assertRaisesRegex(RuntimeError, "out of memory"),
+                ):
+                    _pre_load(source, _model_config())
+                self.assertEqual(len(vote.calls), at + 1)
+                self.assertIn("out of memory", vote.calls[at].error)
+                # No rank falls back to a raw load.
+                with self.assertRaisesRegex(RuntimeError, "pre_load_check"):
+                    source.load_model(model_config=_model_config(), device_config=_CPU)
 
     def test_load_diff_and_validator_share_only_the_schema(self):
         # A validator built on load-diff's logic would only check what load-diff did.

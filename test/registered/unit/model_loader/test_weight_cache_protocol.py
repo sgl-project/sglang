@@ -235,8 +235,28 @@ class TestLoadSpec(CustomTestCase):
                     "lora_backend",
                 ),
                 # Environment.
-                *("device_capability", "torch_version"),
+                *("device_capability", "torch_version", "code_versions"),
             ),
+        )
+
+    def test_the_spec_records_the_code_that_post_processes_weights(self):
+        import importlib.metadata
+
+        from sglang.srt.weight_cache import protocol
+        from sglang.version import __version__
+
+        def version(name):
+            if name == "flashinfer-python":
+                return "1.2"
+            raise importlib.metadata.PackageNotFoundError(name)
+
+        protocol._code_versions.cache_clear()
+        self.addCleanup(protocol._code_versions.cache_clear)
+        with mock.patch.object(protocol.importlib.metadata, "version", version):
+            stamp = protocol.compute_env_stamp()
+        # A new release of sglang or of a kernel library starts cold.
+        self.assertEqual(
+            stamp["code_versions"], f"sglang={__version__};flashinfer-python=1.2"
         )
 
     def test_wire_schema_round_trips_and_rejects_unknown_fields(self):
@@ -856,6 +876,7 @@ class TestLoadSpecMismatches(CustomTestCase):
             ("fp8_gemm_runner_backend", "cutlass"),
             ("device_capability", "0.0"),
             ("torch_version", "0.0.0"),
+            ("code_versions", "sglang=0.0.0"),
         ):
             with self.subTest(field=field):
                 other = {**base, field: value}
