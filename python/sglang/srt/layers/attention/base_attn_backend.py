@@ -183,6 +183,9 @@ class AttentionBackend(ABC):
         """Whether metadata preparation has host work required on every replay."""
         return False
 
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self.requires_eager_metadata
+
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
         inputs constant per replay key), else the reason it may not."""
