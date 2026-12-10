@@ -31,6 +31,7 @@ from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
 )
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import temp_dir_if_disabled
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.multimodal.media_budget import check_decoded_bytes
 from sglang.srt.utils.json_response import orjson_response
 
 logger = init_logger(__name__)
@@ -147,12 +148,13 @@ _MULTIPART_RESERVED_KEYS = frozenset(
 )
 
 
-def _decode_uploaded_rgb(path: str, camera_name: str) -> Image.Image:
+def _decode_uploaded_rgb(path: str) -> Image.Image:
     try:
         with Image.open(path) as image:
+            check_decoded_bytes(image.width * image.height * 3)
             return image.convert("RGB")
-    except (OSError, TypeError, SyntaxError) as exc:
-        raise ValueError(f"invalid uploaded image for {camera_name!r}: {exc}") from exc
+    except (OSError, TypeError, SyntaxError, Image.DecompressionBombError):
+        raise ValueError("invalid uploaded image") from None
 
 
 def _multipart_camera_name(field_name: str, fallback_camera: str | None) -> str:
@@ -225,7 +227,7 @@ async def _multipart_motubrain2_payload(
                 fallback_name="upload.bin",
             )
             uploaded_cameras.setdefault(camera_name, []).append(
-                _decode_uploaded_rgb(saved_path, camera_name)
+                _decode_uploaded_rgb(saved_path)
             )
             continue
         if key in _MULTIPART_RESERVED_KEYS:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import dataclasses
 import io
 import itertools
@@ -25,6 +26,11 @@ from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.srt.multimodal.media_budget import (
+    charge_base64,
+    check_decoded_bytes,
+    ensure_media_budget,
+)
 
 
 def pack_numpy_payload(obj):
@@ -81,10 +87,15 @@ def _decode_b64_image(payload: dict[str, Any]) -> Image.Image:
         raise ValueError("image payload requires b64_json")
     if isinstance(data, str) and "," in data and data.startswith("data:"):
         data = data.split(",", 1)[1]
+    if not isinstance(data, (str, bytes, bytearray)):
+        raise ValueError("invalid base64 image payload")
+    charge_base64(data)
     try:
-        return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
-    except (OSError, TypeError, SyntaxError) as exc:
-        raise ValueError(f"invalid base64 image payload: {exc}") from exc
+        with Image.open(io.BytesIO(base64.b64decode(data))) as image:
+            check_decoded_bytes(image.width * image.height * 3)
+            return image.convert("RGB")
+    except (OSError, binascii.Error, SyntaxError, Image.DecompressionBombError):
+        raise ValueError("invalid base64 image payload") from None
 
 
 def _decode_tensor_payload(payload: dict[str, Any]) -> Any:
@@ -149,6 +160,7 @@ def _normalize_image_value(value: Any) -> Any:
     return value
 
 
+@ensure_media_budget()
 def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
     normalized = dict(observation)
     images = normalized.get("images")
