@@ -53,9 +53,6 @@ def causal_conv1d_update_xpu_dispatch(
 class XpuGDNKernel(TritonGDNKernel):
     """Standalone SYCL GDN recurrence, with Triton for unsupported prefill modes."""
 
-    # Its verify keeps batch-position scratch.
-    supports_request_scratch = False
-
     supports_packed_decode = False
     supports_strided_target_verify_qkv = False
     defers_prefill_gates = True

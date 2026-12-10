@@ -75,21 +75,6 @@ _REPLAY_USE_PTX = torch.version.hip is None
 
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
-    # Verify writes scratch at the forward's verify_scratch_rows, strided per
-    # request unit, once the pool keeps it per request unit
-    # (linear/verify_scratch_writers.py). A subclass with writers of its own
-    # declares again.
-    supports_request_scratch: bool = False
-    # Its kernels bind XPU variants that keep batch-position verify scratch.
-    request_scratch_refused_on_xpu: bool = False
-
-    def request_scratch_verify_kernels(self) -> dict:
-        """Verify kernels by role, each checked for request-scratch support."""
-        return {}
-
-    def fall_back_to_request_scratch_kernels(self) -> None:
-        """Swap verify kernels that cannot address request scratch for ones
-        that can, where this backend has one."""
 
     @classmethod
     def validate_mis_support(cls, server_args) -> None:
@@ -1269,7 +1254,6 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
     """Attention backend wrapper for Mamba2Mixer kernels."""
 
     needs_cpu_seq_lens: bool = False
-    supports_request_scratch: bool = True
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)

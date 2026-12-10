@@ -106,8 +106,6 @@ class InklingShortConvAttnBackend(ShortConvAttnBackend):
     # int32 matches the pool and the conv kernels; an int64 view would re-run a
     # narrowing cast in every conv layer.
     cache_indices_dtype: torch.dtype = torch.int32
-    # Its verify writers and commits keep batch-position scratch.
-    supports_request_scratch: bool = False
     # Fully device-side extend path, so the ZAYA1-style host mirrors would only
     # add a device->host sync per step.
     needs_extend_host_mirrors: bool = False
