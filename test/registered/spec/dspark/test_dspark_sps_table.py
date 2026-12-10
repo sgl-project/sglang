@@ -13,7 +13,9 @@ from sglang.srt.speculative.dspark_components.dspark_planner import (
     compute_verify_token_budget,
 )
 from sglang.srt.speculative.dspark_components.dspark_sps import (
+    SpsAdditiveCostTable,
     SpsCostTable,
+    build_additive_sps_table_from_graph_latencies,
     build_sps_table_from_graph_latencies,
     build_uninitialized_sps_table,
     is_uninitialized_sps_table,
@@ -186,8 +188,11 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
 
         # Simulate a non-zero rank whose local runner dropped all tiers
         # (e.g. zero-duration samples): it must still enter broadcast_object
-        # and install rank 0's (tier_id, latency_s) pairs.
-        rank0_items = [(8, 0.010), (32, 0.020), (64, 0.040)]
+        # and install rank 0's (tier_id, latency_s) and draft (bs, latency_s) pairs.
+        rank0_payload = (
+            [(8, 0.010), (32, 0.020), (64, 0.040)],
+            [(1, 0.002), (4, 0.003)],
+        )
         broadcast_calls = []
 
         class _FakeTpGroup:
@@ -196,7 +201,7 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
 
             def broadcast_object(self, obj, src=0):
                 broadcast_calls.append((obj, src))
-                return rank0_items
+                return rank0_payload
 
         worker = object.__new__(DSparkWorkerV2)
         worker._verify_planner = planner
@@ -207,27 +212,97 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
                 decode_cuda_graph_runner=SimpleNamespace(ragged_tier_latencies_s={})
             )
         )
+        worker.draft_model_runner = SimpleNamespace(
+            decode_cuda_graph_runner=SimpleNamespace(dspark_draft_bs_latencies_s={})
+        )
 
-        with (
-            patch(
-                "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_parallel",
-                return_value=SimpleNamespace(tp_group=_FakeTpGroup(), tp_rank=1),
-            ),
-            patch(
-                "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_schedule",
-                return_value=SimpleNamespace(max_running_requests=8),
-            ),
+        with patch(
+            "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_parallel",
+            return_value=SimpleNamespace(tp_group=_FakeTpGroup(), tp_rank=1),
         ):
             worker._maybe_install_auto_profiled_sps_table()
 
-        self.assertEqual(broadcast_calls, [([], 0)])
+        self.assertEqual(broadcast_calls, [(([], []), 0)])
         self.assertFalse(planner.is_verify_all)
-        self.assertEqual(
-            planner._budget_planner.sps_table.sample_batch_tokens, [1, 9, 33]
-        )
+        self.assertIsInstance(planner._budget_planner.sps_table, SpsAdditiveCostTable)
         self.assertAlmostEqual(
-            planner._budget_planner.sps_table.lookup(32), 50.0, places=6
+            planner._budget_planner.sps_table.step_time(num_reqs=2, budget=30),
+            0.023,
+            places=6,
         )
+
+    def test_additive_auto_profile_includes_draft_time_in_tier_choice(self):
+        cfg = DSparkScheduleConfig(gamma=7)
+        survival = torch.full((2, 7), 0.9, dtype=torch.float32)
+        target_only = build_sps_table_from_graph_latencies(
+            tier_latencies_s={8: 0.001, 16: 0.002},
+        )
+        with_draft = build_additive_sps_table_from_graph_latencies(
+            tier_latencies_s={8: 0.001, 16: 0.002},
+            draft_bs_latencies_s={1: 0.0002, 2: 0.00025},
+        )
+        target_only_decision = compute_verify_token_budget(
+            history_survival_probs=survival,
+            sps_table=target_only,
+            cfg=cfg,
+        )
+        with_draft_decision = compute_verify_token_budget(
+            history_survival_probs=survival,
+            sps_table=with_draft,
+            cfg=cfg,
+        )
+        # Without draft time, tier 8 beats tier 16 (7400 vs 7300 tok/s);
+        # with 0.25 ms draft time, verify-all tier 16 wins (~6489 vs 5920 tok/s).
+        self.assertEqual(2 + target_only_decision.budget, 8)
+        self.assertEqual(2 + with_draft_decision.budget, 16)
+
+    def test_missing_draft_timings_keeps_verify_all_fallback(self):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        planner = object.__new__(DSparkVerifyPlanner)
+        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
+        planner._dynamic_graph_tier = True
+        planner._dp_tier_gather_enabled = False
+        planner._is_verify_all = True
+        planner._uniform_layout_cache = {}
+        planner._budget_planner = HostConfidenceBudgetPlanner(
+            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
+            cfg=DSparkScheduleConfig(gamma=7),
+            model_runner=SimpleNamespace(),
+            relay_lag_steps=0,
+        )
+
+        class _FakeTpGroup:
+            rank_in_group = 0
+            world_size = 1
+
+            def broadcast_object(self, obj, src=0):
+                return obj
+
+        worker = object.__new__(DSparkWorkerV2)
+        worker._verify_planner = planner
+        worker._simulate_acc_len = -1.0
+        worker.verify_num_draft_tokens = 8
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                decode_cuda_graph_runner=SimpleNamespace(
+                    ragged_tier_latencies_s={8: 0.010, 32: 0.020}
+                )
+            )
+        )
+        worker.draft_model_runner = SimpleNamespace(
+            decode_cuda_graph_runner=None
+        )
+
+        with patch(
+            "sglang.srt.speculative.dspark_components.dspark_worker_v2.get_parallel",
+            return_value=SimpleNamespace(tp_group=_FakeTpGroup(), tp_rank=0),
+        ):
+            worker._maybe_install_auto_profiled_sps_table()
+
+        self.assertTrue(planner.is_verify_all)
 
 
     def test_non_dspark_algorithm_disables_auto_sps_profile(self):

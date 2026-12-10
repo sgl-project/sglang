@@ -492,6 +492,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._pending_ragged_profile_tiers: dict[
             int, tuple[int, ShapeKey, Optional[Callable[[], None]]]
         ] = {}
+        # Median replay latency (seconds) per captured DSpark draft batch size.
+        self.dspark_draft_bs_latencies_s: dict[int, float] = {}
+        self._pending_dspark_draft_profile_bs: dict[
+            int, tuple[int, ShapeKey, Optional[Callable[[], None]]]
+        ] = {}
         if self.ragged_verify_mode and (
             self.enable_two_batch_overlap
             or model_runner.lora_manager is not None
@@ -1447,6 +1452,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         self._profiler = None
         if self._pending_ragged_profile_tiers:
             self._profile_captured_ragged_tiers()
+        if self._pending_dspark_draft_profile_bs:
+            self._profile_captured_dspark_draft_bs()
 
     def _capture_one_stream(self) -> None:
         avail_mem = get_available_gpu_memory(
@@ -1660,6 +1667,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         shape_key,
                         post_warmup_hook,
                     )
+                elif self._should_profile_dspark_draft_bs(
+                    bs=bs,
+                    variant_label=variant_label,
+                ):
+                    self._pending_dspark_draft_profile_bs[int(bs)] = (
+                        num_tokens,
+                        shape_key,
+                        post_warmup_hook,
+                    )
 
     def _should_profile_ragged_tier(
         self,
@@ -1674,6 +1690,23 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
             and not get_spec().speculative_dspark_sps_table_path
             and num_tokens not in self._pending_ragged_profile_tiers
+            and variant_label in (None, "nolora")
+        )
+
+    def _should_profile_dspark_draft_bs(
+        self,
+        *,
+        bs: int,
+        variant_label: Optional[str],
+    ) -> bool:
+        return (
+            not self.ragged_verify_mode
+            and self.model_runner.is_draft_worker
+            and self.model_runner.spec_algorithm.is_dspark()
+            and is_cuda_alike()
+            and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
+            and not get_spec().speculative_dspark_sps_table_path
+            and bs not in self._pending_dspark_draft_profile_bs
             and variant_label in (None, "nolora")
         )
 
@@ -1697,25 +1730,49 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 attn_backend.init_forward_metadata_out_graph(
                     forward_batch, in_capture=True
                 )
-                self._profile_captured_ragged_tier(
+                median_s = self._time_captured_graph(
                     shape_key=shape_key,
                     forward_batch=forward_batch,
-                    num_tokens=num_tokens,
                     post_warmup_hook=post_warmup_hook,
                 )
+                if median_s is not None:
+                    self.ragged_tier_latencies_s[int(num_tokens)] = median_s
         self.buffers.reset_index_buffers()
 
-    def _profile_captured_ragged_tier(
+    def _profile_captured_dspark_draft_bs(self) -> None:
+        """Time captured DSpark draft decode CUDA graphs after graph_capture() exits."""
+        pending = sorted(self._pending_dspark_draft_profile_bs.items())
+        self._pending_dspark_draft_profile_bs.clear()
+        for bs, (num_tokens, shape_key, post_warmup_hook) in pending:
+            forward_batch, attn_backend, _ = self.capture_prepare(
+                bs, num_tokens=num_tokens
+            )
+            with forward_context(
+                ForwardContext(attn_backend=attn_backend),
+                forward_batch=forward_batch,
+            ):
+                attn_backend.init_forward_metadata_out_graph(
+                    forward_batch, in_capture=True
+                )
+                median_s = self._time_captured_graph(
+                    shape_key=shape_key,
+                    forward_batch=forward_batch,
+                    post_warmup_hook=post_warmup_hook,
+                )
+                if median_s is not None:
+                    self.dspark_draft_bs_latencies_s[int(bs)] = median_s
+        self.buffers.reset_index_buffers()
+
+    def _time_captured_graph(
         self,
         *,
         shape_key: ShapeKey,
         forward_batch: ForwardBatch,
-        num_tokens: int,
         post_warmup_hook: Optional[Callable[[], None]],
         warmup_iters: int = 1,
         measure_iters: int = 5,
-    ) -> None:
-        """Time a freshly captured ragged target-verify CUDA graph tier."""
+    ) -> Optional[float]:
+        """Time a freshly captured CUDA graph and return median latency in seconds."""
         torch.cuda.synchronize()
         get_parallel().tp_group.barrier()
         stream = torch.cuda.current_stream()
@@ -1740,7 +1797,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         if samples_s:
             median_s = float(statistics.median(samples_s))
             if median_s > 0.0:
-                self.ragged_tier_latencies_s[int(num_tokens)] = median_s
+                return median_s
+        return None
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:
         # An idle DP rank replays a fabricated batch whose count may not reach

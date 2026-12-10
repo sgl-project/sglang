@@ -214,3 +214,74 @@ def build_sps_table_from_graph_latencies(
         int(max_batch_tokens) if max_batch_tokens is not None else tiers[-1],
     )
     return profile_sps_table(probes=probes, max_batch_tokens=resolved_max)
+
+
+def _build_round_up_step_probes(
+    latencies_by_size: dict[int, float],
+    *,
+    size_name: str,
+) -> tuple[list[int], list[float]]:
+    """Build piecewise-constant (probes, values) for integer round-up dispatch."""
+    if not latencies_by_size:
+        raise ValueError(f"Expected at least one captured {size_name} latency.")
+    sorted_items = sorted(latencies_by_size.items(), key=lambda item: item[0])
+    sizes: list[int] = []
+    enveloped_s: list[float] = []
+    running_max_s = 0.0
+    for size, latency_s in sorted_items:
+        size = int(size)
+        latency_s = float(latency_s)
+        if size < 1:
+            raise ValueError(f"{size_name} must be >= 1, got {size}.")
+        if latency_s <= 0.0:
+            raise ValueError(
+                f"{size_name} latency must be > 0, got {latency_s} for {size}."
+            )
+        running_max_s = max(running_max_s, latency_s)
+        sizes.append(size)
+        enveloped_s.append(running_max_s)
+
+    probes: list[int] = []
+    values: list[float] = []
+    for idx, (size, lat_s) in enumerate(zip(sizes, enveloped_s)):
+        left_edge = 1 if idx == 0 else sizes[idx - 1] + 1
+        probes.append(left_edge)
+        values.append(lat_s)
+        if size > left_edge:
+            probes.append(size)
+            values.append(lat_s)
+    if len(probes) == 1:
+        probes.append(probes[0] + 1)
+        values.append(values[0])
+    return probes, values
+
+
+def build_additive_sps_table_from_graph_latencies(
+    *,
+    tier_latencies_s: dict[int, float],
+    draft_bs_latencies_s: dict[int, float],
+) -> SpsAdditiveCostTable:
+    """Build an SpsAdditiveCostTable from captured target verify and draft graphs.
+
+    Both target ragged-verify tiers (indexed by ``m = num_reqs + budget``) and
+    draft decode graphs (indexed by ``bs = num_reqs``) dispatch by rounding up
+    to the smallest captured size ``>=`` the runtime count. Encoding each tier's
+    ``[prev_size + 1, size]`` interval with identical endpoint values makes
+    piecewise-linear ``SpsAdditiveCostTable`` evaluation exact on every integer
+    request count and token budget while including additive draft latency.
+    """
+    m_probes, theta_seconds = _build_round_up_step_probes(
+        tier_latencies_s, size_name="tier num_tokens"
+    )
+    bs_probes, draft_seconds = _build_round_up_step_probes(
+        draft_bs_latencies_s, size_name="draft bs"
+    )
+    bias_seconds = draft_seconds[0]
+    alpha_seconds = [lat_s - bias_seconds for lat_s in draft_seconds]
+    return SpsAdditiveCostTable(
+        bias_seconds=bias_seconds,
+        bs_probes=bs_probes,
+        alpha_seconds=alpha_seconds,
+        m_probes=m_probes,
+        theta_seconds=theta_seconds,
+    )
