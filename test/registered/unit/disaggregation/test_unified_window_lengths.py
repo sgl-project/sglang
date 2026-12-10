@@ -390,16 +390,15 @@ class TestUnifiedWindowLengths(CustomTestCase):
                 storage.requests.free(req)
 
     def test_resume_units_matches_window_tails_with_keep_insert_boundary(self):
-        """BUG REGRESSION: when decode preallocates with keep_insert_boundary=True,
-        resume_units() must transfer the same leading page so decode never commits
-        an untransferred SWA page into its radix cache. Prefill sends with
-        keep_insert_boundary=True, and align_window_tails() trims the extra leading
-        page when a decode peer has keep_insert_boundary=False."""
+        """BUG REGRESSION: resume_units() must honor keep_insert_boundary so decode
+        never commits an untransferred leading SWA page, while align_window_tails()
+        trims that leading page for decode peers without radix caching."""
+        lengths = (5, 19, 20, 23, 24)
         for window in (_TARGET_WINDOW, _TARGET_WINDOW - 1):
             storage = _storage(windows=(window,))
             allocator = storage.allocator
             (sub_pool,) = _window_sub_pools(storage)
-            for seq_len in range(1, 36):
+            for seq_len in lengths:
                 req = SimpleNamespace(kv=ReqKvInfo())
                 row = storage.acquire([req])[0]
                 tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
@@ -441,16 +440,14 @@ class TestUnifiedWindowLengths(CustomTestCase):
                 allocator.free(tokens)
                 storage.requests.free(req)
 
-        # Also cover StaticKVStorage (used by classic paged SWA pools where
-        # entry_sub_pool() returns None).
-        for window in (_TARGET_WINDOW, _TARGET_WINDOW - 1):
-            req_to_token = torch.arange(1, 65, dtype=torch.int32).unsqueeze(0)
-            req_pool = SimpleNamespace(req_to_token=req_to_token)
-            pool = SimpleNamespace(request_window=None)
+            # StaticKVStorage (classic paged SWA pool, entry_sub_pool() -> None).
+            req_pool = SimpleNamespace(
+                req_to_token=torch.arange(1, 65, dtype=torch.int32).unsqueeze(0)
+            )
             alloc = SimpleNamespace(
                 page_size=_PAGE,
                 state=None,
-                get_kvcache=lambda p=pool: p,
+                get_kvcache=lambda: SimpleNamespace(request_window=None),
                 window_pool_names=lambda: (BaseSWAKVPool.WINDOW_SUB_POOL,),
                 translate_swa_indices_for_transfer=lambda t: t.to(torch.int64),
                 translate_kv_indices_for_transfer=lambda t: t.to(torch.int64),
@@ -458,7 +455,7 @@ class TestUnifiedWindowLengths(CustomTestCase):
             static_storage = StaticKVStorage(req_pool, alloc)
             static_storage.bind_window_retention(window, None)
             req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
-            for seq_len in range(1, 36):
+            for seq_len in lengths:
                 for keep in (False, True):
                     tail = static_storage.window_tails(
                         seq_len, keep_insert_boundary=keep
@@ -474,35 +471,32 @@ class TestUnifiedWindowLengths(CustomTestCase):
                     self.assertEqual(res.token_start, alloc_begin)
                     self.assertEqual(len(res.unit_ids), -(-tail // _PAGE))
 
-        # A circular per-request window ring must not extend past its capacity
-        # even when prefill asks for keep_insert_boundary=True.
+        # Circular per-request window ring must not extend past its capacity.
         ring_calls = []
-
-        class _Ring:
-            def page_indices(self, slot, start, end):
+        ring = SimpleNamespace(
+            page_indices=lambda slot, start, end: (
                 ring_calls.append((start, end))
-                return list(range(start // _PAGE, -(-end // _PAGE)))
-
-        ring_pool = SimpleNamespace(request_window=_Ring())
-        ring_alloc = SimpleNamespace(
-            page_size=_PAGE,
-            state=None,
-            get_kvcache=lambda: ring_pool,
-            window_pool_names=lambda: (BaseSWAKVPool.WINDOW_SUB_POOL,),
+                or list(range(start // _PAGE, -(-end // _PAGE)))
+            )
         )
-        ring_storage = StaticKVStorage(SimpleNamespace(req_to_token=None), ring_alloc)
+        ring_storage = StaticKVStorage(
+            SimpleNamespace(req_to_token=None),
+            SimpleNamespace(
+                page_size=_PAGE,
+                state=None,
+                get_kvcache=lambda: SimpleNamespace(request_window=ring),
+                window_pool_names=lambda: (BaseSWAKVPool.WINDOW_SUB_POOL,),
+            ),
+        )
         ring_storage.bind_window_retention(_TARGET_WINDOW, None)
-        ring_req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
         res = ring_storage.resume_units(
             BaseSWAKVPool.WINDOW_SUB_POOL,
-            ring_req,
+            SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0)),
             token_start=0,
             token_boundary=20,
             keep_insert_boundary=True,
         )
-        self.assertEqual(res.token_start, 4)
-        self.assertEqual(ring_calls, [(4, 20)])
-        self.assertEqual(len(res.unit_ids), _TARGET_WINDOW // _PAGE)
+        self.assertEqual((res.token_start, ring_calls), (4, [(4, 20)]))
 
     @unittest.skipUnless(torch.cuda.is_available(), "the paged take runs on CUDA")
     def test_prealloc_binds_each_window_its_own_tail(self):

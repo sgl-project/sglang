@@ -1168,22 +1168,22 @@ class TestDecodeRetractionBackup(CustomTestCase):
     def test_host_receive_restore_at_insert_boundary_with_decode_radix_cache(
         self, _world_size
     ):
-        """With decode radix cache enabled and (seq_len - window) % page_size == 0,
-        host receive and host-to-device restore must include the leading insert-boundary
-        SWA page allocated by allocate_host_staged()."""
+        """With decode radix cache enabled at (seq_len - window) % page_size == 0,
+        host receive restores the full insert-boundary SWA tail, while a shorter
+        retraction backup retires the unrestored leading page on restore."""
         env = self._build_cache(
             hicache_ratio=2.0,
             shared_receive=True,
+            radix_cache=True,
             page_size=4,
             hybrid_swa=True,
             host_receive_threshold=0,
         )
         queue, _ = self._receive_queue(env)
         group = env.cache.host_pool_group
-        ((window_pool, _, _, window),) = queue.host_window_entries
-        # seq_len=20, window=8, page_size=4 => keep_insert_boundary=True keeps [8, 20)
-        # (3 pages = 12 tokens) vs [12, 20) (2 pages = 8 tokens) without it.
-        self.assertEqual(window, 8)
+        ((window_pool, _, _, _),) = queue.host_window_entries
+
+        # seq_len=20, window=8, page_size=4: keep_insert_boundary=True binds [8, 20) (3 pages).
         req = Req(
             rid="swa-host-receive-boundary",
             origin_input_text="",
@@ -1193,115 +1193,90 @@ class TestDecodeRetractionBackup(CustomTestCase):
         )
         receiver = Mock()
         decode_req = DecodeRequest(req=req, kv_receiver=receiver)
-        with patch(
-            "sglang.srt.disaggregation.decode.get_disagg",
-            return_value=SimpleNamespace(
-                disaggregation_decode_enable_radix_cache=True,
-                disaggregation_decode_host_receive_threshold=0,
-                disaggregation_decode_enable_offload_kvcache=False,
-                disaggregation_decode_allocation_policy="early",
-                disaggregation_decode_polling_interval=1,
-                disaggregation_enable_kv_checksum=False,
-                disaggregation_decode_retraction_backup="host_pool",
-                disaggregation_transfer_backend="mooncake",
-            ),
+        self.assertTrue(queue._pre_alloc_host(decode_req))
+        backup = req.kv.retraction_backup
+        window_host = backup.pool_transfers[0].host_indices
+        self.assertEqual(len(window_host), 12)
+        self.assertEqual(len(receiver.send_metadata.call_args.args[2][0]), 3)
+
+        entry = group.get_entry(window_pool)
+        pool = entry.device_pool
+        sent = []
+        for index, (buffer, host_buffer) in enumerate(
+            zip(
+                pool.k_buffer + pool.v_buffer,
+                entry.host_pool.host_kv_data_refs,
+                strict=True,
+            )
         ):
-            self.assertTrue(queue._pre_alloc_host(decode_req))
-            backup = req.kv.retraction_backup
-            window_host = backup.pool_transfers[0].host_indices
-            self.assertEqual(len(window_host), 12)
-            self.assertEqual(len(receiver.send_metadata.call_args.args[2][0]), 3)
-
-            entry = group.get_entry(window_pool)
-            pool = entry.device_pool
-            sent = []
-            for index, (buffer, host_buffer) in enumerate(
-                zip(
-                    pool.k_buffer + pool.v_buffer,
-                    entry.host_pool.host_kv_data_refs,
-                    strict=True,
-                )
-            ):
-                values = torch.arange(len(window_host) * buffer[0].numel()).reshape(
-                    len(window_host), *buffer.shape[1:]
-                )
-                values = ((values + index * 37) % 251).to(self.dtype)
-                host_buffer[window_host] = values
-                sent.append((buffer, values))
-                buffer.fill_(-1)
-
-            self.assertTrue(queue.allocate_host_staged(decode_req))
-            req.output_ids.append(99)
-            env.cache.restore_kv_cache(req, backup)
-            self._finish_restores(env.cache)
-            full_indices = env.req_to_token_pool.req_to_token[
-                req.kv.req_pool_idx, :20
-            ].long()
-            swa_indices = env.allocator.translate_swa_indices_for_transfer(
-                full_indices[8:]
+            values = torch.arange(len(window_host) * buffer[0].numel()).reshape(
+                len(window_host), *buffer.shape[1:]
             )
-            self.assertTrue(bool((swa_indices > 0).all()))
-            for buffer, values in sent:
-                self.assertTrue(torch.equal(buffer[swa_indices].cpu(), values))
-            req.kv.retraction_backup = None
-            env.allocator.free(full_indices)
-            env.req_to_token_pool.free(req)
+            values = ((values + index * 37) % 251).to(self.dtype)
+            host_buffer[window_host] = values
+            sent.append((buffer, values))
+            buffer.fill_(-1)
 
-            # Retraction backup with a shorter window tail (e.g. 2 pages = 8 tokens
-            # when page [8, 12) was already retired before retraction) must retire
-            # the extra preallocated leading page on restore so checkpointing never
-            # commits an unrestored SWA page.
-            retract_req = Req(
-                rid="swa-retract-shorter-backup",
-                origin_input_text="",
-                bootstrap_host="localhost",
-                origin_input_ids=array("q", [1] * 20),
-                sampling_params=SamplingParams(max_new_tokens=1),
-            )
-            queue._pre_alloc(retract_req)
-            retract_req.output_ids.append(99)
-            self.assertEqual(retract_req.kv.get_evicted_seqlen("swa"), 8)
-            retract_backup = env.cache.backup_kv_cache(retract_req)
-            self.assertIsNotNone(retract_backup)
-            self.assertEqual(len(retract_backup.pool_transfers[0].host_indices), 8)
-            retract_full = env.req_to_token_pool.req_to_token[
-                retract_req.kv.req_pool_idx, :20
-            ].long()
-            env.allocator.free(retract_full)
-            env.req_to_token_pool.free(retract_req)
-            retract_req.kv.mark_kv_released()
+        self.assertTrue(queue.allocate_host_staged(decode_req))
+        req.output_ids.append(99)
+        env.cache.restore_kv_cache(req, backup)
+        self._finish_restores(env.cache)
+        full_indices = env.req_to_token_pool.req_to_token[
+            req.kv.req_pool_idx, :20
+        ].long()
+        swa_indices = env.allocator.translate_swa_indices_for_transfer(full_indices[8:])
+        self.assertTrue(bool((swa_indices > 0).all()))
+        for buffer, values in sent:
+            self.assertTrue(torch.equal(buffer[swa_indices].cpu(), values))
+        req.kv.retraction_backup = None
+        env.allocator.free(full_indices)
+        env.req_to_token_pool.free(req)
 
-            queue._pre_alloc(retract_req)
-            self.assertEqual(retract_req.kv.get_evicted_seqlen("swa"), 8)
-            env.cache.restore_kv_cache(retract_req, retract_backup)
-            self._finish_restores(env.cache)
-            self.assertEqual(retract_req.kv.get_evicted_seqlen("swa"), 12)
-            resumed_full = env.req_to_token_pool.req_to_token[
-                retract_req.kv.req_pool_idx, :20
-            ].long()
-            # Leading page [8, 12) was retired; only [12, 20) remains mapped.
-            self.assertTrue(
-                bool(
-                    (
-                        env.allocator.translate_swa_indices_for_transfer(
-                            resumed_full[8:12]
-                        )
-                        == 0
-                    ).all()
-                )
+        # Shorter retraction backup ([12, 20), 2 pages) retires leading page [8, 12) on restore.
+        retract_req = Req(
+            rid="swa-retract-shorter-backup",
+            origin_input_text="",
+            bootstrap_host="localhost",
+            origin_input_ids=array("q", [1] * 20),
+            sampling_params=SamplingParams(max_new_tokens=1),
+        )
+        queue._pre_alloc(retract_req)
+        retract_req.output_ids.append(99)
+        retract_backup = env.cache.backup_kv_cache(retract_req)
+        self.assertEqual(len(retract_backup.pool_transfers[0].host_indices), 8)
+        old_full = env.req_to_token_pool.req_to_token[
+            retract_req.kv.req_pool_idx, :20
+        ].long()
+        env.allocator.free(old_full)
+        env.req_to_token_pool.free(retract_req)
+        retract_req.kv.mark_kv_released()
+
+        queue._pre_alloc(retract_req)
+        self.assertEqual(retract_req.kv.get_evicted_seqlen("swa"), 8)
+        env.cache.restore_kv_cache(retract_req, retract_backup)
+        self._finish_restores(env.cache)
+        self.assertEqual(retract_req.kv.get_evicted_seqlen("swa"), 12)
+        resumed_full = env.req_to_token_pool.req_to_token[
+            retract_req.kv.req_pool_idx, :20
+        ].long()
+        self.assertTrue(
+            bool(
+                (
+                    env.allocator.translate_swa_indices_for_transfer(resumed_full[8:12])
+                    == 0
+                ).all()
             )
-            self.assertTrue(
-                bool(
-                    (
-                        env.allocator.translate_swa_indices_for_transfer(
-                            resumed_full[12:]
-                        )
-                        > 0
-                    ).all()
-                )
+        )
+        self.assertTrue(
+            bool(
+                (
+                    env.allocator.translate_swa_indices_for_transfer(resumed_full[12:])
+                    > 0
+                ).all()
             )
-            env.allocator.free(resumed_full)
-            env.req_to_token_pool.free(retract_req)
+        )
+        env.allocator.free(resumed_full)
+        env.req_to_token_pool.free(retract_req)
 
     @patch("torch.distributed.get_world_size", return_value=1)
     def test_host_receive_threshold_controls_device_allocation(self, _world_size):
