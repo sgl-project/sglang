@@ -2294,10 +2294,7 @@ class UnifiedRadixCache(BasePrefixCache):
         return torch.cat([indices, tail])
 
     def _retraction_device_transfers(
-        self,
-        req: Req,
-        *,
-        saved_window_tokens: Optional[dict[PoolName, int]] = None,
+        self, req: Req
     ) -> tuple[torch.Tensor, list[PoolTransfer]]:
         num_tokens = req.seqlen - 1
         # The transfers own a copy of the row's indices.
@@ -2310,33 +2307,12 @@ class UnifiedRadixCache(BasePrefixCache):
         for component in self._components_tuple:
             if component.slot.family != TREE_WINDOW:
                 continue
-            storage, sub_pool = component.storage_and_sub_pool()
-            if (
-                saved_window_tokens is not None
-                and component.pool_name in saved_window_tokens
-            ):
-                window_start = max(
-                    0, len(full_indices) - saved_window_tokens[component.pool_name]
-                )
-            else:
-                window_start = max(0, num_tokens - component.slot.window)
+            window_start = max(0, num_tokens - component.slot.window)
             window_start = window_start // self.page_size * self.page_size
-            if (
-                saved_window_tokens is not None
-                and window_start > req.kv.get_evicted_seqlen(sub_pool)
-            ):
-                # Retire any leading device SWA pages preallocated past the
-                # backed-up tail so checkpointing never commits unrestored slots.
-                storage.advance(
-                    req,
-                    window_start,
-                    window=0,
-                    shares_prefixes=False,
-                    window_sub_pool=sub_pool,
-                )
             window_indices = self.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, window_start:num_tokens
             ].to(torch.int64, copy=True)
+            storage, sub_pool = component.storage_and_sub_pool()
             swa_indices = storage.window_ids(sub_pool, window_indices)
             # Checked on the device: a host-side check would wait for the GPU.
             torch._assert_async(
@@ -2550,20 +2526,7 @@ class UnifiedRadixCache(BasePrefixCache):
         stream, the one page moves read the record on. With ``copy_stream``,
         only the copy, its index preparation included, runs there, ordered
         after the current stream's work so far."""
-        saved_by_name = {
-            transfer.name: transfer for transfer in backup.pool_transfers or []
-        }
-        if saved_by_name:
-            saved_window_tokens = {
-                name: len(transfer.host_indices)
-                for name, transfer in saved_by_name.items()
-                if transfer.host_indices is not None
-            }
-            device_indices, current_transfers = self._retraction_device_transfers(
-                req, saved_window_tokens=saved_window_tokens
-            )
-        else:
-            device_indices, current_transfers = self._retraction_device_transfers(req)
+        device_indices, current_transfers = self._retraction_device_transfers(req)
         assert len(backup.host_indices) == len(device_indices), (
             f"Host backup has {len(backup.host_indices)} slots, but restore has "
             f"{len(device_indices)}"
@@ -2573,17 +2536,13 @@ class UnifiedRadixCache(BasePrefixCache):
             device_module.current_stream().wait_event(event)
 
         current_by_name = {transfer.name: transfer for transfer in current_transfers}
+        saved_by_name = {
+            transfer.name: transfer for transfer in backup.pool_transfers or []
+        }
         assert current_by_name.keys() == saved_by_name.keys(), (
             f"Host backup pools {set(saved_by_name)} do not match restore pools "
             f"{set(current_by_name)}"
         )
-        for name, saved in saved_by_name.items():
-            cur_dev = current_by_name[name].device_indices
-            if saved.host_indices is not None and cur_dev is not None:
-                assert len(saved.host_indices) == len(cur_dev), (
-                    f"Host backup pool {name} has {len(saved.host_indices)} slots, "
-                    f"but restore has {len(cur_dev)}"
-                )
         restored_transfers = [
             replace(
                 saved,

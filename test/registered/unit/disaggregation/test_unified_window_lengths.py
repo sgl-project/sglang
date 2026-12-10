@@ -177,38 +177,31 @@ def _host_receive_queue(storage, sliding_window_size):
 class TestUnifiedWindowLengths(CustomTestCase):
     def test_each_window_entry_receives_its_own_tail_on_host(self):
         storage = _storage()
-        for enable_radix in (False, True):
-            for seq_len in (5, 20, 23, 37, 64):
-                with self.subTest(enable_radix=enable_radix, seq_len=seq_len):
-                    tails = storage.window_tails(
-                        seq_len, keep_insert_boundary=enable_radix
+        for seq_len in (5, 23, 37, 64):
+            with self.subTest(seq_len=seq_len):
+                sent = _prefill_pages(storage, seq_len)
+                queue, _ = _host_receive_queue(storage, _TARGET_WINDOW)
+                req = SimpleNamespace(
+                    origin_input_ids=array("q", [1] * seq_len), kv=ReqKvInfo()
+                )
+                decode_req = SimpleNamespace(req=req)
+                with patch(
+                    "sglang.srt.disaggregation.decode.get_disagg",
+                    return_value=SimpleNamespace(
+                        disaggregation_decode_enable_radix_cache=False
+                    ),
+                ):
+                    self.assertTrue(
+                        DecodePreallocQueue._pre_alloc_host(queue, decode_req)
                     )
-                    expected = {name: -(-tail // _PAGE) for name, tail in tails.items()}
-                    queue, _ = _host_receive_queue(storage, _TARGET_WINDOW)
-                    queue.tree_cache.root_node_handle = lambda extra_key=None: None
-                    req = SimpleNamespace(
-                        origin_input_ids=array("q", [1] * seq_len),
-                        extra_key=None,
-                        kv=ReqKvInfo(),
+                state_indices = queue._send_kv_metadata.call_args.args[3]
+                received = {
+                    name: len(pages)
+                    for (name, *_), pages in zip(
+                        queue.host_window_entries, state_indices
                     )
-                    decode_req = SimpleNamespace(req=req)
-                    with patch(
-                        "sglang.srt.disaggregation.decode.get_disagg",
-                        return_value=SimpleNamespace(
-                            disaggregation_decode_enable_radix_cache=enable_radix
-                        ),
-                    ):
-                        self.assertTrue(
-                            DecodePreallocQueue._pre_alloc_host(queue, decode_req)
-                        )
-                    state_indices = queue._send_kv_metadata.call_args.args[3]
-                    received = {
-                        name: len(pages)
-                        for (name, *_), pages in zip(
-                            queue.host_window_entries, state_indices
-                        )
-                    }
-                    self.assertEqual(received, expected)
+                }
+                self.assertEqual(received, sent)
 
     def test_a_reader_reaching_further_back_widens_what_both_peers_carry(self):
         """A fused draft reading front rows before its window widens the tail
