@@ -26,6 +26,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
+
+from sglang.srt.hardware_backend.npu.stream_management import warmup_npu_streams
 from sglang.srt.layers.moe import get_moe_a2a_backend, get_moe_ascend_ops_config
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
@@ -71,3 +74,5 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
                 "alltoallv reads live expert counts from the host, which capture "
                 "cannot do"
             )
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            warmup_npu_streams()

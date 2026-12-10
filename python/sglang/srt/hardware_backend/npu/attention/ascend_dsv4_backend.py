@@ -26,6 +26,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu import stream_management as npu_stream_management
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -1068,13 +1069,9 @@ class C4IndexerAscendBackendMixin:
         q_lora_ready,
         skip_compressor: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        from sglang.srt.hardware_backend.npu.utils import (
-            get_indexer_weight_stream,
-        )
-
         cur = torch.npu.current_stream()
         stream_q = self._get_npu_indexer_q_stream()
-        stream_w = get_indexer_weight_stream()
+        stream_w = npu_stream_management.get_indexer_weight_stream()
 
         # q_lora/x are produced on cur; workers wait for them.
         stream_q.wait_stream(cur)

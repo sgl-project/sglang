@@ -31,6 +31,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
+from sglang.srt.hardware_backend.npu.stream_management import warmup_npu_streams
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
@@ -67,6 +68,8 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            warmup_npu_streams()
         self._tp_group = get_parallel().tp_group
         if (
             self._tp_group.world_size > 1

@@ -14,6 +14,14 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.stream_management import (
+    get_indexer_weight_stream,
+    get_share_stream,
+    process_shared_expert,
+    set_indexer_weight_stream,
+    set_share_stream,
+    wait_share_stream,
+)
 from sglang.srt.model_executor.cuda_graph_config import Phase, with_phase
 from sglang.srt.utils import get_npu_memory_capacity, is_npu
 
@@ -22,7 +30,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _is_npu = is_npu()
-indexer_weight_stream = None
 gva_is_inited = False
 
 
@@ -488,13 +495,6 @@ def npu_format_cast(
     return format_cast(tensor, acl_format.value)
 
 
-def get_indexer_weight_stream():
-    global indexer_weight_stream
-    if indexer_weight_stream is None:
-        indexer_weight_stream = torch.npu.Stream()
-    return indexer_weight_stream
-
-
 def init_zbal(world_size, gpu_id, world_rank, do_check=True):
     """
     init zbal, if is mix alloc mode, only register for sma & comm
@@ -583,36 +583,3 @@ def lazy_init_zbal_gva_mem(
         logger.error("[ZBAL] zbal lazy init failed!")
         sys.exit(-1)
     return res
-
-
-share_stream = None
-
-
-def get_share_stream():
-    global share_stream
-    return share_stream
-
-
-def set_share_stream(stream):
-    global share_stream
-    share_stream = stream
-    # TODO LKL: set stream limit has impact on precision
-    # torch.npu.set_stream_limit(share_stream, 8, 16)
-
-
-def wait_share_stream():
-    stream = get_share_stream()
-    if stream is not None:
-        cur_stream = torch.get_device_module().current_stream()
-        cur_stream.wait_stream(stream)
-
-
-def process_shared_expert(hidden_states, forward_func):
-    stream = get_share_stream()
-    if stream is None:
-        stream = torch.get_device_module().Stream()
-        set_share_stream(stream)
-    stream.wait_stream(torch.get_device_module().current_stream())
-    with torch.get_device_module().stream(stream):
-        shared_output = forward_func(hidden_states)
-    return shared_output
