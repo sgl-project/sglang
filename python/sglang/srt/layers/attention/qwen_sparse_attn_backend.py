@@ -1767,7 +1767,8 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def selected_draft_extend_rows(self, forward_batch) -> Optional[torch.Tensor]:
         """Return each request's last accepted row during DRAFT_EXTEND_V2."""
-        if not forward_batch.forward_mode.is_draft_extend_v2():
+        # HIP keeps the full-row draft extend: its decode kernels take no row map.
+        if is_hip() or not forward_batch.forward_mode.is_draft_extend_v2():
             return None
         if forward_batch.forward_mode.is_idle():
             return None
@@ -2355,7 +2356,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         forward_batch,
         metadata,
         topk_indices: torch.Tensor,
-        rows: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """gfx950 sparse decode straight from the pool: no gather, KV split across CTAs.
 
@@ -2376,23 +2376,18 @@ class QwenSparseAttnBackend(AttentionBackend):
             topk,
             q.device,
         )
-        row_requests = (
-            metadata.row_req_pool_indices
-            if metadata.row_req_pool_indices is not None
-            else forward_batch.req_pool_indices
-        )
-        seq_lens = metadata.sequence_lengths
-        if rows is not None:
-            row_requests = row_requests[rows]
-            seq_lens = seq_lens[rows]
         output = flydsl_decode.flydsl_qsa_sparse_decode(
             q.contiguous(),
             k_buffer,
             v_buffer,
             self.req_to_token_pool.req_to_token,
-            row_requests,
+            (
+                metadata.row_req_pool_indices
+                if metadata.row_req_pool_indices is not None
+                else forward_batch.req_pool_indices
+            ),
             topk_indices,
-            seq_lens,
+            metadata.sequence_lengths,
             layer.scaling,
             num_splits=num_splits,
             workspace=workspace,
@@ -2497,7 +2492,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 forward_batch,
                 metadata,
                 topk_indices,
-                rows=rows,
             )
 
         row_req_pool_indices = (
@@ -2506,10 +2500,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             else forward_batch.req_pool_indices
         )
         if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
-            sequence_lens = metadata.sequence_lengths
-            if rows is not None:
-                row_req_pool_indices = row_req_pool_indices[rows]
-                sequence_lens = sequence_lens[rows]
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -2517,7 +2507,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 self.req_to_token_pool.req_to_token,
                 row_req_pool_indices,
                 topk_indices,
-                sequence_lens,
+                metadata.sequence_lengths,
                 layer.scaling,
             )
             return output.reshape(q.shape[0], -1)
