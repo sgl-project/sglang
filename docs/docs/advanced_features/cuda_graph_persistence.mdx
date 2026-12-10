@@ -86,6 +86,8 @@ The following flags and environment variables disable persistence whenever they 
 
 The server prints `--cuda-graph-persistence does not support <feature>; persistence is disabled and the server initializes natively.`, or the `[Foundry] unsupported at server args` line for a flag that is resolved late.
 
+A fallback at `[Foundry] unsupported at server args` keeps what Foundry had pinned by then; the pins are not reset. That is `--disable-custom-all-reduce`, `--enable-torch-symm-mem` and, unless a prefill backend was given, prefill graphs `disabled` (`FIELD_PINS` and `pin_graph_fields` in Foundry's [`integration/sglang/pins.py`](https://github.com/foundry-org/foundry/blob/main/python/foundry/integration/sglang/pins.py)). The flags and environment variables in the list above are checked first where they are known up front, and then nothing is pinned.
+
 A memory failure at startup is not a fallback either: the scheduler exits and the log names the cause.
 
 ```text
