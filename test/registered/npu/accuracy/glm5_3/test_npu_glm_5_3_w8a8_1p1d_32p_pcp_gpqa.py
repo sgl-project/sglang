@@ -147,7 +147,7 @@ GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [
     "--hicache-ratio",
     1.2,
     "--hicache-mem-layout",
-    "page_first",
+    "layer_first",
     "--hicache-write-policy",
     "write_through",
     "--hicache-storage-prefetch-policy",
