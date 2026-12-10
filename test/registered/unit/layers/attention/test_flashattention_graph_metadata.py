@@ -1,9 +1,14 @@
 import sys
 import unittest
+from contextlib import nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
+
+from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
 
 import sglang.srt.model_executor.model_runner as model_runner_module
 import sglang.srt.speculative.spec_utils as spec_utils
@@ -15,10 +20,16 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_parallel, reset_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -242,6 +253,7 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
 
     def test_empty_cpu_sequence_lengths_use_static_bound(self):
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        backend.use_mla = False
         backend.req_to_token_pool = SimpleNamespace(
             row_width=16, req_to_token=torch.zeros((1, 16), dtype=torch.int32)
         )
@@ -275,6 +287,347 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
         backend.init_forward_metadata(forward_batch)
 
         self.assertEqual(backend.forward_metadata.max_seq_len_k, 16)
+
+
+class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
+    @staticmethod
+    def _backend():
+        backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        backend.device = "cpu"
+        backend.use_mla = True
+        backend.fa_impl_ver = 3
+        backend.max_kv_len = 16
+        backend.max_num_pages = 16
+        backend.page_size = 1
+        backend._get_scheduler_metadata = None
+        backend.local_attn_builder = None
+        backend.use_sliding_window_kv_pool = False
+        backend.topk = 1
+        backend.speculative_num_draft_tokens = None
+        backend.is_encoder_decoder = False
+        backend.init_cuda_graph_state(max_bs=4, max_num_tokens=4)
+        return backend
+
+    @staticmethod
+    def _decode_batch(seq_lens):
+        return SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=len(seq_lens),
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+            req_pool_indices=torch.arange(len(seq_lens), dtype=torch.int64),
+            spec_info=None,
+            encoder_lens=None,
+        )
+
+    def test_prefill_defers_the_gathered_table_until_absorbed_mla(self):
+        backend = self._backend()
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            spec_info=None,
+            encoder_lens=None,
+            seq_lens=torch.tensor([3, 2]),
+            seq_lens_cpu=torch.tensor([3, 2]),
+            extend_seq_lens=torch.tensor([2, 1]),
+            extend_seq_lens_cpu=[2, 1],
+            attn_dcp_metadata=SimpleNamespace(
+                dcp_kv_indptr=torch.tensor([0, 3, 5]),
+                dcp_kv_indices=torch.tensor([4, 1, 7, 2, 6], dtype=torch.int32),
+            ),
+        )
+        with get_parallel().override(
+            dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=0
+        ):
+            backend._init_mla_dcp_metadata(batch)
+        metadata = backend.forward_metadata
+        self.assertIsNone(metadata.page_table)
+        self.assertEqual(metadata.cu_seqlens_q.tolist(), [0, 2, 3])
+        self.assertEqual(metadata.cu_seqlens_k.tolist(), [0, 3, 5])
+        materialized = []
+        real_where = torch.where
+
+        def record_where(*args):
+            materialized.append(real_where(*args))
+            return materialized[-1]
+
+        with (
+            patch.object(torch, "zeros", side_effect=AssertionError("redundant clear")),
+            patch.object(torch, "where", side_effect=record_where) as where,
+        ):
+            table = backend._get_mla_dcp_prefill_page_table(batch)
+            self.assertEqual(where.call_count, 1)
+        self.assertIs(table, materialized[0])
+        self.assertEqual(table.dtype, torch.int32)
+        self.assertEqual(table.tolist(), [[4, 1, 7], [2, 6, 0]])
+        self.assertIs(backend._get_mla_dcp_prefill_page_table(batch), table)
+
+    def test_empty_gathered_prefill_table_is_zero(self):
+        backend = self._backend()
+        backend.forward_metadata = flashattention_module.FlashAttentionMetadata(
+            max_seq_len_k=3
+        )
+        batch = SimpleNamespace(
+            batch_size=2,
+            seq_lens=torch.zeros(2, dtype=torch.int64),
+            attn_dcp_metadata=SimpleNamespace(
+                dcp_kv_indptr=torch.zeros(3, dtype=torch.int32),
+                dcp_kv_indices=torch.empty(0, dtype=torch.int32),
+            ),
+        )
+        table = backend._get_mla_dcp_prefill_page_table(batch)
+        self.assertEqual(table.dtype, torch.int32)
+        self.assertEqual(table.tolist(), [[0, 0, 0], [0, 0, 0]])
+
+    def test_metadata_glue_keeps_length_dependent_dcp_fill_eager(self):
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.model_executor.runner.metadata_glue_graph import (
+            MetadataGlueGraph,
+        )
+
+        backend = self._backend()
+        backend.max_kv_len = 512
+        backend.decode_cuda_graph_metadata["page_table"] = torch.full(
+            (4, 512), -1, dtype=torch.int32
+        )
+        backend.req_to_token = torch.arange(512, dtype=torch.int32)[None, :]
+        backend.runner_ids = SimpleNamespace(is_translating=False)
+        launches = []
+
+        class Kernel:
+            def __getitem__(self, grid):
+                def launch(*args, **kwargs):
+                    launches.append(grid)
+                    table = args[3]
+                    covered = min(table.shape[1], grid[1] * kwargs["PAGES_PER_BLOCK"])
+                    table[:, :covered] = torch.arange(1, covered + 1)
+
+                return launch
+
+        hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
+        hybrid.prefill_backend = hybrid.decode_backend = backend
+        key = (1, "decode", None)
+        with (
+            get_parallel().override(dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=0),
+            patch.object(
+                flashattention_module, "create_mla_kv_page_table_for_dcp", Kernel()
+            ),
+        ):
+            for wrapped in (backend, hybrid):
+                glue = MetadataGlueGraph("cpu")
+                launches.clear()
+                backend.decode_cuda_graph_metadata["page_table"].fill_(-1)
+                for length in (128, 128, 128, 258):
+                    glue.run(wrapped, self._decode_batch([length]), key)
+                self.assertEqual(glue.disabled, wrapped is backend)
+                self.assertEqual(glue._states, {})
+                self.assertFalse(glue.is_captured(key))
+                self.assertEqual(launches, [(1, 1)] * 3 + [(1, 2)])
+                self.assertEqual(
+                    backend.forward_metadata.page_table[0, 128].item(), 129
+                )
+
+    def test_hybrid_glue_checks_only_the_selected_replay_backend(self):
+        from sglang.srt.layers.attention.flashmla_backend import FlashMLABackend
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
+        from sglang.srt.model_executor.runner.metadata_glue_graph import (
+            MetadataGlueGraph,
+        )
+
+        prefill = self._backend()
+        decode = FlashMLABackend.__new__(FlashMLABackend)
+        prefill.init_forward_metadata_out_graph = Mock()
+        decode.init_forward_metadata_out_graph = Mock()
+        hybrid = HybridAttnBackend.__new__(HybridAttnBackend)
+        hybrid.prefill_backend, hybrid.decode_backend = prefill, decode
+        hybrid.forward_metadata = None
+        linear = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+        linear.full_attn_backend = hybrid
+        tbo = TboAttnBackend.__new__(TboAttnBackend)
+        tbo.primary = linear
+        for wrapper in (hybrid, linear, tbo):
+            self.assertIs(wrapper.resolve(ForwardMode.DECODE), decode)
+            self.assertIs(wrapper.resolve(ForwardMode.EXTEND), prefill)
+            for spec_decode in (True, False):
+                hybrid.spec_attn_is_decode = spec_decode
+                self.assertIs(
+                    wrapper.resolve(ForwardMode.TARGET_VERIFY),
+                    decode if spec_decode else prefill,
+                )
+        glue = MetadataGlueGraph("cpu")
+        with (
+            get_parallel().override(dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=0),
+            patch("torch.cuda.Stream"),
+            patch("torch.cuda.CUDAGraph") as graph,
+            patch("torch.cuda.graph", return_value=nullcontext()),
+        ):
+            for _ in range(glue.NUM_WARMUP + 1):
+                glue.run(
+                    hybrid, SimpleNamespace(forward_mode=ForwardMode.DECODE), "decode"
+                )
+            self.assertTrue(glue.is_captured("decode"))
+            prefill.init_forward_metadata_out_graph.assert_not_called()
+            glue.run(hybrid, SimpleNamespace(forward_mode=ForwardMode.EXTEND), "extend")
+            prefill.init_forward_metadata_out_graph.assert_called_once()
+            self.assertNotIn("extend", glue._states)
+            self.assertFalse(glue.disabled)
+            glue.run(hybrid, SimpleNamespace(forward_mode=ForwardMode.DECODE), "decode")
+            self.assertEqual(graph.return_value.replay.call_count, 2)
+
+    def test_graph_decode_metadata_views_the_max_bs_buffers(self):
+        """Each captured batch size must not allocate its own DCP page table."""
+        backend = self._backend()
+        buffers = backend.decode_cuda_graph_metadata
+        fills = []
+        backend._fill_mla_dcp_decode_page_table = lambda page_table, _indices, lens: (
+            fills.append((page_table, lens))
+        )
+        with get_parallel().override(
+            dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=1
+        ):
+            for seq_lens, local_lens in (
+                ([0, 1, 3, 4], [0, 0, 1, 2]),
+                ([5, 2], [2, 1]),
+                ([6, 0, 1, 2], [3, 0, 0, 1]),
+            ):
+                bs = len(seq_lens)
+                captured = buffers.get(bs)
+                backend.init_forward_metadata_out_graph(
+                    self._decode_batch(seq_lens), in_capture=captured is None
+                )
+                metadata = backend.forward_metadata
+                if captured is not None:
+                    self.assertIs(metadata, captured)
+                self.assertEqual(
+                    metadata.page_table.data_ptr(), buffers["page_table"].data_ptr()
+                )
+                self.assertEqual(tuple(metadata.page_table.shape), (bs, 8))
+                self.assertEqual(metadata.max_seq_len_k, 8)
+                self.assertEqual(metadata.cache_seqlens_int32.tolist(), local_lens)
+                self.assertEqual(
+                    metadata.cu_seqlens_k.tolist(),
+                    [0] + torch.tensor(local_lens).cumsum(0).tolist(),
+                )
+                self.assertEqual(metadata.cu_seqlens_q.tolist(), list(range(bs + 1)))
+                self.assertEqual(
+                    fills[-1][0].data_ptr(), metadata.page_table.data_ptr()
+                )
+                self.assertEqual(fills[-1][0].stride(0), metadata.page_table.stride(0))
+                self.assertEqual(
+                    fills[-1][0].shape[1], max(1, (max(seq_lens) + 1) // 2)
+                )
+
+    def test_graph_dcp_fill_grid_uses_host_bound_and_preserves_capture(self):
+        backend = self._backend()
+        backend.max_kv_len = 1048576
+        # No actual kernel stores: a broadcast view models the large allocation.
+        backend.decode_cuda_graph_metadata["page_table"] = torch.empty(
+            1, dtype=torch.int32
+        ).expand(4, 1048576)
+        backend.req_to_token = torch.empty(1, dtype=torch.int32).expand(4, 1048576)
+        backend.runner_ids = SimpleNamespace(is_translating=False)
+        launches = []
+
+        class Kernel:
+            def __getitem__(self, grid):
+                def launch(*args, **kwargs):
+                    launches.append((grid, args[3], args[6]))
+
+                return launch
+
+        with (
+            get_parallel().override(dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=1),
+            patch.object(
+                flashattention_module, "create_mla_kv_page_table_for_dcp", Kernel()
+            ),
+        ):
+            batch = self._decode_batch([128] * 4)
+            backend._init_mla_dcp_metadata(batch, in_graph=True)
+            captured = backend.forward_metadata
+            self.assertEqual(launches[-1][0], (4, 1))
+            self.assertEqual(captured.page_table.shape, (4, 524288))
+            for length, blocks in ((1024, 4), (16, 1)):
+                batch = self._decode_batch([length] * 4)
+                backend._init_mla_dcp_metadata(batch, in_graph=True)
+                self.assertIs(backend.forward_metadata, captured)
+                self.assertEqual(launches[-1][0], (4, blocks))
+                self.assertEqual(
+                    launches[-1][1].data_ptr(), captured.page_table.data_ptr()
+                )
+                self.assertEqual(launches[-1][2], captured.page_table.stride(0))
+            batch.seq_lens_cpu = None
+            backend._init_mla_dcp_metadata(batch, in_graph=True)
+            self.assertEqual(launches[-1][0], (4, 4096))
+
+    def test_eager_dcp_reuses_active_page_table_without_clearing(self):
+        backend = self._backend()
+        backend.max_kv_len = 1048576
+        fills = []
+
+        def fill(table, indices, lens):
+            fills.append(table.shape)
+            for row, length in enumerate(lens.tolist()):
+                pages = (length + backend.page_size - 1) // backend.page_size
+                table[row, :pages] = torch.arange(pages) + 10 * (row + 1)
+
+        backend._fill_mla_dcp_decode_page_table = fill
+        for page_size in (1, 4):
+            backend.page_size = page_size
+            with get_parallel().override(
+                dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=1
+            ):
+                backend._init_mla_dcp_metadata(self._decode_batch([17, 9]))
+                first = backend.forward_metadata.page_table
+                width = (9 + page_size - 1) // page_size
+                self.assertEqual(first.shape, (2, width))
+                first.fill_(-777)
+                backend._init_mla_dcp_metadata(self._decode_batch([5, 0]))
+                meta = backend.forward_metadata
+                self.assertEqual(meta.page_table.data_ptr(), first.data_ptr())
+                self.assertEqual(
+                    meta.page_table.shape, (2, (3 + page_size - 1) // page_size)
+                )
+                self.assertEqual(meta.max_seq_len_k, 3)
+                self.assertEqual(meta.cache_seqlens_int32.tolist(), [2, 0])
+                self.assertTrue((meta.page_table[1] == -777).all())
+                self.assertEqual(meta.page_table[0, 0].item(), 10)
+                backend._init_mla_dcp_metadata(self._decode_batch([25, 19, 1]))
+                self.assertEqual(
+                    backend.forward_metadata.page_table.shape,
+                    (3, (13 + page_size - 1) // page_size),
+                )
+                backend._init_mla_dcp_metadata(self._decode_batch([]))
+                self.assertEqual(backend.forward_metadata.page_table.shape, (0, 1))
+        self.assertLess(max(shape[1] for shape in fills), 20)
+
+    def test_empty_local_rows_are_neutral_for_the_lse_merge(self):
+        o = torch.ones(3, 2, 4)
+        o[0] = o[2] = torch.nan
+        softmax_lse = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+        masked_o, lse = flashattention_module._mask_empty_dcp_decode_rows(
+            o, softmax_lse, torch.tensor([0, 5, 0], dtype=torch.int32)
+        )
+
+        self.assertTrue(torch.equal(masked_o[[0, 2]], torch.zeros(2, 2, 4)))
+        self.assertTrue(torch.equal(masked_o[1], o[1]))
+        self.assertTrue(torch.isneginf(lse[[0, 2]]).all())
+        self.assertTrue(torch.equal(lse[1], softmax_lse[:, 1]))
+
+    def test_use_mla_dcp_tolerates_minimal_stub_and_unpublished_context(self):
+        reset_context()
+        bare = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        self.assertFalse(bare._use_mla_dcp())
+
+        bare.use_mla = True
+        bare.fa_impl_ver = 3
+        self.assertFalse(bare._use_mla_dcp())
+        with get_parallel().override(dcp_enabled=True):
+            self.assertTrue(bare._use_mla_dcp())
 
 
 class TestSpecReadSeqLenDelta(CustomTestCase):
@@ -349,6 +702,7 @@ class TestUnifiedVerifyGraphMetadata(CustomTestCase):
         bs, pages, delta = 3, 6, 3
         b = FlashAttentionBackend.__new__(FlashAttentionBackend)
         b.fa_impl_ver = 4
+        b.use_mla = False
         b.topk = 1
         b.page_size = ps
         b.max_num_pages = pages
