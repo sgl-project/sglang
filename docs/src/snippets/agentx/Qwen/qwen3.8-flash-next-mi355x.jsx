@@ -1,116 +1,31 @@
-const checkpoint = "Qwen/Qwen3.8-Flash-Next-FP8";
-const configKey = "qwen3.8next-fp8-mi355x-sglang-agentic-mtp";
-const mxfp4Checkpoint = "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8";
-const mxfp4ConfigKey = "qwen3.8next-fp4-mi355x-sglang-agentic-mtp";
-
-const hiCache = {
-  "--enable-hierarchical-cache": [],
-  "--hicache-size": ["298"],
-  "--hicache-io-backend": ["kernel"],
-  "--hicache-mem-layout": ["page_first"],
-  "--hicache-write-policy": ["write_back"],
-};
-
-const points = [1, 2, 4, 8, 12, 16, 24, 48].map((conc) => ({
-  concs: [conc],
-  override: `override_tp1_c${conc}${conc >= 24 ? "_hicache" : ""}`,
-  kv: conc >= 24 ? "hicache" : "none",
-  ...(conc === 1 ? {} : {
-    patch: {
-      sglang: [{
-        args: {
-          "--max-running-requests": [String(2 * conc)],
-          "--cuda-graph-max-bs-decode": [String(2 * conc)],
-          ...(conc >= 8 ? {
-            "--kv-cache-dtype": ["fp8_e4m3"],
-            "--hybrid-cache-checkpoints-level": null,
-            "--enable-linear-replayssm-spec": [],
-          } : {}),
-          ...(conc >= 24 ? {
-            ...hiCache,
-            "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
-            "--mamba-track-interval": ["256"],
-          } : {}),
-          ...(conc === 48 ? { "--max-mamba-cache-size": ["448"] } : {}),
-        },
-      }],
-    },
-  }),
-}));
-
-const mxfp4Points = [
-  [1, "1"],
-  [2, "2"],
-  [12, "24", "960"],
-  [24, "48", "960"],
-  [48, "128", "720"],
-  [80, "128", "640"],
-].map(([conc, batchSize, mambaSlots]) => ({
-  concs: [conc],
-  override: `override_c${conc}`,
-  kv: conc >= 48 ? "hicache" : "none",
-  ...(conc === 1 ? {} : {
-    patch: {
-      sglang: [{
-        args: {
-          "--max-running-requests": [batchSize],
-          "--cuda-graph-max-bs-decode": [batchSize],
-          ...(conc >= 12 ? {
-            "--cuda-graph-backend-prefill": ["breakable"],
-            "--enable-amd-monokernel": null,
-            "--enable-linear-replayssm-spec": [],
-            "--kv-cache-dtype": ["fp8_e4m3"],
-            "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
-            "--mamba-track-interval": ["262144"],
-            "--max-mamba-cache-size": [mambaSlots],
-            "--mem-fraction-static": ["0.88"],
-            "--ple-offload-embedding": [],
-            "--speculative-draft-kv-cache-dtype": ["fp8_e4m3"],
-          } : {}),
-          ...(conc >= 48 ? hiCache : {}),
-          ...(conc === 80 ? {
-            "--mamba-max-states-per-path": ["2"],
-            "--strip-thinking-cache": [],
-          } : {}),
-        },
-        ...(conc >= 12 ? {
-          env: {
-            SGLANG_AITER_K3_OPT: "1",
-            SGLANG_USE_AITER_UNIFIED_ATTN: "1",
-          },
-        } : {}),
-      }],
-    },
-  }),
-}));
-
-const measuredKv = {
-  available: [],
-  unavailable: {
-    none: "This concurrency was measured with HiCache.",
-    hicache: "This concurrency was measured without HiCache.",
-    mooncake: "Mooncake was not measured for this deployment.",
-  },
-};
-
 export const agentxMi355x = {
   model: "Qwen3.8-Flash-Next",
   source: { repo: "https://github.com/SemiAnalysisAI/InferenceX" },
   hardware: [{ id: "mi355x", label: "MI355X" }],
-  checkpoints: [{ id: checkpoint }, { id: mxfp4Checkpoint }],
+  checkpoints: [
+    { id: "Qwen/Qwen3.8-Flash-Next-FP8" },
+    { id: "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8" },
+  ],
   cells: [{
-    id: `${configKey}#0`,
+    id: "qwen3.8next-fp8-mi355x-sglang-agentic-mtp#0",
     hw: "mi355x",
-    ckpt: checkpoint,
+    ckpt: "Qwen/Qwen3.8-Flash-Next-FP8",
     label: "Agg TP1",
     detail: "NEXTN MTP",
     gpus: 1,
-    configKey,
+    configKey: "qwen3.8next-fp8-mi355x-sglang-agentic-mtp",
     image: "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261203@sha256:2648b731edd8c2228d4eb636b251fb0dd1fb0124ef817e37f5a9377966cbec58",
     submitted: "sglang",
     setup: [],
     disclosures: ["synthetic-acceptance"],
-    kv: measuredKv,
+    kv: {
+      available: [],
+      unavailable: {
+        none: "This concurrency was measured with HiCache.",
+        hicache: "This concurrency was measured without HiCache.",
+        mooncake: "Mooncake was not measured for this deployment.",
+      },
+    },
     prov: {
       sha: "e7eab72bcdc3a4dc8aa39f053c7eeb3f30f92727",
       recipe: "inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/sglang/mi355x-fp8-mtp/agentic.yaml",
@@ -120,7 +35,88 @@ export const agentxMi355x = {
       date: "2026-12-07",
       goldenAL: "2.32",
     },
-    points,
+    points: [
+      { concs: [1], override: "override_tp1_c1", kv: "none" },
+      {
+        concs: [2], override: "override_tp1_c2", kv: "none",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["4"],
+          "--cuda-graph-max-bs-decode": ["4"],
+        } }] },
+      },
+      {
+        concs: [4], override: "override_tp1_c4", kv: "none",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["8"],
+          "--cuda-graph-max-bs-decode": ["8"],
+        } }] },
+      },
+      {
+        concs: [8], override: "override_tp1_c8", kv: "none",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["16"],
+          "--cuda-graph-max-bs-decode": ["16"],
+          "--kv-cache-dtype": ["fp8_e4m3"],
+          "--hybrid-cache-checkpoints-level": null,
+          "--enable-linear-replayssm-spec": [],
+        } }] },
+      },
+      {
+        concs: [12], override: "override_tp1_c12", kv: "none",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["24"],
+          "--cuda-graph-max-bs-decode": ["24"],
+          "--kv-cache-dtype": ["fp8_e4m3"],
+          "--hybrid-cache-checkpoints-level": null,
+          "--enable-linear-replayssm-spec": [],
+        } }] },
+      },
+      {
+        concs: [16], override: "override_tp1_c16", kv: "none",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["32"],
+          "--cuda-graph-max-bs-decode": ["32"],
+          "--kv-cache-dtype": ["fp8_e4m3"],
+          "--hybrid-cache-checkpoints-level": null,
+          "--enable-linear-replayssm-spec": [],
+        } }] },
+      },
+      {
+        concs: [24], override: "override_tp1_c24_hicache", kv: "hicache",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["48"],
+          "--cuda-graph-max-bs-decode": ["48"],
+          "--kv-cache-dtype": ["fp8_e4m3"],
+          "--hybrid-cache-checkpoints-level": null,
+          "--enable-linear-replayssm-spec": [],
+          "--enable-hierarchical-cache": [],
+          "--hicache-size": ["298"],
+          "--hicache-io-backend": ["kernel"],
+          "--hicache-mem-layout": ["page_first"],
+          "--hicache-write-policy": ["write_back"],
+          "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
+          "--mamba-track-interval": ["256"],
+        } }] },
+      },
+      {
+        concs: [48], override: "override_tp1_c48_hicache", kv: "hicache",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["96"],
+          "--cuda-graph-max-bs-decode": ["96"],
+          "--kv-cache-dtype": ["fp8_e4m3"],
+          "--hybrid-cache-checkpoints-level": null,
+          "--enable-linear-replayssm-spec": [],
+          "--enable-hierarchical-cache": [],
+          "--hicache-size": ["298"],
+          "--hicache-io-backend": ["kernel"],
+          "--hicache-mem-layout": ["page_first"],
+          "--hicache-write-policy": ["write_back"],
+          "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
+          "--mamba-track-interval": ["256"],
+          "--max-mamba-cache-size": ["448"],
+        } }] },
+      },
+    ],
     routers: {
       sglang: {
         install: [],
@@ -137,7 +133,7 @@ export const agentxMi355x = {
             SGLANG_USE_AITER: "1",
           },
           args: [
-            ["--model-path", checkpoint],
+            ["--model-path", "Qwen/Qwen3.8-Flash-Next-FP8"],
             ["--host", "0.0.0.0"],
             ["--port", "30000"],
             ["--attention-backend", "aiter"],
@@ -170,18 +166,25 @@ export const agentxMi355x = {
       },
     },
   }, {
-    id: `${mxfp4ConfigKey}#0`,
+    id: "qwen3.8next-fp4-mi355x-sglang-agentic-mtp#0",
     hw: "mi355x",
-    ckpt: mxfp4Checkpoint,
+    ckpt: "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8",
     label: "Agg TP1",
     detail: "NEXTN MTP",
     gpus: 1,
-    configKey: mxfp4ConfigKey,
+    configKey: "qwen3.8next-fp4-mi355x-sglang-agentic-mtp",
     image: "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261202@sha256:9e8f3e796f74a82df24565fd7ae7a85219664a2fd06ed397fa02d96f8d6de674",
     submitted: "sglang",
     setup: [],
     disclosures: ["synthetic-acceptance"],
-    kv: measuredKv,
+    kv: {
+      available: [],
+      unavailable: {
+        none: "This concurrency was measured with HiCache.",
+        hicache: "This concurrency was measured without HiCache.",
+        mooncake: "Mooncake was not measured for this deployment.",
+      },
+    },
     prov: {
       sha: "d3ed3d5f884f7397904923ebc2de8cad23cc73b5",
       recipe: "inferencex-e2e/benchmarks/single_node/srt-slurm-recipes/qwen3.8next/sglang/mi355x-fp4-mtp/agentic.yaml",
@@ -190,7 +193,120 @@ export const agentxMi355x = {
       status: "verified",
       goldenAL: "2.32",
     },
-    points: mxfp4Points,
+    points: [
+      { concs: [1], override: "override_c1", kv: "none" },
+      {
+        concs: [2], override: "override_c2", kv: "none",
+        patch: { sglang: [{ args: {
+          "--max-running-requests": ["2"],
+          "--cuda-graph-max-bs-decode": ["2"],
+        } }] },
+      },
+      {
+        concs: [12], override: "override_c12", kv: "none",
+        patch: { sglang: [{
+          args: {
+            "--max-running-requests": ["24"],
+            "--cuda-graph-max-bs-decode": ["24"],
+            "--cuda-graph-backend-prefill": ["breakable"],
+            "--enable-amd-monokernel": null,
+            "--enable-linear-replayssm-spec": [],
+            "--kv-cache-dtype": ["fp8_e4m3"],
+            "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
+            "--mamba-track-interval": ["262144"],
+            "--max-mamba-cache-size": ["960"],
+            "--mem-fraction-static": ["0.88"],
+            "--ple-offload-embedding": [],
+            "--speculative-draft-kv-cache-dtype": ["fp8_e4m3"],
+          },
+          env: {
+            SGLANG_AITER_K3_OPT: "1",
+            SGLANG_USE_AITER_UNIFIED_ATTN: "1",
+          },
+        }] },
+      },
+      {
+        concs: [24], override: "override_c24", kv: "none",
+        patch: { sglang: [{
+          args: {
+            "--max-running-requests": ["48"],
+            "--cuda-graph-max-bs-decode": ["48"],
+            "--cuda-graph-backend-prefill": ["breakable"],
+            "--enable-amd-monokernel": null,
+            "--enable-linear-replayssm-spec": [],
+            "--kv-cache-dtype": ["fp8_e4m3"],
+            "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
+            "--mamba-track-interval": ["262144"],
+            "--max-mamba-cache-size": ["960"],
+            "--mem-fraction-static": ["0.88"],
+            "--ple-offload-embedding": [],
+            "--speculative-draft-kv-cache-dtype": ["fp8_e4m3"],
+          },
+          env: {
+            SGLANG_AITER_K3_OPT: "1",
+            SGLANG_USE_AITER_UNIFIED_ATTN: "1",
+          },
+        }] },
+      },
+      {
+        concs: [48], override: "override_c48", kv: "hicache",
+        patch: { sglang: [{
+          args: {
+            "--max-running-requests": ["128"],
+            "--cuda-graph-max-bs-decode": ["128"],
+            "--cuda-graph-backend-prefill": ["breakable"],
+            "--enable-amd-monokernel": null,
+            "--enable-linear-replayssm-spec": [],
+            "--kv-cache-dtype": ["fp8_e4m3"],
+            "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
+            "--mamba-track-interval": ["262144"],
+            "--max-mamba-cache-size": ["720"],
+            "--mem-fraction-static": ["0.88"],
+            "--ple-offload-embedding": [],
+            "--speculative-draft-kv-cache-dtype": ["fp8_e4m3"],
+            "--enable-hierarchical-cache": [],
+            "--hicache-size": ["298"],
+            "--hicache-io-backend": ["kernel"],
+            "--hicache-mem-layout": ["page_first"],
+            "--hicache-write-policy": ["write_back"],
+          },
+          env: {
+            SGLANG_AITER_K3_OPT: "1",
+            SGLANG_USE_AITER_UNIFIED_ATTN: "1",
+          },
+        }] },
+      },
+      {
+        concs: [80], override: "override_c80", kv: "hicache",
+        patch: { sglang: [{
+          args: {
+            "--max-running-requests": ["128"],
+            "--cuda-graph-max-bs-decode": ["128"],
+            "--cuda-graph-backend-prefill": ["breakable"],
+            "--enable-amd-monokernel": null,
+            "--enable-linear-replayssm-spec": [],
+            "--kv-cache-dtype": ["fp8_e4m3"],
+            "--mamba-radix-cache-strategy": ["extra_buffer_lazy"],
+            "--mamba-track-interval": ["262144"],
+            "--max-mamba-cache-size": ["640"],
+            "--mem-fraction-static": ["0.88"],
+            "--ple-offload-embedding": [],
+            "--speculative-draft-kv-cache-dtype": ["fp8_e4m3"],
+            "--enable-hierarchical-cache": [],
+            "--hicache-size": ["298"],
+            "--hicache-io-backend": ["kernel"],
+            "--hicache-mem-layout": ["page_first"],
+            "--hicache-write-policy": ["write_back"],
+            "--mamba-max-states-per-path": ["2"],
+            "--strip-thinking-cache": [],
+          },
+          env: {
+            SGLANG_AITER_K3_OPT: "1",
+            SGLANG_USE_AITER_UNIFIED_ATTN: "1",
+          },
+        }] },
+      },
+    ],
     routers: {
       sglang: {
         install: [],
@@ -207,7 +323,7 @@ export const agentxMi355x = {
             SGLANG_USE_AITER: "1",
           },
           args: [
-            ["--model-path", mxfp4Checkpoint],
+            ["--model-path", "amd/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8"],
             ["--host", "0.0.0.0"],
             ["--port", "30000"],
             ["--attention-backend", "aiter"],

@@ -356,6 +356,10 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # QSA decode / target verify on HIP: split-K sparse attention that reads the
+    # selected K/V in place from the pool, instead of packing every row's
+    # selection into scratch for a one-program-per-row kernel.
+    SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
@@ -797,8 +801,9 @@ class Envs:
     # ===================================================================
     # Shared-prompt decode attention for wide beam batches (FlashInfer MHA only).
     SGLANG_ENABLE_BEAM_SHARED_CONTEXT_ATTENTION = EnvBool(False)
-    # Run shared-context attention with the split-KV kernel (prompt split across CTAs).
-    SGLANG_USE_BEAM_SHARED_CONTEXT_SPLIT_KV = EnvBool(False)
+    # The shared-context attention kernel: default, split_kv (prompt split across
+    # CTAs), variable_width or variable_width_stream_k (one launch for any beam widths).
+    SGLANG_BEAM_SHARED_CONTEXT_KERNEL = EnvStr("default")
     # Beam search without a trie: select with the row logsumexp kernel, on the LM
     # head's logits instead of an fp32 copy. False restores torch.logsumexp on fp32.
     SGLANG_USE_BEAM_FAST_VOCAB_SELECTION = EnvBool(True)
@@ -806,9 +811,9 @@ class Envs:
     SGLANG_ENABLE_BEAM_TRIE_SELECTION_GRAPH = EnvBool(False)
     # Replay decode batches made only of beam requests as CUDA graphs.
     SGLANG_ENABLE_BEAM_DECODE_GRAPH = EnvBool(False)
-    # Beam width of the shared-context beam graphs.
+    # Beam width of the shared-context beam graphs; a variable-width kernel needs none.
     SGLANG_BEAM_DECODE_GRAPH_FIXED_WIDTH = EnvInt(None)
-    # Tokens per request the beam graphs hold; needed when the model has no trie.
+    # Tokens per request the fixed-width beam graphs hold; needed without a trie.
     SGLANG_BEAM_DECODE_GRAPH_NEW_TOKEN_CAPACITY = EnvInt(None)
 
     # ===================================================================
@@ -888,6 +893,7 @@ class Envs:
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT = EnvInt(300)
+    SGLANG_DISAGGREGATION_BOOTSTRAP_LISTEN_BACKLOG = EnvInt(4096)
     SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT = EnvInt(1)
     SGLANG_DISAGGREGATION_HEARTBEAT_INTERVAL = EnvFloat(5.0)
     SGLANG_DISAGGREGATION_HEARTBEAT_MAX_FAILURE = EnvInt(2)
@@ -1532,7 +1538,8 @@ class Envs:
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
     # Use BF16 activations with FlashInfer CuTe DSL NVFP4 dense and MoE weights,
-    # including the flashinfer_megamoe runner (BF16 combine).
+    # including the flashinfer_megamoe runner (BF16 combine) and the lora_cutedsl
+    # runner's NVFP4 experts.
     SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16 = EnvBool(False)
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.
@@ -2026,8 +2033,8 @@ class Envs:
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
-    # startup to off where it does not fit.
-    SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # startup to off where it does not fit, unless set explicitly.
+    SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
@@ -2038,10 +2045,6 @@ class Envs:
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.
     SGLANG_OPT_DFLASH_FUSED_CANDIDATE_AG = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
-    )
-    # Capture the DFLASH aux append (draft KV) as CUDA graphs.
-    SGLANG_OPT_DFLASH_AUX_GRAPH = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
     # Build the DFLASH Mamba commit indices in one kernel on preallocated buffers.
@@ -2660,6 +2663,9 @@ class Envs:
     SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON = EnvBool(True)
     # Full-layer FP8 extend on the FlyDSL kernel; =0 keeps the Gluon kernel there.
     SGLANG_ROCM_MUSE_EXTEND_FLYDSL = EnvBool(True)
+    # gfx1250: FP8 extend (full and sliding layers) on the Triton port of the Gluon kernel; =0 keeps aiter's
+    # unified 2D kernel.
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND = EnvBool(True)
     # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
     # gathered from the cache; =0 keeps the Triton kernel.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(True)

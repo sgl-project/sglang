@@ -53,7 +53,9 @@ import unittest
 import requests
 
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.streaming_session_kit import SessionShareHistoryKitMixin
 from sglang.test.kl_multiturn_utils import (
     _extract_output_logprobs,
     _flush_cache,
@@ -85,7 +87,7 @@ from sglang.test.test_utils import (
     unified_radix_tree_server_env,
 )
 
-register_cuda_ci(est_time=640, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=740, stage="extra-a", runner_config="1-gpu-large")
 
 _MODEL_PATH = os.environ.get("INKLING_TEST_MODEL_PATH", "thinkingmachines/Inkling")
 _MODEL_REVISION = os.environ.get("INKLING_TEST_MODEL_REVISION", "test")
@@ -552,6 +554,45 @@ class TestRustUnifiedHybridMTPBitExact(CustomTestCase):
 
 class TestRustUnifiedHybridBitExact(TestUnifiedHybridBitExact):
     tree_core_backend = "rust"
+
+
+class TestRustUnifiedHybridSessionShareHistory(
+    CustomTestCase, SessionShareHistoryKitMixin
+):
+    """A streaming turn starts off the page grid, so its short-conv state must be
+    saved at the exact page boundary its insert stops at; any other depth changes
+    the reused prefix's logprobs."""
+
+    logprob_atol = 0.0
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = _MODEL_PATH
+        cls.base_url = DEFAULT_URL_FOR_TEST
+        other_args = ["--enable-streaming-session"] + _base_args()
+        if _MODEL_REVISION:
+            other_args += ["--revision", _MODEL_REVISION]
+        with (
+            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.override(1),
+            envs.SGLANG_CHECK_KV_PAGE_INVARIANTS.override(True),
+        ):
+            cls.process = popen_launch_server(
+                cls.model,
+                cls.base_url,
+                timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+                other_args=other_args,
+                env=unified_radix_tree_server_env("rust"),
+            )
+        cls.tokenizer = get_tokenizer(
+            cls.model,
+            trust_remote_code=True,
+            tokenizer_revision=_MODEL_REVISION or None,
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        if getattr(cls, "process", None) is not None:
+            terminate_and_kill_process_tree(cls.process, wait_timeout=60)
 
 
 class TestUnifiedHybridBufferOnlyBitExact(CustomTestCase):
