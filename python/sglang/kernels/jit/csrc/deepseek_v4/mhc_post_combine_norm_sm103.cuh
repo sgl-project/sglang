@@ -375,13 +375,13 @@ void launch_decode(DecodeParams const& p, DLDevice const device) {
 }
 
 template <bool kQuant, bool kMoeQuant>
-void dispatch_decode_rows(DecodeParams const& p, DLDevice const device) {
+void dispatch_decode_rows(DecodeParams const& p, DLDevice const device, int64_t const num_sms) {
   if (p.rows <= 32) {
     launch_decode<128, 5, kQuant, kMoeQuant, 0, 2>(p, device);
   } else if (p.rows <= 128) {
     launch_decode<128, 5, kQuant, kMoeQuant, 1, 2>(p, device);
-  } else if (p.rows <= 152) {
-    // 152 SMs on GB300 (SM103a): launch 1 CTA/row to stay within a single wave without clusters.
+  } else if (p.rows <= num_sms) {
+    // Launch 1 CTA/row to stay within a single wave without clusters.
     launch_decode<640, 1, kQuant, kMoeQuant, 1, 1>(p, device);
   } else if (p.rows <= 640) {
     launch_decode<160, 4, kQuant, kMoeQuant, 1, 2>(p, device);
@@ -410,7 +410,8 @@ struct MhcPostCombineNormSm103 {
       int64_t const moe_shared_block_m,
       float const eps,
       bool const quant,
-      bool const prefetch_residual) {
+      bool const prefetch_residual,
+      int64_t const num_sms) {
     using namespace host;
     auto m_sym = SymbolicSize{"num_tokens"};
     auto dev = SymbolicDevice{};
@@ -492,7 +493,7 @@ struct MhcPostCombineNormSm103 {
       p.moe_shared_sf = static_cast<uint8_t*>(ss.data_ptr());
       p.moe_shared_col_stride = static_cast<uint64_t>(ss.stride(1));
       p.moe_shared_block_m = static_cast<uint32_t>(moe_shared_block_m);
-      mhc_post_sm103::dispatch_decode_rows<false, true>(p, device);
+      mhc_post_sm103::dispatch_decode_rows<false, true>(p, device, num_sms);
       return;
     }
 
@@ -507,11 +508,11 @@ struct MhcPostCombineNormSm103 {
       CHECK_HOST(reinterpret_cast<uintptr_t>(sfv.data_ptr()) % 4 == 0) << "sf must be 4-byte aligned";
       p.q = static_cast<uint8_t*>(qv.data_ptr());
       p.sf = static_cast<uint8_t*>(sfv.data_ptr());
-      mhc_post_sm103::dispatch_decode_rows<true, false>(p, device);
+      mhc_post_sm103::dispatch_decode_rows<true, false>(p, device, num_sms);
       return;
     }
 
-    mhc_post_sm103::dispatch_decode_rows<false, false>(p, device);
+    mhc_post_sm103::dispatch_decode_rows<false, false>(p, device, num_sms);
   }
 };
 

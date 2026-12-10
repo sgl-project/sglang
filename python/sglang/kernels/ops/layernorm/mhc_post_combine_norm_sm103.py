@@ -5,7 +5,10 @@ from typing import Optional, Tuple
 import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+from sglang.srt.utils import get_device_core_count
 from sglang.srt.utils.custom_op import register_custom_op
+
+_num_sms = cache_once(get_device_core_count)
 
 
 @cache_once
@@ -45,6 +48,7 @@ def _mhc_post_combine_norm_decode_sm103(
     eps: float,
     quant: bool,
     prefetch_residual: bool,
+    num_sms: int,
     moe_x: Optional[torch.Tensor] = None,
     moe_sf: Optional[torch.Tensor] = None,
     moe_shared_sf: Optional[torch.Tensor] = None,
@@ -68,6 +72,7 @@ def _mhc_post_combine_norm_decode_sm103(
         eps,
         quant,
         prefetch_residual,
+        num_sms,
     )
 
 
@@ -115,6 +120,7 @@ def mhc_post_combine_norm_decode_sm103(
         eps,
         quant,
         residual_ready_before_pdl,
+        _num_sms(x.device.index),
         *(() if moe_input is None else moe_input),
     )
     return updated, normalized, q, sf
