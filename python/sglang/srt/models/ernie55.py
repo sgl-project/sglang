@@ -96,6 +96,7 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     sharded_weight_loader,
@@ -112,7 +113,7 @@ from sglang.srt.models.deepseek_v4 import (
     make_hc_head_params,
     make_hc_mixing_params,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import BumpAllocator, is_cuda
 
 
@@ -929,6 +930,11 @@ class Ernie5_5Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
         )
+        # FlashIndexer gates only the target's MLA indexers; the MTP draft keeps all heads.
+        if get_exec().kernel.enable_flashindexer:
+            for layer in self.layers[self.start_layer : self.end_layer]:
+                if isinstance(layer.self_attn, Ernie5_5MlaAttention):
+                    layer.self_attn.indexer.enable_flashindexer()
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.hc_head = Ernie5_5HcHead(config)
@@ -1033,6 +1039,18 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
         self.logits_processor = Ernie5_5LogitsProcessor(config)
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.hybrid_mla_q_lora_rank, is_dsa=True)
+        # The FlashIndexer gate tensors sit in a checkpoint subfolder, outside the
+        # main weight index.
+        self.secondary_weights = []
+        if get_exec().kernel.enable_flashindexer:
+            self.secondary_weights.append(
+                DefaultModelLoader.Source(
+                    model_or_path=get_model().model_path,
+                    revision=get_model().revision,
+                    allow_patterns_overrides=["flashindexer/*.safetensors"],
+                    safetensors_index_file=None,
+                )
+            )
 
     @torch.no_grad()
     def forward(

@@ -4538,6 +4538,7 @@ class TestBreakableCudaGraphMultimodalAllowlist(CustomTestCase):
         )
 
         for arch in (
+            "BailingMoeV3VLForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3VLForConditionalGeneration",

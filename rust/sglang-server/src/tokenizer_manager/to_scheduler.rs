@@ -611,6 +611,7 @@ impl Intake {
                         header,
                         g.take_buffers(),
                         input_tokens,
+                        g.unpushed.take(),
                         g.dispatch_finish_time.clone(),
                     )
                 })
@@ -620,7 +621,7 @@ impl Intake {
                 "non-generate request reached push_to_channel".into(),
             )),
         };
-        let (header, buffers, input_tokens, dispatch_finish_time) = match serialized {
+        let (header, buffers, input_tokens, unpushed, dispatch_finish_time) = match serialized {
             Ok(v) => v,
             Err(e) => {
                 self.fail(&mut req, e, true); // on the push path: registered
@@ -638,6 +639,7 @@ impl Intake {
                 pipeline_guard: req.pipeline_guard.take(),
             },
             input_tokens,
+            unpushed,
         ) {
             dispatch_finish_time.clear();
             self.fail(&mut req, Error::QueueFull(QueueStage::Scheduler), true); // registered
