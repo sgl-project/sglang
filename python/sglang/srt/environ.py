@@ -324,6 +324,8 @@ class Envs:
     # stage's mix for 1..16 rows (decode and speculative verify).
     SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
+    SGLANG_QSA_FP4_KV_SM120_PREFILL = EnvBool(True)
+    SGLANG_QSA_FP4_KV_SM120_PREFILL_FP8_PV = EnvBool(False)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device

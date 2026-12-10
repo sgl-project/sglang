@@ -799,3 +799,12 @@ register_kernel(
         ),
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="attention.qsa_fp4_prefill_sm120",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.qsa_fp4_prefill_sm120:qsa_fp4_prefill_sm120",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(12, 0))}),
+    )
+)
