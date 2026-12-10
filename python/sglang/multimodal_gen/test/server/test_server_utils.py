@@ -1318,7 +1318,7 @@ def get_generate_fn(
 
         # Request parameters that affect output format
         req_output_format = sampling_params.output_format
-        req_background = None  # Not specified in current request
+        req_background = sampling_params.extras.get("background")
 
         # Build extra_body for optional features
         extra_body = dict(sampling_params.extras)
