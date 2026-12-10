@@ -248,6 +248,13 @@ pub fn into_requests(
         (None, Some(OneOrMany::Many(vv))) => {
             let prefix = shared_prefix_input_ids.as_deref().unwrap_or(&[]);
             let n = vv.len();
+            if !prefix.is_empty() {
+                check_broadcast_budget(
+                    prefix.len().saturating_mul(std::mem::size_of::<i64>()),
+                    n,
+                    "shared_prefix_input_ids",
+                )?;
+            }
             let mut expanded = Vec::with_capacity(n);
             for ids in vv {
                 if prefix.is_empty() && ids.is_empty() {
@@ -2006,6 +2013,30 @@ mod tests {
         ] {
             assert!(requests(bad).is_err(), "{bad} must fail");
         }
+
+        // Amplification guard: huge prefix broadcast to many empty suffixes is
+        // rejected before allocating the expanded vectors.
+        let cap_tokens = MAX_BROADCAST_CLONE_BYTES / std::mem::size_of::<i64>();
+        let prefix_len = cap_tokens / 16 + 1;
+        let req = api_v1::GenerateRequest {
+            shared_prefix_input_ids: Some(api_v1::TokenIds {
+                ids: vec![1; prefix_len],
+            }),
+            input_ids: Some(api_v1::TokenIdsOrList {
+                value: Some(api_v1::token_ids_or_list::Value::Many(
+                    api_v1::TokenIdsList {
+                        items: vec![api_v1::TokenIds { ids: vec![] }; 16],
+                    },
+                )),
+            }),
+            ..Default::default()
+        };
+        let err = into_requests(req, &GenerationPolicy::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("shared_prefix_input_ids")
+                && err.to_string().contains("broadcast"),
+            "{err}"
+        );
     }
 
     /// Two items in one request cannot share an rid. Mirrors Python

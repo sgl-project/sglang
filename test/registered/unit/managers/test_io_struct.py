@@ -1805,6 +1805,34 @@ class TestGenerateReqInputSharedPrefix(CustomTestCase):
                 {"shared_prefix_input_ids": ["bad"], "input_ids": [[1]]}
             )
 
+    def test_oversized_shared_prefix_broadcast_rejected_before_materializing(self):
+        cap_tokens = io_struct.MAX_SHARED_PREFIX_BROADCAST_BYTES // 8
+        # 16 empty suffixes x (cap_tokens // 16 + 1) prefix tokens exceeds 64 MiB.
+        big_prefix = [1] * (cap_tokens // 16 + 1)
+        req_batch = GenerateReqInput(
+            shared_prefix_input_ids=big_prefix,
+            input_ids=[[] for _ in range(16)],
+        )
+        with self.assertRaisesRegex(ValueError, "shared_prefix_input_ids.*broadcast"):
+            req_batch.normalize_batch_and_arguments()
+
+        # Single prompt fanned out via parallel_sample_num (n=16) is bounded too.
+        req_parallel = GenerateReqInput(
+            shared_prefix_input_ids=big_prefix,
+            input_ids=[2],
+            sampling_params={"n": 16},
+        )
+        with self.assertRaisesRegex(ValueError, "shared_prefix_input_ids.*broadcast"):
+            req_parallel.normalize_batch_and_arguments()
+
+        # Single prompt with n=1 is not a broadcast and stays allowed.
+        req_single = GenerateReqInput(
+            shared_prefix_input_ids=big_prefix,
+            input_ids=[2],
+        )
+        req_single.normalize_batch_and_arguments()
+        self.assertEqual(len(req_single.input_ids), len(big_prefix) + 1)
+
 
 if __name__ == "__main__":
     unittest.main()

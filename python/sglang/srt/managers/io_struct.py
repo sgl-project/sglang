@@ -229,6 +229,11 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
+# Hard cap on total bytes shared_prefix_input_ids may clone into a batch
+# (matches Rust's MAX_BROADCAST_CLONE_BYTES = 64 MiB at 8 bytes per int64 id).
+MAX_SHARED_PREFIX_BROADCAST_BYTES = 64 << 20
+
+
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -738,6 +743,16 @@ class GenerateReqInput:
         else:
             # Expand parallel_sample_num
             num = self.batch_size * self.parallel_sample_num
+
+        if self.shared_prefix_input_ids and num > 1:
+            per_clone = len(self.shared_prefix_input_ids) * 8
+            if per_clone * num > MAX_SHARED_PREFIX_BROADCAST_BYTES:
+                raise ValueError(
+                    f"shared_prefix_input_ids ({per_clone} bytes) broadcast to {num} "
+                    f"prompts would allocate more than the "
+                    f"{MAX_SHARED_PREFIX_BROADCAST_BYTES}-byte limit; send a shorter "
+                    f"shared_prefix_input_ids or a smaller batch."
+                )
 
         # Expand input based on type
         self._expand_inputs(num)
