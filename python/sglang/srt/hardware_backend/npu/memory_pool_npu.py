@@ -1436,10 +1436,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             return buf
         if self.indexer_quant_mode == QUANT_MODE_TOKEN_FP8:
             # v2 op (quant_lightning_indexer, mode 1): per-token FP32 scale,
-            # k_descale (block_num, block_size, k_n). The buffer stores a
-            # trailing (1,) (one scale per token-head); squeeze it to match
-            # the op contract, mirroring the query descale's squeeze(-1).
-            return buf.squeeze(-1)
+            # k_descale (block_num, block_size, k_n). The buffer already
+            # stores one scale per token-head with the last dim being
+            # k_n == 1, so return it as-is (unlike the query descale, whose
+            # TND layout has no k_n dim and is squeezed to (q_t, q_n)).
+            return buf
         # E8M0 view of the raw byte storage: (block_num, block_size, k_n, d/64, 2),
         # the k_descale layout quant_lightning_indexer (v2) expects with
         # quant_mode 3/5 and layout_k PA_BBND.
