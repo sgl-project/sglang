@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 import torch
 import torch.distributed
 
+from sglang.srt.constants import is_health_check_request
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import _may_send_last_chunk_early
 from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
@@ -186,6 +188,62 @@ class PPBatchMetadata:
     unified_forward_done: Optional[torch.cuda.Event] = None
     # Rank-local: recorded on the forward stream after this forward, any pool.
     forward_done: Optional[torch.cuda.Event] = None
+
+
+def _cold_prof_real_req_count(batch: ScheduleBatch) -> int:
+    """Count requests that are not server-internal traffic.
+
+    The startup PD warmup and /health probes carry a fake bootstrap host, so
+    they must never start (or advance) a profiling session; otherwise a trace
+    is dumped right after startup, before the benchmark sends anything.
+    """
+    count = 0
+    for req in batch.reqs:
+        if is_health_check_request(getattr(req, "rid", None)):
+            continue
+        if getattr(req, "bootstrap_host", None) == FAKE_BOOTSTRAP_HOST:
+            continue
+        count += 1
+    return count
+
+
+def _cold_prof_trace_handler(owner, path: str):
+    """Build an ``on_trace_ready`` handler whose parse mode is decided at dump time.
+
+    ``torch_npu.profiler.tensorboard_trace_handler`` bakes ``async_mode`` in at
+    construction time, but a dump can fire mid-run (idle timeout, batch cap, or
+    the profiler's own schedule completing inside ``prof.step()``) as well as at
+    shutdown.  Parsing one request's worth of data takes ~70 s (3.6 GB), and
+    ``prof.step()`` / ``prof.stop()`` run on the scheduler thread, so a
+    synchronous mid-run parse stalls every queued request (observed: a second
+    benchmark request waited 71 s behind the dump).  Mid-run dumps therefore
+    parse in the background: torch_npu forks the parser into a
+    ProcessPoolExecutor and returns immediately, and its ``atexit`` hook waits
+    for that parse when the process exits.  Shutdown dumps stay synchronous so
+    the data is complete before the process goes away.
+
+    ``PROFILING_ASYNC_DUMP=0`` forces the old synchronous behaviour everywhere.
+    """
+    import os
+
+    import torch_npu
+
+    async_dump = os.getenv("PROFILING_ASYNC_DUMP", "1") != "0"
+    # Side effect only: initialise the profiler output path.  The handler it
+    # returns is unused, because its async_mode can no longer be changed.
+    torch_npu.profiler.tensorboard_trace_handler(path)
+
+    def handler(prof_inst) -> None:
+        sync = (not async_dump) or bool(
+            getattr(owner, "_cold_prof_sync_dump", False)
+        )
+        logger.info(
+            "Cold NPU profiling: parsing %s",
+            "synchronously" if sync else "in background (async)",
+        )
+        prof_inst.prof_if.analyse(async_mode=not sync)
+
+    return handler
 
 
 class SchedulerPPMixin:
@@ -467,6 +525,124 @@ class SchedulerPPMixin:
             stats["early"],
             stats["deferred"],
         )
+    def _cold_profiling_before_launch(self, batch: ScheduleBatch) -> None:
+        if not self._cold_profiling or self._cold_prof is None:
+            self._cold_prof_last_stage_ok = False
+            return
+        mode = batch.forward_mode
+        is_prof_stage = (
+            mode.is_extend()
+            if self._cold_prof_stage == "prefill"
+            else mode.is_decode()
+        )
+        # Ignore the server's own startup warmup and /health probes: they run
+        # through the scheduler as real extend batches but use a fake bootstrap
+        # host, and would otherwise trigger a dump before the benchmark runs.
+        n_real = _cold_prof_real_req_count(batch) if is_prof_stage else 0
+        self._cold_prof_last_stage_ok = is_prof_stage and n_real > 0
+        if not self._cold_prof_last_stage_ok:
+            return
+        self._cold_prof_idle_since = None
+        if self._cold_prof_cnt == 0 and n_real >= self._cold_prof_bs:
+            logger.info(
+                "Cold NPU profiling: start (reqs=%d, mode=%s)",
+                n_real,
+                mode,
+            )
+            self._cold_prof.start()
+            self._cold_prof_started = True
+        self._cold_prof_cnt += 1
+
+    def _cold_profiling_after_launch(self) -> None:
+        if (
+            not self._cold_profiling
+            or self._cold_prof is None
+            or not self._cold_prof_last_stage_ok
+        ):
+            return
+        self._cold_prof.step()
+        self._cold_prof_stepped += 1
+        if self._cold_prof_stepped >= self._cold_prof_total_steps:
+            self._cold_profiling_finish("schedule-complete")
+        elif 0 < self._cold_prof_step <= self._cold_prof_cnt:
+            self._cold_profiling_finish("batch-cap")
+
+    def _cold_profiling_finish(self, reason: str) -> None:
+        prof = self._cold_prof
+        if prof is None:
+            return
+        if not self._cold_prof_started:
+            # Never started: no benchmark request ran through the scheduler.
+            self._cold_prof = None
+            return
+        # Decide how the dump parses before anything can fire it: the pad loop
+        # below can complete the schedule, and that step is what triggers the
+        # dump.  Only a shutdown dump may parse inline.
+        self._cold_prof_sync_dump = reason == "shutdown"
+        # Finish the schedule before stopping.  Stopping while the schedule is
+        # still in RECORD can leave the device-side dump incomplete; the last
+        # step also fires on_trace_ready, which writes the trace.
+        while self._cold_prof_stepped < self._cold_prof_total_steps:
+            prof.step()
+            self._cold_prof_stepped += 1
+        torch.npu.synchronize()
+        logger.info(
+            "Cold NPU profiling: stop (%s, batches=%d, steps=%d), dumping...",
+            reason,
+            self._cold_prof_cnt,
+            self._cold_prof_stepped,
+        )
+        prof.stop()
+        self._cold_prof = None
+
+    def _cold_profiling_has_real_work(self) -> bool:
+        """Whether any non-internal request is still queued or running."""
+
+        def has_real(reqs) -> bool:
+            for req in reqs or ():
+                if is_health_check_request(getattr(req, "rid", None)):
+                    continue
+                if getattr(req, "bootstrap_host", None) == FAKE_BOOTSTRAP_HOST:
+                    continue
+                return True
+            return False
+
+        if has_real(getattr(self, "waiting_queue", None)):
+            return True
+        chunked_req = getattr(self, "chunked_req", None)
+        if chunked_req is not None and has_real([chunked_req]):
+            return True
+        running_batch = getattr(self, "running_batch", None)
+        if running_batch is not None and has_real(
+            getattr(running_batch, "reqs", None)
+        ):
+            return True
+        for item in getattr(self, "result_queue", ()) or ():
+            batch = item[0] if isinstance(item, tuple) else item
+            if has_real(getattr(batch, "reqs", None)):
+                return True
+        return False
+
+    def _cold_profiling_maybe_stop_idle(self) -> None:
+        """Dump once the profiled workload has been idle long enough.
+
+        A short idle also happens between the benchmark warmup and the timed
+        run, so only stop after PROFILING_IDLE_TIMEOUT seconds with nothing
+        pending.  Internal warmup/health traffic does not count as work.
+        """
+        if self._cold_prof is None or self._cold_prof_stepped == 0:
+            return
+        if self._cold_profiling_has_real_work():
+            self._cold_prof_idle_since = None
+            return
+        import time
+
+        now = time.monotonic()
+        if self._cold_prof_idle_since is None:
+            self._cold_prof_idle_since = now
+            return
+        if now - self._cold_prof_idle_since >= self._cold_prof_idle_timeout:
+            self._cold_profiling_finish("idle-timeout")
 
     @DynamicGradMode()
     def event_loop_pp_disagg_prefill(self: Scheduler):
@@ -512,6 +688,91 @@ class SchedulerPPMixin:
             logger.info(
                 "PP PD prefill: each stage sends a request's last KV chunk when its "
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
+            )
+
+
+        # Cold NPU profiling (pattern from sgl-project/sglang#15876):
+        # ENABLE_PROFILING=1 auto-starts a torch_npu profiler on tp_rank 0 only,
+        # triggered at batch boundaries instead of a mid-run /start_profile API
+        # call. Hot profiling has been observed to freeze the device (all ranks
+        # spin forever inside deep_ep dispatch's host wait with no device
+        # progress); the cold path avoids mid-flight profiler state changes and
+        # any cross-rank profiler coupling.
+        #
+        # Env knobs:
+        #   ENABLE_PROFILING=1     enable (default off)
+        #   PROFILING_STAGE        "prefill" (default) or "decode"
+        #   PROFILING_BS           min number of reqs in the batch (default 1)
+        #   PROFILING_ACTIVE       steps recorded from the first batch (default
+        #                          16); recording starts immediately so a
+        #                          single-concurrency run is still captured
+        #   PROFILING_STEP         optional hard cap on profiled batches
+        #                          (default 0 = stop when the queue drains)
+        #   PROFILING_IDLE_TIMEOUT seconds of "no work left" before stopping
+        #                          (default 5)
+        #   PROFILING_PATH         output dir (default /home/jxx/prof/cold_pp)
+        import os
+
+        self._cold_profiling = (
+            os.getenv("ENABLE_PROFILING", "0") == "1"
+            and str(get_parallel().tp_rank)
+            in set(os.getenv("PROFILING_RANKS", "0").split(","))
+        )
+        self._cold_prof = None
+        self._cold_prof_cnt = 0
+        self._cold_prof_bs = int(os.getenv("PROFILING_BS", "1"))
+        self._cold_prof_stage = os.getenv("PROFILING_STAGE", "prefill")
+        self._cold_prof_last_stage_ok = False
+        self._cold_prof_active = max(1, int(os.getenv("PROFILING_ACTIVE", "16")))
+        # +1 guard step: makes sure the schedule has left RECORD before stop().
+        self._cold_prof_total_steps = self._cold_prof_active + 1
+        self._cold_prof_stepped = 0
+        self._cold_prof_idle_since = None
+        self._cold_prof_idle_timeout = float(
+            os.getenv("PROFILING_IDLE_TIMEOUT", "5")
+        )
+        # Optional cap on profiled batches; 0 means "until the queue drains".
+        self._cold_prof_step = int(os.getenv("PROFILING_STEP", "0"))
+        self._cold_prof_started = False
+        # Mid-run dumps parse in the background; see _cold_prof_trace_handler.
+        self._cold_prof_sync_dump = False
+        if self._cold_profiling:
+            import torch_npu
+
+            experimental_config = torch_npu.profiler._ExperimentalConfig(
+                aic_metrics=torch_npu.profiler.AiCMetrics.PipeUtilization,
+                profiler_level=torch_npu.profiler.ProfilerLevel.Level2,
+                l2_cache=False,
+                data_simplification=False,
+            )
+            self._cold_prof = torch_npu.profiler.profile(
+                activities=[
+                    torch_npu.profiler.ProfilerActivity.CPU,
+                    torch_npu.profiler.ProfilerActivity.NPU,
+                ],
+                on_trace_ready=_cold_prof_trace_handler(
+                    self, os.getenv("PROFILING_PATH", "/home/jxx/prof/split_on_noaiv")
+                ),
+                schedule=torch_npu.profiler.schedule(
+                    wait=0,
+                    warmup=0,
+                    active=self._cold_prof_active,
+                    repeat=1,
+                    skip_first=0,
+                ),
+                record_shapes=True,
+                profile_memory=True,
+                with_stack=False,
+                with_flops=False,
+                with_modules=False,
+                experimental_config=experimental_config,
+            )
+            logger.info(
+                "Cold NPU profiling enabled: stage=%s bs>=%d active=%d cap=%d",
+                self._cold_prof_stage,
+                self._cold_prof_bs,
+                self._cold_prof_active,
+                self._cold_prof_step,
             )
 
         while True:
@@ -578,6 +839,7 @@ class SchedulerPPMixin:
                 if cur_batch:
                     if self.enable_staging:
                         self.maybe_prefetch_staging_for_batch(cur_batch)
+                    self._cold_profiling_before_launch(cur_batch)
                     result, self.launch_event = self._pp_launch_batch(
                         mb_id,
                         cur_batch,
@@ -585,6 +847,7 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    self._cold_profiling_after_launch()
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch, result, self.launch_event

@@ -3310,6 +3310,7 @@ class KVCacheConfigurator:
             if (
                 _is_npu
                 and get_parallel().enable_dsa_cache_layer_split
+                and get_parallel().attn_cp_size > 1
                 and not self.is_draft_worker
             ):
                 from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (

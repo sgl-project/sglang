@@ -4764,6 +4764,29 @@ class HybridLinearKVPool(KVCache):
     def index_page_size(self) -> int:
         return getattr(self.full_kv_pool, "index_page_size", self.page_size)
 
+    @property
+    def layer_shard_enabled(self) -> bool:
+        # The CP layer-split plan lives on the full-attention leaf pool; the
+        # hybrid root only holds the linear-attention state.  PD transfer and
+        # memory sizing read these attributes through the root, so delegate.
+        return bool(getattr(self.full_kv_pool, "layer_shard_enabled", False))
+
+    @property
+    def layer_shard_rank(self):
+        return getattr(self.full_kv_pool, "layer_shard_rank", None)
+
+    @property
+    def layer_shard_size(self) -> int:
+        return getattr(self.full_kv_pool, "layer_shard_size", 1)
+
+    @property
+    def layer_shard_start(self) -> int:
+        return getattr(self.full_kv_pool, "layer_shard_start", self.start_layer)
+
+    def get_kv_transfer_layer_span(self, num_entries: int) -> int:
+        span = getattr(self.full_kv_pool, "get_kv_transfer_layer_span", None)
+        return span(num_entries) if span is not None else num_entries
+
     def get_kv_size_bytes(self):
         return self.full_kv_pool.get_kv_size_bytes()
 

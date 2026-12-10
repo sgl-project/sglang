@@ -986,6 +986,11 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         backends) query on every backend."""
         return self.dsa_kv_cache_store_c8
 
+    def _kv_buffer_layer_num(self) -> int:
+        """Rows of the batched KV buffers; CP layer split shrinks this to the
+        owned layer count so the base allocation (and its dtypes) is reused."""
+        return self.layer_num
+
     def _create_buffers(self):
         """Allocate the stacked (layer-first) KV / indexer cache buffers."""
         with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -996,7 +1001,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             elif self.use_combined_kv_buffer:
                 self.kv_buffer = torch.zeros(
                     (
-                        self.layer_num,
+                        self._kv_buffer_layer_num(),
                         self.size // self.page_size + self.kv_page_padding,
                         self.page_size,
                         1,
@@ -1021,7 +1026,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             else:
                 self.k_buffer = torch.zeros(
                     (
-                        self.layer_num,
+                        self._kv_buffer_layer_num(),
                         self.size // self.page_size + self.kv_page_padding,
                         self.page_size,
                         1,
@@ -1032,7 +1037,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                 )
                 self.v_buffer = torch.zeros(
                     (
-                        self.layer_num,
+                        self._kv_buffer_layer_num(),
                         self.size // self.page_size + self.kv_page_padding,
                         self.page_size,
                         1,
@@ -1187,25 +1192,35 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
     def physical_page_size(self):
         return self.page_size // self.index_kpool
 
+    def _kpool_physical_kv_view(self, k: torch.Tensor, v: torch.Tensor):
+        """Expose a KPool-compress layer's cache at the original page size.
+
+        Pages are allocated at ``kpool`` times the original page size; readers
+        see a view with ``physical_page_size`` rows per page. Applies to the
+        layer-split remote scratch too (same [pages, page_size, ...] layout).
+        """
+        if not self.kpool_use_compress:
+            return k, v
+        physical_page_size = self.physical_page_size
+
+        def physical_view(cache):
+            return cache.view(
+                cache.shape[0] * cache.shape[1] // physical_page_size,
+                physical_page_size,
+                *cache.shape[2:],
+            )
+
+        return physical_view(k), physical_view(v)
+
     def get_kv_buffer(self, layer_id: int):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
         self._raise_if_native_kv_cache_disabled()
         k = self.k_buffer[self._kv_local_offset(layer_id)]
         v = self.v_buffer[self._kv_local_offset(layer_id)]
-        if self.kpool_use_compress:
-            # Allocate pages at kpool times the original page size; expose KV
-            # through a view with the original page size.
-            physical_page_size = self.physical_page_size
-
-            def physical_view(cache):
-                return cache.view(
-                    cache.shape[0] * cache.shape[1] // physical_page_size,
-                    physical_page_size,
-                    *cache.shape[2:],
-                )
-
-            k, v = physical_view(k), physical_view(v)
+        # Allocate pages at kpool times the original page size; expose KV
+        # through a view with the original page size.
+        k, v = self._kpool_physical_kv_view(k, v)
         return k, v
 
     def get_combined_kv_buffer(self, layer_id: int):
@@ -1825,12 +1840,10 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
         self.kv_scale_ue8m0 = kv_scale_ue8m0
         self.fp8_cast_on_write = False
         self.use_fp4_indexer = use_fp4_indexer
-        assert index_kpool == 1, (
-            "The Ascend hybrid DSA pool does not support index_kpool > 1 yet"
-        )
-        # Hybrid PD registration also queries the optional compressed-tail state.
-        # Ascend currently only supports the uncompressed index layout above.
-        self.kpool_use_compress = False
+        # index_kpool > 1 follows the NPU MLA pool's KPool-compress layout:
+        # the base constructor asserts compress is enabled and allocates the
+        # per-request compressed tails (indexed by request, replicated across
+        # CP ranks, so the layer-split pool needs no tail broadcast).
         if skip_topk_layers is None:
             # Default (and draft-worker) pools index every full-attention layer.
             indexer_layer_ids = None
@@ -1853,4 +1866,9 @@ class NPUDSATokenToKVPool(NPUMLATokenToKVPool):
             index_page_size=page_size // index_kpool,
             indexer_layer_ids=indexer_layer_ids,
             kv_cache_dim=kv_cache_dim,
+            index_kpool=index_kpool,
+            index_kpool_compress=index_kpool_compress,
+            tail_extra_slots=tail_extra_slots,
+            max_running_requests=max_running_requests,
+            skip_topk_layers=skip_topk_layers,
         )

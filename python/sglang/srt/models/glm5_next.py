@@ -35,6 +35,9 @@ from sglang.srt.eplb.expert_distribution import (
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.attention import vision_utils
+from sglang.srt.layers.attention.dsa.utils import (
+    maybe_prefetch_next_full_attention_kv,
+)
 from sglang.srt.layers.attention.vision import VisionAttention
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.conv import Conv2dLayer
@@ -1031,6 +1034,9 @@ class Glm5NextDecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_nextn = is_nextn
         self.is_linear_attn = config.is_kda_layer(layer_id)
+        # DSA layer-split KV prefetch: global id of the next local
+        # full-attention layer, wired by the model after make_pp_layers.
+        self.next_full_attention_layer_id: Optional[int] = None
 
         if self.is_linear_attn:
             self.self_attn = Glm5NextLinearAttention(
@@ -1392,6 +1398,28 @@ class Glm5NextDecoderLayer(nn.Module):
         return (hidden_states, topk_indices)
 
     def _run_attn(self, **kwargs):
+        forward_batch = kwargs.get("forward_batch")
+        # Layer-split prefetch scheduling: linear-attention layers kick the
+        # next full-attention layer's owner-broadcast BEFORE their own
+        # attention runs, so the HCCL transfer overlaps this layer's linear
+        # attention plus its MoE/FFN and the following layers.
+        # A/B note (profiler without with_stack, device-bound): kicking before
+        # the attention masks 95.8% of the broadcast time (76/77 broadcasts
+        # overlap, 1.14 ms exposed over 4 steps) vs 11.7% (26.06 ms exposed)
+        # when the kick sits AFTER ``self.self_attn(**kwargs)``; step wall
+        # 5011 ms vs 5025 ms over 4 steps. Measured under with_stack=True the
+        # run is host-bound (compute 22-25% busy) and both placements look
+        # identical, so the comparison is only meaningful without stack.
+        # Full-attention layers must NOT kick here: the broadcast would
+        # overwrite the remote scratch this layer's attention is about to read
+        # (single scratch), forcing a synchronous re-materialization. Their
+        # target is picked up by the first following linear layer, which is
+        # always 1-3 layers ahead of the consumer, so the one-layer-ahead
+        # invariant holds.
+        if forward_batch is not None and getattr(self, "is_linear_attn", False):
+            maybe_prefetch_next_full_attention_kv(
+                forward_batch, self.next_full_attention_layer_id
+            )
         output = self.self_attn(**kwargs)
         if isinstance(output, tuple):
             return output
@@ -1491,6 +1519,23 @@ class Glm5NextModel(nn.Module):
                 config, idx, cp_moe_fp8_transport=cp_moe_fp8_transport
             ),
         )
+        # Layer split: each KDA (linear-attention) layer kicks the next
+        # full-attention layer's owner-broadcast. The full-attention layers
+        # themselves must not: kicking from inside a DSA layer would overwrite
+        # the scratch that layer is about to read, forcing a synchronous
+        # re-materialization. Each full layer's preceding KDA run shares the
+        # same target (idempotent via the pending-broadcast check).
+        local_full_layers = [
+            i
+            for i in config.full_attention_layer_ids
+            if self.start_layer <= i < self.end_layer
+        ]
+        for f_idx, full_layer_id in enumerate(local_full_layers):
+            kick_start = (
+                local_full_layers[f_idx - 1] + 1 if f_idx > 0 else self.start_layer
+            )
+            for i in range(kick_start, full_layer_id):
+                self.layers[i].next_full_attention_layer_id = full_layer_id
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
