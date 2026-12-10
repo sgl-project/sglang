@@ -2174,7 +2174,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             _is_gfx95_supported
             and global_topk_offset is not None
             and dst.is_contiguous()
-            and dsa_indexer_hip.filter_topk_usable(self, metadata, forward_batch)
+            and dsa_indexer_hip.filter_topk_usable(
+                self, metadata, forward_batch, k_offset
+            )
         )
         if filter_topk and need_chunk:
             max_rows = dsa_indexer_hip.filter_topk_max_rows(

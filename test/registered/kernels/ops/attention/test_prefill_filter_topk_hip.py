@@ -272,18 +272,38 @@ def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
 
     def usable(seq_lens, extend_lens):
         batch = SimpleNamespace(seq_lens_cpu=seq_lens, extend_seq_lens_cpu=extend_lens)
-        return dsa_indexer_hip.filter_topk_usable(indexer, metadata, batch)
+        n_kv = sum(seq_lens)
+        return dsa_indexer_hip.filter_topk_usable(indexer, metadata, batch, n_kv)
 
     # a new 300-token request next to a 32K extend onto a 1.1M-token prefix
     assert usable([300, 1_100_000], [300, 32_768])
     assert not usable([300, 9_000], [300, 4_096])
     assert not usable([0], [0])
+    # the gathered index K repeats a shared prefix per request: 32 x 512K is past MAX_KEYS
+    assert usable([1 << 19] * 31, [1024] * 31)
+    assert not usable([1 << 19] * 32, [1024] * 32)
 
     budget, n_kv, rows = 2 << 30, 1_100_000, 32_768
     filter_rows = dsa_indexer_hip.filter_topk_max_rows(budget, n_kv, rows)
     assert filter_rows * filter_topk.workspace_bytes_per_row(n_kv) <= budget
     # a 32K extend onto 1.1M keys under 2 GiB: 3 passes over the index K (68 dense)
     assert -(-rows // filter_rows) == 3
+
+
+def test_launchers_take_max_keys():
+    """The gate passes at most MAX_KEYS index K rows: the launchers must take that
+    many and refuse one more."""
+    rows = 1
+    q, weights, _, _ = _inputs(rows, 1, seed=19)
+    kv = torch.zeros((filter_topk.MAX_KEYS + 1, 128), dtype=FP8, device="cuda")
+    scale = torch.ones(filter_topk.MAX_KEYS + 1, device="cuda")
+    ks = torch.zeros(rows, dtype=torch.int32, device="cuda")
+    ke = torch.full((rows,), 10, dtype=torch.int32, device="cuda")
+    keys = filter_topk.MAX_KEYS
+    out = _run(q, weights, kv[:keys], scale[:keys], ks, ke)
+    assert out[0, :10].sort().values.tolist() == list(range(10))
+    with pytest.raises(RuntimeError, match="kv must hold"):
+        _run(q, weights, kv, scale, ks, ke)
 
 
 if __name__ == "__main__":

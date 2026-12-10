@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 NUM_HEADS = 32
 HEAD_DIM = 128
 TOPK = 2048
+# index K rows the launchers accept (check_inputs)
+MAX_KEYS = (1 << 24) - 1
 # Odd, so a sample does not lock onto a period of the context.
 SAMPLE_STRIDE = 61
 # The sample's j-th largest score is the threshold, j this many standard deviations

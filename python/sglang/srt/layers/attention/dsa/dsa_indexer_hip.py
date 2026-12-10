@@ -619,15 +619,17 @@ def _filter_topk_supported(indexer) -> bool:
     )
 
 
-def filter_topk_usable(indexer, metadata, forward_batch) -> bool:
-    """Whether this extend's ragged top-k can come from prefill_filter_topk_hip: the
-    top-k of the FlyDSL fp8_mqa_logits scores the dense path ranks, without the
-    logits matrix."""
+def filter_topk_usable(indexer, metadata, forward_batch, n_kv: int) -> bool:
+    """Whether this extend's ragged top-k over ``n_kv`` gathered index K rows can come
+    from prefill_filter_topk_hip: the top-k of the FlyDSL fp8_mqa_logits scores the
+    dense path ranks, without the logits matrix."""
+    from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 
     if not (
         indexer._filter_topk
+        and n_kv <= filter_hip.MAX_KEYS
         and envs.SGLANG_DSA_FUSE_TOPK.get()
         and metadata.topk_backend.is_sgl_kernel()
         and not metadata.force_unfused_topk
