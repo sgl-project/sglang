@@ -1,10 +1,10 @@
 export const config = (() => {
   const distilled = (s) => s.weights === "distilled";
   // The distilled checkpoint runs one branch per step and rejects --enable-cfg-parallel.
-  const cfgDegree = (s) => !distilled(s) && (s.cfg === "on" || (s.cfg === "auto" && Number(s.gpus_per_node) % 2 === 0)) ? 2 : 1;
-  const placementOf = (s) => s.hw === "rtx4090" && s.placement === "auto" ? "memory" : s.placement;
+  const cfgDegree = (s) => !distilled(s) && (s.cfg === "on" || (s.cfg === "auto" && s.hw !== "arc_b" && Number(s.gpus_per_node) % 2 === 0)) ? 2 : 1;
+  const placementOf = (s) => s.hw === "rtx4090" && s.placement === "auto" ? "memory" : s.hw === "arc_b" && s.placement === "auto" ? "offload" : s.placement;
   // The distilled recipes were measured with the text encoder on the CPU, so Auto resolves to that policy for them.
-  const encoderOf = (s) => distilled(s) && s.encoder === "auto" ? "offload" : s.encoder;
+  const encoderOf = (s) => (distilled(s) || s.hw === "arc_b") && s.encoder === "auto" ? "offload" : s.encoder;
   const recipes = [
     ["h200", 1, "auto"],
     ["h200", 1, "memory"],
@@ -44,12 +44,21 @@ export const config = (() => {
     unverified: false,
     verifiedWhen: distilled,
   })));
+  recipes.push({
+    id: "arc_b-2-offload-tp2",
+    hw: "arc_b", nodes: 1, gpus_per_node: 2,
+    weights: "default", placement: "offload", encoder: "offload", cfg: "off",
+    tp_size: 2, ulysses_degree: 1, ring_degree: 1,
+    default: true, unverified: false,
+    verifiedWhen: () => true,
+  });
 
   const config = {
     modelName: "Wan-Animate-2",
-    supportedHardware: ["h200", "b300", "rtx4090", "gb200", "h100"],
+    supportedHardware: ["h200", "b300", "rtx4090", "gb200", "h100", "arc_b"],
     hardware: [
       { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
+      { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,
     matchDims: [],
@@ -139,6 +148,7 @@ export const config = (() => {
         verifiedRecipes: recipes,
         autoTopology: (s) => {
           const ranks = Number(s.gpus_per_node) / cfgDegree(s);
+          if (s.hw === "arc_b") return { tp_size: ranks, ulysses_degree: 1, ring_degree: 1 };
           // Without a CFG split, Ulysses across the ranks is the distilled checkpoint's fastest measured layout.
           if (distilled(s)) return { tp_size: 1, ulysses_degree: ranks, ring_degree: 1 };
           const tp = ranks >= 4 && ranks % 2 === 0 ? 2 : 1;
@@ -177,7 +187,7 @@ export const config = (() => {
           && r.gpus_per_node === Number(s.gpus_per_node) && r.placement === placement
           && r.tp_size === topology.tp_size && r.ulysses_degree === topology.ulysses_degree
           && r.ring_degree === topology.ring_degree && cfgDegree(r) === cfgDegree(s));
-        const encoderVerified = distilled(s) ? encoder === "offload" : s.encoder === "auto";
+        const encoderVerified = (distilled(s) || s.hw === "arc_b") ? encoder === "offload" : s.encoder === "auto";
         const served = !!recipe && !recipe.unverified && recipe.verifiedWhen(s) && encoderVerified && errors.length === 0;
         const steps = Number(distilled(s) ? s.distilled_steps : s.steps);
         const requested = served && s.resolution === "640x800" && Number(s.clip_len) === 37
@@ -186,7 +196,11 @@ export const config = (() => {
           distilled(s) ? "--model-path {{DISTILLED_MODEL_PATH}}" : "--model-path {{MODEL_NAME}}",
           "--port {{PORT}}", "--num-gpus " + s.gpus_per_node,
         ];
-        const env = s.hw === "rtx4090" ? ["PYTORCH_ALLOC_CONF=expandable_segments:True"] : [];
+        const env = s.hw === "arc_b"
+          ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"]
+          : s.hw === "rtx4090"
+            ? ["PYTORCH_ALLOC_CONF=expandable_segments:True"]
+            : [];
         if (cfgDegree(s) === 2) flags.push("--enable-cfg-parallel");
         if (topology.tp_size > 1) flags.push("--tp-size " + topology.tp_size);
         if (topology.ulysses_degree > 1) flags.push("--ulysses-degree " + topology.ulysses_degree);
