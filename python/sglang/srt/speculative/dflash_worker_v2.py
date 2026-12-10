@@ -3466,7 +3466,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         if self._runtime is not None and not batch.sampling_info.facts.watermark:
-            # Marked rows need the target sampling stages in the stock round.
             result = self._runtime.decode_round(batch, on_publish=on_publish)
             if result is not None:
                 return result

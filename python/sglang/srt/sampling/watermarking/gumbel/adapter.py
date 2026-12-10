@@ -330,8 +330,6 @@ class GumbelVerify(VerifyWatermark):
     ) -> torch.Tensor:
         gated_chain = verify_rows.is_block and self.state.max_probability < 1.0
         original = logits
-        # The CUDA selector writes dense rows, including for TP gather views
-        # whose row stride may exceed their vocabulary size.
         if keep_logits or gated_chain:
             logits = logits.clone(memory_format=torch.contiguous_format)
         else:

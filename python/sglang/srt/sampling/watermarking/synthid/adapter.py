@@ -321,8 +321,6 @@ class SynthIDSample(SampleWatermark):
 
 
 class SynthIDVerify(VerifyWatermark):
-    """Project each linear verify block or topk=1 EAGLE chain from the committed state."""
-
     def __init__(self, watermark: SynthIDWatermark, rows: SynthIDRows) -> None:
         self.watermark = watermark
         self.rows = rows

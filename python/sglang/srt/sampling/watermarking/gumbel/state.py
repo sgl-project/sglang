@@ -366,8 +366,6 @@ class WatermarkState:
         selected: torch.Tensor,
         width: int,
     ) -> torch.Tensor:
-        # A gated-out row consumes neither a distinct context nor the budget.
-        # On a chain every prior row is an ancestor of the current row.
         hashes = context_hashes.view(-1, width)
         prior = (hashes[:, :, None] == hashes[:, None, :]).tril(diagonal=-1)
         repeated = (prior & selected.view(-1, 1, width)).any(dim=2)
