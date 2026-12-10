@@ -164,13 +164,73 @@ def test_qsa_trtllm_sparse_decode_arch_gate(
         resolver.cache_clear()
 
 
-def test_qsa_sm121_resolves_kda_varlen_kernel(monkeypatch):
+def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
+    import sglang.kernels.ops.attention as attn_ops
+
     resolver = qsa_backend_module._resolve_flash_attn_varlen_func
     resolver.cache_clear()
+    kda_sentinel = object()
+    fallback_sentinel = object()
+    allow_kda = True
+    calls = []
+
+    def fake_can_use(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k):
+        calls.append(("can_use", max_seqlen_k))
+        return allow_kda
+
+    def fake_kda(*args, **kwargs):
+        calls.append("kda")
+        return kda_sentinel
+
+    def fake_fallback(*args, **kwargs):
+        calls.append("fallback")
+        return fallback_sentinel
+
+    flash_attn = ModuleType("flash_attn")
+    flash_attn.flash_attn_varlen_func = fake_fallback
+
     monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
+    monkeypatch.setattr("sglang.srt.utils.is_hip", lambda: False)
+    monkeypatch.setattr(attn_ops, "can_use_kda_qwen38_qsa_sm121", fake_can_use)
+    monkeypatch.setattr(attn_ops, "qwen38_qsa_sm121_varlen", fake_kda)
+    monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
 
     try:
-        assert resolver() is qwen38_qsa_sm121_varlen
+        fn = resolver()
+        assert (
+            fn(
+                q=None,
+                k=None,
+                v=None,
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=1,
+                max_seqlen_k=2048,
+            )
+            is kda_sentinel
+        )
+        assert fn(None, None, None, None, None, 1, 2048) is kda_sentinel
+        allow_kda = False
+        assert (
+            fn(
+                q=None,
+                k=None,
+                v=None,
+                cu_seqlens_q=None,
+                cu_seqlens_k=None,
+                max_seqlen_q=1,
+                max_seqlen_k=2048,
+            )
+            is fallback_sentinel
+        )
+        assert calls == [
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "kda",
+            ("can_use", 2048),
+            "fallback",
+        ]
     finally:
         resolver.cache_clear()
 
@@ -519,6 +579,7 @@ def test_qsa_fa2_scratch_outlives_a_larger_eager_batch():
 def test_qsa_target_verify_rejects_branching_speculation():
     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
     backend.compress_ratio = 4
+    backend.token_to_kv_pool = SimpleNamespace(qsa_ring_size=8)
     try:
         backend._require_chain_speculation(
             ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=2)
@@ -527,18 +588,16 @@ def test_qsa_target_verify_rejects_branching_speculation():
         assert "topk=1" in str(exc)
     else:
         raise AssertionError("QSA target verification must reject tree branches")
-    # The pending-group ring keys state by position % ratio: a verify window
-    # wider than the ratio would collide within one forward.
     try:
         backend._require_chain_speculation(
-            ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=5)
+            ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=6)
         )
     except NotImplementedError as exc:
-        assert "compress ratio" in str(exc)
+        assert "pending index-key ring" in str(exc)
     else:
-        raise AssertionError("QSA must reject draft windows wider than the ratio")
+        raise AssertionError("QSA must reject windows the pending ring cannot hold")
     backend._require_chain_speculation(
-        ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=4)
+        ForwardMode.TARGET_VERIFY, SimpleNamespace(topk=1, draft_token_num=5)
     )
 
 
@@ -929,6 +988,7 @@ class _FakeQSAPool:
     qsa_index_head_dim = 128
     qsa_compressed_page_size = 64
     qsa_compress_ratio = COMPRESS_RATIO
+    qsa_ring_size = 2 * COMPRESS_RATIO
     qsa_token_topk = TOKEN_TOPK
     qsa_block_topk = BLOCK_TOPK
 
@@ -1058,7 +1118,7 @@ class _DispatchIndexer:
 
 
 class _DispatchMetadata:
-    token_to_kv_pool = None
+    token_to_kv_pool = SimpleNamespace(qsa_ring_size=COMPRESS_RATIO)
     out_cache_loc = None
     compress_member_rows = None
     decode_logical_positions = None
@@ -1500,6 +1560,7 @@ def test_qsa_graph_metadata_kernels_match_legacy_host_path(max_pages):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = 2 * ratio
         # compressed slots per full-KV page (page 64 tokens / ratio 4)
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
@@ -1668,6 +1729,7 @@ def test_qsa_graph_layout_covers_speculative_rows_and_padded_tail(seq_offset):
 
     class _Pool:
         qsa_compress_ratio = ratio
+        qsa_ring_size = 2 * ratio
         qsa_compressed_page_size = full_page // ratio
         qsa_block_topk = 512
 
@@ -1817,7 +1879,9 @@ def test_qsa_draft_metadata_multi_step_graph(bs, padding):
     )
 
     pages, ratio, full_page = 129, 4, 64
-    pool = SimpleNamespace(qsa_compress_ratio=ratio, qsa_compressed_page_size=16)
+    pool = SimpleNamespace(
+        qsa_compress_ratio=ratio, qsa_ring_size=2 * ratio, qsa_compressed_page_size=16
+    )
     table = torch.arange(
         (bs + 2) * pages * full_page, dtype=torch.int32, device="cuda"
     ).reshape(bs + 2, -1)
@@ -2245,6 +2309,83 @@ def _qsa_float_reference(case, q, indices, row_requests):
         scores = torch.einsum("hd,nhd->hn", q[row].double(), keys) * scale
         out[row] = torch.einsum("hn,nhd->hd", scores.softmax(-1), values)
     return out
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("prefix_lens", [(200, 75), (0, 75)])
+@pytest.mark.parametrize("use_metadata_slot_table", [True, False])
+def test_qsa_extend_reads_cached_prefix_in_place(
+    monkeypatch, cache_dtype, prefix_lens, use_metadata_slot_table
+):
+    """Non-CP extend with a cached prefix reads selected tokens straight from
+    the paged KV pool without packing the whole context; with bf16 K/V it
+    matches the packed fallback bit for bit."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("FP8-capable CUDA GPU required")
+    from unittest.mock import Mock
+
+    torch.manual_seed(11)
+    extend_lens = [40, 27]
+    case = _qsa_prefix_case(cache_dtype, list(prefix_lens), extend_lens)
+    if not use_metadata_slot_table:
+        case.backend.forward_metadata = None
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        token_to_kv_pool=case.backend.token_to_kv_pool,
+        seq_lens_cpu=case.seq_lens,
+        extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32, device="cuda"),
+        extend_seq_lens_cpu=extend_lens,
+        req_pool_indices=torch.tensor(
+            case.req_indices, dtype=torch.int32, device="cuda"
+        ),
+        out_cache_loc=case.out_cache_loc,
+    )
+    positions = torch.cat(
+        [torch.arange(p, p + e) for p, e in zip(prefix_lens, extend_lens)]
+    )
+    requests = torch.repeat_interleave(
+        torch.arange(len(extend_lens)), torch.tensor(extend_lens)
+    ).tolist()
+    q = torch.randn(sum(extend_lens), 4, 64, device="cuda", dtype=torch.bfloat16)
+    indices = _qsa_selection(positions)
+
+    paged_spy = Mock(wraps=qsa_backend_module.sparse_gqa_paged_prefill_triton)
+    pack_spy = Mock(wraps=qsa_backend_module.pack_qsa_prefill_kv)
+    monkeypatch.setattr(
+        qsa_backend_module, "sparse_gqa_paged_prefill_triton", paged_spy
+    )
+    monkeypatch.setattr(qsa_backend_module, "pack_qsa_prefill_kv", pack_spy)
+
+    actual = case.backend.forward_extend(
+        q.flatten(1),
+        case.new_k.flatten(1),
+        case.new_v.flatten(1),
+        case.layer,
+        batch,
+        save_kv_cache=True,
+        topk_indices=indices,
+    )
+    paged_spy.assert_called_once()
+    pack_spy.assert_not_called()
+
+    expected = _qsa_float_reference(case, q, indices, requests)
+    torch.testing.assert_close(
+        actual.double(), expected.flatten(1), rtol=2e-2, atol=2e-2
+    )
+    if cache_dtype == torch.bfloat16:
+        # Pool already holds the current chunk; save_kv_cache=False runs the
+        # packed fallback on identical K/V values and must agree bit for bit.
+        packed_out = case.backend.forward_extend(
+            q.flatten(1),
+            case.new_k.flatten(1),
+            case.new_v.flatten(1),
+            case.layer,
+            batch,
+            save_kv_cache=False,
+            topk_indices=indices,
+        )
+        pack_spy.assert_called_once()
+        torch.testing.assert_close(packed_out, actual, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])

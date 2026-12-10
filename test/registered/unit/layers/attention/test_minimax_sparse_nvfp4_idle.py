@@ -51,7 +51,8 @@ class TestMiniMaxSparseNvfp4DeviceLengths(CustomTestCase):
 
         backend = object.__new__(module.MiniMaxMSAV1AttnBackend)
         backend.req_to_token = torch.arange(2048).reshape(2, 1024)
-        backend._msa_v1_qmul4_available = True
+        backend._msa_v1_q8kv4_decode_available = True
+        backend._msa_v1_q8kv4_prefill_available = True
         backend._msa_v1_num_index_heads = 4
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
