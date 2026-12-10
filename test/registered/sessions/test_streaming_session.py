@@ -7,9 +7,11 @@ test_streaming_session_extra.py.
 
 import unittest
 
+from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.streaming_session_kit import (
     AbortLeakReproKitMixin,
+    SessionForkKitMixin,
     StreamingSessionKitMixin,
 )
 from sglang.test.server_fixtures.streaming_session_fixture import (
@@ -23,7 +25,7 @@ from sglang.test.test_utils import (
     DEFAULT_TARGET_MODEL_EAGLE3,
 )
 
-register_cuda_ci(est_time=328, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=478, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=691, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -31,6 +33,23 @@ class TestStreamingSession(StreamingSessionServerBase, StreamingSessionKitMixin)
     """Default streaming-session config (small model, no spec)."""
 
     extra_args = ["--chunked-prefill-size", "512"]
+
+
+@unittest.skipIf(
+    is_hip(), "Deterministic triton with the radix cache is not verified on ROCm."
+)
+class TestStreamingSessionFork(StreamingSessionServerBase, SessionForkKitMixin):
+    """Session forks, with and without `share_history`, on a deterministic server
+    (an unshared fork must answer exactly); turns end off the page grid."""
+
+    extra_args = [
+        "--enable-deterministic-inference",
+        # Deterministic flashinfer turns the radix cache off; triton keeps it.
+        "--attention-backend",
+        "triton",
+        "--page-size",
+        "64",
+    ]
 
 
 class TestStreamingSessionDisableRadixCache(TestStreamingSession):
