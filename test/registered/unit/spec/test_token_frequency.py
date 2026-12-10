@@ -419,6 +419,35 @@ def test_effective_token_map_drops_a_whole_vocabulary_record(tmp_path, monkeypat
     assert effective_token_map("org/repo/map.pt", 65536) == "org/repo/map.pt"
 
 
+def test_a_failed_dump_write_stops_the_record():
+    import concurrent.futures
+
+    from sglang.srt.managers.tokenizer_control_mixin import TokenizerControlMixin
+
+    def boom():
+        raise OSError("No space left on device")
+
+    pool = concurrent.futures.ThreadPoolExecutor(1)
+    failed = pool.submit(boom)
+    concurrent.futures.wait([failed])
+    written = []
+    for tm in (
+        # Callback already ran: the future is gone, its error kept.
+        SimpleNamespace(
+            dump_write_futures=set(), dump_write_errors=[failed.exception()]
+        ),
+        # wait() returned before the callback: the error is read off the future.
+        SimpleNamespace(dump_write_futures={failed}, dump_write_errors=[]),
+    ):
+        tm.dump_requests_folder = "/run"
+        tm._write_token_map_record = lambda: written.append(True)
+        with pytest.raises(RuntimeError, match="no record was written") as e:
+            TokenizerControlMixin.finish_token_map_record(tm)
+        assert isinstance(e.value.__cause__, OSError)
+    assert written == []
+    pool.shutdown()
+
+
 def test_finishing_the_record_waits_for_dump_writes_without_an_event_loop():
     import concurrent.futures
     import threading

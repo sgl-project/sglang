@@ -537,7 +537,16 @@ class TokenizerControlMixin:
         ):
             return
         self._token_map_record_written = True
-        concurrent.futures.wait(list(getattr(self, "dump_write_futures", ())))
+        pending = list(getattr(self, "dump_write_futures", ()))
+        concurrent.futures.wait(pending)
+        # Checked on the futures too: wait() can return before their callbacks run.
+        errors = list(getattr(self, "dump_write_errors", ()))
+        errors += [f.exception() for f in pending if f.exception() is not None]
+        if errors:
+            raise RuntimeError(
+                f"{len(errors)} request dump write(s) failed, so the token map record "
+                "would miss those requests; no record was written."
+            ) from errors[0]
         self._write_token_map_record()
 
     def _write_token_map_record(self: TokenizerManager) -> None:

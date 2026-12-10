@@ -4514,7 +4514,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # wait for the last write from any thread, inside an event loop or not.
         future = _DUMP_WRITER.submit(save_request_dump, filename, data)
         self.__dict__.setdefault("dump_write_futures", set()).add(future)
-        future.add_done_callback(self.dump_write_futures.discard)
+        self.__dict__.setdefault("dump_write_errors", [])
+        future.add_done_callback(self._on_dump_written)
+
+    def _on_dump_written(self, future) -> None:
+        # Kept, so a record built from the dumps never silently misses a batch.
+        self.dump_write_futures.discard(future)
+        if future.exception() is not None:
+            logger.error("Failed to write a request dump: %r", future.exception())
+            self.dump_write_errors.append(future.exception())
 
     def dump_requests_before_crash(
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
