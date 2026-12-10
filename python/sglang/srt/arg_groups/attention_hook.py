@@ -786,6 +786,7 @@ def handle_deterministic_inference(server_args: Any):
                     "DeepseekV3ForCausalLM",
                     "DeepseekV32ForCausalLM",
                     "MistralLarge3ForCausalLM",
+                    "MistralLarge4ForCausalLM",
                     "PixtralForConditionalGeneration",
                     "GlmMoeDsaForCausalLM",
                     "Glm4MoeLiteForCausalLM",
