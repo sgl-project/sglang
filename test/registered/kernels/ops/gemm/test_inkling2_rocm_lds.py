@@ -141,7 +141,6 @@ def test_unrestricted_launch_preserves_stages_without_hip_metadata(
     monkeypatch, rows, expected, hip
 ):
     monkeypatch.setattr(linear, "_is_hip", hip)
-    monkeypatch.setattr(linear, "_is_gfx95", hip)
     monkeypatch.setattr(linear, "is_arch_support_pdl", lambda: False)
     monkeypatch.setattr(
         linear,
@@ -178,5 +177,5 @@ def test_unrestricted_launch_preserves_stages_without_hip_metadata(
             return launch
 
     monkeypatch.setattr(linear, "_linear_k_group_partials", Kernel())
-    linear._launch_k_group_partials(Input(), Weight(), None, 5)
+    linear._launch_k_group_partials(Input(), Weight(), None, 5, native_stages=True)
     assert stages == [expected]
