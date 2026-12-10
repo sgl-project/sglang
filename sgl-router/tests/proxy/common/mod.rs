@@ -4,6 +4,7 @@
 //! Shared test harness re-exports.
 
 pub mod cache_aware_fixture;
+pub mod grpc_engine;
 pub mod mock_worker;
 pub mod streaming;
 

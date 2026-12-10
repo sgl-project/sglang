@@ -5,41 +5,51 @@
 //! or gRPC exchange, the trace context forwarded to workers, and the trace
 //! ids on the access log.
 //!
-//! Every span here is an ordinary `tracing` span, so with export off they are
-//! never created and the log output is unchanged.
+//! Every span here is an ordinary `tracing` span. A span is created only when
+//! the configured [`TraceLevel`] reaches the span's level, so with export
+//! off nothing is created and the log output is unchanged.
 
+use crate::config::TraceLevel;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method};
 use http_body::{Frame, SizeHint};
 use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::trace::{Status, TraceContextExt};
 use opentelemetry::KeyValue;
+use sgl_kv_indexer::{PrefixIndexError, PrefixOutcome};
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
+use std::time::Instant;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-static EXPORTING: AtomicBool = AtomicBool::new(false);
+/// The configured trace level. 0 exports nothing.
+static LEVEL: AtomicU8 = AtomicU8::new(0);
 
-/// Held by tests that set `EXPORTING` or install a subscriber, which are
+/// Held by tests that set `LEVEL` or install a subscriber, which are
 /// process-wide.
 #[cfg(test)]
 pub(crate) static TELEMETRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn set_exporting(exporting: bool) {
-    EXPORTING.store(exporting, Ordering::SeqCst);
+/// Install the level every stage is compared with.
+pub(crate) fn set_level(level: TraceLevel) {
+    LEVEL.store(level as u8, Ordering::SeqCst);
+}
+
+pub(crate) fn level() -> u8 {
+    LEVEL.load(Ordering::Relaxed)
 }
 
 /// The root span of an HTTP exchange. A request that arrives with a
 /// `traceparent` continues that trace. Infra paths are not given a span.
 pub fn http_span(method: &Method, path: &str, route: &str, headers: &HeaderMap) -> Span {
-    if !EXPORTING.load(Ordering::Relaxed) {
+    if !exporting() {
         return Span::none();
     }
     with_inbound_context(
-        tracing::info_span!("router.http"),
+        tracing::info_span!("router.http", otel.kind = "server"),
         headers,
         [
             KeyValue::new("http.request.method", method.to_string()),
@@ -51,7 +61,7 @@ pub fn http_span(method: &Method, path: &str, route: &str, headers: &HeaderMap) 
 
 /// The root span of a served `SglangService` RPC.
 pub fn grpc_span(route: &str, headers: &HeaderMap) -> Span {
-    if !EXPORTING.load(Ordering::Relaxed) {
+    if !exporting() {
         return Span::none();
     }
     let (service, method) = route
@@ -59,7 +69,7 @@ pub fn grpc_span(route: &str, headers: &HeaderMap) -> Span {
         .rsplit_once('/')
         .expect("an RPC route is `/package.Service/Method`");
     with_inbound_context(
-        tracing::info_span!("router.grpc"),
+        tracing::info_span!("router.grpc", otel.kind = "server"),
         headers,
         [
             KeyValue::new("rpc.system", "grpc"),
@@ -84,12 +94,15 @@ fn with_inbound_context(
     span
 }
 
-/// A span for one stage of handling a request, under the request's root span;
-/// `Span::none()` when nothing is exported.
+/// A span for one stage of handling a request, under the request's root span,
+/// of the OpenTelemetry kind `kind` (`internal`, `client`, ...). It exists
+/// only when the configured trace level reaches `level`, the stage's level
+/// from 1 to 3; otherwise it is `Span::none()` and the stages inside it join
+/// the nearest exported ancestor.
 macro_rules! stage_span {
-    ($name:literal) => {
-        if $crate::server::spans::exporting() {
-            tracing::info_span!($name)
+    ($name:literal, $kind:literal, $level:literal) => {
+        if $crate::server::spans::level() >= $level {
+            tracing::info_span!($name, otel.kind = $kind)
         } else {
             tracing::Span::none()
         }
@@ -98,13 +111,59 @@ macro_rules! stage_span {
 
 pub(crate) use stage_span;
 
+/// Whether spans are exported at all.
 pub(crate) fn exporting() -> bool {
-    EXPORTING.load(Ordering::Relaxed)
+    level() > 0
+}
+
+/// The formats a [`convert_span`] names. The router routes
+/// [`CHAT_COMPLETIONS`], the chat completions body it forwards to a worker,
+/// and converts to and from [`OPENAI_RESPONSES`] and [`ANTHROPIC_MESSAGES`].
+pub const CHAT_COMPLETIONS: &str = "chat.completions";
+pub const OPENAI_RESPONSES: &str = "openai.responses";
+pub const ANTHROPIC_MESSAGES: &str = "anthropic.messages";
+
+/// The span of one conversion between the format of API `from` and that of
+/// `to`.
+pub fn convert_span(from: &'static str, to: &'static str) -> Span {
+    let span = stage_span!("router.convert", "internal", 3);
+    if !span.is_none() {
+        span.set_attribute("sgl_router.convert.from", from);
+        span.set_attribute("sgl_router.convert.to", to);
+    }
+    span
+}
+
+/// Record a failed stage on its span: the status its error answers with.
+pub fn set_stage_error(span: &Span, error: Option<&crate::server::error::ApiError>) {
+    if let Some(error) = error {
+        set_response_status(
+            span,
+            "http.response.status_code",
+            error.status_code().as_u16(),
+        );
+    }
+}
+
+/// The span of the request that cancels a worker's engine request `rid`,
+/// which the router sends once it has stopped waiting for the request. Its
+/// parent is `parent`, the span the cancelled request was sent under, which
+/// may have ended by then.
+pub fn abort_span(parent: &Span, attributes: impl IntoIterator<Item = KeyValue>) -> Span {
+    if level() < 2 {
+        return Span::none();
+    }
+    let span = tracing::info_span!("router.abort", otel.kind = "client");
+    let _ = span.set_parent(parent.context());
+    for attribute in attributes {
+        span.set_attribute(attribute.key, attribute.value);
+    }
+    span
 }
 
 /// The status the router answered with, as a span attribute.
 pub fn set_response_status(span: &Span, attribute: &'static str, status: u16) {
-    if !EXPORTING.load(Ordering::Relaxed) {
+    if !exporting() {
         return;
     }
     span.set_attribute(attribute, i64::from(status));
@@ -113,9 +172,67 @@ pub fn set_response_status(span: &Span, attribute: &'static str, status: u16) {
     }
 }
 
+/// The span of one lookup of the prompt's cached prefix in the KV index
+/// (`kind` `client`) or in the local radix tree (`internal`).
+pub fn prefix_lookup_span(kind: &'static str) -> Span {
+    if level() >= 2 {
+        tracing::info_span!("router.prefix_lookup", otel.kind = kind)
+    } else {
+        Span::none()
+    }
+}
+
+/// What a lookup of the prompt's cached prefix answered, on the lookup's span:
+/// the blocks the prompt was split into, the longest prefix any one worker
+/// holds, and whether the KV index answered at all.
+pub fn set_prefix_lookup(
+    span: &Span,
+    query_blocks: usize,
+    outcome: Result<&PrefixOutcome, &PrefixIndexError>,
+) {
+    if span.is_none() {
+        return;
+    }
+    span.set_attribute("sgl_router.prefix.query_blocks", query_blocks as i64);
+    match outcome {
+        Ok(PrefixOutcome::Matched {
+            best_prefix_blocks, ..
+        }) => span.set_attribute(
+            "sgl_router.prefix.matched_blocks",
+            i64::from(*best_prefix_blocks),
+        ),
+        Ok(PrefixOutcome::Empty) => {}
+        Err(_) => span.set_status(Status::error("the KV index did not answer")),
+    }
+}
+
+/// The time from the request's arrival to the first token of its response,
+/// as an attribute of the request's root span.
+pub fn record_time_to_first_token(span: &Span, request_started_at: Instant) {
+    if !exporting() {
+        return;
+    }
+    span.set_attribute(
+        "sgl_router.time_to_first_token_ms",
+        request_started_at.elapsed().as_millis() as i64,
+    );
+}
+
+/// How a streamed response ended, as an attribute of the request's root span.
+/// Every outcome but `ok` is an error.
+pub fn set_stream_outcome(span: &Span, outcome: &'static str) {
+    if !exporting() {
+        return;
+    }
+    span.set_attribute("sgl_router.stream.outcome", outcome);
+    if outcome != "ok" {
+        span.set_status(Status::error(format!("stream {outcome}")));
+    }
+}
+
 /// The gRPC status the router answered with, as a span attribute.
 pub fn set_grpc_status(span: &Span, code: tonic::Code) {
-    if !EXPORTING.load(Ordering::Relaxed) {
+    if !exporting() {
         return;
     }
     span.set_attribute("rpc.grpc.status_code", i64::from(code as i32));
@@ -125,9 +242,9 @@ pub fn set_grpc_status(span: &Span, code: tonic::Code) {
 }
 
 /// Replace the caller's `traceparent`/`tracestate` with the context of the
-/// span the request is sent under, so the worker's spans join the router's.
-/// Does nothing when the current span has no trace context, which leaves the
-/// caller's headers as they are.
+/// span the request is sent under, so the worker's spans join the router's,
+/// and pass the request's `baggage` along. Does nothing when the current
+/// span has no trace context, which leaves the caller's headers as they are.
 pub fn inject_trace_context(headers: &mut HeaderMap) {
     let context = Span::current().context();
     if !context.span().span_context().is_valid() {
@@ -233,6 +350,9 @@ impl HttpBody for TracedBody {
 
 #[cfg(test)]
 mod tests {
+    // The level is process-wide: a test holds the lock until it ends.
+    #![allow(clippy::await_holding_lock)]
+
     use super::*;
     use opentelemetry::propagation::TextMapPropagator;
     use opentelemetry::trace::TracerProvider;
@@ -266,15 +386,17 @@ mod tests {
     }
 
     /// A thread-local subscriber with the OpenTelemetry layer, exporting
-    /// to the returned `RecordingExporter`.
+    /// to the returned `RecordingExporter`. The returned lock is held for
+    /// the test's duration: the trace level is process-wide.
     fn otel_subscriber() -> (
         tracing::subscriber::DefaultGuard,
+        std::sync::MutexGuard<'static, ()>,
         SdkTracerProvider,
         RecordingExporter,
     ) {
         opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
-        let _lock = TELEMETRY_TEST_LOCK.lock().unwrap();
-        EXPORTING.store(true, Ordering::SeqCst);
+        let lock = TELEMETRY_TEST_LOCK.lock().unwrap();
+        set_level(TraceLevel::All);
         let exporter = RecordingExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
@@ -283,6 +405,7 @@ mod tests {
             .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
         (
             tracing::subscriber::set_default(subscriber),
+            lock,
             provider,
             exporter,
         )
@@ -341,7 +464,7 @@ mod tests {
     /// response body has ended.
     #[tokio::test]
     async fn a_request_continues_the_callers_trace_until_its_body_ends() {
-        let (_guard, provider, exported) = otel_subscriber();
+        let (_guard, _lock, provider, exported) = otel_subscriber();
         let caller_trace = TraceId::from_hex("0af7651916cd43dd8448eb211c80319c").unwrap();
         let caller_span = SpanId::from_hex("b7ad6b7169203331").unwrap();
 
@@ -416,7 +539,7 @@ mod tests {
     /// A 5xx marks the span as an error, so a trace backend can flag it.
     #[test]
     fn a_server_error_sets_the_span_status_to_error() {
-        let (_guard, provider, exported) = otel_subscriber();
+        let (_guard, _lock, provider, exported) = otel_subscriber();
         let root = http_span(&Method::POST, "/generate", "/generate", &HeaderMap::new());
         set_response_status(&root, "http.response.status_code", 503);
         drop(root);
@@ -424,11 +547,91 @@ mod tests {
         assert!(matches!(exported.spans()[0].status, Status::Error { .. }));
     }
 
+    /// A stream that did not end well is recorded on the request's span, and
+    /// marks it as an error.
+    #[test]
+    fn a_failed_stream_is_recorded_on_the_request_span() {
+        let (_guard, _lock, provider, exported) = otel_subscriber();
+        let root = http_span(&Method::POST, "/generate", "/generate", &HeaderMap::new());
+        set_stream_outcome(&root, "ok");
+        drop(root);
+        let root = http_span(&Method::POST, "/generate", "/generate", &HeaderMap::new());
+        set_stream_outcome(&root, "upstream_error");
+        drop(root);
+        provider.force_flush().unwrap();
+        let spans = exported.spans();
+        assert_eq!(
+            attribute(&spans[0], "sgl_router.stream.outcome"),
+            Some(&opentelemetry::Value::from("ok"))
+        );
+        assert!(matches!(spans[0].status, Status::Unset));
+        assert_eq!(
+            attribute(&spans[1], "sgl_router.stream.outcome"),
+            Some(&opentelemetry::Value::from("upstream_error"))
+        );
+        assert!(matches!(spans[1].status, Status::Error { .. }));
+    }
+
+    /// Each stage exists from its level up, and level 0 exports nothing.
+    #[test]
+    fn stages_exist_from_their_level_up() {
+        let (_guard, _lock, provider, exported) = otel_subscriber();
+        // The stages a level creates, and the spans that reach the exporter,
+        // in the order they end.
+        let cases: [(TraceLevel, &[&str], &[&str]); 4] = [
+            (TraceLevel::Off, &[], &[]),
+            (
+                TraceLevel::WorkerCalls,
+                &["router.dispatch"],
+                &["router.dispatch", "router.http"],
+            ),
+            (
+                TraceLevel::Stages,
+                &["router.dispatch", "router.select"],
+                &["router.dispatch", "router.select", "router.http"],
+            ),
+            (
+                TraceLevel::All,
+                &["router.dispatch", "router.select", "router.convert"],
+                &[
+                    "router.dispatch",
+                    "router.select",
+                    "router.convert",
+                    "router.http",
+                ],
+            ),
+        ];
+        for (level, stages, expected) in cases {
+            set_level(level);
+            let before = exported.spans().len();
+            let root = http_span(&Method::POST, "/generate", "/generate", &HeaderMap::new());
+            let root_span_id = root.context().span().span_context().span_id();
+            let created = {
+                let _entered = root.enter();
+                (
+                    stage_span!("router.dispatch", "client", 1),
+                    stage_span!("router.select", "internal", 2),
+                    stage_span!("router.convert", "internal", 3),
+                )
+            };
+            drop((created, root));
+            provider.force_flush().unwrap();
+
+            // Stages end in the order the locals above are dropped, the root last.
+            let exported: Vec<_> = exported.spans()[before..].to_vec();
+            let names: Vec<_> = exported.iter().map(|span| span.name.to_string()).collect();
+            assert_eq!(names, expected, "at level {}", level as u8);
+            for span in exported.iter().take(stages.len()) {
+                assert_eq!(span.parent_span_id, root_span_id);
+            }
+        }
+    }
+
     /// `rpc.grpc.status_code` is the gRPC code, and any code but `OK` is an
     /// error.
     #[test]
     fn the_grpc_status_code_is_the_code_of_the_answer() {
-        let (_guard, provider, exported) = otel_subscriber();
+        let (_guard, _lock, provider, exported) = otel_subscriber();
         let ok = grpc_span("/sglang.api.v1.SglangService/Generate", &HeaderMap::new());
         set_grpc_status(&ok, tonic::Code::Ok);
         let failed = grpc_span("/sglang.api.v1.SglangService/Generate", &HeaderMap::new());
