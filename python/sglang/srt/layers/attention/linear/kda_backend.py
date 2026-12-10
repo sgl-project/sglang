@@ -1432,7 +1432,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             # has rows of its own, resolved with the forward's metadata; a slot
             # ring keeps writing at h0_indices.
             if self.state_pool is not None and self.state_pool.replayssm_request_ring:
-                ring_indices = fm.replayssm_ring_indices
+                ring_indices = fm.request_units
                 assert ring_indices is not None, "request-scoped ring without rows"
                 ring_kwargs["ring_indices"] = ring_indices
         intermediate_conv_window_cache = mamba_cache_params.intermediate_conv_window[0]

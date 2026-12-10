@@ -158,6 +158,10 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
     # Token-level insertion point. When set, the new request's tokens are
     # spliced into the accumulated context at this position instead of being
     # appended at the end (i.e. ``context[:offset] + new_tokens``).
+    # A streaming session takes only a negative offset, which forks it: the
+    # request continues from finished turn `rid` (default: the latest) minus that
+    # many tokens of its output, sends only the tokens to add, and runs outside
+    # the session.
     offset: Optional[int] = None
     # Unsupported: a request that sets it is rejected. The field keeps the
     # positional (array_like) wire layout of the fields after it.

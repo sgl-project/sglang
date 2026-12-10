@@ -11,6 +11,7 @@ import shutil
 import uuid
 from typing import TYPE_CHECKING, List, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.jit.utils.arch import (
@@ -162,12 +163,20 @@ def load_jit(
         cpp_wrappers=tuple(cpp_wrappers or ()),
         cuda_wrappers=tuple(cuda_wrappers or ()),
         cflags=tuple(DEFAULT_CFLAGS + (extra_cflags or [])),
-        cuda_cflags=tuple(get_default_target_flags(compile_arch) + extra_cuda_cflags),
+        cuda_cflags=tuple(extra_cuda_cflags),
         ldflags=tuple(DEFAULT_LDFLAGS + (extra_ldflags or [])),
         include_paths=tuple(includes),
         header_only=header_only,
         cuda_units=tuple(tuple(unit) for unit in cuda_units or ()),
         compile_arch=compile_arch,
+    )
+    # On HIP the default flags probe the GPU, which only a module hipcc compiles needs.
+    with_device = spec.has_device_code
+    default_cuda_cflags = get_default_target_flags(
+        compile_arch, with_device=with_device
+    )
+    spec = msgspec.structs.replace(
+        spec, cuda_cflags=tuple(default_cuda_cflags) + spec.cuda_cflags
     )
 
     # Generated once and threaded through: the cache key is taken over this
@@ -176,7 +185,10 @@ def load_jit(
 
     build_key = cache.compute_build_key(spec, build_file=build_file)
     scope = cache.build_key_dir(
-        module_name=spec.module_name, build_key=build_key, arch=spec.compile_arch
+        module_name=spec.module_name,
+        build_key=build_key,
+        arch=spec.compile_arch,
+        with_device=with_device,
     )
 
     prebuilt = _find_prebuilt(spec=spec, scope=scope)
