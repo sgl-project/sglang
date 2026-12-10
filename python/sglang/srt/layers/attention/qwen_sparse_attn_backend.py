@@ -60,7 +60,13 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_parallel,
+    get_spec,
+    get_stream,
+)
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -152,6 +158,15 @@ def _resolve_trtllm_sparse_decode():
     # to every SM12x device: it silently corrupts long-context decode on
     # SM121/GB10.
     if not (is_sm100_supported() or is_sm120()):
+        return None
+    # Deterministic inference: the trtllm-gen decode splits each KV sequence
+    # across CTAs by batch size, longest KV length and SM count (multi-CTA KV
+    # mode), so a request's output depends on the rest of the batch. Kernel
+    # tests call this without a published server config.
+    if (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    ):
         return None
     try:
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
