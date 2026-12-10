@@ -4242,7 +4242,6 @@ class SchedulerDisaggregationDecodeMixin:
 
     @torch.no_grad()
     def event_loop_overlap_disagg_decode(self: Scheduler):
-        assert not self.inflight_steps
         self.last_batch: Optional[ScheduleBatch] = None
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()

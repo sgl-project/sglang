@@ -2466,7 +2466,6 @@ class Scheduler(
     def event_loop_overlap(self):
         """A scheduler loop that overlaps the CPU processing and GPU computation."""
         self.enable_skip_finishing_decode = True
-        assert not self.inflight_steps
 
         def pop_and_process():
             # Process the results of the last batch
