@@ -236,11 +236,13 @@ jobs:
           # Fetch tags so setuptools_scm resolves a real version instead of
           # falling back to 0.0.0 on a shallow/tag-less checkout.
           docker exec -w /sglang-checkout "${CONTAINER_NAME}" git fetch origin '+refs/tags/*:refs/tags/*' --force
-          # setuptools-rust runs cargo from python/, where the image's default toolchain
-          # (the pin of the nightly it was built from) applies: use this checkout's pin.
-          # rustup installs a missing channel; an empty value keeps the default.
+          # setuptools-rust runs cargo from python/, where only rustup's default applies.
+          # Make this checkout's pin the container's default, for every build in this job.
           RUST_PIN="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust/rust-toolchain.toml 2>/dev/null || true)"
-          docker exec -e RUSTUP_TOOLCHAIN="${RUST_PIN}" -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
+          if [[ -n "${RUST_PIN}" ]]; then
+            docker exec "${CONTAINER_NAME}" rustup default "${RUST_PIN}"
+          fi
+          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
       # Single definition, reused by multimodal-gen-test-1-gpu-xpu below. Here it runs on
@@ -385,11 +387,13 @@ jobs:
           # Fetch tags so setuptools_scm resolves a real version instead of
           # falling back to 0.0.0 on a shallow/tag-less checkout.
           docker exec -w /sglang-checkout "${CONTAINER_NAME}" git fetch origin '+refs/tags/*:refs/tags/*' --force
-          # setuptools-rust runs cargo from python/, where the image's default toolchain
-          # (the pin of the nightly it was built from) applies: use this checkout's pin.
-          # rustup installs a missing channel; an empty value keeps the default.
+          # setuptools-rust runs cargo from python/, where only rustup's default applies.
+          # Make this checkout's pin the container's default, for every build in this job.
           RUST_PIN="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust/rust-toolchain.toml 2>/dev/null || true)"
-          docker exec -e RUSTUP_TOOLCHAIN="${RUST_PIN}" -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
+          if [[ -n "${RUST_PIN}" ]]; then
+            docker exec "${CONTAINER_NAME}" rustup default "${RUST_PIN}"
+          fi
+          docker exec -w /sglang-checkout/python "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache .
           docker exec "${CONTAINER_NAME}" uv pip install --python /opt/venv/bin/python3 --no-cache --no-deps xgrammar==0.1.33
 
       - *diffusion-tests
