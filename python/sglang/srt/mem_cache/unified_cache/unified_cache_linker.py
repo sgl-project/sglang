@@ -21,6 +21,8 @@ A layer-wise load lands in device slots private to the loading request and joins
 only when that request inserts it like any computed KV. A failed load therefore
 reaches nothing but its own requests, which the scheduler aborts.
 Prefetch publishes complete KV before admission and recomputes failed reads.
+Owned (:mod:`owned_load`) reads before admission like prefetch, into slots the
+request keeps like layer-wise.
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     LinkerTransferPhase,
     TreeComponent,
 )
+from sglang.srt.mem_cache.unified_cache.owned_load import OwnedLoads
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
@@ -383,6 +386,9 @@ class _PendingOffload(NamedTuple):
 class UnifiedCacheLinkerWrapper:
     """Drives an external KV store on behalf of one :class:`UnifiedRadixCache`."""
 
+    # Request-owned loads; None outside load_mode "owned".
+    owned: Optional[OwnedLoads] = None
+
     def __init__(
         self,
         cache: UnifiedRadixCache,
@@ -409,10 +415,15 @@ class UnifiedCacheLinkerWrapper:
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
-        if self.load_mode == "prefetch" and cache.pp_size > 1:
-            raise ValueError("External linker prefetch currently requires PP=1.")
-        if self.load_mode == "prefetch" and self.kv_sharded:
-            raise ValueError("External linker prefetch does not support KV sharding.")
+        if self.load_mode in ("prefetch", "owned") and cache.pp_size > 1:
+            raise ValueError(
+                f"External linker load_mode {self.load_mode!r} currently requires PP=1."
+            )
+        if self.load_mode in ("prefetch", "owned") and self.kv_sharded:
+            raise ValueError(
+                f"External linker load_mode {self.load_mode!r} does not support "
+                "KV sharding."
+            )
         self._windows = tuple(cache.components[slot] for slot in windows)
         # A window whose pages the store lacks tombstones restored tails instead.
         self._skipped_windows = tuple(
@@ -433,6 +444,8 @@ class UnifiedCacheLinkerWrapper:
         self.inflight_load_rids: list[str] = []
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
+        # The request whose insert is walking the tree (draft tail only).
+        self.insert_req: Optional[Req] = None
         self.inflight_load_index = -1
         # PP loads the backend refused to queue, reported as failed after the forward.
         self.rejected_pp_loads: set[str] = set()
@@ -446,6 +459,9 @@ class UnifiedCacheLinkerWrapper:
         self.offload_skip_prefix_len = 0
         self.pp_boundary_miss_count = 0
         self._ingress_match_capture: Optional[list[_PreparedIngressMatch]] = None
+
+        if self.load_mode == "owned":
+            self.owned = OwnedLoads(self)
 
         cache.tree_core.enable_external_cache_linker = True
         self.saved_write_through_threshold = cache.write_through_threshold
@@ -492,8 +508,8 @@ class UnifiedCacheLinkerWrapper:
                 req.external_cache_hit_length or 0, device_hit_len
             )
         self.hit_markers.pop(req.rid, None)
-        if self.load_mode == "prefetch":
-            # Prefetch is issued on enqueue; only completed GPU KV is matchable.
+        if self.load_mode in ("prefetch", "owned"):
+            # Read before admission; a match reports device KV only.
             return result
         if frozen_boundary and known_hit_len is None:
             req.external_cache_hit_length = 0
@@ -682,6 +698,9 @@ class UnifiedCacheLinkerWrapper:
 
     def prefetch(self, req: Req) -> None:
         """Stage a queued request; publish only after all ranks succeed."""
+        if self.owned is not None:
+            self.owned.enqueue(req)
+            return
         if self.load_mode != "prefetch":
             return
         request = req.cache_request_handle
@@ -801,6 +820,8 @@ class UnifiedCacheLinkerWrapper:
 
     def prefetch_size(self, pool: PoolName) -> int:
         """Device slots still owned by prefetch, including discarded writes."""
+        if self.owned is not None:
+            return self.owned.size(pool)
         return sum(
             len(transfer.device_indices)
             for state in self.prefetches.values()
@@ -808,7 +829,25 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
+    def reads_in_flight(self) -> bool:
+        """Whether a read issued before admission still owns device slots."""
+        return bool(self.prefetches) or (self.owned is not None and self.owned.busy())
+
+    def kv_room(self) -> int:
+        """Full-attention KV slots a new read can take: free or evictable, as
+        prefill admission counts them."""
+        cache = self.cache
+        evictable = (
+            cache.full_evictable_size()
+            if cache.supports_mamba()
+            else cache.evictable_size()
+        )
+        return cache.token_to_kv_pool_allocator.available_size() + evictable
+
     def check_prefetch_events(self) -> None:
+        if self.owned is not None:
+            self.owned.poll()
+            return
         if not self.prefetches:
             return
         if self.prefetch_async_lookup:
@@ -1007,6 +1046,99 @@ class UnifiedCacheLinkerWrapper:
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
 
+    # ---- draft tail: draft KV kept for the last window of a prompt ----
+
+    @property
+    def draft_tail(self):
+        return getattr(self.cache_linker, "draft_tail", None)
+
+    def set_draft_tail(
+        self,
+        transfers: Sequence[PoolTransfer],
+        prompt_len: Optional[int],
+        first_token: int,
+    ) -> int:
+        """Tell the store which pages of these transfers, a span starting at
+        ``first_token``, need draft KV for a prompt of ``prompt_len`` tokens
+        (None: all of them); returns the first one."""
+        tail = self.draft_tail
+        if tail is None:
+            return 0
+        first = 0
+        for transfer in transfers:
+            if transfer.name == PoolName.KV and transfer.keys:
+                first = tail.tail_from(prompt_len, first_token, len(transfer.keys))
+                transfer.tail_from = first
+        return first
+
+    def _kv_pages(self, device_indices: torch.Tensor) -> list[int]:
+        page = self.cache.page_size
+        return (device_indices[::page] // page).tolist()
+
+    def begin_insert(self, req: Req, values: torch.Tensor) -> None:
+        """An insert of ``req``'s record ``values`` (slot per token, from the
+        prompt's start) is about to walk the tree."""
+        tail = self.draft_tail
+        if tail is None:
+            return
+        self.insert_req = req
+        if not tail.missing:
+            return
+        # The pages this request computed carry their draft KV; the ones it
+        # took from the tree or loaded keep what they had.
+        page = self.cache.page_size
+        loaded_end = 0
+        if getattr(req, "storage_hit_start", None) is not None:
+            loaded_end = req.storage_hit_start + (req.storage_hit_length or 0)
+        first = -(-max(req.kv.cache_protected_len, loaded_end) // page) * page
+        if first < len(values):
+            tail.mark_computed(self._kv_pages(values[first:]))
+
+    def end_insert(self) -> None:
+        self.insert_req = None
+
+    def draft_tail_device_cap(self, req: Req, device_len: int) -> Optional[int]:
+        """Where ``req``'s device prefix has to stop because a page of its
+        draft window was read without draft KV; None when it is whole."""
+        tail = self.draft_tail
+        if tail is None or not tail.missing:
+            return None
+        page = self.cache.page_size
+        first = tail.first_page(len(req.full_untruncated_fill_ids))
+        if first * page >= device_len:
+            return None
+        slots = self.cache.path_device_indices(req.last_node)
+        window = slots[first * page : device_len // page * page]
+        missing = tail.first_missing(self._kv_pages(window))
+        return None if missing is None else (first + missing) * page
+
+    def _set_offload_draft_tail(
+        self, node_id: NodeId, transfers: list[PoolTransfer]
+    ) -> None:
+        """Draft KV is written for the pages of the node that lie in the
+        inserting request's last window, and never from rows that hold none."""
+        tail = self.draft_tail
+        kv = next((t for t in transfers if t.name == PoolName.KV), None)
+        if tail is None or kv is None or not kv.keys:
+            return
+        page = self.cache.page_size
+        info = self.cache.tree_core.collect_path_info([node_id])[0][-1]
+        req = self.insert_req
+        first = self.set_draft_tail(
+            transfers,
+            len(req.full_untruncated_fill_ids) if req is not None else None,
+            info.path_end - len(kv.keys) * page,
+        )
+        if tail.missing and first < len(kv.keys):
+            kv_pages = self._kv_pages(kv.device_indices[first * page :])
+            holes = [i for i, kv_page in enumerate(kv_pages) if kv_page in tail.missing]
+            if holes:
+                tail.stats["offload_pages_without_draft"] += len(holes)
+                first += holes[-1] + 1
+                kv.tail_from = first
+        tail.stats["offload_pages"] += len(kv.keys)
+        tail.stats["offload_draft_pages"] += len(kv.keys) - first
+
     def _record_lookup(self, lookup_tokens: int, hit_tokens: int) -> None:
         if self.metrics is not None:
             self.metrics.increment_linker_lookup_tokens(lookup_tokens, hit_tokens)
@@ -1051,7 +1183,14 @@ class UnifiedCacheLinkerWrapper:
         return pages if leased.item() else 0
 
     def _lease_agreed_prefix(
-        self, *, rid: str, hashes: list[str], restorable: list[int], pages: int
+        self,
+        *,
+        rid: str,
+        hashes: list[str],
+        restorable: list[int],
+        pages: int,
+        prompt_len: Optional[int] = None,
+        first_token: int = 0,
     ) -> bool:
         """Re-look up an agreed prefix shorter than this rank's longest hit, which its lookup did not lease."""
         if pages >= max(restorable, default=0):
@@ -1064,6 +1203,7 @@ class UnifiedCacheLinkerWrapper:
         ]
         if any(transfer is None for transfer in lookups):
             return False
+        self.set_draft_tail(lookups, prompt_len, first_token)
         return pages in self.cache_linker.lookup(rid=rid, transfers=lookups)
 
     def _tail_hashes(
@@ -1330,6 +1470,7 @@ class UnifiedCacheLinkerWrapper:
 
     def _offload_node(self, node_id: NodeId, transfers: list[PoolTransfer]) -> None:
         cache = self.cache
+        self._set_offload_draft_tail(node_id, transfers)
         lock_params = cache.inc_lock_ref(node_id).to_dec_params()
         try:
             queued = self.cache_linker.offload(
@@ -1454,6 +1595,11 @@ class UnifiedCacheLinkerWrapper:
         With ``reqs`` (a PP verdict batch) every rank votes once per batch row,
         so the verdict has the same shape on every stage.
         """
+        if self.owned is not None:
+            # Owned loads landed before admission; the batch that took them
+            # has built its inputs, so the references can go.
+            for rid in self.owned.take_committed_rids():
+                self.private_load_indices.pop(rid, None)
         rids, self.inflight_load_rids = self.inflight_load_rids, []
         if reqs is None and not rids:
             return []
@@ -1505,6 +1651,8 @@ class UnifiedCacheLinkerWrapper:
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
+        if self.owned is not None:
+            self.owned.clear()
         self.hit_markers.clear()
         self.inflight_load_rids.clear()
         self.rejected_pp_loads.clear()
@@ -1527,6 +1675,8 @@ class UnifiedCacheLinkerWrapper:
         rid = request.rid
         self.hit_markers.pop(rid, None)
         self._cancel_prefetch(request, reason="released")
+        if self.owned is not None:
+            self.owned.release(request)
         # A queued load targets slots the request owns and is about to free.
         # A started one is finished by finish_loads before anything is freed.
         if rid in self.inflight_load_rids and (

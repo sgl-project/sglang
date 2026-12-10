@@ -7,6 +7,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from copy import deepcopy
+from dataclasses import replace
 from queue import Empty, Queue
 
 import numpy as np
@@ -23,6 +24,10 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
+)
+from sglang.srt.mem_cache.unified_cache.draft_store_tail import (
+    DraftStoreTail,
+    check_draft_tail_tokens,
 )
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
@@ -141,6 +146,9 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
+    # Without read workers `prefetch()` reads run on the load thread.
+    read_threads = 1
+    read_workers: tuple[threading.Thread, ...] | list[threading.Thread] = ()
 
     def __init__(
         self,
@@ -182,6 +190,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
+        # Whole-prefix reads (`prefetch()`) that run at once, one request per
+        # thread. 1 keeps them on the load thread, one after another.
+        self.read_threads = max(1, int(extra_config.get("linker_read_threads", 1)))
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -218,12 +229,37 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     "linker_load_staging_mb requires protocol 'nvlink', "
                     f"got {self.storage.config.protocol!r}."
                 )
+            if self.read_threads > 1:
+                # Staged reads share the one staging buffer.
+                raise ValueError(
+                    "linker_read_threads > 1 cannot be combined with "
+                    "linker_load_staging_mb."
+                )
             self.staging = torch.empty(
                 staging_mb << 20, dtype=torch.uint8, device=self.device
             )
             self.load_stream = device_module.Stream(device=self.device)
         self.storage.mem_pool_host = self.pool_group
         self.storage.registered_pools = self.pools
+        # Keep the draft KV of a page in the store only for the last
+        # `draft_tail_tokens` tokens of each prompt (0: for every page). See
+        # draft_store_tail.py.
+        draft_tail_tokens = int(extra_config.pop("draft_tail_tokens", 0) or 0)
+        self.draft_tail = None
+        if draft_tail_tokens:
+            if self.load_mode != "owned":
+                raise ValueError("draft_tail_tokens requires load_mode 'owned'.")
+            if PoolName.DRAFT not in self.pools:
+                raise ValueError("draft_tail_tokens requires a sidecar draft KV pool.")
+            window = check_draft_tail_tokens(draft_tail_tokens)
+            self.draft_tail = DraftStoreTail(draft_tail_tokens, self.page_size)
+            logger.info(
+                "Mooncake direct linker draft tail: draft KV stored for the last "
+                "%d tokens of a prompt (draft window %s)",
+                draft_tail_tokens,
+                window,
+            )
+        self.storage.tail_pools = (PoolName.DRAFT,) if self.draft_tail else ()
         # A page-interleaved page has one owner rank, and a load may place it
         # on another CP rank than the one that offloaded it.
         kv_sharded = any(pool.placement is not None for pool in self.pools.values())
@@ -317,7 +353,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.load_threads, thread_name_prefix=f"mooncake-load-io-tp{tp_rank}"
         )
         self.lookup_thread: threading.Thread | None = None
-        if self.load_mode == "prefetch" and self.prefetch_async_lookup:
+        if self.load_mode in ("prefetch", "owned") and self.prefetch_async_lookup:
             self.lookup_thread = threading.Thread(
                 target=self.lookup_thread_func,
                 daemon=True,
@@ -330,6 +366,22 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-load-tp{tp_rank}",
         )
         self.load_thread.start()
+        # Each whole-prefix read writes only its own request's slots, so reads
+        # of different requests need no order between them.
+        self.read_queue: Queue[
+            tuple[Future[bool], list[PoolTransfer], object] | None
+        ] = Queue()
+        self.read_workers = [
+            threading.Thread(
+                target=self.load_thread_func,
+                args=(self.read_queue,),
+                daemon=True,
+                name=f"mooncake-read-tp{tp_rank}-{index}",
+            )
+            for index in range(self.read_threads if self.read_threads > 1 else 0)
+        ]
+        for worker in self.read_workers:
+            worker.start()
         self.offload_thread = threading.Thread(
             target=self.offload_thread_func,
             daemon=True,
@@ -469,18 +521,50 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.pending_loads[rid] = expanded
         return True
 
+    def _tail_only(self, expanded: list[PoolTransfer]) -> list[PoolTransfer]:
+        """Cut the transfers of tail-only pools down to the pages they are
+        stored for (a read or a write; an exists query keeps its page list)."""
+        if getattr(self, "draft_tail", None) is None:
+            return expanded
+        kept = []
+        for transfer in expanded:
+            if transfer.name in self.storage.tail_pools:
+                if transfer.tail_from is None:
+                    raise ValueError(
+                        f"Transfer of tail-only pool {transfer.name} has no tail."
+                    )
+                first = min(len(transfer.keys), max(0, transfer.tail_from))
+                if first == len(transfer.keys):
+                    continue
+                per_page = len(transfer.host_indices) // len(transfer.keys)
+                transfer = replace(
+                    transfer,
+                    keys=transfer.keys[first:],
+                    host_indices=transfer.host_indices[first * per_page :],
+                    tail_from=0,
+                )
+            kept.append(transfer)
+        return kept
+
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
-        if self.load_mode != "prefetch" or not self.load_thread.is_alive():
+        # "owned" reads the same way, into slots its request keeps.
+        if self.load_mode not in ("prefetch", "owned"):
             return None
-        expanded = self.pool_group.resolve_transfers(
-            transfers, allow_partial=True, allow_missing_kv=True
+        readers = self.read_workers or [self.load_thread]
+        if not all(reader.is_alive() for reader in readers):
+            return None
+        expanded = self._tail_only(
+            self.pool_group.resolve_transfers(
+                transfers, allow_partial=True, allow_missing_kv=True
+            )
         )
         if not expanded:
             return None
         self.freeze_gc_once()
         ready = self.record_transfer_ready()
         future = Future()
-        self.load_queue.put((future, expanded, ready))
+        queue = self.read_queue if self.read_workers else self.load_queue
+        queue.put((future, expanded, ready))
         return future
 
     def load_all_layers(self, transfers: list[PoolTransfer]) -> bool:
@@ -603,9 +687,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 ready,
             )
 
-    def load_thread_func(self) -> None:
+    def load_thread_func(self, queue: Queue | None = None) -> None:
+        queue = self.load_queue if queue is None else queue
         while True:
-            task = self.load_queue.get()
+            task = queue.get()
             try:
                 if task is None:
                     return
@@ -629,7 +714,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         "prefetch" if prefetch else "layer-wise",
                     )
             finally:
-                self.load_queue.task_done()
+                queue.task_done()
 
     def lookup_thread_func(self) -> None:
         while True:
@@ -934,7 +1019,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.freeze_gc_once()
         # A rank that writes none of these pools still ACKs through the queue,
         # so completions stay in offload order on every rank.
-        expanded = [t for t in expanded if t.name in self.offload_pools]
+        expanded = [
+            t for t in self._tail_only(expanded) if t.name in self.offload_pools
+        ]
         kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
         tokens = len(kv.keys) * self.page_size
         ready = self.record_transfer_ready()
@@ -982,6 +1069,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # Both load modes must stop writing before any destination is recycled.
         self.lookup_queue.join()
         self.load_queue.join()
+        if self.read_workers:
+            self.read_queue.join()
         self.offload_queue.join()
         self.broadcast_loads.clear()
         while True:
@@ -996,10 +1085,14 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         if self.lookup_thread is not None:
             self.lookup_queue.put(None)
         self.load_queue.put(None)
+        for _ in self.read_workers:
+            self.read_queue.put(None)
         self.offload_queue.put(None)
         if self.lookup_thread is not None:
             self.lookup_thread.join()
         self.load_thread.join()
+        for worker in self.read_workers:
+            worker.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)

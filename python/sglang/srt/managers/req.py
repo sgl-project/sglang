@@ -1233,6 +1233,11 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
+        # Linker draft tail: the device prefix stops before a page that was
+        # read from the store without its draft KV (see draft_store_tail.py).
+        cap = getattr(self, "draft_tail_prefix_cap", None)
+        if cap is not None:
+            max_prefix_len = min(max_prefix_len, cap)
         if (
             self.dllm_config is not None
             and self.dllm_config.requires_separate_context_encoding

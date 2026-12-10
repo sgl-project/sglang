@@ -65,6 +65,88 @@ until every rank stops writing, then discard them without publishing. Pending
 slots count toward GPU capacity. Reset and shutdown drain reads before freeing slots.
 The deprecated HiCache extra config is used only when linker JSON is omitted.
 
+### Direct linker owned loads
+
+```bash
+--enable-unified-cache-external-linker \
+--unified-cache-external-linker-config '{"load_mode":"owned","linker_read_threads":2,"master_server_address":"HOST:50051"}'
+```
+
+`load_mode` `owned` reads a queued request's stored prefix before admission, as
+`prefetch` does, but into device slots that only this request references, as
+`layer_wise` does. The loaded KV joins the radix tree when the request inserts
+it after its forward, so nothing can evict it between the read and the forward,
+and a failed read reaches no other request. Like `prefetch` it supports
+Full/SWA/Mamba within the linker layout limits, requires PP=1 and does not
+support KV sharding. It is off unless selected; `layer_wise` stays the default.
+
+Once per scheduling pass, before prefill admission, the scheduler takes each
+waiting request's split between device prefix and store, in arrival order, and
+issues its read only if the KV pool can hold the read and what the request then
+still allocates (the rest of its prompt and its decode headroom), after the
+same reservation for every read already issued. A request that does not fit
+waits and the pass goes on to later arrivals; a request whose read has landed
+is admitted ahead of the queue, and admission prices only its tail. A read
+ends by being adopted, by failing or timing out (the request then computes
+from its device prefix), or when its request leaves.
+
+Options:
+
+* `linker_read_threads` (linker JSON, default `1`): whole-prefix reads that run
+  at once, one request per thread; with `1` they run on the load thread one
+  after another. It applies to `prefetch` as well. It cannot be combined with
+  `linker_load_staging_mb`, whose staging buffer serves one read at a time.
+* `prefetch_async_lookup` (linker JSON): ask the store on the lookup thread
+  instead of in the scheduling pass, as in `prefetch`.
+* `SGLANG_LINKER_OWNED_MAX_LOADING` (default `-1`): reads issued but not landed
+  at once per rank. `-1` is the read threads plus one; `0` lifts the cap.
+* `SGLANG_LINKER_OWNED_SCAN` (default `16`): requests a pass may refuse before it
+  stops looking further down the queue.
+* `SGLANG_LINKER_OWNED_LOOKUPS_PER_PASS` (default `32`): store lookups a pass
+  starts.
+* `SGLANG_LINKER_OWNED_DRAIN_AFTER_S` (default `3`): a request refused for
+  memory this long stops later arrivals from loading and reserves its need, so
+  the pool drains towards it. Negative disables.
+* `SGLANG_LINKER_OWNED_GATE_WAIT_S` (default `30`): a request refused for memory
+  this long computes instead.
+* `SGLANG_LINKER_OWNED_READ_TIMEOUT_S` (default `60`): a read not landed this
+  long after it was issued is cancelled once every rank has stopped writing.
+* `SGLANG_LINKER_OWNED_LOG_INTERVAL_S` (default `10`): period of the
+  `Linker owned state` log line (reads in flight, reserved tokens, counters).
+
+### Draft KV for the last window only (`draft_tail_tokens`)
+
+```bash
+--unified-cache-external-linker-config '{"load_mode":"owned","draft_tail_tokens":4096,"master_server_address":"HOST:50051","metadata_server":"P2PHANDSHAKE","protocol":"rdma"}'
+```
+
+With a speculative draft model whose layers all use a sliding window, the draft
+reads the last window of positions and nothing before it. `draft_tail_tokens`
+(default `0`: off) keeps a page's draft KV in the store only when the prompt that
+inserted the page had it in its last `draft_tail_tokens` tokens:
+
+* **Write.** A request's inserted pages get a draft object from the first page of
+  its window on. Target KV is written for every page, as before.
+* **Hit.** A stored prefix is usable when the draft objects of the request's
+  window pages below the hit exist; the hit is cut back to the first missing one.
+  Pages before the window are not asked about.
+* **Read.** Draft objects are read for the window pages only.
+
+A page read without draft KV sits in the device cache with draft rows that hold
+no data. The linker remembers those pages until a request inserts a page it
+computed into the same slots. A later request whose window covers one has its
+device prefix capped at that page, on every rank alike, and computes from there.
+
+Requirements and limits:
+
+* `load_mode` `owned`; `prefetch` and `layer_wise` reject the option.
+* A sidecar draft KV pool (the linker fails at start without one).
+* `draft_tail_tokens` must be at least the draft model's `sliding_window`; the
+  linker checks it against the draft model's `config.json` when the value is
+  there. Do not enable it for a draft model with a full-attention layer.
+* The `Linker owned state` log line gains `draft_tail_*` counters (pages loaded
+  and written with and without draft KV, device prefixes capped).
+
 ### Staged loads
 
 Each load reads every page object's layers as separate ranges, one transfer per

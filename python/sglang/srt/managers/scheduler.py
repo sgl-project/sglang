@@ -4920,6 +4920,35 @@ class Scheduler(
             self.tree_cache.check_hicache_events()
             if self.enable_hicache_storage and should_retry_storage_prefetch:
                 self._process_storage_prefetch_retries()
+            self._admit_owned_loads()
+
+    def _owned_loads(self):
+        """The request-owned load state of linker load_mode "owned", else None."""
+        if (
+            not self.enable_unified_cache_external_linker
+            or self.tree_cache.linker is None
+        ):
+            return None
+        return self.tree_cache.linker.owned
+
+    def _admit_owned_loads(self) -> None:
+        """Load admission of linker load_mode "owned": once per scheduling
+        pass, after finished reads were polled and before prefill admission."""
+        owned = self._owned_loads()
+        if owned is None:
+            return
+        reqs = list(self.waiting_queue)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # Read while the request bootstraps, as prefetch does on enqueue.
+            reqs.extend(self.disagg_prefill_bootstrap_queue.queue)
+        # What the request between two chunks still allocates is not free room.
+        chunked = self.chunked_req
+        running_need = (
+            max(0, len(chunked.full_untruncated_fill_ids) - chunked.prefix_len)
+            if chunked is not None
+            else 0
+        )
+        owned.admit_loads(reqs, running_need)
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
@@ -5440,6 +5469,17 @@ class Scheduler(
         )
         batch_has_bidir = any(r.bidir_prefix_len >= 0 for r in adder.can_run_list)
         batch_has_embeds = any(r.input_embeds is not None for r in adder.can_run_list)
+        owned = self._owned_loads()
+        owned_skips = 0
+        drain_reserve = 0
+        if owned is not None:
+            # Tails of loads in flight are reserved against everyone else, and
+            # requests whose load has landed go first. While a request drains
+            # the pool for its load, the room it waits for is reserved as well,
+            # against requests that hold no load.
+            drain_reserve = owned.drain_reserve()
+            adder.memory_budget.total_offset += owned.ledger_tokens() + drain_reserve
+            candidates = owned.ready_first(candidates)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
@@ -5519,7 +5559,25 @@ class Scheduler(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            owned_tail = None
+            if owned is not None:
+                if not owned.plain_prefix_kept(req):
+                    # Its device prefix was evicted while it queued: back to
+                    # load admission, which reads what the store has.
+                    if defer_cow_slot:
+                        self._drop_unadmitted_match(req)
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    continue
+                # A landed load becomes the request's prefix; its tail leaves
+                # the reservation it is about to be priced against.
+                owned_tail = owned.adopt(req)
+                if owned_tail is not None:
+                    adder.memory_budget.total_offset -= owned_tail + drain_reserve
             if adder.should_defer(req):
+                if owned_tail is not None:
+                    owned.unadopt(req)
+                    adder.memory_budget.total_offset += owned_tail + drain_reserve
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 break
@@ -5554,6 +5612,29 @@ class Scheduler(
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
+
+            if owned is not None:
+                if adder.can_run_list and req is adder.can_run_list[-1]:
+                    owned.commit(req)
+                    if owned_tail is not None:
+                        adder.memory_budget.total_offset += drain_reserve
+                else:
+                    if owned_tail is not None:
+                        owned.unadopt(req)
+                        adder.memory_budget.total_offset += owned_tail + drain_reserve
+                    if (
+                        res in (AddReqResult.NO_TOKEN, AddReqResult.OTHER)
+                        and owned_skips < owned.scan
+                        and adder.budget_state() == AddReqResult.CONTINUE
+                    ):
+                        # Budget is left and only this request was refused:
+                        # look further down the queue instead of ending the
+                        # pass part empty.
+                        owned_skips += 1
+                        self._drop_unadmitted_match(req)
+                        if bounded_active:
+                            self.policy.mark_admission_skipped(req)
+                        continue
 
             if res != AddReqResult.CONTINUE:
                 if res == AddReqResult.NO_TOKEN:
@@ -6828,7 +6909,7 @@ class Scheduler(
                 or (
                     self.enable_unified_cache_external_linker
                     and self.tree_cache.linker is not None
-                    and self.tree_cache.linker.prefetches
+                    and self.tree_cache.linker.reads_in_flight()
                 )
             ):
                 # Storage, transfer, and deferred-output workers need the GIL
@@ -6983,7 +7064,7 @@ class Scheduler(
             ):
                 # An offload pins its nodes until its ack commits.
                 linker = self.tree_cache.linker
-                idle &= not linker.prefetches and not linker.pending_offloads
+                idle &= not linker.reads_in_flight() and not linker.pending_offloads
 
         return idle
 

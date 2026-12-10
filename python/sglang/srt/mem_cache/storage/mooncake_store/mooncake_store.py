@@ -1406,31 +1406,37 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             return PoolTransferResult(0, hit_count, [])
 
         prepared = []
+        skips = []
         all_component_keys = []
         for transfer in pool_transfers or []:
+            # A tail-only pool is not asked about the pages before its tail.
+            skip = 0
+            if transfer.name in getattr(self, "tail_pools", ()):
+                skip = min(kv_pages, max(0, transfer.tail_from or 0))
             component_keys, key_multiplier = self._get_hybrid_page_component_keys(
-                keys, transfer
+                keys[skip:], transfer
             )
             component_keys = self._tag_keys(component_keys)
             start = len(all_component_keys)
             all_component_keys.extend(component_keys)
             prepared.append((transfer, key_multiplier, start, len(all_component_keys)))
+            skips.append(skip)
 
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
             all_exists = self._batch_exist_pool_pages(
                 all_component_keys, prepared, kv_pages, probe
             )
-        for transfer, key_multiplier, start, end in prepared:
+        for (transfer, key_multiplier, start, end), skip in zip(prepared, skips):
             if not restorable:
                 break
             ex = all_exists[start:end]
             if key_multiplier > 0:
-                page_exists = [
+                page_exists = [True] * skip + [
                     all(
                         r == 1
                         for r in ex[i * key_multiplier : (i + 1) * key_multiplier]
                     )
-                    for i in range(kv_pages)
+                    for i in range(kv_pages - skip)
                 ]
             else:
                 page_exists = [False] * kv_pages
