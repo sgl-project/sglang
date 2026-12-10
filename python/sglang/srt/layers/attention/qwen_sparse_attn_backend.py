@@ -75,6 +75,7 @@ from sglang.srt.utils.aiter import use_aiter
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
 # FA3 page-table rows are padded to a multiple of this many slots. Any value
@@ -1767,8 +1768,10 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def selected_draft_extend_rows(self, forward_batch) -> Optional[torch.Tensor]:
         """Return each request's last accepted row during DRAFT_EXTEND_V2."""
+        if not forward_batch.forward_mode.is_draft_extend_v2():
+            return None
         # HIP keeps the full-row draft extend: its decode kernels take no row map.
-        if is_hip() or not forward_batch.forward_mode.is_draft_extend_v2():
+        if _is_hip:
             return None
         if forward_batch.forward_mode.is_idle():
             return None

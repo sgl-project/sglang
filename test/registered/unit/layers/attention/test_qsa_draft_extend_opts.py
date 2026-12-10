@@ -34,11 +34,11 @@ class TestQSADraftExtendOpts(CustomTestCase):
         )
 
         backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
-        hip_flag = "sglang.srt.layers.attention.qwen_sparse_attn_backend.is_hip"
-        with patch(hip_flag, return_value=False):
+        hip_flag = "sglang.srt.layers.attention.qwen_sparse_attn_backend._is_hip"
+        with patch(hip_flag, False):
             self.assertIs(backend.selected_draft_extend_rows(batch), select_idx)
         # HIP keeps the full-row draft extend.
-        with patch(hip_flag, return_value=True):
+        with patch(hip_flag, True):
             self.assertIsNone(backend.selected_draft_extend_rows(batch))
 
         extend_batch = SimpleNamespace(
