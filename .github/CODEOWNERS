@@ -61,6 +61,8 @@
 /python/sglang/srt/mem_cache @merrymercy @Ying1123 @hnyls2002 @xiezhq-hermann @hanming-lu @yizhang2077 @hzh0425 @ispobock @alphabetc1 @huangtingwei9988
 /python/sglang/srt/mem_cache/allocator @hnyls2002 @hzh0425 @xiezhq-hermann @ispobock @alphabetc1 @huangtingwei9988
 /python/sglang/srt/mem_cache/rust_tree_core @Jialin @hzh0425 @xiezhq-hermann @ispobock @alphabetc1
+/python/sglang/srt/mem_cache/storage/kvcr @ziqifan617 @mkhazraee @karya0 @luckyq @hxieustc @linhu-nv @ishandhanani
+/test/registered/unit/mem_cache/test_kvcr_* @ziqifan617 @mkhazraee @karya0 @luckyq @hxieustc @linhu-nv @ishandhanani
 /python/sglang/srt/mem_cache/storage/mooncake_store @huangtingwei9988 @stmatengss
 /python/sglang/srt/mem_cache/storage/nixl @iyastreb @ovidiusm @lluki
 /python/sglang/srt/mem_cache/storage/umbp @TianDi101 @Duyi-Wang
