@@ -260,8 +260,13 @@ def _trim_audio_to_video_duration(
 _MINIMAX_H3_DECODER_TASKS = frozenset({"t2va", "fl2va", "ref2va"})
 # Video tiles of the audio decoder's rank that the other ranks decode while it
 # decodes the audio beside them (8 x B300, t2va 16:9 768p at 5 / 10 / 15 s:
-# 12 beat 6 and 9; the audio decode alone takes about ten tiles' time)
+# 12 beat 6 and 9; the audio decode alone takes about ten tiles' time).
 _OVERLAP_AUDIO_TILES = 12
+# On 8 x Ascend 910C (CANN 9.1.0, 1344x768), the FP32 BigVGAN audio decode
+# takes 1.03 / 2.01 / 2.95 s for 5 / 10 / 15 s and contends with rank 0's tile
+# assembly on the shared device; 20 beat 8, 12, 16, and 24 at 5 s (1.42x) and
+# beat 8, 12, and 16 at 15 s (1.29x).
+_NPU_OVERLAP_AUDIO_TILES = 20
 _MINIMAX_H3_CANONICAL_REQUEST_EXTRA_KEY = "minimax_h3_canonical_request"
 _MINIMAX_H3_RESOLVED_PLAN_EXTRA_KEY = "minimax_h3_resolved_plan"
 
@@ -296,6 +301,15 @@ def _minimax_h3_decoder_task(batch: Req) -> str | None:
     return task_value
 
 
+def _device_stream_module():
+    """Accelerator module providing Stream/device/stream context managers."""
+    if current_platform.is_npu():
+        return torch.npu
+    if current_platform.is_cuda():
+        return torch.cuda
+    return None
+
+
 @contextmanager
 def _lighten_tile_groups(video_vae, rank: int | None, budget: int, keep: int):
     """Hand ``budget`` of ``rank``'s tiles to the other ranks, leaving it
@@ -318,7 +332,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
         self._compiled_audio_vae_decode = ActiveTargetCompiledCallable()
         # thread and stream of an audio decode that overlaps the video decode
         self._audio_thread: ThreadPoolExecutor | None = None
-        self._audio_stream: torch.cuda.Stream | None = None
+        self._audio_stream = None
 
     @property
     def role_affinity(self) -> RoleType:
@@ -407,16 +421,16 @@ class MiniMaxH3DecodingStage(DecodingStage):
         audio_autocast_enabled = autocast_enabled_for_device(
             audio_latent, audio_vae_dtype, server_args.disable_autocast
         )
-        autocast_context = (
+        audio_autocast_ctx = (
             torch.autocast(
-                device_type="cuda",
+                device_type=audio_latent.device.type,
                 dtype=audio_vae_dtype,
                 enabled=audio_autocast_enabled,
             )
-            if audio_latent.is_cuda
+            if audio_latent.device.type in ("cuda", "npu")
             else nullcontext()
         )
-        with _deterministic_audio_decode_context(), autocast_context:
+        with _deterministic_audio_decode_context(), audio_autocast_ctx:
             audio_decode = self._get_vae_decode_fn(
                 audio_vae,
                 server_args,
@@ -473,12 +487,12 @@ class MiniMaxH3DecodingStage(DecodingStage):
     def _overlaps_audio_decode(server_args: ServerArgs) -> bool:
         """Whether the audio decodes on a side stream alongside the video.
 
-        CUDA only, with other decode ranks to take over the audio rank's
-        tiles, and only for a resident audio VAE: the decode runs on another
-        thread, outside the residency manager's sequential uses.
+        CUDA and Ascend NPU only, with other decode ranks to take over the
+        audio rank's tiles, and only for a resident audio VAE: the decode runs
+        on another thread, outside the residency manager's sequential uses.
         """
         return (
-            current_platform.is_cuda()
+            (current_platform.is_cuda() or current_platform.is_npu())
             and model_parallel_is_initialized()
             and get_decode_parallel_world_size() > 1
             and server_args.residency_mode("audio_vae") == RESIDENT
@@ -505,21 +519,29 @@ class MiniMaxH3DecodingStage(DecodingStage):
             self.audio_vae = audio_vae
             if audio_vae.training:
                 audio_vae.eval()
+        dev = _device_stream_module()
+        if dev is None:
+            raise RuntimeError(
+                "Audio-video decode overlap requires a CUDA or NPU stream module"
+            )
         if self._audio_thread is None:
             self._audio_thread = ThreadPoolExecutor(
                 1, thread_name_prefix="sglang-audio-decode"
             )
-            self._audio_stream = torch.cuda.Stream(priority=-1)
+            try:
+                self._audio_stream = dev.Stream(priority=-1)
+            except (TypeError, RuntimeError):
+                self._audio_stream = dev.Stream()
         stream = self._audio_stream
-        stream.wait_stream(torch.cuda.current_stream())
+        stream.wait_stream(dev.current_stream())
         audio_latent.record_stream(stream)
-        device = torch.cuda.current_device()
+        device = dev.current_device()
         inference = torch.is_inference_mode_enabled()
 
         def run():
             with (
-                torch.cuda.device(device),
-                torch.cuda.stream(stream),
+                dev.device(device),
+                dev.stream(stream),
                 torch.inference_mode(inference),
                 torch.no_grad(),
             ):
@@ -540,7 +562,8 @@ class MiniMaxH3DecodingStage(DecodingStage):
             payload, waveform, _ = job.result()
         except Exception as exc:
             return None, None, exc
-        current = torch.cuda.current_stream()
+        dev = _device_stream_module()
+        current = dev.current_stream()
         current.wait_stream(self._audio_stream)
         payload["waveform"].record_stream(current)
         waveform.record_stream(current)
@@ -554,10 +577,11 @@ class MiniMaxH3DecodingStage(DecodingStage):
 
         ROCm decodes the audio before the video and lightens the first tile
         group, keeping one tile (measured on MI350X: the audio decode costs
-        about six tiles). CUDA decodes it alongside the video, where sharing
-        the GPU with the rank's own tiles gains nothing over running them in
-        turn, so the rank keeps none until the tiles that fit beside the audio
-        are spent (``_OVERLAP_AUDIO_TILES``).
+        about six tiles). CUDA and Ascend NPU decode it alongside the video,
+        where sharing the device with the rank's own tiles gains nothing over
+        running them in turn, so the rank keeps none until the tiles that fit
+        beside the audio are spent (``_OVERLAP_AUDIO_TILES`` on CUDA,
+        ``_NPU_OVERLAP_AUDIO_TILES`` on NPU).
         """
         if not model_parallel_is_initialized() or not (
             overlap or current_platform.is_rocm()
@@ -569,7 +593,12 @@ class MiniMaxH3DecodingStage(DecodingStage):
             return None, 0, 1
         if not overlap:
             return decode_ranks.index(owner), 1, 1
-        return decode_ranks.index(owner), _OVERLAP_AUDIO_TILES, 0
+        budget = (
+            _NPU_OVERLAP_AUDIO_TILES
+            if current_platform.is_npu()
+            else _OVERLAP_AUDIO_TILES
+        )
+        return decode_ranks.index(owner), budget, 0
 
     @staticmethod
     def _finish_visual_frames(
