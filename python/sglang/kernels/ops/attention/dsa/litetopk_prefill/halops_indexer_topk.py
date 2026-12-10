@@ -1,13 +1,6 @@
-"""Prefill DSA indexer top-k on the optional HALOps wheel: MQA logits and a sampled-threshold top-k in one kernel.
-
-Serves SM100 with ``halops`` 0.2.0 installed (:func:`halops_indexer_topk_unsupported_reason` names what a
-config misses), including FlashIndexer's 8 heads and MXFP4 keys, which the in-repo kernels of this package do
-not. Output as :func:`fp8_indexer_topk`: ``out[r]`` holds ``j - ks[r] + out_offsets[r]`` for the ``topk``
-highest-scoring keys ``j`` in ``[ks[r], ke[r])``, ``-1`` past ``min(topk, ke[r] - ks[r])``. ``ke`` must not
-decrease over the rows of a request (HALOps' ``ordered_bounds``), as causal prefill gives. Head weights are
-fp32 and scores accumulate in fp32, the variant warmup compiles. HALOps is imported on first use, never at
-module import.
-"""
+"""Prefill DSA indexer top-k on the optional HALOps wheel (SM100, halops 0.2.0): the contract of
+:func:`fp8_indexer_topk`, for configs the in-repo kernels do not take (FlashIndexer's 8 heads, MXFP4 keys).
+``ke`` must not decrease over a request's rows (``ordered_bounds``), as causal prefill gives; head weights are fp32."""
 
 from __future__ import annotations
 
@@ -21,7 +14,6 @@ from sglang.kernels.arch import current_arch
 
 @functools.cache
 def _halops():
-    # The package exports the entry point and warmup(); config holds the support and sizing rules.
     import halops.indexer as entry
     from halops.indexer.kernels.mqa_logits_fused_topk import config
 
@@ -31,8 +23,7 @@ def _halops():
 def halops_indexer_topk_unsupported_reason(
     num_heads: int, head_dim: int, topk: int, *, qkv_dtype: str
 ) -> Optional[str]:
-    """Why HALOps cannot serve this indexer on the current device, or None.
-    ``qkv_dtype`` is ``"fp8"`` or ``"mxfp4"``; HALOps is imported only on SM100."""
+    """``qkv_dtype`` is HALOps' name for the index-K format: ``"fp8"`` or ``"mxfp4"``."""
     if not current_arch().is_sm(10):
         return "needs SM100"
     try:
@@ -45,8 +36,7 @@ def halops_indexer_topk_unsupported_reason(
 def warmup_halops_indexer_topk(
     *, qkv_dtype: str, num_heads: int, topk: int, num_sms: int
 ) -> None:
-    """Compile every kernel variant of one config with fp32 head weights on the current device,
-    so that no call compiles, inside a captured graph or not."""
+    """Compile every kernel variant of one config now, so no call compiles, inside a captured graph or not."""
     entry, _ = _halops()
     entry.warmup(
         qkv_dtype=qkv_dtype,
@@ -66,8 +56,7 @@ def halops_indexer_topk_candidate_capacity(topk: int) -> int:
 def halops_indexer_topk_workspace_bytes(
     num_rows: int, num_kv_rows: int, topk: int, *, qkv_dtype: str
 ) -> Optional[int]:
-    """Workspace bytes of one call, or None when ``num_kv_rows`` keys are too few for the
-    pilot sample the warmed variants take."""
+    """Workspace bytes of one call; None when ``num_kv_rows`` is too few for the warmed variants' pilot sample."""
     _, config = _halops()
     if not config.SamplingConfig(*config.DEFAULT_KV_SAMPLE).has_pilot_sample(
         num_kv_rows
@@ -96,8 +85,7 @@ def halops_fp8_indexer_topk(
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """:func:`fp8_indexer_topk` on HALOps: ``q_fp8`` ``[rows, heads, 128]`` e4m3, ``weights``
-    ``[rows, heads]``, ``kv_fp8`` ``[keys, 128]`` e4m3, ``kv_scale`` ``[keys]`` fp32; the
-    persistent grid spans ``num_sms`` SMs."""
+    ``[rows, heads]``, ``kv_fp8`` ``[keys, 128]`` e4m3, ``kv_scale`` ``[keys]`` fp32."""
     return _halops_indexer_topk(
         q=q_fp8,
         q_sf=None,
@@ -127,10 +115,9 @@ def halops_fp4_indexer_topk(
     out_offsets: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """:func:`fp4_indexer_topk` on HALOps: packed E2M1 ``q_fp4`` ``[rows, heads, 64]`` and
-    ``kv_fp4`` ``[keys, 64]`` (uint8 or int8), UE8M0 ``q_sf`` ``[rows, heads]`` and ``kv_sf``
-    ``[keys]`` int32 (four exponents per 128 values), ``weights`` ``[rows, heads]``; the
-    persistent grid spans ``num_sms`` SMs."""
+    """:func:`fp4_indexer_topk` on HALOps: packed E2M1 ``q_fp4`` ``[rows, heads, 64]`` and ``kv_fp4``
+    ``[keys, 64]`` (uint8 or int8), UE8M0 ``q_sf`` ``[rows, heads]`` and ``kv_sf`` ``[keys]`` int32
+    (four exponents per 128 values)."""
     return _halops_indexer_topk(
         q=q_fp4,
         q_sf=q_sf,

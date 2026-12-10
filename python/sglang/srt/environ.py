@@ -2379,10 +2379,9 @@ class Envs:
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)
-    # Prefill index top-k by a sampled-threshold indexer of kernels/ops/attention/dsa/litetopk_prefill
+    # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill
     # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100. DSA
-    # layers run the in-repo FP8 kernel at 32 or 64 heads and top-k 512/1024/2048, else the optional HALOps
-    # wheel where it serves (FlashIndexer's 8 heads, MXFP4 index K); DSv4.1 runs the in-repo FP4 kernel.
+    # layers the in-repo kernel does not take (FlashIndexer's 8 heads, MXFP4 index K) use the optional HALOps wheel.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
     SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.

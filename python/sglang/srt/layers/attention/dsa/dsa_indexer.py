@@ -120,17 +120,13 @@ _FUSED_FP8_WRITER_LOGGED = False
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 
-# FlashIndexer (Indexer.enable_flashindexer) keeps this many heads per token on prefill.
 FLASHINDEXER_TOPK_HEADS = 8
 
 
 class SampledPrefillTopk(Enum):
-    """The sampled-threshold kernel an indexer layer runs for its ragged prefill top-k instead of
-    dense logits + top-k (SGLANG_OPT_USE_PREFILL_LITE_TOPK)."""
+    """The sampled-threshold kernel a layer's ragged prefill top-k runs (SGLANG_OPT_USE_PREFILL_LITE_TOPK)."""
 
-    # The in-repo kernels of kernels/ops/attention/dsa/litetopk_prefill.
     LITE_TOPK = "lite_topk"
-    # The optional HALOps wheel, for the configs LiteTopK does not take.
     HALOPS = "halops"
 
 
@@ -675,7 +671,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             _FUSED_FP8_WRITER_LOGGED = True
 
     def _choose_sampled_prefill_topk(self) -> Optional[SampledPrefillTopk]:
-        """The sampled-threshold kernel for this layer's ragged prefill top-k; None keeps dense logits + top-k."""
+        """None keeps dense logits + top-k."""
         if not (
             envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.get()
             and envs.SGLANG_DSA_FUSE_TOPK.get()
@@ -704,8 +700,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return None
 
     def enable_flashindexer(self) -> None:
-        """Keep the top FLASHINDEXER_TOPK_HEADS heads per token on prefill, ranked by a
-        learned gate; the checkpoint supplies linear_gate.weight and flashindexer_bias."""
+        """The checkpoint supplies linear_gate.weight and flashindexer_bias."""
         reason = flashindexer_select_heads_unsupported_reason(
             self.n_heads, self.hidden_size, FLASHINDEXER_TOPK_HEADS
         )

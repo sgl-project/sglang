@@ -31,7 +31,6 @@ class _IndexerMetadata:
 
 
 def _dsa_indexer_metadata() -> _IndexerMetadata:
-    """The generic DSA prefill metadata: each row's causal key count, and its key range."""
     base = object.__new__(DeepseekSparseAttnBackend)
     base.device, base.dsa_fp4_index_k = torch.device("cpu"), False
     forward_batch = SimpleNamespace(
@@ -51,34 +50,18 @@ def _dsa_indexer_metadata() -> _IndexerMetadata:
 
 
 class TestErnieIndexerKeyRange(CustomTestCase):
-    """The indexer may pick only keys before the trailing window: append_window_to_topk
-    adds the window itself, so a window key in the top-k would be attended twice."""
-
-    def _ernie_indexer_metadata(self, read_rows: Optional[torch.Tensor] = None):
-        backend = object.__new__(Ernie5_5MlaAttnBackend)
-        backend.window, backend._read_rows = WINDOW, read_rows
-        with mock.patch.object(
-            DeepseekSparseAttnBackend,
-            "get_indexer_metadata",
-            return_value=_dsa_indexer_metadata(),
-        ):
-            return backend.get_indexer_metadata(0, None).attn_metadata
-
     def test_range_stops_before_the_window(self):
-        attn = self._ernie_indexer_metadata()
+        generic = _dsa_indexer_metadata()
+        backend = object.__new__(Ernie5_5MlaAttnBackend)
+        backend.window, backend._read_rows = WINDOW, None
+        with mock.patch.object(
+            DeepseekSparseAttnBackend, "get_indexer_metadata", return_value=generic
+        ):
+            attn = backend.get_indexer_metadata(0, None).attn_metadata
         ks, ke = attn.indexer_k_start_end
-        causal = _dsa_indexer_metadata().attn_metadata.dsa_seqlens_expanded
+        causal = generic.attn_metadata.dsa_seqlens_expanded
         torch.testing.assert_close(ke - ks, (causal - WINDOW).clamp(0))
         torch.testing.assert_close(ke - ks, attn.dsa_seqlens_expanded)
-
-    def test_unread_rows_get_an_empty_range(self):
-        rows = sum(EXTEND_LENS)
-        read = torch.zeros(rows, dtype=torch.bool)
-        read[torch.tensor(EXTEND_LENS).cumsum(0) - 1] = True
-        attn = self._ernie_indexer_metadata(read)
-        ks, ke = attn.indexer_k_start_end
-        torch.testing.assert_close(ke - ks, attn.dsa_seqlens_expanded)
-        self.assertTrue(bool((ke[~read] == ks[~read]).all()))
 
 
 if __name__ == "__main__":

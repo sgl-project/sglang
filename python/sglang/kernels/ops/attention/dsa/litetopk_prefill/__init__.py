@@ -1,6 +1,4 @@
-"""DSA prefill indexer top-k: candidate filtering by a sampled threshold, then the top-k of the candidates.
-
-The in-repo kernels, and the same contract on the optional HALOps wheel for the shapes they do not take."""
+"""DSA prefill indexer top-k: candidate filtering by a sampled threshold, then the top-k of the candidates."""
 
 from .fp4_indexer import is_fp4_indexer_supported
 from .fp8_indexer import is_fp8_indexer_supported

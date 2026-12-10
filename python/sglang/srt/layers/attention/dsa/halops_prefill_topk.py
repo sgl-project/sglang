@@ -1,6 +1,3 @@
-"""When a DSA indexer's ragged prefill top-k runs on HALOps: a config warmed up once at startup, and
-a batch whose work, judged from host metadata, beats dense logits + top-k."""
-
 from __future__ import annotations
 
 import functools
@@ -31,7 +28,7 @@ _DEFAULT_FLOORS = (512, 1 << 25, 0)
 def warmup_halops_prefill_topk(
     *, qkv_dtype: str, num_heads: int, head_dim: int, topk: int, num_sms: int
 ) -> bool:
-    """Warm HALOps up for one config, once per process; False when it cannot serve the config."""
+    """False when HALOps cannot serve the config."""
     config = f"{qkv_dtype} index K, {num_heads} heads, top-{topk}, {num_sms} SMs"
     reason = halops_indexer_topk_unsupported_reason(
         num_heads, head_dim, topk, qkv_dtype=qkv_dtype
@@ -99,8 +96,7 @@ def _estimate_ragged_work(
     cp_size: int,
     cp_rank: int,
 ) -> Optional[Tuple[int, int]]:
-    """(keys visible to this rank's rows, KV length summed over them), or None when the
-    rows do not add up to ``num_rows``."""
+    """(keys visible to this rank's rows, KV length summed over them), or None when the rows miss ``num_rows``."""
     visible_scores = request_kv = total_rows = q_offset = 0
     for seq_len, extend_len in zip(seq_lens_cpu.tolist(), extend_lens_cpu, strict=True):
         # Prefill CP deals the rows round-robin over the ranks; this rank's first row of the request.

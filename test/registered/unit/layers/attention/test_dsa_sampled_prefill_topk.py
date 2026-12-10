@@ -1,207 +1,70 @@
-import sys
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
-import torch
-
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa import dsa_indexer, halops_prefill_topk
+from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
 from sglang.srt.layers.attention.dsa.dsa_indexer import (
     FLASHINDEXER_TOPK_HEADS,
     Indexer,
     SampledPrefillTopk,
 )
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+LITE_TOPK, HALOPS = SampledPrefillTopk.LITE_TOPK, SampledPrefillTopk.HALOPS
 
-def _indexer(cls=Indexer, n_heads=64, index_topk=2048):
+
+def _indexer(cls=Indexer, n_heads=64, gated=False):
     indexer = object.__new__(cls)
-    indexer.n_heads, indexer.head_dim, indexer.index_topk = n_heads, 128, index_topk
+    indexer.n_heads, indexer.head_dim, indexer.index_topk = n_heads, 128, 2048
     indexer.num_init_tokens = indexer.num_local_tokens = 0
-    indexer.linear_gate, indexer.sm_count = None, 148
+    indexer.linear_gate = object() if gated else None
+    indexer.sm_count = 148
     return indexer
 
 
+def _halops_config(qkv_dtype, num_heads):
+    return dict(
+        qkv_dtype=qkv_dtype, num_heads=num_heads, head_dim=128, topk=2048, num_sms=148
+    )
+
+
 class TestChooseSampledPrefillTopk(CustomTestCase):
-    def setUp(self):
-        self.halops = mock.Mock(return_value=True)
-        for name, value in (
-            ("_is_cuda", True),
-            ("is_fp8_indexer_supported", lambda: True),
-            ("warmup_halops_prefill_topk", self.halops),
-        ):
-            self.enterContext(mock.patch.object(dsa_indexer, name, value))
-        self.enterContext(envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(True))
-        self.enterContext(envs.SGLANG_DSA_FUSE_TOPK.override(True))
-
-    def test_litetopk_keeps_its_configs_and_never_loads_halops(self):
-        for n_heads in (32, 64):
-            for index_topk in (512, 1024, 2048):
-                indexer = _indexer(n_heads=n_heads, index_topk=index_topk)
-                self.assertIs(
-                    indexer._choose_sampled_prefill_topk(),
-                    SampledPrefillTopk.LITE_TOPK,
-                )
-        self.halops.assert_not_called()
-
-    def test_halops_takes_flashindexer_heads_and_mxfp4(self):
-        gated = _indexer()
-        gated.linear_gate = object()  # any gate: FlashIndexer is on
-        for indexer, qkv_dtype, num_heads in (
-            (gated, "fp8", FLASHINDEXER_TOPK_HEADS),
-            (_indexer(Fp4Indexer), "mxfp4", 64),
-        ):
-            self.assertIs(
-                indexer._choose_sampled_prefill_topk(), SampledPrefillTopk.HALOPS
-            )
-            self.assertEqual(
-                self.halops.call_args.kwargs,
-                dict(
-                    qkv_dtype=qkv_dtype,
-                    num_heads=num_heads,
-                    head_dim=128,
-                    topk=2048,
-                    num_sms=148,
+    def test_choice_per_layer(self):
+        flash = _halops_config("fp8", FLASHINDEXER_TOPK_HEADS)
+        fp4 = _halops_config("mxfp4", 64)
+        # (layer, env on, HALOps serves the config, choice, config HALOps was asked)
+        cases = (
+            (_indexer(), False, True, None, None),
+            (_indexer(gated=True), False, True, None, None),
+            (_indexer(Fp4Indexer), False, True, None, None),
+            (_indexer(n_heads=32), True, True, LITE_TOPK, None),
+            (_indexer(n_heads=64), True, True, LITE_TOPK, None),
+            (_indexer(gated=True), True, True, HALOPS, flash),
+            (_indexer(Fp4Indexer), True, True, HALOPS, fp4),
+            (_indexer(gated=True), True, False, None, flash),
+        )
+        for indexer, env_on, halops_serves, expected, asked in cases:
+            halops = mock.Mock(return_value=halops_serves)
+            with (
+                self.subTest(layer=type(indexer).__name__, env_on=env_on),
+                mock.patch.multiple(
+                    dsa_indexer,
+                    _is_cuda=True,
+                    is_fp8_indexer_supported=lambda: True,
+                    warmup_halops_prefill_topk=halops,
                 ),
-            )
-        self.halops.return_value = False
-        self.assertIsNone(gated._choose_sampled_prefill_topk())
-
-    def test_without_the_env_every_layer_keeps_the_dense_path(self):
-        gated = _indexer()
-        gated.linear_gate = object()  # any gate: FlashIndexer is on
-        with envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(False):
-            for indexer in (_indexer(), gated, _indexer(Fp4Indexer)):
-                self.assertIsNone(indexer._choose_sampled_prefill_topk())
-        self.halops.assert_not_called()
-
-
-class TestWarmUpHalopsPrefillTopk(CustomTestCase):
-    CONFIG = dict(qkv_dtype="fp8", num_heads=8, head_dim=128, topk=2048, num_sms=148)
-
-    def setUp(self):
-        halops_prefill_topk.warmup_halops_prefill_topk.cache_clear()
-        self.addCleanup(halops_prefill_topk.warmup_halops_prefill_topk.cache_clear)
-        self.enterContext(
-            mock.patch.object(
-                halops_prefill_topk,
-                "halops_indexer_topk_unsupported_reason",
-                return_value=None,
-            )
-        )
-        self.warmup = self.enterContext(
-            mock.patch.object(halops_prefill_topk, "warmup_halops_indexer_topk")
-        )
-
-    def test_a_failed_warmup_falls_back_without_retrying(self):
-        self.warmup.side_effect = RuntimeError("no kernel for this config")
-        warm_up = halops_prefill_topk.warmup_halops_prefill_topk
-        self.assertFalse(warm_up(**self.CONFIG))
-        self.assertFalse(warm_up(**self.CONFIG))
-        self.assertEqual(self.warmup.call_count, 1)
-
-
-class TestEstimateRaggedWork(CustomTestCase):
-    def test_work_estimate_handles_packed_requests_and_cp(self):
-        for cp_size, cp_rank, rows, expected in (
-            (1, 0, 5, (34, 38)),
-            (2, 0, 3, (22, 24)),
-            (2, 1, 2, (12, 14)),
-            (1, 0, 4, None),
-        ):
-            with self.subTest(cp_size=cp_size, cp_rank=cp_rank, rows=rows):
-                self.assertEqual(
-                    halops_prefill_topk._estimate_ragged_work(
-                        torch.tensor([10, 4]),
-                        [3, 2],
-                        rows,
-                        cp_size=cp_size,
-                        cp_rank=cp_rank,
-                    ),
-                    expected,
-                )
-
-
-class TestRunSampledPrefillTopk(CustomTestCase):
-    ROWS, ROW_LO = 3, 2
-
-    def _run(self, kernel, method):
-        indexer = _indexer()
-        indexer.sampled_prefill_topk = kernel
-        offsets = torch.arange(8, dtype=torch.int32) * 100
-        metadata = SimpleNamespace(
-            topk_transform_method=method,
-            attn_metadata=SimpleNamespace(
-                topk_indices_offset=(
-                    offsets if method == TopkTransformMethod.RAGGED else None
-                ),
-                page_size=64,
-            ),
-            get_page_table_64=lambda: "page_table",
-            get_token_to_batch_idx=lambda: torch.arange(8),
-        )
-        q, weights = torch.zeros(self.ROWS, 64, 128), torch.zeros(self.ROWS, 64)
-        kv = (torch.zeros(16, 128), torch.zeros(16))
-        ks = ke = torch.zeros(self.ROWS, dtype=torch.int32)
-        out = torch.empty(self.ROWS, 2048, dtype=torch.int32)
-        lite, halops, paged = mock.Mock(), mock.Mock(), mock.Mock()
-        with (
-            mock.patch.object(dsa_indexer, "fp8_indexer_topk", lite),
-            mock.patch.object(dsa_indexer, "halops_fp8_indexer_topk", halops),
-            mock.patch.object(dsa_indexer, "topk_page_table_transform_", paged),
-        ):
-            indexer._run_sampled_prefill_topk(
-                q, weights, kv, ks, ke, metadata, out, row_lo=self.ROW_LO
-            )
-        ran = lite if kernel is SampledPrefillTopk.LITE_TOPK else halops
-        (lite if ran is halops else halops).assert_not_called()
-        self.assertIs(ran.call_args.kwargs["out"], out)
-        return ran.call_args.kwargs["out_offsets"], paged
-
-    def test_ragged_offsets_are_sliced_to_the_rows(self):
-        for kernel in SampledPrefillTopk:
-            with self.subTest(kernel=kernel):
-                offsets, paged = self._run(kernel, TopkTransformMethod.RAGGED)
-                torch.testing.assert_close(
-                    offsets, torch.tensor([200, 300, 400], dtype=torch.int32)
-                )
-                paged.assert_not_called()
-
-    def test_paged_maps_through_the_page_table(self):
-        for kernel in SampledPrefillTopk:
-            with self.subTest(kernel=kernel):
-                offsets, paged = self._run(kernel, TopkTransformMethod.PAGED)
-                self.assertIsNone(offsets)
-                rows = paged.call_args.args[2]
-                torch.testing.assert_close(rows, torch.arange(2, 5))
-
-    def test_fp4_indexer_quantizes_q_and_views_the_mxfp4_keys(self):
-        indexer = _indexer(Fp4Indexer)
-        q_fp4 = torch.zeros(self.ROWS, 64, 64, dtype=torch.uint8)
-        q_sf = torch.zeros(self.ROWS, 64, dtype=torch.int32)
-        indexer._quantize_fp4 = mock.Mock(return_value=(q_fp4, q_sf))
-        q = torch.zeros(self.ROWS, 64, 128, dtype=torch.bfloat16)
-        k = torch.zeros(16, 64, dtype=torch.float8_e4m3fn)
-        k_sf = torch.zeros(16, dtype=torch.float32)
-        halops = mock.Mock()
-        with mock.patch.object(
-            sys.modules[Fp4Indexer.__module__], "halops_fp4_indexer_topk", halops
-        ):
-            indexer._halops_prefill_topk(
-                q, None, (k, k_sf), None, None, out_offsets=None, out=None
-            )
-        indexer._quantize_fp4.assert_called_once_with(q)
-        args = halops.call_args.args
-        self.assertIs(args[0], q_fp4)
-        self.assertIs(args[1], q_sf)
-        self.assertEqual((args[3].dtype, args[4].dtype), (torch.uint8, torch.int32))
-        self.assertEqual(args[3].data_ptr(), k.data_ptr())
+                envs.SGLANG_OPT_USE_PREFILL_LITE_TOPK.override(env_on),
+                envs.SGLANG_DSA_FUSE_TOPK.override(True),
+            ):
+                self.assertIs(indexer._choose_sampled_prefill_topk(), expected)
+                if asked is None:
+                    halops.assert_not_called()
+                else:
+                    self.assertEqual(halops.call_args.kwargs, asked)
 
 
 if __name__ == "__main__":

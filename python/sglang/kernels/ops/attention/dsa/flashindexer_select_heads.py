@@ -1,5 +1,4 @@
-"""FlashIndexer head selection for the DSA indexer: a learned gate ranks the indexer heads of every row,
-and the top ``topk_heads`` heads' q and head weights go on to the MQA logits (CUDA, Triton)."""
+"""FlashIndexer head selection: a learned gate keeps the top indexer heads' q and weights of every row."""
 
 from __future__ import annotations
 
@@ -19,7 +18,6 @@ _BLOCK_K = 64
 def flashindexer_select_heads_unsupported_reason(
     num_heads: int, hidden_size: int, topk_heads: int
 ) -> Optional[str]:
-    """Why the kernel cannot select ``topk_heads`` of ``num_heads`` heads over this hidden size, or None."""
     # The kernel spans all heads with one tl.arange, as the N of a tl.dot (>= 16), and tiles hidden by _BLOCK_K.
     min_heads = max(topk_heads, 16)
     if num_heads < min_heads or num_heads & (num_heads - 1) or hidden_size % _BLOCK_K:
@@ -106,11 +104,9 @@ def flashindexer_select_heads_fused(
     hidden: torch.Tensor,
     topk_heads: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Gate GEMM, top-k and q gather in one kernel. q [T, NH, D] fp8 or bf16 (gathered as
-    int32 words), weights [T, NH] fp32 or bf16, gate_weight [NH, HIDDEN] and hidden
-    [T, HIDDEN] bf16, bias [NH] fp32; NH and HIDDEN as
-    flashindexer_select_heads_unsupported_reason admits. Returns the selected
-    q [T, topk_heads, D] and weights [T, topk_heads] in the input dtypes."""
+    """Gate GEMM, top-k and q gather in one kernel: q [T, NH, D] fp8 or bf16, weights [T, NH] fp32 or bf16,
+    gate_weight [NH, HIDDEN] and hidden [T, HIDDEN] bf16, bias [NH] fp32; NH and HIDDEN as the unsupported
+    reason admits. Returns q [T, topk_heads, D] and weights [T, topk_heads] in the input dtypes."""
     tokens, num_heads, head_dim = q.shape
     assert weights.shape == (tokens, num_heads), tuple(weights.shape)
     assert hidden.shape[0] == tokens, tuple(hidden.shape)

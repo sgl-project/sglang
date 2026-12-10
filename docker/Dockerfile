@@ -283,8 +283,7 @@ RUN mkdir -p /wheels && \
 FROM torch_deps AS halops_wheel
 
 # HALOps (https://github.com/PaddlePaddle/HALOps): MXFP8 w8a8 dense GEMM kernels
-# for the opt-in --fp8-gemm-backend=halops, and the DSA prefill top-k that
-# SGLANG_OPT_USE_PREFILL_LITE_TOPK runs where LiteTopK does not serve. Only
+# for the opt-in --fp8-gemm-backend=halops and the DSA prefill top-k. Only
 # prebuilt wheels are published, so fetch the one matching this image's Python
 # and platform. A missing or mismatched wheel leaves /wheels empty and the
 # install step skips it.
