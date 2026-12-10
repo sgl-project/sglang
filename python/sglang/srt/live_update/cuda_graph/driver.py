@@ -53,6 +53,17 @@ def param_layout(func: int) -> tuple[tuple[int, int], ...]:
         i += 1
 
 
+def func_module(func: int) -> int:
+    """The CUmodule ``func`` was loaded from. Not cached: a module unloaded and another loaded may reuse handles."""
+    return int(ok(cu.cuFuncGetModule(cu.CUfunction(func)), "cuFuncGetModule"))
+
+
+def forget_functions() -> None:
+    """Drop what is cached per CUfunction handle; call after unloading a module, whose handles may be reused."""
+    func_name.cache_clear()
+    param_layout.cache_clear()
+
+
 def func_attr(func: int, name: str) -> int:
     attr = getattr(cu.CUfunction_attribute, "CU_FUNC_ATTRIBUTE_" + name)
     return int(

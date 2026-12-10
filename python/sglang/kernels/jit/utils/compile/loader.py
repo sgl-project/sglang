@@ -283,6 +283,17 @@ def _build_lock(scope: pathlib.Path):
         os.close(handle)  # releases the lock
 
 
+def unload_jit(module: Module) -> None:
+    """Drop the global reference that keeps a module from ``load_jit`` loaded for the life of the process.
+
+    The library is unloaded with its last reference, so the caller must drop its own, functions taken from the
+    module included, and no captured CUDA graph may still launch its kernels.
+    """
+    from tvm_ffi import _ffi_api
+
+    _ffi_api.ModuleGlobalsRemove(module)
+
+
 def _load(library: pathlib.Path) -> Module:
     from tvm_ffi import load_module
 

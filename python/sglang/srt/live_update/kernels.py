@@ -53,3 +53,12 @@ class KernelAdapter(ABC):
     @abstractmethod
     def verify(self, builds: Sequence[KernelBuild]) -> None:
         """Raise if any specialization in ``builds`` is not bound to ``digest``."""
+
+    def release(self, builds: Sequence[KernelBuild]) -> list[KernelBuild]:
+        """Unload ``builds`` from this rank and return the ones unloaded.
+
+        Called only for builds that are neither bound nor kept for rollback, once the CUDA graph step finds no
+        captured graph that can still launch them (``cuda_graph.rank.release_builds``). Drop every reference to
+        the library, then unload it. The default keeps every build loaded; a warm restart frees them.
+        """
+        return []
