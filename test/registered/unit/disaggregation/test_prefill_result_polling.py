@@ -1478,6 +1478,8 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
 
     chunked_req = Scheduler.chunked_req
     _apply_war_barrier = Scheduler._apply_war_barrier
+    # No HiCache: _apply_war_barrier records no write-back eviction fence.
+    _hicache_fence_controller = None
 
     def __init__(
         self,

@@ -570,6 +570,9 @@ class Scheduler(
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
     _linker_ingress_pending: Optional[list] = None
+    # Class-level default so stub schedulers built via __new__ skip the
+    # write-back eviction fence events in _apply_war_barrier.
+    _hicache_fence_controller = None
 
     def __init__(
         self,
