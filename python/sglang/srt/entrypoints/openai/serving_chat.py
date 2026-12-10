@@ -1579,7 +1579,7 @@ class OpenAIServingChat(OpenAIServingBase):
         ):
             set_request_answer_frame(sampling_params, ANSWER_FRAME_OFF)
 
-    def _reasoning_think_tokens(self) -> tuple[str, str]:
+    def _reasoning_think_tokens(self) -> tuple[str, str] | None:
         detector = self._reasoning_detector
         if detector is None and self.reasoning_parser:
             try:
@@ -1590,6 +1590,8 @@ class OpenAIServingChat(OpenAIServingBase):
                 ).detector
             except ValueError:
                 detector = None
+        if isinstance(detector, ResponseTemplateReasoningDetector):
+            return None
         if isinstance(detector, BaseReasoningFormatDetector):
             return detector.think_start_token, detector.think_end_token
         return "<think>", "</think>"
@@ -1627,8 +1629,13 @@ class OpenAIServingChat(OpenAIServingBase):
             # Only process string content, ignore multimodal content (lists)
             if isinstance(last_content, str):
                 if request.continue_final_message:
-                    if isinstance(last_reasoning, str) and last_reasoning:
-                        think_start, think_end = self._reasoning_think_tokens()
+                    think_tokens = (
+                        self._reasoning_think_tokens()
+                        if isinstance(last_reasoning, str) and last_reasoning
+                        else None
+                    )
+                    if think_tokens is not None:
+                        think_start, think_end = think_tokens
                         if last_content:
                             if think_end and think_end not in last_reasoning:
                                 sep = "" if last_reasoning.endswith("\n") else "\n"
@@ -1779,7 +1786,8 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             assistant_prefix = detector.answer_opener(prompt) + assistant_prefix
         else:
-            think_start, _ = self._reasoning_think_tokens()
+            think_tokens = self._reasoning_think_tokens()
+            think_start = think_tokens[0] if think_tokens is not None else ""
             if think_start and assistant_prefix.startswith(think_start):
                 prompt = self.tokenizer_manager.tokenizer.decode(
                     prompt_ids,
