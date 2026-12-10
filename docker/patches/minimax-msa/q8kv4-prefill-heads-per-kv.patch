@@ -1,0 +1,220 @@
+diff --git a/inference/msa_v1/attention/prefill/q8kv4/csrc/api/prefill_attention_api.cpp b/inference/msa_v1/attention/prefill/q8kv4/csrc/api/prefill_attention_api.cpp
+index 3e946f4..9c94295 100644
+--- a/inference/msa_v1/attention/prefill/q8kv4/csrc/api/prefill_attention_api.cpp
++++ b/inference/msa_v1/attention/prefill/q8kv4/csrc/api/prefill_attention_api.cpp
+@@ -13,7 +13,10 @@
+ namespace minimax::msa_v1::attention::prefill::q8kv4 {
+ namespace {
+
+-constexpr int kQHeadsPerKv = 16;
++#ifndef MSA_PREFILL_Q_HEADS_PER_KV
++#define MSA_PREFILL_Q_HEADS_PER_KV 16
++#endif
++constexpr int kQHeadsPerKv = MSA_PREFILL_Q_HEADS_PER_KV;
+ constexpr int kHeadDim = 128;
+ constexpr int kPageSize = 128;
+ constexpr int kTopK = 16;
+@@ -121,7 +124,7 @@ void prefill_run(torch::Tensor q, torch::Tensor packed_k, torch::Tensor packed_v
+               "packed_k must have shape [pages, num_kv_heads, 128, 64]");
+   int const num_kv_heads = checked_int_dimension(packed_k.size(1), "num_kv_heads");
+   TORCH_CHECK(num_q_heads == static_cast<int64_t>(num_kv_heads) * kQHeadsPerKv,
+-              "Q8KV4 prefill requires exactly 16 Q heads per KV head");
++              "Q8KV4 prefill requires exactly ", kQHeadsPerKv, " Q heads per KV head");
+   TORCH_CHECK(packed_v.sizes() == packed_k.sizes(),
+               "packed_v must have the same shape as packed_k");
+   TORCH_CHECK(k_scale.dim() == 4 && k_scale.size(0) == packed_k.size(0) &&
+diff --git a/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_config.cuh b/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_config.cuh
+index 812fce1..84d9991 100644
+--- a/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_config.cuh
++++ b/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_config.cuh
+@@ -10,7 +10,13 @@ namespace minimax::msa_v1::attention::prefill::q8kv4::detail {
+ using Element = cutlass::float_e4m3_t;
+ using Accumulator = float;
+
+-inline constexpr int kQHeadsPerKv = 16;
++// Q heads per KV head, fixed per build: 16 by default, 8 with
++// -DMSA_PREFILL_Q_HEADS_PER_KV=8 (a rank holding half of each KV head's group).
++#ifndef MSA_PREFILL_Q_HEADS_PER_KV
++#define MSA_PREFILL_Q_HEADS_PER_KV 16
++#endif
++inline constexpr int kQHeadsPerKv = MSA_PREFILL_Q_HEADS_PER_KV;
++static_assert(kQHeadsPerKv == 16 || kQHeadsPerKv == 8);
+ inline constexpr int kHeadDim = 128;
+ inline constexpr int kPageSize = 128;
+ inline constexpr int kQueriesPerGroup = 128 / kQHeadsPerKv;
+diff --git a/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_math.cuh b/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_math.cuh
+index 09afa04..8f03866 100644
+--- a/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_math.cuh
++++ b/inference/msa_v1/attention/prefill/q8kv4/csrc/include/sm100/common/prefill_attention_math.cuh
+@@ -277,7 +277,8 @@ CUTLASS_DEVICE void
+ store_partial_output_pass(TiledMmaPV tiled_mma_pv, OutputTensor tO, CoordinateTensor cO,
+                           cutlass::bfloat16_t *o_partial_ptr, int total_q, int num_q_heads,
+                           int head_kv, int q_count, int q_batch_offset, int group, int group_thread,
+-                          int output_token_base, int output_qsplit0, int output_qsplit1,
++                          int output_token_base,
++                          int const *output_qsplit,
+                           float const *row_sum) {
+   auto thr_mma = tiled_mma_pv.get_slice(0);
+   Tensor tOcO = thr_mma.partition_C(cO);
+@@ -320,7 +321,7 @@ store_partial_output_pass(TiledMmaPV tiled_mma_pv, OutputTensor tO, CoordinateTe
+       int const token = row / kQHeadsPerKv;
+       int const qi = group * kQueriesPerGroup + token;
+       if (qi < q_count) {
+-        int const packed_qsplit = token == output_token_base ? output_qsplit0 : output_qsplit1;
++        int const packed_qsplit = output_qsplit[token - output_token_base];
+         int const q_idx = decode_q_idx(packed_qsplit);
+         int const split = decode_split_idx(packed_qsplit);
+         int const q_abs = q_batch_offset + q_idx;
+@@ -362,29 +363,29 @@ store_partial_output(TiledMmaPV tiled_mma_pv, OutputTensor tO, CoordinateTensor
+                      int q_batch_offset, int group, int group_thread, int const *qsplit_indices,
+                      float const *row_sum, float const *row_max) {
+   int const lane = group_thread & 31;
+-  int const output_token_base = (group_thread / 32) * 2;
+-  int output_qsplit0 = 0;
+-  int output_qsplit1 = 0;
+-  if (lane == 0) {
+-    output_qsplit0 = qsplit_indices[output_token_base];
+-    output_qsplit1 = qsplit_indices[output_token_base + 1];
++  // A warp's 32 output rows span 32 / kQHeadsPerKv tokens.
++  constexpr int kTokensPerWarp = 32 / kQHeadsPerKv;
++  int const output_token_base = (group_thread / 32) * kTokensPerWarp;
++  int output_qsplit[kTokensPerWarp];
++  CUTLASS_PRAGMA_UNROLL
++  for (int token = 0; token < kTokensPerWarp; ++token) {
++    int const packed = lane == 0 ? qsplit_indices[output_token_base + token] : 0;
++    output_qsplit[token] = __shfl_sync(0xffffffffu, packed, 0);
+   }
+-  output_qsplit0 = __shfl_sync(0xffffffffu, output_qsplit0, 0);
+-  output_qsplit1 = __shfl_sync(0xffffffffu, output_qsplit1, 0);
+
+   store_partial_output_pass<0>(tiled_mma_pv, tO, cO, o_partial_ptr, total_q, num_q_heads, head_kv,
+                                q_count, q_batch_offset, group, group_thread, output_token_base,
+-                               output_qsplit0, output_qsplit1, row_sum);
++                               output_qsplit, row_sum);
+   store_partial_output_pass<1>(tiled_mma_pv, tO, cO, o_partial_ptr, total_q, num_q_heads, head_kv,
+                                q_count, q_batch_offset, group, group_thread, output_token_base,
+-                               output_qsplit0, output_qsplit1, row_sum);
++                               output_qsplit, row_sum);
+   cutlass::arch::fence_view_async_tmem_load();
+
+   int const row = group_thread;
+   int const token = row / kQHeadsPerKv;
+   int const qi = group * kQueriesPerGroup + token;
+   if (qi < q_count) {
+-    int const packed_qsplit = token == output_token_base ? output_qsplit0 : output_qsplit1;
++    int const packed_qsplit = output_qsplit[token - output_token_base];
+     int const q_idx = decode_q_idx(packed_qsplit);
+     int const split = decode_split_idx(packed_qsplit);
+     int const q_abs = q_batch_offset + q_idx;
+diff --git a/inference/msa_v1/attention/prefill/q8kv4/interface.py b/inference/msa_v1/attention/prefill/q8kv4/interface.py
+index 34587a1..55f210e 100644
+--- a/inference/msa_v1/attention/prefill/q8kv4/interface.py
++++ b/inference/msa_v1/attention/prefill/q8kv4/interface.py
+@@ -15,7 +15,7 @@ from inference.msa_v1.attention.prefill._common.metadata import (
+ from inference.msa_v1.attention.prefill.q8kv4.jit import load_extension
+
+ _HEAD_DIM = 128
+-_Q_HEADS_PER_KV = 16
++_Q_HEADS_PER_KV = (16, 8)
+ _PAGE_SIZE = 128
+ _TOPK = 16
+
+@@ -51,7 +51,10 @@ class _PlanState:
+ class BatchPrefillWithPagedKVCacheWrapper:
+     """Stateful Q8KV4 sparse-prefill wrapper with reusable scheduling state."""
+
+-    def __init__(self) -> None:
++    def __init__(self, q_heads_per_kv: int = 16) -> None:
++        if q_heads_per_kv not in _Q_HEADS_PER_KV:
++            raise ValueError(f"q_heads_per_kv must be one of {_Q_HEADS_PER_KV}")
++        self._q_heads_per_kv = int(q_heads_per_kv)
+         self._plan_state: _PlanState | None = None
+
+     def plan(
+@@ -92,11 +95,12 @@ class BatchPrefillWithPagedKVCacheWrapper:
+             total_rows=total_rows,
+             max_seqlen_q=max_seqlen_q,
+             max_seqlen_k=max_seqlen_k,
++            qhead_per_kv=self._q_heads_per_kv,
+             fragment_indices=None,
+             prepare_kl_schedule=False,
+         )
+         total_q = int(topk_indices.shape[1])
+-        num_q_heads = int(topk_indices.shape[0]) * _Q_HEADS_PER_KV
++        num_q_heads = int(topk_indices.shape[0]) * self._q_heads_per_kv
+         options = {"device": topk_indices.device}
+         scale = 1.0 / math.sqrt(_HEAD_DIM) if sm_scale is None else float(sm_scale)
+         if not math.isfinite(scale) or scale <= 0.0:
+@@ -154,7 +158,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
+         if q.dtype != torch.float8_e4m3fn:
+             raise TypeError("q must be torch.float8_e4m3fn")
+         num_q_heads = state.out.shape[1]
+-        num_kv_heads = num_q_heads // _Q_HEADS_PER_KV
++        num_kv_heads = num_q_heads // self._q_heads_per_kv
+         if q.shape != state.out.shape:
+             raise ValueError(f"q must have shape {tuple(state.out.shape)}")
+         for name, tensor in (("k_cache", k_cache), ("v_cache", v_cache)):
+@@ -205,7 +209,7 @@ class BatchPrefillWithPagedKVCacheWrapper:
+         ):
+             raise RuntimeError("prepare() returned an incomplete forward schedule")
+
+-        load_extension(q.device).run(
++        load_extension(q.device, self._q_heads_per_kv).run(
+             q,
+             k_cache,
+             v_cache,
+diff --git a/inference/msa_v1/attention/prefill/q8kv4/jit.py b/inference/msa_v1/attention/prefill/q8kv4/jit.py
+index a696618..86ef400 100644
+--- a/inference/msa_v1/attention/prefill/q8kv4/jit.py
++++ b/inference/msa_v1/attention/prefill/q8kv4/jit.py
+@@ -100,7 +100,9 @@ class JitSpec:
+
+     @property
+     def uri(self) -> str:
+-        return f"{self.variant_name}_{self.target_arch}_{_source_digest()}"
++        # The default build keeps its name; other ratios get their own module.
++        ratio = "" if self.q_heads_per_kv == 16 else f"_h{self.q_heads_per_kv}"
++        return f"{self.variant_name}{ratio}_{self.target_arch}_{_source_digest()}"
+
+     def build_and_load(self):
+         import torch
+@@ -135,6 +137,7 @@ class JitSpec:
+             _cutlass_root() / "include",
+             _cutlass_root() / "tools/util/include",
+         ]
++        ratio_define = f"-DMSA_PREFILL_Q_HEADS_PER_KV={self.q_heads_per_kv}"
+         started_at = time.time()
+         previous_cuda_home = cpp_extension.CUDA_HOME
+         previous_arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST")
+@@ -145,8 +148,9 @@ class JitSpec:
+                 name=module_name,
+                 sources=[str(path) for path in sources],
+                 extra_include_paths=[str(path) for path in include_paths],
+-                extra_cflags=["-O3", "-DNDEBUG", "-std=c++20"],
++                extra_cflags=["-O3", "-DNDEBUG", "-std=c++20", ratio_define],
+                 extra_cuda_cflags=[
++                    ratio_define,
+                     "-O3",
+                     "-DNDEBUG",
+                     "-lineinfo",
+@@ -185,14 +189,16 @@ def gen_jit_spec(device=None) -> JitSpec:
+
+
+ @lru_cache(maxsize=None)
+-def _load_extension_for_arch(arch: str):
+-    return JitSpec(target_arch=arch).build_and_load()
++def _load_extension_for_arch(arch: str, q_heads_per_kv: int = 16):
++    return JitSpec(target_arch=arch, q_heads_per_kv=q_heads_per_kv).build_and_load()
+
+
+-def load_extension(device=None):
++def load_extension(device=None, q_heads_per_kv: int = 16):
+     """Build and load one extension for the selected tensor architecture."""
+
+-    return _load_extension_for_arch(_target_arch(device))
++    if q_heads_per_kv == 16:
++        return _load_extension_for_arch(_target_arch(device))
++    return _load_extension_for_arch(_target_arch(device), q_heads_per_kv)
+
+
+ __all__ = ["JitSpec", "gen_jit_spec", "load_extension"]
