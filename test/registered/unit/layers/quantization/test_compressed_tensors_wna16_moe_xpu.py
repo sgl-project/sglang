@@ -117,8 +117,8 @@ class TestXPUNativeWNA16MoE(CustomTestCase):
                 (codes.float() - 8.0) * scale.float().repeat_interleave(group_size, 1)
             ).transpose(1, 2)
 
-        scheme.process_weights_after_loading(layer)
         scheme.create_moe_runner(layer, runner_config)
+        scheme.process_weights_after_loading(layer)
 
         if strided:
             wide = torch.randn(tokens, 2 * HIDDEN, device=device, dtype=torch.bfloat16)

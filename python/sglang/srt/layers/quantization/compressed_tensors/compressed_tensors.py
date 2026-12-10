@@ -1073,8 +1073,12 @@ class CompressedTensorsConfig(QuantizationConfig):
                         self, weight_quant=weight_quant
                     )
                 elif _is_xpu:
+                    moe_runner_backend = get_moe_runner_backend()
                     if (
-                        not get_moe_runner_backend().is_triton()
+                        (
+                            moe_runner_backend.is_auto()
+                            or moe_runner_backend.is_intel_xpu()
+                        )
                         and XPUCompressedTensorsWNA16MoE.is_device_supported()
                         and XPUCompressedTensorsWNA16MoE.supports_runner_config(
                             layer.moe_runner_config
@@ -1096,10 +1100,10 @@ class CompressedTensorsConfig(QuantizationConfig):
                     if not self._is_wna16_triton_moe_supported(weight_quant):
                         raise ValueError(
                             "WNA16 MoE on XPU uses the Triton scheme here (off Xe2, "
-                            "with moe_runner_backend=triton, LoRA, EPLB or a runner "
-                            "option the native kernel lacks), which supports only "
-                            "symmetric INT4 group quantization with group_size=32 "
-                            "or 128 and no actorder."
+                            "with a moe_runner_backend other than auto or intel_xpu, "
+                            "LoRA, EPLB or a runner option the native kernel lacks), "
+                            "which supports only symmetric INT4 group quantization "
+                            "with group_size=32 or 128 and no actorder."
                         )
                     logger.info_once("Using CompressedTensorsWNA16TritonMoE (XPU)")
                     return CompressedTensorsWNA16TritonMoE(

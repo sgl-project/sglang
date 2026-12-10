@@ -664,6 +664,10 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
         return (
             moe_runner_config.is_gated
             and moe_runner_config.activation in ("silu", "gelu")
+            and moe_runner_config.gemm1_alpha is None
+            and moe_runner_config.gemm1_beta is None
+            and moe_runner_config.gemm1_clamp_limit is None
+            and moe_runner_config.swiglu_limit is None
             and not moe_runner_config.no_combine
             and not (
                 moe_runner_config.apply_router_weight_on_input
@@ -676,6 +680,14 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
             return
 
         super().process_weights_after_loading(layer)
+        if not self.supports_runner_config(self.moe_runner_config):
+            logger.info_once(
+                "Using the Triton WNA16 MoE runner for a layer whose runner options "
+                "changed after scheme selection"
+            )
+            self.runner = MoeRunner(MoeRunnerBackend.TRITON, self.moe_runner_config)
+            return
+
         # Flipping each nibble's top bit maps code + 8 to the same value in
         # two's complement, so no zero-point tensor has to be kept.
         layer.w13_weight_packed.data.bitwise_xor_(0x88)
@@ -686,8 +698,11 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         self.moe_runner_config = moe_runner_config
+        self.runner = None
 
     def get_triton_quant_info(self, layer: torch.nn.Module):
+        if self.runner is not None:
+            return super().get_triton_quant_info(layer)
         raise NotImplementedError(
             "XPUCompressedTensorsWNA16MoE stores signed INT4 weights for "
             "sgl-kernel-xpu, which the Triton MoE kernels cannot read. Use "
@@ -702,6 +717,9 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
         from sgl_kernel import fused_experts
 
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+        if self.runner is not None:
+            return super().apply_weights(layer, dispatch_output)
 
         moe_runner_config = self.moe_runner_config
         x = dispatch_output.hidden_states
@@ -728,9 +746,6 @@ class XPUCompressedTensorsWNA16MoE(CompressedTensorsWNA16TritonMoE):
             w2_scale=layer.w2_weight_scale,
             activation=moe_runner_config.activation,
             routed_scaling_factor=moe_runner_config.routed_scaling_factor,
-            gemm1_alpha=moe_runner_config.gemm1_alpha,
-            gemm1_limit=moe_runner_config.gemm1_clamp_limit,
-            swiglu_limit=moe_runner_config.swiglu_limit,
         )
         return StandardCombineInput(hidden_states=output)
 
