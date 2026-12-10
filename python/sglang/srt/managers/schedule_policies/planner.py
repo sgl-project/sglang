@@ -33,7 +33,11 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
+from sglang.srt.mem_cache.common import (
+    match_kv_cache,
+    request_token_ids,
+    touch_waiting_prefix,
+)
 from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
@@ -416,7 +420,7 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            prefix_ids = request_token_ids(r)
             self._match_for_ranking(r, prefix_ids)
             if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD

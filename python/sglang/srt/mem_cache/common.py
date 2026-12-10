@@ -213,11 +213,18 @@ def prefill_load_tokens(
     return uncached
 
 
+def request_token_ids(req: Req) -> array:
+    """origin_input_ids + output_ids, without the copy while the request has no
+    output. The result may be origin_input_ids itself, which a streaming session
+    resizes in place for its next turn: read it, do not extend or keep it."""
+    if not req.output_ids:
+        return req.origin_input_ids
+    return req.origin_input_ids + req.output_ids
+
+
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     tree_cache.touch_prefix(
-        _req_radix_key(
-            tree_cache, req, req.origin_input_ids + req.output_ids, shared_only=True
-        )
+        _req_radix_key(tree_cache, req, request_token_ids(req), shared_only=True)
     )
 
 
@@ -233,7 +240,7 @@ def match_kv_cache(
 ) -> MatchResult:
     """Adopt the matched prefix. Only prefill modes stage a working copy."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = request_token_ids(req)
 
     req.session_cut = None
     match_result = tree_cache.match_prefix(
