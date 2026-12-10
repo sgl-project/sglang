@@ -795,7 +795,7 @@ def prepare_mlp_sync_batch_raw(
         )
     skip_all_gather = should_skip_scheduler_all_gather(num_dp_ranks)
 
-    live_scale = getattr(model_runner, "live_scale", None)
+    live_scale = model_runner.live_scale
     mlp_sync_info = MLPSyncBatchInfo(
         num_dp_ranks=num_dp_ranks,
         tp_size=attn_tp_size,

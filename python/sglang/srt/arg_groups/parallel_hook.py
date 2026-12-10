@@ -711,7 +711,10 @@ def handle_elastic_ep(server_args: Any):
             "An Elastic EP joiner requires --elastic-ep-backend and "
             "--max-ep-size larger than its local TP size."
         )
-    live_scale = False
+    if not scaling_active and cfg.elastic_ep_live_scale:
+        raise ValueError(
+            "--elastic-ep-live-scale requires an elastic deployment with --max-ep-size larger than the local TP size."
+        )
     if scaling_active:
         resolved = resolved_view(server_args)
         from sglang.srt.elastic_ep.topology import physical_ep_size_to_dp_size
@@ -889,39 +892,41 @@ def handle_elastic_ep(server_args: Any):
             f"(got moe_a2a_backend={resolved.moe_a2a_backend})."
         )
 
-        graphs = decode_backend == Backend.FULL
-        live_scale = _use_live_scale(cfg, attn_tp_size, graphs)
-        if live_scale and graphs and not cfg.elastic_ep_reuse_cuda_graph:
-            declare_resolution(
-                server_args, "_handle_elastic_ep", elastic_ep_reuse_cuda_graph=True
+        if cfg.elastic_ep_live_scale:
+            _validate_live_scale(cfg, attn_tp_size, decode_backend == Backend.FULL)
+
+
+def _validate_live_scale(cfg, attn_tp_size: int, graphs: bool) -> None:
+    if cfg.max_ep_size <= cfg.elastic_ep_initial_size:
+        raise ValueError(
+            "--elastic-ep-live-scale requires room to grow beyond the initial EP size."
+        )
+    if cfg.device != "cuda" or attn_tp_size != 1 or cfg.dcp_size != 1:
+        raise ValueError(
+            "--elastic-ep-live-scale requires CUDA, attention TP 1 and DCP 1."
+        )
+    if cfg.speculative_algorithm is not None or cfg.enable_two_batch_overlap:
+        raise ValueError(
+            "--elastic-ep-live-scale does not support speculative decoding or two-batch overlap."
+        )
+    if (
+        envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
+        or envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+    ):
+        raise ValueError(
+            "--elastic-ep-live-scale requires scheduler all-gather and does not support graph-pool borrowing."
+        )
+    if graphs:
+        if not cfg.elastic_ep_reuse_cuda_graph or cfg.moe_dense_tp_size != 1:
+            raise ValueError(
+                "Live scale with full decode graphs requires --elastic-ep-reuse-cuda-graph and --moe-dense-tp-size 1."
             )
-
-    if live_scale != cfg.elastic_ep_live_scale:
-        declare_resolution(
-            server_args, "_handle_elastic_ep", elastic_ep_live_scale=live_scale
+    elif not cfg.disable_overlap_schedule:
+        raise ValueError("Eager live scale requires --disable-overlap-schedule.")
+    if not _nixl_supports_live_connect():
+        raise ValueError(
+            "--elastic-ep-live-scale requires the NIXL EP CUDA wheel version 1.5.0 or later."
         )
-
-
-def _use_live_scale(cfg, attn_tp_size: int, graphs: bool) -> bool:
-    mode = envs.SGLANG_ELASTIC_LIVE_SCALE.get()
-    if mode not in ("auto", "prepare", "split", "off", ""):
-        raise ValueError("SGLANG_ELASTIC_LIVE_SCALE must be auto or off")
-    return (
-        mode not in ("off", "")
-        and cfg.max_ep_size > cfg.elastic_ep_initial_size
-        and attn_tp_size == cfg.dcp_size == 1
-        and cfg.device == "cuda"
-        and cfg.speculative_algorithm is None
-        and not cfg.enable_two_batch_overlap
-        and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
-        and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
-        and (cfg.disable_overlap_schedule or graphs)
-        and (
-            not graphs
-            or (cfg.moe_dense_tp_size == 1 and cfg.ep_dispatch_algorithm != "lp")
-        )
-        and _nixl_supports_live_connect()
-    )
 
 
 def _nixl_supports_live_connect() -> bool:

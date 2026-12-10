@@ -1152,19 +1152,11 @@ class ExecMoe(msgspec.Struct):
         "after /is_scaling_elastic_ep reports the survivors committed.",
     ] = "self_exit"
     elastic_ep_live_scale: A[
-        bool,
-        Arg(
-            help="Use live preparation during elastic EP growth.",
-            no_cli=True,
-            resolvable=True,
-        ),
+        bool, "Keep serving on existing ranks during elastic EP scale-up preparation."
     ] = False
     elastic_ep_reuse_cuda_graph: A[
         bool,
-        Arg(
-            help="Retain decode graphs on elastic EP shrink. Enabled automatically for live NIXL growth with CUDA graphs.",
-            resolvable=True,
-        ),
+        "Retain decode CUDA graphs on elastic EP shrink and opt-in live growth with NIXL.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."

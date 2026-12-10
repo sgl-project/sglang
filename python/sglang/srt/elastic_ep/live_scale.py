@@ -9,7 +9,6 @@ import uuid
 
 import torch.distributed as dist
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -99,6 +98,7 @@ class LiveScaleCoordinator:
         NixlEPBuffer.start_live_prepare(self.preparation, self.runner.gpu_id)
 
     def prepare(self, old, target):
+        from sglang.srt.distributed.utils import get_global_tcp_store
         from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
         from sglang.srt.runtime_context import get_exec
 
@@ -125,6 +125,11 @@ class LiveScaleCoordinator:
             )
         if vote == 0:
             return False
+        # All participants have read the discovery key before publishing readiness.
+        if self.runner._elastic_global_rank() == 0:
+            get_global_tcp_store().delete_key(
+                f"elastic_ep/live_operation/{old}/{target}"
+            )
         self.event("prepare_complete", target=target)
         return True
 
@@ -238,17 +243,10 @@ class LiveScaleCoordinator:
         )
 
     def complete_preparation(self):
-        from sglang.srt.distributed.utils import get_global_tcp_store
-
         if self.preparation is None:
             return
         # All ranks finished reading the operation store before the ready barrier.
         self.preparation.store.clear()
-        if self.runner._elastic_global_rank() == 0:
-            get_global_tcp_store().delete_key(
-                f"elastic_ep/live_operation/{self.preparation.old_size}/"
-                f"{self.preparation.target_size}"
-            )
         self.preparation = None
 
     def local_control_target(self):

@@ -324,6 +324,34 @@ class TestSchedulerPauseGeneration(CustomTestCase):
             scheduler.pause_generation(PauseGenerationReqInput(mode=mode))
         return seen
 
+    def test_overlap_tick_after_live_admission_drains_results(self):
+        scheduler = self._new_scheduler()
+        self._publish_overlap(True)
+        batch, result = MagicMock(), object()
+        scheduler.last_batch = batch
+        scheduler.result_queue.append((batch, result))
+        scheduler.process_batch_result = MagicMock()
+        scheduler._drain_overlap_results()
+        scheduler.process_batch_result.assert_called_once_with(batch, result)
+        scheduler.gracefully_exit = False
+        scheduler.increment_scheduler_iterations = MagicMock()
+        scheduler.tick_elastic_scale = MagicMock()
+        scheduler.ingest_requests = MagicMock()
+        scheduler.invariant_checker = MagicMock()
+        scheduler.get_next_batch_to_run = MagicMock(
+            return_value=SimpleNamespace(
+                running_batch=scheduler.running_batch, batch_to_run=None
+            )
+        )
+        scheduler.invariant_checker.run.side_effect = lambda *_: setattr(
+            scheduler, "gracefully_exit", True
+        )
+        scheduler.event_loop_overlap()
+        scheduler.get_next_batch_to_run.assert_called_once_with(
+            running_batch=scheduler.running_batch, last_batch=batch
+        )
+        scheduler.process_batch_result.assert_called_once()
+
     def test_first_retract_starts_the_pause_after_draining(self):
         scheduler = self._new_scheduler()
         self.assertEqual(
