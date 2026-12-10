@@ -100,20 +100,14 @@ def _request_estimate(plan, inp):
 
 
 def _fixed_terms(plan, inp, running, strategy):
-    scratch_rows = running + 1
-    request_rows = scratch_rows + inp.pre_alloc_rows
+    request_rows = running + 1 + inp.pre_alloc_rows
     row_bytes = 4 * inp.req_to_token_row_width
     row_bytes += sum(
         4 + 8 * strategy.tracking_slots
         for s in plan.sub_pools
         if isinstance(s.lifetime, StateLifetime)
     )
-    terms = [FixedAllocation(name="request_table", bytes=row_bytes * request_rows)]
-    terms.extend(
-        FixedAllocation(name=d.part.name, bytes=d.part.row_bytes * scratch_rows)
-        for d in plan.scratch
-    )
-    return tuple(terms)
+    return (FixedAllocation(name="request_table", bytes=row_bytes * request_rows),)
 
 
 def _chain_budget(budget, fixed, alignment):

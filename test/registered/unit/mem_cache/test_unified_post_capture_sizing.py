@@ -1189,7 +1189,6 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         buffers = [
             a.arena.raw,
             storage.requests.req_to_token,
-            *storage.scratch.tensors.values(),
         ]
         buffers.extend(
             t
@@ -1394,7 +1393,6 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 allocator = bundle.token_to_kv_pool_allocator
                 storage = allocator.storage
                 tensors = [bundle.arena.raw, storage.requests.req_to_token]
-                tensors.extend(storage.scratch.tensors.values())
                 for band in allocator.members:
                     tensors.extend(
                         (band.ids.virtual_to_physical, band.ids.physical_to_virtual)
@@ -1449,9 +1447,14 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 )
                 self.assertEqual(allocator.verify_byte_accounting(), [])
                 for band in allocator.members:
+                    # A resize keeps whole pages of the backed entries.
+                    page = band.pool_page_size
                     self.assertEqual(
-                        band.max_slots, bundle.arena.num_entries(band.sub_pool_name)
+                        band.max_slots,
+                        bundle.arena.num_entries(band.sub_pool_name) // page * page,
                     )
+                    if band.sub_pool_name not in allocator.views:
+                        continue  # a request sub-pool reads through its parts
                     view = allocator.views[band.sub_pool_name]
                     self.assertEqual(view.size, band.max_slots - band.pool_page_size)
                 if allocator.state is not None:

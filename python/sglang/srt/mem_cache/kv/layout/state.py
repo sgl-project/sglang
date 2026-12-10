@@ -52,16 +52,19 @@ def state_entry_layout(parts, *, address_granule: int = 1) -> TensorEntryLayout:
     additionally requires a 32-byte base. Align every temporal layer and slot,
     including when other state payloads are appended. Inner channel strides
     remain the model geometry's responsibility. ``address_granule`` (bytes)
-    further aligns every temporal row, so that one pool view with that slot
-    stride addresses them all (see ``ADDRESS_GRANULE_BYTES``).
+    further places every temporal row a whole number of granules from the
+    backing storage's first byte, so that one pool view with that slot stride
+    addresses them all (see ``ADDRESS_GRANULE_BYTES``); it asks nothing of the
+    backing's address.
     """
     temporal = next(part for part in parts if part.name == "temporal")
-    alignments = (
-        {"temporal": math.lcm(max(32, 16 * temporal.dtype.itemsize), address_granule)}
-        if temporal.row_bytes
-        else {}
+    if not temporal.row_bytes:
+        return TensorEntryLayout(parts)
+    return TensorEntryLayout(
+        parts,
+        row_alignments={"temporal": max(32, 16 * temporal.dtype.itemsize)},
+        offset_alignments={"temporal": address_granule},
     )
-    return TensorEntryLayout(parts, row_alignments=alignments)
 
 
 def _as_widest_words(rows: torch.Tensor) -> torch.Tensor:
@@ -246,9 +249,12 @@ class StateView:
     replayssm_spec_write_pos = None
     replayssm_cache_base = None
     replayssm_is_flush = None
-    # Verify scratch lives beside the arena, its rows batch positions (stable
-    # request rows under PP spec), not request units.
+    # Verify scratch is request parts in the arena, its rows request units
+    # (set per view when it holds them); never batch positions.
     verify_scratch_by_request_unit = False
+    # Fused accept's zero-based accepted-draft count per request unit, None
+    # without verify scratch.
+    accept_count = None
 
     def __init__(
         self,
@@ -328,6 +334,9 @@ class StateView:
             # Parts a request owns (the GDN and KDA speculative rings) are indexed
             # by the request row's unit, the rest by state slot.
             self.replayssm_request_ring = "replayssm_d" in request_parts
+        if intermediate_conv_window is not None:
+            self.verify_scratch_by_request_unit = True
+            self.accept_count = request_parts.get("accept_count")
         if intermediate_conv_window is None:
             self.mamba_cache = self.State(
                 conv=list(conv_views), temporal=temporal_view, **ring_fields

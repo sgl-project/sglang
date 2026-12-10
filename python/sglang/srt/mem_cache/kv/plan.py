@@ -8,9 +8,11 @@ sub-pools form one chain ordered by lifetime rank: the first grows up from the
 buffer's low end, the last grows down from its high end, any between float.
 """
 
+import math
 from typing import Dict, List, Optional, Sequence, Tuple, Type
 
 import msgspec
+import torch
 
 from sglang.srt.mem_cache.kv.decl import (
     FP8_DS_MLA,
@@ -26,7 +28,6 @@ from sglang.srt.mem_cache.kv.decl import (
     PartGeometry,
     RequestGeometry,
     RequestLifetime,
-    ScratchDecl,
     StateGeometry,
     StateLifetime,
     TensorPartDecl,
@@ -44,6 +45,7 @@ from sglang.srt.mem_cache.kv.layout.composite import (
 )
 from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
+from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.kv.layout.request import RequestSubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.layout.fused_draft import (
@@ -221,7 +223,6 @@ class KVStoragePlan(msgspec.Struct, frozen=True, kw_only=True):
     # Chain order: the grow-up end first, the grow-down end last.
     sub_pools: Tuple[PlannedSubPool, ...]
     fused_draft: Optional[FusedDraftPlacement] = None
-    scratch: Tuple[ScratchDecl, ...] = ()
 
     def storage_format_tag(self) -> Optional[str]:
         """Separate persisted payloads by their layout and producer identity."""
@@ -404,7 +405,11 @@ def _chain_key(key: Tuple[KVLifetime, int]) -> tuple:
 _Groups = Dict[Tuple[KVLifetime, int], List[Tuple[PartGeometry, List[int]]]]
 
 
-def _group_parts(decls: Sequence[KVLayerDecl], page_size: int) -> _Groups:
+def _group_parts(
+    decls: Sequence[KVLayerDecl],
+    page_size: int,
+    speculative_num_draft_tokens: Optional[int] = None,
+) -> _Groups:
     groups: _Groups = {}
     for decl in decls:
         for part in decl.parts:
@@ -416,30 +421,117 @@ def _group_parts(decls: Sequence[KVLayerDecl], page_size: int) -> _Groups:
                     break
             else:
                 entries.append((part.geometry, [decl.layer_id]))
-    request = _request_group(groups)
+    request = _request_group(groups, speculative_num_draft_tokens)
     if request is not None:
         geometry, layer_ids = request
         groups[(RequestLifetime(), 1)] = [(geometry, layer_ids)]
     return groups
 
 
-def _request_group(groups: _Groups) -> Optional[Tuple[RequestGeometry, List[int]]]:
+def _request_group(
+    groups: _Groups, speculative_num_draft_tokens: Optional[int]
+) -> Optional[Tuple[RequestGeometry, List[int]]]:
     """The request sub-pool the state sub-pools' request parts form, each part
-    named by its state sub-pool; None when no state declares any."""
+    named by its state sub-pool; None when no state declares any.
+
+    With speculative decoding, each state sub-pool's verify scratch is a
+    request part too: its writers address it by request unit, and a padded
+    batch position writes the sink unit 0."""
     parts, layer_ids = [], set()
+    row_alignments, offset_alignments, pitch_multiple = [], [], 1
     for (lifetime, _), entries in groups.items():
         for geometry, layers in entries:
-            if not isinstance(geometry, StateGeometry) or not geometry.request_parts:
+            if not isinstance(geometry, StateGeometry):
                 continue
             name = sub_pool_name(lifetime)
+            scratch = ()
+            if speculative_num_draft_tokens is not None and layers:
+                scratch = _verify_scratch_parts(
+                    geometry, speculative_num_draft_tokens, tuple(layers)
+                )
+            if not geometry.request_parts and not scratch:
+                continue
             parts.extend(
                 msgspec.structs.replace(part, name=f"{name}.{part.name}")
-                for part in geometry.request_parts
+                for part in (*geometry.request_parts, *scratch)
             )
+            for part in scratch:
+                if part.name == "intermediate_ssm":
+                    # Laid out as the committed state (`state_entry_layout`), and
+                    # a whole number of granules from the arena's first byte,
+                    # each step and the entry pitch included, so that one arena
+                    # pool view reaches committed and scratch states alike.
+                    row_alignments.append(
+                        (f"{name}.{part.name}", max(32, 16 * part.dtype.itemsize))
+                    )
+                    offset_alignments.append(
+                        (f"{name}.{part.name}", ADDRESS_GRANULE_BYTES)
+                    )
+                    step_bytes = math.prod(part.shape[1:]) * part.dtype.itemsize
+                    pitch_multiple = math.lcm(pitch_multiple, step_bytes)
+                elif part.name.startswith("intermediate_conv_window."):
+                    # Vectorized conv-window writers store 16 bytes at a time.
+                    row_alignments.append((f"{name}.{part.name}", 16))
             layer_ids.update(layers)
     if not parts:
         return None
-    return RequestGeometry(parts=tuple(parts)), sorted(layer_ids)
+    return (
+        RequestGeometry(
+            parts=tuple(parts),
+            row_alignments=tuple(row_alignments),
+            offset_alignments=tuple(offset_alignments),
+            pitch_multiple=pitch_multiple,
+        ),
+        sorted(layer_ids),
+    )
+
+
+def _verify_scratch_parts(
+    geometry: StateGeometry, steps: int, layer_ids: Tuple[int, ...]
+) -> Tuple[TensorPartDecl, ...]:
+    """A state's per-request verify scratch: per-step SSM states (not under the
+    ReplaySSM speculative ring, which replaces them), per-step conv windows,
+    and the fused-accept count (accepted drafts of the last verify, zero-based:
+    a fresh request reads step 0)."""
+    if geometry.scratch_parts:
+        raise ValueError(
+            "--enable-unified-memory keeps verify scratch per request, but the "
+            f"per-layer-embedding side states ({[p.name for p in geometry.scratch_parts]}) "
+            "still keep theirs per batch position; run speculative decoding for "
+            "this model without --enable-unified-memory"
+        )
+    parts = []
+    if geometry.replay is None or not geometry.replay.speculative:
+        parts.append(
+            TensorPartDecl(
+                name="intermediate_ssm",
+                shape=(steps, *geometry.temporal_state_shape),
+                dtype=geometry.temporal_dtype,
+                layer_ids=layer_ids,
+            )
+        )
+    parts.extend(
+        TensorPartDecl(
+            name=f"intermediate_conv_window.{i}",
+            shape=(steps, *shape),
+            dtype=geometry.conv_dtype,
+            layer_ids=layer_ids,
+        )
+        for i, shape in enumerate(geometry.conv_state_shapes)
+    )
+    parts.append(TensorPartDecl(name="accept_count", shape=(), dtype=torch.int32))
+    return tuple(parts)
+
+
+def sub_pool_names(
+    decls: Sequence[KVLayerDecl], speculative_num_draft_tokens: Optional[int] = None
+) -> Tuple[str, ...]:
+    """The sub-pools a plan of these declarations holds, owner first: what the
+    fused-draft placement needs before the plan exists."""
+    keys = _group_parts(
+        decls, page_size=1, speculative_num_draft_tokens=speculative_num_draft_tokens
+    )
+    return tuple(sub_pool_name(lt) for lt, _ in sorted(keys, key=_chain_key))[::-1]
 
 
 def _needs_unit_layout(geometry: PartGeometry) -> bool:
@@ -566,6 +658,7 @@ def _spec_for(
     layer_num: int,
     grow_direction: str,
     fused_draft: Optional[FusedDraftPlacement],
+    address_granule: int = 1,
 ) -> SubPoolSpec:
     draft_region = None if fused_draft is None else fused_draft.region(name)
     if isinstance(geometry, MLAGeometry) and geometry.row_format is not None:
@@ -605,6 +698,9 @@ def _spec_for(
             layer_num=layer_num,
             grow_direction=grow_direction,
             parts=geometry.parts,
+            row_alignments=geometry.row_alignments,
+            offset_alignments=geometry.offset_alignments,
+            pitch_multiple=geometry.pitch_multiple,
         )
     assert isinstance(geometry, StateGeometry), f"unknown geometry {geometry}"
     return MambaSubPoolSpec(
@@ -619,6 +715,7 @@ def _spec_for(
         replay=geometry.replay,
         grow_direction=grow_direction,
         draft_region=draft_region,
+        address_granule=address_granule,
     )
 
 
@@ -631,7 +728,7 @@ def plan_kv_storage(
 ) -> KVStoragePlan:
     """The unified-buffer plan for these declarations."""
     assert page_size >= 1, f"page_size must be >= 1, got {page_size}"
-    groups = _group_parts(decls, page_size)
+    groups = _group_parts(decls, page_size, speculative_num_draft_tokens)
     if not any(isinstance(lt, FullLifetime) for lt, _ in groups):
         raise ValueError("unified storage needs a FULL virtual-id owner")
     names_by_key = {key: sub_pool_name(key[0]) for key in groups}
@@ -703,6 +800,11 @@ def plan_kv_storage(
                 layer_num=len(layer_ids),
                 grow_direction=grow_direction,
                 fused_draft=fused_draft,
+                # Verify reaches committed and scratch states through one arena
+                # pool view whose slot stride is the granule.
+                address_granule=(
+                    1 if speculative_num_draft_tokens is None else ADDRESS_GRANULE_BYTES
+                ),
             )
         sub_pools.append(
             PlannedSubPool(
@@ -732,52 +834,8 @@ def plan_kv_storage(
                     f"{part.name!r} part; a part's name names it in the whole "
                     "plan, so each part needs its own"
                 )
-    scratch = [
-        ScratchDecl(
-            part=msgspec.structs.replace(part, name=f"{sub_pool.name}.{part.name}")
-        )
-        for sub_pool in sub_pools
-        if isinstance(sub_pool.geometry, StateGeometry)
-        for part in sub_pool.geometry.scratch_parts
-    ]
-    if speculative_num_draft_tokens is not None:
-        for sub_pool in sub_pools:
-            if (
-                not isinstance(sub_pool.geometry, StateGeometry)
-                or not sub_pool.layer_ids
-            ):
-                continue
-            geometry = sub_pool.geometry
-            for name, shape, dtype in (
-                (
-                    "intermediate_ssm",
-                    geometry.temporal_state_shape,
-                    geometry.temporal_dtype,
-                ),
-                *(
-                    (f"intermediate_conv_window.{i}", shape, geometry.conv_dtype)
-                    for i, shape in enumerate(geometry.conv_state_shapes)
-                ),
-            ):
-                if (
-                    name == "intermediate_ssm"
-                    and geometry.replay is not None
-                    and geometry.replay.speculative
-                ):
-                    continue
-                scratch.append(
-                    ScratchDecl(
-                        part=TensorPartDecl(
-                            name=f"{sub_pool.name}.{name}",
-                            shape=(speculative_num_draft_tokens, *shape),
-                            dtype=dtype,
-                            layer_ids=sub_pool.layer_ids,
-                        )
-                    )
-                )
     return KVStoragePlan(
         page_size=page_size,
         sub_pools=tuple(sub_pools),
         fused_draft=fused_draft,
-        scratch=tuple(scratch),
     )

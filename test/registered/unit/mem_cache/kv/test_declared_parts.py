@@ -846,12 +846,8 @@ class TestDeclaredParts(CustomTestCase):
             conv_dtype=torch.float32,
             temporal_state_shape=(1024, 1024),
             temporal_dtype=torch.float32,
-            scratch_parts=(
-                TensorPartDecl(
-                    name="intermediate", shape=(4 * 1024 * 1024,), dtype=torch.float32
-                ),
-            ),
         )
+        # Four verify steps of a 4 MiB state: 16 MiB of scratch per request.
         plan = plan_kv_storage(
             kv_layer_decls(
                 full_layer_ids=(0,),
@@ -860,6 +856,7 @@ class TestDeclaredParts(CustomTestCase):
                 state_geometry=state,
             ),
             page_size=4,
+            speculative_num_draft_tokens=4,
         )
         inp = KVSizingInputs(
             budget_bytes=512 * 1024 * 1024,
@@ -1038,8 +1035,7 @@ class TestDeclaredParts(CustomTestCase):
         self.assertEqual(sized.fixed[0].bytes, expected_table)
         self.assertEqual(
             sized.units("mamba"),
-            int((sized.total_bytes - plan.sink_bytes()) * 0.2)
-            // plan.sub_pool("mamba").spec.entry_bytes(),
+            int(sized.total_bytes * 0.2) // plan.sub_pool("mamba").spec.entry_bytes(),
         )
         smaller = size_plan(
             plan, msgspec.structs.replace(inp, budget_bytes=700000), frozen=sized
@@ -3331,10 +3327,16 @@ class TestDeclaredParts(CustomTestCase):
         finally:
             allocator.free(ids)
 
+    def test_unified_refuses_side_state_verify_scratch(self):
+        # Per-layer-embedding side states keep their verify scratch per batch
+        # position, which unified memory no longer allocates.
+        with self.assertRaisesRegex(ValueError, "per-layer-embedding"):
+            _build(state=True, ple=True, gamma=3)
+
     def test_frozen_sizing_reduces_auto_state_demand_with_concurrency(self):
-        for gamma in (None, 3):
-            with self.subTest(scratch=gamma):
-                _, plan, _ = _build(state=True, ple=True, gamma=gamma)
+        for ple, gamma in ((True, None), (False, 3)):
+            with self.subTest(ple=ple, scratch=gamma):
+                _, plan, _ = _build(state=True, ple=ple, gamma=gamma)
                 inp = KVSizingInputs(
                     budget_bytes=1 << 20,
                     context_len=16,
@@ -3350,6 +3352,8 @@ class TestDeclaredParts(CustomTestCase):
                     captured.fixed_bytes
                     + plan.sink_bytes()
                     + 5 * state_bytes
+                    # Each running request's verify scratch entry.
+                    + 5 * sum(r.spec.entry_bytes() for r in plan.requests())
                     + 16 * plan.owner().spec.entry_bytes()
                 )
                 smaller = msgspec.structs.replace(inp, budget_bytes=budget)
@@ -3361,7 +3365,6 @@ class TestDeclaredParts(CustomTestCase):
                 )
                 self.assertEqual(sized.fixed, captured.fixed)
                 self.assertEqual(sized.request_rows, captured.request_rows)
-                self.assertEqual(sized.scratch_rows, captured.scratch_rows)
                 self.assertLessEqual(sized.fixed_bytes + sized.total_bytes, budget)
                 # An explicit state capacity remains a constraint, even if fewer
                 # requests would fit after reducing an automatic capacity.

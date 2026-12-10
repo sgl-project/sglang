@@ -211,7 +211,11 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                     self.assertEqual(args[1].tolist(), f.working_physical.tolist())
                     self.assertEqual(args[3].tolist(), f.track_physical.tolist())
                     rows = sc.call_args.kwargs["src_indices_raw"]
-                    if stable_rows:
+                    if f.backend.state_pool.verify_scratch_by_request_unit:
+                        # Unified scratch is read at the forward's request units.
+                        units = f.hybrid.forward_state_slots(2, None).request_units
+                        self.assertEqual(rows.tolist(), units.clamp(min=0).tolist())
+                    elif stable_rows:
                         self.assertEqual(rows.tolist(), f.rows.tolist())
                     else:
                         self.assertIsNone(rows)
