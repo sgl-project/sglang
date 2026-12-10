@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from compressed_tensors.quantization import QuantizationStrategy
 
 from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_group_quant_fp8
 from sglang.srt.layers import deep_gemm_wrapper
@@ -26,6 +27,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=61, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=61, stage="base-b", runner_config="4-gpu-b200")
 
 BLOCK = [128, 128]
 FP8_MAX = 448.0
@@ -34,22 +36,27 @@ SHAPES = [(5, 384, 896), (64, 512, 512), (512, 1024, 1024)]
 
 
 def _layer(linear, n: int, k: int) -> SimpleNamespace:
-    """A block-FP8 layer as the scheme sees it, with ``linear`` as its backend."""
+    """A loaded block-FP8 layer with ``linear`` as its backend."""
     g = torch.Generator(device="cuda").manual_seed(n + k)
     w = torch.randn(n, k, device="cuda", generator=g) * 0.05
     blocks = w.view(n // 128, 128, k // 128, 128)
     scale = blocks.abs().amax(dim=(1, 3)) / FP8_MAX
     weight = (blocks / scale[:, None, :, None]).reshape(n, k).to(torch.float8_e4m3fn)
     scheme = object.__new__(CompressedTensorsW8A8Fp8)
+    scheme.strategy = QuantizationStrategy.BLOCK
+    scheme.is_static_input_scheme = False
     scheme.weight_block_size = BLOCK
     scheme.w8a8_block_fp8_linear = linear
-    return SimpleNamespace(
-        weight=weight,
-        weight_scale=scale.contiguous(),
-        input_scale=None,
+    layer = SimpleNamespace(
+        weight=torch.nn.Parameter(weight, requires_grad=False),
+        weight_scale=torch.nn.Parameter(scale.contiguous(), requires_grad=False),
         scheme=scheme,
         output_size=n,
     )
+    # Blackwell DeepGEMM traps on fp32 weight scales that are not powers of two;
+    # loading requantizes them to UE8M0.
+    scheme.process_weights_after_loading(layer)
+    return layer
 
 
 def _backends():
