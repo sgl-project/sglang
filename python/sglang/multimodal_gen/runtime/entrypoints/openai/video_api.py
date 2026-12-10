@@ -25,6 +25,10 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.runtime.entrypoints.local_media import (
+    admit_media,
+    request_media_scope,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -522,7 +526,8 @@ async def create_video(
             sampling_params_cls=sampling_params_cls,
         )
 
-    async with AsyncExitStack() as resources:
+    async with AsyncExitStack() as resources, AsyncExitStack() as admission:
+        admission.enter_context(request_media_scope(resources))
         uploads_dir = resources.enter_context(
             temp_dir_if_disabled(server_args.input_save_path)
         )
@@ -762,7 +767,11 @@ async def create_video(
                 req.prompt,
                 enabled=req.enhance_prompt,
                 task="video",
-                image_paths=[image_path] if image_path else None,
+                image_paths=(
+                    [admit_media(image_path)]
+                    if req.enhance_prompt and image_path
+                    else None
+                ),
             )
             sampling_params = _build_video_sampling_params(request_id, req)
 

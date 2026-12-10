@@ -29,6 +29,7 @@ from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     pack_msgpack,
     unpack_msgpack,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import request_media_scope
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import temp_dir_if_disabled
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.multimodal.media_budget import check_decoded_bytes
@@ -358,7 +359,8 @@ async def _serve(websocket: WebSocket, *, raw: bool) -> None:
             options = payload if raw else payload["runtime"]
             options.setdefault("output_format", "numpy")
             infer_start = time.monotonic()
-            output = await infer_action(payload, server_args)
+            with request_media_scope():
+                output = await infer_action(payload, server_args)
             client_error = output.get("_motubrain2_client_error")
             if client_error is not None:
                 raise ValueError(client_error)
@@ -379,7 +381,7 @@ async def _serve(websocket: WebSocket, *, raw: bool) -> None:
             prev_total_time = time.monotonic() - start_time
         except WebSocketDisconnect:
             break
-        except ValueError as exc:
+        except (ValueError, HTTPException) as exc:
             try:
                 await websocket.send_bytes(pack_msgpack({"error": str(exc)}))
             except Exception:

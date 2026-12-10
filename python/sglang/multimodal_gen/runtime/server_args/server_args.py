@@ -564,6 +564,8 @@ class ServerArgs(DisaggServerArgsMixin):
 
     # Client-supplied media URL policy, as in the LLM server; the default size
     # limit is larger because requests carry videos.
+    allowed_local_media_paths: list[str] | None = None
+    allow_local_media_files: bool = True
     allowed_media_domains: list[str] = field(default_factory=list)
     allow_private_media_hosts: bool = False
     media_url_max_file_size_mb: int = 512
@@ -3376,6 +3378,17 @@ class ServerArgs(DisaggServerArgsMixin):
             help='Directory path to save uploaded input images/videos. Set to "" to disable persistent saving.',
         )
         parser.add_argument(
+            "--allowed-local-media-paths",
+            nargs="*",
+            help="Allow client media files only under these directories or at these exact paths. An empty list denies all client files.",
+        )
+        parser.add_argument(
+            "--allow-local-media-files",
+            action=argparse.BooleanOptionalAction,
+            default=True,
+            help="Allow local media named by clients, subject to the local path allowlist.",
+        )
+        parser.add_argument(
             "--allowed-media-domains",
             type=str,
             nargs="*",
@@ -4580,10 +4593,19 @@ def set_global_server_args(server_args: ServerArgs):
 
 def configure_media_url_policy(server_args: ServerArgs) -> None:
     """Apply the client media URL policy to this process's media loaders."""
+    if not isinstance(server_args.allow_local_media_files, bool):
+        raise ValueError("allow_local_media_files must be a boolean")
+    paths = server_args.allowed_local_media_paths
+    if paths is not None and (
+        not isinstance(paths, list) or not all(isinstance(path, str) for path in paths)
+    ):
+        raise ValueError("allowed_local_media_paths must be a list of paths")
     configure_media_url_security(
         server_args.allowed_media_domains,
         server_args.media_url_max_file_size_mb,
         server_args.media_url_timeout,
+        allow_local_files=server_args.allow_local_media_files,
+        allowed_local_media_paths=server_args.allowed_local_media_paths,
         allow_private_media_hosts=server_args.allow_private_media_hosts,
     )
 

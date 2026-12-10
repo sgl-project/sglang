@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import time
-import traceback
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import WebSocket, WebSocketDisconnect
+from fastapi import HTTPException, WebSocket, WebSocketDisconnect
 
 from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     action_metadata,
@@ -15,6 +14,7 @@ from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
     pack_msgpack,
     unpack_msgpack,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import request_media_scope
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
 
@@ -35,7 +35,8 @@ async def run_action_msgpack_ws(
             payload = unpack_msgpack(await websocket.receive_bytes())
             prepare_payload(payload)
             infer_start = time.monotonic()
-            output = await infer_action(payload, server_args)
+            with request_media_scope():
+                output = await infer_action(payload, server_args)
             response = build_response(output)
             response.setdefault("server_timing", {})["infer_ms"] = (
                 time.monotonic() - infer_start
@@ -46,10 +47,13 @@ async def run_action_msgpack_ws(
             prev_total_time = time.monotonic() - start_time
         except WebSocketDisconnect:
             break
+        except HTTPException:
+            await websocket.close(code=1008, reason="Invalid action request")
+            return
         except Exception:
             try:
                 await websocket.send_bytes(
-                    pack_msgpack({"error": traceback.format_exc()})
+                    pack_msgpack({"error": "Internal server error"})
                 )
             except Exception:
                 pass

@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
     build_cosmos3_action_sampling_params,
     cosmos3_action_metadata,
 )
+from sglang.multimodal_gen.runtime.entrypoints.local_media import admit_media
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -149,7 +150,11 @@ def _pixel_list_to_array(value: list) -> Any:
 
 
 def _normalize_image_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return admit_media(value)
     if isinstance(value, list):
+        if any(isinstance(item, (str, dict)) for item in value):
+            return [_normalize_image_value(item) for item in value]
         return _pixel_list_to_array(value)
     if not isinstance(value, dict):
         return value
@@ -179,6 +184,9 @@ def _normalize_observation(observation: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(value, (list, tuple))
                 else _normalize_image_value(value)
             )
+    for name in ("video", "video_path"):
+        if name in normalized:
+            normalized[name] = admit_media(normalized[name])
     state = normalized.get("state")
     if isinstance(state, dict):
         normalized["state"] = _decode_tensor_payload(state)

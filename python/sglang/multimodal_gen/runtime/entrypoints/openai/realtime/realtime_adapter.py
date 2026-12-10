@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket
 
+from sglang.multimodal_gen.runtime.entrypoints.local_media import record_server_upload
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     RealtimeEvent,
     RealtimeVideoGenerationsRequest,
@@ -78,7 +79,7 @@ async def save_realtime_first_frame(
         digest = hashlib.sha256(first_frame.encode("utf-8")).hexdigest()[:16]
         target_path = os.path.join(uploads_dir, f"realtime_ref_{digest}{suffix}")
         if os.path.exists(target_path):
-            request.first_frame = target_path
+            request.first_frame = record_server_upload(target_path)
             return
     else:
         target_path = os.path.join(uploads_dir, f"{session.id}_first_frame")
