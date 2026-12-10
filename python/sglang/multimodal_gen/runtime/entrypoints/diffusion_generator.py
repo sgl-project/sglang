@@ -101,10 +101,9 @@ def _replace_sampling_params_for_prompt(
 
 class DiffGenerator:
     """
-    A unified class for generating images/videos using diffusion models.
+    A unified interface for image, video, audio, and action generation.
 
-    This class provides a simple interface for image/video generation with rich
-    customization options, similar to popular frameworks like HF Diffusers.
+    Use generate for media pipelines and generate_action for action policies.
     """
 
     def __init__(
@@ -260,6 +259,12 @@ class DiffGenerator:
         """
         self._raise_if_unavailable()
         # 1. prepare requests
+        prompt = sampling_params_kwargs.get("prompt")
+        if isinstance(prompt, list) and len(prompt) == 1:
+            # `--prompt` parses to a list even for one prompt. Models that
+            # validate the request while adjusting expect the string a served
+            # request carries.
+            sampling_params_kwargs = {**sampling_params_kwargs, "prompt": prompt[0]}
         prompts = self._resolve_prompts(
             sampling_params_kwargs.get("prompt"),
             sampling_params_kwargs.get("prompt_path"),

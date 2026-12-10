@@ -16,7 +16,8 @@ limitations under the License.
 from __future__ import annotations
 
 import abc
-from typing import TYPE_CHECKING, Dict, Mapping, Optional, Tuple
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Tuple
 
 import torch
 
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):
+    # alloc_decode accepts req_to_token_write (one-launch alloc + req_to_token write).
+    supports_fused_decode_write = False
     # Whether every pool takes its rows from one shared memory, so the prefix
     # cache reclaims an allocation's demand as one; else each pool is its own.
     pools_share_memory = False
@@ -44,6 +47,12 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     storage: Optional[KVStorage] = None
     # The steps a lazily compacting unified pool's freed pages wait for.
     forward_steps: Optional[ForwardSteps] = None
+    # The request sub-pools' bands by name; only a unified chain has any.
+    request_allocators: Mapping[str, Any] = MappingProxyType({})
+
+    def request_id_spaces(self) -> Dict[str, IdSpace]:
+        """Each request sub-pool's id space; only a unified chain has any."""
+        return {}
 
     @property
     def state_slots(self):
@@ -52,6 +61,10 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
     # Whether freed pages can wait for in-flight KV writes before PD reuse.
     supports_reuse_guard = False
+    # Whether a freed page's next writer runs behind the forward stream's later work.
+    frees_follow_forward_stream = False
+    # Whether a free changes its pages' state on the freeing stream at once.
+    frees_act_at_once = False
 
     @abc.abstractmethod
     def __init__(
@@ -131,7 +144,9 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         eviction_interval: int,
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
+        reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
+        shares_prefixes: bool = True,
     ) -> int | None:
         """Clip generation to the empty-pool budget; None means prompt cannot fit.
 
@@ -211,14 +226,17 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     ) -> bool:
         """Whether a decode-node preallocation is admitted (``admission``,
         with its decode reservation) and its rows (``take``) can be taken
-        now. Separate buffers hold the room their budgets count, so nothing
-        is reclaimed here: admission is the whole answer."""
-        return self.prealloc_fits(
+        now. The budgets credit what ``evictable`` could free, so the take is
+        reclaimed before admitting; on a shortfall the request takes nothing,
+        though the reclaim may already have evicted some cache."""
+        if not self.prealloc_fits(
             admission,
             evictable=evictable,
             full_budget_tokens=full_budget_tokens,
             window_budget_tokens=window_budget_tokens,
-        )
+        ):
+            return False
+        return self.reclaim_for_prealloc(tree_cache, take) is None
 
     def get_extend_allocation_demand(
         self,
@@ -230,6 +248,29 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     ) -> int:
         """Token demand for eviction before paged extend."""
         return conservative_num_tokens
+
+    def reclaim_for_prealloc(self, tree_cache, demand: KVDemand) -> Optional[str]:
+        """Free room on the full-attention side for a decode-node
+        preallocation; None means it is ready.
+
+        Returns a description of the shortfall when it cannot be met.
+        """
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        full_tokens = demand.checked(self.window_pool_names()).full_tokens
+        available = self.owner_available_size()
+        if (
+            available < full_tokens
+            and tree_cache is not None
+            and tree_cache.supports_prefix_sharing()
+        ):
+            tree_cache.evict_for_alloc(KVDemand(full_tokens=full_tokens))
+            available = self.owner_available_size()
+        if available < full_tokens:
+            return (
+                f"KV eviction insufficient: needed={full_tokens}, available={available}"
+            )
+        return None
 
     def reclaim_for_load_back(self, tree_cache, demand: KVDemand) -> Optional[str]:
         """Make room before a host load takes ``demand``'s rows; None means

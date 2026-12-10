@@ -26,8 +26,12 @@ pub const X_ROUTER_UPSTREAM_STATUS: HeaderName =
 enum ErrorClass {
     /// 400 — request rejected at ingress as malformed / invalid.
     BadRequest,
+    /// 401 — the request lacks a valid credential for a protected route.
+    Unauthorized,
     /// 404 — requested model / resource not found.
     NotFound,
+    /// 409 — request conflicts with current resource state.
+    Conflict,
     /// 502 — a selected worker failed to return a usable response (unreachable,
     /// or started a response then dropped the body).
     Upstream,
@@ -35,6 +39,8 @@ enum ErrorClass {
     NoTarget,
     /// 504 — the router gave up waiting (any timeout / deadline).
     Timeout,
+    /// 501 — the path names a feature this router does not provide yet.
+    NotImplemented,
     /// 500 — internal router fault.
     Internal,
 }
@@ -43,10 +49,13 @@ impl ErrorClass {
     fn status(self) -> StatusCode {
         match self {
             ErrorClass::BadRequest => StatusCode::BAD_REQUEST,
+            ErrorClass::Unauthorized => StatusCode::UNAUTHORIZED,
             ErrorClass::NotFound => StatusCode::NOT_FOUND,
+            ErrorClass::Conflict => StatusCode::CONFLICT,
             ErrorClass::Upstream => StatusCode::BAD_GATEWAY,
             ErrorClass::NoTarget => StatusCode::SERVICE_UNAVAILABLE,
             ErrorClass::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            ErrorClass::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             ErrorClass::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -71,8 +80,14 @@ pub enum ApiError {
     #[error("bad request: {0}")]
     BadRequest(String),
 
+    #[error("cannot lower this request to /generate: {0}")]
+    OpenAiLowering(&'static str),
+
     #[error("model not found: {0}")]
     ModelNotFound(String),
+
+    #[error(transparent)]
+    WorkerControl(#[from] crate::workers::control::WorkerControlError),
 
     /// A request refused by the fleet-wide sampling contract
     /// (`--override-sampling-params` under `--sampling-param-conflict
@@ -103,6 +118,11 @@ pub enum ApiError {
         #[source]
         source: anyhow::Error,
     },
+
+    /// The worker closed the connection before answering a PD leg, which the
+    /// proxy must not send again as is; the dispatcher sends a new pair instead.
+    #[error("upstream closed the connection before answering: worker {worker}")]
+    UpstreamClosed { worker: reqwest::Url },
 
     /// The worker started a response (status + headers received) but failed
     /// to deliver the full body — mid-body socket drop, framing error, etc.
@@ -183,6 +203,11 @@ pub enum ApiError {
         source: anyhow::Error,
     },
 
+    /// An endpoint of a feature this router does not provide yet
+    /// (`/v1/responses/{id}`, `/v1/loads`, ...); `path` is the request path.
+    #[error("{path} is not supported by sgl-router yet")]
+    UnsupportedEndpoint { path: String },
+
     /// A non-OK status from an engine's gRPC server, relayed to a gRPC client unchanged.
     #[error("upstream gRPC status: {0}")]
     UpstreamGrpc(tonic::Status),
@@ -200,9 +225,29 @@ impl ApiError {
     fn class(&self) -> ErrorClass {
         match self {
             ApiError::BadRequest(_) => ErrorClass::BadRequest,
+            ApiError::OpenAiLowering("engine_settings_unknown") => ErrorClass::NoTarget,
+            ApiError::OpenAiLowering("generate_serialization") => ErrorClass::Internal,
+            ApiError::OpenAiLowering(_) => ErrorClass::BadRequest,
             ApiError::SamplingContract { .. } => ErrorClass::BadRequest,
             ApiError::ModelNotFound(_) => ErrorClass::NotFound,
-            ApiError::UpstreamUnreachable { .. } => ErrorClass::Upstream,
+            ApiError::WorkerControl(error) => match error {
+                crate::workers::control::WorkerControlError::Invalid(_)
+                | crate::workers::control::WorkerControlError::MissingRevision
+                | crate::workers::control::WorkerControlError::InvalidRevision => {
+                    ErrorClass::BadRequest
+                }
+                crate::workers::control::WorkerControlError::Unauthorized => {
+                    ErrorClass::Unauthorized
+                }
+                crate::workers::control::WorkerControlError::NotFound(_) => ErrorClass::NotFound,
+                crate::workers::control::WorkerControlError::Conflict { .. } => {
+                    ErrorClass::Conflict
+                }
+                crate::workers::control::WorkerControlError::Unavailable => ErrorClass::NoTarget,
+            },
+            ApiError::UpstreamUnreachable { .. } | ApiError::UpstreamClosed { .. } => {
+                ErrorClass::Upstream
+            }
             ApiError::UpstreamStatus { .. } | ApiError::PrefillFailed { .. } => {
                 ErrorClass::Upstream
             }
@@ -214,6 +259,7 @@ impl ApiError {
             ApiError::PolicySelectionFailed { .. } => ErrorClass::NoTarget,
             ApiError::BreakerOpen { .. } => ErrorClass::NoTarget,
             ApiError::WorkerMisconfigured { .. } => ErrorClass::NoTarget,
+            ApiError::UnsupportedEndpoint { .. } => ErrorClass::NotImplemented,
             ApiError::UpstreamGrpc(status) => grpc_error_class(status.code()),
             ApiError::Internal(_) => ErrorClass::Internal,
         }
@@ -226,13 +272,16 @@ impl ApiError {
     fn error_code(&self) -> &'static str {
         match self {
             ApiError::BadRequest(_) => "bad_request",
+            ApiError::OpenAiLowering(_) => "openai_lowering_failed",
             // Shares `ErrorClass::BadRequest` (and thus the 400) with
             // `BadRequest`, but keeps its own code: an operator rolling a
             // sampling contract across a fleet has to be able to alert on
             // contract rejections separately from malformed client requests.
             ApiError::SamplingContract { .. } => "sampling_contract_violation",
             ApiError::ModelNotFound(_) => "model_not_found",
+            ApiError::WorkerControl(error) => error.code(),
             ApiError::UpstreamUnreachable { .. } => "upstream_unreachable",
+            ApiError::UpstreamClosed { .. } => "upstream_connection_closed",
             // Mid-body drop: headers (incl. a status) arrived, then the body
             // didn't. We surface a 502 but echo the worker's status in
             // `x-router-upstream-status` (see `into_response`).
@@ -246,6 +295,7 @@ impl ApiError {
             ApiError::PolicySelectionFailed { .. } => "policy_selection_failed",
             ApiError::BreakerOpen { .. } => "breaker_open",
             ApiError::WorkerMisconfigured { .. } => "worker_misconfigured",
+            ApiError::UnsupportedEndpoint { .. } => "unsupported_endpoint",
             ApiError::UpstreamGrpc(_) => "upstream_grpc_status",
             ApiError::Internal(_) => "internal_error",
         }
@@ -263,8 +313,10 @@ impl ApiError {
             ApiError::PrefillFailed { status } => *status,
             ApiError::BadRequest(_)
             | ApiError::SamplingContract { .. }
+            | ApiError::OpenAiLowering(_)
             | ApiError::ModelNotFound(_)
             | ApiError::UpstreamUnreachable { .. }
+            | ApiError::UpstreamClosed { .. }
             | ApiError::UpstreamTimeout { .. }
             | ApiError::NoHealthyWorkers { .. }
             | ApiError::NoPrefillWorkersAvailable { .. }
@@ -273,8 +325,10 @@ impl ApiError {
             | ApiError::PolicySelectionFailed { .. }
             | ApiError::BreakerOpen { .. }
             | ApiError::WorkerMisconfigured { .. }
+            | ApiError::UnsupportedEndpoint { .. }
             | ApiError::UpstreamGrpc(_)
             | ApiError::Internal(_) => None,
+            ApiError::WorkerControl(_) => None,
         }
     }
 
@@ -303,10 +357,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.class().status();
         let code = self.error_code();
-        let typ = match status.as_u16() {
-            400..=499 => "invalid_request_error",
-            _ => "server_error",
-        };
+        let typ = crate::protocol::openai_error_type(status.as_u16());
         let message = self.client_message();
         let mut resp = (
             status,
@@ -338,9 +389,12 @@ impl ApiError {
         }
         let code = match self.class() {
             ErrorClass::BadRequest => Code::InvalidArgument,
+            ErrorClass::Unauthorized => Code::Unauthenticated,
             ErrorClass::NotFound => Code::NotFound,
+            ErrorClass::Conflict => Code::FailedPrecondition,
             ErrorClass::Upstream | ErrorClass::NoTarget => Code::Unavailable,
             ErrorClass::Timeout => Code::DeadlineExceeded,
+            ErrorClass::NotImplemented => Code::Unimplemented,
             ErrorClass::Internal => Code::Internal,
         };
         router_grpc_status(code, self.error_code(), self.client_message())
@@ -363,6 +417,10 @@ impl ApiError {
                     "upstream worker unreachable",
                 );
                 "upstream unavailable".to_string()
+            }
+            ApiError::UpstreamClosed { worker } => {
+                tracing::warn!(upstream = %worker, "upstream closed the connection before answering");
+                "upstream closed the connection".to_string()
             }
             ApiError::UpstreamStatus { status } => {
                 // The worker's status is usually 200 here — it answered, then
@@ -422,7 +480,10 @@ impl ApiError {
             }
             ApiError::BadRequest(_)
             | ApiError::ModelNotFound(_)
-            | ApiError::SamplingContract { .. } => self.to_string(),
+            | ApiError::OpenAiLowering(_)
+            | ApiError::SamplingContract { .. }
+            | ApiError::UnsupportedEndpoint { .. }
+            | ApiError::WorkerControl(_) => self.to_string(),
             ApiError::UpstreamGrpc(status) => status.message().to_string(),
         }
     }
@@ -718,6 +779,15 @@ mod tests {
                 None,
             ),
             (
+                "connection closed",
+                ApiError::UpstreamClosed {
+                    worker: worker.clone(),
+                },
+                StatusCode::BAD_GATEWAY,
+                "upstream_connection_closed",
+                None,
+            ),
+            (
                 "request timeout",
                 ApiError::UpstreamTimeout {
                     worker: worker.clone(),
@@ -802,6 +872,15 @@ mod tests {
                 },
                 StatusCode::SERVICE_UNAVAILABLE,
                 "worker_misconfigured",
+                None,
+            ),
+            (
+                "unsupported endpoint",
+                ApiError::UnsupportedEndpoint {
+                    path: "/v1/loads".into(),
+                },
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_endpoint",
                 None,
             ),
             (

@@ -2,6 +2,7 @@
 title: Mistral Large 4
 description: "Deploy Mistral Large 4 with SGLang — the 1T-parameter (52B active) multimodal MoE with DSA sparse attention, served in FP8 on 8× NVIDIA B300 or as NVFP4 on 4× NVIDIA GB300."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

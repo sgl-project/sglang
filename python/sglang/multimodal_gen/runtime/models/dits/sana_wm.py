@@ -306,9 +306,7 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.out_channels = arch.out_channels
         self.num_channels_latents = arch.num_channels_latents
         self.vae_temporal_stride = arch.vae_temporal_stride
-        self.timestep_norm_scale_factor = getattr(
-            arch, "timestep_norm_scale_factor", 1.0
-        )
+        self.timestep_norm_scale_factor = arch.timestep_norm_scale_factor
 
         # --- Embedders ---
         self.x_embedder = PatchEmbedMS3D(
@@ -329,11 +327,11 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             hidden_size=self.inner_dim,
             token_num=arch.model_max_length,
         )
-        self.y_norm = bool(getattr(arch, "y_norm", True))
+        self.y_norm = bool(arch.y_norm)
         self.attention_y_norm = _RMSNorm(
             self.inner_dim,
-            scale_factor=getattr(arch, "y_norm_scale_factor", 1.0),
-            eps=getattr(arch, "y_norm_eps", 1e-5),
+            scale_factor=arch.y_norm_scale_factor,
+            eps=arch.y_norm_eps,
         )
 
         # 3-channel raymap embedder -- kept for state_dict compatibility but
@@ -360,8 +358,8 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             self.plucker_embedder = None
         self.use_chunk_plucker_post_attn = arch.use_chunk_plucker_post_attn
         self.use_chunk_plucker_input = arch.use_chunk_plucker_input
-        self.chunk_size = getattr(arch, "chunk_size", None)
-        self.chunk_split_strategy = getattr(arch, "chunk_split_strategy", "uniform")
+        self.chunk_size = arch.chunk_size
+        self.chunk_split_strategy = arch.chunk_split_strategy
 
         # --- RoPE ---
         self.rope = WanRotaryPosEmbed(
@@ -401,13 +399,11 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     ),
                     chunk_size=self.chunk_size,
                     chunk_split_strategy=self.chunk_split_strategy,
-                    update_rule=getattr(arch, "update_rule", "torch_chunk"),
-                    cam_update_rule=getattr(arch, "cam_update_rule", "torch_chunk"),
-                    chunk_gdn_chunk_size=getattr(arch, "chunk_gdn_chunk_size", 21),
-                    use_chunked_softmax_attention=getattr(
-                        arch, "use_chunked_softmax_attention", False
-                    ),
-                    gdn_backend=getattr(arch, "gdn_backend", "auto"),
+                    update_rule=arch.update_rule,
+                    cam_update_rule=arch.cam_update_rule,
+                    chunk_gdn_chunk_size=arch.chunk_gdn_chunk_size,
+                    use_chunked_softmax_attention=arch.use_chunked_softmax_attention,
+                    gdn_backend=arch.gdn_backend,
                 )
                 for i in range(depth)
             ]
@@ -472,6 +468,14 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             self._freqs_cache[key] = self.rope(((int(start), int(end)), H, W), device)
         return self._freqs_cache[key]
 
+    def _camera_ray_matrices(
+        self, camera_conditions: torch.Tensor, grid: tuple[int, int, int]
+    ) -> torch.Tensor:
+        raymats = process_camera_conditions_ucpe(
+            camera_conditions, HW=grid, patch_size=self.patch_size
+        )
+        return raymats.reshape(camera_conditions.shape[0], -1, 4, 4)
+
     def _get_ucpe_apply_fns(
         self,
         camera_conditions: torch.Tensor,
@@ -479,36 +483,24 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         HW: Tuple[int, int, int],
         freqs: torch.Tensor,
     ) -> Tuple[Callable, Callable, Callable]:
-        head_dim = self.attention_head_dim
-        if torch.is_grad_enabled():
-            raymats = process_camera_conditions_ucpe(
-                camera_conditions,
-                HW=HW,
-                patch_size=self.patch_size,
+        key = None
+        if not torch.is_grad_enabled():
+            key = (
+                "ucpe",
+                HW,
+                self.patch_size,
+                self.attention_head_dim,
+                _tensor_cache_key(camera_conditions),
+                _tensor_cache_key(freqs),
             )
-            raymats_flat = raymats.reshape(camera_conditions.shape[0], -1, 4, 4)
-            return _build_ucpe_apply_fns(head_dim, raymats_flat, freqs)
+            cached = self._ucpe_apply_fns_cache
+            if cached is not None and cached[0] == key:
+                return cached[2]
 
-        key = (
-            "ucpe",
-            HW,
-            self.patch_size,
-            head_dim,
-            _tensor_cache_key(camera_conditions),
-            _tensor_cache_key(freqs),
-        )
-        cached = self._ucpe_apply_fns_cache
-        if cached is not None and cached[0] == key:
-            return cached[2]
-
-        raymats = process_camera_conditions_ucpe(
-            camera_conditions,
-            HW=HW,
-            patch_size=self.patch_size,
-        )
-        raymats_flat = raymats.reshape(camera_conditions.shape[0], -1, 4, 4)
-        prope_fns = _build_ucpe_apply_fns(head_dim, raymats_flat, freqs)
-        self._ucpe_apply_fns_cache = (key, camera_conditions, prope_fns)
+        raymats = self._camera_ray_matrices(camera_conditions, HW)
+        prope_fns = _build_ucpe_apply_fns(self.attention_head_dim, raymats, freqs)
+        if key is not None:
+            self._ucpe_apply_fns_cache = (key, camera_conditions, prope_fns)
         return prope_fns
 
     def _get_plucker_emb(
@@ -547,6 +539,28 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             self._plucker_emb_cache = (key, chunk_plucker, plucker_emb)
         return plucker_emb
 
+    def prepare_graph_camera(
+        self,
+        latent_shape: tuple[int, int, int],
+        camera_conditions: torch.Tensor,
+        chunk_plucker: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Materialize the current request's camera inputs before graph capture/replay."""
+        grid = tuple(
+            size // patch for size, patch in zip(latent_shape, self.patch_size)
+        )
+        if camera_conditions.shape[1] != grid[0]:
+            raise ValueError("Expected one camera condition per latent frame.")
+        raymats = self._camera_ray_matrices(camera_conditions, grid)
+        plucker = None
+        if self.plucker_embedder is not None and (
+            self.use_chunk_plucker_input or self.use_chunk_plucker_post_attn
+        ):
+            plucker = self._get_plucker_emb(
+                chunk_plucker, latent_token_count=raymats.size(1)
+            )
+        return raymats, plucker
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -556,6 +570,7 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         camera_conditions: Optional[torch.Tensor] = None,
         chunk_plucker: Optional[torch.Tensor] = None,
         guidance: Optional[torch.Tensor] = None,  # kept for compat
+        prepared_camera: tuple[torch.Tensor, torch.Tensor | None] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         if encoder_hidden_states is None:
@@ -615,7 +630,11 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         # Camera conditioning: UCPE prope_fns + Plücker
         prope_fns = None
-        if camera_conditions is not None:
+        plucker_emb = None
+        if prepared_camera is not None:
+            raymats, plucker_emb = prepared_camera
+            prope_fns = _build_ucpe_apply_fns(self.attention_head_dim, raymats, freqs)
+        elif camera_conditions is not None:
             if camera_conditions.shape[1] != T:
                 raise ValueError(
                     "SANA-WM camera_conditions must be sampled at latent "
@@ -629,7 +648,6 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
 
         # Plücker post-attn embedding (shared across all blocks)
-        plucker_emb = None
         needs_plucker_emb = (
             chunk_plucker is not None
             and self.plucker_embedder is not None

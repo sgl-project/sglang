@@ -8,7 +8,7 @@ import sglang.srt.models
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=24, suite="base-a-test-cpu")
+register_cpu_ci(est_time=17, suite="base-a-test-cpu")
 
 _PACKAGE = ("sglang", "srt", "models")
 # Calls that build layers inside a stack of their own.
@@ -79,18 +79,23 @@ def _stage_classes(trees, classes):
     """Classes whose construction appends stages: a method reaches
     append_stages, directly or through a module-level helper, or a base class
     does. Derived from the code, so a new model joins without being listed."""
-    helpers, functions = {"append_stages"}, {}
+    helpers, function_calls = {"append_stages"}, {}
     for tree in trees.values():
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and not node.name.startswith("__"):
-                functions.setdefault(node.name, []).append(node)
+                function_calls.setdefault(node.name, []).append(_calls(node))
     changed = True
     while changed:
         changed = False
-        for name, nodes in functions.items():
-            if name not in helpers and any(_calls(fn) & helpers for fn in nodes):
+        for name, calls in function_calls.items():
+            if name not in helpers and any(c & helpers for c in calls):
                 helpers.add(name)
                 changed = True
+    method_calls = {
+        (path, name): [_calls(m) for m in node.body if isinstance(m, ast.FunctionDef)]
+        for name, defs in classes.by_name.items()
+        for path, node in defs.items()
+    }
     stage = set()
     changed = True
     while changed:
@@ -103,8 +108,7 @@ def _stage_classes(trees, classes):
                 for base in node.bases:
                     bases |= classes.resolve(path, ast.unparse(base).split(".")[-1])
                 if bases & stage or any(
-                    isinstance(m, ast.FunctionDef) and _calls(m) & helpers
-                    for m in node.body
+                    c & helpers for c in method_calls[(path, name)]
                 ):
                     stage.add((path, name))
                     changed = True
@@ -122,18 +126,26 @@ class _Holders:
         self.classes, self.stage = classes, stage
         self.names = {path: set() for path in trees}
         self.parameters = set()
+        bindings = {
+            path: [
+                (target, value)
+                for node in ast.walk(tree)
+                for target, value in self._bindings(node)
+                if value is not None
+            ]
+            for path, tree in trees.items()
+        }
         changed = True
         while changed:
             changed = False
-            for path, tree in trees.items():
-                for node in ast.walk(tree):
-                    for target, value in self._bindings(node):
-                        if value is None or not self.holds(path, value):
-                            continue
-                        names = self.parameters if target[0] else self.names[path]
-                        if target[1] not in names:
-                            names.add(target[1])
-                            changed = True
+            for path, tree_bindings in bindings.items():
+                for target, value in tree_bindings:
+                    if not self.holds(path, value):
+                        continue
+                    names = self.parameters if target[0] else self.names[path]
+                    if target[1] not in names:
+                        names.add(target[1])
+                        changed = True
 
     @staticmethod
     def _bindings(node):
@@ -189,13 +201,14 @@ def _unstacked_constructions(trees, root):
     holders = _Holders(trees, classes, stage)
     found = []
     for path, tree in trees.items():
-        parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
-        stacked = [n for n in ast.walk(tree) if _opens_a_stack(n)]
+        nodes = list(ast.walk(tree))
+        parents = {c: n for n in nodes for c in ast.iter_child_nodes(n)}
+        stacked = [n for n in nodes if _opens_a_stack(n)]
         # A named factory used inside a stack (e.g. handed to make_layers).
         factories = {
             x.id for s in stacked for x in ast.walk(s) if isinstance(x, ast.Name)
         }
-        for node in ast.walk(tree):
+        for node in nodes:
             if not (isinstance(node, ast.Call) and holders.holds(path, node.func)):
                 continue
             chain, x = [], node

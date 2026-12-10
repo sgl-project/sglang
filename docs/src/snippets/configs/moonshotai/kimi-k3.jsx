@@ -512,7 +512,7 @@ export const config = {
     numPromptsByConc: { 1: 16, 16: 80, 64: 320, 256: 1280, 1024: 5120 },
   },
 
-  // Recommend the published CUDA 13 image for every NVIDIA recipe. MI35x keeps
+  // Recommend the published CUDA 13 image for every NVIDIA recipe. MI35x uses
   // the ROCm 7.2 image.
   dockerImages: {
     h100:   "lmsysorg/sglang:kimi-k3",
@@ -521,20 +521,18 @@ export const config = {
     gb300:  "lmsysorg/sglang:kimi-k3",
     b200:   "lmsysorg/sglang:kimi-k3",
     gb200:  "lmsysorg/sglang:kimi-k3",
-    // 20260903 or newer: the AITER SiTU A4W4/A8W4 layout fix (sgl-project/sglang#33838,
-    // merged Sep 3) and the fused gfx950 KDA decode boundary (#34198) first ship here.
-    mi350x: "lmsysorg/sglang-rocm:v0.5.19-rocm720-mi35x-20260916",
-    mi355x: "lmsysorg/sglang-rocm:v0.5.19-rocm720-mi35x-20260916",
+    mi350x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
+    mi355x: "lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261113",
     // NVFP4 needs a build with sgl-project/sglang#35077; the purpose-built dev
     // image is cut from that PR's head (CUDA 13).
     "b300|nvfp4":  "lmsysorg/sglang:dev-dev-kimi-k3-nvfp4",
     "gb300|nvfp4": "lmsysorg/sglang:dev-dev-kimi-k3-nvfp4",
     "b200|nvfp4":  "lmsysorg/sglang:dev-dev-kimi-k3-nvfp4",
     "gb200|nvfp4": "lmsysorg/sglang:dev-dev-kimi-k3-nvfp4",
-    a3:     "quay.io/ascend/sglang:main-cann9.1.0-a3",
-    // 950PR/DT Series builds are CANN 9.1.0 and published from the Ascend SWR
-    // registry (the quay.io A2/A3 line carries no 950PR/DT tag).
-    a5:     "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.1.0-950-B070",
+    a3:     "quay.io/ascend/sglang:main-cann9.2.0-a3",
+    // 950PR/DT Series uses the Docker Hub daily build (the quay.io A2/A3 line
+    // carries no 950PR/DT tag).
+    a5:     "lmsysorg/sglang:main-cann9.2.0-950",
   },
   // Pre-selects the issue template's `model` field on "Submit verified cell".
   github: {
@@ -799,18 +797,14 @@ export const config = {
         port: 8000,
         // Ports come from the engine's PD_PORTS, the same source the role
         // commands rewrite `--port` from, so the router always targets the
-        // ports the two roles actually bind. The positional after --prefill is
-        // the bootstrap port; it must match the prefill server's
-        // --disaggregation-bootstrap-port (default 8998) or only the decode
-        // worker registers.
+        // ports the two roles actually bind.
         command:
-`python3 -m sglang_router.launch_router \\
-  --pd-disaggregation \\
-  --prefill http://<prefill-host>:{{PREFILL_PORT}} 8998 \\
-  --decode http://<decode-host>:{{DECODE_PORT}} \\
+`sgl-router \\
+  --model-id {{MODEL_NAME}} \\
+  --no-tokenizer \\
+  --worker-urls http://<prefill-host>:{{PREFILL_PORT}} http://<decode-host>:{{DECODE_PORT}} \\
   --host 0.0.0.0 --port {{ROUTER_PORT}} \\
-  --disable-circuit-breaker \\
-  --health-check-interval-secs 999999`,
+  --disable-circuit-breaker`,
       },
     },
 
@@ -992,10 +986,10 @@ export const config = {
         // dispatch. Env var, not a flag, so it emits via env/stripEnv.
         id: "kdaFusedDecode", title: "Fused KDA Decode (AMD gfx950)",
         showWhen: (b) => ["mi350x", "mi355x"].includes(b.hw),
-        stripEnv: ["SGLANG_ROCM_K3_KDA_FUSED_BACKEND"],
+        stripEnv: ["SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND"],
         options: [
           { id: "off",   label: "Off" },
-          { id: "aiter", label: "On (AITER fused boundary)", env: ["SGLANG_ROCM_K3_KDA_FUSED_BACKEND=aiter"] },
+          { id: "aiter", label: "On (AITER fused boundary)", env: ["SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND=aiter"] },
         ],
       },
       {
@@ -1128,10 +1122,11 @@ export const config = {
     ],
   },
 
-  // Verification marks: every cell carries "Final Verification In Progress" —
-  // the recipe runs, but its serving round on the final weights and current
-  // code is still open. Flip a cell to `verified: true` (and drop its
-  // `verificationStatus`) once that round lands.
+  // Verification marks: the B300 and Ascend NPU cells are verified. Every other
+  // cell carries "Final Verification In Progress" — the recipe runs, but its
+  // serving round on the final weights and current code is still open. Flip a
+  // cell to `verified: true` once that round lands; a cell that already carries
+  // a `verificationStatus` sets it to `"verified"` as well.
   cells: [
     {
       match: { hw: "b300", pdMode: "unified", strategy: "low-latency" },
@@ -2456,8 +2451,8 @@ export const config = {
       // superseded them — are no longer read by the runtime.
       match: { hw: "a3", pdMode: "unified", strategy: "balanced" },
       nnodes: 4,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
@@ -2528,8 +2523,8 @@ export const config = {
       // positional.
       match: { hw: "a3", pdMode: "prefill", strategy: "default" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
@@ -2565,7 +2560,7 @@ export const config = {
         "--enable-dense-mlp-attn-tp",
         "--disable-radix-cache",
         "--disable-custom-all-reduce",
-        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph", "--disable-prefill-cuda-graph",
         "--mem-fraction-static 0.85",
         "--chunked-prefill-size 4096",
         "--max-running-requests 16",
@@ -2595,8 +2590,8 @@ export const config = {
       // router's target) — keep it literal, not {{PORT}}.
       match: { hw: "a3", pdMode: "decode", strategy: "balanced" },
       nnodes: 4,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
@@ -2649,21 +2644,21 @@ export const config = {
     },
     {
       // Ascend 950PR/DT Series: 4 nodes × 8 cards, one rank per card (TP32).
-      // The script ships SGLANG_NPU_USE_FIAS_V2_BSND commented out — a real
-      // behaviour change vs the earlier revision; re-confirm with the recipe
-      // owner. MXFP4 is detected from the checkpoint, so no --quantization
+      // The script ships SGLANG_NPU_USE_FIAS_V2_BSND commented out; this
+      // recipe keeps the current revision's behaviour. MXFP4 is detected from
+      // the checkpoint, so no --quantization
       // flag (a ModelSlim build needs --quantization modelslim). The Ascend
       // path sizes the KDA state pool itself, so no mamba ratio/cache flags.
       // --chunked-prefill-size pins the script's 2048; its later duplicate
       // 8192 is dropped.
-      // TODO: DSPARK verify puts up to 32 x 8 = 256 tokens per rank per
-      // forward vs SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=64 — over
-      // the CUDA sizing rule, though the A3 cells ship the same pattern;
-      // confirm on a steady-state batch-32 run before publication.
+      // DSPARK verify puts up to 32 x 8 = 256 tokens per rank per forward vs
+      // SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=64 — over the CUDA
+      // sizing rule; the A3 cells ship the same pattern, and the verified A5
+      // run keeps it.
       match: { hw: "a5", pdMode: "unified", strategy: "balanced" },
       nnodes: 4,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "GLOO_SOCKET_IFNAME={{NETWORK_IFACE}}",
@@ -2673,7 +2668,6 @@ export const config = {
         "SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1",
         "SGLANG_RAGGED_VERIFY_MODE=static",
         "SGLANG_DSPARK_FOLDED_PROPOSAL=0",
-        "SGLANG_DSPARK_FOLDED_SAMPLING=0",
         "SGLANG_DSPARK_STACKED_CTX_KV=0",
         "SGLANG_DSPARK_EMBED_IN_GRAPH=0",
         "STREAMS_PER_DEVICE=32",
@@ -2695,7 +2689,6 @@ export const config = {
         "--device npu",
         "--dtype bfloat16",
         "--tp-size 32",
-        "--enable-dp-attention",
         "--enable-dp-lm-head",
         "--mem-fraction-static 0.9",
         "--max-total-tokens 200000",

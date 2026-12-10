@@ -63,5 +63,6 @@ register_comfyui_checkpoint(
         build_dit_config=_build_dit_config,
         param_names_mapping=_PARAM_NAMES_MAPPING,
         convert_weights=_convert_weights,
+        gguf_name_pattern=r"\.attention\.qkv\.weight$",
     ),
 )

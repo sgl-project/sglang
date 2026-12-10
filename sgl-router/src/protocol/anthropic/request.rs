@@ -4,6 +4,7 @@
 //! Messages request → chat request.
 
 use serde_json::{json, Map, Value};
+use std::fmt::Display;
 
 #[derive(Debug, Clone)]
 pub struct EchoContext {
@@ -29,7 +30,11 @@ const FORWARDED: &[&str] = &[
 ];
 
 /// `count_only`: `count_tokens` shape, no `max_tokens` required.
-pub fn to_chat(req: Value, count_only: bool) -> Result<Converted, String> {
+/// `inline_system`: the engine's chat template renders a system message after
+/// the first, so a system turn stays in place as a system message. Otherwise
+/// system turns before the first user or assistant turn join the first system
+/// message, and later ones are placed where they are (`attach_inline_system`).
+pub fn to_chat(req: Value, count_only: bool, inline_system: bool) -> Result<Converted, String> {
     let Value::Object(req) = req else {
         return Err("request body must be a JSON object".into());
     };
@@ -52,24 +57,52 @@ pub fn to_chat(req: Value, count_only: bool) -> Result<Converted, String> {
         Some(v) => return Err(format!("max_tokens: must be a positive integer, got {v}")),
     };
 
-    let mut messages = Vec::new();
-    if let Some(s) = system_text(req.get("system"))? {
-        messages.push(json!({"role": "system", "content": s}));
-    }
+    let mut system = system_text(req.get("system"), "system")?;
     let Some(Value::Array(turns)) = req.get("messages") else {
         return Err("messages: field required and must be an array".into());
     };
     if turns.is_empty() {
         return Err("messages: at least one message is required".into());
     }
-    for turn in merge_turns(turns)? {
-        match turn.role {
-            "user" => convert_user(&turn.blocks, turn.at, &mut messages)?,
-            _ => convert_assistant(&turn.blocks, turn.at, &mut messages)?,
+    let (merged, lifted) = merge_turns(turns, inline_system)?;
+    // Lifted text joins the first system message, and later system turns are
+    // placed where they are, as the engine's own Messages adapter
+    // (`AnthropicServing`) places them; keep the two in step.
+    for turn in lifted {
+        if let Some(s) = system_turn_text(turn)? {
+            system = Some(match system {
+                Some(acc) => acc + "\n" + &s,
+                None => s,
+            });
         }
     }
-    // A final assistant turn is a prefill the reply continues.
-    let prefill = messages.last().is_some_and(|m| m["role"] == "assistant");
+    let mut messages = Vec::new();
+    if let Some(s) = system {
+        messages.push(json!({"role": "system", "content": s}));
+    }
+    for turn in merged {
+        match turn.role {
+            "user" => convert_user(&turn.blocks, turn.at, &mut messages)?,
+            "assistant" => convert_assistant(&turn.blocks, turn.at, &mut messages)?,
+            _ => {
+                if let Some(s) = system_turn_text(turn)? {
+                    if inline_system {
+                        messages.push(json!({"role": "system", "content": s}));
+                    } else {
+                        attach_inline_system(s, &mut messages);
+                    }
+                }
+            }
+        }
+    }
+    // A final assistant turn is a prefill the reply continues; a system turn
+    // after it asks for a new reply, even one with no text.
+    let ends_with_system = turns
+        .last()
+        .and_then(|t| t.get("role"))
+        .and_then(Value::as_str)
+        == Some("system");
+    let prefill = !ends_with_system && messages.last().is_some_and(|m| m["role"] == "assistant");
 
     let mut chat = Map::new();
     for (k, v) in &req {
@@ -197,9 +230,7 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
     };
     match thinking.get("type").and_then(Value::as_str) {
         Some("enabled") => match budget.map(Value::as_i64) {
-            None => {
-                Err("thinking.budget_tokens is required when thinking.type is 'enabled'".into())
-            }
+            None => Ok(true),
             Some(Some(n)) if n >= 1024 => Ok(true),
             Some(Some(n)) => Err(format!("thinking.budget_tokens must be >= 1024 (got {n})")),
             Some(None) => Err("thinking.budget_tokens: must be an integer".into()),
@@ -216,7 +247,8 @@ fn thinking_enabled(thinking: &Value) -> Result<bool, String> {
     }
 }
 
-fn system_text(system: Option<&Value>) -> Result<Option<String>, String> {
+/// `field` is where the text sits in the request, for error messages.
+fn system_text(system: Option<&Value>, field: impl Display) -> Result<Option<String>, String> {
     let text = match system {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(s)) => s.clone(),
@@ -233,7 +265,7 @@ fn system_text(system: Option<&Value>) -> Result<Option<String>, String> {
                     }
                     other => {
                         return Err(format!(
-                            "system: block type `{}` is not supported; only text",
+                            "{field}: block type `{}` is not supported; only text",
                             other.unwrap_or("<missing>")
                         ))
                     }
@@ -241,9 +273,21 @@ fn system_text(system: Option<&Value>) -> Result<Option<String>, String> {
             }
             parts.join("\n")
         }
-        Some(_) => return Err("system: must be a string or an array of text blocks".into()),
+        Some(_) => {
+            return Err(format!(
+                "{field}: must be a string or an array of text blocks"
+            ))
+        }
     };
     Ok((!text.trim().is_empty()).then_some(text))
+}
+
+/// A system turn holds text only, as the top-level `system` does.
+fn system_turn_text(turn: Turn) -> Result<Option<String>, String> {
+    system_text(
+        Some(&Value::Array(turn.blocks)),
+        format_args!("messages.{}.content", turn.at),
+    )
 }
 
 /// One turn after consecutive same-role turns are merged, as the Messages
@@ -254,14 +298,23 @@ struct Turn<'a> {
     blocks: Vec<Value>,
 }
 
-fn merge_turns(turns: &[Value]) -> Result<Vec<Turn<'_>>, String> {
+/// Returns (merged turns, lifted system turns). Unless `inline_system`, the
+/// system turns before the first user or assistant turn are lifted out. A
+/// system turn keeps the turns either side of it apart, as the engine's own
+/// Messages adapter does.
+fn merge_turns(
+    turns: &[Value],
+    inline_system: bool,
+) -> Result<(Vec<Turn<'_>>, Vec<Turn<'_>>), String> {
     let mut out: Vec<Turn> = Vec::new();
+    let mut lifted = Vec::new();
+    let mut prev_role = None;
     for (i, turn) in turns.iter().enumerate() {
         let role = match turn.get("role").and_then(Value::as_str) {
-            Some(r @ ("user" | "assistant")) => r,
+            Some(r @ ("user" | "assistant" | "system")) => r,
             Some(other) => {
                 return Err(format!(
-                    "messages.{i}.role: expected user or assistant, got `{other}`"
+                    "messages.{i}.role: expected user, assistant or system, got `{other}`"
                 ))
             }
             None => return Err(format!("messages.{i}.role: field required")),
@@ -281,16 +334,50 @@ fn merge_turns(turns: &[Value]) -> Result<Vec<Turn<'_>>, String> {
                 ))
             }
         };
+        let merge = prev_role == Some(role) && role != "system";
+        prev_role = Some(role);
+        let turn = Turn {
+            role,
+            at: i,
+            blocks,
+        };
+        if role == "system" && !inline_system && out.is_empty() {
+            lifted.push(turn);
+            continue;
+        }
         match out.last_mut() {
-            Some(last) if last.role == role => last.blocks.extend(blocks),
-            _ => out.push(Turn {
-                role,
-                at: i,
-                blocks,
-            }),
+            Some(last) if merge => last.blocks.extend(turn.blocks),
+            _ => out.push(turn),
         }
     }
-    Ok(out)
+    Ok((out, lifted))
+}
+
+/// Keeps a later system turn's text at its position, not in the first system
+/// message, so earlier turns render the same and the prefix cache matches them.
+fn attach_inline_system(text: String, messages: &mut Vec<Value>) {
+    let note = format!("<system>{text}</system>");
+    if let Some(prev) = messages.last_mut() {
+        if matches!(prev["role"].as_str(), Some("user" | "tool")) {
+            match prev.get_mut("content") {
+                Some(Value::String(content)) if content.is_empty() => {
+                    *content = note;
+                    return;
+                }
+                Some(Value::String(content)) => {
+                    content.push_str("\n\n");
+                    content.push_str(&note);
+                    return;
+                }
+                Some(Value::Array(parts)) => {
+                    parts.push(json!({"type": "text", "text": note}));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    messages.push(json!({"role": "user", "content": note}));
 }
 
 fn convert_user(blocks: &[Value], i: usize, messages: &mut Vec<Value>) -> Result<(), String> {
@@ -639,7 +726,7 @@ mod tests {
     use super::*;
 
     fn chat(req: Value) -> Value {
-        to_chat(req, false).expect("converts").chat
+        to_chat(req, false, false).expect("converts").chat
     }
 
     #[test]
@@ -831,12 +918,13 @@ mod tests {
                 "video",
             ),
         ] {
-            let err = to_chat(req.clone(), false).expect_err(&req.to_string());
+            let err = to_chat(req.clone(), false, false).expect_err(&req.to_string());
             assert!(err.contains(needle), "{req}: {err}");
         }
         assert!(to_chat(
             json!({"model": "m", "messages": [{"role": "user", "content": "x"}]}),
-            true
+            true,
+            false
         )
         .is_ok());
     }
@@ -880,6 +968,139 @@ mod tests {
             req(json!([{"role": "user", "content": "q"}, {"role": "assistant", "content": "p"}]));
         r["continue_final_message"] = json!(false);
         assert_eq!(chat(r)["continue_final_message"], false);
+    }
+
+    /// System turns between the others, as Claude Code sends them.
+    fn inline_system_req() -> Value {
+        json!({"model": "m", "max_tokens": 8, "system": "be brief", "messages": [
+            {"role": "user", "content": "fix the test"},
+            {"role": "system", "content": "<env>"},
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "done"},
+            {"role": "system", "content": [{"type": "text", "text": "<todo>"}]},
+            {"role": "system", "content": "<tip>"},
+        ]})
+    }
+
+    #[test]
+    fn inline_system_turns_stay_in_place_when_the_template_renders_them() {
+        let c = to_chat(inline_system_req(), false, true).unwrap().chat;
+        assert_eq!(
+            c["messages"],
+            json!([
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "fix the test"},
+                {"role": "system", "content": "<env>"},
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "done"},
+                {"role": "system", "content": "<todo>"},
+                {"role": "system", "content": "<tip>"},
+            ])
+        );
+        assert!(c.get("continue_final_message").is_none());
+    }
+
+    #[test]
+    fn inline_system_turns_are_placed_where_they_are_otherwise() {
+        let c = to_chat(inline_system_req(), false, false).unwrap().chat;
+        // No system message after the first: a system turn's text goes at the
+        // end of the user turn before it, or in a user turn of its own after an
+        // assistant turn, and the final assistant turn is not a prefill.
+        assert_eq!(
+            c["messages"],
+            json!([
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "fix the test\n\n<system><env></system>"},
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "<system><todo></system>\n\n<system><tip></system>"},
+            ])
+        );
+        assert!(c.get("continue_final_message").is_none());
+    }
+
+    #[test]
+    fn inline_system_turns_before_the_first_turn_join_the_first_otherwise() {
+        let c = chat(req(json!([
+            {"role": "system", "content": "<base>"},
+            {"role": "system", "content": "<more>"},
+            {"role": "user", "content": "run"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t", "name": "f", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": "ok"}]},
+            {"role": "system", "content": "<one>"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "u", "name": "f", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "u", "content": [
+                {"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]},
+            {"role": "system", "content": "<two>"},
+        ])));
+        let messages = c["messages"].as_array().unwrap();
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            ["system", "user", "assistant", "tool", "assistant", "tool"]
+        );
+        assert_eq!(messages[0]["content"], "<base>\n<more>");
+        assert_eq!(messages[3]["content"], "ok\n\n<system><one></system>");
+        assert_eq!(
+            messages[5]["content"],
+            json!([
+                {"type": "text", "text": "a"},
+                {"type": "text", "text": "b"},
+                {"type": "text", "text": "<system><two></system>"},
+            ])
+        );
+    }
+
+    /// Each request of an agent session, cut where the model replies, converts
+    /// to the previous request's messages followed by new ones, so the prefix
+    /// cache matches every earlier turn.
+    #[test]
+    fn each_request_of_a_session_extends_the_previous_ones_messages() {
+        let steps = [
+            json!([
+                {"role": "user", "content": "fix the test"},
+                {"role": "system", "content": "<env>"},
+            ]),
+            json!([
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t", "name": "run", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t", "content": "1 failed"}]},
+                {"role": "system", "content": "<budget 1>"},
+            ]),
+            json!([
+                {"role": "assistant", "content": "fixed"},
+                {"role": "system", "content": "<budget 2>"},
+            ]),
+            json!([
+                {"role": "assistant", "content": "anything else?"},
+                {"role": "user", "content": "no"},
+            ]),
+        ];
+        for inline_system in [false, true] {
+            let mut turns = Vec::new();
+            let mut prev: Vec<Value> = Vec::new();
+            for step in &steps {
+                turns.extend(step.as_array().unwrap().iter().cloned());
+                let mut r = req(Value::Array(turns.clone()));
+                r["system"] = json!("be brief");
+                let c = to_chat(r, false, inline_system).unwrap().chat;
+                let messages = c["messages"].as_array().unwrap().clone();
+                assert_eq!(
+                    messages[..prev.len()],
+                    prev[..],
+                    "inline_system={inline_system}, {} turns",
+                    turns.len()
+                );
+                prev = messages;
+            }
+        }
     }
 
     #[test]
@@ -938,15 +1159,16 @@ mod tests {
         let with = |thinking: Value| {
             let mut r = req(json!([{"role": "user", "content": "q"}]));
             r["thinking"] = thinking;
-            to_chat(r, false).map(|c| c.chat["chat_template_kwargs"]["enable_thinking"].clone())
+            to_chat(r, false, false)
+                .map(|c| c.chat["chat_template_kwargs"]["enable_thinking"].clone())
         };
         assert_eq!(
             with(json!({"type": "adaptive", "display": "omitted"})),
             Ok(json!(true))
         );
+        assert_eq!(with(json!({"type": "enabled"})), Ok(json!(true)));
         assert_eq!(with(json!({"type": "disabled"})), Ok(json!(false)));
         for (thinking, needle) in [
-            (json!({"type": "enabled"}), "required"),
             (json!({"type": "enabled", "budget_tokens": 1023}), ">= 1024"),
             (
                 json!({"type": "disabled", "budget_tokens": 2048}),
@@ -971,8 +1193,13 @@ mod tests {
     fn rejects_inputs_outside_the_spec() {
         for (messages, needle) in [
             (
-                json!([{"role": "system", "content": "s"}]),
-                "expected user or assistant",
+                json!([{"role": "tool", "content": "t"}]),
+                "expected user, assistant or system",
+            ),
+            (
+                json!([{"role": "user", "content": "q"}, {"role": "system", "content": [
+                    {"type": "image", "source": {"type": "url", "url": "u"}}]}]),
+                "messages.1.content: block type `image`",
             ),
             (
                 json!([{"role": "user", "content": []}]),
@@ -993,7 +1220,7 @@ mod tests {
                 "redacted_thinking",
             ),
         ] {
-            let err = to_chat(req(messages.clone()), false).unwrap_err();
+            let err = to_chat(req(messages.clone()), false, false).unwrap_err();
             assert!(err.contains(needle), "{messages}: {err}");
         }
         // Clients also send `stop_sequences` as a bare string.
