@@ -25,15 +25,20 @@ By default the language worker chooses the encoder. An external router, such as
 Dynamo, can choose it instead when the language worker runs the Rust server.
 Start the encoder as usual. Start the language worker with
 `SGLANG_RUST_SERVER=1`, `SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1`,
-`--language-only` and `--encoder-transfer-backend zmq_to_scheduler`. It needs
-PP=1 and one DP rank.
+`--language-only` and `--encoder-transfer-backend` set to `zmq_to_scheduler`,
+`mooncake` or `nixl`, the same backend as the encoder. It needs PP=1 and one DP
+rank.
 
 For each request with media, the router does two things:
 
 1. It sends the encoder its native `/encode` request, one per modality, with
    `req_id` set to `{rid}_local_part_{index}` and `num_parts` set to the number
-   of modalities. `/encode` returns after the embedding has been delivered, so
-   the router keeps the call open.
+   of modalities. With `zmq_to_scheduler`, `/encode` returns after the
+   embedding has been delivered, so the router keeps the call open. With
+   `mooncake` or `nixl`, `/encode` returns once the embedding is encoded, and
+   the encoder holds it until every TP rank of the language worker has fetched
+   it, or for about `SGLANG_ENCODER_SEND_TIMEOUT` seconds (default 180) if none
+   does.
 2. It sends the language worker a tokenized `/generate` request that carries
    the same `rid`, one placeholder token per media item, no raw media, and an
    `encoder_handoff` field naming the encoder:
@@ -46,8 +51,8 @@ For each request with media, the router does two things:
 ```
 
 `parts` lists the modalities in the order of their part indices. The language
-worker registers its receive address with that encoder and receives the
-embeddings over the existing ZMQ path. The router must use a unique `rid` per
+worker receives the embeddings from that encoder over the transfer backend, as
+it does for an encoder it chose itself. The router must use a unique `rid` per
 request, because the encoder keys its work by it.
 
 If `--encoder-urls` is set on the language worker, `encoder_handoff` may only
