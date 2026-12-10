@@ -607,6 +607,7 @@ POSITIONAL_FIELD_ORDER = (
     "checkpoint_prepare_on_startup",
     "lm_head_vp_size",
     "enable_flashindexer",
+    "training_free_loop",
     "enable_mla_hicache_host_dedup",
 )
 # fmt: on

@@ -207,7 +207,8 @@ jobs:
       pre_suite_commands: |
         # quant-videogen pins an incompatible torch, so install it without deps
         # plus the import-time deps of the diffusion-qvg extra.
-        uv pip install --no-deps quant-videogen==0.1.0 "loguru>=0.7" "termcolor>=2.3"
+        python3 scripts/install_quant_videogen.py
+        uv pip install --no-deps "loguru>=0.7" "termcolor>=2.3"
         uv pip install --no-deps comfy-kitchen==0.2.36
     secrets: inherit
 
