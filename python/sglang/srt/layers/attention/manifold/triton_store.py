@@ -309,10 +309,10 @@ if HAVE_TRITON:
 
         # --- Keys ---
         kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
-        x0 = tl.load(kb + offs_p * 4 + 0)
-        x1 = tl.load(kb + offs_p * 4 + 1)
-        x2 = tl.load(kb + offs_p * 4 + 2)
-        x3 = tl.load(kb + offs_p * 4 + 3)
+        x0 = tl.load(kb + offs_p * 4 + 0).to(tl.float32)
+        x1 = tl.load(kb + offs_p * 4 + 1).to(tl.float32)
+        x2 = tl.load(kb + offs_p * 4 + 2).to(tl.float32)
+        x3 = tl.load(kb + offs_p * 4 + 3).to(tl.float32)
         x_sq = tl.sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, axis=0)
         inv_rms = 1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12)
         z0 = x0 * inv_rms
@@ -360,10 +360,10 @@ if HAVE_TRITON:
 
         # --- Values ---
         vb = v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh
-        y0 = tl.load(vb + offs_p * 4 + 0)
-        y1 = tl.load(vb + offs_p * 4 + 1)
-        y2 = tl.load(vb + offs_p * 4 + 2)
-        y3 = tl.load(vb + offs_p * 4 + 3)
+        y0 = tl.load(vb + offs_p * 4 + 0).to(tl.float32)
+        y1 = tl.load(vb + offs_p * 4 + 1).to(tl.float32)
+        y2 = tl.load(vb + offs_p * 4 + 2).to(tl.float32)
+        y3 = tl.load(vb + offs_p * 4 + 3).to(tl.float32)
         y_sq = tl.sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3, axis=0)
         inv_vrms = 1.0 / tl.sqrt(y_sq / HEAD_DIM + 1e-12)
         vz0 = y0 * inv_vrms
@@ -473,8 +473,8 @@ if HAVE_TRITON:
         )
 
         kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
-        x0 = tl.load(kb + offs_p * 2 + 0)
-        x1 = tl.load(kb + offs_p * 2 + 1)
+        x0 = tl.load(kb + offs_p * 2 + 0).to(tl.float32)
+        x1 = tl.load(kb + offs_p * 2 + 1).to(tl.float32)
         x_sq = tl.sum(x0 * x0 + x1 * x1, axis=0)
         inv_rms = 1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12)
         q0 = _bsearch_4b(x0 * inv_rms, thr_ptr)
@@ -496,8 +496,8 @@ if HAVE_TRITON:
         )
 
         vb = v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh
-        y0 = tl.load(vb + offs_p * 2 + 0)
-        y1 = tl.load(vb + offs_p * 2 + 1)
+        y0 = tl.load(vb + offs_p * 2 + 0).to(tl.float32)
+        y1 = tl.load(vb + offs_p * 2 + 1).to(tl.float32)
         y_sq = tl.sum(y0 * y0 + y1 * y1, axis=0)
         inv_vrms = 1.0 / tl.sqrt(y_sq / HEAD_DIM + 1e-12)
         vq0 = _bsearch_4b(y0 * inv_vrms, thr_ptr)
@@ -584,14 +584,14 @@ if HAVE_TRITON:
         )
 
         kb = k_rot_ptr + pid_n * stride_kn + pid_h * stride_kh
-        x0 = tl.load(kb + g * 8 + 0)
-        x1 = tl.load(kb + g * 8 + 1)
-        x2 = tl.load(kb + g * 8 + 2)
-        x3 = tl.load(kb + g * 8 + 3)
-        x4 = tl.load(kb + g * 8 + 4)
-        x5 = tl.load(kb + g * 8 + 5)
-        x6 = tl.load(kb + g * 8 + 6)
-        x7 = tl.load(kb + g * 8 + 7)
+        x0 = tl.load(kb + g * 8 + 0).to(tl.float32)
+        x1 = tl.load(kb + g * 8 + 1).to(tl.float32)
+        x2 = tl.load(kb + g * 8 + 2).to(tl.float32)
+        x3 = tl.load(kb + g * 8 + 3).to(tl.float32)
+        x4 = tl.load(kb + g * 8 + 4).to(tl.float32)
+        x5 = tl.load(kb + g * 8 + 5).to(tl.float32)
+        x6 = tl.load(kb + g * 8 + 6).to(tl.float32)
+        x7 = tl.load(kb + g * 8 + 7).to(tl.float32)
         x_sq = tl.sum(
             x0 * x0
             + x1 * x1
@@ -679,14 +679,14 @@ if HAVE_TRITON:
         )
 
         vb = v_rot_ptr + pid_n * stride_vn + pid_h * stride_vh
-        y0 = tl.load(vb + g * 8 + 0)
-        y1 = tl.load(vb + g * 8 + 1)
-        y2 = tl.load(vb + g * 8 + 2)
-        y3 = tl.load(vb + g * 8 + 3)
-        y4 = tl.load(vb + g * 8 + 4)
-        y5 = tl.load(vb + g * 8 + 5)
-        y6 = tl.load(vb + g * 8 + 6)
-        y7 = tl.load(vb + g * 8 + 7)
+        y0 = tl.load(vb + g * 8 + 0).to(tl.float32)
+        y1 = tl.load(vb + g * 8 + 1).to(tl.float32)
+        y2 = tl.load(vb + g * 8 + 2).to(tl.float32)
+        y3 = tl.load(vb + g * 8 + 3).to(tl.float32)
+        y4 = tl.load(vb + g * 8 + 4).to(tl.float32)
+        y5 = tl.load(vb + g * 8 + 5).to(tl.float32)
+        y6 = tl.load(vb + g * 8 + 6).to(tl.float32)
+        y7 = tl.load(vb + g * 8 + 7).to(tl.float32)
         y_sq = tl.sum(
             y0 * y0
             + y1 * y1
@@ -771,6 +771,781 @@ if HAVE_TRITON:
         tl.store(
             (sub_base + VSC_OFF + off_t * 2).to(tl.pointer_type(tl.int16)),
             _pack_sc_gate_i16(v_sc, gv),
+        )
+
+    @triton.jit
+    def _manifold_dc_store_2b_planar_kernel(
+        k_rot_ptr,  # (N, Hk, D) bf16/fp16/fp32 (read-only)
+        v_rot_ptr,  # (N, Hk, D) bf16/fp16/fp32 (read-only)
+        kv_sub_ptr,  # (num_blocks, n_sub, Hk, sub_bytes) uint8
+        sub_ids_ptr,  # (M,) int64/int32
+        sink_mask_ptr,  # (N,) uint8 (unused if not HAS_SINK_MASK)
+        cb_ptr,  # (4,) fp32
+        thr_ptr,  # (3,) fp32
+        stride_kn,
+        stride_kh,
+        stride_vn,
+        stride_vh,
+        stride_cb,
+        stride_cs,
+        stride_ch,
+        K_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
+        N_SUB: tl.constexpr,
+        SUB_BLK: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        USE_PROJ_EXACT: tl.constexpr,
+        V_USE_PROJ_EXACT: tl.constexpr,
+        INV_ONE_MINUS_DELTA_K: tl.constexpr,
+        INV_ONE_MINUS_DELTA_V: tl.constexpr,
+        HAS_SINK_MASK: tl.constexpr,
+    ):
+        """Single-pass fused sub-block DC mean + sign-bit gate + 2-bit planar store."""
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_t = tl.arange(0, SUB_BLK)
+        tok_idx = (pid_m * SUB_BLK + offs_t).to(tl.int64)
+
+        sub_id = tl.load(sub_ids_ptr + pid_m).to(tl.int64)
+        blk = sub_id // N_SUB
+        sib = sub_id - blk * N_SUB
+        sub_base = kv_sub_ptr + blk * stride_cb + sib * stride_cs + pid_h * stride_ch
+
+        PACK_D: tl.constexpr = HEAD_DIM // 4
+        offs_p = tl.arange(0, PACK_D)
+
+        c0 = tl.load(cb_ptr + 0)
+        c1 = tl.load(cb_ptr + 1)
+        c2 = tl.load(cb_ptr + 2)
+        c3 = tl.load(cb_ptr + 3)
+        t0 = tl.load(thr_ptr + 0)
+        t1 = tl.load(thr_ptr + 1)
+        t2 = tl.load(thr_ptr + 2)
+
+        # --- Keys ---
+        kb = k_rot_ptr + tok_idx[:, None] * stride_kn + pid_h * stride_kh
+        x0 = tl.load(kb + offs_p[None, :] * 4 + 0).to(tl.float32)
+        x1 = tl.load(kb + offs_p[None, :] * 4 + 1).to(tl.float32)
+        x2 = tl.load(kb + offs_p[None, :] * 4 + 2).to(tl.float32)
+        x3 = tl.load(kb + offs_p[None, :] * 4 + 3).to(tl.float32)
+        k_e = tl.sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3, axis=1)
+
+        if HAS_SINK_MASK:
+            w = tl.where(tl.load(sink_mask_ptr + tok_idx) != 0, 0.0, 1.0)
+        else:
+            k_norm = tl.sqrt(tl.maximum(k_e, 1e-12))
+            m0 = tl.sum(k_norm, axis=0) / SUB_BLK
+            w0 = tl.where(k_norm <= 2.0 * tl.maximum(m0, 1e-6), 1.0, 0.0)
+            c0w = tl.maximum(tl.sum(w0, axis=0), 1.0)
+            m1 = tl.sum(k_norm * w0, axis=0) / c0w
+            w = tl.where(k_norm <= 3.0 * tl.maximum(m1, 1e-6), 1.0, 0.0)
+        cnt = tl.maximum(tl.sum(w, axis=0), 1.0)
+        w2 = w[:, None]
+        km0 = tl.maximum(
+            tl.minimum(tl.sum(x0 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km1 = tl.maximum(
+            tl.minimum(tl.sum(x1 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km2 = tl.maximum(
+            tl.minimum(tl.sum(x2 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km3 = tl.maximum(
+            tl.minimum(tl.sum(x3 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
+        tl.store(kmu_p + offs_p * 4 + 0, km0)
+        tl.store(kmu_p + offs_p * 4 + 1, km1)
+        tl.store(kmu_p + offs_p * 4 + 2, km2)
+        tl.store(kmu_p + offs_p * 4 + 3, km3)
+
+        d0 = x0 - km0.to(tl.float32)[None, :]
+        d1 = x1 - km1.to(tl.float32)[None, :]
+        d2 = x2 - km2.to(tl.float32)[None, :]
+        d3 = x3 - km3.to(tl.float32)[None, :]
+        kd_e = tl.sum(d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3, axis=1)
+        gk = kd_e < k_e
+        x0 = tl.where(gk[:, None], d0, x0)
+        x1 = tl.where(gk[:, None], d1, x1)
+        x2 = tl.where(gk[:, None], d2, x2)
+        x3 = tl.where(gk[:, None], d3, x3)
+        x_sq = tl.where(gk, kd_e, k_e)
+
+        inv_rms = 1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12)
+        ir2 = inv_rms[:, None]
+        z0 = x0 * ir2
+        z1 = x1 * ir2
+        z2 = x2 * ir2
+        z3 = x3 * ir2
+        q0 = (
+            (z0 >= t0).to(tl.uint32)
+            + (z0 >= t1).to(tl.uint32)
+            + (z0 >= t2).to(tl.uint32)
+        )
+        q1 = (
+            (z1 >= t0).to(tl.uint32)
+            + (z1 >= t1).to(tl.uint32)
+            + (z1 >= t2).to(tl.uint32)
+        )
+        q2 = (
+            (z2 >= t0).to(tl.uint32)
+            + (z2 >= t1).to(tl.uint32)
+            + (z2 >= t2).to(tl.uint32)
+        )
+        q3 = (
+            (z3 >= t0).to(tl.uint32)
+            + (z3 >= t1).to(tl.uint32)
+            + (z3 >= t2).to(tl.uint32)
+        )
+        qv0 = tl.where(q0 == 0, c0, tl.where(q0 == 1, c1, tl.where(q0 == 2, c2, c3)))
+        qv1 = tl.where(q1 == 0, c0, tl.where(q1 == 1, c1, tl.where(q1 == 2, c2, c3)))
+        qv2 = tl.where(q2 == 0, c0, tl.where(q2 == 1, c1, tl.where(q2 == 2, c2, c3)))
+        qv3 = tl.where(q3 == 0, c0, tl.where(q3 == 1, c1, tl.where(q3 == 2, c2, c3)))
+        k_num = tl.sum(x0 * qv0 + x1 * qv1 + x2 * qv2 + x3 * qv3, axis=1)
+        if USE_PROJ_EXACT:
+            k_sc = tl.where(k_num > 1e-12, x_sq / (k_num + 1e-12), 0.0)
+        else:
+            k_den = (
+                tl.sum(qv0 * qv0 + qv1 * qv1 + qv2 * qv2 + qv3 * qv3, axis=1) + 1e-12
+            )
+            k_sc = (k_num / k_den) * INV_ONE_MINUS_DELTA_K
+        packed_k = (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)).to(tl.uint8)
+        tl.store(
+            sub_base + K_OFF + offs_t[:, None] * PACK_D + offs_p[None, :], packed_k
+        )
+        tl.store(
+            (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+            _pack_sc_gate_i16(k_sc, gk.to(tl.uint8)),
+        )
+
+        # --- Values ---
+        vb = v_rot_ptr + tok_idx[:, None] * stride_vn + pid_h * stride_vh
+        y0 = tl.load(vb + offs_p[None, :] * 4 + 0).to(tl.float32)
+        y1 = tl.load(vb + offs_p[None, :] * 4 + 1).to(tl.float32)
+        y2 = tl.load(vb + offs_p[None, :] * 4 + 2).to(tl.float32)
+        y3 = tl.load(vb + offs_p[None, :] * 4 + 3).to(tl.float32)
+        v_e = tl.sum(y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3, axis=1)
+        vm0 = tl.maximum(
+            tl.minimum(tl.sum(y0 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm1 = tl.maximum(
+            tl.minimum(tl.sum(y1 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm2 = tl.maximum(
+            tl.minimum(tl.sum(y2 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm3 = tl.maximum(
+            tl.minimum(tl.sum(y3 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
+        tl.store(vmu_p + offs_p * 4 + 0, vm0)
+        tl.store(vmu_p + offs_p * 4 + 1, vm1)
+        tl.store(vmu_p + offs_p * 4 + 2, vm2)
+        tl.store(vmu_p + offs_p * 4 + 3, vm3)
+
+        vd0 = y0 - vm0.to(tl.float32)[None, :]
+        vd1 = y1 - vm1.to(tl.float32)[None, :]
+        vd2 = y2 - vm2.to(tl.float32)[None, :]
+        vd3 = y3 - vm3.to(tl.float32)[None, :]
+        vd_e = tl.sum(vd0 * vd0 + vd1 * vd1 + vd2 * vd2 + vd3 * vd3, axis=1)
+        gv = vd_e < v_e
+        y0 = tl.where(gv[:, None], vd0, y0)
+        y1 = tl.where(gv[:, None], vd1, y1)
+        y2 = tl.where(gv[:, None], vd2, y2)
+        y3 = tl.where(gv[:, None], vd3, y3)
+        y_sq = tl.where(gv, vd_e, v_e)
+
+        inv_vrms = 1.0 / tl.sqrt(y_sq / HEAD_DIM + 1e-12)
+        ivr2 = inv_vrms[:, None]
+        vz0 = y0 * ivr2
+        vz1 = y1 * ivr2
+        vz2 = y2 * ivr2
+        vz3 = y3 * ivr2
+        vq0 = (
+            (vz0 >= t0).to(tl.uint32)
+            + (vz0 >= t1).to(tl.uint32)
+            + (vz0 >= t2).to(tl.uint32)
+        )
+        vq1 = (
+            (vz1 >= t0).to(tl.uint32)
+            + (vz1 >= t1).to(tl.uint32)
+            + (vz1 >= t2).to(tl.uint32)
+        )
+        vq2 = (
+            (vz2 >= t0).to(tl.uint32)
+            + (vz2 >= t1).to(tl.uint32)
+            + (vz2 >= t2).to(tl.uint32)
+        )
+        vq3 = (
+            (vz3 >= t0).to(tl.uint32)
+            + (vz3 >= t1).to(tl.uint32)
+            + (vz3 >= t2).to(tl.uint32)
+        )
+        vv0 = tl.where(vq0 == 0, c0, tl.where(vq0 == 1, c1, tl.where(vq0 == 2, c2, c3)))
+        vv1 = tl.where(vq1 == 0, c0, tl.where(vq1 == 1, c1, tl.where(vq1 == 2, c2, c3)))
+        vv2 = tl.where(vq2 == 0, c0, tl.where(vq2 == 1, c1, tl.where(vq2 == 2, c2, c3)))
+        vv3 = tl.where(vq3 == 0, c0, tl.where(vq3 == 1, c1, tl.where(vq3 == 2, c2, c3)))
+        v_num = tl.sum(y0 * vv0 + y1 * vv1 + y2 * vv2 + y3 * vv3, axis=1)
+        if V_USE_PROJ_EXACT:
+            v_sc = tl.where(v_num > 1e-12, y_sq / (v_num + 1e-12), 0.0)
+        else:
+            v_den = (
+                tl.sum(vv0 * vv0 + vv1 * vv1 + vv2 * vv2 + vv3 * vv3, axis=1) + 1e-12
+            )
+            v_sc = (v_num / v_den) * INV_ONE_MINUS_DELTA_V
+        packed_v = (vq0 | (vq1 << 2) | (vq2 << 4) | (vq3 << 6)).to(tl.uint8)
+        tl.store(
+            sub_base + V_OFF + offs_t[:, None] * PACK_D + offs_p[None, :], packed_v
+        )
+        tl.store(
+            (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+            _pack_sc_gate_i16(v_sc, gv.to(tl.uint8)),
+        )
+
+    @triton.jit
+    def _manifold_dc_store_4b_planar_kernel(
+        k_rot_ptr,  # (N, Hk, D) bf16/fp16/fp32 (read-only)
+        v_rot_ptr,  # (N, Hk, D) bf16/fp16/fp32 (read-only)
+        kv_sub_ptr,  # (num_blocks, n_sub, Hk, sub_bytes) uint8
+        sub_ids_ptr,  # (M,) int64/int32
+        sink_mask_ptr,  # (N,) uint8 (unused if not HAS_SINK_MASK)
+        cb_ptr,  # (16,) fp32
+        thr_ptr,  # (15,) fp32
+        stride_kn,
+        stride_kh,
+        stride_vn,
+        stride_vh,
+        stride_cb,
+        stride_cs,
+        stride_ch,
+        K_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
+        N_SUB: tl.constexpr,
+        SUB_BLK: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        USE_PROJ_EXACT: tl.constexpr,
+        V_USE_PROJ_EXACT: tl.constexpr,
+        INV_ONE_MINUS_DELTA_K: tl.constexpr,
+        INV_ONE_MINUS_DELTA_V: tl.constexpr,
+        HAS_SINK_MASK: tl.constexpr,
+    ):
+        """Single-pass fused sub-block DC mean + sign-bit gate + 4-bit planar store."""
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_t = tl.arange(0, SUB_BLK)
+        tok_idx = (pid_m * SUB_BLK + offs_t).to(tl.int64)
+
+        sub_id = tl.load(sub_ids_ptr + pid_m).to(tl.int64)
+        blk = sub_id // N_SUB
+        sib = sub_id - blk * N_SUB
+        sub_base = kv_sub_ptr + blk * stride_cb + sib * stride_cs + pid_h * stride_ch
+
+        PACK_D: tl.constexpr = HEAD_DIM // 2
+        offs_p = tl.arange(0, PACK_D)
+
+        # --- Keys ---
+        kb = k_rot_ptr + tok_idx[:, None] * stride_kn + pid_h * stride_kh
+        x0 = tl.load(kb + offs_p[None, :] * 2 + 0).to(tl.float32)
+        x1 = tl.load(kb + offs_p[None, :] * 2 + 1).to(tl.float32)
+        k_e = tl.sum(x0 * x0 + x1 * x1, axis=1)
+
+        if HAS_SINK_MASK:
+            w = tl.where(tl.load(sink_mask_ptr + tok_idx) != 0, 0.0, 1.0)
+        else:
+            k_norm = tl.sqrt(tl.maximum(k_e, 1e-12))
+            m0 = tl.sum(k_norm, axis=0) / SUB_BLK
+            w0 = tl.where(k_norm <= 2.0 * tl.maximum(m0, 1e-6), 1.0, 0.0)
+            c0w = tl.maximum(tl.sum(w0, axis=0), 1.0)
+            m1 = tl.sum(k_norm * w0, axis=0) / c0w
+            w = tl.where(k_norm <= 3.0 * tl.maximum(m1, 1e-6), 1.0, 0.0)
+        cnt = tl.maximum(tl.sum(w, axis=0), 1.0)
+        w2 = w[:, None]
+        km0 = tl.maximum(
+            tl.minimum(tl.sum(x0 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km1 = tl.maximum(
+            tl.minimum(tl.sum(x1 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
+        tl.store(kmu_p + offs_p * 2 + 0, km0)
+        tl.store(kmu_p + offs_p * 2 + 1, km1)
+
+        d0 = x0 - km0.to(tl.float32)[None, :]
+        d1 = x1 - km1.to(tl.float32)[None, :]
+        kd_e = tl.sum(d0 * d0 + d1 * d1, axis=1)
+        gk = kd_e < k_e
+        x0 = tl.where(gk[:, None], d0, x0)
+        x1 = tl.where(gk[:, None], d1, x1)
+        x_sq = tl.where(gk, kd_e, k_e)
+
+        inv_rms = 1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12)
+        ir2 = inv_rms[:, None]
+        q0 = _bsearch_4b(x0 * ir2, thr_ptr)
+        q1 = _bsearch_4b(x1 * ir2, thr_ptr)
+        qv0 = tl.load(cb_ptr + q0)
+        qv1 = tl.load(cb_ptr + q1)
+        k_num = tl.sum(x0 * qv0 + x1 * qv1, axis=1)
+        if USE_PROJ_EXACT:
+            k_sc = tl.where(k_num > 1e-12, x_sq / (k_num + 1e-12), 0.0)
+        else:
+            k_den = tl.sum(qv0 * qv0 + qv1 * qv1, axis=1) + 1e-12
+            k_sc = (k_num / k_den) * INV_ONE_MINUS_DELTA_K
+        tl.store(
+            sub_base + K_OFF + offs_t[:, None] * PACK_D + offs_p[None, :],
+            (q0 | (q1 << 4)).to(tl.uint8),
+        )
+        tl.store(
+            (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+            _pack_sc_gate_i16(k_sc, gk.to(tl.uint8)),
+        )
+
+        # --- Values ---
+        vb = v_rot_ptr + tok_idx[:, None] * stride_vn + pid_h * stride_vh
+        y0 = tl.load(vb + offs_p[None, :] * 2 + 0).to(tl.float32)
+        y1 = tl.load(vb + offs_p[None, :] * 2 + 1).to(tl.float32)
+        v_e = tl.sum(y0 * y0 + y1 * y1, axis=1)
+        vm0 = tl.maximum(
+            tl.minimum(tl.sum(y0 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm1 = tl.maximum(
+            tl.minimum(tl.sum(y1 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
+        tl.store(vmu_p + offs_p * 2 + 0, vm0)
+        tl.store(vmu_p + offs_p * 2 + 1, vm1)
+
+        vd0 = y0 - vm0.to(tl.float32)[None, :]
+        vd1 = y1 - vm1.to(tl.float32)[None, :]
+        vd_e = tl.sum(vd0 * vd0 + vd1 * vd1, axis=1)
+        gv = vd_e < v_e
+        y0 = tl.where(gv[:, None], vd0, y0)
+        y1 = tl.where(gv[:, None], vd1, y1)
+        y_sq = tl.where(gv, vd_e, v_e)
+
+        inv_vrms = 1.0 / tl.sqrt(y_sq / HEAD_DIM + 1e-12)
+        ivr2 = inv_vrms[:, None]
+        vq0 = _bsearch_4b(y0 * ivr2, thr_ptr)
+        vq1 = _bsearch_4b(y1 * ivr2, thr_ptr)
+        vv0 = tl.load(cb_ptr + vq0)
+        vv1 = tl.load(cb_ptr + vq1)
+        v_num = tl.sum(y0 * vv0 + y1 * vv1, axis=1)
+        if V_USE_PROJ_EXACT:
+            v_sc = tl.where(v_num > 1e-12, y_sq / (v_num + 1e-12), 0.0)
+        else:
+            v_den = tl.sum(vv0 * vv0 + vv1 * vv1, axis=1) + 1e-12
+            v_sc = (v_num / v_den) * INV_ONE_MINUS_DELTA_V
+        tl.store(
+            sub_base + V_OFF + offs_t[:, None] * PACK_D + offs_p[None, :],
+            (vq0 | (vq1 << 4)).to(tl.uint8),
+        )
+        tl.store(
+            (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+            _pack_sc_gate_i16(v_sc, gv.to(tl.uint8)),
+        )
+
+    @triton.jit
+    def _manifold_dc_store_5b_planar_kernel(
+        k_rot_ptr,  # (N, Hk, D) bf16/fp16/fp32 (read-only)
+        v_rot_ptr,  # (N, Hk, D) bf16/fp16/fp32 (read-only)
+        kv_sub_ptr,  # (num_blocks, n_sub, Hk, sub_bytes) uint8
+        sub_ids_ptr,  # (M,) int64/int32
+        sink_mask_ptr,  # (N,) uint8 (unused if not HAS_SINK_MASK)
+        cb_pos_ptr,  # (16,) fp32
+        thr_pos_ptr,  # (15,) fp32
+        stride_kn,
+        stride_kh,
+        stride_vn,
+        stride_vh,
+        stride_cb,
+        stride_cs,
+        stride_ch,
+        K_OFF: tl.constexpr,
+        V_OFF: tl.constexpr,
+        KSC_OFF: tl.constexpr,
+        VSC_OFF: tl.constexpr,
+        KMU_OFF: tl.constexpr,
+        VMU_OFF: tl.constexpr,
+        N_SUB: tl.constexpr,
+        SUB_BLK: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        USE_PROJ_EXACT: tl.constexpr,
+        V_USE_PROJ_EXACT: tl.constexpr,
+        INV_ONE_MINUS_DELTA_K: tl.constexpr,
+        INV_ONE_MINUS_DELTA_V: tl.constexpr,
+        HAS_SINK_MASK: tl.constexpr,
+    ):
+        """Single-pass fused sub-block DC mean + sign-bit gate + 5-bit planar store."""
+        pid_m = tl.program_id(0)
+        pid_h = tl.program_id(1)
+        offs_t = tl.arange(0, SUB_BLK)
+        tok_idx = (pid_m * SUB_BLK + offs_t).to(tl.int64)
+
+        sub_id = tl.load(sub_ids_ptr + pid_m).to(tl.int64)
+        blk = sub_id // N_SUB
+        sib = sub_id - blk * N_SUB
+        sub_base = kv_sub_ptr + blk * stride_cb + sib * stride_cs + pid_h * stride_ch
+
+        N_GRP: tl.constexpr = HEAD_DIM // 8
+        HALF_D: tl.constexpr = HEAD_DIM // 2
+        PACK_D: tl.constexpr = (HEAD_DIM * 5) // 8
+        g = tl.arange(0, N_GRP)
+
+        # --- Keys ---
+        kb = k_rot_ptr + tok_idx[:, None] * stride_kn + pid_h * stride_kh
+        x0 = tl.load(kb + g[None, :] * 8 + 0).to(tl.float32)
+        x1 = tl.load(kb + g[None, :] * 8 + 1).to(tl.float32)
+        x2 = tl.load(kb + g[None, :] * 8 + 2).to(tl.float32)
+        x3 = tl.load(kb + g[None, :] * 8 + 3).to(tl.float32)
+        x4 = tl.load(kb + g[None, :] * 8 + 4).to(tl.float32)
+        x5 = tl.load(kb + g[None, :] * 8 + 5).to(tl.float32)
+        x6 = tl.load(kb + g[None, :] * 8 + 6).to(tl.float32)
+        x7 = tl.load(kb + g[None, :] * 8 + 7).to(tl.float32)
+        k_e = tl.sum(
+            x0 * x0
+            + x1 * x1
+            + x2 * x2
+            + x3 * x3
+            + x4 * x4
+            + x5 * x5
+            + x6 * x6
+            + x7 * x7,
+            axis=1,
+        )
+
+        if HAS_SINK_MASK:
+            w = tl.where(tl.load(sink_mask_ptr + tok_idx) != 0, 0.0, 1.0)
+        else:
+            k_norm = tl.sqrt(tl.maximum(k_e, 1e-12))
+            m0 = tl.sum(k_norm, axis=0) / SUB_BLK
+            w0 = tl.where(k_norm <= 2.0 * tl.maximum(m0, 1e-6), 1.0, 0.0)
+            c0w = tl.maximum(tl.sum(w0, axis=0), 1.0)
+            m1 = tl.sum(k_norm * w0, axis=0) / c0w
+            w = tl.where(k_norm <= 3.0 * tl.maximum(m1, 1e-6), 1.0, 0.0)
+        cnt = tl.maximum(tl.sum(w, axis=0), 1.0)
+        w2 = w[:, None]
+        km0 = tl.maximum(
+            tl.minimum(tl.sum(x0 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km1 = tl.maximum(
+            tl.minimum(tl.sum(x1 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km2 = tl.maximum(
+            tl.minimum(tl.sum(x2 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km3 = tl.maximum(
+            tl.minimum(tl.sum(x3 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km4 = tl.maximum(
+            tl.minimum(tl.sum(x4 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km5 = tl.maximum(
+            tl.minimum(tl.sum(x5 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km6 = tl.maximum(
+            tl.minimum(tl.sum(x6 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        km7 = tl.maximum(
+            tl.minimum(tl.sum(x7 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        kmu_p = (sub_base + KMU_OFF).to(tl.pointer_type(tl.float16))
+        tl.store(kmu_p + g * 8 + 0, km0)
+        tl.store(kmu_p + g * 8 + 1, km1)
+        tl.store(kmu_p + g * 8 + 2, km2)
+        tl.store(kmu_p + g * 8 + 3, km3)
+        tl.store(kmu_p + g * 8 + 4, km4)
+        tl.store(kmu_p + g * 8 + 5, km5)
+        tl.store(kmu_p + g * 8 + 6, km6)
+        tl.store(kmu_p + g * 8 + 7, km7)
+
+        d0 = x0 - km0.to(tl.float32)[None, :]
+        d1 = x1 - km1.to(tl.float32)[None, :]
+        d2 = x2 - km2.to(tl.float32)[None, :]
+        d3 = x3 - km3.to(tl.float32)[None, :]
+        d4 = x4 - km4.to(tl.float32)[None, :]
+        d5 = x5 - km5.to(tl.float32)[None, :]
+        d6 = x6 - km6.to(tl.float32)[None, :]
+        d7 = x7 - km7.to(tl.float32)[None, :]
+        kd_e = tl.sum(
+            d0 * d0
+            + d1 * d1
+            + d2 * d2
+            + d3 * d3
+            + d4 * d4
+            + d5 * d5
+            + d6 * d6
+            + d7 * d7,
+            axis=1,
+        )
+        gk = kd_e < k_e
+        gk2 = gk[:, None]
+        x0 = tl.where(gk2, d0, x0)
+        x1 = tl.where(gk2, d1, x1)
+        x2 = tl.where(gk2, d2, x2)
+        x3 = tl.where(gk2, d3, x3)
+        x4 = tl.where(gk2, d4, x4)
+        x5 = tl.where(gk2, d5, x5)
+        x6 = tl.where(gk2, d6, x6)
+        x7 = tl.where(gk2, d7, x7)
+        x_sq = tl.where(gk, kd_e, k_e)
+
+        ir2 = (1.0 / tl.sqrt(x_sq / HEAD_DIM + 1e-12))[:, None]
+        s0 = (x0 < 0.0).to(tl.uint32)
+        m0k = _bsearch_4b(tl.abs(x0) * ir2, thr_pos_ptr)
+        s1 = (x1 < 0.0).to(tl.uint32)
+        m1k = _bsearch_4b(tl.abs(x1) * ir2, thr_pos_ptr)
+        s2 = (x2 < 0.0).to(tl.uint32)
+        m2k = _bsearch_4b(tl.abs(x2) * ir2, thr_pos_ptr)
+        s3 = (x3 < 0.0).to(tl.uint32)
+        m3k = _bsearch_4b(tl.abs(x3) * ir2, thr_pos_ptr)
+        s4 = (x4 < 0.0).to(tl.uint32)
+        m4k = _bsearch_4b(tl.abs(x4) * ir2, thr_pos_ptr)
+        s5 = (x5 < 0.0).to(tl.uint32)
+        m5k = _bsearch_4b(tl.abs(x5) * ir2, thr_pos_ptr)
+        s6 = (x6 < 0.0).to(tl.uint32)
+        m6k = _bsearch_4b(tl.abs(x6) * ir2, thr_pos_ptr)
+        s7 = (x7 < 0.0).to(tl.uint32)
+        m7k = _bsearch_4b(tl.abs(x7) * ir2, thr_pos_ptr)
+        qv0 = tl.where(s0 != 0, -tl.load(cb_pos_ptr + m0k), tl.load(cb_pos_ptr + m0k))
+        qv1 = tl.where(s1 != 0, -tl.load(cb_pos_ptr + m1k), tl.load(cb_pos_ptr + m1k))
+        qv2 = tl.where(s2 != 0, -tl.load(cb_pos_ptr + m2k), tl.load(cb_pos_ptr + m2k))
+        qv3 = tl.where(s3 != 0, -tl.load(cb_pos_ptr + m3k), tl.load(cb_pos_ptr + m3k))
+        qv4 = tl.where(s4 != 0, -tl.load(cb_pos_ptr + m4k), tl.load(cb_pos_ptr + m4k))
+        qv5 = tl.where(s5 != 0, -tl.load(cb_pos_ptr + m5k), tl.load(cb_pos_ptr + m5k))
+        qv6 = tl.where(s6 != 0, -tl.load(cb_pos_ptr + m6k), tl.load(cb_pos_ptr + m6k))
+        qv7 = tl.where(s7 != 0, -tl.load(cb_pos_ptr + m7k), tl.load(cb_pos_ptr + m7k))
+        k_num = tl.sum(
+            x0 * qv0
+            + x1 * qv1
+            + x2 * qv2
+            + x3 * qv3
+            + x4 * qv4
+            + x5 * qv5
+            + x6 * qv6
+            + x7 * qv7,
+            axis=1,
+        )
+        if USE_PROJ_EXACT:
+            k_sc = tl.where(k_num > 1e-12, x_sq / (k_num + 1e-12), 0.0)
+        else:
+            k_den = (
+                tl.sum(
+                    qv0 * qv0
+                    + qv1 * qv1
+                    + qv2 * qv2
+                    + qv3 * qv3
+                    + qv4 * qv4
+                    + qv5 * qv5
+                    + qv6 * qv6
+                    + qv7 * qv7,
+                    axis=1,
+                )
+                + 1e-12
+            )
+            k_sc = (k_num / k_den) * INV_ONE_MINUS_DELTA_K
+        k_dst = sub_base + K_OFF + offs_t[:, None] * PACK_D
+        tl.store(k_dst + g[None, :] * 4 + 0, (m0k | (m1k << 4)).to(tl.uint8))
+        tl.store(k_dst + g[None, :] * 4 + 1, (m2k | (m3k << 4)).to(tl.uint8))
+        tl.store(k_dst + g[None, :] * 4 + 2, (m4k | (m5k << 4)).to(tl.uint8))
+        tl.store(k_dst + g[None, :] * 4 + 3, (m6k | (m7k << 4)).to(tl.uint8))
+        k_sgn = (
+            s0
+            | (s1 << 1)
+            | (s2 << 2)
+            | (s3 << 3)
+            | (s4 << 4)
+            | (s5 << 5)
+            | (s6 << 6)
+            | (s7 << 7)
+        ).to(tl.uint8)
+        tl.store(k_dst + HALF_D + g[None, :], k_sgn)
+        tl.store(
+            (sub_base + KSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+            _pack_sc_gate_i16(k_sc, gk.to(tl.uint8)),
+        )
+
+        # --- Values ---
+        vb = v_rot_ptr + tok_idx[:, None] * stride_vn + pid_h * stride_vh
+        y0 = tl.load(vb + g[None, :] * 8 + 0).to(tl.float32)
+        y1 = tl.load(vb + g[None, :] * 8 + 1).to(tl.float32)
+        y2 = tl.load(vb + g[None, :] * 8 + 2).to(tl.float32)
+        y3 = tl.load(vb + g[None, :] * 8 + 3).to(tl.float32)
+        y4 = tl.load(vb + g[None, :] * 8 + 4).to(tl.float32)
+        y5 = tl.load(vb + g[None, :] * 8 + 5).to(tl.float32)
+        y6 = tl.load(vb + g[None, :] * 8 + 6).to(tl.float32)
+        y7 = tl.load(vb + g[None, :] * 8 + 7).to(tl.float32)
+        v_e = tl.sum(
+            y0 * y0
+            + y1 * y1
+            + y2 * y2
+            + y3 * y3
+            + y4 * y4
+            + y5 * y5
+            + y6 * y6
+            + y7 * y7,
+            axis=1,
+        )
+        vm0 = tl.maximum(
+            tl.minimum(tl.sum(y0 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm1 = tl.maximum(
+            tl.minimum(tl.sum(y1 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm2 = tl.maximum(
+            tl.minimum(tl.sum(y2 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm3 = tl.maximum(
+            tl.minimum(tl.sum(y3 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm4 = tl.maximum(
+            tl.minimum(tl.sum(y4 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm5 = tl.maximum(
+            tl.minimum(tl.sum(y5 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm6 = tl.maximum(
+            tl.minimum(tl.sum(y6 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vm7 = tl.maximum(
+            tl.minimum(tl.sum(y7 * w2, axis=0) / cnt, 65504.0), -65504.0
+        ).to(tl.float16)
+        vmu_p = (sub_base + VMU_OFF).to(tl.pointer_type(tl.float16))
+        tl.store(vmu_p + g * 8 + 0, vm0)
+        tl.store(vmu_p + g * 8 + 1, vm1)
+        tl.store(vmu_p + g * 8 + 2, vm2)
+        tl.store(vmu_p + g * 8 + 3, vm3)
+        tl.store(vmu_p + g * 8 + 4, vm4)
+        tl.store(vmu_p + g * 8 + 5, vm5)
+        tl.store(vmu_p + g * 8 + 6, vm6)
+        tl.store(vmu_p + g * 8 + 7, vm7)
+
+        vd0 = y0 - vm0.to(tl.float32)[None, :]
+        vd1 = y1 - vm1.to(tl.float32)[None, :]
+        vd2 = y2 - vm2.to(tl.float32)[None, :]
+        vd3 = y3 - vm3.to(tl.float32)[None, :]
+        vd4 = y4 - vm4.to(tl.float32)[None, :]
+        vd5 = y5 - vm5.to(tl.float32)[None, :]
+        vd6 = y6 - vm6.to(tl.float32)[None, :]
+        vd7 = y7 - vm7.to(tl.float32)[None, :]
+        vd_e = tl.sum(
+            vd0 * vd0
+            + vd1 * vd1
+            + vd2 * vd2
+            + vd3 * vd3
+            + vd4 * vd4
+            + vd5 * vd5
+            + vd6 * vd6
+            + vd7 * vd7,
+            axis=1,
+        )
+        gv = vd_e < v_e
+        gv2 = gv[:, None]
+        y0 = tl.where(gv2, vd0, y0)
+        y1 = tl.where(gv2, vd1, y1)
+        y2 = tl.where(gv2, vd2, y2)
+        y3 = tl.where(gv2, vd3, y3)
+        y4 = tl.where(gv2, vd4, y4)
+        y5 = tl.where(gv2, vd5, y5)
+        y6 = tl.where(gv2, vd6, y6)
+        y7 = tl.where(gv2, vd7, y7)
+        y_sq = tl.where(gv, vd_e, v_e)
+
+        ivr2 = (1.0 / tl.sqrt(y_sq / HEAD_DIM + 1e-12))[:, None]
+        vs0 = (y0 < 0.0).to(tl.uint32)
+        vm0k = _bsearch_4b(tl.abs(y0) * ivr2, thr_pos_ptr)
+        vs1 = (y1 < 0.0).to(tl.uint32)
+        vm1k = _bsearch_4b(tl.abs(y1) * ivr2, thr_pos_ptr)
+        vs2 = (y2 < 0.0).to(tl.uint32)
+        vm2k = _bsearch_4b(tl.abs(y2) * ivr2, thr_pos_ptr)
+        vs3 = (y3 < 0.0).to(tl.uint32)
+        vm3k = _bsearch_4b(tl.abs(y3) * ivr2, thr_pos_ptr)
+        vs4 = (y4 < 0.0).to(tl.uint32)
+        vm4k = _bsearch_4b(tl.abs(y4) * ivr2, thr_pos_ptr)
+        vs5 = (y5 < 0.0).to(tl.uint32)
+        vm5k = _bsearch_4b(tl.abs(y5) * ivr2, thr_pos_ptr)
+        vs6 = (y6 < 0.0).to(tl.uint32)
+        vm6k = _bsearch_4b(tl.abs(y6) * ivr2, thr_pos_ptr)
+        vs7 = (y7 < 0.0).to(tl.uint32)
+        vm7k = _bsearch_4b(tl.abs(y7) * ivr2, thr_pos_ptr)
+        vv0 = tl.where(
+            vs0 != 0, -tl.load(cb_pos_ptr + vm0k), tl.load(cb_pos_ptr + vm0k)
+        )
+        vv1 = tl.where(
+            vs1 != 0, -tl.load(cb_pos_ptr + vm1k), tl.load(cb_pos_ptr + vm1k)
+        )
+        vv2 = tl.where(
+            vs2 != 0, -tl.load(cb_pos_ptr + vm2k), tl.load(cb_pos_ptr + vm2k)
+        )
+        vv3 = tl.where(
+            vs3 != 0, -tl.load(cb_pos_ptr + vm3k), tl.load(cb_pos_ptr + vm3k)
+        )
+        vv4 = tl.where(
+            vs4 != 0, -tl.load(cb_pos_ptr + vm4k), tl.load(cb_pos_ptr + vm4k)
+        )
+        vv5 = tl.where(
+            vs5 != 0, -tl.load(cb_pos_ptr + vm5k), tl.load(cb_pos_ptr + vm5k)
+        )
+        vv6 = tl.where(
+            vs6 != 0, -tl.load(cb_pos_ptr + vm6k), tl.load(cb_pos_ptr + vm6k)
+        )
+        vv7 = tl.where(
+            vs7 != 0, -tl.load(cb_pos_ptr + vm7k), tl.load(cb_pos_ptr + vm7k)
+        )
+        v_num = tl.sum(
+            y0 * vv0
+            + y1 * vv1
+            + y2 * vv2
+            + y3 * vv3
+            + y4 * vv4
+            + y5 * vv5
+            + y6 * vv6
+            + y7 * vv7,
+            axis=1,
+        )
+        if V_USE_PROJ_EXACT:
+            v_sc = tl.where(v_num > 1e-12, y_sq / (v_num + 1e-12), 0.0)
+        else:
+            v_den = (
+                tl.sum(
+                    vv0 * vv0
+                    + vv1 * vv1
+                    + vv2 * vv2
+                    + vv3 * vv3
+                    + vv4 * vv4
+                    + vv5 * vv5
+                    + vv6 * vv6
+                    + vv7 * vv7,
+                    axis=1,
+                )
+                + 1e-12
+            )
+            v_sc = (v_num / v_den) * INV_ONE_MINUS_DELTA_V
+        v_dst = sub_base + V_OFF + offs_t[:, None] * PACK_D
+        tl.store(v_dst + g[None, :] * 4 + 0, (vm0k | (vm1k << 4)).to(tl.uint8))
+        tl.store(v_dst + g[None, :] * 4 + 1, (vm2k | (vm3k << 4)).to(tl.uint8))
+        tl.store(v_dst + g[None, :] * 4 + 2, (vm4k | (vm5k << 4)).to(tl.uint8))
+        tl.store(v_dst + g[None, :] * 4 + 3, (vm6k | (vm7k << 4)).to(tl.uint8))
+        v_sgn = (
+            vs0
+            | (vs1 << 1)
+            | (vs2 << 2)
+            | (vs3 << 3)
+            | (vs4 << 4)
+            | (vs5 << 5)
+            | (vs6 << 6)
+            | (vs7 << 7)
+        ).to(tl.uint8)
+        tl.store(v_dst + HALF_D + g[None, :], v_sgn)
+        tl.store(
+            (sub_base + VSC_OFF).to(tl.pointer_type(tl.int16)) + offs_t,
+            _pack_sc_gate_i16(v_sc, gv.to(tl.uint8)),
         )
 
     @triton.jit
@@ -1389,14 +2164,16 @@ def manifold_store(
     | None = None,  # optional (D, D) diag(d_inv) @ R for QK-norm CS
     sink_token_mask: torch.Tensor
     | None = None,  # optional (N,) bool for positions 0..3
-) -> None:
-    """Rotate K & V, compute per-sub-block FP8 DC means + sign-bit gates (when full
-    sub-blocks
-    arrive), Lloyd-Max quantize with exact projection scale, and scatter-store into
-    planar kv_cache."""
+    contig_sub_ids: torch.Tensor
+    | None = None,  # optional precomputed (M,) sub-block ids
+    return_rotated: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Rotate K & V, compute per-sub-block FP16 DC means + sign-bit gates (when full
+    sub-blocks arrive), Lloyd-Max quantize with exact projection scale, and
+    scatter-store into planar kv_cache."""
     N, Hk, D = key.shape
     if N == 0:
-        return
+        return (key, value) if return_rotated else None
     num_blocks, block_size, _, ss = kv_cache.shape
     sub_blk = dc_subblock_size(block_size)
     expected_ss = slot_size(D, preset, block_size=block_size)
@@ -1408,6 +2185,7 @@ def manifold_store(
     kv_sub4d = as_planar_subblocks(kv_cache, sub_blk)
     layout = subblock_layout(D, preset, sub_blk=sub_blk)
 
+    on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
     R_v = R_mat.to(device=key.device, dtype=torch.float32)
     R_k = (
         R_k_mat.to(device=key.device, dtype=torch.float32)
@@ -1417,13 +2195,149 @@ def manifold_store(
     k_rot = torch.matmul(key.float(), R_k).contiguous()
     v_rot = torch.matmul(value.float(), R_v).contiguous()
 
-    sm = slot_mapping.to(torch.int64).contiguous()
+    sm = (
+        slot_mapping
+        if (slot_mapping.dtype == torch.int64 and slot_mapping.is_contiguous())
+        else slot_mapping.to(torch.int64).contiguous()
+    )
+
+    can_triton = (
+        HAVE_TRITON and on_gpu and (D & (D - 1)) == 0 and preset.k_bits == preset.v_bits
+    )
+    can_triton_fused = (
+        can_triton
+        and preset.use_dc_gate
+        and (sub_blk & (sub_blk - 1)) == 0
+        and sub_blk <= N
+        and (D <= 128 or key.is_cuda)
+        and not _is_graph_capturing(key.device)
+    )
+
+    if can_triton_fused:
+        fast_subs: torch.Tensor | None = None
+        if contig_sub_ids is not None:
+            if contig_sub_ids.numel() > 0:
+                fast_subs = contig_sub_ids
+        else:
+            M_fast = N // sub_blk
+            N_full = M_fast * sub_blk
+            sm_2d = sm[:N_full].view(M_fast, sub_blk)
+            first = sm_2d[:, 0]
+            ar = torch.arange(sub_blk, device=key.device, dtype=sm.dtype)
+            if bool(
+                (
+                    (first >= 0)
+                    & ((first % sub_blk) == 0)
+                    & ((sm_2d - first.unsqueeze(1)) == ar.unsqueeze(0)).all(dim=1)
+                ).all()
+            ):
+                fast_subs = (first // sub_blk).contiguous()
+
+        if fast_subs is not None:
+            M_fast = int(fast_subs.shape[0])
+            N_full = M_fast * sub_blk
+            n_sub = block_size // sub_blk
+            if preset.k_bits == 2:
+                cb, thr = get_lloyd_max_codebook(2, key.device)
+                fused_kernel = _manifold_dc_store_2b_planar_kernel
+                tok_kernel = _manifold_store_2b_planar_kernel
+            elif preset.k_bits == 4:
+                cb, thr = get_lloyd_max_codebook(4, key.device)
+                fused_kernel = _manifold_dc_store_4b_planar_kernel
+                tok_kernel = _manifold_store_4b_planar_kernel
+            else:
+                cb, thr = get_lloyd_max_5b_pos(key.device)
+                fused_kernel = _manifold_dc_store_5b_planar_kernel
+                tok_kernel = _manifold_store_5b_planar_kernel
+
+            has_sm = sink_token_mask is not None
+            sm_u8 = (
+                sink_token_mask.to(torch.uint8).contiguous()
+                if sink_token_mask is not None
+                else kv_sub4d
+            )
+            inv_dk = (
+                (1.0 / (1.0 - LM_DELTA[preset.k_bits])) if preset.k_unbiased else 1.0
+            )
+            inv_dv = (
+                (1.0 / (1.0 - LM_DELTA[preset.v_bits])) if preset.v_unbiased else 1.0
+            )
+            fused_kernel[(M_fast, Hk)](
+                k_rot,
+                v_rot,
+                kv_sub4d,
+                fast_subs,
+                sm_u8,
+                cb,
+                thr,
+                k_rot.stride(0),
+                k_rot.stride(1),
+                v_rot.stride(0),
+                v_rot.stride(1),
+                kv_sub4d.stride(0),
+                kv_sub4d.stride(1),
+                kv_sub4d.stride(2),
+                K_OFF=layout["k_codes"][0],
+                V_OFF=layout["v_codes"][0],
+                KSC_OFF=layout["k_sc"][0],
+                VSC_OFF=layout["v_sc"][0],
+                KMU_OFF=layout["k_mu"][0],
+                VMU_OFF=layout["v_mu"][0],
+                N_SUB=n_sub,
+                SUB_BLK=sub_blk,
+                HEAD_DIM=D,
+                USE_PROJ_EXACT=preset.use_proj_exact,
+                V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                INV_ONE_MINUS_DELTA_K=inv_dk,
+                INV_ONE_MINUS_DELTA_V=inv_dv,
+                HAS_SINK_MASK=has_sm,
+            )
+            if N_full < N:
+                rem_n = N - N_full
+                tok_kernel[(rem_n, Hk)](
+                    k_rot[N_full:],
+                    v_rot[N_full:],
+                    kv_sub4d,
+                    kv_sub4d,
+                    kv_sub4d,
+                    sm[N_full:],
+                    cb,
+                    thr,
+                    k_rot.stride(0),
+                    k_rot.stride(1),
+                    v_rot.stride(0),
+                    v_rot.stride(1),
+                    0,
+                    0,
+                    kv_sub4d.stride(0),
+                    kv_sub4d.stride(1),
+                    kv_sub4d.stride(2),
+                    K_OFF=layout["k_codes"][0],
+                    V_OFF=layout["v_codes"][0],
+                    KSC_OFF=layout["k_sc"][0],
+                    VSC_OFF=layout["v_sc"][0],
+                    BLOCK_SIZE=block_size,
+                    SUB_BLK=sub_blk,
+                    HEAD_DIM=D,
+                    USE_PROJ_EXACT=preset.use_proj_exact,
+                    V_USE_PROJ_EXACT=preset.v_use_proj_exact,
+                    INV_ONE_MINUS_DELTA_K=inv_dk,
+                    INV_ONE_MINUS_DELTA_V=inv_dv,
+                    HAS_GATES=False,
+                )
+            return (k_rot, v_rot) if return_rotated else None
+
+    k_work = k_rot
+    v_work = v_rot
     k_gate: torch.Tensor | None = None
     v_gate: torch.Tensor | None = None
     if preset.use_dc_gate and sub_blk <= N and not _is_graph_capturing(key.device):
+        if k_work.dtype != torch.float32 or return_rotated:
+            k_work = k_rot.float().clone()
+            v_work = v_rot.float().clone()
         gates = _compute_full_subblock_dc(
-            k_rot,
-            v_rot,
+            k_work,
+            v_work,
             kv_sub4d,
             sm,
             block_size,
@@ -1434,8 +2348,7 @@ def manifold_store(
         if gates is not None:
             k_gate, v_gate = gates
 
-    on_gpu = key.is_cuda or getattr(key, "is_xpu", False)
-    if HAVE_TRITON and on_gpu and (D & (D - 1)) == 0 and preset.k_bits == preset.v_bits:
+    if can_triton:
         if preset.k_bits == 2:
             cb, thr = get_lloyd_max_codebook(2, key.device)
             kernel = _manifold_store_2b_planar_kernel
@@ -1451,18 +2364,18 @@ def manifold_store(
         )  # never dereferenced when HAS_GATES=False
         dummy_vg = v_gate if v_gate is not None else kv_sub4d
         kernel[(N, Hk)](
-            k_rot,
-            v_rot,
+            k_work,
+            v_work,
             dummy_g,
             dummy_vg,
             kv_sub4d,
             sm,
             cb,
             thr,
-            k_rot.stride(0),
-            k_rot.stride(1),
-            v_rot.stride(0),
-            v_rot.stride(1),
+            k_work.stride(0),
+            k_work.stride(1),
+            v_work.stride(0),
+            v_work.stride(1),
             dummy_g.stride(0) if has_gates else 0,
             dummy_g.stride(1) if has_gates else 0,
             kv_sub4d.stride(0),
@@ -1485,14 +2398,14 @@ def manifold_store(
             else 1.0,
             HAS_GATES=has_gates,
         )
-        return
+        return (k_rot, v_rot) if return_rotated else None
 
     # Exact CPU / PyTorch reference fallback
     k_codes, k_sc_b = _quantize_rotated_tensor_cpu(
-        k_rot, preset.k_bits, preset, gate=k_gate, is_value=False
+        k_work.float(), preset.k_bits, preset, gate=k_gate, is_value=False
     )
     v_codes, v_sc_b = _quantize_rotated_tensor_cpu(
-        v_rot, preset.v_bits, preset, gate=v_gate, is_value=True
+        v_work.float(), preset.v_bits, preset, gate=v_gate, is_value=True
     )
     k_pack = (D * preset.k_bits) // 8
     v_pack = (D * preset.v_bits) // 8
@@ -1515,6 +2428,7 @@ def manifold_store(
             kv_sub4d[pb, sb, :, v0 + ot * v_pack : v0 + (ot + 1) * v_pack] = v_codes[vi]
             kv_sub4d[pb, sb, :, ksc0 + ot * 2 : ksc0 + (ot + 1) * 2] = k_sc_b[vi]
             kv_sub4d[pb, sb, :, vsc0 + ot * 2 : vsc0 + (ot + 1) * 2] = v_sc_b[vi]
+    return (k_rot, v_rot) if return_rotated else None
 
 
 def _dequant_planar_subblock(
@@ -1714,6 +2628,7 @@ def manifold_unpack_paged_to_bf16(
     sink_k: torch.Tensor | None = None,
     sink_v: torch.Tensor | None = None,
     blk_to_sink: torch.Tensor | None = None,
+    sink_slot: int | None = None,
 ) -> None:
     """Single-launch fused Triton unpack of planar ManifoldKV-v2 (+ DC mean & exact
     sinks)
@@ -1805,14 +2720,14 @@ def manifold_unpack_paged_to_bf16(
             num_warps=4,
         )
 
-    if (
-        sink_k is not None
-        and sink_v is not None
-        and blk_to_sink is not None
-        and kv_len > 0
-    ):
-        b0 = int(bt[0].item())
-        s_slot = int(blk_to_sink[b0].item())
+    if sink_k is not None and sink_v is not None and kv_len > 0:
+        if sink_slot is not None:
+            s_slot = sink_slot
+        elif blk_to_sink is not None:
+            b0 = int(bt[0].item())
+            s_slot = int(blk_to_sink[b0].item())
+        else:
+            s_slot = -1
         if s_slot >= 0:
             ns = min(NUM_EXACT_SINKS, kv_len)
             k_out[:ns].copy_(sink_k[s_slot, :ns].to(k_out.dtype))

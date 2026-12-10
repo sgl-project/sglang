@@ -172,6 +172,11 @@ class ManifoldForwardMetadata:
     has_pending_evicts: bool = False
     in_capture: bool = False
     is_decode: bool = False
+    block_table_cpu: torch.Tensor | None = None
+    tail_slot_ids_cpu: list[int] | None = None
+    extend_seq_lens_cpu: list[int] | None = None
+    extend_prefix_lens_cpu: list[int] | None = None
+    extend_contig_sub_ids: torch.Tensor | None = None
 
 
 class ManifoldAttnBackend(AttentionBackend):
@@ -248,6 +253,11 @@ class ManifoldAttnBackend(AttentionBackend):
         )
         R = build_rht_matrix(D, device)
         layer._mkv_R = R
+        low_dtype = (
+            self.data_type
+            if self.data_type in (torch.bfloat16, torch.float16)
+            else torch.bfloat16
+        )
         qk_norm = getattr(layer, "_mkv_qk_norm", None)
         if qk_norm is not None:
             kw, qw, rotary_dim = qk_norm
@@ -259,6 +269,10 @@ class ManifoldAttnBackend(AttentionBackend):
         else:
             layer._mkv_R_k = R
             layer._mkv_R_q = R
+        layer._mkv_R_low = R.to(low_dtype).contiguous()
+        layer._mkv_R_T_low = R.T.to(low_dtype).contiguous()
+        layer._mkv_R_k_low = layer._mkv_R_k.to(low_dtype).contiguous()
+        layer._mkv_R_q_low = layer._mkv_R_q.to(low_dtype).contiguous()
 
         # Exact BF16 sink table (positions 0..3) when no learned sink logit is present
         sinks = getattr(layer, "sinks", None)
@@ -274,11 +288,13 @@ class ManifoldAttnBackend(AttentionBackend):
             layer._mkv_sink_owner = [-1] * n_sink
             layer._mkv_sink_cursor = 0
             layer._mkv_blk_to_sink = None
+            layer._mkv_blk_to_sink_cpu = {}
         else:
             layer._mkv_sink_slots = 0
             layer._mkv_sink_k = None
             layer._mkv_sink_v = None
             layer._mkv_blk_to_sink = None
+            layer._mkv_blk_to_sink_cpu = {}
 
         # On-demand slab-backed 64-token exact BF16 recent-token tail pool
         if self.page_size >= _TAIL_SUB_BLK:
@@ -322,12 +338,14 @@ class ManifoldAttnBackend(AttentionBackend):
         k_sinks: torch.Tensor,
         v_sinks: torch.Tensor,
         num_pages: int,
+        already_rotated: bool = False,
     ) -> None:
         if getattr(layer, "sinks", None) is not None or k_sinks.shape[0] == 0:
             return
         self._ensure_sink_map(layer, num_pages, k_sinks.device)
         b2s = layer._mkv_blk_to_sink
-        s_slot = int(b2s[phys_blk0].item())
+        b2s_cpu: dict[int, int] = layer._mkv_blk_to_sink_cpu
+        s_slot = b2s_cpu.get(phys_blk0, -1)
         if s_slot < 0:
             n_sink = int(layer._mkv_sink_slots)
             s_slot = layer._mkv_sink_cursor
@@ -335,13 +353,21 @@ class ManifoldAttnBackend(AttentionBackend):
             old_blk = layer._mkv_sink_owner[s_slot]
             if 0 <= old_blk < b2s.shape[0]:
                 b2s[old_blk] = -1
+                b2s_cpu.pop(old_blk, None)
             layer._mkv_sink_owner[s_slot] = phys_blk0
             b2s[phys_blk0] = s_slot
+            b2s_cpu[phys_blk0] = s_slot
         ns = min(NUM_EXACT_SINKS, k_sinks.shape[0])
-        k_rot = torch.matmul(k_sinks[:ns].float(), layer._mkv_R_k).to(torch.bfloat16)
-        v_rot = torch.matmul(v_sinks[:ns].float(), layer._mkv_R).to(torch.bfloat16)
-        layer._mkv_sink_k[s_slot, :ns].copy_(k_rot)
-        layer._mkv_sink_v[s_slot, :ns].copy_(v_rot)
+        if already_rotated:
+            layer._mkv_sink_k[s_slot, :ns].copy_(k_sinks[:ns].to(torch.bfloat16))
+            layer._mkv_sink_v[s_slot, :ns].copy_(v_sinks[:ns].to(torch.bfloat16))
+        else:
+            k_rot = torch.matmul(k_sinks[:ns].float(), layer._mkv_R_k).to(
+                torch.bfloat16
+            )
+            v_rot = torch.matmul(v_sinks[:ns].float(), layer._mkv_R).to(torch.bfloat16)
+            layer._mkv_sink_k[s_slot, :ns].copy_(k_rot)
+            layer._mkv_sink_v[s_slot, :ns].copy_(v_rot)
 
     def _build_page_table(
         self,
@@ -398,9 +424,13 @@ class ManifoldAttnBackend(AttentionBackend):
         )
 
         tail_slot_ids: torch.Tensor | None = None
+        tail_slot_ids_cpu: list[int] | None = None
+        bt_cpu: torch.Tensor | None = None
         has_pending_evicts = False
-        if self.page_size >= _TAIL_SUB_BLK and bs > 0:
+        if (self.page_size >= _TAIL_SUB_BLK or not is_decode) and bs > 0:
             bt_cpu = block_table.cpu()
+        if self.page_size >= _TAIL_SUB_BLK and bs > 0:
+            assert bt_cpu is not None
             cur_blks: list[int] = []
             cur_sibs: list[int] = []
             cur_sidxs: list[int] = []
@@ -437,6 +467,7 @@ class ManifoldAttnBackend(AttentionBackend):
                 cur_vlens,
                 overwritten_blks=overwritten,
             )
+            tail_slot_ids_cpu = slot_ids_list
             self._tail_slot_ids_buf[:bs].copy_(
                 torch.tensor(slot_ids_list, dtype=torch.int32), non_blocking=True
             )
@@ -455,6 +486,37 @@ class ManifoldAttnBackend(AttentionBackend):
                     layer_pool.ensure_slots(needed_slots)
             self._evict_meta_buf.copy_(self._evict_meta_cpu, non_blocking=True)
 
+        extend_seq_lens_cpu: list[int] | None = None
+        extend_prefix_lens_cpu: list[int] | None = None
+        extend_contig_sub_ids: torch.Tensor | None = None
+        if not is_decode:
+            if getattr(forward_batch, "extend_seq_lens", None) is not None:
+                extend_seq_lens_cpu = forward_batch.extend_seq_lens.tolist()
+            if getattr(forward_batch, "extend_prefix_lens", None) is not None:
+                extend_prefix_lens_cpu = forward_batch.extend_prefix_lens.tolist()
+            oc = forward_batch.out_cache_loc
+            sub_blk = min(self.page_size, _TAIL_SUB_BLK)
+            if (
+                oc is not None
+                and sub_blk > 0
+                and (sub_blk & (sub_blk - 1)) == 0
+                and oc.numel() >= sub_blk
+            ):
+                n_tok = int(oc.numel())
+                m_fast = n_tok // sub_blk
+                n_full = m_fast * sub_blk
+                sm_2d = oc[:n_full].to(torch.int64).view(m_fast, sub_blk)
+                first = sm_2d[:, 0]
+                ar = torch.arange(sub_blk, device=oc.device, dtype=torch.int64)
+                if bool(
+                    (
+                        (first >= 0)
+                        & ((first % sub_blk) == 0)
+                        & ((sm_2d - first.unsqueeze(1)) == ar.unsqueeze(0)).all(dim=1)
+                    ).all()
+                ):
+                    extend_contig_sub_ids = (first // sub_blk).contiguous()
+
         self.forward_metadata = ManifoldForwardMetadata(
             block_table=block_table,
             seq_lens=seq_lens_view,
@@ -463,6 +525,11 @@ class ManifoldAttnBackend(AttentionBackend):
             evict_meta=self._evict_meta_buf,
             has_pending_evicts=has_pending_evicts,
             is_decode=is_decode,
+            block_table_cpu=bt_cpu,
+            tail_slot_ids_cpu=tail_slot_ids_cpu,
+            extend_seq_lens_cpu=extend_seq_lens_cpu,
+            extend_prefix_lens_cpu=extend_prefix_lens_cpu,
+            extend_contig_sub_ids=extend_contig_sub_ids,
         )
 
     def _update_extend_tail(
@@ -474,6 +541,8 @@ class ManifoldAttnBackend(AttentionBackend):
         meta: ManifoldForwardMetadata,
         extend_prefix_lens: list[int],
         extend_seq_lens: list[int],
+        k_rot_all: torch.Tensor | None = None,
+        v_rot_all: torch.Tensor | None = None,
     ) -> None:
         pool: PagedTailPool | None = getattr(layer, "_mkv_tail_pool", None)
         if pool is None or self.page_size < _TAIL_SUB_BLK:
@@ -482,6 +551,8 @@ class ManifoldAttnBackend(AttentionBackend):
         R = layer._mkv_R
         R_k = layer._mkv_R_k
         n_tail = pool.max_slots
+        bt_cpu = meta.block_table_cpu
+        ts_cpu = meta.tail_slot_ids_cpu
         offset = 0
         for r, (prefix_len, q_len) in enumerate(
             zip(extend_prefix_lens, extend_seq_lens)
@@ -494,8 +565,13 @@ class ManifoldAttnBackend(AttentionBackend):
             if prefix_len > 0 and (prefix_len & 63) != 0:
                 c_sub = (prefix_len - 1) // 64
                 c_rem = prefix_len & 63
+                c_col = (prefix_len - 1) // self.page_size
                 c_phys_blk = int(
-                    meta.block_table[r, (prefix_len - 1) // self.page_size].item()
+                    (
+                        bt_cpu[r, c_col]
+                        if bt_cpu is not None
+                        else meta.block_table[r, c_col]
+                    ).item()
                 )
                 c_slot = self._tail_alloc.lookup(c_phys_blk)
                 if (
@@ -505,12 +581,16 @@ class ManifoldAttnBackend(AttentionBackend):
                 ):
                     need = 64 - c_rem
                     take = min(need, q_len)
-                    k_add = torch.matmul(k_3d[s : s + take].float(), R_k).to(
-                        torch.bfloat16
-                    )
-                    v_add = torch.matmul(v_3d[s : s + take].float(), R).to(
-                        torch.bfloat16
-                    )
+                    if k_rot_all is not None and v_rot_all is not None:
+                        k_add = k_rot_all[s : s + take].to(torch.bfloat16)
+                        v_add = v_rot_all[s : s + take].to(torch.bfloat16)
+                    else:
+                        k_add = torch.matmul(k_3d[s : s + take].float(), R_k).to(
+                            torch.bfloat16
+                        )
+                        v_add = torch.matmul(v_3d[s : s + take].float(), R).to(
+                            torch.bfloat16
+                        )
                     tk_slot, tv_slot = pool.slot_views(c_slot)
                     tk_slot[c_rem : c_rem + take].copy_(k_add)
                     tv_slot[c_rem : c_rem + take].copy_(v_add)
@@ -533,21 +613,31 @@ class ManifoldAttnBackend(AttentionBackend):
             rem = kv_len & 63
             if rem > 0 and q_len >= rem:
                 t_sub = (kv_len - 1) // 64
+                t_col = (kv_len - 1) // self.page_size
                 t_phys_blk = int(
-                    meta.block_table[r, (kv_len - 1) // self.page_size].item()
+                    (
+                        bt_cpu[r, t_col]
+                        if bt_cpu is not None
+                        else meta.block_table[r, t_col]
+                    ).item()
                 )
-                t_slot = (
-                    int(meta.tail_slot_ids[r].item())
-                    if meta.tail_slot_ids is not None
-                    else self._tail_alloc.lookup(t_phys_blk)
-                )
+                if ts_cpu is not None:
+                    t_slot = ts_cpu[r]
+                elif meta.tail_slot_ids is not None:
+                    t_slot = int(meta.tail_slot_ids[r].item())
+                else:
+                    t_slot = self._tail_alloc.lookup(t_phys_blk)
                 if 0 <= t_slot < n_tail:
-                    k_tail = torch.matmul(k_3d[e - rem : e].float(), R_k).to(
-                        torch.bfloat16
-                    )
-                    v_tail = torch.matmul(v_3d[e - rem : e].float(), R).to(
-                        torch.bfloat16
-                    )
+                    if k_rot_all is not None and v_rot_all is not None:
+                        k_tail = k_rot_all[e - rem : e].to(torch.bfloat16)
+                        v_tail = v_rot_all[e - rem : e].to(torch.bfloat16)
+                    else:
+                        k_tail = torch.matmul(k_3d[e - rem : e].float(), R_k).to(
+                            torch.bfloat16
+                        )
+                        v_tail = torch.matmul(v_3d[e - rem : e].float(), R).to(
+                            torch.bfloat16
+                        )
                     tk_slot, tv_slot = pool.slot_views(t_slot)
                     tk_slot[:rem].copy_(k_tail)
                     tv_slot[:rem].copy_(v_tail)
@@ -578,6 +668,9 @@ class ManifoldAttnBackend(AttentionBackend):
         R = layer._mkv_R
         R_k = layer._mkv_R_k
         R_q = layer._mkv_R_q
+        use_lowp = q.is_cuda and q.dtype in (torch.bfloat16, torch.float16)
+        R_q_low = layer._mkv_R_q_low if use_lowp else R_q
+        R_T_low = layer._mkv_R_T_low if use_lowp else R.T.contiguous()
         sinks = getattr(layer, "sinks", None)
         sw = (
             int(layer.sliding_window_size)
@@ -603,19 +696,35 @@ class ManifoldAttnBackend(AttentionBackend):
                 head_dim=D,
             )
 
+        extend_seq_lens = (
+            meta.extend_seq_lens_cpu
+            if meta.extend_seq_lens_cpu is not None
+            else forward_batch.extend_seq_lens.tolist()
+        )
+        extend_prefix_lens = (
+            meta.extend_prefix_lens_cpu
+            if meta.extend_prefix_lens_cpu is not None
+            else forward_batch.extend_prefix_lens.tolist()
+        )
+        bt_cpu = meta.block_table_cpu
+
+        k_rot_cur: torch.Tensor | None = None
+        v_rot_cur: torch.Tensor | None = None
         if save_kv_cache and forward_batch.out_cache_loc is not None:
-            manifold_store(
+            rot_pair = manifold_store(
                 key=k_3d,
                 value=v_3d,
                 kv_cache=kv_cache,
-                slot_mapping=forward_batch.out_cache_loc.to(torch.int64),
+                slot_mapping=forward_batch.out_cache_loc,
                 R_mat=R,
                 preset=preset,
                 R_k_mat=R_k,
+                contig_sub_ids=meta.extend_contig_sub_ids,
+                return_rotated=True,
             )
+            if rot_pair is not None:
+                k_rot_cur, v_rot_cur = rot_pair
 
-        extend_seq_lens = forward_batch.extend_seq_lens.tolist()
-        extend_prefix_lens = forward_batch.extend_prefix_lens.tolist()
         num_pages = kv_cache.shape[0]
 
         # Save exact BF16 sinks (positions 0..3) for first-chunk requests
@@ -626,14 +735,30 @@ class ManifoldAttnBackend(AttentionBackend):
             ):
                 if q_len > 0 and prefix_len == 0:
                     ns = min(NUM_EXACT_SINKS, q_len)
-                    blk0 = int(meta.block_table[r, 0].item())
-                    self._save_exact_sinks(
-                        layer,
-                        blk0,
-                        k_3d[offset : offset + ns],
-                        v_3d[offset : offset + ns],
-                        num_pages,
+                    blk0 = int(
+                        (
+                            bt_cpu[r, 0]
+                            if bt_cpu is not None
+                            else meta.block_table[r, 0]
+                        ).item()
                     )
+                    if k_rot_cur is not None and v_rot_cur is not None:
+                        self._save_exact_sinks(
+                            layer,
+                            blk0,
+                            k_rot_cur[offset : offset + ns],
+                            v_rot_cur[offset : offset + ns],
+                            num_pages,
+                            already_rotated=True,
+                        )
+                    else:
+                        self._save_exact_sinks(
+                            layer,
+                            blk0,
+                            k_3d[offset : offset + ns],
+                            v_3d[offset : offset + ns],
+                            num_pages,
+                        )
                 offset += q_len
 
         out = torch.empty_like(q_3d)
@@ -652,6 +777,16 @@ class ManifoldAttnBackend(AttentionBackend):
         sink_k = layer._mkv_sink_k
         sink_v = layer._mkv_sink_v
         blk_to_sink = layer._mkv_blk_to_sink
+        b2s_cpu: dict[int, int] = layer._mkv_blk_to_sink_cpu
+        can_fa2_split = (
+            q.is_cuda
+            and causal
+            and sw is None
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and D <= 256
+            and (D % 8 == 0)
+            and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention")
+        )
 
         offset = 0
         for r, (prefix_len, q_len) in enumerate(
@@ -695,9 +830,17 @@ class ManifoldAttnBackend(AttentionBackend):
                 )
             else:
                 # Continuation prefill: unpack cached prefix in rotated BF16 space,
-                # overlay exact BF16 tail + current chunk, run SDPA, unrotate once.
+                # overlay exact BF16 tail + current chunk, run FA2, unrotate once.
                 k_rot, v_rot = _get_scratch_kv(q.device, kv_len, Hk, D)
                 if prefix_len > 0:
+                    blk0 = int(
+                        (
+                            bt_cpu[r, 0]
+                            if bt_cpu is not None
+                            else meta.block_table[r, 0]
+                        ).item()
+                    )
+                    s_slot = b2s_cpu.get(blk0, -1) if blk_to_sink is not None else -1
                     if can_triton:
                         manifold_unpack_paged_to_bf16(
                             kv_cache=kv_cache,
@@ -710,6 +853,7 @@ class ManifoldAttnBackend(AttentionBackend):
                             sink_k=sink_k,
                             sink_v=sink_v,
                             blk_to_sink=blk_to_sink,
+                            sink_slot=s_slot,
                         )
                     else:
                         ks_p, vs_p = manifold_dequant_kv(
@@ -738,10 +882,13 @@ class ManifoldAttnBackend(AttentionBackend):
                     ):
                         c_sub = (prefix_len - 1) // 64
                         c_rem = prefix_len & 63
+                        c_col = (prefix_len - 1) // self.page_size
                         c_phys_blk = int(
-                            meta.block_table[
-                                r, (prefix_len - 1) // self.page_size
-                            ].item()
+                            (
+                                bt_cpu[r, c_col]
+                                if bt_cpu is not None
+                                else meta.block_table[r, c_col]
+                            ).item()
                         )
                         c_slot = self._tail_alloc.lookup(c_phys_blk)
                         if (
@@ -761,41 +908,91 @@ class ManifoldAttnBackend(AttentionBackend):
                                     tv_slot[c0:c_rem]
                                 )
 
-                k_rot[prefix_len:kv_len].copy_(
-                    torch.matmul(k_3d[s:e].float(), R_k).to(torch.bfloat16)
-                )
-                v_rot[prefix_len:kv_len].copy_(
-                    torch.matmul(v_3d[s:e].float(), R).to(torch.bfloat16)
-                )
-                q_rot = torch.matmul(q_3d[s:e].float(), R_q).to(torch.bfloat16)
+                if use_lowp:
+                    q_rot = torch.matmul(q_3d[s:e], R_q_low)
+                else:
+                    q_rot = torch.matmul(q_3d[s:e].float(), R_q).to(torch.bfloat16)
 
-                q_pos = torch.arange(prefix_len, kv_len, device=q.device).unsqueeze(1)
-                k_pos = torch.arange(kv_len, device=q.device).unsqueeze(0)
-                attn_mask = (
-                    k_pos <= q_pos
-                    if causal
-                    else torch.ones((q_len, kv_len), device=q.device, dtype=torch.bool)
-                )
-                if sw is not None:
-                    attn_mask = attn_mask & (k_pos >= q_pos - sw + 1)
-                out_rot = (
-                    F.scaled_dot_product_attention(
-                        q_rot.transpose(0, 1).unsqueeze(0),
-                        k_rot.transpose(0, 1).unsqueeze(0),
-                        v_rot.transpose(0, 1).unsqueeze(0),
-                        attn_mask=attn_mask.unsqueeze(0).unsqueeze(0),
-                        scale=layer.scaling,
-                        enable_gqa=(Hk < Hq),
+                if k_rot_cur is not None and v_rot_cur is not None:
+                    k_loc = k_rot_cur[s:e]
+                    v_loc = v_rot_cur[s:e]
+                elif use_lowp:
+                    k_loc = torch.matmul(k_3d[s:e], layer._mkv_R_k_low)
+                    v_loc = torch.matmul(v_3d[s:e], layer._mkv_R_low)
+                else:
+                    k_loc = torch.matmul(k_3d[s:e].float(), R_k).to(torch.bfloat16)
+                    v_loc = torch.matmul(v_3d[s:e].float(), R).to(torch.bfloat16)
+
+                if can_fa2_split and prefix_len > 0:
+                    # 2-stage FA2 (non-causal prefix + causal local) + online-softmax
+                    # merge avoids explicit (q_len, kv_len) mask fallback.
+                    q_b = q_rot.transpose(0, 1).unsqueeze(0)
+                    kp_b = (
+                        k_rot[:prefix_len].to(q_rot.dtype).transpose(0, 1).unsqueeze(0)
                     )
-                    .squeeze(0)
-                    .transpose(0, 1)
-                )
-                out_r = torch.matmul(out_rot.float(), R.T.contiguous()).to(q.dtype)
+                    vp_b = (
+                        v_rot[:prefix_len].to(q_rot.dtype).transpose(0, 1).unsqueeze(0)
+                    )
+                    kl_b = k_loc.to(q_rot.dtype).transpose(0, 1).unsqueeze(0)
+                    vl_b = v_loc.to(q_rot.dtype).transpose(0, 1).unsqueeze(0)
+                    o_pre, lse_pre = torch.ops.aten._scaled_dot_product_flash_attention(
+                        q_b, kp_b, vp_b, 0.0, False, scale=layer.scaling
+                    )[:2]
+                    o_loc, lse_loc = torch.ops.aten._scaled_dot_product_flash_attention(
+                        q_b, kl_b, vl_b, 0.0, True, scale=layer.scaling
+                    )[:2]
+                    w_pre = torch.sigmoid(lse_pre - lse_loc).unsqueeze(-1)
+                    out_rot = (
+                        (o_pre * w_pre + o_loc * (1.0 - w_pre))
+                        .to(q_rot.dtype)
+                        .squeeze(0)
+                        .transpose(0, 1)
+                    )
+                else:
+                    k_rot[prefix_len:kv_len].copy_(k_loc.to(torch.bfloat16))
+                    v_rot[prefix_len:kv_len].copy_(v_loc.to(torch.bfloat16))
+                    q_pos = torch.arange(prefix_len, kv_len, device=q.device).unsqueeze(
+                        1
+                    )
+                    k_pos = torch.arange(kv_len, device=q.device).unsqueeze(0)
+                    attn_mask = (
+                        k_pos <= q_pos
+                        if causal
+                        else torch.ones(
+                            (q_len, kv_len), device=q.device, dtype=torch.bool
+                        )
+                    )
+                    if sw is not None:
+                        attn_mask = attn_mask & (k_pos >= q_pos - sw + 1)
+                    out_rot = (
+                        F.scaled_dot_product_attention(
+                            q_rot.to(torch.bfloat16).transpose(0, 1).unsqueeze(0),
+                            k_rot.transpose(0, 1).unsqueeze(0),
+                            v_rot.transpose(0, 1).unsqueeze(0),
+                            attn_mask=attn_mask.unsqueeze(0).unsqueeze(0),
+                            scale=layer.scaling,
+                            enable_gqa=(Hk < Hq),
+                        )
+                        .squeeze(0)
+                        .transpose(0, 1)
+                    )
+                if use_lowp:
+                    out_r = torch.matmul(out_rot.to(R_T_low.dtype), R_T_low).to(q.dtype)
+                else:
+                    out_r = torch.matmul(out_rot.float(), R.T.contiguous()).to(q.dtype)
             out[s:e] = out_r
 
         if save_kv_cache:
             self._update_extend_tail(
-                layer, k_3d, v_3d, kv_cache, meta, extend_prefix_lens, extend_seq_lens
+                layer,
+                k_3d,
+                v_3d,
+                kv_cache,
+                meta,
+                extend_prefix_lens,
+                extend_seq_lens,
+                k_rot_all=k_rot_cur,
+                v_rot_all=v_rot_cur,
             )
         return out.reshape(q.shape)
 
