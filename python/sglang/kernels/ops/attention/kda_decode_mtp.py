@@ -361,7 +361,8 @@ def kda_decode_mtp_kernel(
     bos = cu_seqlens[i_n]
     eos = cu_seqlens[i_n + 1]
     n_tok = eos - bos
-    scratch_row = intermediate_state_indices[i_n]
+    # int64 like `slot`: request-unit scratch rows are a whole entry apart.
+    scratch_row = cutlass.Int64(intermediate_state_indices[i_n])
     r_exp_A = cutlass.Float32(0.0)
 
     # Private weights remove the initial cross-warp dependency.

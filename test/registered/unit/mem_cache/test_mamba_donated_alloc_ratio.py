@@ -543,6 +543,8 @@ class TestPPMambaPoolSizing(CustomTestCase):
                 hf_config=SimpleNamespace(), num_hidden_layers=cls.TOTAL_LAYERS
             ),
         )
+        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+            setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
         with rc.get_context().override_server_args(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -614,6 +616,7 @@ class TestExtraMambaCacheSizing(CustomTestCase):
                     layers=[0, 1, 2, 3],
                     mamba_cache_per_req=4 << 20,
                     replayssm_ring_bytes_per_req=lambda record_len: 0,
+                    is_mamba2_ssd=False,
                 )
             ),
             extra_mamba_cache_bytes_per_req=extra_bytes,
@@ -633,6 +636,8 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         fake._spec_intermediate_bytes = MethodType(
             KVCacheConfigurator._spec_intermediate_bytes, fake
         )
+        for name in ("_replayssm_spec_model", "_mamba2_replayssm_spec"):
+            setattr(fake, name, MethodType(getattr(KVCacheConfigurator, name), fake))
         args = dict(
             disable_radix_cache=False,
             max_mamba_cache_size=None,
@@ -855,6 +860,63 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         )
         self.assertEqual(on, off)
         self.assertEqual(off, (4, 96 << 20))
+
+
+class TestHostOnlyEmptyTrackingSlot(CustomTestCase):
+    """A running request's host-only checkpoint takes the empty-slot decision of
+    the device read from the request's host flag, without a sync."""
+
+    @staticmethod
+    def _prepare(buffer, empty, keep_idx):
+        comp = object.__new__(MambaComponent)
+        comp.host_only_checkpoint = True
+        comp.checkpoints_level = 3
+        comp.cache = SimpleNamespace(
+            enable_mamba_extra_buffer=True,
+            is_swa_enabled=False,
+            req_to_token_pool=SimpleNamespace(
+                get_mamba_ping_pong_keep_idx=lambda req: req.kv.mamba_last_track_idx
+            ),
+        )
+        req = SimpleNamespace(
+            bidir_prefix_len=-1,
+            kv=SimpleNamespace(
+                mamba_last_track_seqlen=64,
+                mamba_last_track_idx=keep_idx,
+                mamba_ping_pong_track_buffer=buffer,
+                mamba_ping_pong_empty=empty,
+            ),
+        )
+        params = InsertParams()
+        cache_len = comp.prepare_for_caching_req(
+            req, params, token_ids_len=100, is_finished=False
+        )
+        return cache_len, params
+
+    def test_empty_slot_decision_needs_no_device_read(self):
+        cuda = torch.cuda.is_available()
+        buffer = torch.tensor([5, -1], device="cuda" if cuda else "cpu")
+        for keep_idx, empty in ((0, False), (1, True)):
+            with self.subTest(keep_idx=keep_idx):
+                # The device read the host flag replaces.
+                self.assertEqual(int(buffer[keep_idx].item()) < 0, empty)
+                if cuda:
+                    torch.cuda.set_sync_debug_mode("error")
+                try:
+                    with patch.object(
+                        torch.Tensor, "item", side_effect=AssertionError("read")
+                    ):
+                        cache_len, params = self._prepare(
+                            buffer, [False, True], keep_idx
+                        )
+                finally:
+                    if cuda:
+                        torch.cuda.set_sync_debug_mode(0)
+                self.assertEqual(cache_len, 0 if empty else 64)
+                if empty:
+                    self.assertIsNone(params.mamba_host_src)
+                else:
+                    self.assertEqual(params.mamba_host_src.tolist(), [5])
 
 
 class TestBidirMambaCacheBoundaries(CustomTestCase):

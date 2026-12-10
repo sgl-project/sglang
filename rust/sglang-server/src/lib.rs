@@ -193,6 +193,16 @@ pub type HttpLayer = Arc<dyn Fn(axum::Router) -> axum::Router + Send + Sync>;
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStart(pub std::time::Instant);
 
+/// Per-request data for the scheduler, as a request extension: a msgpack
+/// map an [`HttpLayer`] encodes and inserts. `/generate` attaches it to the
+/// request it decodes, and the request carries it to the scheduler as its
+/// `ext` buffer, which an embedding package's `RustServer._admit_ext` reads.
+/// A client cannot send one: only a layer in this process can set an
+/// extension. `/generate` refuses a batch body that carries one; other routes
+/// ignore it.
+#[derive(Clone, Debug)]
+pub struct GenerateExt(pub Vec<u8>);
+
 /// `process(input_ids, images, videos, audios) -> (input_ids, payload)`, called
 /// with the GIL on each MM worker: the Python processor's expanded ids and its
 /// pickled `MultimodalProcessorOutput`. A `ValueError` is the client's (400).
