@@ -444,6 +444,8 @@ def test_lead_request_runs_first_against_its_own_golden(harness, monkeypatch, mo
     monkeypatch.setattr(runner, "run_and_collect", generate)
     save = Mock()
     monkeypatch.setattr(runner, "_save_gt_output", save)
+    archive = Mock()
+    monkeypatch.setattr(test_server_common, "save_failed_generation", archive)
     if mode == "fail":
         runner._validate_consistency.side_effect = [
             AssertionError("streaks"),
@@ -452,8 +454,10 @@ def test_lead_request_runs_first_against_its_own_golden(harness, monkeypatch, mo
         ]
         with pytest.raises(pytest.fail.Exception, match="lead request.*streaks"):
             runner.test_diffusion_generation(case, SimpleNamespace(load_time_ms=100))
+        archive.assert_called_once_with("first_lead", 1, b"lead")
     else:
         runner.test_diffusion_generation(case, SimpleNamespace(load_time_ms=100))
+        archive.assert_not_called()
 
     checked = save if gen_gt else runner._validate_consistency
     assert [call.args[0].id for call in checked.call_args_list] == [

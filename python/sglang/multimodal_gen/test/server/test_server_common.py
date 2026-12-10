@@ -1877,7 +1877,11 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
         if os.environ.get("SGLANG_GEN_GT", "0") == "1":
             self._save_gt_output(lead, content)
         elif lead.run_consistency_check:
-            self._validate_consistency(lead, content)
+            try:
+                self._validate_consistency(lead, content)
+            except (Exception, pytest.fail.Exception):
+                save_failed_generation(lead.id, 1, content)
+                raise
 
     def _test_diffusion_request(
         self,
