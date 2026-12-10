@@ -608,6 +608,7 @@ impl Intake {
                         header,
                         g.take_buffers(),
                         input_tokens,
+                        g.unpushed.take(),
                         g.dispatch_finish_time.clone(),
                     )
                 })
@@ -617,7 +618,7 @@ impl Intake {
                 "non-generate request reached push_to_channel".into(),
             )),
         };
-        let (header, buffers, input_tokens, dispatch_finish_time) = match serialized {
+        let (header, buffers, input_tokens, unpushed, dispatch_finish_time) = match serialized {
             Ok(v) => v,
             Err(e) => {
                 self.fail(&mut req, e, true); // on the push path: registered
@@ -628,10 +629,11 @@ impl Intake {
         // Stamped before the push: once the scheduler has the request, its
         // response can reach the hook that reads the stamp.
         dispatch_finish_time.set_now();
-        if !self
-            .to_scheduler_tx
-            .try_push_generation(SchedulerRequest { header, buffers }, input_tokens)
-        {
+        if !self.to_scheduler_tx.try_push_generation(
+            SchedulerRequest { header, buffers },
+            input_tokens,
+            unpushed,
+        ) {
             dispatch_finish_time.clear();
             self.fail(&mut req, Error::QueueFull(QueueStage::Scheduler), true); // registered
         }
