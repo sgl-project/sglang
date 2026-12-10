@@ -139,11 +139,10 @@ class TestPPUCISuite(unittest.TestCase):
 
 class TestPPUShellScripts(unittest.TestCase):
     def test_bash_syntax(self):
-        for script in ("build_and_test.sh", "run_test.sh"):
-            with self.subTest(script=script):
-                subprocess.run(
-                    ["bash", "-n", Path(__file__).with_name(script)], check=True
-                )
+        self.assertFalse(Path(__file__).with_name("run_test.sh").exists())
+        subprocess.run(
+            ["bash", "-n", Path(__file__).with_name("build_and_test.sh")], check=True
+        )
 
     def test_detector_step_does_not_swallow_exit_status(self):
         workflow = (REPO / ".github/workflows/pr-test-ppu.yml").read_text()
@@ -152,14 +151,23 @@ class TestPPUShellScripts(unittest.TestCase):
         )
         self.assertIn('[[ "$changed" == "true" || "$changed" == "false" ]]', workflow)
 
-    def test_jit_cache_key_and_ownership_recovery_before_unlock(self):
-        script = Path(__file__).with_name("run_test.sh").read_text()
-        key = "${img_hash:0:12}-${PPU_CI_SOURCE_SHA:0:12}"
-        self.assertIn(f'jit_dir="$PPU_CI_JIT_CACHE_ROOT/{key}"', script)
-        cleanup = script.split("cleanup() {", 1)[1]
-        chown = cleanup.index("--entrypoint chown")
-        self.assertLess(cleanup.index("docker container inspect"), chown)
-        self.assertLess(chown, cleanup.index("exec 9>&-"))
+    def test_broker_workflow_contract(self):
+        workflow = (REPO / ".github/workflows/pr-test-ppu.yml").read_text()
+        for snippet in (
+            "group: ppu-ci-runners",
+            "labels: ppu-linux-cluster",
+            "board: [ZW-M890P, OAM-810E]",
+            "namespace: ppu-sglang",
+            "node_selector: board-type=${{ matrix.board }}",
+            "artifact_paths: ${{ runner.temp }}/ppu-wheels",
+            "::add-mask::",
+        ):
+            self.assertIn(snippet, workflow)
+        self.assertRegex(
+            workflow,
+            r"uses:\s+t-head/ci-infra/cluster-run@[0-9a-f]{40}\b",
+        )
+        self.assertNotIn("PPU_CI_JIT_CACHE_CONTAINER_DIR", workflow)
 
     def test_platform_regex(self):
         source = Path(__file__).with_name("build_and_test.sh").read_text()
@@ -176,21 +184,16 @@ class TestPPUShellScripts(unittest.TestCase):
             self.assertRegex(pin, pattern)
         self.assertNotRegex("sgl-eval==0.1.2", pattern)
 
-    def test_hf_hub_mounts_at_host_path_for_relative_symlinks(self):
-        run_script = Path(__file__).with_name("run_test.sh").read_text()
+    def test_offline_wheel_and_proxy_isolation(self):
         build_script = Path(__file__).with_name("build_and_test.sh").read_text()
-        self.assertIn(
-            '--mount "type=bind,source=$hf_hub,target=$hf_hub,readonly"', run_script
-        )
-        self.assertIn('--env "PPU_CI_HF_HUB_DIR=$hf_hub"', run_script)
-        self.assertIn(
-            'export HF_HUB_CACHE="${PPU_CI_HF_HUB_DIR:-/hf-hub}"', build_script
-        )
-        self.assertIn("--no-deps --no-build-isolation", build_script)
-        self.assertIn(
+        for snippet in (
+            "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY",
+            ': "${PPU_CI_HF_HUB_DIR:?}" "${PPU_CI_EVAL_CACHE:?}"',
+            'export HF_HUB_CACHE="$PPU_CI_HF_HUB_DIR"',
+            "--no-deps --no-build-isolation",
             'python3 -m pip install --no-index --no-deps --force-reinstall "${wheels[@]}"',
-            build_script,
-        )
+        ):
+            self.assertIn(snippet, build_script)
 
 
 if __name__ == "__main__":

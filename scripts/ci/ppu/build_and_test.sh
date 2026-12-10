@@ -64,9 +64,10 @@ PY
     exit 0
 fi
 
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 HOME=$(mktemp -d)
 export HOME HF_HOME="$HOME/hf-cache" HF_MODULES_CACHE="$HOME/hf-cache/modules"
-export HF_HUB_CACHE="${PPU_CI_HF_HUB_DIR:-/hf-hub}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 finalize() {
     local code=$?
     trap - EXIT
@@ -87,7 +88,8 @@ trap finalize EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 [[ "$(<"$wheel_dir/source-sha.txt")" == "$PPU_CI_SOURCE_SHA" ]] || invalid 'wheel source SHA'
-: "${PPU_CI_EVAL_CACHE:?}"
+: "${PPU_CI_HF_HUB_DIR:?}" "${PPU_CI_EVAL_CACHE:?}"
+export HF_HUB_CACHE="$PPU_CI_HF_HUB_DIR"
 if [[ -n "${PPU_CI_JIT_CACHE_CONTAINER_DIR:-}" ]]; then
     cache=$PPU_CI_JIT_CACHE_CONTAINER_DIR
     export SGLANG_CACHE_DIR="$cache/sglang-cache" SGLANG_JIT_CACHE_DIR="$cache/jit" SGLANG_DG_CACHE_DIR="$cache/sglang"
