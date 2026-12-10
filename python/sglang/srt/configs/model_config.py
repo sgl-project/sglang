@@ -3366,8 +3366,12 @@ def get_hybrid_layer_ids(
         swa_attention_layer_ids = [0]
         full_attention_layer_ids = []
     elif "Step5MTP" in model_architectures:
-        swa_attention_layer_ids = list(range(hf_text_config.num_nextn_predict_layers))
-        full_attention_layer_ids = []
+        swa_attention_layer_ids = list(hf_text_config.mtp_local_layer_ids)
+        full_attention_layer_ids = [
+            depth
+            for depth in range(hf_text_config.num_nextn_predict_layers)
+            if depth not in swa_attention_layer_ids
+        ]
     elif (
         "BeamForCausalLM" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures

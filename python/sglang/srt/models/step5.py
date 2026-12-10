@@ -590,10 +590,14 @@ class Step5Attention(nn.Module):
 
 
 def final_norm_with_pre_norm(
-    hidden_states: torch.Tensor, forward_batch: ForwardBatch, norm: Step5RMSNorm
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch,
+    norm: Step5RMSNorm,
+    *,
+    keep_pre_norm: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     mode = forward_batch.capture_hidden_mode
-    if mode is None or not mode.need_capture():
+    if not keep_pre_norm or mode is None or not mode.need_capture():
         return (
             residual_batch.final_norm(
                 hidden_states, forward_batch, norm, backend=KernelBackend.TORCH
@@ -741,7 +745,14 @@ class Step5Model(nn.Module):
         residual_batch.start(forward_batch)
         for layer in self.layers[self.start_layer : self.end_layer]:
             hidden_states = layer(positions, hidden_states, forward_batch)
-        return final_norm_with_pre_norm(hidden_states, forward_batch, self.norm)
+        spec_algorithm = forward_batch.spec_algorithm
+        return final_norm_with_pre_norm(
+            hidden_states,
+            forward_batch,
+            self.norm,
+            keep_pre_norm=spec_algorithm is not None
+            and spec_algorithm.is_speculative(),
+        )
 
 
 _STACKED_PARAMS_MAPPING = (

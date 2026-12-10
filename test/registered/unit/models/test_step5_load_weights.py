@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+from sglang.srt.configs.step5 import Step5Config
 from sglang.srt.models.step5 import Step5ForCausalLM
 from sglang.srt.models.step5_mtp import Step5MTP
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -83,7 +84,32 @@ class TestStep5LoadWeights(CustomTestCase):
         self.assertTrue(torch.equal(model.model.norm.weight, torch.ones(4)))
 
 
+def _step5_mtp_with_fused_qkv() -> Step5MTP:
+    model = Step5MTP.__new__(Step5MTP)
+    nn.Module.__init__(model)
+    model.layer_id = 93
+    qkv = nn.Parameter(torch.zeros(3, 4), requires_grad=False)
+    qkv.weight_loader = lambda param, weight, shard: None
+    model.decoder = nn.Module()
+    model.decoder.self_attn = nn.Module()
+    model.decoder.self_attn.qkv_proj = nn.Module()
+    model.decoder.self_attn.qkv_proj.weight = qkv
+    model._checkpoint_loaded = False
+    return model
+
+
 class TestStep5MTPWeightNames(CustomTestCase):
+    def test_cold_load_missing_one_fused_shard_raises(self):
+        model = _step5_mtp_with_fused_qkv()
+        prefix = "model.layers.93.self_attn"
+        with self.assertRaisesRegex(ValueError, r"qkv_proj.weight \['k'\]"):
+            model.load_weights(
+                [
+                    (f"{prefix}.q_proj.weight", torch.ones(1, 4)),
+                    (f"{prefix}.v_proj.weight", torch.ones(1, 4)),
+                ]
+            )
+
     def test_checkpoint_names_of_an_mtp_layer(self):
         model = Step5MTP.__new__(Step5MTP)
         model.layer_id = 93
@@ -114,6 +140,18 @@ class TestStep5MTPWeightNames(CustomTestCase):
                 self.assertEqual(model._target_name(f"model.layers.93.{local}"), target)
         self.assertIsNone(model._target_name("model.layers.92.enorm.weight"))
         self.assertIsNone(model._target_name("model.embed_tokens.weight"))
+
+
+class TestStep5MTPConfig(CustomTestCase):
+    def test_sliding_window_mtp_depths_are_local(self):
+        config = Step5Config(
+            num_hidden_layers=2,
+            layer_types=["full_attention", "sliding_attention"]
+            + ["sliding_attention", "full_attention", "sliding_attention"],
+            num_nextn_predict_layers=3,
+        )
+        self.assertEqual(config.mtp_local_layer_ids, [0, 2])
+        self.assertEqual(Step5Config(num_hidden_layers=2).mtp_local_layer_ids, [])
 
 
 if __name__ == "__main__":

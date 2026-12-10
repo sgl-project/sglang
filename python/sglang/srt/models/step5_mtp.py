@@ -22,6 +22,7 @@ from sglang.srt.models.step5 import (
     _STACKED_PARAMS_MAPPING,
     Step5DecoderLayer,
     Step5RMSNorm,
+    _required_shards,
     final_norm_with_pre_norm,
 )
 
@@ -50,7 +51,10 @@ class Step5MTP(nn.Module):
         self.config = config
         self.draft_model_idx = draft_model_idx
         self.layer_id = config.num_hidden_layers + draft_model_idx
-        if self.layer_id in config.moe_layer_list:
+        if (
+            self.layer_id in config.moe_layer_list
+            or draft_model_idx not in config.mtp_local_layer_ids
+        ):
             raise ValueError("Step5 MTP expects dense sliding-window layers")
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
@@ -130,7 +134,10 @@ class Step5MTP(nn.Module):
         residual_batch.start(forward_batch)
         hidden_states = self.decoder(positions, hidden_states, forward_batch)
         hidden_states, hidden_states_before_norm = final_norm_with_pre_norm(
-            hidden_states, forward_batch, self.norm
+            hidden_states,
+            forward_batch,
+            self.norm,
+            keep_pre_norm=forward_batch.return_hidden_states_before_norm,
         )
         return self.logits_processor(
             input_ids,
@@ -154,7 +161,7 @@ class Step5MTP(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params_dict = dict(self.named_parameters())
-        loaded_params = set()
+        loaded_shards: dict[str, set] = {}
         for name, weight in weights:
             mapped = self._target_name(name)
             if mapped is None:
@@ -166,15 +173,20 @@ class Step5MTP(nn.Module):
             if shard is None:
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, weight)
+                loaded_shards.setdefault(target, set()).update(_required_shards(target))
             else:
                 param.weight_loader(param, weight, shard)
-            loaded_params.add(target)
+                loaded_shards.setdefault(target, set()).add(shard)
         if not self._checkpoint_loaded:
-            missing = params_dict.keys() - loaded_params - {"embed_tokens.weight"}
+            missing = []
+            for name in params_dict.keys() - {"embed_tokens.weight"}:
+                absent = _required_shards(name) - loaded_shards.get(name, set())
+                if absent:
+                    missing.append(f"{name} {sorted(map(str, absent))}")
             if missing:
                 raise ValueError(f"Step5 MTP weights not loaded: {sorted(missing)}")
         self.post_load_weights()
-        return loaded_params
+        return set(loaded_shards)
 
     def post_load_weights(self) -> None:
         self._checkpoint_loaded = True

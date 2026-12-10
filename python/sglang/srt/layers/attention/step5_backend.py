@@ -18,6 +18,7 @@ from sglang.srt.configs.step5 import (
     Step5AttentionProfile,
     parse_step5_attention_profile,
     step5_ring_capacity,
+    step5_verify_tokens,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.layers.attention.base_attn_backend import (
@@ -155,12 +156,13 @@ class Step5CompressionPlan(msgspec.Struct, frozen=True, kw_only=True):
         safe_positions = safe_token_positions[:, 0].contiguous()
         physical_limit = compressed_index_key_pages * STEP5_PAGE_SIZE
         current = req_to_token[slots[:, None], safe_token_positions]
-        query_valid = (
+        token_valid = (
             (token_positions >= 0)
             & (token_positions < min(num_tokens, position_limit))
             & (current >= STEP5_PAGE_SIZE)
             & (current < physical_limit)
-        ).all(1)
+        )
+        query_valid = token_valid[:, 0] if width == 1 else token_valid.all(1)
         offsets = torch.arange(region_size, device=device)
         logical = (safe_positions // region_size * region_size)[:, None] + offsets
         mapped = req_to_token[slots[:, None], logical.clamp_max(num_tokens - 1)]
@@ -179,11 +181,11 @@ class Step5CompressionPlan(msgspec.Struct, frozen=True, kw_only=True):
             & query_valid
             & (~completes_block | block_valid)
         )
+        row_ids = torch.arange(rows, dtype=torch.int64, device=device)
         plan = cls(
             request_slots=slots,
             input_start_positions=safe_positions,
-            input_start_rows=torch.arange(rows, dtype=torch.int64, device=device)
-            * width,
+            input_start_rows=row_ids if width == 1 else row_ids * width,
             input_lengths=torch.full((rows,), width, dtype=torch.int64, device=device),
             request_active=active,
             request_mapping_valid=admitted,
@@ -194,9 +196,11 @@ class Step5CompressionPlan(msgspec.Struct, frozen=True, kw_only=True):
             num_input_tokens=rows * width,
         )
         query_slots = torch.where(active, raw_slots, 0).to(torch.int32)
+        if width != 1:
+            query_slots = query_slots.repeat_interleave(width)
         return (
             plan,
-            query_slots.repeat_interleave(width),
+            query_slots,
             safe_token_positions.reshape(-1).to(torch.int32),
         )
 
@@ -346,7 +350,10 @@ def wrap_step5_attention_backend(runner, full_attn_backend: AttentionBackend):
         context_len=runner.model_config.context_len,
         max_context_len=runner.model_config.hf_text_config.max_position_embeddings,
         profile=parse_step5_attention_profile(runner.model_config.hf_text_config),
-        verify_tokens=get_spec().speculative_num_draft_tokens or 1,
+        verify_tokens=step5_verify_tokens(
+            speculative_algorithm=spec.speculative_algorithm,
+            speculative_num_draft_tokens=spec.speculative_num_draft_tokens,
+        ),
     )
 
 
@@ -594,12 +601,11 @@ class Step5AttnBackend(AttentionBackend):
             device=self.req_to_token_pool.req_to_token.device,
         )
         width = self._tokens_per_request(fb)
-        if fb.seq_lens_cpu is not None:
-            max_end = int(fb.seq_lens_cpu.max()) + width - 1
-            max_seq_len = min(max_end, self._position_limit(width))
-            score_width = max(1, (max_seq_len - 1) // self.region_size)
-        else:
+        last_position = self._last_query_position(fb, width)
+        if last_position is None:
             score_width = self._score_capacity(width)
+        else:
+            score_width = max(1, last_position // self.region_size)
         return self._build_decode_metadata(
             fb, valid_rows=valid_rows, score_width=score_width
         )
@@ -612,8 +618,19 @@ class Step5AttnBackend(AttentionBackend):
             return self.context_len
         return self.req_to_token_pool.req_to_token.shape[1]
 
+    def _last_query_position(self, fb: ForwardBatch, width: int) -> int | None:
+        if fb.seq_lens_cpu is not None:
+            end = int(fb.seq_lens_cpu.max())
+            if fb.forward_mode.is_target_verify():
+                end += width
+        elif fb.max_seq_len_host is not None:
+            end = fb.max_seq_len_host + width
+        else:
+            return None
+        return min(end, self._position_limit(width)) - 1
+
     def _score_capacity(self, width: int) -> int:
-        return triton.cdiv(self._position_limit(width), self.region_size)
+        return max(1, (self._position_limit(width) - 1) // self.region_size)
 
     def _build_decode_metadata(
         self,

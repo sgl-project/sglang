@@ -10,7 +10,8 @@ from sglang.srt.runtime_context import get_platform
 def _validate_features(cfg: Any, *, page_size: int) -> None:
     if cfg.kv_cache_dtype not in ("auto", "bf16", "bfloat16"):
         raise ValueError("Step5 supports --kv-cache-dtype auto or bfloat16")
-    if cfg.speculative_algorithm not in (None, "EAGLE", "NEXTN"):
+    algorithm = cfg.speculative_algorithm
+    if algorithm is not None and algorithm.upper() not in ("EAGLE", "NEXTN"):
         raise ValueError("Step5 supports only EAGLE (MTP) speculative decoding")
     if cfg.enable_hierarchical_cache:
         raise ValueError("Step5 does not support --enable-hierarchical-cache yet")

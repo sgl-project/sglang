@@ -411,26 +411,15 @@ def step5_dsa_append_ring(
     compression_logits_ring: torch.Tensor,
     ring_positions: torch.Tensor,
     compressed_index_keys: torch.Tensor,
-    region_size: int,
+    region_size: int | None = None,
 ) -> None:
     """Compress completed regions into the FP8 index-key pages, then keep
     each request's newest K/Z inputs in its ring for the next forward."""
     assert index_key.is_contiguous() and compression_logits.stride(-1) == 1
     rows = slots.numel()
-    for row_tensor in (
-        slots,
-        bases,
-        sources,
-        lengths,
-        active,
-        admitted,
-        enabled,
-        success,
-    ):
-        assert row_tensor.shape == (rows,) and row_tensor.is_contiguous()
-    assert physical_blocks.is_contiguous()
     max_blocks = physical_blocks.shape[0]
     capacity = index_key_ring.shape[1]
+    region_size = capacity if region_size is None else region_size
     assert capacity % region_size == 0
     # _compress_kernel reads the ring before _write_ring_kernel overwrites it.
     if max_blocks != 1:

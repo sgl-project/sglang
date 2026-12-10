@@ -1850,6 +1850,17 @@ class TestStep5Overrides(CustomTestCase):
         self.assertTrue(overrides["enable_multi_layer_eagle"])
         self.assertNotIn("enable_multi_layer_eagle", self._overrides())
 
+    def test_lowercase_algorithm_names_are_accepted(self):
+        for algorithm in ("eagle", "nextn"):
+            with self.subTest(algorithm=algorithm):
+                overrides = self._overrides(
+                    speculative_algorithm=algorithm,
+                    speculative_eagle_topk=1,
+                    speculative_num_steps=3,
+                    speculative_num_draft_tokens=4,
+                )
+                self.assertTrue(overrides["enable_multi_layer_eagle"])
+
     def test_mtp_rejects_unsupported_draft_shapes(self):
         for options in (
             dict(speculative_eagle_topk=2),

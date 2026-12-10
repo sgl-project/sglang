@@ -38,6 +38,7 @@ class Step5Config(PretrainedConfig):
         swiglu_limits: list[float] | None = None,
         swiglu_limits_shared: list[float] | None = None,
         sparse_config: dict[str, Any] | None = None,
+        num_nextn_predict_layers: int = 0,
         **kwargs: Any,
     ) -> None:
         self.hidden_size = hidden_size
@@ -69,6 +70,13 @@ class Step5Config(PretrainedConfig):
         self.swiglu_limits = swiglu_limits
         self.swiglu_limits_shared = swiglu_limits_shared
         self.sparse_config = sparse_config or {}
+        self.num_nextn_predict_layers = num_nextn_predict_layers
+        self.mtp_local_layer_ids = [
+            depth
+            for depth in range(num_nextn_predict_layers)
+            if self.layer_types is not None
+            and self.layer_types[num_hidden_layers + depth] == "sliding_attention"
+        ]
         super().__init__(**kwargs)
 
     def wrap_attention_backend(self, runner, full_attn_backend):
@@ -146,6 +154,14 @@ def parse_step5_attention_profile(config: Step5Config) -> Step5AttentionProfile:
     if unsupported:
         raise ValueError(f"Step5 kernels do not support {unsupported}")
     return profile
+
+
+def step5_verify_tokens(
+    *, speculative_algorithm: str | None, speculative_num_draft_tokens: int | None
+) -> int:
+    if speculative_algorithm is None:
+        return 1
+    return speculative_num_draft_tokens or 1
 
 
 def step5_ring_capacity(*, region_size: int, tokens_per_forward: int) -> int:
