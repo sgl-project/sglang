@@ -29,7 +29,8 @@ from sglang.test.test_marlin_utils import (
     marlin_quantize,
 )
 
-register_cuda_ci(est_time=654, stage="extra-a", runner_config="1-gpu-large")
+# A cold SM90 build spent about 25 minutes on the non-MXFP8 cases alone.
+register_cuda_ci(est_time=1500, stage="extra-a", runner_config="1-gpu-large")
 
 
 def stack_and_dev(tensors: list[torch.Tensor]):
