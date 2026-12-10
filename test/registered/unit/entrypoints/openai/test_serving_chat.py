@@ -182,7 +182,9 @@ class _MockTokenizerManager:
     """Minimal mock that satisfies OpenAIServingChat."""
 
     def __init__(self):
-        self.model_config = Mock(is_multimodal=False, vocab_size=32000)
+        self.model_config = Mock(
+            is_multimodal=False, vocab_size=32000, hf_eos_token_id=set()
+        )
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
             revision=None,

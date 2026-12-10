@@ -72,9 +72,14 @@ class StreamingParseResult:
 
 
 class BaseReasoningFormatDetector:
-    """Base class providing two sets of interfaces: one-time and streaming incremental."""
+    """Parse delimited reasoning, either all at once or incrementally.
 
-    _skipped_think_as_content = False
+    With ``eos_implies_content``, a forced block without an explicit opener or
+    closer is a skipped-think answer on natural EOS. Streaming keeps reasoning
+    immediate and replays it as content at EOS; already emitted deltas cannot
+    be retracted. Detectors whose own framing determines the channel disable
+    this fallback even when they reuse the base buffering or finish methods.
+    """
 
     def __init__(
         self,
@@ -90,6 +95,7 @@ class BaseReasoningFormatDetector:
         reasoning_default: str = "always",
         force_nonempty_content: bool = False,
         tool_start_at_line_start: bool = False,
+        eos_implies_content: bool = True,
     ):
         self.think_start_token = think_start_token
         self.think_end_token = think_end_token
@@ -112,6 +118,9 @@ class BaseReasoningFormatDetector:
         self._force_nonempty_content = force_nonempty_content
         self._accumulated_reasoning = ""
         self._finished_on_eos = False
+        self._eos_implies_content = eos_implies_content
+        # stripped_think_start can also mean a subclass disabled opener detection.
+        self._saw_think_start = False
 
         self.continue_final_message = continue_final_message
         if self.continue_final_message:
@@ -162,11 +171,29 @@ class BaseReasoningFormatDetector:
             ret.normal_text, ret.reasoning_text = ret.reasoning_text, ret.normal_text
         return ret
 
+    def set_finish_reason(
+        self,
+        finish_reason: Optional[dict],
+        eos_token_ids: Iterable[int],
+        stop_token_ids: Iterable[int] = (),
+    ) -> None:
+        # User stop tokens share FINISH_MATCHED_TOKEN with model EOS, including
+        # when a caller explicitly requests an EOS token as a stop token.
+        matched = finish_reason.get("matched") if finish_reason else None
+        self._finished_on_eos = bool(
+            finish_reason
+            and finish_reason.get("type") == "stop"
+            and isinstance(matched, int)
+            and matched in eos_token_ids
+            and matched not in stop_token_ids
+        )
+
     def _skipped_thinking(self) -> bool:
         return (
-            self._skipped_think_as_content
+            self._eos_implies_content
             and self.force_reasoning
             and self._finished_on_eos
+            and not self._saw_think_start
             and self.think_start_token not in self.previous_content
         )
 
@@ -221,7 +248,7 @@ class BaseReasoningFormatDetector:
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
             if end_idx == -1:
-                if self._skipped_thinking():
+                if self._skipped_thinking() and self.think_start_token not in text:
                     return StreamingParseResult(normal_text=processed_text)
                 # Assume reasoning was truncated before end token
                 return StreamingParseResult(
@@ -253,7 +280,7 @@ class BaseReasoningFormatDetector:
         """
         ret = self._parse_streaming_increment_impl(new_text)
         if self._force_nonempty_content or (
-            self._skipped_think_as_content and self.force_reasoning
+            self._eos_implies_content and self.force_reasoning
         ):
             if self._in_reasoning:
                 self._accumulated_reasoning += ret.reasoning_text
@@ -283,6 +310,7 @@ class BaseReasoningFormatDetector:
             # Write back, or stream_reasoning=False carries the token into finish().
             self._buffer = current_text
             self.stripped_think_start = True
+            self._saw_think_start = True
             self._in_reasoning = True
 
         end_idx = current_text.find(self.think_end_token) if self._in_reasoning else -1
@@ -379,7 +407,8 @@ class BaseReasoningFormatDetector:
         """Flush reasoning still buffered when the stream ends before the end token
         (e.g. max_tokens cut it short), instead of dropping it: the whole block under
         stream_reasoning=False, the held-back token suffix under stream_reasoning=True.
-        force_nonempty_content emits it as normal_text, else as reasoning_text."""
+        force_nonempty_content or skipped-thinking recovery can also replay
+        already streamed reasoning as normal_text."""
         if not self._in_reasoning:
             # Same as the reasoning-side flush below: a held-back slice that never
             # became a token is content.
@@ -475,6 +504,8 @@ class GigaChat4Detector(BaseReasoningFormatDetector):
             "</think>",
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
+            # Only the explicit think closer ends this template-controlled block.
+            eos_implies_content=False,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             thinks_internally=True,
@@ -685,6 +716,8 @@ class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
             ],
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
+            # Only the explicit think closer ends this template-controlled block.
+            eos_implies_content=False,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             thinks_internally=True,
@@ -962,6 +995,8 @@ class KimiK3Detector(BaseReasoningFormatDetector):
             think_excluded_tokens=think_excluded_tokens,
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
+            # XTML channel markers, not EOS alone, identify skipped thinking.
+            eos_implies_content=False,
             tool_start_token=TOOLS_OPEN,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
@@ -1218,33 +1253,10 @@ class Glm45Detector(BaseReasoningFormatDetector):
 
     GLM-4.5 uses `<tool_call>` as the tool start token to switch from reasoning mode to normal mode.
 
-    A template-opened block that never closes is treated as content only on
-    natural EOS. Streaming emits reasoning immediately, then repeats it as
-    content at EOS so clients that consume content receive the skipped-think answer.
-
     Args:
         stream_reasoning (bool): If False, accumulates reasoning content until the end tag.
             If True, streams reasoning content as it arrives.
     """
-
-    _skipped_think_as_content = True
-
-    def set_finish_reason(
-        self,
-        finish_reason: Optional[dict],
-        eos_token_ids: Iterable[int],
-        stop_token_ids: Iterable[int] = (),
-    ) -> None:
-        # User stop tokens share FINISH_MATCHED_TOKEN with model EOS, including
-        # when a caller explicitly requests an EOS token as a stop token.
-        matched = finish_reason.get("matched") if finish_reason else None
-        self._finished_on_eos = bool(
-            finish_reason
-            and finish_reason.get("type") == "stop"
-            and isinstance(matched, int)
-            and matched in eos_token_ids
-            and matched not in stop_token_ids
-        )
 
     def __init__(
         self,
@@ -1288,11 +1300,9 @@ class Ling3Detector(Glm45Detector):
 
     If non-streaming output only contains reasoning text and no tool call, Ling3
     moves that text into normal content as a client-experience fallback. Streaming
-    parsing still emits reasoning increments as they arrive because this parser
-    does not receive a final end-of-generation signal.
+    parsing emits reasoning increments immediately and flushes an unclosed block
+    as content at the end when ``force_nonempty_content`` is enabled.
     """
-
-    _skipped_think_as_content = False
 
     def __init__(
         self,
@@ -2980,10 +2990,8 @@ class ReasoningParser:
         self._stop_token_ids = getattr(request, "stop_token_ids", None) or ()
 
     def _set_finish_reason(self, finish_reason: Optional[dict]) -> None:
-        if (
-            isinstance(self.detector, Glm45Detector)
-            and self.detector._skipped_think_as_content
-        ):
+        # Framed parsers outside this hierarchy own their termination semantics.
+        if isinstance(self.detector, BaseReasoningFormatDetector):
             eos_token_ids = set(self._eos_token_ids or ())
             if self._tokenizer_eos_token_id is not None:
                 eos_token_ids.add(self._tokenizer_eos_token_id)
