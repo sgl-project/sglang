@@ -33,6 +33,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
 from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
 
@@ -924,7 +925,7 @@ def _mori_epv2_unsupported_reason(server_args: Any) -> str | None:
     # only known once cco is up, so init_mori_epv2_op checks that EP fits in it.
     if cfg.tp_size > 8 and not is_gfx1250_supported():
         return f"ep_size={cfg.tp_size} across hosts (EPv2 is validated within one host)"
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         return "SGLANG_USE_AITER=0 (EPv2 experts run on the aiter MoE runner)"
     if get_bool_env_var("MORI_ENABLE_SDMA", "false"):
         return "MORI_ENABLE_SDMA=1 (SDMA is EPv1-only)"

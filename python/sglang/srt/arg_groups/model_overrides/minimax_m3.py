@@ -9,7 +9,10 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.arg_groups.model_overrides import minimax_m3_hip as _hip
-from sglang.srt.configs.quant_utils import get_quantization_config
+from sglang.srt.configs.quant_utils import (
+    LOADER_RESOLVED_QUANT_METHODS,
+    get_quantization_config,
+)
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
@@ -51,7 +54,8 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         and not server_args._quantization_explicitly_unset
         and quant_method is not None
     ):
-        overrides["quantization"] = quant_method
+        if quant_method not in LOADER_RESOLVED_QUANT_METHODS:
+            overrides["quantization"] = quant_method
         quant_resolved = quant_method
 
     if quant_resolved == "minimax_m3_nvfp4":
@@ -127,6 +131,14 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             if cfg.moe_runner_backend == "auto":
                 overrides["moe_runner_backend"] = "deep_gemm"
         overrides.update(page_size=128)
+        # CUTLASS MXFP8 ships prebuilt and runs prefill faster; CuTe-DSL compiles
+        # one kernel per tuned tactic at every start but decodes large batches
+        # faster, so decode-only servers keep it.
+        if (
+            cfg.fp8_gemm_runner_backend == "auto"
+            and cfg.disaggregation_mode != "decode"
+        ):
+            overrides["fp8_gemm_runner_backend"] = "flashinfer_cutlass"
         if cfg.kv_cache_dtype == "auto":
             overrides["kv_cache_dtype"] = "fp8_e4m3"
         elif cfg.kv_cache_dtype != "fp8_e4m3":
