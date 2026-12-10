@@ -217,16 +217,12 @@ class DualGemm:
         self,
         x,
         gate_up_proj: "MergedColumnParallelLinear",
-        act_fn=None,
-        may_take_prefill: Optional[bool] = None,
+        act_fn,
+        may_take_prefill: bool,
     ) -> Optional[str]:
         """The kernel this call takes ("prefill", "mode"), or None for the caller's path.
-        ``may_take_prefill``: select() has checked the token gate and rejected short
-        batches on prefill-only layers."""
-        if may_take_prefill is None:
-            may_take_prefill = self._may_take_quack_prefill(x)
-            if self.mode is None and not may_take_prefill:
-                return None
+        Called by select() only, which has checked the token gate
+        (``may_take_prefill``) and rejected short batches on prefill-only layers."""
         input_tensor = x[0] if isinstance(x, tuple) else x
         if not input_tensor.is_cuda:
             # e.g. the CPU engine on a host that also has a CUDA GPU.
@@ -256,10 +252,6 @@ class DualGemm:
             )
             return "mode" if ok else None
         return "mode" if 1 <= input_tensor.shape[0] <= self.max_tokens else None
-
-    def _may_take_quack_prefill(self, x) -> bool:
-        min_tokens = self.quack_prefill_min_tokens
-        return min_tokens is not None and _reaches_prefill_gate(x, min_tokens)
 
     def select(
         self, x, gate_up_proj: "MergedColumnParallelLinear", act_fn=None

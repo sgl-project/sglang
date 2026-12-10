@@ -231,13 +231,13 @@ class TestDualGemm(CustomTestCase):
             _forward_mode(ForwardMode.EXTEND),
         ):
             self.assertFalse(
-                mlp.dual_gemm._select(x[:63], mlp.gate_up_proj) == "prefill"
+                mlp.dual_gemm.select(x[:63], mlp.gate_up_proj) == "prefill"
             )
             self.assertFalse(
-                mlp.dual_gemm._select(x[:16], mlp.gate_up_proj) == "prefill"
+                mlp.dual_gemm.select(x[:16], mlp.gate_up_proj) == "prefill"
             )
             self.assertTrue(mlp.dual_gemm.can_run(x[:16], mlp.gate_up_proj))
-            self.assertTrue(mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill")
+            self.assertTrue(mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill")
             gate_up, _ = mlp.gate_up_proj(x)
             expected, _ = mlp.down_proj(mlp.act_fn(gate_up))
             with patch(
@@ -258,7 +258,7 @@ class TestDualGemm(CustomTestCase):
         )
         with torch.inference_mode(), get_parallel().override(tp_group=object()):
             # No published batch, as in decode CUDA-graph capture.
-            self.assertFalse(mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill")
+            self.assertFalse(mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill")
             for mode in (
                 ForwardMode.DECODE,
                 ForwardMode.TARGET_VERIFY,
@@ -267,7 +267,7 @@ class TestDualGemm(CustomTestCase):
             ):
                 with self.subTest(mode=mode.name), _forward_mode(mode):
                     self.assertFalse(
-                        mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill"
+                        mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill"
                     )
                     self.assertFalse(mlp.dual_gemm.can_run(x, mlp.gate_up_proj))
             with _forward_mode(ForwardMode.DECODE):
@@ -282,7 +282,7 @@ class TestDualGemm(CustomTestCase):
             for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
                 with self.subTest(mode=mode.name), _forward_mode(mode):
                     self.assertTrue(
-                        mlp.dual_gemm._select(x, mlp.gate_up_proj) == "prefill"
+                        mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill"
                     )
 
     def test_quack_prefill_skips_dp_padded_decode(self):
@@ -301,7 +301,7 @@ class TestDualGemm(CustomTestCase):
             get_parallel().override(tp_group=object()),
             get_forward().scoped(forward_batch=padded),
         ):
-            self.assertNotEqual(mlp.dual_gemm._select(x, mlp.gate_up_proj), "prefill")
+            self.assertNotEqual(mlp.dual_gemm.select(x, mlp.gate_up_proj), "prefill")
 
     def test_cpu_input_keeps_unfused_path(self):
         """A CPU tensor (the CPU engine on a host with a CUDA GPU) never takes a
