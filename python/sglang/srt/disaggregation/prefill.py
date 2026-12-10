@@ -524,7 +524,17 @@ class PrefillBootstrapQueue:
             storage=storage,
         )
         if not self.is_mla_backend:
-            kv_args.kv_head_num = self.token_to_kv_pool.head_num
+            kv_pool_for_heads = self.token_to_kv_pool.layer_router.view(
+                IdSpaceKind.FULL
+            )
+            kv_args.kv_cache_layout = getattr(
+                kv_pool_for_heads, "kv_cache_layout", "nhd"
+            )
+            kv_args.kv_head_num = getattr(
+                kv_pool_for_heads,
+                "head_num",
+                getattr(self.token_to_kv_pool, "head_num", 0),
+            )
             kv_args.total_kv_head_num = (
                 self.scheduler.model_config.get_total_num_kv_heads()
             )
@@ -1579,9 +1589,9 @@ class SchedulerDisaggregationPrefillMixin:
                 # In non-overlap-mode, KV is sent in process_prefill_chunk
                 # Only send when req's sender is initialized
                 if get_schedule().launches_before_result and not req.pending_bootstrap:
-                    assert req.metadata_buffer_index >= 0, (
-                        f"Req {req.rid} does not have metadata buffer allocated"
-                    )
+                    assert (
+                        req.metadata_buffer_index >= 0
+                    ), f"Req {req.rid} does not have metadata buffer allocated"
                     self.send_kv(req, end_idx=req.end_send_idx)
                 req.time_stats.set_last_chunked_prefill_finish_time()
 

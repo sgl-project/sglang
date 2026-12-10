@@ -323,9 +323,9 @@ class DecodeReqToTokenPool:
         # Indices of reqs that already have a req_pool_idx and will reuse
         # their existing slot (e.g. chunked prefill continuing across chunks).
         reusing = [i for i, r in enumerate(reqs) if r.kv.holds_kv]
-        assert all(reqs[i].kv.kv_allocated_len > 0 for i in reusing), (
-            "a reused row must carry allocated KV"
-        )
+        assert all(
+            reqs[i].kv.kv_allocated_len > 0 for i in reusing
+        ), "a reused row must carry allocated KV"
 
         need_size = len(reqs) - len(reusing)
         if need_size > len(self.free_slots):
@@ -624,6 +624,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "SGLANG_DISAGG_STAGING_BUFFER is designed for non-MLA models "
                 "(e.g. GQA, MHA). MLA models should not set this flag."
             )
+        if self.enable_staging and get_parallel().attn_dcp_size > 1:
+            logger.warning(
+                "Disabling SGLANG_DISAGG_STAGING_BUFFER on decode because "
+                "dcp_size=%d uses DCP pack buffers directly.",
+                get_parallel().attn_dcp_size,
+            )
+            self.enable_staging = False
         self.kv_manager = self._init_kv_manager()
         if self.enable_staging:
             self.transfer_queue._init_staging_handler(self.kv_manager)
@@ -968,6 +975,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             transfer_backend=self.transfer_backend,
         )
         kv_args.page_size = self.token_to_kv_pool.page_size
+        if not self.is_mla_backend:
+            kv_pool_for_heads = self.token_to_kv_pool.layer_router.view(
+                IdSpaceKind.FULL
+            )
+            kv_args.kv_cache_layout = getattr(
+                kv_pool_for_heads, "kv_cache_layout", "nhd"
+            )
+            per_rank_kv_heads = getattr(kv_pool_for_heads, "head_num", 0)
+            if per_rank_kv_heads > 0:
+                kv_args.kv_head_num = per_rank_kv_heads
+                kv_args.total_kv_head_num = (
+                    self.scheduler.model_config.get_total_num_kv_heads()
+                )
 
         kv_args.aux_data_ptrs, kv_args.aux_data_lens, kv_args.aux_item_lens = (
             self.metadata_buffers.get_buf_infos()
@@ -1147,17 +1167,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         # Staging buffer setup (only when heterogeneous TP staging is enabled)
         if self.enable_staging and not self.is_mla_backend:
-            kv_pool_for_heads = self.token_to_kv_pool.layer_router.view(
-                IdSpaceKind.FULL
-            )
-            per_rank_kv_heads = getattr(kv_pool_for_heads, "head_num", 0)
-            if per_rank_kv_heads > 0:
-                kv_args.kv_head_num = per_rank_kv_heads
-                kv_args.total_kv_head_num = (
-                    self.scheduler.model_config.get_total_num_kv_heads()
-                )
             if hasattr(kv_manager, "set_kv_buffer_tensors"):
-                kv_pool = kv_pool_for_heads
+                kv_pool = self.token_to_kv_pool.layer_router.view(IdSpaceKind.FULL)
                 staging_slots = build_staging_slot_metadata(
                     kv_layer_ids=kv_args.kv_layer_ids,
                     num_draft_entries=num_draft_entries,
@@ -3118,9 +3129,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self.req_to_token_pool, self.token_to_kv_pool_allocator
         ).acquire([req])
 
-        assert req_pool_indices is not None, (
-            "req_pool_indices is full! There is a bug in memory estimation."
-        )
+        assert (
+            req_pool_indices is not None
+        ), "req_pool_indices is full! There is a bug in memory estimation."
 
         fill_len = pre_alloc_fill_len(req)
         req.kv.commit_prealloc(fill_len)
@@ -3474,7 +3485,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self.spec_algorithm = scheduler.spec_algorithm
         # Prefill layouts whose digests cannot be compared, logged once each.
         self._skipped_checksum_signatures: set = set()
-        self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+        self.enable_staging = (
+            envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            and get_parallel().attn_dcp_size == 1
+        )
         self.staging_handler = None
         self.enable_deferred_kv_release = (
             envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
@@ -3647,9 +3661,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 top_logprobs_idx = output_top_logprobs_idx[:top_logprobs_num].tolist()
             sampling_mask_idx = sampling_mask_logprobs = None
             if req.return_sampling_mask:
-                assert output_token_sampling_mask_idx is not None, (
-                    "sampling mask buffer disabled on decode side"
-                )
+                assert (
+                    output_token_sampling_mask_idx is not None
+                ), "sampling mask buffer disabled on decode side"
                 sampling_mask_len = int(output_token_sampling_mask_len[0].item())
                 num_logprobs = (
                     sampling_mask_len if req.sampling_logprobs_mode == "support" else 1
