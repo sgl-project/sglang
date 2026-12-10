@@ -173,6 +173,9 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         mgr.enable_unified_memory = False
         mgr.pp_size = 1
         mgr.attn_tp_size = 4
+        mgr.attn_tp_rank = 0
+        mgr.attn_cp_size = 1
+        mgr.attn_cp_rank = 0
         mgr.prep_handles = {}
         mgr._prepared_state_plans = {}
         mgr._state_layout_rejections = {}
@@ -197,17 +200,36 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         )
         return mgr
 
-    def _send(self, mgr, src_rows, dst_rows, decode_tp_size=4, dst_lens=None):
-        return list(
-            mgr.maybe_send_extra(
-                peer_name="decode",
-                prefill_state_indices=[src_rows, [1]],
-                dst_state_data_ptrs=[[0x40000, 0x50000], [0x60000]],
-                dst_state_indices=[dst_rows, [2]],
-                decode_tp_size=decode_tp_size,
-                dst_state_item_lens=dst_lens or [[16, 16], [4]],
+    def _send(
+        self,
+        mgr,
+        src_rows,
+        dst_rows,
+        decode_tp_size=4,
+        dst_lens=None,
+        group_sharing=False,
+    ):
+        with get_context().override_server_args(
+            enable_cp_tp_group_sharing=group_sharing
+        ):
+            return list(
+                mgr.maybe_send_extra(
+                    peer_name="decode",
+                    prefill_state_indices=[src_rows, [1]],
+                    dst_state_data_ptrs=[[0x40000, 0x50000], [0x60000]],
+                    dst_state_indices=[dst_rows, [2]],
+                    decode_tp_size=decode_tp_size,
+                    dst_state_item_lens=dst_lens or [[16, 16], [4]],
+                )
             )
-        )
+
+    def test_cp_tp_group_sharing_pairs_by_the_registered_tp(self):
+        """A CP-TP group-sharing prefill (attention TP 1, CP 4) registers TP 4,
+        so its MHA ring rows go to a TP-4 decode unsliced."""
+        mgr = self._manager()
+        mgr.attn_tp_size, mgr.attn_cp_size = 1, 4
+        self._send(mgr, [5, 6], [9, 10], group_sharing=True)
+        self.assertEqual(len(mgr.agent.get_xfer_descs_calls), 4)
 
     def test_wrapped_rows_and_floor_use_each_peers_physical_indices(self):
         """Neither wrapped ring rows nor the single-buffer floor may be split as MHA KV."""

@@ -494,8 +494,12 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertIsNone(reason)
 
     def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
-        for paged, dst_tp, rejected in ((True, 2, False), (True, 4, True)):
-            with self.subTest(paged=paged, dst_tp=dst_tp):
+        # (dst TP, CP-TP group sharing, rejected). Under group sharing the
+        # prefill registers CP rank r as TP rank r of a CP-size TP group.
+        cases = ((2, False, False), (4, False, True), (4, True, False), (2, True, True))
+        for dst_tp, group_sharing, rejected in cases:
+            with self.subTest(dst_tp=dst_tp, group_sharing=group_sharing):
+                paged = True
                 manager = object.__new__(MooncakeKVManager)
                 manager.kv_args = SimpleNamespace(
                     state_types=[StateType.DRAFT_RING, StateType.REQUEST_ROW],
@@ -511,7 +515,11 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.is_hybrid_mla_backend = False
                 manager.pp_size = 1
                 manager.state_tp_size = 2
-                manager.attn_tp_size = 2
+                # Group sharing: attention TP 1 over a CP-4 group.
+                manager.attn_tp_size = 1 if group_sharing else 2
+                manager.attn_tp_rank = 0
+                manager.attn_cp_size = 4 if group_sharing else 1
+                manager.attn_cp_rank = 0
                 registration_info = SimpleNamespace(
                     mooncake_session_id="decode",
                     dst_attn_tp_size=dst_tp,
@@ -527,6 +535,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 with get_context().override_server_args(
                     enable_unified_memory=False,
                     speculative_algorithm="DFLASH",
+                    enable_cp_tp_group_sharing=group_sharing,
                 ):
                     fully_checked, reason = manager._validate_peer_state_layout(
                         registration_info
