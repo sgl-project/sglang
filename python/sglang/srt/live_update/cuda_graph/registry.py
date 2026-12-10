@@ -41,6 +41,10 @@ class GraphEntry:
     installed: int = (
         0  # CUgraphExec we instantiated and installed in place of torch's; 0 for none
     )
+    # A template copy of torch's own executable while ``installed`` stands in for it. The executable stays alive
+    # under the shadow until the graph is reset, so the kernels it launches stay referenced. Set when the receipt
+    # that displaced it is retired (CudaGraphUpdater.retire); until then that receipt records it.
+    dormant: object = None
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -111,6 +115,8 @@ class GraphRegistry:
                 continue
             if e.installed:
                 driver.destroy_exec(e.installed)
+            if e.dormant is not None:
+                driver.destroy_graph(e.dormant)
             driver.destroy_graph(e.template)
         self._entries = alive
         return alive
@@ -184,6 +190,9 @@ class GraphRegistry:
         installed = self.uninstall(entry)
         if installed:
             driver.destroy_exec(installed)
+        if entry.dormant is not None:
+            driver.destroy_graph(entry.dormant)
+            entry.dormant = None
         type(g).reset(g)
 
 

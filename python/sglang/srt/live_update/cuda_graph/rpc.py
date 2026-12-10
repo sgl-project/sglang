@@ -10,12 +10,13 @@ is one commit on an idle engine, and switching a Python call site stands in for 
         call_site="sglang.srt.layers.activation:silu_and_mul",
         shapes=[[8, 6144], [256, 6144]], pdl_safe=True, out="/tmp/swap.json")
 
-Ops: inventory, plan, swap, edit, compact, undo, bench. The KV cache is flushed after every op that changes what
+Ops: inventory, plan, swap, edit, compact, undo, bench, retire, references, release. The KV cache is flushed after every op that changes what
 the graphs compute, as the Model Forward level does.
 """
 
 from __future__ import annotations
 
+import collections
 import functools
 import importlib
 import json
@@ -25,11 +26,12 @@ from typing import Callable, Optional
 import msgspec
 import torch
 
-from sglang.srt.live_update.cuda_graph import registry
+from sglang.srt.live_update.cuda_graph import driver, registry
 from sglang.srt.live_update.cuda_graph.probe import probe, swap_from_probes
 from sglang.srt.live_update.cuda_graph.rank import GraphStep
 from sglang.srt.live_update.cuda_graph.spec import (
     EditKind,
+    GraphUpdateRefused,
     LaunchOverride,
     TopologyEdit,
 )
@@ -170,6 +172,35 @@ def _bench(step: GraphStep, p: dict) -> dict:
     )
 
 
+def _retire(step: GraphStep, p: dict) -> dict:
+    """Make all but the newest ``keep`` commits permanent; their call sites stay switched."""
+    n = step.retire(keep=p.get("keep", 0))
+    del _SITES[:n]
+    return dict(retired=n, pending=len(_SITES))
+
+
+def _references(step: GraphStep, p: dict) -> dict:
+    """Graph nodes that can still launch each kernel, pending undos included, by kernel name."""
+    names: collections.Counter = collections.Counter()
+    for func, n in step.references().items():
+        names[driver.func_name(func)] += n
+    return dict(nodes=dict(names))
+
+
+def _release(step: GraphStep, p: dict) -> dict:
+    """Unload the module of the op ``kernel_of`` with the callable ``release`` once no graph can launch it.
+
+    ``release`` stands in for ``KernelAdapter.release``: it drops every reference to the module and unloads it.
+    """
+    kernels = [ref for ref, _ in probe(_calls(p["kernel_of"], p)[0])]
+    unload = getattr(*_resolve(p["release"]))
+    try:
+        result = step.release(kernels, unload)
+    except GraphUpdateRefused as exc:
+        return dict(released=False, reasons=str(exc))
+    return dict(released=True, result=result)
+
+
 _OPS = dict(
     inventory=_inventory,
     plan=_plan,
@@ -178,8 +209,11 @@ _OPS = dict(
     compact=_compact,
     undo=_undo,
     bench=_bench,
+    retire=_retire,
+    references=_references,
+    release=_release,
 )
-_READ_ONLY = ("inventory", "plan")
+_READ_ONLY = ("inventory", "plan", "retire", "references", "release")
 
 
 def handle(

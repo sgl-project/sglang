@@ -10,7 +10,9 @@
                         swap.apply(...); previous = adapter.activate(builds); resets.run_resets(); s.flush_cache()
     REBUILD_AND_VERIFY  stages.rebuild(scheduler=s, rerun=graphs.stage_rerun(plan), baseline_signature=baseline)
                         graphs.rebuild(scheduler=s)      # PATCH / REINSTANTIATE / KEEP; nothing after RECAPTURE
-    FINALIZE            the receipt stays for the rollback of this commit
+    FINALIZE            the receipt stays for the rollback of this commit; once the commit can no longer roll back:
+                        graphs.retire(keep=...)                   # frees what only undo needed
+                        release_builds(graphs, adapters, superseded)  # unloads builds no graph can launch
     UNDO                graphs.undo() when the graphs were never released; after RECAPTURE the ranks
                         warm-restart from the old tree, as before
 
@@ -20,11 +22,18 @@ and KEEP touch only local graphs, and each rank may apply its own.
 
 from __future__ import annotations
 
-from typing import Optional, Protocol, Sequence, runtime_checkable
+import collections
+import gc
+from typing import Callable, Optional, Protocol, Sequence, TypeVar, runtime_checkable
 
+import torch
+
+from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphAction,
     GraphPlan,
+    GraphUpdateRefused,
+    KernelRef,
     KernelSwap,
     TopologyEdit,
 )
@@ -44,6 +53,18 @@ class GraphAwareKernelAdapter(Protocol):
     ) -> Optional[list[KernelSwap]]:
         """The swaps that switching from ``previous`` to ``builds`` amounts to in captured graphs, or None when
         the builds do not map one kernel to one kernel with the same arguments."""
+
+
+@runtime_checkable
+class ReleasableKernelAdapter(Protocol):
+    """Optional for a KernelAdapter: name one loaded function of each build, so the CUDA graph step can tell
+    whether a captured graph can still launch code of its module before ``KernelAdapter.release`` unloads it."""
+
+    def graph_kernels(self, builds: Sequence[KernelBuild]) -> list[KernelRef]:
+        """A function of every module ``builds`` were loaded into (with its CUfunction handle)."""
+
+
+T = TypeVar("T")
 
 
 def graph_swaps(
@@ -120,3 +141,63 @@ class GraphStep:
         receipt = self._receipts.pop()
         self.updater.undo(receipt)
         return receipt
+
+    def retire(self, *, keep: int = 0) -> int:
+        """Make all but the newest ``keep`` receipts permanent (they can no longer be undone); returns how many."""
+        n = max(len(self._receipts) - keep, 0)
+        for receipt in self._receipts[:n]:
+            self.updater.retire(receipt)
+        del self._receipts[:n]
+        return n
+
+    def references(self) -> collections.Counter:
+        """CUfunction handle -> graph nodes that can still launch it, pending undos included."""
+        return self.updater.references(self._receipts)
+
+    def release_blockers(self, kernels: Sequence[KernelRef]) -> tuple[str, ...]:
+        """Why the modules ``kernels`` were loaded from cannot be unloaded yet; empty when no registered graph,
+        executable shadowed by an installed one, or pending undo can launch any function of those modules."""
+        reasons = list(self.updater.registry.unpatchable())
+        if any(not k.func for k in kernels):
+            reasons.append("a kernel to release has no CUfunction handle")
+        if reasons:
+            return tuple(reasons)
+        gc.collect()  # graphs only garbage still holds release their executables and entries
+        modules = {driver.func_module(k.func) for k in kernels}
+        held: collections.Counter = collections.Counter()
+        for func, n in self.references().items():
+            if driver.func_module(func) in modules:
+                held[driver.func_name(func)] += n
+        return tuple(f"{n} graph nodes can still launch {name}" for name, n in held.items())
+
+    def release(self, kernels: Sequence[KernelRef], unload: Callable[[], T]) -> T:
+        """Run ``unload`` for the modules of ``kernels`` once no captured graph can launch them."""
+        reasons = self.release_blockers(kernels)
+        if reasons:
+            raise GraphUpdateRefused("; ".join(reasons))
+        torch.cuda.synchronize()  # replays in flight may still run the module's kernels
+        try:
+            return unload()
+        finally:
+            driver.forget_functions()
+
+
+def release_builds(
+    step: GraphStep,
+    adapters: Sequence[KernelAdapter],
+    builds: Sequence[KernelBuild],
+) -> list[KernelBuild]:
+    """Unload ``builds`` (neither bound nor kept for rollback) that no captured graph can launch; returns the
+    builds released. Builds of an adapter that cannot name their kernels stay loaded until a warm restart."""
+    released: list[KernelBuild] = []
+    for adapter in adapters:
+        mine = [b for b in builds if adapter.owns(b.path)]
+        if not mine or not isinstance(adapter, ReleasableKernelAdapter):
+            continue
+        try:
+            released += step.release(
+                adapter.graph_kernels(mine), lambda: adapter.release(mine)
+            )
+        except GraphUpdateRefused:
+            continue
+    return released
