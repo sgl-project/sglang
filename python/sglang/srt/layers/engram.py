@@ -1173,10 +1173,14 @@ def resolve_engram_config(columns: int) -> EngramConfig:
     lookup = EngramLookup.ALL_REDUCE
     # Measured on GB300, B300 and H200 at TP 2-8 and DP 8-32, reading the owner's
     # shard in place was faster than every collective, for prefill and decode.
+    # Peer shards allocate raw CUDA VMM outside torch_memory_saver, so skip when
+    # memory saver is enabled.
+    memory_saver = get_exec().features.enable_memory_saver
     if (
         config.placement == EngramPlacement.GPU
         and is_cuda()
         and tp > 1
+        and not memory_saver
         and _tp_in_one_nvlink_domain()
     ):
         lookup = EngramLookup.PEER_READ
@@ -1192,7 +1196,9 @@ def resolve_engram_config(columns: int) -> EngramConfig:
         lookup = EngramLookup.ALL_TO_ALL
     config = dataclasses.replace(config, lookup=lookup)
     get_context().override("resolve_engram_config", engram_config=config)
-    logger.info("Engram lookup auto -> %s", lookup)
+    logger.info(
+        "Engram lookup auto -> %s (enable_memory_saver=%s)", lookup, memory_saver
+    )
     return config
 
 
