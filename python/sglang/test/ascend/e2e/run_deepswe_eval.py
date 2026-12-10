@@ -229,14 +229,23 @@ AGENT_TIMEOUT_SEC = int(os.environ.get("DEEPSWE_AGENT_TIMEOUT_SEC", "21600"))
 
 
 def _agent_timeout_patch(timeout_sec):
+    # evalscope 1.15 imports AgentConfig inside `_run_pier_job`, so patching the
+    # pier module is what takes effect; newer evalscope versions bind the name
+    # at module import, so patch that alias too when it exists.
     return (
         "try:\n"
-        "    from evalscope.benchmarks.deep_swe import deep_swe_adapter as _dsa\n"
-        "    _orig_agent_config = _dsa.AgentConfig\n"
+        "    import pier.models.trial.config as _ptc\n"
+        "    _orig_agent_config = _ptc.AgentConfig\n"
         "    def _agent_config(*args, **kwargs):\n"
         f"        kwargs.setdefault('override_timeout_sec', {float(timeout_sec)})\n"
         "        return _orig_agent_config(*args, **kwargs)\n"
-        "    _dsa.AgentConfig = _agent_config\n"
+        "    _ptc.AgentConfig = _agent_config\n"
+        "    try:\n"
+        "        from evalscope.benchmarks.deep_swe import deep_swe_adapter as _dsa\n"
+        "        if hasattr(_dsa, 'AgentConfig'):\n"
+        "            _dsa.AgentConfig = _agent_config\n"
+        "    except Exception:\n"
+        "        pass\n"
         f"    print('[env] pier agent timeout override: {timeout_sec}s')\n"
         "except Exception as exc:\n"
         "    raise RuntimeError(f'failed to patch pier agent timeout: {exc}')\n"
