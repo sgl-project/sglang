@@ -186,11 +186,9 @@ def _max_buffer_rows() -> int:
     return int(schedule.max_prefill_tokens or 0)
 
 
-# Cached for a name without multicast, so its rendezvous runs once.
-_NO_MULTICAST = object()
-
-
-def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
+def _create_buffer(
+    name: str, width: int, dtype: torch.dtype, group_name: str
+) -> _Buffer | Literal[False]:
     """One symmetric buffer, rendezvoused once. ``empty_strided_p2p`` skips the
     caching allocator, so this is right for a persistent buffer only."""
     import torch.distributed as dist
@@ -225,7 +223,7 @@ def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
             width,
             region.numel() * region.element_size() / (1024 * 1024),
         )
-        return _NO_MULTICAST
+        return False
     buf = _Buffer(
         region=region,
         base=int(region.data_ptr()),
@@ -290,15 +288,16 @@ class SymmBuffer(msgspec.Struct, frozen=True, kw_only=True):
             f"k3_symm:{self.name}",
             lambda: _create_buffer(self.name, self.width, self.dtype, group_name),
         )
-        if buf is not _NO_MULTICAST:
+        # Cached as False without multicast, so the rendezvous runs once per name.
+        if buf is not False:
             return buf
         if not self.fallback:
             raise RuntimeError(f"K3 symm buffer {self.name!r} has no multicast mapping")
         return None
 
 
-# In request order, which finalize_buffers keeps within each kind.
-_REQUESTS: dict[str, SymmBuffer] = {}
+def _requests() -> dict[str, SymmBuffer]:
+    return ctx.get_buffer("k3_symm_requests", dict)
 
 
 def request_buffer(
@@ -311,9 +310,10 @@ def request_buffer(
 ) -> SymmBuffer:
     """The handle for buffer ``name``. ``fallback``: the caller has an NCCL path
     and reads it with :meth:`SymmBuffer.try_rows`."""
-    held = _REQUESTS.get(name)
+    requests = _requests()
+    held = requests.get(name)
     if held is None:
-        held = _REQUESTS[name] = SymmBuffer(
+        held = requests[name] = SymmBuffer(
             name=name,
             width=width,
             dtype=dtype,
@@ -325,13 +325,14 @@ def request_buffer(
 
 
 def finalize_buffers(*, fallback: bool) -> None:
-    """Bind the TP workspace and the requested buffers now (collective): those
-    without an NCCL path first, then, with ``fallback``, the others."""
+    """Bind the TP workspace and the requested buffers now, in request order
+    (collective): those without an NCCL path first, then, with ``fallback``, the
+    others."""
     state = _get_state()
     if state is None:
         return
     state.lease.finalize()
-    for buf in sorted(_REQUESTS.values(), key=lambda b: b.fallback):
+    for buf in sorted(_requests().values(), key=lambda b: b.fallback):
         if fallback or not buf.fallback:
             buf._bind()
 
