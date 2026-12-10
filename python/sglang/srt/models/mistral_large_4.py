@@ -648,6 +648,12 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
                 )
             self._refresh_lerope()
         self._check_indexer_ssmax_positive()
+
+    def post_load_weights(
+        self, is_nextn: bool = False, weight_names: Optional[Iterable[str]] = None
+    ) -> None:
+        super().post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+        # Weight updates that bypass load_weights (P2P/RDMA) run only this hook.
         for attn in self.model.local_attention_layers():
             if attn._dcp_v_weights is not None:
                 attn._prepare_dcp_v_weights(get_parallel().dcp_group)

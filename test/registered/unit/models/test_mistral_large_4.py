@@ -14,6 +14,7 @@ import sglang.srt.layers.linear as linear_mod
 import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
 import sglang.srt.model_loader.weight_utils as weight_utils_mod
 import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
+import sglang.srt.models.mistral_large_4 as ml4_mod
 from sglang.srt.configs.model_config import is_mistral_large_4
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.utils import (
@@ -570,6 +571,45 @@ class TestMistralLarge4PipelineParallel(CustomTestCase):
         # ML4 has 36 layer groups: [0]..[34] and [35..71].
         with self.assertRaisesRegex(ValueError, r"Cannot split 36 .* into 37"):
             get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
+
+
+class TestMistralLarge4DcpVWeights(CustomTestCase):
+    def test_post_load_hook_refreshes_gathered_w_vc_in_place(self):
+        """A weight update that runs only post_load_weights (P2P/RDMA) must refresh the
+        gathered DCP W_UV buffer in place, at the address a captured graph reads."""
+        heads, qk_nope, v_dim, rank = 2, 3, 4, 5
+        attn = object.__new__(MistralLarge4AttentionMLA)
+        nn.Module.__init__(attn)
+        attn.kv_b_proj = SimpleNamespace(
+            weight=torch.randn(heads * (qk_nope + v_dim), rank, dtype=torch.bfloat16),
+            quant_method=None,
+        )
+        attn.qk_nope_head_dim, attn.v_head_dim = qk_nope, v_dim
+        attn.w_kc = attn.w_vc = attn.w_scale = None
+        language_model = object.__new__(ml4_mod.MistralLarge4Model)
+        nn.Module.__init__(language_model)
+        language_model.layers = [SimpleNamespace(self_attn=attn)]
+        language_model.start_layer, language_model.end_layer = 0, 1
+        model = object.__new__(ml4_mod.MistralLarge4ForCausalLM)
+        nn.Module.__init__(model)
+        model.model = language_model
+        # DCP2: the peer rank's heads follow this rank's.
+        dcp_group = SimpleNamespace(all_gather=lambda t, dim: torch.cat([t, -t], dim))
+
+        with patch.object(
+            ml4_mod, "get_parallel", return_value=SimpleNamespace(dcp_group=dcp_group)
+        ):
+            model.post_load_weights()
+            gathered = attn._prepare_dcp_v_weights(dcp_group)
+            address = gathered.data_ptr()
+            new_weight = torch.randn_like(attn.kv_b_proj.weight)
+            attn.kv_b_proj.weight.copy_(new_weight)
+            model.post_load_weights()
+
+        w_vc = new_weight.unflatten(0, (heads, qk_nope + v_dim))[:, qk_nope:]
+        w_vc = w_vc.transpose(1, 2)
+        self.assertEqual(attn._dcp_v_weights.data_ptr(), address)
+        self.assertTrue(torch.equal(attn._dcp_v_weights, torch.cat([w_vc, -w_vc])))
 
 
 if __name__ == "__main__":
