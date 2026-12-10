@@ -4,6 +4,10 @@ import unittest
 
 import torch
 
+from sglang.kernels.ops.speculative.topk1 import (
+    DRAFT_TOPK1_NAN_SCORE,
+    draft_topk1_postprocess,
+)
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
@@ -57,6 +61,27 @@ class TestShardedGreedy(CustomTestCase):
         want = torch.argmax(full.float(), dim=-1)
         for split in (False, True):
             self.assertTrue(torch.equal(_sharded_tokens(full, 8, split=split), want))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+class TestShardKeysNanScore(CustomTestCase):
+    def test_the_draft_nan_score_keys_the_draft_top1_token(self):
+        """With the draft top-1's NaN score a key names draft_topk1_postprocess's
+        token: a NaN beats the -inf columns; by default a NaN never wins."""
+        logits = torch.full((2, 3000), float("-inf"), device="cuda")
+        logits[0, 7] = float("nan")
+        logits[1, 5], logits[1, 9] = float("nan"), 2.0
+        shard = VocabShard(start=0, valid=3000, vocab_size=3000)
+
+        def tokens(**kw):
+            key = shard_keys(logits, shard, **kw)
+            return (4294967295 - (key & 4294967295)).tolist()
+
+        positions = torch.zeros(2, dtype=torch.long, device="cuda")
+        _, expected = draft_topk1_postprocess(logits, positions)
+        self.assertEqual(tokens(nan_score=DRAFT_TOPK1_NAN_SCORE.value), [7, 9])
+        self.assertEqual(expected.view(-1).tolist(), [7, 9])
+        self.assertEqual(tokens(), [0, 9])
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")

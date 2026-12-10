@@ -48,6 +48,7 @@ from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
 )
+from sglang.kernels.plugin_kernels.nvidia.spec import SharedOutputFold
 from sglang.srt.batch_overlap.single_batch_overlap import SboFlags, compute_overlap_args
 from sglang.srt.batch_overlap.two_batch_overlap import (
     MaybeTboDeepEPDispatcher,
@@ -160,7 +161,10 @@ from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     maybe_fuse_routed_scale_and_shared_add,
     routed_hidden_size,
 )
-from sglang.srt.layers.quantization.unquant import prefer_bf16_splitk_over_fused_a
+from sglang.srt.layers.quantization.unquant import (
+    UnquantizedLinearMethod,
+    prefer_bf16_splitk_over_fused_a,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope_wrapper
 from sglang.srt.layers.utils import PPMissingLayer
@@ -388,6 +392,11 @@ class DeepseekV2MLP(nn.Module):
             out, _ = self.down_proj((out_fp4, out_scale))
             return out
 
+        if gateup_pre_quant is None and not isinstance(x, tuple):
+            act = _megakernel_gate_up_act(self, x)
+            if act is not None:
+                return self.down_proj(act)[0]
+
         if gateup_pre_quant is not None:
             # SGLANG_OPT_MOE_QUANT_ONCE: reuse the caller's per-token-group-128
             # fp8 (q, scale) of x for the gate_up GEMM instead of re-quantizing
@@ -520,6 +529,47 @@ class DeepseekV2MLP(nn.Module):
         return x
 
 
+def _megakernel_gate_up_act(
+    mlp: DeepseekV2MLP, x: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's SiLU-mul of the gate_up projection, on the plain
+    unquantized gate_up + SiLU-mul path, or None."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mlp_gate_up_act is None:
+        return None
+    if not (
+        isinstance(mlp.gate_up_proj.quant_method, UnquantizedLinearMethod)
+        and isinstance(mlp.act_fn, SiluAndMul)
+        and mlp.swiglu_limit is None
+        and not (_is_sail and mlp.allow_fused_down)
+    ):
+        return None
+    return slots.mlp_gate_up_act(mlp, x)
+
+
+def _megakernel_shared_output_fold(
+    moe: DeepseekV2MoE,
+    shared_output: Optional[torch.Tensor],
+    shared_event: Optional[torch.cuda.Event],
+) -> Optional[SharedOutputFold]:
+    """A covered megakernel step's fold of the shared experts' output into the MoE
+    combine, where SGLang would add the routed output into it unscaled."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.moe_shared_output_fold is None:
+        return None
+    # A reduced MoE output would add shared_output once per rank.
+    if (
+        shared_output is None
+        or not moe.routed_scaling_factor_fused_in_topk
+        or moe.experts.reduce_results
+        or envs.SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO.get()
+    ):
+        return None
+    # A breakable graph's MoE call is an eager break; the shared stream joined before.
+    ready_event = None if is_in_breakable_cuda_graph() else shared_event
+    return slots.moe_shared_output_fold(moe, shared_output, ready_event)
+
+
 def routes_with_fp32_correction_bias(config) -> bool:
     """GLM-5.3-Flash's 288 fp32 biases per layer sit in a ~0.4-wide band where bf16
     keeps 8-11 of them, which reorders top-k, so it routes with the fp32 bias."""
@@ -611,7 +661,13 @@ class MoEGate(nn.Module):
                 return torch.mm(hidden_states, self.weight.t(), out_dtype=torch.float32)
             return F.linear(hidden_states.float(), self.weight.float(), None)
 
-        if hidden_states.shape[0] <= self.tiny_router_gemm_max_tokens:
+        slots = get_forward().megakernel_slots
+        tiny_gemm_max_rows = (
+            self.tiny_router_gemm_max_tokens
+            if slots is None or slots.router_tiny_gemm_max_rows is None
+            else slots.router_tiny_gemm_max_rows
+        )
+        if hidden_states.shape[0] <= tiny_gemm_max_rows:
             logits = tiny_gemm_bf16(
                 hidden_states,
                 self.weight,
@@ -1684,6 +1740,7 @@ class DeepseekV2MoE(nn.Module):
         input_ids_global: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         shared_output = None
+        shared_event = None
         sbo_enabled_flag = self._fuse_shared_experts_inside_sbo and not self.is_nextn
         sbo_overlap_dispatch_flag = (
             sbo_enabled_flag and SboFlags.enable_dispatch_shared_one_stream_overlap()
@@ -1877,10 +1934,13 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        fold = _megakernel_shared_output_fold(self, shared_output, shared_event)
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+        if fold is not None and fold.done:
+            return shared_output
 
         if (
             hidden_states.shape[0] > 0
@@ -1888,6 +1948,7 @@ class DeepseekV2MoE(nn.Module):
             and self.num_fused_shared_experts == 0
             and self.alt_stream is not None
             and not is_in_breakable_cuda_graph()
+            and not (fold is not None and fold.joined)
         ):
             torch.cuda.current_stream().wait_event(shared_event)
 
@@ -2631,6 +2692,10 @@ class DeepseekV2AttentionMLA(
                 return hidden_states, None, forward_batch, None
 
         attn_forward_method = self.dispatch_attn_forward_method(forward_batch)
+        if attn_forward_method != AttnForwardMethod.MLA:
+            get_attn_tp_context().require_gathered_input(
+                f"the {attn_forward_method.name} attention"
+            )
         if attn_forward_method == AttnForwardMethod.MHA:
             inner_state = self.forward_normal_prepare(
                 positions, hidden_states, forward_batch, zero_allocator

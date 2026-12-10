@@ -246,6 +246,8 @@ class EntryPath(msgspec.Struct, frozen=True):
         input_move: Optional movement after prepare, before compute takes the input.
         input_gather_declared: Whether input_move gathers over attention TP
             with the stage's own gather.
+        input_gathers_attn_tp: Whether input_move gathers over attention TP,
+            with the boundary's gather or the stage's own.
         input_retainable: Whether a capture may keep input_move's output
             without copying: it is storage of its own on every path the move
             takes.
@@ -273,6 +275,7 @@ class EntryPath(msgspec.Struct, frozen=True):
     # not: (hidden_states, forward_batch) -> hidden_states.
     input_move: Optional[Callable] = None
     input_gather_declared: bool = False
+    input_gathers_attn_tp: bool = False
     input_retainable: bool = False
     # Hands the stage its input once it is on its rows:
     # (hidden_states, forward_batch, qkv_latent_func) -> hidden_states.

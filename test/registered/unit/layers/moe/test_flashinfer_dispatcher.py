@@ -1,11 +1,13 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
 from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+    FlashinferCombineInput,
     FlashinferDispatcher,
     _WorkspaceNamespace,
 )
@@ -15,6 +17,7 @@ from sglang.srt.layers.moe.topk import (
     TopKConfig,
 )
 from sglang.srt.layers.moe.utils import FlashinferA2ADispatchType
+from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -41,6 +44,28 @@ class _RecordingCommunication:
             topk_ids=topk_ids,
             topk_weights=topk_weights,
         )
+
+
+class _Transport(_RecordingCommunication):
+    """A megakernel's all-to-all for one round."""
+
+    def __init__(self, *, quantizes_nvfp4):
+        self.quantizes_nvfp4 = quantizes_nvfp4
+
+    def dispatch(self, hidden_states, topk_ids, topk_weights=None, **kwargs):
+        self.kwargs = kwargs
+        return super().dispatch(hidden_states, topk_ids, topk_weights, **kwargs)
+
+    def combine(self, hidden_states):
+        return hidden_states + 1
+
+
+def _topk(rows):
+    return StandardTopKOutput(
+        topk_weights=torch.full((rows, 2), 0.5, dtype=torch.float32),
+        topk_ids=torch.zeros((rows, 2), dtype=torch.int32),
+        router_logits=None,
+    )
 
 
 def _make_dispatcher(*, dispatch_type, max_num_tokens, quant_config):
@@ -171,6 +196,81 @@ class TestFlashinferDispatcher(CustomTestCase):
             expert_ids.sort(dim=-1).values.tolist(), [[0, 1], [2, 3], [1, 3]]
         )
         self.assertEqual(moe_a2a.topk_weights.shape, (3, 2))
+
+
+class TestMegakernelA2ATransport(CustomTestCase):
+    """A covered megakernel step's slot supplies the all-to-all of a dispatch round:
+    the round's dispatch and its combine run on that one object, sized by the round's
+    rank-uniform token geometry, and no other round runs on it."""
+
+    def test_a_covered_round_dispatches_and_combines_on_the_slot_transport(self):
+        dispatcher = _make_dispatcher(
+            dispatch_type=FlashinferA2ADispatchType.BF16,
+            max_num_tokens=4,
+            quant_config={},
+        )
+        transport = _Transport(quantizes_nvfp4=False)
+        asked = []
+        slots = MegakernelSlots(
+            moe_a2a_transport=lambda d, rows: asked.append((d, rows)) or transport
+        )
+        x = torch.ones((3, 128), dtype=torch.bfloat16)
+        with get_forward().scoped(megakernel_slots=slots):
+            _dispatch_without_dp(
+                dispatcher=dispatcher, hidden_states=x, topk_output=_topk(3)
+            )
+            out = dispatcher.combine(FlashinferCombineInput(hidden_states=x))
+        self.assertEqual(asked, [(dispatcher, 3)])
+        self.assertIs(transport.hidden_states, x)
+        self.assertTrue(torch.equal(out, x + 1))
+        self.assertFalse(hasattr(dispatcher.moe_a2a, "hidden_states"))
+
+        _dispatch_without_dp(
+            dispatcher=dispatcher, hidden_states=x, topk_output=_topk(3)
+        )
+        self.assertIs(dispatcher.moe_a2a.hidden_states, x)
+
+    def test_only_a_quantizing_transport_takes_bf16_rows_and_the_global_scale(self):
+        """On an NVFP4 round SGLang quantizes unless the chosen transport quantizes in
+        flight; a declining slot leaves the round to FlashInfer's all-to-all."""
+        scale = torch.ones(1)
+        x = torch.ones((3, 128), dtype=torch.bfloat16)
+        packed = (torch.zeros((3, 64), dtype=torch.uint8), torch.ones((3, 8)))
+        for name, transport in [
+            ("quantizes", _Transport(quantizes_nvfp4=True)),
+            ("does not quantize", _Transport(quantizes_nvfp4=False)),
+            ("declines", None),
+        ]:
+            with self.subTest(name):
+                dispatcher = _make_dispatcher(
+                    dispatch_type=FlashinferA2ADispatchType.NVFP4,
+                    max_num_tokens=4,
+                    quant_config={"input_global_scale": scale},
+                )
+                quantize = MagicMock(return_value=packed)
+                slots = MegakernelSlots(moe_a2a_transport=lambda d, rows: transport)
+                with (
+                    patch(
+                        "sglang.srt.layers.moe.token_dispatcher.flashinfer.fp4_quantize",
+                        quantize,
+                        create=True,
+                    ),
+                    get_forward().scoped(megakernel_slots=slots),
+                ):
+                    _dispatch_without_dp(
+                        dispatcher=dispatcher, hidden_states=x, topk_output=_topk(3)
+                    )
+                a2a = transport or dispatcher.moe_a2a
+                if transport is not None and transport.quantizes_nvfp4:
+                    quantize.assert_not_called()
+                    self.assertIs(a2a.hidden_states, x)
+                    self.assertIsNone(a2a.hidden_states_scale)
+                    self.assertIs(a2a.kwargs["input_global_scale"], scale)
+                else:
+                    quantize.assert_called_once()
+                    self.assertIs(a2a.hidden_states, packed[0])
+                    self.assertIs(a2a.hidden_states_scale, packed[1])
+                    self.assertNotIn("input_global_scale", getattr(a2a, "kwargs", {}))
 
 
 class TestFlashinferRunnerDispatchFormats(CustomTestCase):

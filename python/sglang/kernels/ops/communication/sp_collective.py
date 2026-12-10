@@ -146,12 +146,17 @@ def get_fusion_dispatch(
 
 
 @cache_once
-def _jit_module(world_size: int) -> Module:
+def _jit_module(world_size: int, wait_timeout_ns: int = 0) -> Module:
+    """``wait_timeout_ns`` > 0 builds a module whose reduce_scatter_res, all_gather and
+    all_gather_push trap once a wait for a peer exceeds it (CUDA only)."""
     args = make_cpp_args(world_size, is_arch_support_pdl())
     cls = f"SPCollectiveKernel<{args}>"
+    # Only when set: the default module keeps its name and build.
+    bounded = (f"wait{wait_timeout_ns}",) if wait_timeout_ns else ()
     return load_jit(
         "kimi_k3_sp_collective",
         *args,
+        *bounded,
         cuda_files=["kimi_k3/comm/sp_collective.cuh"],
         cuda_wrappers=[
             ("reduce_scatter_res", f"{cls}::reduce_scatter_res"),
@@ -171,11 +176,26 @@ def _jit_module(world_size: int) -> Module:
                 else []
             ),
         ],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=[
+            "-O3",
+            *([f"-DSGL_SP_WAIT_TIMEOUT_NS={wait_timeout_ns}ull"] if bounded else []),
+        ],
     )
 
 
 _COMMS = CommRegistry("sp_collective")
+
+
+def precompile(world_size: int, *, wait_timeout_ns: int = 0) -> None:
+    """Build the module these ops launch for ``world_size`` (and
+    ``wait_timeout_ns``) now, so no launch compiles, e.g. inside CUDA-graph capture."""
+    _jit_module(world_size, wait_timeout_ns)
+
+
+def try_register_comm(provider: Callable[[], Communicator], *, world_size: int) -> bool:
+    """``register_comm`` for a caller that declines when another communicator
+    already holds ``world_size``: whether ``provider`` holds it afterwards."""
+    return _COMMS.try_register(provider, world_size=world_size)
 
 
 def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
@@ -194,8 +214,9 @@ def _reduce_scatter_res_op(
     residual_is_local: bool,
     num_blocks: int,
     block_size: int,
+    wait_timeout_ns: int = 0,
 ) -> None:
-    _jit_module(world_size).reduce_scatter_res(
+    _jit_module(world_size, wait_timeout_ns).reduce_scatter_res(
         _COMMS.get(world_size),
         input.view(-1),
         output.view(-1),
@@ -270,8 +291,9 @@ def _all_gather_op(
     output: torch.Tensor,
     num_blocks: int,
     block_size: int,
+    wait_timeout_ns: int = 0,
 ) -> None:
-    _jit_module(world_size).all_gather(
+    _jit_module(world_size, wait_timeout_ns).all_gather(
         _COMMS.get(world_size),
         input.view(-1),
         output.view(-1),
@@ -287,8 +309,9 @@ def _all_gather_push_op(
     output: torch.Tensor,
     num_blocks: int,
     block_size: int,
+    wait_timeout_ns: int = 0,
 ) -> None:
-    _jit_module(world_size).all_gather_push(
+    _jit_module(world_size, wait_timeout_ns).all_gather_push(
         _COMMS.get(world_size),
         input.view(-1),
         output.view(-1),
@@ -323,7 +346,9 @@ def reduce_scatter_res(
     residual: Optional[torch.Tensor] = None,
     *,
     tuning: Tuning = DEFAULT_TUNING,
+    wait_timeout_ns: int = 0,
 ) -> torch.Tensor:
+    """``wait_timeout_ns`` > 0: trap once a wait for a peer exceeds it (fail-stop)."""
     residual_is_local = residual is not None and residual.numel() == output.numel()
     _reduce_scatter_res_op(
         world_size,
@@ -333,6 +358,7 @@ def reduce_scatter_res(
         residual_is_local,
         tuning.num_blocks,
         tuning.block_size,
+        wait_timeout_ns,
     )
     return output
 
@@ -404,13 +430,16 @@ def all_gather(
     output: torch.Tensor,
     *,
     tuning: Tuning = DEFAULT_TUNING,
+    wait_timeout_ns: int = 0,
 ) -> torch.Tensor:
+    """``wait_timeout_ns`` > 0: trap once a wait for a peer exceeds it (fail-stop)."""
     _all_gather_op(
         world_size,
         input,
         output,
         tuning.num_blocks,
         tuning.block_size,
+        wait_timeout_ns,
     )
     return output
 
@@ -421,14 +450,17 @@ def all_gather_push(
     output: torch.Tensor,
     *,
     tuning: Tuning = DEFAULT_TUNING,
+    wait_timeout_ns: int = 0,
 ) -> torch.Tensor:
-    """``all_gather`` through unicast pushes, for push planes without multicast (ROCm)."""
+    """``all_gather`` through unicast pushes, for push planes without multicast (ROCm).
+    ``wait_timeout_ns`` > 0: trap once a wait for a peer exceeds it (fail-stop)."""
     _all_gather_push_op(
         world_size,
         input,
         output,
         tuning.num_blocks,
         tuning.block_size,
+        wait_timeout_ns,
     )
     return output
 

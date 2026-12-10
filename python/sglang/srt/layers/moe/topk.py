@@ -31,6 +31,7 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import torch
 import torch.nn.functional as F
 import triton
@@ -1979,6 +1980,35 @@ def _dp_pad_rows_gate_kwargs(dp_pad_rows: Optional[_DpPadRows]) -> dict:
     return {"dp_real_rows": dp_pad_rows.real_rows}
 
 
+class _PaddedRowCount(msgspec.Struct):
+    """The non-padded row count a covered megakernel step hands the router, which
+    then masks the padded rows in its own launch; ``masked`` is set once a router
+    call has taken it, so select_experts skips its mask launch."""
+
+    count: torch.Tensor
+    masked: bool = False
+
+
+def _megakernel_padded_row_count(
+    num_token_non_padded: Optional[torch.Tensor],
+    dp_pad_rows: Optional[_DpPadRows],
+) -> Optional[_PaddedRowCount]:
+    if num_token_non_padded is None or dp_pad_rows is not None:
+        return None
+    slots = get_forward().megakernel_slots
+    if slots is None or not slots.moe_router_masks_padded_rows:
+        return None
+    return _PaddedRowCount(num_token_non_padded)
+
+
+def _padded_row_count_gate_kwargs(padded: Optional[_PaddedRowCount]) -> dict:
+    """Hand the non-padded row count to a moe_fused_gate call, which masks the rest."""
+    if padded is None:
+        return {}
+    padded.masked = True
+    return {"num_token_non_padded": padded.count}
+
+
 def _mask_topk_ids_dp_pad_rows(
     topk_ids: torch.Tensor, dp_real_rows: torch.Tensor
 ) -> None:
@@ -2072,6 +2102,7 @@ def biased_grouped_topk_gpu(
     routed_scaling_factor: Optional[float] = None,
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
     dp_pad_rows: Optional[_DpPadRows] = None,
+    padded_rows: Optional[_PaddedRowCount] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     num_tokens = gating_output.shape[0]
     num_experts = gating_output.shape[1]
@@ -2378,6 +2409,7 @@ def biased_grouped_topk_gpu(
                 ),
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **_dp_pad_rows_gate_kwargs(dp_pad_rows),
+                **_padded_row_count_gate_kwargs(padded_rows),
             )
         elif (
             _is_xpu
@@ -3134,6 +3166,11 @@ def select_experts(
                     and num_shared_topk_slots == 0
                 ),
             )
+            padded_rows = (
+                _megakernel_padded_row_count(num_token_non_padded, dp_pad_rows)
+                if _is_cuda
+                else None
+            )
             topk_weights, topk_ids = biased_grouped_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3146,8 +3183,11 @@ def select_experts(
                 routed_scaling_factor=routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **({"dp_pad_rows": dp_pad_rows} if dp_pad_rows is not None else {}),
+                **({"padded_rows": padded_rows} if padded_rows is not None else {}),
             )
-            padded_rows_masked = route_quant_handoff.take_padded_rows_masked()
+            padded_rows_masked = route_quant_handoff.take_padded_rows_masked() or (
+                padded_rows is not None and padded_rows.masked
+            )
     elif torch_native and custom_routing_function is None:
         fold_scale_after_routing = True
         topk_weights, topk_ids = fused_topk_native(

@@ -1,9 +1,11 @@
 import unittest
 from types import MethodType, ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import graph_utils
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import (
@@ -18,6 +20,7 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_forward
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -340,6 +343,111 @@ class TestDSABackendDPPadding(CustomTestCase):
         self.assertEqual(output.shape, (2 if is_prefill else 4, 1, 2, 2))
         self.assertTrue(torch.all(output[:2] == 1))
         self.assertTrue(torch.all(output[2:] == 0))
+
+
+class TestMegakernelSparseMla(CustomTestCase):
+    """A covered megakernel step's sparse MLA kernel runs in place of FlashInfer's on
+    the live rows SGLang planned, with the page table and lengths SGLang built, and
+    the output is restored to the physical batch; a declining or unoffered slot leaves
+    FlashInfer's kernel."""
+
+    def _decode(self, sparse_mla, *, q=None, k_rope=None, fp8=False, save=False):
+        # 4 physical q rows under eager DP padding, 2 rows of metadata.
+        metadata = SimpleNamespace(
+            cache_seqlens_int32=torch.tensor([8, 12], dtype=torch.int32),
+            page_table_1=torch.zeros((2, 12), dtype=torch.int32),
+            max_seq_len_k=12,
+        )
+        backend = _trtllm_backend(metadata, dsa_index_topk=2)
+        if fp8:
+            backend.kv_cache_dtype = torch.float8_e4m3fn
+        layer = SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=3, k_scale_float=None, scaling=0.5
+        )
+        flashinfer_decode = ModuleType("flashinfer.decode")
+        flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla = MagicMock(
+            side_effect=lambda **kw: torch.full((2, 1, 2, 2), 2.0)
+        )
+        flashinfer = ModuleType("flashinfer")
+        flashinfer.decode = flashinfer_decode
+        page_table = torch.arange(4, dtype=torch.int32).view(2, 2)
+        with (
+            patch.dict(
+                "sys.modules",
+                {"flashinfer": flashinfer, "flashinfer.decode": flashinfer_decode},
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_decode",
+                return_value=page_table,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.dsa_use_prefill_cp",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.grow_multi_ctas_kv_counter_buffer_if_needed",
+                return_value=None,
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsa_backend."
+                "dsa_cache_seqlens_may_be_padded",
+                return_value=False,
+            ),
+            get_forward().scoped(
+                megakernel_slots=MegakernelSlots(sparse_mla_decode=sparse_mla)
+            ),
+        ):
+            out = DeepseekSparseAttnBackend._forward_trtllm(
+                backend,
+                q=torch.ones((4, 2, 3)) if q is None else q,
+                k=torch.empty((4, 1, 2)),
+                v=torch.empty((4, 1, 2)),
+                layer=layer,
+                forward_batch=SimpleNamespace(),
+                seq_lens=metadata.cache_seqlens_int32,
+                save_kv_cache=save,
+                k_rope=k_rope,
+                topk_indices=torch.zeros((4, 2), dtype=torch.int32),
+            )
+        return out, flashinfer_decode.trtllm_batch_decode_with_kv_cache_mla
+
+    def test_the_slot_runs_on_the_live_rows_in_place_of_flashinfer(self):
+        sparse_mla = MagicMock(return_value=torch.ones((2, 1, 2, 2)))
+        out, flashinfer_kernel = self._decode(sparse_mla)
+        flashinfer_kernel.assert_not_called()
+        kw = sparse_mla.call_args.kwargs
+        self.assertEqual(kw["q"].shape, (2, 2, 3))
+        self.assertEqual(kw["seq_lens"].tolist(), [8, 12])
+        self.assertEqual(kw["page_table"][:, :2].tolist(), [[0, 1], [2, 3]])
+        self.assertEqual(kw["bmm1_scale"], 0.5)
+        self.assertEqual(kw["max_seq_len"], 12)
+        self.assertEqual(out.shape, (4, 1, 2, 2))
+        self.assertTrue(torch.all(out[:2] == 1) and torch.all(out[2:] == 0))
+
+    def test_a_declining_or_unoffered_slot_leaves_flashinfers_kernel(self):
+        declining = MagicMock(return_value=None)
+        out, flashinfer_kernel = self._decode(declining)
+        declining.assert_called_once()
+        flashinfer_kernel.assert_called_once()
+        self.assertTrue(torch.all(out[:2] == 2))
+
+        unoffered = MagicMock(return_value=torch.ones((2, 1, 2, 2)))
+        with envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.override(0.5):
+            out, flashinfer_kernel = self._decode(unoffered)
+        unoffered.assert_not_called()
+        flashinfer_kernel.assert_called_once()
+
+    def test_a_merged_fp8_query_needs_fp8_kv_only_when_it_saves_the_kv(self):
+        """A megakernel's fused query write has stored the layer's KV rows itself
+        and hands the backend a merged FP8 query with its BF16 k unsaved."""
+        q = torch.ones((4, 2, 3)).to(torch.float8_e4m3fn)
+        k_rope = torch.empty((4, 1, 1))
+        _, flashinfer_kernel = self._decode(None, q=q, k_rope=k_rope, fp8=True)
+        query = flashinfer_kernel.call_args.kwargs["query"]
+        self.assertEqual(query.dtype, torch.float8_e4m3fn)
+        self.assertEqual(query.shape, (2, 1, 2, 3))
+        with self.assertRaises(AssertionError):
+            self._decode(None, q=q, k_rope=k_rope, fp8=True, save=True)
 
 
 if __name__ == "__main__":

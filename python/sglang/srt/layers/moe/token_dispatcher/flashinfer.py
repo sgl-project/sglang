@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import enum
 import logging
-from typing import NamedTuple, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -60,6 +60,9 @@ try:
 except ImportError:
     use_flashinfer = False
 
+if TYPE_CHECKING:
+    from sglang.kernels.plugin_kernels.nvidia.spec import MoeA2ATransport
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,6 +82,16 @@ def _max_tokens_per_scattered_source(
     assert attn_tp_size > 0
     max_dp_tokens = max(dp_global_num_tokens)
     return (max_dp_tokens + attn_tp_size - 1) // attn_tp_size
+
+
+def _megakernel_a2a_transport(
+    dispatcher: FlashinferDispatcher, runtime_max_tokens_per_rank: int
+) -> Optional[MoeA2ATransport]:
+    """The all-to-all a covered megakernel step runs this round on, or None."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.moe_a2a_transport is None:
+        return None
+    return slots.moe_a2a_transport(dispatcher, runtime_max_tokens_per_rank)
 
 
 def _scattered_source_token_counts(
@@ -250,7 +263,9 @@ class FlashinferDispatcher(BaseDispatcher):
             else None
         )
 
-    def _start_a2a(self, *, sp_prefill: bool) -> None:
+    def _start_a2a(
+        self, *, sp_prefill: bool, transport: Optional[MoeA2ATransport] = None
+    ) -> None:
         if hasattr(self, "active_moe_a2a"):
             raise RuntimeError(
                 "FlashInfer A2A dispatch is already active; combine or abort it "
@@ -260,7 +275,12 @@ class FlashinferDispatcher(BaseDispatcher):
             raise RuntimeError(
                 "FlashInfer SP-prefill A2A is not enabled for this dispatcher."
             )
-        self.active_moe_a2a = self.sp_prefill_moe_a2a if sp_prefill else self.moe_a2a
+        if transport is not None:
+            self.active_moe_a2a = transport
+        else:
+            self.active_moe_a2a = (
+                self.sp_prefill_moe_a2a if sp_prefill else self.moe_a2a
+            )
         self.active_a2a_namespace = (
             _WorkspaceNamespace.SP_PREFILL if sp_prefill else self.decode_a2a_namespace
         )
@@ -389,43 +409,6 @@ class FlashinferDispatcher(BaseDispatcher):
         topk_ids = topk_output.topk_ids.to(torch.int32)
         topk_weights = topk_output.topk_weights
 
-        if dispatch_type == FlashinferA2ADispatchType.NVFP4:
-            global_scale = (self.quant_config or {}).get("input_global_scale", None)
-            assert global_scale is not None
-            if x.shape[0] > 0:
-                x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
-            else:
-                x = torch.zeros(
-                    0, self.hidden_size // 2, dtype=torch.uint8, device=x.device
-                )
-                x_sf = torch.zeros(
-                    0, self.hidden_size // 16, dtype=torch.uint8, device=x.device
-                )
-        elif dispatch_type == FlashinferA2ADispatchType.MXFP8:
-            if x.shape[0] > 0:
-                from flashinfer import mxfp8_quantize
-
-                from sglang.srt.layers.quantization.batch_invariant_quant import (
-                    use_flashinfer_bi_quantizers,
-                )
-
-                x, x_sf = mxfp8_quantize(
-                    x, False, batch_invariant=use_flashinfer_bi_quantizers(x.device)
-                )
-                x_sf = x_sf.view(torch.uint8).reshape(
-                    x.shape[0], self.hidden_size // 32
-                )
-            else:
-                x = torch.zeros(
-                    0,
-                    self.hidden_size,
-                    dtype=torch.float8_e4m3fn,
-                    device=x.device,
-                )
-                x_sf = torch.zeros(
-                    0, self.hidden_size // 32, dtype=torch.uint8, device=x.device
-                )
-
         # runtime_max_tokens_per_rank selection
         # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
         # NVLinkOneSidedAlltoAll uses fixed-geometry buffers shaped
@@ -488,7 +471,21 @@ class FlashinferDispatcher(BaseDispatcher):
         # so any rank below max leaves padding slots; FlashInfer sanitizes their
         # expert ids to MoEEpCommParams.invalid_expert_id so that downstream MoE
         # compute skips them.
-        self._start_a2a(sp_prefill=is_sp_prefill)
+        transport = (
+            None
+            if is_sp_prefill
+            else _megakernel_a2a_transport(self, runtime_max_tokens_per_rank)
+        )
+        dispatch_kwargs = {}
+        if (
+            transport is not None
+            and transport.quantizes_nvfp4
+            and dispatch_type == FlashinferA2ADispatchType.NVFP4
+        ):
+            dispatch_kwargs["input_global_scale"] = self._nvfp4_global_scale()
+        else:
+            x, x_sf = self._quantize_payload(x, dispatch_type)
+        self._start_a2a(sp_prefill=is_sp_prefill, transport=transport)
         try:
             received = self.active_moe_a2a.dispatch(
                 x,
@@ -496,6 +493,7 @@ class FlashinferDispatcher(BaseDispatcher):
                 topk_weights,
                 hidden_states_scale=x_sf,
                 runtime_max_tokens_per_rank=runtime_max_tokens_per_rank,
+                **dispatch_kwargs,
             )
             x = received.hidden_states
             x_sf = received.hidden_states_scale
@@ -523,6 +521,53 @@ class FlashinferDispatcher(BaseDispatcher):
         except Exception:
             self._clear_active_a2a()
             raise
+
+    def _quantize_payload(
+        self, x: torch.Tensor, dispatch_type: FlashinferA2ADispatchType
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """The rows and their scales in the dispatch type's wire format."""
+        x_sf = None
+        if dispatch_type == FlashinferA2ADispatchType.NVFP4:
+            global_scale = self._nvfp4_global_scale()
+            if x.shape[0] > 0:
+                x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
+            else:
+                x = torch.zeros(
+                    0, self.hidden_size // 2, dtype=torch.uint8, device=x.device
+                )
+                x_sf = torch.zeros(
+                    0, self.hidden_size // 16, dtype=torch.uint8, device=x.device
+                )
+        elif dispatch_type == FlashinferA2ADispatchType.MXFP8:
+            if x.shape[0] > 0:
+                from flashinfer import mxfp8_quantize
+
+                from sglang.srt.layers.quantization.batch_invariant_quant import (
+                    use_flashinfer_bi_quantizers,
+                )
+
+                x, x_sf = mxfp8_quantize(
+                    x, False, batch_invariant=use_flashinfer_bi_quantizers(x.device)
+                )
+                x_sf = x_sf.view(torch.uint8).reshape(
+                    x.shape[0], self.hidden_size // 32
+                )
+            else:
+                x = torch.zeros(
+                    0,
+                    self.hidden_size,
+                    dtype=torch.float8_e4m3fn,
+                    device=x.device,
+                )
+                x_sf = torch.zeros(
+                    0, self.hidden_size // 32, dtype=torch.uint8, device=x.device
+                )
+        return x, x_sf
+
+    def _nvfp4_global_scale(self) -> torch.Tensor:
+        global_scale = (self.quant_config or {}).get("input_global_scale", None)
+        assert global_scale is not None
+        return global_scale
 
     @debug_kernel_api
     def combine(

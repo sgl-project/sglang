@@ -2,7 +2,17 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 from einops import rearrange
@@ -84,6 +94,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
 )
@@ -310,6 +321,47 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
         "Hidden size must be a power of 2 for Hadamard transform."
     )
     return hadamard_transform(x, scale=hidden_size**-0.5)
+
+
+def _megakernel_indexer_paged_topk(**kwargs) -> Optional[torch.Tensor]:
+    """A covered megakernel step's top-k of every row in place of
+    Indexer.paged_topk (e.g. split over attention TP), or None."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.indexer_paged_topk is None:
+        return None
+    return slots.indexer_paged_topk(**kwargs)
+
+
+def _megakernel_topk_v2_paged_kernel() -> Optional[Callable[..., None]]:
+    """A covered megakernel step's paged top-k v2 kernel, or None."""
+    slots = get_forward().megakernel_slots
+    return None if slots is None else slots.topk_v2_paged_kernel
+
+
+def _megakernel_key_gate(
+    indexer: Indexer, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's [key | head gate] columns of every row, in place of
+    the indexer's merged wk / weights_proj GEMM."""
+    slots = get_forward().megakernel_slots
+    if slots is None:
+        return None
+    columns = (
+        None if slots.indexer_key_gate is None else slots.indexer_key_gate(indexer, x)
+    )
+    if columns is None:
+        _require_gathered_input("the indexer's key / gate GEMM")
+    return columns
+
+
+def _require_gathered_input(reader: str) -> None:
+    """Raise when a covered megakernel step left the attention input on the
+    attention-TP slice (attn_input_on_slices) and ``reader`` would read it."""
+    if get_forward().megakernel_slots is None:
+        return
+    from sglang.srt.layers.layer_boundary import get_attn_tp_context
+
+    get_attn_tp_context().require_gathered_input(reader)
 
 
 class Indexer(DSANPUIndexerMixin, BaseFusedOp):
@@ -802,6 +854,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # [key | head gate] output of a merged wk / weights_proj GEMM
+        kw = _megakernel_key_gate(self, x)
+        if kw is not None:
+            return kw.split([self.head_dim, self.n_heads], dim=-1)
         if self.use_dsa_indexer_fusion:
             # wk_weights_proj is a bf16 GEMM: take the bf16 passthrough of aiter's
             # (fp8, scale, bf16) activation tuple.
@@ -1506,7 +1561,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             logits.scatter_(dim=1, index=local_idxs, value=float("inf"))
         return logits
 
-    def _get_topk_paged(
+    def paged_topk(
         self,
         forward_batch: ForwardBatch,
         layer_id: int,
@@ -1812,7 +1867,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
             self._mask_init_and_local_tokens(logits, seqlens_32)
-            topk_result = metadata.topk_transform(logits, self.index_topk)
+            # Nothing reads the scores after this top-k, so a megakernel's kernel
+            # may drop them from L2.
+            kernel = _megakernel_topk_v2_paged_kernel()
+            topk_result = (
+                metadata.topk_transform(logits, self.index_topk)
+                if kernel is None
+                else metadata.topk_transform(
+                    logits, self.index_topk, paged_v2_kernel=kernel
+                )
+            )
         # Restore possible padding exist in the hidden states.
         if q_offset < q_fp8.shape[0]:
             pad_len = q_fp8.shape[0] - q_offset
@@ -2695,6 +2759,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Optimization: fast path when skipping topk computation
         if skip_logits_computation:
+            _require_gathered_input("the indexer's k-only path")
             topk_result = self._forward_cuda_k_only(
                 x,
                 positions,
@@ -2819,6 +2884,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant,
             )
         elif enable_dual_stream and forward_batch.forward_mode.is_decode_or_idle():
+            _require_gathered_input("the indexer's dual-stream projection")
             current_stream = torch.cuda.current_stream()
             self.alt_stream.wait_stream(current_stream)
             if not self.use_dsa_indexer_fusion:
@@ -2975,9 +3041,18 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 or forward_batch.forward_mode.is_target_verify()
                 or forward_batch.forward_mode.is_draft_extend_v2()
             ):
-                topk_result = self._get_topk_paged(
-                    forward_batch, layer_id, q_fp8, weights, metadata
+                topk_result = _megakernel_indexer_paged_topk(
+                    indexer=self,
+                    forward_batch=forward_batch,
+                    layer_id=layer_id,
+                    q_fp8=q_fp8,
+                    weights=weights,
+                    metadata=metadata,
                 )
+                if topk_result is None:
+                    topk_result = self.paged_topk(
+                        forward_batch, layer_id, q_fp8, weights, metadata
+                    )
             else:
                 # In-graph (PCG/BCG) non-CP prefill is handled earlier by the
                 # graph DSA split-op dispatch, so only the eager path reaches

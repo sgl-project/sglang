@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
 from sglang.srt.batch_overlap.operations import (
     ExecutionOperation,
     _StageExecutor,
@@ -22,6 +23,7 @@ from sglang.srt.layers.moe.token_dispatcher.flashinfer import FlashinferDispatch
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatcher
 from sglang.srt.layers.moe.topk import (
     TopK,
+    TopKConfig,
     TopKOutputFormat,
     fused_topk_torch_native,
 )
@@ -40,6 +42,7 @@ from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_forward,
     get_model,
     get_parallel,
     get_resources,
@@ -596,6 +599,86 @@ class TestTopKRoutingInputs(CustomTestCase):
             self.assertEqual(compiled(torch.ones(4)).tolist(), [1.0, 1.0, 1.0, 0.0])
             batch.num_token_non_padded.fill_(1)
             self.assertEqual(compiled(torch.ones(4)).tolist(), [1.0, 0.0, 0.0, 0.0])
+
+
+class TestRouterMasksPaddedRows(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        config = get_context().override_server_args()
+        config.install()
+        self.addCleanup(config.restore)
+        for name, value in (
+            ("_is_cuda", True),
+            ("_is_hip", False),
+            ("_use_aiter", False),
+            ("biased_grouped_topk", topk_module.biased_grouped_topk_gpu),
+            # FlashInfer's DeepSeek router, imported on CUDA only.
+            ("fused_topk_deepseek", None),
+        ):
+            scope = patch.object(topk_module, name, value, create=True)
+            scope.start()
+            self.addCleanup(scope.stop)
+
+    def _route(self, slots, num_experts=256):
+        """The count the router got and the count the post-route mask got."""
+        rows, top_k = 4, 8
+        count = torch.tensor(2, dtype=torch.int32)
+        gate_kwargs, mask_counts = {}, []
+
+        def gate(scores, bias, topk, **kwargs):
+            gate_kwargs.update(kwargs)
+            return (
+                torch.zeros(rows, topk),
+                torch.zeros(rows, topk, dtype=torch.int32),
+            )
+
+        def mask(topk_ids, expert_location_dispatch_info, num_token_non_padded):
+            mask_counts.append(num_token_non_padded)
+            return topk_ids
+
+        config = TopKConfig(
+            top_k=top_k,
+            use_grouped_topk=True,
+            topk_group=1,
+            num_expert_group=1,
+            correction_bias=torch.zeros(num_experts),
+            scoring_func="sigmoid",
+            allow_routed_experts_capture=False,
+        )
+        with (
+            patch(
+                "sglang.kernels.ops.moe.moe_fused_gate.moe_fused_gate", side_effect=gate
+            ),
+            patch.object(topk_module, "_biased_grouped_topk_postprocess", mask),
+            get_forward().scoped(megakernel_slots=slots),
+        ):
+            topk_module.select_experts(
+                torch.zeros(rows, 4),
+                torch.zeros(rows, num_experts),
+                config,
+                num_token_non_padded=count,
+            )
+        (mask_count,) = mask_counts
+        return count, gate_kwargs.get("num_token_non_padded"), mask_count
+
+    def test_a_covered_step_hands_the_count_to_the_ungrouped_sigmoid_gate(self):
+        """The fused gate routes the padded rows to no expert itself, so the separate
+        mask runs without a count; elsewhere the mask keeps its count."""
+        covered = MegakernelSlots(moe_router_masks_padded_rows=True)
+        count, gate_count, mask_count = self._route(covered)
+        self.assertIs(gate_count, count)
+        self.assertIsNone(mask_count)
+
+        for slots in (None, MegakernelSlots()):
+            with self.subTest(slots=slots):
+                count, gate_count, mask_count = self._route(slots)
+                self.assertIsNone(gate_count)
+                self.assertIs(mask_count, count)
+
+        # The JIT gate's route (e.g. 384 experts) takes no count, so the mask stays.
+        count, gate_count, mask_count = self._route(covered, num_experts=384)
+        self.assertIsNone(gate_count)
+        self.assertIs(mask_count, count)
 
 
 class TestTopKSymbolicShapes(CustomTestCase):

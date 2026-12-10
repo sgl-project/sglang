@@ -746,10 +746,14 @@ class ForwardFlags:
         # of the DP shard (True) or the gathered full shard on every rank
         # (False). None means the stage did not declare it.
         "moe_input_attn_tp_sliced": None,
+        # The covered megakernel step's MegakernelSlots, set by the megakernel
+        # dispatch for exactly that step's forward; None runs SGLang's code.
+        "megakernel_slots": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, layer boundaries,
-    # EP dispatch, DP gather/scatter, MLP/MoE skip-AR): plain-slot backed.
+    # EP dispatch, DP gather/scatter, MLP/MoE skip-AR, megakernel slot sites):
+    # plain-slot backed.
     # Before moving a flag out of this set, prove no read/write site sits
     # under torch.compile.
     _GRAPH_VISIBLE = frozenset(
@@ -765,6 +769,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "megakernel_slots",
         }
     )
 

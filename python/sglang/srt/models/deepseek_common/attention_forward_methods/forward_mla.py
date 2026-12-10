@@ -37,6 +37,7 @@ from sglang.srt.layers.dcp.layout import (
     is_mla_dcp_lse_base_on_e,
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -61,7 +62,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_musa,
     _is_sail,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -140,6 +141,76 @@ if _is_cuda:
     from sglang.kernels.ops.gemm import bmm_fp8
 
 
+def _megakernel_qkv_latent(
+    module: DeepseekV2AttentionMLA,
+    hidden_states: torch.Tensor,
+    forward_batch: ForwardBatch,
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's [q_lora | kv_lora + rope] latent of every row of the
+    attention, in place of the stock projection and its attention-TP gather."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mla_qkv_latent is None:
+        return None
+    return slots.mla_qkv_latent(module, hidden_states, forward_batch)
+
+
+def _megakernel_qk_norms(
+    module: DeepseekV2AttentionMLA, q: torch.Tensor, k_nope: torch.Tensor
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """A covered megakernel step's q_a / kv_a RMSNorm outputs of the latent's q and
+    k_nope, when its projection produced them, in place of the stock norms."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mla_qk_norms is None:
+        return None
+    return slots.mla_qk_norms(module, q, k_nope)
+
+
+def _megakernel_query_kv_write(
+    module: DeepseekV2AttentionMLA,
+    *,
+    forward_batch: ForwardBatch,
+    q_nope: torch.Tensor,
+    q_pe: torch.Tensor,
+    k_nope: torch.Tensor,
+    k_pe: torch.Tensor,
+    llama_4_scaling: Optional[torch.Tensor],
+    cp_overlap: bool,
+) -> Optional[torch.Tensor]:
+    """The merged FP8 query of a covered megakernel step's fused W_UK absorb, RoPE,
+    quantize and KV row write, or None where the stock q or KV write would differ."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.mla_query_kv_write is None:
+        return None
+    kv = get_attn_backend().kv_layers.layer(module.attn_mqa.layer_id)
+    # The stock rows: a plain pool's own MLA door writes the layer's key buffer at loc.
+    if not (
+        module.w_kc.dtype == torch.bfloat16
+        and not module.use_deep_gemm_bmm
+        and kv_b_lora_correction(module) is None
+        and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        and module._fuse_rope_for_trtllm_mla(forward_batch)
+        and not cp_overlap
+        and module.dcp_size == 1
+        and get_parallel().attn_dcp_size == 1
+        and llama_4_scaling is None
+        and kv.plain
+        and kv.view.supports_external_mla_kv_write
+    ):
+        return None
+    return slots.mla_query_kv_write(
+        layer=module.attn_mqa,
+        q_nope=q_nope,
+        q_pe=q_pe,
+        k_nope=k_nope,
+        k_pe=k_pe,
+        positions=forward_batch.positions,
+        cos_sin_cache=module.rotary_emb.cos_sin_cache,
+        w_kc=module.w_kc,
+        kv_rows=kv.view.get_key_buffer(kv.view_layer_id),
+        loc=KVWriteLoc.for_batch(forward_batch).loc,
+    )
+
+
 def _apply_attention_output_gate(module, attn_output, gate):
     apply_gate = getattr(module, "apply_attention_output_gate", None)
     if apply_gate is not None:
@@ -152,12 +223,33 @@ def _apply_attention_output_gate(module, attn_output, gate):
     )
 
 
+def _megakernel_output_projection(
+    module: DeepseekV2AttentionMLA, x: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """A covered megakernel step's o_proj output, where o_proj leaves its
+    attention-TP sum to the layer boundary."""
+    slots = get_forward().megakernel_slots
+    if slots is None or slots.attention_output_projection is None:
+        return None
+    o_proj = module.o_proj
+    # A LoRA wrapper adds its delta, and CP decode attention TP all-reduces in o_proj.
+    if not (
+        isinstance(o_proj, RowParallelLinear)
+        and not o_proj.reduce_results
+        and not o_proj.use_decode_attn_tp
+    ):
+        return None
+    return slots.attention_output_projection(module, x)
+
+
 def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_indices):
     if attention_output_gate is not None:
         attn_bmm_output = _apply_attention_output_gate(
             module, attn_bmm_output, attention_output_gate
         )
-    output, _ = module.o_proj(attn_bmm_output)
+    output = _megakernel_output_projection(module, attn_bmm_output)
+    if output is None:
+        output, _ = module.o_proj(attn_bmm_output)
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
@@ -512,18 +604,20 @@ class DeepseekMLAForwardMixin:
         q_nope_out_alt = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
         if self.q_lora_rank is not None:
-            q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
+            qkv_latent = _megakernel_qkv_latent(self, hidden_states, forward_batch)
+            if qkv_latent is None:
+                qkv_latent = get_attn_tp_context().fetch_qkv_latent()
+            q, latent_cache = qkv_latent.split(
+                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                dim=-1,
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
+            normed = _megakernel_qk_norms(self, q, k_nope)
+            if normed is not None:
+                q, k_nope = normed
             # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
+            elif self.alt_stream is not None and get_is_capture_mode():
                 current_stream = torch.cuda.current_stream()
                 self.alt_stream.wait_stream(current_stream)
                 q = self.q_a_layernorm(q)
@@ -742,6 +836,21 @@ class DeepseekMLAForwardMixin:
             # bmm+concat+cast kernel (launched after rope below) writes the
             # fp8 q directly into the q8kv8 backend buffer.
             q_nope_out = None
+        elif (
+            q_fp8 := _megakernel_query_kv_write(
+                self,
+                forward_batch=forward_batch,
+                q_nope=q_nope,
+                q_pe=q_pe,
+                k_nope=k_nope,
+                k_pe=k_pe,
+                llama_4_scaling=llama_4_scaling,
+                cp_overlap=cp_overlap is not None,
+            )
+        ) is not None:
+            # The KV rows are written; the backend takes the merged FP8 query.
+            q_nope_out, q_pe = q_fp8, None
+            self._kv_cache_saved_early = True
         else:
             kv_b_lora = kv_b_lora_correction(self)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:

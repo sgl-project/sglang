@@ -40,7 +40,7 @@ def _run_cutedsl_paged_mqa_logits(
     data, batch_size, next_n, num_heads, max_model_len, is_target_verify
 ):
     """Mirrors the CUTEDSL dispatch in
-    sglang.srt.layers.attention.dsa.dsa_indexer.Indexer._get_topk_paged."""
+    sglang.srt.layers.attention.dsa.dsa_indexer.Indexer.paged_topk."""
     import deep_gemm
 
     num_sms = torch.cuda.get_device_properties(0).multi_processor_count
