@@ -799,10 +799,7 @@ class _ScaleResidualNormScaleShift(CustomOp):
                 )
         return self.forward_native(residual, x, gate, shift, scale)
 
-    @torch.compile(
-        disable=current_platform.is_npu() or current_platform.is_rocm(),
-        dynamic=current_platform.is_cpu(),
-    )
+    @torch.compile(disable=current_platform.is_npu() or current_platform.is_rocm())
     def forward_native(
         self,
         residual: torch.Tensor,

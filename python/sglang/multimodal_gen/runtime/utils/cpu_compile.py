@@ -91,7 +91,6 @@ def _without_request_context():
 @dataclass(frozen=True)
 class _RegionalDispatchState:
     runner: DiffusionCPUCompileRunner
-    top_key: tuple[Any, ...]
 
 
 _ACTIVE_REGIONAL_STATE: ContextVar[_RegionalDispatchState | None] = ContextVar(
@@ -100,12 +99,8 @@ _ACTIVE_REGIONAL_STATE: ContextVar[_RegionalDispatchState | None] = ContextVar(
 
 
 @contextmanager
-def _regional_dispatch_context(
-    runner: DiffusionCPUCompileRunner, top_key: tuple[Any, ...]
-):
-    token = _ACTIVE_REGIONAL_STATE.set(
-        _RegionalDispatchState(runner=runner, top_key=top_key)
-    )
+def _regional_dispatch_context(runner: DiffusionCPUCompileRunner):
+    token = _ACTIVE_REGIONAL_STATE.set(_RegionalDispatchState(runner=runner))
     try:
         yield
     finally:
@@ -239,7 +234,6 @@ def _ensure_regional_hook(
                     self,
                     orig_cls_forward,
                     getattr(self, _REGIONAL_PARAM_NAMES_ATTR, ()),
-                    state.top_key,
                     args,
                     kwargs,
                 )
@@ -271,14 +265,14 @@ def _dynamic_dims(name: str, tensor: torch.Tensor) -> tuple[int, ...]:
         return (0, 1) if tensor.ndim >= 2 else (0,)
     if name in {"timestep_proj", "temb"}:
         return (0, 1) if tensor.ndim >= 4 else (0,)
-    if name in {"freqs_cis", "rope_cos_sin_cache", "complex_freqs"}:
-        return tuple(range(max(1, tensor.ndim - 1)))
     if (
         name in {"timestep", "guidance"}
         or name == "attention_mask"
         or name.endswith("_mask")
     ):
         return tuple(range(tensor.ndim))
+    if name in {"freqs_cis", "rope_cos_sin_cache", "complex_freqs"}:
+        return tuple(range(max(1, tensor.ndim - 1)))
     if tensor.ndim >= 4:
         return (0, *range(2, tensor.ndim))
     if tensor.ndim >= 2:
@@ -446,7 +440,6 @@ def can_run_cpu_compile(
             return False, "pipeline parallelism (pp_size > 1) is enabled"
     except (ImportError, AttributeError):
         logger.debug("Unable to inspect distributed parallel state for CPU compile")
-        pass
 
     if server_args is not None:
         if (
@@ -470,21 +463,19 @@ def can_run_cpu_compile(
             return False, "DiT weights are offloaded or FSDP-sharded"
     except (ImportError, AttributeError):
         logger.debug("Unable to inspect module residency for CPU compile")
-        pass
 
-    try:
-        from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
-
-        for module in transformer.modules():
-            if (
-                isinstance(module, BaseLayerWithLoRA)
-                and not getattr(module, "disable_lora", False)
-                and not getattr(module, "merged", False)
-            ):
-                return False, "unmerged dynamic LoRA adapter is active"
-    except Exception:
-        logger.debug("Unable to inspect LoRA modules for CPU compile", exc_info=True)
-        pass
+    for module in transformer.modules():
+        is_lora_layer = any(
+            base.__name__ == "BaseLayerWithLoRA"
+            and base.__module__.endswith(".lora.linear")
+            for base in type(module).__mro__
+        )
+        if (
+            is_lora_layer
+            and not getattr(module, "disable_lora", False)
+            and not getattr(module, "merged", False)
+        ):
+            return False, "unmerged dynamic LoRA adapter is active"
 
     return True, None
 
@@ -516,7 +507,7 @@ class DiffusionCPUCompileRunner:
         self._compiled_graphs: dict[tuple[Any, ...], Callable[..., Any]] = {}
         self._captured_top_keys: set[tuple[Any, ...]] = set()
         self._compiled_blocks: dict[
-            tuple[int, tuple[Any, ...], tuple[Any, ...]], Callable[..., Any]
+            tuple[int, tuple[Any, ...]], Callable[..., Any]
         ] = {}
         self._regional_targets = _find_regional_targets(transformer)
         self._regional_target_ids: frozenset[int] = frozenset(
@@ -598,33 +589,6 @@ class DiffusionCPUCompileRunner:
             pass
 
         try:
-
-            @torch.library.register_fake("sgl_kernel::flash_attn_varlen_func")
-            def _flash_attn_varlen_func_fake(
-                q,
-                k,
-                v,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                max_seqlen_q,
-                max_seqlen_k,
-                is_causal,
-                softmax_scale=None,
-            ):
-                del (
-                    k,
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    max_seqlen_q,
-                    max_seqlen_k,
-                    is_causal,
-                    softmax_scale,
-                )
-                return q.new_empty((q.shape[0], q.shape[1], v.shape[-1]))
-        except Exception:
-            pass
-
-        try:
             # Ensure sglang_diffusion::amx_flash_attn is imported before registering fallback
             from torch._inductor.lowering import lowerings, make_fallback
 
@@ -633,7 +597,6 @@ class DiffusionCPUCompileRunner:
             for op_ns, op_name in (
                 (torch.ops.sgl_kernel, "fused_norm_scale_shift_cpu"),
                 (torch.ops.sgl_kernel, "fused_scale_residual_norm_scale_shift_cpu"),
-                (torch.ops.sgl_kernel, "flash_attn_varlen_func"),
                 (
                     getattr(torch.ops, "sglang_diffusion", None),
                     "amx_flash_attn",
@@ -728,7 +691,6 @@ class DiffusionCPUCompileRunner:
         block: nn.Module,
         orig_forward: Callable[..., Any],
         param_names: tuple[str, ...],
-        top_key: tuple[Any, ...],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
@@ -745,7 +707,7 @@ class DiffusionCPUCompileRunner:
         }
         named_inputs.update(norm_kwargs)
         block_sig = _signature_kwargs(named_inputs, dynamic=self.dynamic)
-        block_key = (id(block), top_key, block_sig)
+        block_key = (id(block), block_sig)
         compiled_block = self._compiled_blocks.get(block_key)
         if compiled_block is None:
             compile_kwargs = build_torch_compile_kwargs(mode=self.mode)
@@ -779,7 +741,7 @@ class DiffusionCPUCompileRunner:
                 return self.transformer(**kwargs)
 
             try:
-                with _regional_dispatch_context(self, key):
+                with _regional_dispatch_context(self):
                     output = self.transformer(**kwargs)
                 self._captured_top_keys.add(key)
                 return output
@@ -830,7 +792,7 @@ class DiffusionCPUCompileRunner:
 
             ctx = get_forward_context_or_none()
             req = None if ctx is None else ctx.forward_batch
-        except (ImportError, AttributeError):
+        except (AssertionError, ImportError):
             req = None
 
         eligible, _ = can_run_cpu_compile(self.transformer, batch=req)

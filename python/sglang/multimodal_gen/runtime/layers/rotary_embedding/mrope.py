@@ -235,20 +235,8 @@ class OneDRotaryEmbedding(torch.nn.Module):
 
         return freqs_cos.float(), freqs_sin.float()
 
-    def forward_from_grid(
-        self, seq_len: int, start_pos: int, device_str: str
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if torch.compiler.is_compiling():
-            return self._forward_from_grid_uncached(seq_len, start_pos, device_str)
-        return self._forward_from_grid_cached(seq_len, start_pos, device_str)
-
     @functools.lru_cache(maxsize=16)
-    def _forward_from_grid_cached(
-        self, seq_len: int, start_pos: int, device_str: str
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_from_grid_uncached(seq_len, start_pos, device_str)
-
-    def _forward_from_grid_uncached(
+    def forward_from_grid(
         self, seq_len: int, start_pos: int, device_str: str
     ) -> tuple[torch.Tensor, torch.Tensor]:
         device = torch.device(device_str)
@@ -433,27 +421,12 @@ class NDRotaryEmbedding(torch.nn.Module):
         # Caching wrapper: use grid parameters directly as the key.
         # grid_tuple = _to_tuple(grid_size, dim=self.ndim)
         device_str = str(device) if device is not None else "cpu"
-        if torch.compiler.is_compiling():
-            return self._forward_from_grid_uncached(
-                grid_size, shard_dim, start_frame, device_str
-            )
         return self._forward_cached_from_grid(
             grid_size, shard_dim, start_frame, device_str
         )
 
     @functools.lru_cache(maxsize=16)
     def _forward_cached_from_grid(
-        self,
-        grid_size: tuple[int, ...],
-        shard_dim: int,
-        start_frame: int,
-        device_str: str,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self._forward_from_grid_uncached(
-            grid_size, shard_dim, start_frame, device_str
-        )
-
-    def _forward_from_grid_uncached(
         self,
         grid_size: tuple[int, ...],
         shard_dim: int,

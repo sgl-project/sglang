@@ -1755,6 +1755,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             if not current_platform.is_amp_supported()
             else encoder_hidden_states
         )  # cast to orig_dtype if amp is not supported
+
         assert encoder_hidden_states.dtype == orig_dtype
 
         # 4. Transformer blocks
