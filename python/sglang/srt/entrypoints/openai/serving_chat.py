@@ -453,7 +453,7 @@ class OpenAIServingChat(OpenAIServingBase):
             hasattr(self.tokenizer_manager.model_config, "hf_config")
             and hasattr(self.tokenizer_manager.model_config.hf_config, "model_type")
             and self.tokenizer_manager.model_config.hf_config.model_type
-            in ("gemma4", "gemma4_unified")
+            in ("gemma4", "gemma4_text", "gemma4_unified")
         )
         self.is_minimax_m3 = (
             hasattr(self.tokenizer_manager.model_config, "hf_config")
@@ -2537,6 +2537,11 @@ class OpenAIServingChat(OpenAIServingBase):
         raw_request: Request,
     ) -> StreamingResponse | ErrorResponse:
         """Handle streaming chat completion request"""
+        if (
+            raw_request is not None
+            and raw_request.headers.get("x-sgl-messages-stream") == "1"
+        ):
+            request._is_anthropic_messages = True
         wire_response = self.chat_wire.new_response(request, created=int(time.time()))
         generator = self._generate_chat_stream(
             adapted_request, request, raw_request, wire=wire_response
@@ -2653,7 +2658,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 request.stream_options,
                 get_serving().stream_response_default_include_usage,
             )
-            continuous_usage_stats &= wire.continuous_usage
+            kimi_messages = (
+                request._is_anthropic_messages and self.chat_encoding_spec == "kimi_k3"
+            )
+            continuous_usage_stats &= wire.continuous_usage and not kimi_messages
 
             return_input_ids = self._should_return_input_ids(request)
             return_output_ids = self._should_return_output_ids(request)
@@ -2769,6 +2777,19 @@ class OpenAIServingChat(OpenAIServingBase):
                         index=index,
                         role="assistant",
                         content="",
+                        usage=(
+                            UsageProcessor.calculate_token_usage(
+                                prompt_tokens=prompt_tokens[index],
+                                completion_tokens=0,
+                                cached_tokens=PromptTokensDetails(
+                                    cached_tokens=min(
+                                        cached_tokens[index] or 0, prompt_tokens[index]
+                                    )
+                                ),
+                            ).model_dump()
+                            if kimi_messages
+                            else None
+                        ),
                         reasoning_content=(
                             ""
                             if self.reasoning_parser == "k2_horizon"
@@ -2937,13 +2958,19 @@ class OpenAIServingChat(OpenAIServingBase):
                 total_video_tokens = sum(
                     tok for idx, tok in video_tokens.items() if idx % request.n == 0
                 )
+                if kimi_messages:
+                    cached_tokens = {
+                        idx: min(count or 0, prompt_tokens[idx])
+                        for idx, count in cached_tokens.items()
+                    }
                 usage = UsageProcessor.calculate_streaming_usage(
                     prompt_tokens,
                     reasoning_tokens,
                     completion_tokens,
                     cached_tokens=cached_tokens,
                     n_choices=request.n,
-                    enable_cache_report=get_serving().enable_cache_report,
+                    enable_cache_report=kimi_messages
+                    or get_serving().enable_cache_report,
                     image_tokens=total_image_tokens,
                     audio_tokens=total_audio_tokens,
                     video_tokens=total_video_tokens,
@@ -3612,7 +3639,7 @@ class OpenAIServingChat(OpenAIServingBase):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "inkling":
             request.skip_special_tokens = False
-        elif self.reasoning_parser == "muse":
+        elif self.reasoning_parser in ("muse", "qwen4"):
             request.skip_special_tokens = False
         elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
             request.skip_special_tokens = False

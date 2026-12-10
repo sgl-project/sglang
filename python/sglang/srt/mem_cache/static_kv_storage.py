@@ -17,7 +17,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.page_interleave import (
+    new_chain_rotation_base,
+    page_interleave_shard_size,
+)
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.advance import (
     TrackingAdvance,
@@ -429,6 +432,7 @@ class StaticKVStorage:
         eviction_interval: int = 1,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
+        reprefill_tail_tokens: int = 0,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -447,6 +451,7 @@ class StaticKVStorage:
             supports_prefix_sharing=shares_prefixes,
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
+            reprefill_tail_tokens=reprefill_tail_tokens,
             window_sub_pool=window_sub_pool or _WINDOW,
         )
 
@@ -1383,7 +1388,8 @@ def _kv_shard_rotation_bases(
       another chain's canonical locs between chunks, changing the base. The
       read goes through ``tree_cache.rotation_base_of`` because the node
       handle is tree-specific (a NodeId on the unified tree).
-    - A request without a cached prefix starts a new chain: None here — the
+    - A request without a cached prefix starts a new chain: the registered
+      rule's base (new_chain_rotation_base), else None here — the
       allocator draws from the least-full class at that request's turn (so
       the draw sees earlier requests' pops in the same batch) and resolves
       the entry in place.
@@ -1396,7 +1402,7 @@ def _kv_shard_rotation_bases(
     bases = []
     for i, req in enumerate(batch.reqs):
         if int(prefix_lens_cpu[i]) == 0:
-            bases.append(None)
+            bases.append(new_chain_rotation_base(req.origin_input_ids))
             continue
         node_base = tree_cache.rotation_base_of(req.last_node)
         if node_base is not None:

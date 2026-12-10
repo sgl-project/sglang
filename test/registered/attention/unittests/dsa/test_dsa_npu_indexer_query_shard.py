@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
     plan_indexer_query_shard,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -107,6 +108,18 @@ class TestIndexerQueryShardPlan(CustomTestCase):
                 torch.equal(torch.cat(parts)[:total], x[:total]),
                 f"total={total} tp_size={tp_size}",
             )
+
+    def test_prefill_graph_keeps_full_topk_rows(self):
+        """A full capture bucket must not freeze a rank-local indexer layout."""
+        batch = _fake_batch([0], [512])
+        with get_parallel().override(attn_tp_size=4, attn_tp_rank=3):
+            with prefill_graph_scope(full_graph=False):
+                self.assertIsNone(_get_indexer_query_shard(batch, 512))
+            eager_shard = _get_indexer_query_shard(batch, 512)
+            self.assertIsNotNone(eager_shard)
+            with prefill_graph_scope(full_graph=False, raw_num_tokens=512):
+                self.assertIsNone(_get_indexer_query_shard(batch, 512))
+            self.assertIs(_get_indexer_query_shard(batch, 512), eager_shard)
 
 
 class TestDecodeIndexerRequestShard(CustomTestCase):

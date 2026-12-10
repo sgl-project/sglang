@@ -5,10 +5,6 @@ from typing import Optional
 
 from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.simulation.types import PlatformConfig, SchedulerConfig
-from sglang_simulator.simulation.utils import (
-    calc_kv_cache_cell_elems,
-    calc_kv_cache_per_layer_elems,
-)
 from sglang_simulator.spec import AcceleratorInfo, DataType, ModelInfo
 from sglang_simulator.time_predictor import InferTimePredictor
 from sglang_simulator.utils import get_logger
@@ -24,13 +20,44 @@ class ConfigManager:
     _scheduler_config: Optional[SchedulerConfig] = None
     _raw_config: Optional[dict] = None
     _ignore_cpu_overhead: Optional[bool] = None
-    _measured_kv_cache_bytes_per_token: Optional[float] = None
+
+    @classmethod
+    def load_config(cls) -> None:
+        with open(Envs.config_path()) as f:
+            config = json.load(f)
+        scheduler = config.get("scheduler", {})
+        native_sizes = (
+            "tp_size",
+            "ep_size",
+            "dp_size",
+            "attn_dp_size",
+            "pp_size",
+            "attn_cp_size",
+            "cp_size",
+            "dcp_size",
+            "moe_dp_size",
+        )
+        legacy = [name for name in native_sizes if name in scheduler]
+        if legacy:
+            options = dict.fromkeys(
+                "--attn-cp-size" if name == "cp_size" else "--" + name.replace("_", "-")
+                for name in legacy
+            )
+            message = (
+                f"Remove {', '.join('scheduler.' + name for name in legacy)} from "
+                f"the simulator config. Use native SGLang arguments "
+                f"{', '.join(options)} or the corresponding ServerArgs fields."
+            )
+            logger.error(message)
+            raise ValueError(message)
+        if cls._raw_config is not None:
+            cls.reset_config_cache()
+        cls._raw_config = config
 
     @classmethod
     def _get_raw_config(cls) -> dict:
         if cls._raw_config is None:
-            with open(Envs.config_path()) as f:
-                cls._raw_config = json.load(f)
+            cls.load_config()
         return cls._raw_config
 
     @classmethod
@@ -59,7 +86,6 @@ class ConfigManager:
         cls._platform_config = None
         cls._scheduler_config = None
         cls._ignore_cpu_overhead = None
-        cls._measured_kv_cache_bytes_per_token = None
 
     @classmethod
     def set_model_info(cls, model: ModelInfo):
@@ -119,19 +145,10 @@ class ConfigManager:
 
     @classmethod
     def set_scheduler_config(cls, config: SchedulerConfig):
-        # The configuration from the external config file has higher priority.
         external_config = cls._get_raw_config().get("scheduler", {})
         for field_name in [
-            "tp_size",
-            "dp_size",
-            "ep_size",
-            "pp_size",
-            "cp_size",
-            "cp_style",
             "backend_name",
             "backend_version",
-            "kv_bytes_per_token_per_gpu",
-            "hicache_ratio",
             "moe_quant_mode_override",
             "fmha_quant_mode_override",
             "comm_quant_mode_override",
@@ -148,38 +165,6 @@ class ConfigManager:
         cls._scheduler_config = config
 
     @classmethod
-    def set_measured_kv_cache_bytes_per_token(cls, bytes_per_token: float):
-        """Override the config-derived size with a modelled rank's measured bytes."""
-        cls._measured_kv_cache_bytes_per_token = bytes_per_token
-
-    @classmethod
-    def get_kv_cache_bytes(cls) -> float:
-        if cls._measured_kv_cache_bytes_per_token is not None:
-            return cls._measured_kv_cache_bytes_per_token
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        return (
-            calc_kv_cache_cell_elems(
-                model, scheduler_config.tp_size, scheduler_config.pp_size
-            )
-            * scheduler_config.kv_cache_data_type.bytes
-        )
-
-    @classmethod
-    def get_kv_cache_bytes_per_layer(cls) -> float:
-        model = cls._model_info
-        scheduler_config = cls._scheduler_config
-        if cls._measured_kv_cache_bytes_per_token is not None:
-            layers = model.num_hidden_layers // scheduler_config.pp_size
-            return cls._measured_kv_cache_bytes_per_token / max(layers, 1)
-        return (
-            calc_kv_cache_per_layer_elems(
-                model, scheduler_config.tp_size, scheduler_config.pp_size
-            )
-            * scheduler_config.kv_cache_data_type.bytes
-        )
-
-    @classmethod
     def get_scheduler_config(cls):
         return cls._scheduler_config
 
@@ -192,22 +177,6 @@ class ConfigManager:
                 os.path.expandvars(os.path.expanduser(profiles))
             )
         return config
-
-    @classmethod
-    def _parse_server_args(cls, server_args: dict, backend: str) -> SchedulerConfig:
-        if backend == "sglang":
-            return SchedulerConfig(
-                tp_size=server_args.get("tp_size", 1),
-                ep_size=server_args.get("ep_size", 1),
-                dp_size=server_args.get("dp_size", 1),
-                pp_size=server_args.get("pp_size", 1),
-                cp_size=server_args.get("attn_cp_size", 1),
-                cp_style=server_args.get("cp_style", "none"),
-                mem_fraction_static=server_args.get("mem_fraction_static"),
-                backend_name="sglang",
-            )
-        else:
-            raise RuntimeError(f"Unsupported backend[{backend}] server args parser.")
 
     @staticmethod
     def select_ml_database_path(
@@ -256,9 +225,7 @@ class ConfigManager:
             prefill_scale_factor = predictor_config.get("prefill_scale_factor", 1)
             decode_scale_factor = predictor_config.get("decode_scale_factor", 1)
             prefill_min_latency = predictor_config.get("prefill_min_latency", 0)
-            workload_distribution = predictor_config.get(
-                "workload_distribution", "balanced"
-            )
+            workload_distribution = predictor_config.get("workload_distribution")
             enable_oom_check = predictor_config.get("enable_oom_check", False)
 
             return AISimulateTimePredictor(

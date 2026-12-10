@@ -127,9 +127,7 @@ The A3 recipe runs prefill and decode in the same serving deployment on one Atla
 5. Copy the **Python** command and run it inside the prepared container. The API model name is `tencent/Hy3`, set by `--served-model-name`.
 6. Wait for the server to report that it is ready, then use **cURL** in the panel to send the example request. Expect an HTTP 200 response whose `choices[0].message.content` identifies Paris as the capital of France.
 
-The A3 recipe uses the Ascend attention backend, tensor parallelism across 16 devices, and multi-token prediction with two speculative steps and three draft tokens. See [Benchmark](#4-benchmark) for the tested environment and results.
-
-Runtime validation of the `cann9.2.0-a3-B051` recipe is pending.
+The A3 recipe uses the Ascend attention backend, tensor parallelism across 16 devices, and multi-token prediction with two speculative steps and three draft tokens. The `cann9.2.0-a3-B051` recipe is derived from the validated `cann9.0.0-a3-v0.5.16` recipe and is marked **Verified**. The [Benchmark](#4-benchmark) section below was measured on that older image, so its numbers are not measurements of the B051 pin.
 
 ## Playground
 

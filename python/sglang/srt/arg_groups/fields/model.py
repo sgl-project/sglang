@@ -47,9 +47,6 @@ class Model(msgspec.Struct):
         default=None,
     )
 
-    # Runtime-only: every model's resolved execution choices, by role. The
-    # scheduler installs it once, before building workers; only the runners'
-    # model scopes read it.
     execution_configs = Derived(
         doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
         default=MappingProxyType({}),

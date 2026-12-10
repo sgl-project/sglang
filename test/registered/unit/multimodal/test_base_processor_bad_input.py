@@ -15,7 +15,8 @@ import io
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import requests
 from PIL import Image
@@ -211,6 +212,65 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                         image_data=[Image.new("RGB", (8, 8))],
                     )
                 )
+
+    def test_glm_v_requires_placeholders_only_for_real_images(self):
+        """Reject dropped images while accepting video-only batch items."""
+        import torch
+
+        from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
+
+        processor = object.__new__(Glm4vImageProcessor)
+        processor.hf_config = SimpleNamespace()
+        processor.IMAGE_TOKEN = "<|image|>"
+        processor._processor = SimpleNamespace()
+        processor.video_config = {}
+        processor.skip_tokenizer_init = False
+        processor.mm_tokens = MultimodalSpecialTokens(
+            image_token="<|image|>",
+            image_token_id=99,
+            video_token="<|video|>",
+            video_token_id=100,
+        ).build(None)
+        image = Image.new("RGB", (8, 8))
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
+            patch.object(
+                processor,
+                "process_and_combine_mm_data_async",
+                new=AsyncMock(
+                    return_value=([], torch.tensor([100]), SimpleNamespace())
+                ),
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.glm4v.MRotaryEmbedding.get_rope_index_glm4v",
+                return_value=(torch.zeros(3, 1, 1), torch.zeros(1)),
+            ),
+        ):
+            with self.subTest("real image without a placeholder"):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"Received 1 image\(s\), but the prompt has no <\|image\|>",
+                ):
+                    asyncio.run(
+                        processor.process_mm_data_async(
+                            image_data=[image, None],
+                            input_text="Describe this image.",
+                            request_obj=SimpleNamespace(video_data=None),
+                        )
+                    )
+
+            with self.subTest("video-only batch item"):
+                output = asyncio.run(
+                    processor.process_mm_data_async(
+                        image_data=[None],
+                        input_text="Describe this video: <|video|>",
+                        request_obj=SimpleNamespace(
+                            video_data=[{"format": "processor_output"}]
+                        ),
+                    )
+                )
+                self.assertEqual(output.input_ids, [100])
 
 
 if __name__ == "__main__":

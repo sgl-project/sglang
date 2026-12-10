@@ -37,6 +37,11 @@ use sglang_processor::dynamo_renderer::RenderedPrompt;
 static MAX_BATCH_REQS_PER_HTTP_REQ: LazyLock<i64> =
     LazyLock::new(|| env_i64("SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ", 4096));
 
+/// [`MAX_BATCH_REQS_PER_HTTP_REQ`]; a negative value disables it.
+pub(crate) fn max_batch_reqs_per_http_req() -> i64 {
+    *MAX_BATCH_REQS_PER_HTTP_REQ
+}
+
 fn batch_size_exceeds_limit(batch_size: usize, limit: i64) -> bool {
     limit >= 0 && batch_size as u128 > limit as u128
 }
@@ -547,6 +552,8 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
+                // Native `/generate` sets it from an HTTP layer's extension.
+                ext: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
             }
         },
@@ -792,6 +799,9 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
+    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
+    pub ext: Option<crate::GenerateExt>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
@@ -846,7 +856,7 @@ impl DispatchFinishTime {
 
 /// Python's `SessionParams`: where a turn sits in its session. Positional on
 /// the wire (`array_like=True`): `[id, rid, offset, replace,
-/// drop_previous_output]`.
+/// drop_previous_output, share_history]`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionParams {
@@ -860,6 +870,9 @@ pub struct SessionParams {
     pub replace: Option<bool>,
     /// Drop the previous turn's generated tokens from the context.
     pub drop_previous_output: Option<bool>,
+    /// Every turn of a streaming session puts the session's history into the
+    /// prefix cache; otherwise only its first prompt is shared.
+    pub share_history: Option<bool>,
 }
 
 impl SessionParams {
@@ -880,12 +893,13 @@ impl SessionParams {
 impl serde::Serialize for SessionParams {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut tuple = serializer.serialize_tuple(5)?;
+        let mut tuple = serializer.serialize_tuple(6)?;
         tuple.serialize_element(&self.id)?;
         tuple.serialize_element(&self.rid)?;
         tuple.serialize_element(&self.offset)?;
         tuple.serialize_element(&self.replace)?;
         tuple.serialize_element(&self.drop_previous_output)?;
+        tuple.serialize_element(&self.share_history)?;
         tuple.end()
     }
 }
@@ -1103,17 +1117,21 @@ impl GenerateRequest {
 
     /// Every non-scalar payload as a named buffer, in the shape the Python
     /// drain attaches: `input_ids` (already the scheduler's int64),
-    /// `token_ids_logprob` when present, then whatever the MM worker left in
-    /// `mm_buffers`. Pure moves -- no id is read here, and the header, the last
-    /// thing built from this request, never carries them.
+    /// `token_ids_logprob` when present, `ext` when a layer set one, then
+    /// whatever the MM worker left in `mm_buffers`. Pure moves -- no id is
+    /// read here, and the header, the last thing built from this request,
+    /// never carries them.
     pub fn take_buffers(&mut self) -> Vec<Buffer> {
-        let mut buffers = Vec::with_capacity(2 + self.mm_buffers.len());
+        let mut buffers = Vec::with_capacity(3 + self.mm_buffers.len());
         buffers.push(Buffer::inline(
             "input_ids",
             self.input_ids.take().unwrap_or_default(),
         ));
         if let Some(ids) = self.token_ids_logprob.take() {
             buffers.push(Buffer::inline("token_ids_logprob", ids));
+        }
+        if let Some(ext) = self.ext.take() {
+            buffers.push(Buffer::inline("ext", ext.0));
         }
         buffers.append(&mut self.mm_buffers);
         buffers
@@ -1168,6 +1186,8 @@ pub(crate) fn check_prompt_copies(
     fields: &[&serde_json::Value],
     n: usize,
 ) -> Result<(), Error> {
+    // The OpenAI routes bound `n` by the same cap before they copy, so this
+    // guards any other caller rather than them.
     if batch_size_exceeds_limit(n, *MAX_BATCH_REQS_PER_HTTP_REQ) {
         return Err(Error::Validation(format!(
             "batch size {n} exceeds the maximum of {}",
@@ -1605,7 +1625,7 @@ mod tests {
     /// top-level `session_id`; an unknown key or a non-object is a 400.
     #[test]
     fn session_params_are_parsed_and_keep_the_clients_rid() {
-        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true}}"#;
+        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true, "share_history": true}}"#;
         let (ps, _) = requests(body).unwrap();
         assert_eq!(
             ps[0].rid.as_str(),
@@ -1620,6 +1640,7 @@ mod tests {
                 offset: Some(-1),
                 replace: None,
                 drop_previous_output: Some(true),
+                share_history: Some(true),
             })
         );
         assert_eq!(ps[0].input_ids.as_deref(), Some([].as_slice()));

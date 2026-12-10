@@ -60,9 +60,6 @@ def sim_config(tmp_path_factory):
             "miss_knn_k": 1,
         },
         "scheduler": {
-            "tp_size": 1,
-            "ep_size": 1,
-            "dp_size": 1,
             "ignore_cpu_overhead": True,
         },
         "kv_transfer_config": {
@@ -88,6 +85,7 @@ def _server_args(mode: str, index: int):
     return ServerArgs(
         model_path=str(ASSETS / "qwen3-8b"),
         load_format="dummy",
+        tp_size=2,
         device="cpu",
         max_total_tokens=10 * 1024,
         page_size=256,
@@ -185,6 +183,9 @@ def test_pd_disagg_runs_every_instance(
             == []
         )
         assert len(metrics["prefill"]) == num_prefill
+        # Qwen3-8B has 36 layers, four local KV heads at TP2, and BF16 K/V.
+        for instance in metrics["prefill"]:
+            assert instance["kv_layout"]["bytes_per_token"] == 36 * 4 * 128 * 2 * 2
         assert len(metrics["decode"]) == num_decode
         prefill = {stat["rid"]: stat for stat in runner.get_prefill_request_stats()}
         decode = {stat["rid"]: stat for stat in runner.get_decode_request_stats()}

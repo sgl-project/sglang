@@ -59,8 +59,8 @@ class ModelContext:
         self.budget_measured = False
         # None: every expert fits (pinned, as without the tier).
         self.budget_bytes: Optional[int] = None
-        # When every expert fits: the memory that was compared with the first layer's
-        # estimate, and what the layers pinned so far (layers of other formats can be larger).
+        # When all experts must stay in host memory: the limit for all layers together,
+        # and the bytes reserved so far (target and draft can have different formats).
         self.fits_bytes: Optional[int] = None
         self.pinned_bytes = 0
         self.token_routed = 0  # leading layers that keep every expert in host memory
@@ -144,32 +144,43 @@ def host_rows(
     experts follow the token sequence, not the hidden state, so a share of host rows misses
     about as often as random access (DeepSeek-V4-Flash: 3 reads per token in each of these
     layers, 0.3-1 in the others)."""
-    from sglang.srt.runtime_context import process_model_config
+    from sglang.srt.configs.model_config import is_qwen4_exp
+    from sglang.srt.runtime_context import get_spec, process_model_config
 
     model = current_model()
-    num_layers = process_model_config().num_hidden_layers
+    config = process_model_config()
+    num_layers = config.num_hidden_layers
     per_expert = sum(
         math.prod(shape) * dtype.itemsize for shape, dtype in layout.values()
     )
-    need = num_experts * per_expert * num_layers
+    layer_bytes = num_experts * per_expert
+    need = layer_bytes * num_layers
     if not model.budget_measured:
+        if (
+            is_qwen4_exp(getattr(config, "hf_config", None))
+            and get_spec().speculative_algorithm == "EAGLE"
+        ):
+            # NEXTN keeps all experts in host memory. Its BF16 draft can need
+            # more than an equal share of the budget for NVFP4 target layers.
+            budget = host_memory_budget_bytes(layer_bytes)
+            if budget is not None:
+                model.fits_bytes = budget
+        else:
+            model.budget_bytes = host_memory_budget_bytes(need)
+            full = token_routed_layers() * layer_bytes
+            if model.budget_bytes is not None and 0 < full <= model.budget_bytes // 2:
+                model.token_routed = token_routed_layers()
         model.budget_measured = True
-        model.budget_bytes = host_memory_budget_bytes(need)
-        full = token_routed_layers() * num_experts * per_expert
-        if model.budget_bytes is not None and 0 < full <= model.budget_bytes // 2:
-            model.token_routed = token_routed_layers()
     if model.budget_bytes is None:
-        # Every expert fits, judged from the first layer's size: a later layer of another
-        # format (e.g. bf16 experts a quantization leaves out) must not pin past it.
-        model.pinned_bytes += num_experts * per_expert
-        if model.fits_bytes is not None and model.pinned_bytes > model.fits_bytes:
+        required = model.pinned_bytes + layer_bytes
+        if model.fits_bytes is not None and required > model.fits_bytes:
             raise RuntimeError(
-                f"Paged experts: the experts need more pinned host memory than the first MoE "
-                f"layer suggested (their layers differ in size): "
-                f"{model.pinned_bytes / _GIB:.1f} GiB by layer {layer_id}, "
-                f"{model.fits_bytes / _GIB:.1f} GiB available; set "
-                "--paged-experts-host-memory-gb to what the experts may pin"
+                f"Paged experts: the expert weights through layer {layer_id} require "
+                f"{required:,} bytes of pinned host memory, exceeding the budget of "
+                f"{model.fits_bytes:,} bytes. Increase available host memory or raise "
+                "--paged-experts-host-memory-gb if set."
             )
+        model.pinned_bytes = required
         return num_experts
     if layer_id is not None and layer_id < model.token_routed:
         return num_experts

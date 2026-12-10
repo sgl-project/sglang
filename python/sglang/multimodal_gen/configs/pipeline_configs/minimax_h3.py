@@ -38,6 +38,8 @@ logger = init_logger(__name__)
 class MiniMaxH3PipelineConfig(PipelineConfig):
     """MiniMax H3 native audio-video pipeline configuration."""
 
+    light_decoder_arch: str | None = "taeh3"
+
     # Canonical H3 materials are prepared by the model-specific stages. The
     # generic TI2V image resize would both duplicate that work and overwrite
     # the already-resolved target canvas.

@@ -80,7 +80,7 @@ Each command carries a badge:
 - **Not Verified** (Playground only): the Playground command does not match a Verified cell.
 
 <Note>
-  The B300 `Decode` Balanced cell is **Verified** with DFLASH (1P1D round below, AIME26 ×8 = 1.000), and the B300 `Decode` High-Throughput cell without speculation. The other cells are still in verification. No cell has a cookbook-format speed sweep yet, so the benchmark card shows *pending*.
+  The B300 `Decode` Balanced cell is **Verified** with DFLASH (1P1D round below, AIME26 ×8 = 1.000), and the B300 `Decode` High-Throughput cell without speculation. The Ascend A3 cell is **Verified** as well. The other cells are still in verification. No cell has a cookbook-format speed sweep yet, so the benchmark card shows *pending*.
 
   The MI350X / MI355X cells are **Verified** with DFLASH; [AMD MI350X / MI355X](#amd-tips) says which to pick for your agent count.
 </Note>

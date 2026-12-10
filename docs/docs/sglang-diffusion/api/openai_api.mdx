@@ -498,6 +498,31 @@ curl -sS -L "http://localhost:30010/v1/videos/<VIDEO_ID>/content" \
   -o output.mp4
 ```
 
+**Preview while generating**
+
+With a light decoder loaded (see
+[Light decoders](/docs/sglang-diffusion/api/cli#light-decoders)), a video request
+can set `preview_interval`. Every that many denoising steps, the server decodes
+its current estimate of the final latents with the light decoder. While the job
+runs, `GET /v1/videos/&#123;video_id&#125;` reports the latest preview in `preview`
+(`step`, `total_steps`, `mime_type`, `outputs`), and
+`GET /v1/videos/&#123;video_id&#125;/content?variant=preview` returns it: an MP4 for
+a video, a JPEG for an image, and `variant=preview_<n>` for output `n` of a
+multi-output job. The previews are dropped when the job finishes.
+
+Previews do not change the output. The denoising loop does not wait for them: a
+preview that comes due while the previous one is still being decoded or
+encoded is skipped. They travel with `progress` updates, so the same deployment
+limits apply. To decode the final output with the light decoder as well, set
+`"vae_decoder": "light"`.
+
+```bash curl
+curl -sS http://localhost:30010/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt": "A red fox trotting through fresh snow", "preview_interval": 5}'
+curl -sS -L "http://localhost:30010/v1/videos/<VIDEO_ID>/content?variant=preview" \
+  -o preview.mp4
+```
+
 ---
 
 ### Action generation (SGLang extension)

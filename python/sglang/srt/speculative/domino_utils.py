@@ -33,6 +33,17 @@ def _domino_prefers_tp_candidate_pool(
     return full_base_logits_bytes > _DOMINO_TP_FULL_BASE_LOGITS_MAX_BYTES
 
 
+def _domino_pool_positions(
+    scores: torch.Tensor, pool_size: int, *, tp_size: int
+) -> torch.Tensor:
+    """Each row's top ``pool_size`` positions, [batch, pool_size]."""
+    if tp_size == 1:
+        return torch.topk(scores, k=pool_size, dim=-1, sorted=False).indices
+    # topk's unsorted order and tie pick are unspecified, and TP ranks must list one pool
+    order = scores.sort(dim=-1, descending=True, stable=True).indices
+    return order[:, :pool_size].contiguous()
+
+
 def _domino_tp_first_ids(
     local_logits: torch.Tensor,
     *,
@@ -104,12 +115,9 @@ def _domino_tp_candidate_state(
         .permute(1, 0, 2)
         .reshape(batch_size, tp_size * local_k)
     )
-    global_positions = torch.topk(
-        gathered_scores,
-        k=int(candidate_pool_size),
-        dim=-1,
-        sorted=False,
-    ).indices
+    global_positions = _domino_pool_positions(
+        gathered_scores, int(candidate_pool_size), tp_size=tp_size
+    )
     candidate_ids = torch.gather(gathered_ids, 1, global_positions).contiguous()
 
     owned = (candidate_ids >= int(org_vocab_start)) & (
@@ -197,9 +205,9 @@ def corrector_unary_scores(
     scores = scores[:, num_unary_slots:]
     if not pooled:
         return unary_picks, scores, None
-    candidate_ids = torch.topk(
-        scores.amax(dim=1), k=pool_size, dim=-1, sorted=False
-    ).indices
+    candidate_ids = _domino_pool_positions(
+        scores.amax(dim=1), pool_size, tp_size=int(tp_group.world_size)
+    )
     scores = torch.gather(
         scores, 2, candidate_ids[:, None, :].expand(-1, num_corrected, -1)
     )
@@ -523,12 +531,9 @@ def domino_greedy_rollout(
         candidate_weight = F.embedding(candidate_ids, embed_proj[2].weight)
     elif 0 < candidate_pool_size < int(vocab_size):
         feedback_logits = base_logits[1:]
-        candidate_ids = torch.topk(
-            feedback_logits.amax(dim=0),
-            k=candidate_pool_size,
-            dim=-1,
-            sorted=False,
-        ).indices.contiguous()
+        candidate_ids = _domino_pool_positions(
+            feedback_logits.amax(dim=0), candidate_pool_size, tp_size=tp_size
+        )
         candidate_base = torch.gather(
             feedback_logits.transpose(0, 1),
             2,

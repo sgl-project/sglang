@@ -1181,6 +1181,10 @@ class DFlashDraftModel(nn.Module):
     ) -> torch.Tensor:
         return ctx_hidden
 
+    @property
+    def target_hidden_width(self) -> int:
+        return int(self.fc.input_size if self.quantizable else self.fc.in_features)
+
     def supports_stacked_mla_context_kv(self) -> bool:
         """Whether one GEMM can write every layer's context KV: each layer reads
         the same projected context row into a low-rank-q MLA attention."""
@@ -1194,7 +1198,7 @@ class DFlashDraftModel(nn.Module):
 
     def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
         """Project concatenated target-layer hidden states into draft hidden_size."""
-        expected = int(self.fc.input_size if self.quantizable else self.fc.in_features)
+        expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
@@ -1541,10 +1545,14 @@ class DFlashLagunaForCausalLM(DFlashDraftModel):
     ) -> torch.Tensor:
         return layer.input_layernorm(ctx_hidden)
 
-    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
-        expected = int(
+    @property
+    def target_hidden_width(self) -> int:
+        return int(
             self.fc.input_size if self.is_nemotron_35_draft else self.fc.in_features
         )
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        expected = self.target_hidden_width
         if target_hidden.ndim != 2 or int(target_hidden.shape[-1]) != expected:
             raise ValueError(
                 "Laguna DFLASH target_hidden feature dim mismatch. "

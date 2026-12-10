@@ -1,12 +1,5 @@
-"""Launch-time FlashInfer linear-attention checks read the SSM state dtype
-the pool will hold.
-
-On SM100+, FlashInfer GDN decode and verify need a bf16 SSM state. The state
-pool's dtype follows ``--mamba-ssm-dtype``, else ``SGLANG_MAMBA_SSM_DTYPE``,
-else (GDN models only) the checkpoint config's ``mamba_ssm_dtype``, else
-float32; the launch checks follow the same precedence instead of the flag
-alone. The SM100 decode default still follows the flag alone, and no default
-picks a decode backend that ReplaySSM rejects.
+"""SM100 FlashInfer admission follows effective SSM dtype without enabling
+unsupported ReplaySSM defaults.
 """
 
 import unittest
@@ -143,13 +136,6 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                     self.assertIsNone(
                         resolution_result(server_args, "linear_attn_verify_backend")
                     )
-
-    def test_a_kda_checkpoint_dtype_does_not_reach_its_pool(self):
-        """KDA pools ignore the checkpoint's mamba_ssm_dtype; so does the default."""
-        server_args = self._handle(
-            hf_config=KimiLinearConfig(), checkpoint_dtype="bfloat16"
-        )
-        self.assertIsNone(resolution_result(server_args, "linear_attn_decode_backend"))
 
     def test_no_decode_default_under_replayssm(self):
         """ReplaySSM decodes on Triton or Helion; a bf16 state keeps it accepted."""

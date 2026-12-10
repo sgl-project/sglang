@@ -4,7 +4,9 @@ import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
+import jinja2
 import msgspec
+import pytest
 
 from sglang.srt.parser.template_detection import (
     REASONING_PARSER_RULES,
@@ -53,6 +55,75 @@ _XML_TOOL_CALL_BLOCK = (
 _GRANITE_42_TEMPLATE = (
     _GRANITE_THINKING_TOGGLES + _GRANITE_DEFERRED_TOOL_LOADING + _XML_TOOL_CALL_BLOCK
 )
+
+
+_GUARDED_DEFAULT = (
+    "{%- if enable_thinking is not defined -%}"
+    "{%- set enable_thinking = false -%}{%- endif -%}"
+)
+
+
+@pytest.mark.parametrize(
+    "param,test,value",
+    [
+        ("enable_thinking", "is not defined", "false"),
+        ("enable_thinking", "is not defined", "true"),
+        ("enable_thinking", "not defined", "False"),
+        ("enable_thinking", "is undefined", "True"),
+        ("thinking", "is not defined", "false"),
+        ("thinking", "is undefined", "true"),
+    ],
+)
+def test_guarded_thinking_default(param, test, value):
+    condition = (
+        f"not {param} is defined" if test == "not defined" else f"{param} {test}"
+    )
+    template = f"{{%- if {condition} -%}}{{%- set {param} = {value} -%}}{{%- endif -%}}"
+    expected = value.lower() == "true"
+    assert detect_reasoning_pattern(template) == (
+        False,
+        ReasoningToggleConfig(toggle_param=param, default_enabled=expected),
+    )
+    rendered = jinja2.Template(template + "{{ " + param + " }}")
+    assert rendered.render() == str(expected)
+    for override in (False, True):
+        assert rendered.render(**{param: override}) == str(override)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{% if enable_thinking is not defined %}text{% endif %}",
+        _GUARDED_DEFAULT + "{% set enable_thinking = true %}",
+        "{# " + _GUARDED_DEFAULT + " #}",
+        "{% raw %}" + _GUARDED_DEFAULT + "{% endraw %}",
+        "{{ " + repr(_GUARDED_DEFAULT) + " }}",
+    ],
+)
+def test_guarded_default_requires_an_unambiguous_assignment(template):
+    assert detect_reasoning_pattern(template) == (False, None)
+
+
+@pytest.mark.parametrize(
+    "markers,reasoning,tool",
+    [
+        (
+            "<role>SYSTEM</role><|role_end|><role>ASSISTANT</role><arg_key><arg_value>",
+            "ling3",
+            "ling3",
+        ),
+        ("<arg_key><arg_value>", "poolside_v1", "poolside_v1"),
+        ("You are MiMo", "mimo", "mimo"),
+        ("<think></think>", "qwen3", "qwen"),
+        (_XML_TOOL_CALL_BLOCK, "qwen3", "qwen3_coder"),
+    ],
+)
+def test_guarded_default_preserves_parser_selection(markers, reasoning, tool):
+    template = _GUARDED_DEFAULT + markers
+    force, config = detect_reasoning_pattern(template)
+    tokenizer = _DummyTokenizer([])
+    assert detect_reasoning_parser(template, tokenizer, config, force) == reasoning
+    assert detect_tool_call_parser(template, tokenizer, config, force) == tool
 
 
 # The lines of Qwen4-35B-A3B's tokenizer-compat/chat_template.jinja that set it
@@ -395,7 +466,7 @@ class TestTemplateDetectionRuleMatrix(unittest.TestCase):
         (
             "mimo_enable_thinking_false",
             "{% if not enable_thinking is defined %}{% set enable_thinking = false %}{% endif %}\n"
-            "enable_thinking",
+            "You are MiMo",
             [],
             "mimo",
             "enable_thinking",
@@ -1108,4 +1179,4 @@ class TestChatTemplateWithoutTokenizer(CustomTestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__]))

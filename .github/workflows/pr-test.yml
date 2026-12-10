@@ -189,7 +189,8 @@ jobs:
         needs.detect-changes.outputs.multimodal_gen == 'true' ||
         needs.detect-changes.outputs.processor == 'true' ||
         needs.detect-changes.outputs.server_args_docs == 'true' ||
-        needs.detect-changes.outputs.vlm == 'true'
+        needs.detect-changes.outputs.vlm == 'true' ||
+        needs.detect-changes.outputs.cookbook_commands == 'true'
       )
     uses: ./.github/workflows/pr-gate.yml
     with:
@@ -385,6 +386,28 @@ jobs:
     # No `secrets: inherit`: this stage has no secret consumer, unlike the GPU
     # stages' coredump upload. GITHUB_TOKEN and permissions inherit regardless.
 
+  # A PR that only regenerates python/sglang/cli/_commands/ from the Cookbook runs
+  # the cli group of base-a-test-cpu here, not the whole suite. With main_package,
+  # base-a-test-cpu runs those files and this lane has no partition.
+  cli-test-cpu:
+    needs: [check-changes, call-gate, rust-ext-build]
+    if: |
+      (always() &&
+      needs.check-changes.result == 'success' &&
+      ((github.event_name == 'schedule' || inputs.test_parallel_dispatch == true) || (!failure() && !cancelled())))
+      && needs.call-gate.outputs.opted-in != 'false'
+    uses: ./.github/workflows/_pr-test-stage-cpu.yml
+    with:
+      self_name: cli-test-cpu
+      gate: cookbook_commands
+      suites: base-a-test-cpu
+      test_group: cli
+      check_changes: ${{ toJson(needs.check-changes.outputs) }}
+      caller_inputs: ${{ toJson(inputs) }}
+      partitions: ${{ needs.check-changes.outputs.partitions }}
+      run_timeout_minutes: '15'
+      rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
+
   base-b-test:
     name: base-b-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, wait-for-base-a, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build]
@@ -541,6 +564,7 @@ jobs:
 
         base-a-test,
         base-a-test-cpu,
+        cli-test-cpu,
         base-b-test,
         base-c-test,
         base-c-test-aarch64,

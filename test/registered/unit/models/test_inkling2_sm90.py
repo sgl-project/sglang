@@ -89,9 +89,9 @@ def test_decode_partials_reads_mxfp8_cache_as_its_bf16_dequant(qlen, monkeypatch
     """The MXFP8 cache reads the same values as the BF16 cache it dequantizes to."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0):
         pytest.skip("needs SM90")
-    # A BF16 verify of 16 to 64 rows splits its keys into unmasked interior tiles,
-    # so its partials differ from the MXFP8 cache's; keep both on the masked tiles.
-    monkeypatch.setattr(sm90_attn, "_verify_path", lambda *_: (0, False))
+    # On 33 to 64 rows an MXFP8 cache can take 128-key interior tiles where BF16
+    # takes 64-key ones, so the partials would differ; keep both on the masked tiles.
+    monkeypatch.setattr(sm90_attn, "_verify_path", lambda *_: (0, 0, False))
     torch.manual_seed(0)
     seq_lens = torch.tensor([2900, 1537, 130], dtype=torch.int32, device="cuda")
     seq_pages = [-(-n // PAGE) for n in seq_lens.tolist()]

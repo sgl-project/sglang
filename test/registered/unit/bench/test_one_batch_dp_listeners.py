@@ -47,7 +47,9 @@ class _FakeListener:
     """One HTTP listener. A streamed /generate gives prompt j as many output
     tokens as its first token id, so every chunk names its prompt, and hits
     the cache for half of its prompt. A finished /generate reaches the shared
-    counters after `metrics_delay`; only `serves_metrics` serves /metrics."""
+    counters after `metrics_delay`; only `serves_metrics` serves /metrics.
+    A streamed /generate is not answered until every party of `stream_barrier`
+    has sent its request."""
 
     def __init__(
         self,
@@ -59,6 +61,7 @@ class _FakeListener:
         status=200,
         metrics_delay=0.0,
         serves_metrics=False,
+        stream_barrier=None,
     ):
         self.first_chunk_delay = first_chunk_delay
         self.chunk_delay = chunk_delay
@@ -109,6 +112,8 @@ class _FakeListener:
                 if not body["stream"]:
                     count(body)
                     return self._reply(200, [{"text": ""}] * len(body["input_ids"]))
+                if stream_barrier is not None:
+                    stream_barrier.wait(timeout=10)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
@@ -215,6 +220,8 @@ class TestDpListenerSplit(CustomTestCase):
 
     def _run(self, base, **bench_kwargs):
         """run_benchmark_internal against `base`; prompt g's tokens are g + 1."""
+        # A retried test method runs again without setUp.
+        self.recorders = []
         prompts = [
             SimpleNamespace(prompt=[g + 1] * INPUT_LEN) for g in range(BATCH_SIZE)
         ]
@@ -246,10 +253,17 @@ class TestDpListenerSplit(CustomTestCase):
 
     def test_batch_spreads_over_listeners(self):
         delay = 0.5
-        rank0 = self._listener(first_chunk_delay=delay, serves_metrics=True)
+        # Neither sub-batch streams until both are open, so sub-batches sent one
+        # after the other fail the batch.
+        both_open = threading.Barrier(2)
+        rank0 = self._listener(
+            first_chunk_delay=delay, serves_metrics=True, stream_barrier=both_open
+        )
         # Rank 1's requests reach /metrics late: its warmup during the batch,
         # its batch after the batch ends.
-        rank1 = self._listener(first_chunk_delay=delay, metrics_delay=0.3)
+        rank1 = self._listener(
+            first_chunk_delay=delay, metrics_delay=0.3, stream_barrier=both_open
+        )
         # Per rank, 3 running requests hold a batch of 5 spread over 2 ranks.
         rank0.server_info = _server_info(
             [{"dp_rank": 1, "url": rank1.url}, {"dp_rank": 0, "url": rank0.url}],
@@ -286,13 +300,11 @@ class TestDpListenerSplit(CustomTestCase):
         self.assertEqual({path for _, path, _ in rank1.requests}, {"/generate"})
         self.assertIn(("POST", "/flush_cache", None), rank0.requests)
 
-        # Chunks land under their batch index; timings span both sub-batches,
-        # which ran concurrently.
+        # Chunks land under their batch index; timings span both sub-batches.
         (recorder,) = self.recorders
         self.assertEqual(recorder.tokens_by_index, [1, 2, 3, 4, 5])
         self.assertEqual(result.total_output_tokens, 15)
         self.assertGreaterEqual(result.last_ttft, delay)
-        self.assertLess(result.latency, 2 * delay)
         self.assertAlmostEqual(
             result.input_throughput, BATCH_SIZE * INPUT_LEN / result.last_ttft
         )

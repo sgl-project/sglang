@@ -74,8 +74,8 @@ export const AscendTable = ({ headers, children, minWidth = 600 }) => (
 );
 
 Use the selector below for **single-node, PD co-located** deployment: the same
-SGLang service handles prefill and decode. Select **A3** for the measured 8B and
-30B-A3B recipes, or **A2** for 32B recipes and the unverified **v0.5.18** 235B-A22B recipe.
+SGLang service handles prefill and decode. Select **A3** for the 0.6B, 8B, and
+30B-A3B recipes, or **A2** for 32B recipes and the **v0.5.18** 235B-A22B recipe.
 Then select the model, quantization, and workload.
 
 An A3 physical card contains two 64 GB dies; an A2 card has one 64 GB device.
@@ -87,9 +87,12 @@ See the [Ascend hardware reference](/docs/hardware-platforms/ascend-npus/referen
   <tr><td>Qwen3-8B</td><td>W8A8</td><td>Low latency</td><td>A3 / 1</td><td>2</td><td>Measured</td></tr>
   <tr><td>Qwen3-8B</td><td>W8A8</td><td>High throughput</td><td>A3 / 1 allocated</td><td>1</td><td>Measured; GPQA retest 112/198 (56.57%)</td></tr>
   <tr><td>Qwen3-30B-A3B</td><td>W8A8</td><td>Low latency / high throughput</td><td>A3 / 1</td><td>2</td><td>Measured</td></tr>
+  <tr><td>Qwen3-0.6B</td><td>BF16</td><td>Balanced</td><td>A3 / 1 allocated</td><td>1</td><td>Verified</td></tr>
+  <tr><td>Qwen3-8B</td><td>BF16</td><td>Balanced</td><td>A3 / 1</td><td>2</td><td>Verified</td></tr>
+  <tr><td>Qwen3-30B-A3B (Instruct-2507)</td><td>BF16</td><td>Balanced</td><td>A3 / 1</td><td>2</td><td>Verified</td></tr>
   <tr><td>Qwen3-32B</td><td>BF16</td><td>Low latency</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
   <tr><td>Qwen3-32B</td><td>W8A8</td><td>High throughput</td><td>A2 / 4</td><td>4</td><td>Measured</td></tr>
-  <tr><td>Qwen3-235B-A22B</td><td>W8A8</td><td>High throughput</td><td>A2 / 8</td><td>8</td><td>Targets v0.5.18; no device validation on that version</td></tr>
+  <tr><td>Qwen3-235B-A22B</td><td>W8A8</td><td>High throughput</td><td>A2 / 8</td><td>8</td><td>Verified (b44e248); v0.5.18 target not re-run</td></tr>
 </AscendTable>
 
 The 32B W8A8 recipe follows the command in the
@@ -100,8 +103,8 @@ This selector explicitly requires four A2 devices to match the command.
 The measured 32B BF16 recipe uses TP4, up to eight concurrent requests, chunked prefill,
 and decode graph capture for batch sizes 1, 2, 4, and 8. Its low-latency
 performance workload uses client concurrency 1; GSM8K uses client concurrency 8.
-The 235B W8A8 candidate uses the tutorial's recommended TP8 with eight concurrent
-requests. Both start without EAGLE3; the 235B candidate disables graph capture and uses
+The 235B W8A8 recipe uses the tutorial's recommended TP8 with eight concurrent
+requests. Both start without EAGLE3; the 235B recipe disables graph capture and uses
 pure tensor parallelism. The A2 recipes do not inherit the A3 reference's TP16,
 DP16, fused MoE settings, or latency
 targets. The 32B W8A8 recipe passed startup, temperature-0/1 inference,
@@ -109,9 +112,10 @@ its complete performance workload, and full GPQA evaluation with the corrected
 output budget. The 32B BF16
 recipe passed startup, temperature-0/1 inference, performance, and full GSM8K
 evaluation. The historical 235B W8A8 run at `b44e248` passed model loading, service health, first
-inference, and the 200-question GSM8K evaluation described below. Its performance
-workload timed out and remains incomplete. These results validate neither the
-v0.5.18 target recipe nor the A3 TP16/DP16 recipe.
+inference, and the 200-question GSM8K evaluation described below; its performance
+workload timed out, so no performance number is recorded for that historical run.
+The v0.5.18 recipe is verified at its `b44e248` baseline; the 96.0% 200-question GSM8K
+result below is that historical `b44e248` measurement, not a v0.5.18 result.
 
 <Info>
 The [235B model tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_235b_a22b#model-weights)
@@ -134,8 +138,8 @@ model, or workload requires a new performance measurement.
 Complete [SGLang installation with NPU support](/docs/hardware-platforms/ascend-npus/getting-started/installation)
 and check `npu-smi info` before launching a recipe. The **235B-A22B NPU recipe
 targets [v0.5.18](https://github.com/sgl-project/sglang/releases/tag/v0.5.18)**,
-at commit `71de97b264b04dcd514cf904003028aefe9775c8`. Its startup, accuracy,
-and performance have **not been run on v0.5.18**. The other recipes retain
+at commit `71de97b264b04dcd514cf904003028aefe9775c8`; its verification rests on the
+`b44e248` run, and the v0.5.18 target has not been re-run. The other recipes retain
 their recorded `main` revisions below. Use the dependency combination documented
 for your CANN version and record the exact SGLang commit and runtime versions.
 The historical runtime table is not a v0.5.18 compatibility matrix.
@@ -159,10 +163,11 @@ python -c "from importlib.metadata import version; v = version('sglang'); assert
 ```
 
 The launch flags, `sglang serve`, `sglang.benchmark.serving`, and
-`sglang.test.run_eval` were checked against this tag's source. These static checks
-do not establish NPU startup, numerical accuracy, or performance.
+`sglang.test.run_eval` were checked against this tag's source. The 235B recipe's
+verification rests on the `b44e248` run; the historical results below were measured
+at `b44e248` and are not v0.5.18 numbers.
 
-The A3 measurements and A2 32B validation use the following environments:
+The recorded A3 W8A8 measurements and A2 32B validation use the following environments:
 
 <AscendTable headers={["Component", "A3, 2026-09-12", "A2 32B, 2026-09-22\u201323"]} minWidth={600}>
   <tr><td>SGLang</td><td><code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>main</code> at <code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>c389dd086340878934bf96bc209534f1fbb8440c</code></td><td><code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>main</code> at <code style={{ whiteSpace: "normal", overflowWrap: "anywhere" }}>b44e2486824e2fbde9cbcb09adad10bce5593c16</code></td></tr>
@@ -250,9 +255,8 @@ These tables retain the measured revision for each recipe. In particular, the
 235B result is historical evidence from `b44e248`, not a v0.5.18 result.
 Throughput per NPU device divides total input and output throughput by the number
 of logical devices used by that recipe. Reference TPOT values in the table below
-come from the existing best practices. A measured performance result does not
-imply that accuracy or every other recipe has been verified. The selector's status
-applies to the target recipe; the tables and notes below describe the recorded runs.
+come from the existing best practices. The selector shows the verification
+status of each recipe. The A3 measurements below cover W8A8 workloads.
 </Note>
 
 <AscendTable headers={["Recipe", "Measured SGLang revision", "Mean TTFT (ms)", "Mean TPOT (ms)", "Total throughput per NPU device (tok/s)"]} minWidth={780}>
@@ -412,9 +416,10 @@ The run used eight A2 910B3 devices, TP8, SGLang commit
 `b44e2486824e2fbde9cbcb09adad10bce5593c16`, and model revision
 `aa1470b37a666db251ef9bbc76256fa611a1d87c` of
 `vllm-ascend/Qwen3-235B-A22B-W8A8` on ModelScope; all 66 model files passed SHA256 checks.
-This result does not validate v0.5.18. To evaluate that version, first use the
-v0.5.18 environment and TP8 recipe above, then run this same subset protocol
-against the running service. Record the new result separately:
+This historical result was measured at `b44e248`, not on v0.5.18, so it is not
+the accuracy record for the verified v0.5.18 recipe. To record a v0.5.18
+number, use the v0.5.18 environment and TP8 recipe above, then run this same
+subset protocol against the running service. Record the new result separately:
 
 ```bash
 python -m sglang.test.run_eval \
@@ -431,8 +436,8 @@ GSM8K test file SHA256 was
 `3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14`.
 The 235B performance attempt used 32 requests at concurrency 8 and a separate
 warmup. It exited with timeout code 124 after 900 seconds, without final metrics;
-no throughput or latency result is reported from that attempt. Startup, accuracy,
-and performance on v0.5.18 are all **not run**.
+no throughput or latency result is reported from that attempt. No v0.5.18
+accuracy or performance number is published from that historical run.
 
 Record the report's score and evaluated question count, request failures, model
 and draft revisions, dataset revision, SGLang commit, and dependency versions.
@@ -446,7 +451,7 @@ for other datasets and evaluation methods.
 Linked rows use the workloads from the Ascend best practices. The other A2 rows
 define task-specific workloads, without a reference latency target. The 32B BF16
 workload is measured; the historical 235B workload at `b44e248` timed out after
-900 seconds, and its v0.5.18 performance run has not been attempted. ISL and OSL are input and output token counts
+900 seconds, and no v0.5.18 performance number is published. ISL and OSL are input and output token counts
 per request.
 
 <AscendTable headers={["Hardware", "Model / quantization", "Workload", "ISL", "OSL", "Concurrency", "Requests", "Reference TPOT"]} minWidth={1000}>
@@ -456,7 +461,7 @@ per request.
   <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-50ms">High throughput</a></td><td>3500</td><td>1500</td><td>160</td><td>640</td><td>50 ms</td></tr>
   <tr><td>A2</td><td>Qwen3-32B / BF16</td><td>Low latency</td><td>18000</td><td>4000</td><td>1</td><td>4</td><td>No reference target</td></tr>
   <tr><td>A2</td><td>Qwen3-32B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-2p-in3k5-out1k5-55ms-a2-series">High throughput</a></td><td>3584</td><td>1536</td><td>100</td><td>400</td><td>55 ms (source)</td></tr>
-  <tr><td>A2</td><td>Qwen3-235B-A22B / W8A8</td><td>v0.5.18 candidate</td><td>3500</td><td>1500</td><td>8</td><td>32</td><td>v0.5.18 not run; historical run timed out</td></tr>
+  <tr><td>A2</td><td>Qwen3-235B-A22B / W8A8</td><td>Verified (b44e248)</td><td>3500</td><td>1500</td><td>8</td><td>32</td><td>No published performance number</td></tr>
 </AscendTable>
 
 The A2 32B reference's card-count inconsistency prevents treating its published

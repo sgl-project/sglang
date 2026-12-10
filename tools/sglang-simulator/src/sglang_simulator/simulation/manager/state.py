@@ -4,7 +4,6 @@ from typing import Optional
 class StateManager:
     _iteration: int = 0
     _global_clock: float = 0
-    _last_inference_dur: float = 0
     _current_inference_dur: float = 0
     _hicache_l2_load_dur: float = 0
     _hicache_l2_backup_dur: float = 0
@@ -13,6 +12,7 @@ class StateManager:
     _hicache_l2_load_units: int = 0
     _hicache_l2_load_bytes: float = 0
     _last_real_time_ts: float = 0
+    _prediction_time_since_tick: float = 0
     _last_flush_time_ts: float = 0
 
     # In-flight KV cache transfers, keyed by request id, valued by the simulated
@@ -49,7 +49,6 @@ class StateManager:
     def reset(cls):
         cls._iteration = 0
         cls._global_clock = 0
-        cls._last_inference_dur = 0
         cls._current_inference_dur = 0
         cls._hicache_l2_backup_dur = 0
         cls._hicache_l2_load_dur = 0
@@ -58,6 +57,7 @@ class StateManager:
         cls._hicache_l2_load_units = 0
         cls._hicache_l2_load_bytes = 0
         cls._last_real_time_ts = 0
+        cls._prediction_time_since_tick = 0
 
         cls._pending_transfer_completions.clear()
 
@@ -130,12 +130,7 @@ class StateManager:
 
     @classmethod
     def set_current_inference_dur(cls, dur: float) -> None:
-        cls._last_inference_dur = cls._current_inference_dur
         cls._current_inference_dur = dur
-
-    @classmethod
-    def get_last_inference_dur(cls) -> float:
-        return cls._last_inference_dur
 
     @classmethod
     def get_current_inference_dur(cls) -> float:
@@ -144,6 +139,15 @@ class StateManager:
     @classmethod
     def set_last_real_time_ts(cls, ts):
         cls._last_real_time_ts = ts
+        cls._prediction_time_since_tick = 0
+
+    @classmethod
+    def record_prediction_time(cls, seconds):
+        cls._prediction_time_since_tick += seconds
+
+    @classmethod
+    def elapsed_without_prediction(cls, now):
+        return max(now - cls._last_real_time_ts - cls._prediction_time_since_tick, 0.0)
 
     @classmethod
     def get_last_real_time_ts(cls):

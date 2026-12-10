@@ -309,6 +309,30 @@ def handle_load_format(server_args: Any):
             "(--weight-cache-mode off) for this configuration."
         )
 
+    # Elastic EP moves a rank's expert shard when it recovers or joins (an
+    # expert-rank offset the daemon of its GPU does not hold) and rearms EPLB
+    # rebalancing, which would rewrite the weights the daemon shares.
+    if cfg.weight_cache_mode != "off" and cfg.elastic_ep_backend is not None:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with elastic EP "
+            "(--elastic-ep-backend): a recovering or joining rank serves another "
+            "expert shard than the weight cache daemon of its GPU holds, and "
+            "elastic EP rebalancing would rewrite the weights the daemon shares. "
+            "Disable one of them (--weight-cache-mode off) for this configuration."
+        )
+
+    # EPLB rebalancing moves experts between ranks in place, in the weights the
+    # daemon shares with every engine attached to it.
+    if cfg.weight_cache_mode != "off" and cfg.enable_eplb:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with --enable-eplb: "
+            "EPLB rebalancing moves experts in place, which would rewrite the "
+            "expert weights the weight cache daemon shares. A static expert "
+            "layout (--init-expert-location, --ep-num-redundant-experts) needs no "
+            "--enable-eplb. Disable one of them (--weight-cache-mode off) for "
+            "this configuration."
+        )
+
 
 def validate_transfer_engine(server_args: Any):
     cfg = resolving_view(server_args)

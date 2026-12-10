@@ -217,6 +217,7 @@ def _request_stage(
     s.tree_cache = NS(
         supports_prefix_sharing=lambda: True,
         window_checkpoint_interval=lambda: 0,
+        window_reprefill_tail_tokens=lambda req=None: 0,
         cache_controller=None,
     )
     s.enable_session_radix_cache = False

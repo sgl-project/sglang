@@ -661,17 +661,12 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
 
     def _apply_cuda_graph_metadata(
         self,
-        plan: IterationIds,
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
         forward_mode: ForwardMode,
     ):
-        """Shared decode / target-verify / draft-extend capture+replay body.
-
-        Public entry: :py:meth:`init_forward_metadata_out_graph` (which routes
-        the non-decode-family modes to the FlashInferMLA parent).
-        """
+        """Graph-recorded decode / target-verify / draft-extend metadata refresh."""
         metadata = self.decode_cuda_graph_metadata[
             self._graph_metadata_key(bs, forward_mode)
         ]
@@ -705,28 +700,26 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             # buffer (once per step, replacing the per-layer conversion).
             metadata.seq_lens_k.copy_(seq_lens[:bs])
 
-        # Update block indices for new sequences.
+        # A translated page table is copied from the host plan before replay.
         if self.runner_ids.is_translating:
-            # The plan's table reaches a verify's draft tail.
-            self.runner_ids.copy_page_table(plan, out=metadata.block_kv_indices[:bs])
-        else:
-            create_flashmla_kv_indices_triton[
-                (
-                    bs,
-                    get_num_kv_index_blocks_flashmla(
-                        metadata.block_kv_indices.shape[1], self.page_size
-                    ),
-                )
-            ](
-                self.req_to_token,
-                req_pool_indices[:bs],
-                seq_lens,
-                None,
-                metadata.block_kv_indices,
-                self.req_to_token.stride(0),
-                metadata.block_kv_indices.shape[1],
-                PAGED_SIZE=self.page_size,
+            return
+        create_flashmla_kv_indices_triton[
+            (
+                bs,
+                get_num_kv_index_blocks_flashmla(
+                    metadata.block_kv_indices.shape[1], self.page_size
+                ),
             )
+        ](
+            self.req_to_token,
+            req_pool_indices[:bs],
+            seq_lens,
+            None,
+            metadata.block_kv_indices,
+            self.req_to_token.stride(0),
+            metadata.block_kv_indices.shape[1],
+            PAGED_SIZE=self.page_size,
+        )
 
     def _apply_dcp_cuda_graph_metadata(
         self,
@@ -813,21 +806,29 @@ class TRTLLMMLABackend(FlashInferMLAAttnBackend):
             self._init_cuda_graph_metadata(
                 bs, forward_mode, forward_batch.seq_lens.device
             )
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
+        if self.runner_ids.is_translating and not get_parallel().dcp_enabled:
+            # The plan's table reaches a verify's draft tail.
+            metadata = self.decode_cuda_graph_metadata[
+                self._graph_metadata_key(bs, forward_mode)
+            ]
+            self.runner_ids.copy_page_table(
+                forward_batch.iteration_ids, out=metadata.block_kv_indices[:bs]
             )
-        else:
-            self._apply_cuda_graph_metadata(
-                plan=forward_batch.iteration_ids,
-                bs=bs,
-                req_pool_indices=forward_batch.req_pool_indices,
-                seq_lens=forward_batch.seq_lens,
-                forward_mode=forward_mode,
-            )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        forward_mode = forward_batch.forward_mode
+        if (
+            not forward_mode.is_decode_or_idle()
+            and not forward_mode.is_target_verify()
+            and not forward_mode.is_draft_extend_v2()
+        ):
+            return super().init_forward_metadata_in_graph(forward_batch)
+        self._apply_cuda_graph_metadata(
+            bs=forward_batch.batch_size,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            forward_mode=forward_mode,
+        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""

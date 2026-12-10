@@ -1,23 +1,56 @@
-from typing import Optional
+import logging
+import math
+import time
+from contextlib import nullcontext
+from unittest.mock import patch
 
 import torch
 from sglang_simulator.hook import BaseHook
-from sglang_simulator.simulation.manager import ConfigManager
+from sglang_simulator.simulation.manager import ConfigManager, Envs, StateManager
+from sglang_simulator.simulation.sglang.forward_timing import (
+    AttentionDPTimingCoordinator,
+    ForwardTiming,
+    ForwardTimingCoordinator,
+    offline_time,
+)
+from sglang_simulator.simulation.sglang.meta_layout import (
+    MetaFactories,
+    build_meta_model,
+    storage_bytes,
+)
+from sglang_simulator.simulation.sglang.parallel import model_parallel_layout
 from sglang_simulator.simulation.sglang.utils import (
     resolve_model_info,
     resolve_scheduler_config,
 )
-from sglang_simulator.simulation.utils import profile_device_available_bytes
-from sglang_simulator.utils import get_logger
-
-logger = get_logger("sgl_simulator")
+from sglang_simulator.simulation.types import SimulationMode
+from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
 
 
-class _MockModel(torch.nn.Module):
-    """Minimal model surface needed by SGLang's native runner initialization."""
-
-    def forward(self, *args, **kwargs):
-        return None
+def _local_batch(batch) -> ScheduleBatch:
+    if batch.forward_mode.is_extend():
+        lengths, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
+        if lengths is None or prefixes is None:
+            lengths, prefixes = (
+                batch.extend_seq_lens.cpu(),
+                batch.extend_prefix_lens.cpu(),
+            )
+        reqs = [
+            ScheduleRequest(int(n), int(prefix))
+            for n, prefix in zip(lengths, prefixes, strict=True)
+        ]
+    elif batch.forward_mode.is_decode():
+        lengths = batch.seq_lens_cpu
+        if lengths is None:
+            lengths = batch.seq_lens.cpu()
+        reqs = [ScheduleRequest(1, int(n) - 1) for n in lengths]
+    else:
+        reqs = []
+    return ScheduleBatch(
+        reqs,
+        prefill=batch.forward_mode.is_extend(),
+        prefill_count=getattr(batch, "simulation_prefill_count", None),
+    )
 
 
 class _MockModelLoader:
@@ -32,53 +65,32 @@ def _make_mock_model_loader(model_runner_type):
     return None
 
 
-def _resolve_kv_page_size(configurator):
-    return (
-        getattr(configurator, "page_size", None)
-        or getattr(configurator.server_args, "page_size", None)
-        or 1
-    )
+class C_ForwardBatchHook(BaseHook):
+    HOOK_CLASS_NAME = "ForwardBatch"
+    HOOK_MODULE_NAME = "sglang.srt.model_executor.forward_batch_info"
 
+    @classmethod
+    def hook(cls, target):
+        init_new = target.init_new.__func__
 
-# DSV4 aligns each compressed sub-pool page to this many bytes.
-DSV4_PAGE_ALIGNMENT = 576
+        @classmethod
+        def from_schedule_batch(cls, batch, *args, **kwargs):
+            result = init_new(cls, batch, *args, **kwargs)
+            if hasattr(batch, "num_prefill_rows"):
+                count = batch.num_prefill_rows()
+            elif batch.forward_mode.is_mixed():
+                count = result.batch_size - len(batch.mix_running_indices_cpu)
+            elif (
+                batch.forward_mode.is_extend_without_speculative()
+                and getattr(batch, "decoding_reqs", None) is None
+            ):
+                count = result.batch_size
+            else:
+                count = 0
+            result.simulation_prefill_count = count
+            return result
 
-
-def _dsv4_kv_bytes_per_token(pool) -> Optional[float]:
-    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
-
-    if not isinstance(pool, DeepSeekV4TokenToKVPool):
-        return None
-    c4, c128, indexer = pool.c4_kv_pool, pool.c128_kv_pool, pool.c4_indexer_kv_pool
-    if c4 is None or c128 is None or indexer is None:
-        return None
-
-    def padded_page_bytes(sub):
-        raw = sub.page_size * sub.get_bytes_per_token()
-        aligned = -(-raw // DSV4_PAGE_ALIGNMENT) * DSV4_PAGE_ALIGNMENT
-        return aligned * sub.layer_num
-
-    bytes_per_page = (
-        padded_page_bytes(c4)
-        + padded_page_bytes(c128)
-        + indexer.page_size * indexer.get_bytes_per_token() * indexer.layer_num
-    )
-    return bytes_per_page / pool.page_size
-
-
-def record_kv_cache_geometry(pool) -> None:
-    """Size KV from a DSV4 pool, whose padded sub-pools the config cannot describe.
-
-    Other pools keep the config-derived size: the runtime runs with tp=pp=1, so
-    they hold every KV head and layer rather than one modelled rank's share.
-    """
-    composite = _dsv4_kv_bytes_per_token(pool)
-    if composite is None:
-        return
-    # Latent KV is replicated across TP ranks; layers are split across PP.
-    measured = composite / max(ConfigManager.get_scheduler_config().pp_size, 1)
-    ConfigManager.set_measured_kv_cache_bytes_per_token(measured)
-    logger.info("DSV4 KV cache: %.2f bytes/token per rank from pool.", measured)
+        target.init_new = from_schedule_batch
 
 
 class C_ModelRunnerHook(BaseHook):
@@ -88,37 +100,109 @@ class C_ModelRunnerHook(BaseHook):
     @classmethod
     def hook(cls, target):
         def override_load_model(self):
-            from sglang.srt.configs.shared_experts import SharedExpertsConfig
             from sglang.srt.model_executor.model_runner import (
                 resolve_sliding_window_size,
             )
+            from sglang.srt.runtime_context import get_parallel
 
-            self.model = _MockModel()
-            # The runner's model scope selects the model's shared-expert layout;
-            # the mock fuses none.
-            self.model.shared_experts_config = SharedExpertsConfig()
+            with (
+                model_parallel_layout(self.server_args),
+                getattr(self, "model_context", nullcontext)(),
+            ):
+                self.model = build_meta_model(self.model_config, self.device)
             self.dtype = self.model_config.dtype
             self.sliding_window_size = resolve_sliding_window_size(
                 self.model, self.model_config
             )
-            self.prefill_aware_swa = False
-            self.weight_load_mem_usage = 0
+            self.prefill_aware_swa = getattr(
+                self.model, "is_prefill_aware_swa", lambda: False
+            )()
+            self.weight_load_mem_usage = storage_bytes(self.model) / (1 << 30)
+            logging.getLogger(__name__).info(
+                "Estimated rank-local resident weights and buffers: %.2f GiB",
+                self.weight_load_mem_usage,
+            )
             self.load_config = None
             self.loader = _make_mock_model_loader(type(self))
 
-            if ConfigManager.get_model_info() is None:
-                ConfigManager.set_model_info(resolve_model_info(self.model_config))
+            model = resolve_model_info(self.model_config)
+            ConfigManager.set_model_info(model)
+            ConfigManager.set_scheduler_config(
+                resolve_scheduler_config(self.server_args, self.model_config)
+            )
+            parallel = get_parallel()
+            coordinator = (
+                AttentionDPTimingCoordinator(parallel)
+                if parallel.attn_dp_enabled
+                else ForwardTimingCoordinator()
+            )
+            self.simulation_predictor = None
+            if coordinator.is_root:
+                self.simulation_predictor = ConfigManager.get_inference_time_predictor(
+                    model,
+                    ConfigManager.get_accelerator_info(),
+                    ConfigManager.get_scheduler_config(),
+                    disaggregation_mode=self.server_args.disaggregation_mode,
+                )
+            self.simulation_coordinator = coordinator
+            self.simulation_ready_at = 0.0
+            self.simulation_mode = SimulationMode(Envs.simulation_mode())
+            self.simulation_ignore_cpu_overhead = ConfigManager.ignore_cpu_overhead()
 
-        def wrapped_forward(self, *args, **kwargs):
-            batch = args[0]
+        def wrapped_forward(self, forward_batch, *args, **kwargs):
             from sglang.srt.layers.logits_processor import LogitsProcessorOutput
             from sglang.srt.model_executor.model_runner import ModelRunnerOutput
 
             output = LogitsProcessorOutput(
                 next_token_logits=torch.empty(
-                    size=(batch.batch_size, self.model_config.vocab_size),
+                    size=(forward_batch.batch_size, self.model_config.vocab_size),
                     device=self.device,
                 )
+            )
+            # A blocking prediction consumes part of this device deadline in real time.
+            if self.simulation_mode == SimulationMode.BLOCKING:
+                launch_time = time.time()
+            start = time.perf_counter()
+            local_batch = _local_batch(forward_batch)
+            coordinator = self.simulation_coordinator
+            load = StateManager.pop_hicache_l2_load_dur()
+            if self.simulation_mode == SimulationMode.BLOCKING:
+                compute_start = coordinator.shared_compute_start(
+                    max(self.simulation_ready_at, launch_time + load)
+                )
+            batches = coordinator.gather_batches(local_batch)
+            duration, error = None, None
+            if coordinator.is_root:
+                try:
+                    duration = float(self.simulation_predictor.predict_step(batches))
+                    if not math.isfinite(duration) or duration < 0:
+                        raise ValueError(
+                            f"Invalid step latency {duration} for {batches}"
+                        )
+                except Exception as exc:
+                    error = exc
+            duration = coordinator.share_duration(duration, error)
+            cost = time.perf_counter() - start
+            StateManager.record_prediction_time(cost)
+            if self.simulation_mode == SimulationMode.BLOCKING:
+                now = launch_time
+            else:
+                now = offline_time(self.simulation_ignore_cpu_overhead)
+                compute_start = max(self.simulation_ready_at, now + load)
+            # Transfers for this batch can run while an earlier forward is in flight.
+            # Its compute waits for both that forward and its own inputs.
+            load_ready_at = now + load
+            visible_load_start = max(now, self.simulation_ready_at)
+            self.simulation_ready_at = compute_start + duration
+            output.simulation_timing = ForwardTiming(
+                batch=local_batch,
+                duration=duration,
+                ready_at=self.simulation_ready_at,
+                prediction_cost=cost if coordinator.is_root else 0.0,
+                ignore_cpu_overhead=self.simulation_ignore_cpu_overhead,
+                mode=self.simulation_mode,
+                load_duration=load,
+                visible_load=max(load_ready_at - visible_load_start, 0.0),
             )
             return ModelRunnerOutput(
                 logits_output=output,
@@ -180,8 +264,10 @@ class C_KVCacheConfiguratorHook(BaseHook):
 
     @classmethod
     def hook(cls, target):
+        original_profile = target._profile_available_bytes
+        original_from_budget = target.config_from_budget
         original_configure = target.configure
-        original_init_pools = target._init_pools
+        original_build_kv = target._build_token_to_kv_pool
         supports_cpu_fp8_quant_method = hasattr(target, "_build_mha_quant_method")
 
         def wrapped_configure(self, *args, **kwargs):
@@ -207,141 +293,115 @@ class C_KVCacheConfiguratorHook(BaseHook):
                 current_platform.is_cpu = original_is_cpu
 
         def override_profile_available_bytes(self, pre_model_load_memory):
-            if self.server_args.max_total_tokens is not None:
-                from sglang.srt.model_executor.pool_configurator import (
-                    create_memory_pool_configurator,
-                )
-
-                configurator = create_memory_pool_configurator(self)
-                target_tokens = self.server_args.max_total_tokens
-
-                page_size = _resolve_kv_page_size(self)
-
-                def resolved_tokens(budget_bytes):
-                    try:
-                        config = configurator.calculate_pool_sizes(
-                            budget_bytes, page_size
-                        )
-                    except RuntimeError:
-                        return 0
-                    except ValueError as error:
-                        # New runtimes reject deliberately undersized SWA probes.
-                        if "cannot hold even one request" not in str(error):
-                            raise
-                        return 0
-                    return config.max_total_num_tokens
-
-                lower, upper = 0, 1
-                while resolved_tokens(upper) < target_tokens:
-                    lower, upper = upper, upper * 2
-                while lower + 1 < upper:
-                    middle = (lower + upper) // 2
-                    if resolved_tokens(middle) < target_tokens:
-                        lower = middle
-                    else:
-                        upper = middle
-                return upper
-
-            model = ConfigManager.get_model_info()
-            if model is None:
-                model = resolve_model_info(self.model_config)
-                ConfigManager.set_model_info(model)
-            hardware = ConfigManager.get_accelerator_info()
-            scheduler_config = resolve_scheduler_config(
-                server_args=self.server_args,
-                model_config=self.model_config,
+            from sglang.srt.eplb.expert_location import (
+                get_global_expert_location_metadata,
             )
-            if hardware is None or scheduler_config is None:
-                raise RuntimeError(
-                    "Simulator model, accelerator, and scheduler configuration "
-                    "must be resolved before KV-cache pool sizing."
-                )
+            from sglang.srt.mem_cache import kv_cache_configurator
 
-            available_bytes = profile_device_available_bytes(
-                model=model,
-                device=hardware,
-                scheduler_config=scheduler_config,
+            capacity = ConfigManager.get_platform_config().device.hbm_capacity_gb
+            if capacity is None:
+                from sglang.srt.runtime_context import get_schedule
+
+                if get_schedule().max_total_tokens is None:
+                    raise ValueError(
+                        "Set accelerator.hbm_capacity_gb or --max-total-tokens to size the KV pool"
+                    )
+                return None
+            # Native slack is a fraction of free memory *after* device and
+            # distributed initialization. Its other input is free memory after
+            # loading this rank's model. Use the same starting point for both.
+            baseline = capacity - 1.4
+            weight_gib = storage_bytes(self.model) / (1 << 30)
+
+            # The MoE placement tables live in runtime resources outside the
+            # module. Count the device maps once, excluding their host mirrors.
+            metadata = get_global_expert_location_metadata()
+            resident_gib = weight_gib
+            if metadata is not None:
+                maps = (
+                    metadata.physical_to_logical_map,
+                    metadata.logical_to_all_physical_map,
+                    metadata.logical_to_all_physical_map_num_valid,
+                    metadata.logical_to_rank_dispatch_physical_map,
+                )
+                resident_gib = storage_bytes(
+                    self.model, (t for t in maps if t is not None)
+                ) / (1 << 30)
+            free = baseline - resident_gib
+            with (
+                patch.object(
+                    kv_cache_configurator, "get_available_gpu_memory", return_value=free
+                ),
+                patch.object(
+                    kv_cache_configurator,
+                    "get_device_memory_capacity",
+                    return_value=capacity * 1024,
+                ),
+            ):
+                budget = original_profile(self, baseline)
+            logging.getLogger(__name__).info(
+                "KV memory profile (GiB): capacity=%.4f pre_model_free=%.4f "
+                "resident_weights=%.4f post_model_free=%.4f kv_budget=%.4f expert_maps=%.4f",
+                capacity,
+                baseline,
+                weight_gib,
+                free,
+                budget / (1 << 30),
+                resident_gib - weight_gib,
             )
-            if self.mambaish_config is not None:
-                rest_memory_gb = self._handle_max_mamba_cache(
-                    available_bytes / (1 << 30)
-                )
-                available_bytes = int(rest_memory_gb * (1 << 30))
-            return available_bytes
+            return budget
 
-        def wrapped_init_pools(self, *args, **kwargs):
-            # Pool payload is never read during simulation. Preserve the native
-            # pool classes and allocator wiring, but allocate minimal payload
-            # dimensions and restore their logical metadata afterwards.
-            compact_attrs = (
-                "qk_nope_head_dim",
-                "qk_rope_head_dim",
-                "index_head_dim",
-                "kv_lora_rank",
-                "head_dim",
-                "v_head_dim",
-                "linear_value_head_dim",
-                "linear_key_head_dim",
-                "linear_conv_kernel_dim",
+        def config_from_budget(self, budget_bytes, *, cap_tokens=None):
+            if budget_bytes is not None:
+                return original_from_budget(self, budget_bytes, cap_tokens=cap_tokens)
+            from sglang.srt.model_executor.pool_configurator import (
+                create_memory_pool_configurator,
             )
-            original_attrs = {
-                name: getattr(self.model_config, name)
-                for name in compact_attrs
-                if hasattr(self.model_config, name)
-            }
-            try:
-                for name in original_attrs:
-                    setattr(self.model_config, name, 1)
-                pools = original_init_pools(self, *args, **kwargs)
-            finally:
-                for name, value in original_attrs.items():
-                    setattr(self.model_config, name, value)
+            from sglang.srt.runtime_context import get_schedule
 
-            token_pool = pools.token_to_kv_pool
+            # A deployment may only supply a measured token limit. Use the
+            # native constrained-layout path without inventing an HBM capacity.
+            limit = self._apply_token_constraints(get_schedule().max_total_tokens)
+            if cap_tokens is not None:
+                limit = min(limit, cap_tokens)
+            return create_memory_pool_configurator(
+                self
+            ).calculate_pool_sizes_from_max_tokens(limit, get_schedule().page_size)
 
-            # DSV4 builds its per-ratio KV and indexer pools while the dimensions
-            # are compacted, so they report the stub geometry unless restored.
-            geometry_objects = [token_pool, getattr(token_pool, "swa_kv_pool", None)]
-            for collection_name in ("kv_pools", "index_pools"):
-                collection = getattr(token_pool, collection_name, None)
-                if isinstance(collection, dict):
-                    geometry_objects.extend(collection.values())
+        def wrapped_build_kv(self, *args, **kwargs):
+            with MetaFactories(payload_only=True):
+                return original_build_kv(self, *args, **kwargs)
 
-            restore_values = dict(original_attrs)
-            # model_config calls it index_head_dim; the composite outer pool
-            # calls the same dimension indexer_head_dim.
-            if "index_head_dim" in original_attrs:
-                restore_values["indexer_head_dim"] = original_attrs["index_head_dim"]
-            for obj in geometry_objects:
-                for name, value in restore_values.items():
-                    if obj is not None and hasattr(obj, name):
-                        setattr(obj, name, value)
+        def configure(self, *args, **kwargs):
+            with model_parallel_layout(self.server_args):
+                return wrapped_configure(self, *args, **kwargs)
 
-            # Some pools derive their physical row widths while the dimensions
-            # above are compacted. Restore that derived geometry before host
-            # pools inspect the device-pool rows for HiCache sizing.
-            if all(
-                hasattr(token_pool, name)
-                for name in ("head_num", "head_dim", "row_dim")
-            ):
-                token_pool.row_dim = token_pool.head_num * token_pool.head_dim
-            if all(
-                hasattr(token_pool, name)
-                for name in ("head_num", "v_head_dim", "v_row_dim")
-            ):
-                token_pool.v_row_dim = token_pool.head_num * token_pool.v_head_dim
-
-            if (
-                hasattr(token_pool, "kv_cache_dim")
-                and token_pool.kv_cache_dim == 2
-                and "kv_lora_rank" in original_attrs
-                and "qk_rope_head_dim" in original_attrs
-            ):
-                token_pool.kv_cache_dim = (
-                    original_attrs["kv_lora_rank"] + original_attrs["qk_rope_head_dim"]
-                )
-            return pools
-
-        target.configure = wrapped_configure
+        target.config_from_budget = config_from_budget
+        target.configure = configure
         target._profile_available_bytes = override_profile_available_bytes
-        target._init_pools = wrapped_init_pools
+        target._build_token_to_kv_pool = wrapped_build_kv
+
+
+class C_MambaPoolHook(BaseHook):
+    HOOK_CLASS_NAME = "MambaPool"
+    HOOK_MODULE_NAME = "sglang.srt.mem_cache.memory_pool"
+
+    @classmethod
+    def hook(cls, target):
+        original_init = target.__init__
+
+        def init(self, *args, **kwargs):
+            # Slot allocation and request-to-state mappings live outside this
+            # pool. Its conv, temporal and checkpoint tensors are payload.
+            with MetaFactories(payload_only=True):
+                original_init(self, *args, **kwargs)
+
+        target.__init__ = init
+
+
+class C_PLEStatePoolHook(C_MambaPoolHook):
+    # HiCache transfers these buffers together with the Mamba checkpoint.
+    HOOK_MODULE_NAME = r"^sglang\.srt\.mem_cache\.ple_state_pool$"
+    HOOK_CLASS_NAME = r"^(ShortConvPool|NGramPool)$"
+    REGEX = True
+    REQUIRED = False

@@ -150,9 +150,7 @@ class TestWeightUpdateScope(CustomTestCase):
                 "_unsupported_derived_weight_cache_error",
                 return_value=None,
             ),
-            mock.patch.object(
-                updater_module.WeightUpdater, "_assert_weight_cache_inactive"
-            ),
+            mock.patch.object(updater_module, "assert_weight_cache_inactive"),
             mock.patch.object(updater_module, "_engine_rank", return_value=0),
         ):
             ok, message = updater.update_weights_from_tensor(

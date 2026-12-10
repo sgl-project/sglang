@@ -439,6 +439,9 @@ class _TwoRankGroup:
     def all_gather_into_tensor(self, output, input_):
         output.copy_(torch.cat(self._exchange(input_), dim=0))
 
+    def all_gather(self, input_, dim):
+        return torch.cat(self._exchange(input_), dim=dim)
+
     def all_reduce(self, input_):
         first, second = self._exchange(input_)
         return first + second
@@ -474,6 +477,63 @@ def test_corrector_candidate_pool_agrees_across_tp_ranks():
         torch.testing.assert_close(picks, full[:, :1].argmax(-1))
         torch.testing.assert_close(candidate_ids, expected_ids)
         torch.testing.assert_close(scores, expected_scores)
+
+
+@pytest.mark.parametrize(
+    "in_cuda_graph", [True, False], ids=["tp_candidate_pool", "full_vocabulary"]
+)
+def test_corrector_candidate_pool_ignores_per_rank_topk_order(
+    monkeypatch, in_cuda_graph
+):
+    """Per-rank topk order must not change the pool, or summed logits mix tokens."""
+    hidden = torch.arange(1.0, 17.0).view(2, 4, 2)
+    # Tokens 2 and 5, on different shards, tie for the last place of a pool of 3.
+    weight = torch.tensor([[0.0, 0], [3, 3], [2, 2], [1, 1], [4, 4], [2, 2], [0, 1]])
+    full = hidden @ weight.T
+    group, results = _TwoRankGroup(), {}
+    real_topk = torch.topk
+
+    def per_rank_topk(input, k, dim=-1, largest=True, sorted=True):
+        if sorted:
+            return real_topk(input, k, dim=dim, largest=largest, sorted=True)
+        assert dim == -1 and largest
+        if group._rank.value == 0:
+            values, indices = input.sort(dim=-1, descending=True, stable=True)
+        else:
+            # Ties to the highest position instead, and the result reversed.
+            values, indices = input.flip(-1).sort(dim=-1, descending=True, stable=True)
+            indices = input.shape[-1] - 1 - indices
+            values, indices = values[..., :k].flip(-1), indices[..., :k].flip(-1)
+        return torch.return_types.topk((values[..., :k], indices[..., :k]))
+
+    monkeypatch.setattr(torch, "topk", per_rank_topk)
+
+    def run(rank):
+        group.bind(rank)
+        results[rank] = corrector_unary_scores(
+            hidden,
+            _sharded_head(weight, rank),
+            tp_group=group,
+            vocab_size=7,
+            num_unary_slots=1,
+            candidate_pool_size=3,
+            in_cuda_graph=in_cuda_graph,
+        )
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in (0, 1)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
+    picks, scores, candidate_ids = results[0]
+    torch.testing.assert_close(results[1][2], candidate_ids)
+    torch.testing.assert_close(results[1][1], scores)
+    torch.testing.assert_close(picks, full[:, :1].argmax(-1))
+    for row in candidate_ids.tolist():
+        assert sorted(row) in ([1, 2, 4], [1, 4, 5])
+    torch.testing.assert_close(
+        scores, full[:, 1:].gather(2, candidate_ids[:, None, :].expand(-1, 3, -1))
+    )
 
 
 def test_a_head_sharded_over_another_group_is_rejected(monkeypatch):

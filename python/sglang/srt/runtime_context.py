@@ -584,15 +584,10 @@ class CaptureFlags(_FlagGroupBase):
 
 
 class MoeFlags(_FlagGroupBase):
-    """MoE runtime flags, materialized by ``initialize_moe_config`` (scheduler
-    init, after distributed setup). ``a2a_backend`` / ``runner_backend`` /
-    ``disable_fp4_allgather`` are the served model's choices as configured;
-    each model's resolved choices (``get_model().moe_backends``) start from
-    them. The accessors in ``layers.moe.utils`` read these fields only in a
-    process that installed no execution configs (tools and tests); once they
-    are installed, a read outside every model scope raises. Values are the
-    parsed enums from ``layers.moe.utils``; ``None`` means "not initialized
-    yet" and the accessors fall back lazily.
+    """Process-seeded MoE choices used only when no execution configs are installed.
+
+    Once installed, per-model reads require a model scope. None means the parsed
+    enum has not been initialized and accessors resolve it lazily.
     """
 
     a2a_backend: Any = None
@@ -1700,11 +1695,9 @@ def publish_role() -> str | None:
 def install_model_execution_configs(
     table: Mapping[ModelRole, ModelExecutionConfig],
 ) -> None:
-    """Install every model's resolved execution config, once per publish.
+    """Install the per-role execution table once per publish.
 
-    The ``model`` namespace keeps the table until the next ``publish``
-    re-projects the bags; a second install in between is a bug, because a
-    runner built before it would have selected a different entry.
+    A second install could make earlier runners select a different entry.
     """
     from types import MappingProxyType
 

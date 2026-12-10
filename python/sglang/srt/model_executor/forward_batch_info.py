@@ -132,31 +132,33 @@ def _build_forward_token_modalities(
             f"extend_lens={len(extend_seq_lens)}"
         )
 
-    modalities = []
-    has_multimodal_tokens = False
+    if sum(extend_seq_lens) != num_tokens:
+        raise ValueError(
+            "Multimodal token metadata does not match the forward batch: "
+            f"metadata_tokens={sum(extend_seq_lens)}, forward_tokens={num_tokens}"
+        )
+
+    # Each item's offsets give its tokens' modality; every other token is text (0).
+    modalities = None
+    batch_start = 0
     for mm_input, prefix_len, extend_len in zip(
         mm_inputs, extend_prefix_lens, extend_seq_lens
     ):
-        if mm_input is None or mm_input.token_modalities is None:
-            modalities.extend([0] * extend_len)
-            continue
         end = prefix_len + extend_len
-        request_modalities = mm_input.token_modalities[prefix_len:end]
-        if len(request_modalities) != extend_len:
-            raise ValueError(
-                "Multimodal token metadata is shorter than the active forward span: "
-                f"prefix_len={prefix_len}, extend_len={extend_len}, "
-                f"metadata_len={len(mm_input.token_modalities)}"
-            )
-        has_multimodal_tokens |= any(request_modalities)
-        modalities.extend(request_modalities)
+        for item in mm_input.mm_items if mm_input is not None else ():
+            for span_start, span_end in item.offsets or ():
+                lo, hi = max(span_start, prefix_len), min(span_end + 1, end)
+                if lo < hi:
+                    if modalities is None:
+                        modalities = [0] * num_tokens
+                    lo, hi = (
+                        batch_start + lo - prefix_len,
+                        batch_start + hi - prefix_len,
+                    )
+                    modalities[lo:hi] = [item.modality.value] * (hi - lo)
+        batch_start += extend_len
 
-    if len(modalities) != num_tokens:
-        raise ValueError(
-            "Multimodal token metadata does not match the forward batch: "
-            f"metadata_tokens={len(modalities)}, forward_tokens={num_tokens}"
-        )
-    if not has_multimodal_tokens:
+    if modalities is None:
         return None
     return torch.tensor(
         modalities,

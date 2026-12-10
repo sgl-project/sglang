@@ -12,6 +12,9 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBack
 from sglang.srt.layers.attention.linear.linear_metadata import (
     BailingLinearMetadata,
 )
+from sglang.srt.layers.attention.linear.utils import (
+    select_verify_intermediate_state_indices,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -414,10 +417,15 @@ class LightningAttentionBackend(MambaAttnBackendBase):
             )
         elif self.linear_backend == "seg_la":
             intermediate_state_indices = (
-                torch.arange(
-                    cache_indices.shape[0],
-                    dtype=torch.int32,
-                    device=cache_indices.device,
+                select_verify_intermediate_state_indices(
+                    torch.arange(
+                        cache_indices.shape[0],
+                        dtype=torch.int32,
+                        device=cache_indices.device,
+                    ),
+                    forward_batch.req_pool_indices,
+                    lambda: cache_indices >= 0,
+                    self.req_to_token_pool.size,
                 )
                 if forward_batch.forward_mode.is_target_verify()
                 else None

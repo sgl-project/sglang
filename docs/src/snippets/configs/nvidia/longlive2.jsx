@@ -26,10 +26,11 @@ export const config = (() => {
   };
   const config = {
     modelName: "LongLive 2.0",
-    supportedHardware: ["cuda", "xeon"],
+    supportedHardware: ["cuda", "xeon", "arc_b"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+      { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,
     matchDims: [],
@@ -49,8 +50,8 @@ export const config = (() => {
       defaultSelection: defaults,
       resource: {
         limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 1 } },
-        verifiedRecipes: ["cuda", "xeon"].map((hw) => {
-          const s = { ...defaults, hw };
+        verifiedRecipes: ["cuda", "xeon", "arc_b"].map((hw) => {
+          const s = { ...defaults, hw, placement: hw === "arc_b" ? "offload" : defaults.placement };
           const p = plan(s);
           return {
             ...s,

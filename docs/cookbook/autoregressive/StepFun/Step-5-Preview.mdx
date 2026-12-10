@@ -17,13 +17,13 @@ For all methods and hardware platforms, see the [official SGLang installation gu
 
 <Tab title="Python (pip / uv)">
 
-Step 5 Preview support has **not shipped in an SGLang release yet**, so a stock `pip install sglang` cannot serve it. Use the preview Docker image.
+SGLang main serves Step 5 Preview with the basic recipe: pick **TP4 (SGLang main)** in the **Parallelism** row. It runs the text model on four B300 GPUs with Triton attention and no MTP, and has not shipped in an SGLang release yet, so install SGLang from source. Every other recipe needs the preview Docker image.
 
 </Tab>
 
 <Tab title="Docker">
 
-Every recipe on this page uses the preview image `lmsysorg/sglang:step-5-preview` (B300 and H200); the command panel picks it automatically. The image already includes the FlashInfer patches Step 5 Preview needs.
+Every recipe except **TP4 (SGLang main)** uses the preview image `lmsysorg/sglang:step-5-preview` (B300 and H200); the command panel picks it automatically. The image already includes the FlashInfer patches Step 5 Preview needs.
 
 ```bash Command
 docker pull lmsysorg/sglang:step-5-preview
@@ -51,6 +51,7 @@ Pick your hardware and parallelism, then the model, MoE backend and serving opti
 - **Lowest latency** (Blackwell) — TP4 with the FlashInfer TRT-LLM MoE on four B300 GPUs. Fastest reply for a single user.
 - **Multi-user serving** (Blackwell) — TP4 with MegaMoE, which speeds up prefill and decode once several requests share a batch.
 - **Highest throughput** (Blackwell) — ATTN DP2: TP8 with DP attention 2 and EP8 on eight B300 GPUs, with either MoE backend. Most tokens per second across many users.
+- **SGLang main** (Blackwell) — TP4 (SGLang main): the text model on four B300 GPUs with Triton attention and without MTP, for a source install of SGLang instead of the preview image.
 - **Hopper** — EP8: TP8 + EP8 on eight H200 GPUs with FA3 attention and Triton MoE. The FP8 weights do not fit four H200 GPUs. ATTN DP2 is also available on Hopper (TP8 with DP attention 2 and EP8, `--mem-fraction-static 0.85`).
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
