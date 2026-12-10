@@ -118,6 +118,7 @@ from sglang.srt.layers.attention.dsa.utils import (
     resolve_num_sms,
     resolve_paged_mqa_logits_metadata_fn,
     should_use_dsa_fused_topk,
+    should_use_eagle_draft_noseed_cuda_graph,
     sparse_attention_balanced,
 )
 from sglang.srt.layers.attention.kv_shard_hooks import (
@@ -5805,7 +5806,8 @@ class DeepseekSparseAttnMultiStepBackend:
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
         self._refresh_step0_without_seed = (
-            envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get() and is_cuda()
+            seed_dsa_topk_from_draft_extend
+            and should_use_eagle_draft_noseed_cuda_graph()
         )
         self.attn_backends = []
         for i in range(self.speculative_num_steps - 1):

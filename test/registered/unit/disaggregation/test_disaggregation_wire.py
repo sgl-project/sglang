@@ -2996,9 +2996,15 @@ class TestEagleDsaSeedTransfer(CustomTestCase):
             draft_input = build_eagle_disagg_draft_input(
                 batch, torch.tensor([11, 12], dtype=torch.int64), None
             )
+            self.assertIsNone(draft_input.dsa_topk_indices)
+            self.assertTrue(draft_input.cuda_graph_compatible)
 
-        self.assertIsNone(draft_input.dsa_topk_indices)
-        self.assertFalse(draft_input.cuda_graph_compatible)
+            with envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(False):
+                draft_input = build_eagle_disagg_draft_input(
+                    batch, torch.tensor([11, 12], dtype=torch.int64), None
+                )
+            self.assertIsNone(draft_input.dsa_topk_indices)
+            self.assertFalse(draft_input.cuda_graph_compatible)
 
 
 class TestDSV4C128StateIndices(unittest.TestCase):

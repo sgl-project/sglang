@@ -910,9 +910,10 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
-    # Capture a seedless ("no_dsa_seed") EAGLE draft CUDA graph variant so newly
-    # admitted disaggregated decode batches without step-0 DSA seeds avoid eager fallback.
-    SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH = EnvBool(False)
+    # Capture a seedless ("no_dsa_seed") EAGLE draft CUDA graph variant on CUDA
+    # disaggregated decode so newly admitted batches without step-0 DSA seeds
+    # avoid eager fallback; set False to opt out.
+    SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH = EnvBool(True)
 
     # ===================================================================
     # Distributed and model-parallel runtime

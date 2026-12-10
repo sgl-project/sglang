@@ -10,6 +10,9 @@ import torch
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_entry
+from sglang.srt.layers.attention.dsa.utils import (
+    should_use_eagle_draft_noseed_cuda_graph,
+)
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     deployment_attn_dp_size,
@@ -335,9 +338,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             model_runner.model, "draft_step_fold"
         )
         self.draft_step_folds = []  # keeps the captured graphs' folds alive
-        self._draft_noseed_cuda_graph = (
-            envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
-        )
+        self._draft_noseed_cuda_graph = should_use_eagle_draft_noseed_cuda_graph()
 
         # Capture
         try:

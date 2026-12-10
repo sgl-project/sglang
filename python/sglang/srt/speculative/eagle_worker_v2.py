@@ -16,6 +16,9 @@ from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
 from sglang.srt.kv_canary.runner.canary_manager import context_tuple
+from sglang.srt.layers.attention.dsa.utils import (
+    should_use_eagle_draft_noseed_cuda_graph,
+)
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
@@ -770,7 +773,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             and self.seed_dsa_topk_from_draft_extend
             and draft_input.dsa_topk_indices is None
             and not get_parallel().attn_dp_enabled
-            and not envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+            and not should_use_eagle_draft_noseed_cuda_graph()
         ):
             can_run_decode_cuda_graph = False
         self.draft_runtime.begin_draft_round(

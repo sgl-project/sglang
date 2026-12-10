@@ -262,6 +262,16 @@ def should_use_dsa_fused_topk(seed_dsa_topk_from_draft_extend: bool) -> bool:
     )
 
 
+def should_use_eagle_draft_noseed_cuda_graph() -> bool:
+    """Whether to capture and replay the seedless EAGLE draft CUDA graph variant."""
+    disagg = get_disagg()
+    return (
+        envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.get()
+        and is_cuda()
+        and (disagg.disaggregation_mode == "decode" or disagg.enable_pd_role_switch)
+    )
+
+
 def is_dsa_enable_prefill_cp():
     if is_musa():
         return False

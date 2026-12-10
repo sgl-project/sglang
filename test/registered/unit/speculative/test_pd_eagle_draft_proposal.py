@@ -6,6 +6,7 @@ not the distribution the token was drawn from. With rejection sampling on
 that missing proposal with the steps it drafts itself.
 """
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -49,9 +50,18 @@ def _batch(tokens, *, seeds=None, hf_config=None):
         )
         for i, (chain, seed) in enumerate(zip(chains, seed_list, strict=True))
     ]
+    num_reqs = len(chains)
+    req_to_token = torch.arange(1, num_reqs * 4 + 1, dtype=torch.int32).reshape(
+        num_reqs, 4
+    )
+    seq_lens = torch.full((num_reqs,), 3, dtype=torch.int32)
     return SimpleNamespace(
         reqs=reqs,
         device="cpu",
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=4),
+        req_pool_indices=torch.arange(num_reqs, dtype=torch.int64),
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens.clone(),
         # Default to a model without DSA seed metadata: no MTP index sharing.
         model_config=SimpleNamespace(
             vocab_size=VOCAB,
@@ -119,23 +129,52 @@ class TestPdEagleDraftProposal(CustomTestCase):
         ]
         spec = _spec(rejection_sampling=False)
         cases = (
-            ("missing_seed_flag_off", [None, None], False, False),
-            ("missing_seed_flag_on", [None, None], True, True),
-            ("dropped_neg_seed_flag_on", neg_seeds, True, True),
+            ("decode_default_on", [None, None], "decode", False, True, None, True),
+            (
+                "dropped_neg_seed_default_on",
+                neg_seeds,
+                "decode",
+                False,
+                True,
+                None,
+                True,
+            ),
+            ("decode_opt_out", [None, None], "decode", False, True, False, False),
+            ("role_switch_prefill", [None, None], "prefill", True, True, None, True),
+            ("aggregated_scoped_off", [None, None], "null", False, True, None, False),
+            ("non_cuda_scoped_off", [None, None], "decode", False, False, None, False),
         )
-        with (
-            patch.object(eagle_disaggregation, "get_spec", return_value=spec),
-            get_context().override_server_args(disable_overlap_schedule=True),
-        ):
-            for name, seeds, flag, expect_compat in cases:
-                with self.subTest(case=name):
+        with patch.object(eagle_disaggregation, "get_spec", return_value=spec):
+            for (
+                name,
+                seeds,
+                disagg_mode,
+                role_switch,
+                cuda,
+                flag,
+                expect_compat,
+            ) in cases:
+                with (
+                    self.subTest(case=name),
+                    get_context().override_server_args(
+                        disable_overlap_schedule=True,
+                        disaggregation_mode=disagg_mode,
+                        enable_pd_role_switch=role_switch,
+                    ),
+                    patch(
+                        "sglang.srt.layers.attention.dsa.utils.is_cuda",
+                        return_value=cuda,
+                    ),
+                    (
+                        envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(flag)
+                        if flag is not None
+                        else contextlib.nullcontext()
+                    ),
+                ):
                     batch = _batch((3, 7), seeds=seeds, hf_config=dsa_hf_config)
-                    with envs.SGLANG_ENABLE_EAGLE_DRAFT_NOSEED_CUDA_GRAPH.override(
-                        flag
-                    ):
-                        out = build_eagle_disagg_draft_input(
-                            batch, torch.tensor([1, 2]), future_map=None
-                        )
+                    out = build_eagle_disagg_draft_input(
+                        batch, torch.tensor([1, 2]), future_map=None
+                    )
                     self.assertIsNone(out.dsa_topk_indices)
                     self.assertEqual(out.cuda_graph_compatible, expect_compat)
 
