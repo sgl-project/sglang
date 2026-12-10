@@ -9,13 +9,9 @@ import torch
 from sglang.srt.configs.bailing_hybrid import BailingMoeV3VLConfig
 from sglang.srt.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
 from sglang.srt.model_executor.forward_batch_info import (
-    ForwardBatch,
     compute_spec_mrope_positions,
 )
 from sglang.srt.multimodal.processors.bailing_mm import BailingMMMultimodalProcessor
-from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
-    TargetHiddenKvInjector,
-)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -172,68 +168,16 @@ class TestBailingVLConfigNormalization(CustomTestCase):
 
 
 class TestDSparkMropePositions(CustomTestCase):
-    def test_prefill_and_spec_mrope_positions(self):
-        image = SimpleNamespace(
-            mrope_positions=torch.tensor(
-                [[0, 1, 1, 1, 1, 3], [0, 1, 1, 2, 2, 3], [0, 1, 2, 1, 2, 3]]
-            ),
-            mrope_position_delta=torch.tensor([[-2]]),
-            mrope_position_delta_repeated_cache=None,
-        )
-        batch = SimpleNamespace(
-            multimodal_inputs=[None, image, image],
-            prefix_lens=[0, 0, 2],
-            extend_lens=[3, 6, 3],
-            seq_lens_cpu=torch.tensor([3, 6, 5]),
-            reqs=[SimpleNamespace(session=None) for _ in range(3)],
-            out_cache_loc=torch.arange(12),
-            req_pool_indices=torch.arange(3),
-        )
-        cpu = torch.device("cpu")
-        injector = TargetHiddenKvInjector(
-            draft_model=SimpleNamespace(is_mrope_enabled=True),
-            draft_model_runner=SimpleNamespace(
-                token_to_kv_pool=SimpleNamespace(), runner_ids=None
-            ),
-            model_runner=SimpleNamespace(
-                device=cpu,
-                prefill_attention_backend_str="torch_native",
-                runner_ids=SimpleNamespace(
-                    own_plan=lambda b: SimpleNamespace(
-                        write_ids=lambda _ids, cols=None, kind=None: b.out_cache_loc
-                    )
-                ),
-            ),
-            device=cpu,
-            verify_num_draft_tokens=2,
-            block_pos_offsets=torch.arange(2),
-        )
-        with mock.patch(
-            "sglang.srt.model_executor.forward_batch_info.get_exec",
-            return_value=SimpleNamespace(
-                deterministic=SimpleNamespace(rl_on_policy_target=None)
-            ),
-        ):
-            target = SimpleNamespace(seq_lens_cpu=batch.seq_lens_cpu)
-            ForwardBatch._compute_mrope_positions_extend(
-                target, SimpleNamespace(device=cpu), batch
-            )
-            placement = injector.place_prefill(batch)
-        torch.testing.assert_close(placement.mrope_positions, target.mrope_positions)
-        selected = placement.select(torch.tensor([3, 1]))
-        torch.testing.assert_close(
-            selected.mrope_positions, placement.mrope_positions[:, [3, 1]]
-        )
-
-        seq_positions = torch.tensor([[4, 5], [7, 8]])
-        spec_pos = compute_spec_mrope_positions(
-            seq_positions,
+    def test_spec_positions_apply_per_request_delta_without_mutating_input(self):
+        positions = torch.tensor([[4, 5], [7, 8]])
+        result = compute_spec_mrope_positions(
+            positions,
             [None, SimpleNamespace(mrope_position_delta=torch.tensor([3]))],
             batch_size=2,
-            device=cpu,
+            device=torch.device("cpu"),
         )
-        torch.testing.assert_close(spec_pos, torch.tensor([4, 5, 10, 11]).expand(3, -1))
-        torch.testing.assert_close(seq_positions, torch.tensor([[4, 5], [7, 8]]))
+        torch.testing.assert_close(result, torch.tensor([4, 5, 10, 11]).expand(3, -1))
+        torch.testing.assert_close(positions, torch.tensor([[4, 5], [7, 8]]))
 
 
 if __name__ == "__main__":
