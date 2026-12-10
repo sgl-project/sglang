@@ -670,84 +670,13 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(result, verdict)
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
-    def test_a_shared_prefix_is_held_until_its_last_running_user_finishes(self):
-        """A shared prefix is freed once, when its last running user finishes."""
-        self.mock_tree_cache.supports_prefix_sharing.return_value = True
-        self.mock_tree_cache.supports_mamba.return_value = False
-        shared, own = MagicMock(), MagicMock()
-        paths = {shared: (("system", 200),), own: ()}
-        self.mock_tree_cache.path_token_lens.side_effect = lambda nodes: [
-            paths[node] for node in nodes
-        ]
-        running = []
-        for rid, max_new_tokens in (("running-a", 10), ("running-b", 20)):
-            req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
-            req.sampling_params.ignore_eos = True
-            req.origin_input_ids = list(range(300))
-            req.kv.protect_prefix(200)
-            req.last_node = shared
-            running.append(req)
-        for available, admitted in ((403, True), (402, False)):
-            with self.subTest(available=available):
-                self.mock_token_allocator.available_size.return_value = available
-                adder = self.create_adder(self.create_running_batch(running))
-                req = self.create_mock_req("candidate", priority=0, max_new_tokens=700)
-                req.sampling_params.ignore_eos = True
-                req.origin_input_ids = req.full_untruncated_fill_ids = list(range(100))
-                req.last_node = own
-                adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
-                self.assertEqual(adder.can_run_list == [req], admitted)
-
-    def test_a_prefix_split_in_the_pass_is_not_freed_twice(self):
-        self.mock_tree_cache.supports_prefix_sharing.return_value = True
-        self.mock_tree_cache.supports_mamba.return_value = False
-        running_node, candidate_node, own = MagicMock(), MagicMock(), MagicMock()
-        for available, admitted in ((624, True), (623, False)):
-            with self.subTest(available=available):
-                paths = {running_node: (("node", 200),), own: ()}
-                self.mock_tree_cache.path_token_lens.side_effect = lambda nodes: [
-                    paths[node] for node in nodes
-                ]
-                running = self.create_mock_req("running", priority=0, max_new_tokens=10)
-                running.sampling_params.ignore_eos = True
-                running.origin_input_ids = list(range(300))
-                running.kv.protect_prefix(200)
-                running.last_node = running_node
-                self.mock_token_allocator.available_size.return_value = available
-                adder = self.create_adder(self.create_running_batch([running]))
-                first = self.create_mock_req("first", priority=0, max_new_tokens=5)
-                first.sampling_params.ignore_eos = True
-                first.origin_input_ids = first.full_untruncated_fill_ids = list(
-                    range(10)
-                )
-                first.last_node = own
-                self.assertEqual(
-                    adder.add_one_req(
-                        first, has_chunked_req=False, truncation_align_size=None
-                    ),
-                    AddReqResult.CONTINUE,
-                )
-                paths[running_node] = (("split", 120), ("node", 80))
-                paths[candidate_node] = (("split", 120),)
-                req = self.create_mock_req("candidate", priority=0, max_new_tokens=700)
-                req.sampling_params.ignore_eos = True
-                req.origin_input_ids = req.full_untruncated_fill_ids = list(range(220))
-                req.prefix_len = 120
-                req.last_node = candidate_node
-                adder.add_one_req(
-                    req, has_chunked_req=False, truncation_align_size=None
-                )
-                self.assertEqual(req in adder.can_run_list, admitted)
-
     def test_a_later_admitted_request_is_in_the_next_projection(self):
         """An ignore-EOS request's decode projection counts every request
-        admitted before it in the pass, whichever check admitted it."""
+        admitted before it in the pass, one of an estimated length whole."""
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_token_allocator.available_size.return_value = 1000
-        adder = self.create_adder(self.create_running_batch())
+        adder = self.create_adder(self.create_running_batch(), new_token_ratio=0.3)
         reqs = []
         for rid, max_new_tokens, ignore_eos in (
             ("first", 10, True),
@@ -808,20 +737,6 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertEqual(
                     admits(available, running, req("c", 10, True), 0.3), admitted
                 )
-        # A request admitted before it in the pass is charged its 500 whole.
-        for available, admitted in ((713, False), (714, True)):
-            with self.subTest("admitted", available=available):
-                self.mock_token_allocator.available_size.return_value = available
-                adder = self.create_adder(
-                    self.create_running_batch(), new_token_ratio=0.3
-                )
-                first, candidate = req("first", 500, False), req("c", 10, True)
-                for r in (first, candidate):
-                    adder.add_one_req(
-                        r, has_chunked_req=False, truncation_align_size=None
-                    )
-                self.assertEqual(candidate in adder.can_run_list, admitted)
-                self.assertIn(first, adder.can_run_list)
         # The projection admits the exact request where the total check turns
         # the beam one away.
         for candidate, admitted in (

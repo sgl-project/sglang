@@ -106,9 +106,9 @@ class DecodingRequest(NamedTuple):
 
 class DecodeProjection(NamedTuple):
     """Every request in ``requests`` with tokens left, the candidate included,
-    decodes to its end with ``reserve_tokens`` to spare, beside the
-    candidate's prompt; ``upfront_tokens`` (requests not projected: an
-    estimated length, or a beam group) are charged from the start.
+    decodes to its end with ``reserve_tokens`` to spare, beside
+    ``paged_input``; ``upfront_tokens`` (decodes not projected) are charged
+    from the start.
 
     Tokens only grow until a request finishes, so memory peaks just before a
     finish: checking each finish is exact. State slots stay constant while a

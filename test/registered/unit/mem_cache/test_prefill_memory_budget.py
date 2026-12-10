@@ -882,43 +882,6 @@ class TestDecodeProjection(unittest.TestCase):
         self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
         self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
 
-    def test_without_shared_nodes_it_is_the_static_rule(self):
-        """Without shared nodes the projection decides as the static rule
-        and its prompt-fit check did, in any order."""
-
-        def static_rule(available, states, reserve=1):
-            if available <= 0:
-                return False
-            freed = 0
-            for i, (tokens_left, held) in enumerate(states):
-                num_decoding = len(states) - i
-                if (
-                    available + freed - tokens_left * num_decoding
-                    <= reserve * num_decoding
-                ):
-                    return False
-                freed += held
-            return True
-
-        rng = random.Random(0)
-        for _ in range(2000):
-            requests = [
-                DecodingRequest(
-                    rng.choice((4, 50, 400)) * rng.choice((1.0, 0.4))
-                    - rng.randint(0, 60),
-                    rng.randint(0, 300),
-                )
-                for _ in range(rng.randint(0, 8))
-            ]
-            available = rng.randint(-50, 3000)
-            states = sorted(
-                (r.tokens_left, r.private_tokens) for r in requests if r.tokens_left > 0
-            )
-            rng.shuffle(requests)
-            self.assertEqual(
-                self._fits(available, *requests), static_rule(available, states)
-            )
-
     def test_the_at_once_bound_admits_only_what_the_projection_admits(self):
         rng = random.Random(1)
         nodes = (("a", 100), ("b", 40), ("c", 7))

@@ -611,12 +611,9 @@ class PrefillAdder:
         compute_charge = (
             raw_extend_input_len if self.exact_chunk_fill else rounded_extend_input_len
         ) + replay_len
-        if is_cp_sharded_padded():
-            extend_input_len = get_cp_sharded_padded_allocation_tokens(
-                raw_extend_input_len, prefix_tokens=prefix_len
-            )
-        else:
-            extend_input_len = rounded_extend_input_len
+        extend_input_len = self._storage_tokens(
+            raw_extend_input_len, prefix_tokens=prefix_len
+        )
 
         self.memory_budget.reserve(
             0 if reuses_kv else extend_input_len,
@@ -1078,10 +1075,8 @@ class PrefillAdder:
         )
 
     def _paged_input(self, req: Req) -> int:
-        """Rows the admitted prompts still allocate: ``req``'s whole prompt
-        with its overhead and slot reserve, and the rest of each admitted
-        chunk's prompt. A prompt is freed when its request finishes; the
-        overhead and reserve never are."""
+        """Rows the admitted prompts still allocate: ``req``'s whole prompt,
+        its overhead and slot reserve, and each admitted chunk's rest."""
         rests = sum(
             self._storage_tokens(rest, prefix_tokens=r.extend_end)
             for r in self.can_run_list
