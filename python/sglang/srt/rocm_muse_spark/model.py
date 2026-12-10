@@ -2016,8 +2016,19 @@ class MuseSparkModel(nn.Module):
         except AttributeError:
             return getattr(self.language_model, name)
 
-    def forward(self, *args, **kwargs):
-        return self.language_model(*args, **kwargs)
+    # Named like the decoder's own forward: the breakable prefill graph binds the
+    # transformer body's ``input_embeds`` by parameter name, so the multimodal
+    # wrapper's embeddings reach the captured body through its stable input slot.
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.language_model(
+            input_ids, positions, forward_batch, input_embeds=input_embeds
+        )
 
 
 @torch.no_grad()
