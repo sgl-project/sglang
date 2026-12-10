@@ -1544,6 +1544,7 @@ class GenerateRequest(msgspec.Struct, kw_only=True, frozen=True):
     return_sampling_mask: Optional[BoolOrList] = None
     modalities: Optional[OptionalStringList] = None
     encoder_handoff: Optional[Any] = None
+    shared_prefix_input_ids: Optional[TokenIds] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "GenerateRequest":
@@ -7095,6 +7096,8 @@ def decode_GenerateRequest(value: Any) -> GenerateRequest:
             kw["modalities"] = None if x is None else decode_OptionalStringList(x)
         elif key == "encoder_handoff":
             kw["encoder_handoff"] = x
+        elif key == "shared_prefix_input_ids":
+            kw["shared_prefix_input_ids"] = None if x is None else decode_TokenIds(x)
     return GenerateRequest(**kw)
 
 
@@ -7178,6 +7181,8 @@ def encode_GenerateRequest(v: GenerateRequest) -> Dict[str, Any]:
         d["modalities"] = encode_OptionalStringList(v.modalities)
     if v.encoder_handoff is not None:
         d["encoder_handoff"] = v.encoder_handoff
+    if v.shared_prefix_input_ids is not None:
+        d["shared_prefix_input_ids"] = encode_TokenIds(v.shared_prefix_input_ids)
     return d
 
 

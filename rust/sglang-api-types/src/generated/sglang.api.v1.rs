@@ -1183,6 +1183,10 @@ pub struct GenerateRequest {
     pub text: ::core::option::Option<StringOrList>,
     #[prost(message, optional, tag = "3")]
     pub input_ids: ::core::option::Option<TokenIdsOrList>,
+    /// Optional token prefix prepended to every prompt in `input_ids` so batched
+    /// shared-prefix callers send the prefix once instead of repeating it in JSON.
+    #[prost(message, optional, tag = "42")]
+    pub shared_prefix_input_ids: ::core::option::Option<TokenIds>,
     #[prost(bool, optional, tag = "4")]
     pub stream: ::core::option::Option<bool>,
     /// One set of params, or one per batch item. JSON errors keep serde's

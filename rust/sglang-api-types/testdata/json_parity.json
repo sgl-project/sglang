@@ -27,6 +27,15 @@
       "canonical": "{\"text\":\"hi\",\"stream\":false,\"custom_labels\":{\"tenant\":\"team\"},\"images_config\":{\"image_mode\":\"base\",\"prefix\":\"OCR: \"},\"return_prompt_token_ids\":false,\"routed_experts_start_len\":0}"
     },
     {
+      "type": "GenerateRequest",
+      "name": "shared_prefix_input_ids round-trips with batched input_ids",
+      "input": {
+        "shared_prefix_input_ids": [10, 20],
+        "input_ids": [[1, 2], [3]]
+      },
+      "canonical": "{\"input_ids\":[[1,2],[3]],\"stream\":false,\"return_prompt_token_ids\":false,\"routed_experts_start_len\":0,\"shared_prefix_input_ids\":[10,20]}"
+    },
+    {
       "type": "GenerateResponse",
       "name": "empty spans are omitted on nonterminal output",
       "input": {

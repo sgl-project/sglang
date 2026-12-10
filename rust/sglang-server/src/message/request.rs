@@ -104,6 +104,7 @@ pub fn into_requests(
         rid,
         text,
         input_ids,
+        shared_prefix_input_ids,
         stream,
         sampling_params,
         return_logprob,
@@ -156,6 +157,12 @@ pub fn into_requests(
     let rid = rid.and_then(wire::string_or_list);
     let text = text.and_then(wire::string_or_list);
     let input_ids = input_ids.and_then(wire::token_ids_or_list);
+    let shared_prefix_input_ids = shared_prefix_input_ids.map(|t| t.ids);
+    if shared_prefix_input_ids.is_some() && (text.is_some() || input_ids.is_none()) {
+        return Err(Error::Validation(
+            "shared_prefix_input_ids can only be used with input_ids.".into(),
+        ));
+    }
     let stream = stream.unwrap_or(false);
     let sampling_params = sampling_params
         .map(wire::sampling_params_or_list)
@@ -227,6 +234,10 @@ pub fn into_requests(
         // `n == 0` guard below never sees it — reject it here, as Python's
         // `_determine_batch_size` does.
         (None, Some(OneOrMany::One(x))) => {
+            let x = match shared_prefix_input_ids.as_deref() {
+                Some(prefix) if !prefix.is_empty() => [prefix, x.as_slice()].concat(),
+                _ => x,
+            };
             // Inside a session the history may supply the whole prompt; the
             // scheduler rejects a request still empty after reconstruction.
             if x.is_empty() && !in_session {
@@ -235,13 +246,23 @@ pub fn into_requests(
             (vec![None], vec![Some(x)], false)
         }
         (None, Some(OneOrMany::Many(vv))) => {
-            if vv.iter().any(|ids| ids.is_empty()) {
-                return Err(Error::Validation(
-                    "input_ids cannot be empty for any prompt in the batch".into(),
-                ));
-            }
+            let prefix = shared_prefix_input_ids.as_deref().unwrap_or(&[]);
             let n = vv.len();
-            (vec![None; n], vv.into_iter().map(Some).collect(), true)
+            let mut expanded = Vec::with_capacity(n);
+            for ids in vv {
+                if prefix.is_empty() && ids.is_empty() {
+                    return Err(Error::Validation(
+                        "input_ids cannot be empty for any prompt in the batch".into(),
+                    ));
+                }
+                let full = if prefix.is_empty() {
+                    ids
+                } else {
+                    [prefix, ids.as_slice()].concat()
+                };
+                expanded.push(Some(full));
+            }
+            (vec![None; n], expanded, true)
         }
     };
     let n = texts.len();
@@ -1953,6 +1974,38 @@ mod tests {
 
         assert!(requests(r#"{"input_ids": [1, 2]}"#).is_ok());
         assert!(requests(r#"{"input_ids": [[1], [2]]}"#).is_ok());
+    }
+
+    #[test]
+    fn shared_prefix_input_ids_prepends_and_validates() {
+        let (ps, is_batch) =
+            requests(r#"{"shared_prefix_input_ids": [10, 20], "input_ids": [[1, 2], [3], []]}"#)
+                .unwrap();
+        assert!(is_batch);
+        assert_eq!(ps.len(), 3);
+        assert_eq!(ps[0].input_ids, Some(vec![10, 20, 1, 2]));
+        assert_eq!(ps[1].input_ids, Some(vec![10, 20, 3]));
+        assert_eq!(ps[2].input_ids, Some(vec![10, 20]));
+
+        let (ps, is_batch) =
+            requests(r#"{"shared_prefix_input_ids": [7, 8], "input_ids": [9]}"#).unwrap();
+        assert!(!is_batch);
+        assert_eq!(ps[0].input_ids, Some(vec![7, 8, 9]));
+
+        let (ps, is_batch) =
+            requests(r#"{"shared_prefix_input_ids": [7, 8], "input_ids": []}"#).unwrap();
+        assert!(!is_batch);
+        assert_eq!(ps[0].input_ids, Some(vec![7, 8]));
+
+        for bad in [
+            r#"{"shared_prefix_input_ids": [1, 2], "text": "hello"}"#,
+            r#"{"shared_prefix_input_ids": [1, 2], "text": "hello", "input_ids": [3]}"#,
+            r#"{"shared_prefix_input_ids": [1, 2]}"#,
+            r#"{"shared_prefix_input_ids": [], "input_ids": []}"#,
+            r#"{"shared_prefix_input_ids": [], "input_ids": [[1], []]}"#,
+        ] {
+            assert!(requests(bad).is_err(), "{bad} must fail");
+        }
     }
 
     /// Two items in one request cannot share an rid. Mirrors Python
