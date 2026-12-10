@@ -22,12 +22,15 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -111,8 +114,8 @@ def _prepare_preempting_pass(s, adder_class, waiting):
     s.is_hybrid_swa = False
     move(waiting, s.waiting_queue)
     s.min_free_slots_delayer = None
-    s.policy = Mock(
-        _bounded_active=False,
+    s.schedule_planner = Mock(
+        bounded_lpm_active=False,
         calc_priority=lambda waiting, *args, **kwargs: list(waiting),
         admission_candidates=lambda waiting: iter(waiting),
     )
@@ -463,6 +466,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             preempts_by_demand = True
+            memory_budget = SimpleNamespace(has_state_slots=False)
 
             def __init__(self, *_, **__):
                 self.can_run_list = []
@@ -507,6 +511,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
                 class _Adder(PrefillAdder):
                     preempts_by_demand = True
+                    memory_budget = SimpleNamespace(has_state_slots=False)
 
                     def __init__(self, *_, **__):
                         self.can_run_list = []
@@ -561,7 +566,9 @@ class TestRunningReqsHooks(CustomTestCase):
         seen = []
 
         class _Adder(PrefillAdder):
-            memory_budget = SimpleNamespace(prices_by_demand=False)
+            memory_budget = SimpleNamespace(
+                prices_by_demand=False, has_state_slots=False
+            )
 
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
                 self.running_batch = batch
@@ -608,6 +615,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             preempts_by_demand = True
+            memory_budget = SimpleNamespace(has_state_slots=False)
             new_chunked_req = None
 
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
@@ -676,6 +684,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             preempts_by_demand = True
+            memory_budget = SimpleNamespace(has_state_slots=False)
 
             def __init__(self, *_, **__):
                 self.can_run_list = []
@@ -781,6 +790,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             preempts_by_demand = True
+            memory_budget = SimpleNamespace(has_state_slots=False)
 
             def __init__(self, *_, **__):
                 self.can_run_list = []
@@ -836,12 +846,14 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+                self.memory_budget = SimpleNamespace(has_state_slots=False)
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
                 self.preempt_aborted = []
 
             preempts_by_demand = True
+            memory_budget = SimpleNamespace(has_state_slots=False)
 
             def budget_state(self):
                 return AddReqResult.CONTINUE
@@ -1057,15 +1069,8 @@ class TestPriorityPreemptionUnderUnifiedMemory(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         s = Scheduler.__new__(Scheduler)
-        s.schedule_policy = "fcfs"
-        s.tree_cache = MagicMock()
-        s.enable_hierarchical_cache = False
         s.enable_priority_scheduling = True
-        s.schedule_low_priority_values_first = False
-        s.chunked_prefill_size = None
-        s.metrics_reporter = SimpleNamespace(enable_metrics=False)
-        s.dllm_config = None
-        Scheduler.init_schedule_policy(s)
+        Scheduler.init_priority_preemption(s)
         return s.enable_priority_preemption
 
     def test_on_with_unified_memory(self):

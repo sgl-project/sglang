@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import decode_retraction_order
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
@@ -36,7 +36,7 @@ def _args(policy: str = "length", low_first: bool = False):
 def _order(reqs, args):
     publish(args, role="test")
     try:
-        return ScheduleBatch._get_decode_retraction_order(reqs)
+        return decode_retraction_order(reqs)
     finally:
         reset_context()
 
