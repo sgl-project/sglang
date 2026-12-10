@@ -123,7 +123,6 @@ def handle_pd_role_switch(scheduler, req):
         )
 
     scheduler._pd_role_switch_in_progress = True
-    busy_us = scheduler._get_total_prefill_busy_us()
     try:
         try:
             from sglang.srt.disaggregation.role_switch.local.role_switch_dp_distribute import (
@@ -144,7 +143,7 @@ def handle_pd_role_switch(scheduler, req):
             park(scheduler, new_role)
             release_drained_carry(scheduler, new_role)
             core.teardown_disaggregation(scheduler)
-            scheduler.gc_freezer.on_cache_reset()
+            scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
             relayout_kv_shard_for_role_switch(
                 scheduler.token_to_kv_pool_allocator, new_role, scheduler
@@ -194,7 +193,6 @@ def handle_pd_role_switch(scheduler, req):
         )
     finally:
         scheduler._pd_role_switch_in_progress = False
-        scheduler._carry_prefill_busy_us(busy_us)
 
 
 def preserve_carry(original, scheduler):
