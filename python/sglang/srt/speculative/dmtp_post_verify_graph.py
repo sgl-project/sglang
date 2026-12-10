@@ -274,6 +274,8 @@ class DMTPPostVerifyGraphs:
 
         worker = self._worker
         max_bs = worker._mtp.cuda_graph_runner_for_draft_extend.max_bs
+        # block_size is the target verify width, not draft_block_size: an
+        # 8-slot DMTP draft still needs nine target/Native-MTP commit slots.
         block = int(worker.block_size)
         vocab = int(logits_output.next_token_logits.shape[-1])
         device = logits_output.next_token_logits.device
