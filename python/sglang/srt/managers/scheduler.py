@@ -310,6 +310,7 @@ from sglang.srt.managers.scheduler_components.ipc_channels import SchedulerIpcCh
 from sglang.srt.managers.scheduler_components.kv_events_publisher import (
     SchedulerKvEventsPublisher,
 )
+from sglang.srt.managers.scheduler_components.kv_release_gate import KVReleaseGate
 from sglang.srt.managers.scheduler_components.load_inquirer import SchedulerLoadInquirer
 from sglang.srt.managers.scheduler_components.load_publisher import (
     SchedulerLoadPublisher,
@@ -826,6 +827,7 @@ class Scheduler(
 
         self.init_weight_updater()
         self.init_checkpoint_manager()
+        self.maybe_init_kv_release_gate()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -2334,6 +2336,14 @@ class Scheduler(
             # The main process waits for this process's crash dump.
             result_dict["rust_server_pid"] = os.getpid()
         result_dict["hicache_object_layout"] = self._hicache_l3_layout()
+        if (
+            self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+            and self.tree_cache.linker.cache_linker.supernode_domain is not None
+        ):
+            result_dict["supernode_domain"] = (
+                self.tree_cache.linker.cache_linker.supernode_domain
+            )
 
         # Reported only by a storage backend that owns a router source.
         if self.enable_hierarchical_cache and (
@@ -2707,8 +2717,15 @@ class Scheduler(
         self._linker_ingress_pending = (
             [] if linker is not None and linker.supports_ingress_batching else None
         )
+        # Every rank and pipeline stage releases and resumes the KV cache in
+        # the same iteration, so each holds and dispatches the same inputs.
+        inputs = (
+            recv_reqs
+            if self.kv_release_gate is None
+            else self.kv_release_gate.admit(recv_reqs)
+        )
         try:
-            for recv_req in recv_reqs:
+            for recv_req in inputs:
                 self._process_input_request(recv_req)
             self._flush_linker_ingress_batch()
         finally:
@@ -2918,6 +2935,17 @@ class Scheduler(
             all_gather_object=control_request_all_gather_object,
             send_output=self.send_control_output,
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
+        )
+
+    def maybe_init_kv_release_gate(self) -> None:
+        """Hold generation and embedding inputs while the KV cache is released."""
+        self.kv_release_gate: Optional[KVReleaseGate] = None
+        # Only the memory saver unmaps a released KV cache; without it the
+        # inputs may run.
+        if not get_exec().features.enable_memory_saver:
+            return
+        self.kv_release_gate = KVReleaseGate(
+            offload_tags=self.weight_updater.offload_tags
         )
 
     def init_lora_drainer(self) -> None:

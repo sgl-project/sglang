@@ -205,6 +205,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.waiting_queue = IndexedReqList(ListKind.WAITING)
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
+        self.kv_release_gate = None
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False
