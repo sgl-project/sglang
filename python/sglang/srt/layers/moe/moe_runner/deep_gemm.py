@@ -552,6 +552,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states)
         dispose_tensor(hidden_states_scale)
 
+        down_scale_tma_aligned = False
         if self.config.activation == "situ":
             situ_beta = self.config.gemm1_alpha
             situ_linear_beta = self.config.gemm1_clamp_limit
@@ -662,6 +663,34 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 swizzle=use_contig_swizzle,
             )
             del gateup_output
+        elif (
+            envs.SGLANG_DEEPGEMM_FUSE_DENSE_ACTIVATION_QUANT.get()
+            and _is_cuda
+            and self.config.activation == "silu"
+            and self.swiglu_limit is None
+            and self.config.gemm1_alpha is None
+            and gateup_output.dtype == torch.bfloat16
+            and quant_info.w13_weight.dtype == torch.float8_e4m3fn
+            and not quant_info.use_mxfp8
+            and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+            and scale_block_size == 128
+            # One-group rows use the dedicated per-token quantizer in the
+            # baseline, whose FP8 rounding differs from group quantization.
+            and N > 256
+            and N % 256 == 0
+        ):
+            # Match the dense activation's FP32 SiLU/multiply and BF16 rounding.
+            # Write scales directly in the final TMA-aligned column-major layout,
+            # avoiding the BF16 activation buffer and the separate scale copy.
+            down_input_fp8, down_input_scale = per_token_group_quant(
+                gateup_output,
+                group_size=128,
+                fuse_silu_and_mul=True,
+                column_major_scales=True,
+                silu_and_mul_mode="dense",
+            )
+            down_scale_tma_aligned = True
+            del gateup_output
         else:
             from sglang.kernels.ops.quantization.fp8_kernel import (
                 sglang_per_token_group_quant_fp8,
@@ -729,7 +758,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 device=hidden_states_device,
                 dtype=torch.bfloat16,
             )
-        if deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES:
+        if (
+            deep_gemm_wrapper.DEEPGEMM_NEED_TMA_ALIGNED_SCALES
+            and not down_scale_tma_aligned
+        ):
             down_input_scale = tma_align_input_scale(down_input_scale)
 
         # The down activation is quantized here, independently of dispatch.

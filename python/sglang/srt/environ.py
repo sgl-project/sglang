@@ -1670,6 +1670,9 @@ class Envs:
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
     # Debug: cross-check every DeepGEMM matmul against the Triton kernel.
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_COMPARISON_TEST = EnvBool(False)
+    # Fuse dense SiLU/multiply, FP8 quantization and FP32 scale layout for
+    # contiguous DeepGEMM MoE with BF16 intermediate rounding.
+    SGLANG_DEEPGEMM_FUSE_DENSE_ACTIVATION_QUANT = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_DENSE = EnvBool(False)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 experts into the Marlin layout and run BF16 activations; kept
