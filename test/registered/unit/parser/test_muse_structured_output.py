@@ -9,6 +9,7 @@ tool.
 """
 
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -250,3 +251,7 @@ def test_requests_offering_tools_let_the_answer_give_way(request_, mode):
     else:
         params = request_.to_sampling_params()
     assert get_request_answer_frame(params.get("custom_params")) == mode
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
