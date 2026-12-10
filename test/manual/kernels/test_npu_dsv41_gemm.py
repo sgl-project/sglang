@@ -13,7 +13,10 @@ from types import SimpleNamespace
 import torch
 
 from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
-from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_wq_b, project_wq_b
+from sglang.srt.hardware_backend.npu.dsv4.gemm import (
+    prepare_fp8_projection,
+    apply_fp8_projection,
+)
 
 
 def accuracy(actual, reference):
@@ -56,7 +59,9 @@ def check_case(label, rows, n, k, iters, fp8=False):
     if fp8:
         qw, ws = torch.ops.npu.npu_dynamic_mx_quant(w, dst_type=torch.float8_e4m3fn)
         layer = SimpleNamespace(weight=qw.T, weight_scale_inv=ws.transpose(0, 1))
-        layer._npu_deepgemm_weight = prepare_wq_b(layer, input_size=k, output_size=n)
+        layer._npu_deepgemm_weight = prepare_fp8_projection(
+            layer, input_size=k, output_size=n
+        )
         assert layer._npu_deepgemm_weight is not None
 
         def baseline():
@@ -73,7 +78,7 @@ def check_case(label, rows, n, k, iters, fp8=False):
             )
 
         def optimized():
-            return project_wq_b(layer, x)[0]
+            return apply_fp8_projection(layer, x)[0]
 
         reference = baseline().float()
     else:
@@ -113,6 +118,7 @@ def check_case(label, rows, n, k, iters, fp8=False):
 
 
 def check_model_entrypoints():
+    from sglang.srt.layers.engram import Engram
     from sglang.srt.layers.logits_processor import LogitsProcessor
     from sglang.srt.models.deepseek_v4 import MqaAttentionBase
     from sglang.srt.models.deepseek_v4_dspark import (
@@ -165,9 +171,25 @@ def check_model_entrypoints():
     )
     attention.wq_b = SimpleNamespace(weight=qw.T, weight_scale_inv=sf.transpose(0, 1))
     attention.setup_npu_wq_b()
-    expected = project_wq_b(attention.wq_b, x)[0]
+    expected = apply_fp8_projection(attention.wq_b, x)[0]
     actual, _ = attention._project_q_b(x)
     torch.testing.assert_close(actual, expected)
+    engram = shell(Engram)
+    engram._npu_fp8_wkv = True
+    engram.wkv = SimpleNamespace(
+        weight=qw.T,
+        weight_scale_inv=sf.transpose(0, 1),
+        input_size=256,
+        output_size=128,
+    )
+    engram.setup_npu_wkv()
+    torch.testing.assert_close(engram.project_wkv(x), expected)
+    graph, result = capture(lambda: engram.project_wkv(x))
+    x.mul_(0.5)
+    expected = engram.project_wkv(x).clone()
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(result, expected)
     print(json.dumps({"model_entrypoints": "passed"}), flush=True)
 
 
@@ -203,6 +225,7 @@ def main():
                 ("attention_wq_b", 32768, 1280, True),
                 ("indexer_wq_b", 4096, 1280, True),
                 ("fused_attention_indexer_wq_b", 36864, 1280, True),
+                ("engram_wkv_layers_1_14", 25600, 6144, True),
             ):
                 check_case(name, rows, n, k, args.iters, fp8)
 

@@ -1,6 +1,7 @@
 """DSV4.1-Flash projection selection and load-time DeepGEMM weight preparation."""
 
 import logging
+from typing import Literal
 
 import torch
 
@@ -9,14 +10,16 @@ from sglang.srt.environ import envs
 logger = logging.getLogger(__name__)
 
 
-def projection_enabled(config, *, lm_head: bool) -> bool:
+def projection_enabled(
+    config, *, projection: Literal["lm_head", "wq_b", "engram"]
+) -> bool:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-    flag = (
-        envs.SGLANG_NPU_DSV41_BF16_LM_HEAD
-        if lm_head
-        else envs.SGLANG_NPU_DSV41_FP8_WQ_B
-    )
+    flag = {
+        "lm_head": envs.SGLANG_NPU_DSV41_BF16_LM_HEAD,
+        "wq_b": envs.SGLANG_NPU_DSV41_FP8_WQ_B,
+        "engram": envs.SGLANG_NPU_DSV41_FP8_ENGRAM,
+    }[projection]
     if not (
         flag.get()
         and getattr(config, "model_type", None) == "deepseek_v41"
@@ -29,17 +32,18 @@ def projection_enabled(config, *, lm_head: bool) -> bool:
     except ImportError:
         logger.warning("%s requested but DeepGEMM-Ascend is unavailable", flag.name)
         return False
-    entry = "bf16_gemm_nt" if lm_head else "fp8_gemm_nt"
+    entry = "bf16_gemm_nt" if projection == "lm_head" else "fp8_gemm_nt"
     enabled = callable(getattr(deep_gemm, entry, None))
     if not enabled:
         logger.warning("DeepGEMM-Ascend has no %s; keeping existing projection", entry)
     return enabled
 
 
-def prepare_wq_b(layer, *, input_size: int, output_size: int):
+def prepare_fp8_projection(layer, *, input_size: int, output_size: int):
     """Keep FP8 bytes and decode scales; never requantize checkpoint weights.
 
-    Accept checkpoint [N,K]/[N,K/32] and processed CANN [K,N]/[K/64,N,2].
+    Accept checkpoint [N,K]/[N,K/32], paired [N,K]/[N,K/64,2],
+    and processed CANN [K,N]/[K/64,N,2].
     Unsupported quantization formats keep their existing linear implementation.
     """
     weight = layer.weight.detach()
@@ -52,11 +56,17 @@ def prepare_wq_b(layer, *, input_size: int, output_size: int):
         scale, "format_ue8m0", False
     )
     scale = scale.detach()
-    if weight.shape == (input_size, output_size) and scale.ndim == 3:
+    if weight.shape == (input_size, output_size) and scale.shape == (
+        input_size // 64,
+        output_size,
+        2,
+    ):
         weight = weight.T
         scale = scale.transpose(0, 1).reshape(output_size, -1)
     if weight.shape != (output_size, input_size):
         return None
+    if scale.shape == (output_size, input_size // 64, 2):
+        scale = scale.reshape(output_size, input_size // 32)
     if scale.shape != (output_size, input_size // 32):
         # UE8M0 block checkpoints can be expanded to group-32 without changing
         # the FP8 payload. Arbitrary FP32 block scales keep the original path.
@@ -88,8 +98,8 @@ def prepare_wq_b(layer, *, input_size: int, output_size: int):
     return weight.contiguous(), packed
 
 
-def project_wq_b(layer, x):
-    """Use a prepared WQ-B; preserve the ordinary linear API on other paths."""
+def apply_fp8_projection(layer, x):
+    """Use prepared FP8 weights; preserve the ordinary linear API otherwise."""
     weight = getattr(layer, "_npu_deepgemm_weight", None)
     if weight is None:
         return layer(x)

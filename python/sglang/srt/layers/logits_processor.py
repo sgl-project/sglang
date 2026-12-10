@@ -694,7 +694,7 @@ class LogitsProcessor(nn.Module):
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
 
-            self.use_npu_bf16_lm_head = projection_enabled(config, lm_head=True)
+            self.use_npu_bf16_lm_head = projection_enabled(config, projection="lm_head")
             if self.use_npu_bf16_lm_head:
                 self.use_fp32_lm_head_output = True
         if self.use_attn_tp_group:

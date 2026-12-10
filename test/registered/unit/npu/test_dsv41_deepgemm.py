@@ -95,20 +95,21 @@ class TestDSV41DeepGemm(CustomTestCase):
         )
 
     def test_wq_b_checkpoint_and_cann_layouts_preserve_values(self):
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_wq_b
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
 
         w = torch.randn(128, 64).to(torch.float8_e4m3fn)
         exponents = torch.randint(123, 130, (128, 2), dtype=torch.uint8)
         sf = (exponents.int() << 23).view(torch.float32)
         for layer in (
             SimpleNamespace(weight=w, weight_scale_inv=exponents),
+            SimpleNamespace(weight=w, weight_scale_inv=exponents.reshape(128, 1, 2)),
             SimpleNamespace(
                 weight=w.T,
                 weight_scale_inv=exponents.reshape(128, 1, 2).transpose(0, 1),
             ),
             SimpleNamespace(weight=w, weight_scale=exponents),
         ):
-            prepared = prepare_wq_b(layer, input_size=64, output_size=128)
+            prepared = prepare_fp8_projection(layer, input_size=64, output_size=128)
             self.assertIsNotNone(prepared)
             torch.testing.assert_close(prepared[0].float(), w.float())
             torch.testing.assert_close(_unpack_scale(prepared[1]), sf)
@@ -121,13 +122,13 @@ class TestDSV41DeepGemm(CustomTestCase):
             torch.testing.assert_close(y, reference.bfloat16())
 
     def test_wq_b_unsupported_layout_has_no_stale_preparation(self):
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_wq_b
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
 
         layer = SimpleNamespace(weight=torch.ones(128, 64, dtype=torch.bfloat16))
-        self.assertIsNone(prepare_wq_b(layer, input_size=64, output_size=128))
+        self.assertIsNone(prepare_fp8_projection(layer, input_size=64, output_size=128))
 
     def test_wq_b_dynamic_and_prequantized_inputs_match(self):
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import project_wq_b
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 
         w = torch.randn(128, 64).to(torch.float8_e4m3fn)
         ws = torch.ones(128, 2)
@@ -138,24 +139,24 @@ class TestDSV41DeepGemm(CustomTestCase):
         expected = (x @ w.float().T).bfloat16()
         npu = SimpleNamespace(npu_dynamic_mx_quant=lambda value, **kw: (qx, sf))
         with patch.object(torch.ops, "npu", npu, create=True):
-            y, bias = project_wq_b(layer, x.bfloat16().reshape(2, 3, 64))
+            y, bias = apply_fp8_projection(layer, x.bfloat16().reshape(2, 3, 64))
         self.assertIsNone(bias)
         torch.testing.assert_close(y, expected.reshape(2, 3, 128))
-        y, _ = project_wq_b(layer, (qx, sf))
+        y, _ = apply_fp8_projection(layer, (qx, sf))
         torch.testing.assert_close(y, expected)
         packed = sf.view(torch.int16).reshape(6, 1).T.contiguous().T
-        y, _ = project_wq_b(layer, (qx, packed))
+        y, _ = apply_fp8_projection(layer, (qx, packed))
         torch.testing.assert_close(y, expected)
 
     def test_wq_b_fallback_preserves_linear_output_and_bias(self):
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import project_wq_b
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 
         linear = torch.nn.Linear(64, 128).to(torch.bfloat16)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
-        torch.testing.assert_close(project_wq_b(linear, x), linear(x))
+        torch.testing.assert_close(apply_fp8_projection(linear, x), linear(x))
 
     def test_wq_b_block_ue8m0_expansion_is_exact(self):
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_wq_b
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
 
         scale = torch.tensor([[125, 128]], dtype=torch.uint8)
         layer = SimpleNamespace(
@@ -167,29 +168,35 @@ class TestDSV41DeepGemm(CustomTestCase):
                 )
             ),
         )
-        _, sf = prepare_wq_b(layer, input_size=256, output_size=128)
+        _, sf = prepare_fp8_projection(layer, input_size=256, output_size=128)
         torch.testing.assert_close(
             _unpack_scale(sf), torch.tensor([0.25] * 4 + [2.0] * 4).expand(128, 8)
         )
         layer.quant_method.quant_config.scale_fmt = "float32"
         layer.weight_scale_inv = scale.float()
-        self.assertIsNone(prepare_wq_b(layer, input_size=256, output_size=128))
+        self.assertIsNone(
+            prepare_fp8_projection(layer, input_size=256, output_size=128)
+        )
 
     def test_wq_b_runtime_geometries_pack_per_row_scales(self):
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_wq_b
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
 
-        for n in (4096, 32768, 36864):
-            with self.subTest(n=n, k=1280):
+        for n, k in ((4096, 1280), (32768, 1280), (36864, 1280), (25600, 6144)):
+            with self.subTest(n=n, k=k):
                 exponents = (
-                    torch.arange(n)[:, None] % 7 + torch.arange(40)[None, :] % 5 + 123
+                    torch.arange(n)[:, None] % 7
+                    + torch.arange(k // 32)[None, :] % 5
+                    + 123
                 ).to(torch.uint8)
                 layer = SimpleNamespace(
-                    weight=torch.empty(n, 1280, dtype=torch.float8_e4m3fn),
-                    weight_scale_inv=exponents,
+                    weight=torch.empty(n, k, dtype=torch.float8_e4m3fn),
+                    weight_scale_inv=(
+                        exponents.reshape(n, k // 64, 2) if n == 25600 else exponents
+                    ),
                 )
-                _, packed = prepare_wq_b(layer, input_size=1280, output_size=n)
+                _, packed = prepare_fp8_projection(layer, input_size=k, output_size=n)
                 self.assertEqual(packed.dtype, torch.int16)
-                self.assertEqual(packed.shape, (n, 20))
+                self.assertEqual(packed.shape, (n, k // 64))
                 self.assertEqual(packed.stride(), (1, n))
                 torch.testing.assert_close(
                     _unpack_scale(packed), (exponents.int() << 23).view(torch.float32)
@@ -208,17 +215,25 @@ class TestDSV41DeepGemm(CustomTestCase):
                 (False, envs.SGLANG_NPU_DSV41_FP8_WQ_B),
             ):
                 with flag.override(True):
-                    self.assertTrue(projection_enabled(config, lm_head=lm_head))
+                    self.assertTrue(
+                        projection_enabled(
+                            config, projection="lm_head" if lm_head else "wq_b"
+                        )
+                    )
                 with flag.override(False):
-                    self.assertFalse(projection_enabled(config, lm_head=lm_head))
+                    self.assertFalse(
+                        projection_enabled(
+                            config, projection="lm_head" if lm_head else "wq_b"
+                        )
+                    )
             config.model_type = "deepseek_v4"
-            self.assertFalse(projection_enabled(config, lm_head=True))
+            self.assertFalse(projection_enabled(config, projection="lm_head"))
             config.model_type = "deepseek_v41"
             hardware.is_npu_arch35 = lambda: False
-            self.assertFalse(projection_enabled(config, lm_head=False))
+            self.assertFalse(projection_enabled(config, projection="wq_b"))
 
     def test_empty_prequantized_and_batched_wq_b(self):
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import project_wq_b
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 
         layer = SimpleNamespace(_npu_deepgemm_weight=(torch.empty(128, 64), None))
         for x, shape in (
@@ -231,9 +246,23 @@ class TestDSV41DeepGemm(CustomTestCase):
                 (0, 128),
             ),
         ):
-            y, _ = project_wq_b(layer, x)
+            y, _ = apply_fp8_projection(layer, x)
             self.assertEqual(y.shape, shape)
             self.assertEqual(y.dtype, torch.bfloat16)
+
+    def test_engram_projection_switch_is_independent_of_wq_b(self):
+        from sglang.srt.environ import envs
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
+
+        hardware = ModuleType("sglang.srt.hardware_backend.npu.utils")
+        hardware.is_npu_arch35 = lambda: True
+        config = SimpleNamespace(model_type="deepseek_v41", hidden_size=5120)
+        with patch.dict(sys.modules, {hardware.__name__: hardware}):
+            with envs.SGLANG_NPU_DSV41_FP8_WQ_B.override(False):
+                with envs.SGLANG_NPU_DSV41_FP8_ENGRAM.override(True):
+                    self.assertTrue(projection_enabled(config, projection="engram"))
+                with envs.SGLANG_NPU_DSV41_FP8_ENGRAM.override(False):
+                    self.assertFalse(projection_enabled(config, projection="engram"))
 
     def test_bf16_head_gate_keeps_other_formats_on_original_path(self):
         from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head

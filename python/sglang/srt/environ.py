@@ -1500,6 +1500,8 @@ class Envs:
     # standalone MXFP8 WQ-B GEMMs. Set before loading; 0 restores CANN matmul.
     SGLANG_NPU_DSV41_BF16_LM_HEAD = EnvBool(True)
     SGLANG_NPU_DSV41_FP8_WQ_B = EnvBool(True)
+    # Engram WKV projection before attention (Flash layers 1 and 14).
+    SGLANG_NPU_DSV41_FP8_ENGRAM = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

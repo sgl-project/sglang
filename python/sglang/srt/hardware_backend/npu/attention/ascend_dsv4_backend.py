@@ -27,7 +27,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
-from sglang.srt.hardware_backend.npu.dsv4.gemm import project_wq_b
+from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.cp.base import get_cp_strategy
@@ -1220,7 +1220,7 @@ class C4IndexerAscendBackendMixin:
 
         positions = self._cp_local_positions(forward_batch)
         bs = q_lora.shape[0]
-        q, _ = project_wq_b(c4_indexer.wq_b, q_lora)
+        q, _ = apply_fp8_projection(c4_indexer.wq_b, q_lora)
         q = q.view(bs, c4_indexer.n_local_heads, c4_indexer.head_dim)
         qk_nope = c4_indexer.head_dim - c4_indexer.rope_head_dim
         # Per-forward memo keyed on the c4 layers' freqs_cis (the indexer
@@ -1587,7 +1587,7 @@ class LowRatioCompressAscendBackendMixin:
         t = int(q_lora.shape[0])
         packed_dim = indexer.index_head_dim // 2
 
-        q, _ = project_wq_b(indexer.wq_b, q_lora)
+        q, _ = apply_fp8_projection(indexer.wq_b, q_lora)
         q = q.view(t, indexer.n_heads, indexer.index_head_dim)
         from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE
 

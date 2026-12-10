@@ -89,7 +89,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_serving,
 )
-from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip
+from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu
 
 logger = logging.getLogger(__name__)
 
@@ -2148,6 +2148,42 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self._npu_fp8_wkv = False
+        if is_npu():
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
+
+            self._npu_fp8_wkv = projection_enabled(config, projection="engram")
+
+    def setup_npu_wkv(self) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_fp8_projection
+
+        self.wkv._npu_deepgemm_weight = (
+            prepare_fp8_projection(
+                self.wkv,
+                input_size=self.wkv.input_size,
+                output_size=self.wkv.output_size,
+            )
+            if self._npu_fp8_wkv
+            else None
+        )
+        if self._npu_fp8_wkv:
+            if self.wkv._npu_deepgemm_weight is None:
+                logger.warning(
+                    "Engram WKV DeepGEMM unsupported weight layout: shape=%s dtype=%s",
+                    tuple(self.wkv.weight.shape),
+                    self.wkv.weight.dtype,
+                )
+            else:
+                logger.info(
+                    "Engram WKV DeepGEMM enabled: N=%s K=%s",
+                    self.wkv.output_size,
+                    self.wkv.input_size,
+                )
+
+    def project_wkv(self, rows: torch.Tensor) -> torch.Tensor:
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import apply_fp8_projection
+
+        return apply_fp8_projection(self.wkv, rows)[0]
 
     def forward(
         self,
@@ -2187,8 +2223,7 @@ class Engram(nn.Module):
 
     def project(self, emb: torch.Tensor) -> torch.Tensor:
         """[T, (hc_mult + 1) * dim] keys and shared value of looked-up rows [T, cols, head_dim]."""
-        kv, _ = self.wkv(emb.flatten(-2))
-        return kv
+        return self.project_wkv(emb.flatten(-2))
 
     def gate(
         self,

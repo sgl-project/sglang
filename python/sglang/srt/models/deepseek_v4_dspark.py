@@ -838,7 +838,9 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
 
-            self._use_npu_bf16_lm_head = projection_enabled(config, lm_head=True)
+            self._use_npu_bf16_lm_head = projection_enabled(
+                config, projection="lm_head"
+            )
         self.markov_head._use_npu_bf16_lm_head = self._use_npu_bf16_lm_head
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         if self.lm_head is not None:
