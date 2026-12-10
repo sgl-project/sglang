@@ -11,7 +11,7 @@ RECHECK_PASSES = 32
 
 # Tokens compared in Python before switching to NumPy blocks.
 PROBE_TOKENS = 32
-# Below this window size, the original tuple code is cheaper than building arrays.
+# Below this many tokens in a window, the tuple path is cheaper than building arrays.
 VECTORIZE_MIN_TOKENS = 32768
 
 
@@ -23,7 +23,6 @@ def _is_int64_buffer(ids):
 
 
 def _vectorizable(requests):
-    """Use NumPy only for int64 token buffers in a window with many tokens."""
     if not all(
         _is_int64_buffer(r.origin_input_ids) and _is_int64_buffer(r.output_ids)
         for r in requests
@@ -34,7 +33,6 @@ def _vectorizable(requests):
 
 
 def _token_array(req):
-    """Return the request's input and output tokens as one int64 array."""
     parts = [
         np.frombuffer(ids, dtype=np.int64) if not isinstance(ids, np.ndarray) else ids
         for ids in (req.origin_input_ids, req.output_ids)
@@ -42,8 +40,8 @@ def _token_array(req):
     ]
     if not parts:
         return np.empty(0, dtype=np.int64)
-    # One buffer is used as a read-only view for this call; two are joined into a copy.
-    # The scheduler does not change these buffers while the gate runs.
+    # A single buffer is returned as a view; the scheduler does not change it
+    # while the gate runs.
     return parts[0] if len(parts) == 1 else np.concatenate(parts)
 
 
@@ -52,7 +50,7 @@ def competition_opportunity(requests, capacity, *, include_pairs=True):
 
     Count long-prefix reuse pairs whose intervening unique input working set,
     including the target prefix, exceeds total KV capacity. Namespace boundaries
-    prevent false sharing. Evaluated on a deterministic pass cadence for long LPM queues.
+    prevent false sharing.
     """
     import time
     from collections import defaultdict
