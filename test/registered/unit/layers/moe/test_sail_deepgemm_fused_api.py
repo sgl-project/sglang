@@ -1517,20 +1517,26 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
         return res if out is None else out.copy_(res)
 
     @classmethod
-    def _int8_activation_cases(cls, gate_up, *, plain_kw, swiglu_limit=10.0):
+    def _int8_activation_cases(cls, rows, *, plain_kw, swiglu_limit):
         from sglang.test.kernels.int8_quant_ref import swiglu_fp32_ref
 
-        half = gate_up.shape[-1] // 2
-        g_clip = gate_up[:, :half].float().clamp(max=7.0)
+        def make_gu(h):
+            row = [12.0, -4.0] * (h // 2) + [2.0, -3.0] * (h // 2)
+            return torch.tensor([row] * rows, dtype=torch.bfloat16)
+
+        gu8, gu12 = make_gu(8), make_gu(12)
+        g_clip = gu8[:, :8].float().clamp(max=7.0)
         g_alpha = (
             g_clip
             * torch.sigmoid(g_clip * 1.702)
-            * (gate_up[:, half:].float().clamp(-7.0, 7.0) + 1.0)
+            * (gu8[:, 8:].float().clamp(-7.0, 7.0) + 1.0)
         ).bfloat16()
         return (
-            (plain_kw, True, swiglu_fp32_ref(gate_up, swiglu_limit)),
-            ({"activation": "situ"}, False, cls._fake_situ(gate_up)),
+            (8, plain_kw, True, swiglu_fp32_ref(gu8, swiglu_limit), gu8),
+            (12, plain_kw, False, swiglu_fp32_ref(gu12, swiglu_limit).bfloat16(), gu12),
+            (8, {"activation": "situ"}, False, cls._fake_situ(gu8), gu8),
             (
+                8,
                 {
                     "gemm1_alpha": 1.702,
                     "gemm1_clamp_limit": 7.0,
@@ -1538,6 +1544,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                 },
                 False,
                 g_alpha,
+                gu8,
             ),
         )
 
@@ -1612,8 +1619,8 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
         return fused_calls, quant_calls, real_quant
 
     def test_int8_tp_dispatches_fused_silu_quant_and_fallbacks(self):
-        """Plain-SiLU INT8 TP MoE must use fused SiLU-mul-quant; SiTU and alpha
-        variants must keep separate activation + per_token_quant_int8."""
+        """Plain-SiLU INT8 TP MoE must use fused SiLU-mul-quant on supported
+        widths and fall back on unsupported widths, SiTU, and alpha variants."""
         from sglang.srt.hardware_backend.sail.moe import deepgemm_moe as tp
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
@@ -1624,24 +1631,19 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
         counts = torch.tensor([2, 2], dtype=torch.int32)
         inverse = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32)
         experts = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
-        gate_up = (
-            torch.tensor([[12.0, -4.0] * 4 + [2.0, -3.0] * 4], dtype=torch.bfloat16)
-            .expand(4, -1)
-            .contiguous()
-        )
-        quant = tp.DeepGemmMoeQuantInfo(
-            w13_weight=torch.empty((2, 16, 4), dtype=torch.int8),
-            w2_weight=torch.empty((2, 4, 8), dtype=torch.int8),
-            w13_scale=torch.ones((2, 16), dtype=torch.float32),
-            w2_scale=torch.ones((2, 4), dtype=torch.float32),
-            use_int8=True,
-            per_channel_quant=True,
-        )
         cases = self._int8_activation_cases(
-            gate_up, plain_kw={"swiglu_limit": limit}, swiglu_limit=limit
+            4, plain_kw={"swiglu_limit": limit}, swiglu_limit=limit
         )
-        for cfg_kw, expect_fused, act_ref in cases:
-            with self.subTest(cfg_kw=cfg_kw), ExitStack() as stack:
+        for h, cfg_kw, expect_fused, act_ref, gate_up in cases:
+            quant = tp.DeepGemmMoeQuantInfo(
+                w13_weight=torch.empty((2, 2 * h, 4), dtype=torch.int8),
+                w2_weight=torch.empty((2, 4, h), dtype=torch.int8),
+                w13_scale=torch.ones((2, 2 * h), dtype=torch.float32),
+                w2_scale=torch.ones((2, 4), dtype=torch.float32),
+                use_int8=True,
+                per_channel_quant=True,
+            )
+            with self.subTest(h=h, cfg_kw=cfg_kw), ExitStack() as stack:
                 fused_calls, quant_calls, real_quant = self._patch_tp_int8_moe(
                     stack,
                     gate_up=gate_up,
@@ -1670,13 +1672,12 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                     (fused_calls, quant_calls),
                     ([((4, 16), limit)], [(2, 4)])
                     if expect_fused
-                    else ([], [(2, 4), (4, 8)]),
+                    else ([], [(2, 4), (4, h)]),
                 )
 
     def test_int8_contiguous_ep_dispatches_fused_silu_quant_and_fallbacks(self):
-        """Contiguous EP INT8 must use fused SiLU-mul-quant on plain SiLU and
-        fall back to separate BF16 activation + per_token_quant_int8 on SiTU
-        and oai-swiglu (gemm1_alpha)."""
+        """Contiguous EP INT8 must use fused SiLU-mul-quant on supported plain
+        SiLU widths and fall back on unsupported widths, SiTU, and oai-swiglu."""
         from sglang.kernels.ops import activation as act_ops
         from sglang.kernels.ops.activation import silu_mul_quant
         from sglang.srt.hardware_backend.sail.moe import deepgemm_ep as ep_mod
@@ -1684,24 +1685,19 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
         from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 
         limit = 10.0
-        gate_up = (
-            torch.tensor([[12.0, -4.0] * 4 + [2.0, -3.0] * 4], dtype=torch.bfloat16)
-            .expand(3, -1)
-            .contiguous()
-        )
-        quant_info = runner_mod.DeepGemmMoeQuantInfo(
-            w13_weight=torch.empty((2, 16, 4), dtype=torch.int8),
-            w2_weight=torch.empty((2, 4, 8), dtype=torch.int8),
-            w13_scale=torch.ones((2, 16, 1), dtype=torch.float32),
-            w2_scale=torch.ones((2, 4, 1), dtype=torch.float32),
-            use_int8=True,
-        )
         cases = self._int8_activation_cases(
-            gate_up, plain_kw={"activation": "silu"}, swiglu_limit=limit
+            3, plain_kw={"activation": "silu"}, swiglu_limit=limit
         )
 
-        for cfg_kw, expect_fused, ref in cases:
-            with self.subTest(cfg_kw=cfg_kw), ExitStack() as stack:
+        for h, cfg_kw, expect_fused, ref, gate_up in cases:
+            quant_info = runner_mod.DeepGemmMoeQuantInfo(
+                w13_weight=torch.empty((2, 2 * h, 4), dtype=torch.int8),
+                w2_weight=torch.empty((2, 4, h), dtype=torch.int8),
+                w13_scale=torch.ones((2, 2 * h, 1), dtype=torch.float32),
+                w2_scale=torch.ones((2, 4, 1), dtype=torch.float32),
+                use_int8=True,
+            )
+            with self.subTest(h=h, cfg_kw=cfg_kw), ExitStack() as stack:
                 runner = object.__new__(ep_mod.SailDeepGemmEpRunnerCore)
                 runner.config = MoeRunnerConfig(**cfg_kw)
                 runner.swiglu_limit = limit
@@ -1722,6 +1718,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
 
                 for target, name, fn in (
                     (ep_mod, "dispose_tensor", lambda x: None),
+                    (ep_mod, "_legacy_silu_and_mul", act_ops.silu_and_mul),
                     (
                         sail_entrypoint,
                         "grouped_gemm_nt_i8i8bf16_nopad",
@@ -1757,7 +1754,7 @@ class TestSailDeepGemmFusedApi(CustomTestCase):
                 torch.testing.assert_close(out, expected, rtol=1e-2, atol=2e-2)
                 self.assertEqual(
                     (fused_calls, quant_calls),
-                    ([((3, 16), limit)], []) if expect_fused else ([], [(3, 8)]),
+                    ([((3, 2 * h), limit)], []) if expect_fused else ([], [(3, h)]),
                 )
 
 

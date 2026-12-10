@@ -285,6 +285,14 @@ def silu_and_mul_masked_post_per_token_quant_fp8(
     return out_quant, out_scale
 
 
+# Mirrors SiluMulInt8TP: 8-element vector alignment and kMaxSmemN for 256-thread CTAs.
+_INT8_MAX_HIDDEN_SIZE = 24576
+
+
+def can_fuse_silu_mul_int8(hidden_size: int) -> bool:
+    return hidden_size % 8 == 0 and hidden_size <= _INT8_MAX_HIDDEN_SIZE
+
+
 @cache_once
 def _jit_int8_module(
     apply_clamp: bool, block_threads: int, single_round: bool

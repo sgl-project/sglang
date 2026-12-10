@@ -5,6 +5,7 @@ import unittest
 import torch
 
 from sglang.kernels.ops.activation.silu_mul_quant import (
+    can_fuse_silu_mul_int8,
     silu_and_mul_post_per_token_quant_int8,
 )
 from sglang.kernels.ops.moe.ep_moe_kernels import (
@@ -114,11 +115,17 @@ class TestSiluAndMulPostPerTokenQuantInt8(CustomTestCase):
         wq, _ = silu_and_mul_post_per_token_quant_int8(witness)
         self.assertEqual(wq[0, :2].tolist(), [127, 2])
 
-    def test_rejects_unaligned_width(self):
-        with self.assertRaisesRegex(RuntimeError, "divisible by 16"):
-            silu_and_mul_post_per_token_quant_int8(
-                torch.empty((2, 24), device="cuda", dtype=torch.bfloat16)
-            )
+    def test_rejects_unsupported_width(self):
+        self.assertTrue(can_fuse_silu_mul_int8(24576))
+        for h, err_re in (
+            (12, "divisible by 16"),
+            (24584, "exceeds maximum shared-memory cached width"),
+        ):
+            self.assertFalse(can_fuse_silu_mul_int8(h))
+            with self.assertRaisesRegex(RuntimeError, err_re):
+                silu_and_mul_post_per_token_quant_int8(
+                    torch.empty((2, 2 * h), device="cuda", dtype=torch.bfloat16)
+                )
 
 
 @unittest.skipUnless(is_sail(), "requires a SAIL device")
