@@ -71,9 +71,14 @@ test("migrated recipes retain unverified status, valid scopes and editable ports
     for (const recipe of config.commandBuilder.resource.verifiedRecipes) {
       const result = resolve(config, { ...recipe, topology_mode: "manual" });
       assert.deepEqual(result.builder.errors, [], config.modelName + " " + recipe.hw);
-      assert.equal(recipe.unverified, true);
-      assert.equal(result.verified, false);
-      assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      if (recipe.id.endsWith("-documented")) {
+        assert.equal(recipe.unverified, true);
+        assert.equal(result.verified, false);
+        assert.deepEqual(result.builder.verification, { serve: "unverified", request: "unverified" });
+      } else {
+        assert.equal(result.verified, true);
+        assert.deepEqual(result.builder.verification, { serve: "verified", request: "verified" });
+      }
       assert.equal(result.flags.filter((flag) => flag.startsWith("--port ")).length, 1);
       assert.ok(result.flags.includes("--port {{PORT}}"));
       assert.equal(config.placeholders.PORT.default, config.placeholders.CURL_PORT.default);
@@ -581,6 +586,29 @@ test("structured prompts and realtime protocols remain model-specific", () => {
   assert.ok(JSON.parse(fal.prompt).compositional_deconstruction.elements.length);
   assert.equal(fal.preset, undefined);
   assert.equal(body(ideogram).preset, "V4_QUALITY_48");
+  for (const [checkpoint, suffix] of [["dev46", ""], ["dev46fp8", "-fp8"], ["dev46nf4", "-nf4"]]) {
+    const request = body(ideogram, { checkpoint });
+    assert.equal(request.model, "ideogram-ai/Ideogram-4.6-dev" + suffix);
+    assert.equal(request.preset, undefined);
+    const editCurl = curl(ideogram, { hw: "rtx5090", checkpoint, mode: "edit" });
+    assert.match(editCurl, /\/v1\/images\/edits/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH\}\}/);
+    assert.match(editCurl, /image=@\{\{IMAGE_PATH_2\}\}/);
+    for (const mode of ["t2i", "edit"]) {
+      const rtx = resolve(ideogram, { hw: "rtx5090", checkpoint, mode });
+      assert.equal(rtx.verified, true);
+      assert.deepEqual(rtx.builder.errors, []);
+      if (checkpoint === "dev46") {
+        assert.ok(rtx.flags.includes("--component-residency dit=resident text_encoder=layerwise-offload vae=resident"));
+      } else if (checkpoint === "dev46fp8") {
+        assert.ok(rtx.env.includes("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0"));
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      } else {
+        assert.ok(rtx.flags.includes("--component-residency all=resident"));
+      }
+    }
+  }
+  assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
   const lingbot = JSON.parse(body(get("/LingBot-Video/LingBot-Video-MoE.mdx")).prompt);
   assert.ok(lingbot.prominent_elements[0].actions.length);
   for (const suffix of ["/LingBot-World/LingBot-World.mdx", "/LingBot-World/LingBot-World-2.0.mdx"])

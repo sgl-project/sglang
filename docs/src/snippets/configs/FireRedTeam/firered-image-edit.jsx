@@ -7,13 +7,14 @@ export const config = (() => {
     { hw: "h200", version: "1.1", gpus: 2, cfg: false, tp_size: 1, ulysses_degree: 2 },
     { hw: "h200", version: "1.0", gpus: 1, cfg: false, tp_size: 1, ulysses_degree: 1 },
     { hw: "h200", version: "1.0", gpus: 2, cfg: true, tp_size: 1, ulysses_degree: 1 },
+    { hw: "xeon", version: "1.1", gpus: 1, cfg: false, tp_size: 1, ulysses_degree: 1 },
   ];
   const topologyOf = (s) =>
-    s.topology_mode === "manual"
+    s.topology_mode === "manual" && s.hw !== "xeon"
       ? { tp_size: Number(s.tp_size), ulysses_degree: Number(s.ulysses_degree), ring_degree: Number(s.ring_degree) }
       : { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
   // The second GPU runs the unconditional CFG branch unless the manual topology already uses it.
-  const cfgOf = (s, t) => Number(s.gpus_per_node) === 2 * t.tp_size * t.ulysses_degree * t.ring_degree;
+  const cfgOf = (s, t) => s.hw !== "xeon" && Number(s.gpus_per_node) === 2 * t.tp_size * t.ulysses_degree * t.ring_degree;
   const defaults = {
     hw: "h200",
     nodes: 1,
@@ -26,7 +27,8 @@ export const config = (() => {
   };
   const config = {
     modelName: "FireRed-Image-Edit",
-    supportedHardware: ["h200", "h100", "b200"],
+    supportedHardware: ["h200", "h100", "b200", "xeon"],
+    hardware: [{ id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" }],
     groupHardware: false,
     matchDims: [],
     overlayDims: [
@@ -45,7 +47,10 @@ export const config = (() => {
     commandBuilder: {
       defaultSelection: defaults,
       resource: {
-        limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 2 } },
+        limits: {
+          nodes: { min: 1, max: 1 },
+          gpus_per_node: { min: 1, max: 2, disabledWhen: (s) => s.hw === "xeon", disabledValue: 1 },
+        },
         // One card per topology; the 1.0 runs are matched in resolveDeployment.
         verifiedRecipes: VERIFIED.filter((r) => r.version === defaults.version && (r.gpus === 1 || r.cfg)).map((r) => ({
           ...defaults,
@@ -56,7 +61,7 @@ export const config = (() => {
           tp_size: r.tp_size,
           ulysses_degree: r.ulysses_degree,
           ring_degree: 1,
-          default: r.gpus === defaults.gpus_per_node && r.version === defaults.version,
+          default: r.hw === defaults.hw && r.gpus === defaults.gpus_per_node && r.version === defaults.version,
         })),
         autoTopology: () => ({ tp_size: 1, ulysses_degree: 1, ring_degree: 1 }),
         validateTopology: (s, t) => {
@@ -65,7 +70,7 @@ export const config = (() => {
           if (t.tp_size !== 1 || t.ring_degree !== 1)
             errors.push("Only Ulysses sequence parallelism and CFG parallelism are documented for this model.");
           const product = t.tp_size * t.ulysses_degree * t.ring_degree;
-          const world = Number(s.gpus_per_node);
+          const world = s.hw === "xeon" ? 1 : Number(s.gpus_per_node);
           if (world !== product && world !== 2 * product)
             errors.push(`GPU count must equal Ulysses (${product}) or twice it with CFG parallelism.`);
           return errors;
@@ -75,7 +80,8 @@ export const config = (() => {
         const topology = topologyOf(s);
         const errors = config.commandBuilder.resource.validateTopology(s, topology);
         const cfg = cfgOf(s, topology);
-        const world = Number(s.gpus_per_node);
+        const world = s.hw === "xeon" ? 1 : Number(s.gpus_per_node);
+        const env = s.hw === "xeon" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu"] : [];
         const flags = [`--model-path ${modelOf(s)}`];
         if (world > 1) flags.push(`--num-gpus ${world}`);
         if (cfg) flags.push("--enable-cfg-parallel");
@@ -93,12 +99,13 @@ export const config = (() => {
               r.ulysses_degree === topology.ulysses_degree,
           );
         const status = errors.length ? "error" : verified ? "verified" : "unverified";
-        const summary = [`Ulysses ${topology.ulysses_degree}`];
+        const summary = s.hw === "xeon" ? ["Intel Xeon CPU"] : [`Ulysses ${topology.ulysses_degree}`];
         if (cfg) summary.push("CFG 2");
         return {
           match: { hw: s.hw },
           nnodes: 1,
           verified,
+          env,
           flags,
           builder: {
             topology,
