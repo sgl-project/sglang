@@ -910,20 +910,14 @@ class InputLogprobProcessor:
                 else:
                     rel_lo = input_logprob_indices_cpu[lp_lo] - start_idx
                     n_lp = lp_hi - lp_lo
-                    if (
-                        input_logprob_indices_cpu[lp_hi - 1]
-                        - input_logprob_indices_cpu[lp_lo]
-                        == n_lp - 1
-                        and (
-                            self.enable_fast_input_logprobs
-                            or chunk_logits.is_contiguous()
-                        )
+                    if input_logprob_indices_cpu[lp_hi - 1] - input_logprob_indices_cpu[
+                        lp_lo
+                    ] == n_lp - 1 and (
+                        self.enable_fast_input_logprobs or chunk_logits.is_contiguous()
                     ):
                         chunk_logprobs = chunk_logits[rel_lo : rel_lo + n_lp]
                     else:
-                        chunk_indices = (
-                            input_logprob_indices[lp_lo:lp_hi] - start_idx
-                        )
+                        chunk_indices = input_logprob_indices[lp_lo:lp_hi] - start_idx
                         chunk_logprobs = chunk_logits[chunk_indices]
                 del chunk_logits
 

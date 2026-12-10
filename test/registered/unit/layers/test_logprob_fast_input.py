@@ -426,7 +426,9 @@ class TestNativeDtypeInputLogprobs(CustomTestCase):
                 ),
                 extend_seq_lens_cpu=[ext for ext, _ in seq_specs],
                 extend_logprob_start_lens_cpu=[start for _, start in seq_specs],
-                extend_logprob_pruned_lens_cpu=[ext - start for ext, start in seq_specs],
+                extend_logprob_pruned_lens_cpu=[
+                    ext - start for ext, start in seq_specs
+                ],
                 top_logprobs_nums=[
                     TOPK_CYCLE[i % len(TOPK_CYCLE)] for i in range(len(seq_specs))
                 ],
@@ -461,16 +463,23 @@ class TestNativeDtypeInputLogprobs(CustomTestCase):
         lm_head = torch.nn.Linear(16, VOCAB, bias=False)
         input_ids = torch.zeros(n_rows, dtype=torch.int64)
 
-        sub = self._make_processor(SimpleNamespace(vocab_size=VOCAB), _LegacyGetLogitsHead)
+        sub = self._make_processor(
+            SimpleNamespace(vocab_size=VOCAB), _LegacyGetLogitsHead
+        )
         sub.input_logprob_processor.enable_fast_input_logprobs = True
         sub.input_logprob_processor.enable_logprobs_chunk = True
         sub.input_logprob_processor.logprobs_chunk_size = 3
         out = sub(input_ids, hidden, lm_head, metadata)
         out.finalize_input_logprobs()
-        self.assertEqual(sub.input_logprob_processor.last_get_logits_fn, sub._get_logits)
+        self.assertEqual(
+            sub.input_logprob_processor.last_get_logits_fn, sub._get_logits
+        )
         self.assertEqual(out.next_token_logits.dtype, torch.float32)
 
-        for extra in ({"enable_lm_head_fp32": True}, {"enable_lm_head_output_fp32": True}):
+        for extra in (
+            {"enable_lm_head_fp32": True},
+            {"enable_lm_head_output_fp32": True},
+        ):
             proc = self._make_processor(
                 SimpleNamespace(vocab_size=VOCAB, **extra), _RecordingHead
             )
@@ -514,7 +523,9 @@ class TestNativeDtypeInputLogprobs(CustomTestCase):
             native.input_logprob_processor.last_get_logits_fn,
             native._get_input_logprob_logits,
         )
-        self.assertEqual(ref.input_logprob_processor.last_get_logits_fn, ref._get_logits)
+        self.assertEqual(
+            ref.input_logprob_processor.last_get_logits_fn, ref._get_logits
+        )
         self.assertTrue(
             torch.equal(native_out.input_token_logprobs, ref_out.input_token_logprobs)
         )
