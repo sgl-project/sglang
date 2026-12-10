@@ -1,8 +1,8 @@
 ---
-title: SenseNova-U1.5-8B-MoT
-description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
+title: SenseNova-U1.5 / U1.6 8B-MoT
+description: "Run SenseNova-U1.5 and U1.6 8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 metatags:
-    description: "Run SenseNova-U1.5-8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
+    description: "Run SenseNova-U1.5 and U1.6 8B-MoT text-to-image generation with SGLang's native multimodal generation runtime."
 modalities: [image]
 ---
 
@@ -25,27 +25,34 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 
 ## 2. Model capabilities
 
-[SenseNova-U1.5-8B-MoT](https://huggingface.co/sensenova/SenseNova-U1.5-8B-MoT) is a text-to-image model in the SenseNova-U1 family. It is useful for high-resolution poster, infographic, and enterprise visual-generation workloads where prompt following, layout structure, and Chinese text rendering are important.
+[SenseNova-U1.6-8B-MoT](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT) and [SenseNova-U1.5-8B-MoT](https://huggingface.co/sensenova/SenseNova-U1.5-8B-MoT) are text-to-image models in the SenseNova-U1 family. They are useful for high-resolution poster, infographic, and enterprise visual-generation workloads where prompt following, layout structure, and Chinese text rendering are important.
 
-Built on [NEO-Unify](https://huggingface.co/blog/sensenova/neo-unify), this release improves composition, color harmony, material rendering, and local visual detail for native high-resolution generation. It also focuses on clearer Chinese and English text rendering, stronger infographic layout structure, and more reliable execution of complex prompts with object counts, spatial relationships, styles, and multiple constraints.
+Built on [NEO-Unify](https://huggingface.co/blog/sensenova/neo-unify), U1.5 improves composition, color harmony, material rendering, local visual detail, and Chinese/English text rendering. U1.6 uses the same model configuration and checkpoint tensor layout, and focuses on aesthetics, creative expression, and native self-correction.
+
+:::note Supported workflow scope
+
+The current SGLang native pipeline supports **text-to-image generation** for both checkpoints. It does not implement U1.6 image editing, interleaved text-and-image self-correction, or the official U1.6 LoRA adapters. The U1.6 base checkpoint's matching config and tensor names are not evidence that those additional workflows are supported.
+:::
 
 ## 3. Model Deployment
 
 ### 3.1 Offline Image Generation
 
-SenseNova-U1.5-8B-MoT is a text-to-image model. You can run a single offline generation job with `sglang generate`:
+You can run a single offline U1.6 text-to-image generation job with `sglang generate`. Replace the model path and output name with `SenseNova-U1.5-8B-MoT` and `output_sensenova_u15.png` for U1.5:
 
 ```bash Command
 sglang generate \
-  --model-path sensenova/SenseNova-U1.5-8B-MoT \
+  --model-path sensenova/SenseNova-U1.6-8B-MoT \
   --prompt "A cinematic mountain lake at sunrise, realistic photography." \
   --width 2048 \
   --height 2048 \
   --guidance-scale 4.0 \
   --num-inference-steps 50 \
   --seed 42 \
-  --output-file-path output_sensenova_u15.png
+  --output-file-path output_sensenova_u16.png
 ```
+
+The 2048 x 2048 command above follows the model's native resolution tier. For a quick functional check on a smaller or non-CUDA GPU, use a multiple of 32 such as `--width 1024 --height 1024`; this is not a quality-equivalent benchmark.
 
 ### 3.2 Recommended Resolutions
 
