@@ -33,7 +33,9 @@ from einops import rearrange
 
 from sglang.kernels.ops.diffusion import (
     apply_group_norm_silu,
+    aten_rms_norm_rocm,
     bias_residual_add,
+    can_use_aten_rms_norm_rocm,
     can_use_bias_residual_add,
     can_use_channel_rmsnorm_finish_silu,
     can_use_channel_rmsnorm_silu_nhwc,
@@ -287,6 +289,62 @@ def test_native_bf16_rmsnorm_rejects_unsupported_inputs(on_host):
             rmsnorm_tanh_residual(x, modulation, residual[..., :-1], weight, EPS)
             is None
         )
+
+
+def _fp64_rmsnorm(x, weight):
+    x = x.double()
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS) * weight.double()
+
+
+def _rms_error(actual, reference):
+    return (actual.double() - reference).pow(2).mean().sqrt().item()
+
+
+@pytest.mark.parametrize("shape", [(1, 257, 4608), (2, 17, 256)])
+def test_rmsnorm_fp32_math_is_closer_to_fp64_than_the_eager_chain(shape):
+    # The lossless contract: FP32 math with one rounding per output must not
+    # be less accurate than F.rms_norm followed by BF16 modulation.
+    batch, _, dim = shape
+    x = (torch.randn(shape, device=DEVICE) * 3).bfloat16()
+    weight = (1 + 0.2 * torch.randn(dim, device=DEVICE)).bfloat16()
+    weight2 = (1 + 0.2 * torch.randn(dim, device=DEVICE)).bfloat16()
+    scale = (0.3 * torch.randn(batch, 1, dim, device=DEVICE)).bfloat16()
+    gate = torch.randn(batch, 1, dim, device=DEVICE).bfloat16()
+    residual = (torch.randn(shape, device=DEVICE) * 5).bfloat16()
+
+    reference = _fp64_rmsnorm(x, weight) * (1 + scale.double())
+    eager = F.rms_norm(x, (dim,), weight, EPS) * (1 + scale)
+    fused = rmsnorm_scale(x, weight, scale, EPS, fp32_math=True)
+    assert _rms_error(fused, reference) <= 1.5 * _rms_error(eager, reference)
+
+    reference = residual.double() + torch.tanh(gate.double()) * _fp64_rmsnorm(x, weight)
+    eager = residual + torch.tanh(gate) * F.rms_norm(x, (dim,), weight, EPS)
+    y, z = rmsnorm_tanh_residual(
+        x, gate, residual, weight, EPS, weight2, scale, fp32_math=True
+    )
+    assert _rms_error(y, reference) <= 1.5 * _rms_error(eager, reference)
+    assert torch.equal(
+        y, rmsnorm_tanh_residual(x, gate, residual, weight, EPS, fp32_math=True)
+    )
+    # the next norm reads the stored BF16 residual stream, as the reference does
+    reference = _fp64_rmsnorm(y, weight2) * (1 + scale.double())
+    eager = F.rms_norm(y, (dim,), weight2, EPS) * (1 + scale)
+    assert _rms_error(z, reference) <= 1.5 * _rms_error(eager, reference)
+
+
+@pytest.mark.skipif(torch.version.hip is None, reason="replica of ROCm aten")
+@pytest.mark.parametrize("tokens", [37, 4105, 5403])
+def test_aten_rms_norm_rocm_weight_matches_aten(tokens):
+    # q of a fused [B, S, 3, H, D] QKV, as Ideogram's attention normalizes it
+    qkv = (torch.randn(1, tokens, 3, 18, 256, device=DEVICE) * 5).bfloat16()
+    q = qkv[:, :, 0]
+    weight = (1 + 0.3 * torch.randn(256, device=DEVICE)).bfloat16()
+    assert can_use_aten_rms_norm_rocm(q)
+    expected = F.rms_norm(q, (256,), weight, 1e-5)
+    assert torch.equal(aten_rms_norm_rocm(q, 1e-5, weight), expected)
+    assert torch.equal(
+        aten_rms_norm_rocm(q, 1e-5), F.rms_norm(q, (256,), None, 1e-5)
+    )
 
 
 # ---------------------------------------------------------------------------

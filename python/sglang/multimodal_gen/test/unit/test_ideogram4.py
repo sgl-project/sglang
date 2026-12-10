@@ -934,6 +934,7 @@ class TestIdeogram4(unittest.TestCase):
             Ideogram4Transformer2DModel._supported_attention_backends,
             {
                 AttentionBackendEnum.FA,
+                AttentionBackendEnum.AITER,
                 AttentionBackendEnum.TORCH_SDPA,
                 AttentionBackendEnum.AMX_ATTN,
             },
@@ -1983,6 +1984,30 @@ def test_decode_reuses_uploaded_latent_constants():
     torch.testing.assert_close(output.cpu(), expected, atol=0, rtol=0)
     # the second request scales with the first request's device tensors
     assert stats[0] is stats[1]
+
+
+
+def test_snapback_dilation_matches_cv2_ellipse():
+    cv2 = __import__("pytest").importorskip("cv2")
+    import numpy as np
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ideogram import (
+        _dilate_ellipse,
+    )
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
+    rng = np.random.default_rng(0)
+    masks = [
+        np.zeros((256, 384), np.uint8),
+        np.ones((96, 64), np.uint8),
+        np.pad(np.ones((1, 1), np.uint8), ((0, 300), (0, 200))),
+    ]
+    masks += [
+        (rng.random((h, w)) < p).astype(np.uint8)
+        for h, w, p in ((640, 512, 1e-4), (300, 700, 0.01), (1024, 1024, 0.3))
+    ]
+    for mask in masks:
+        np.testing.assert_array_equal(_dilate_ellipse(mask, 121), cv2.dilate(mask, kernel))
 
 
 if __name__ == "__main__":
