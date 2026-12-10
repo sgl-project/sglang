@@ -52,6 +52,7 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
     RoutingMethodType,
     filter_moe_weight_param_global_expert,
     get_moe_a2a_backend,
@@ -289,6 +290,16 @@ class NemotronHMoE(nn.Module):
             routing_method_type=RoutingMethodType.DeepSeekV3,
             routed_scaling_factor=self.routed_scaling_factor,
         )
+        fuse_routed_scaling = self.experts.should_fuse_routed_scaling_factor_in_topk
+        if (
+            quant_config is None
+            and self.experts.params_dtype is torch.bfloat16
+            and self.experts.runner_backend is MoeRunnerBackend.ASCEND
+            and self.moe_a2a_backend.is_none()
+        ):
+            # Ascend TP applies the supplied weights when combining routed
+            # experts, so include the factor before adding the shared output.
+            fuse_routed_scaling = True
         self.topk = TopK(
             top_k=config.num_experts_per_tok,
             layer_id=layer_idx,
@@ -299,7 +310,7 @@ class NemotronHMoE(nn.Module):
             scoring_func="sigmoid",
             correction_bias=self.gate.e_score_correction_bias,
             routed_scaling_factor=self.routed_scaling_factor,
-            apply_routed_scaling_factor_on_output=self.experts.should_fuse_routed_scaling_factor_in_topk,
+            apply_routed_scaling_factor_on_output=fuse_routed_scaling,
         )
         self.topk.bind_runner_backend(
             self.experts.runner_backend,
