@@ -50,7 +50,7 @@ class CacheLimits(Value):
     ) = 1.0
     max_prefetch_lookahead_ratio: (
         Annotated[float, msgspec.Meta(gt=0.0, le=1.0)] | None
-    ) = 0.0625
+    ) = None
     prefetch_lookahead_requests: Annotated[int, msgspec.Meta(ge=0, le=16)] = 1
 
 
