@@ -98,7 +98,7 @@ def _window_sub_pools(storage):
     return [e.sub_pool for e in storage.wire_entries()]
 
 
-def _prefill_pages(storage, seq_len):
+def _prefill_pages(storage, seq_len, *, keep_insert_boundary=False):
     """The pages a prefill sends per window entry for a ``seq_len`` request
     that decode holds no prefix of."""
     req = SimpleNamespace(kv=ReqKvInfo())
@@ -112,6 +112,7 @@ def _prefill_pages(storage, seq_len):
                 req,
                 token_start=0,
                 token_boundary=seq_len,
+                keep_insert_boundary=keep_insert_boundary,
             ).unit_ids
         )
         for sub_pool in _window_sub_pools(storage)
@@ -413,15 +414,17 @@ class TestUnifiedWindowLengths(CustomTestCase):
                     decode_res = storage.resume_units(
                         sub_pool,
                         req,
-                        token_start=alloc_begin,
+                        token_start=0,
                         token_boundary=seq_len,
                         keep_insert_boundary=keep,
                     )
                     self.assertEqual(decode_res.token_start, alloc_begin)
                     self.assertEqual(len(decode_res.unit_ids), -(-tail // _PAGE))
-                    for sp_tag in (sub_pool, None):
+                    for state_type, sp_tag in product(
+                        (StateType.SWA, StateType.BLOCK_SCALE_SWA), (sub_pool, None)
+                    ):
                         kv_args = SimpleNamespace(
-                            state_types=[StateType.SWA],
+                            state_types=[state_type],
                             state_sub_pools=[sp_tag],
                         )
                         (aligned,) = align_window_tails(
@@ -457,7 +460,7 @@ class TestUnifiedWindowLengths(CustomTestCase):
                     res = static_storage.resume_units(
                         BaseSWAKVPool.WINDOW_SUB_POOL,
                         req,
-                        token_start=alloc_begin,
+                        token_start=0,
                         token_boundary=seq_len,
                         keep_insert_boundary=keep,
                     )
@@ -521,7 +524,11 @@ class TestUnifiedWindowLengths(CustomTestCase):
                     storage.requests.req_to_token[row, :seq_len] = kv_loc.to(
                         torch.int32
                     )
-                    sent = _prefill_pages(_storage(device="cuda"), seq_len)
+                    sent = _prefill_pages(
+                        _storage(device="cuda"),
+                        seq_len,
+                        keep_insert_boundary=keep_insert_boundary,
+                    )
                     for band in allocator.window_allocators.values():
                         name = band.sub_pool_name
                         ids = allocator.id_spaces()[name].ids(kv_loc.to(torch.int64))
@@ -543,8 +550,7 @@ class TestUnifiedWindowLengths(CustomTestCase):
                             resume.token_start, req.kv.get_evicted_seqlen(name), name
                         )
                         self.assertEqual(len(resume.unit_ids), -(-bound // _PAGE), name)
-                        if not keep_insert_boundary:
-                            self.assertEqual(len(resume.unit_ids), sent[name], name)
+                        self.assertEqual(len(resume.unit_ids), sent[name], name)
                         self.assertEqual(
                             req.kv.get_evicted_seqlen(name),
                             seq_len - tail,
