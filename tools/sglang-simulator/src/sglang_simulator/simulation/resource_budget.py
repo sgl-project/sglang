@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -18,7 +17,6 @@ if TYPE_CHECKING:
 _FULL_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _CONFIG_FIELDS = {
     "provider",
-    "provider_revision",
     "model_id",
     "model_revision",
     "policy",
@@ -62,10 +60,7 @@ def _dtype_name(value) -> str:
 def _validate_loaded_model(
     model: ModelInfo, resources, config_path: Path, target_config: SchedulerConfig
 ) -> None:
-    payload = config_path.read_bytes()
-    if hashlib.sha256(payload).hexdigest() != resources.provenance.config_sha256:
-        raise ValueError("local config.json changed during SimOpus resource estimation")
-    source = json.loads(payload)
+    source = json.loads(config_path.read_bytes())
     effective = model.hf_config
     if callable(getattr(effective, "to_dict", None)):
         effective = effective.to_dict()
@@ -134,13 +129,6 @@ def estimate_simopus_budget(
     model_id = budget_config.get("model_id")
     if not isinstance(model_id, str) or not model_id or model_id != model_id.strip():
         raise ValueError("memory_budget.model_id must be a nonempty trimmed string")
-    revision = budget_config.get("provider_revision")
-    if revision is not None and (
-        not isinstance(revision, str) or not _FULL_COMMIT.fullmatch(revision)
-    ):
-        raise ValueError(
-            "memory_budget.provider_revision must be null or a full lowercase commit"
-        )
     model_revision = budget_config.get("model_revision")
     if model_revision is not None and (
         not isinstance(model_revision, str)
@@ -187,13 +175,7 @@ def estimate_simopus_budget(
     try:
         from sglang_simulator.time_predictor.simopus_sdk import load_sdk
 
-        package, sdk = load_sdk()
-        actual_revision = getattr(package, "__revision__", None)
-        if actual_revision != revision:
-            raise ValueError(
-                "memory_budget.provider_revision does not match installed SimOpus "
-                f"(configured={revision!r}, installed={actual_revision!r})"
-            )
+        _, sdk = load_sdk()
         MemoryBudgetPolicy = sdk.MemoryBudgetPolicy
         ResourceTopology = sdk.ResourceTopology
         build_model_resources = sdk.build_model_resources
@@ -232,14 +214,10 @@ def estimate_simopus_budget(
             "SimOpus memory budget leaves no usable KV capacity "
             f"(status={budget.status!r}, max_cache_tokens={max_tokens!r})"
         )
-    # The budget names the installed SimOpus revision verified above.
-    provenance = {**resources.provenance.to_dict(), "simopus_revision": revision}
     metrics = {
         "provider": budget_config["provider"],
-        "provider_revision": revision,
         "model_id": model_id,
-        "resource_digest": resources.digest,
-        "provenance": provenance,
+        "provenance": resources.provenance.to_dict(),
         "policy": policy.to_dict(),
         "topology": topology.to_dict(),
         "kv_cache_dtype": kv_dtype,

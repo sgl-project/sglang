@@ -6,16 +6,10 @@ admits timing accuracy. A fresh run starts with a cold modeled draft buffer.
 """
 
 import copy
-import json
 import re
 
 from sglang_simulator.time_predictor.base import InferTimePredictor, PredictorError
-from sglang_simulator.time_predictor.native_checkpoint import (
-    _asset,
-    _bind_local_model_config,
-    _geometry,
-    _require,
-)
+from sglang_simulator.time_predictor.native_checkpoint import _geometry, _require
 from sglang_simulator.utils.evidence import metrics_cpu_detail_enabled
 
 
@@ -30,21 +24,17 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
         *,
         model_id,
         model_revision,
-        provider_revision,
         system,
-        systems_root,
         native_capture_profile,
         progress_kind,
-        progress_artifact=None,
-        given_acceptance=None,
+        mean_acceptance=None,
         model_seed=None,
         database_mode="SILICON",
-        native_source_binding=None,
         native_analytic_model=None,
         native_source_work_policy=None,
+        repeated_points="latest",
         native_cost_evidence_path=None,
         output_token_id=1,
-        model_config_root=None,
         prompt_kernel_source=None,
     ):
         super().__init__(model, hw, config)
@@ -58,14 +48,6 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             type(model_revision) is str
             and re.fullmatch("[0-9a-f]{40}", model_revision),
             "model_revision must be a full lowercase commit",
-        )
-        _require(
-            provider_revision is None
-            or (
-                type(provider_revision) is str
-                and re.fullmatch("[0-9a-f]{40}", provider_revision)
-            ),
-            "provider_revision must be null or a full lowercase commit",
         )
         _require(
             type(config.tp_size) is int and config.tp_size in (2, 4, 8),
@@ -87,11 +69,8 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             "native route requires an explicit SGLang version",
         )
         _require(
-            type(system) is str
-            and system == hw.name
-            and type(systems_root) is str
-            and bool(systems_root),
-            "native hardware and slice must be explicit",
+            type(system) is str and system == hw.name,
+            "native hardware must be explicit",
         )
         _require(
             database_mode in ("SILICON", "HYBRID")
@@ -99,23 +78,17 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             "HYBRID requires an explicit SDK analytic asset",
         )
         _require(
-            progress_kind in ("empirical", "source_golden351", "given_mean_acceptance"),
+            progress_kind in ("source_golden351", "given_mean_acceptance"),
             "native progress policy must be explicit",
         )
         _require(
-            (progress_kind == "empirical") == (progress_artifact is not None),
-            "only empirical progress takes progress_artifact",
-        )
-        _require(
             (progress_kind == "given_mean_acceptance")
-            == (given_acceptance is not None),
-            "given acceptance must be selected explicitly",
+            == (mean_acceptance is not None),
+            "mean_acceptance goes with progress_kind given_mean_acceptance",
         )
         _require(
-            (model_seed is None)
-            if progress_kind == "empirical"
-            else (type(model_seed) is int and model_seed >= 0),
-            "progress seed differs from selected policy",
+            type(model_seed) is int and model_seed >= 0,
+            "progress requires an explicit nonnegative integer model_seed",
         )
         _require(
             type(output_token_id) is int
@@ -135,21 +108,10 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
             SimOpusNativeCostAdapter,
         )
         from sglang_simulator.time_predictor.simopus_sdk import load_sdk, open_database
-        from simopus.sdk import build_model_description, load_model_config
+        from simopus.sdk import build_model_description
 
-        package, sdk = load_sdk()
-        _require(
-            package.__revision__ == provider_revision,
-            "installed SimOpus revision differs",
-            code="incompatible_runtime",
-        )
+        _, sdk = load_sdk()
         try:
-            authoritative = load_model_config(
-                model_id, allow_download=False, revision=model_revision
-            )
-            checkpoint = _bind_local_model_config(
-                model, authoritative, model_config_root
-            )
             description = build_model_description(
                 model_id,
                 backend="sglang",
@@ -161,38 +123,19 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
                 sdk,
                 system,
                 config.backend_version,
-                perfdb_dir=systems_root,
                 database_mode=database_mode,
             )
-            _, capture_raw, capture_sha = _asset(
-                native_capture_profile, "native_capture_profile"
-            )
-            capture = sdk.DecodeExecutionProfile.from_dict(json.loads(capture_raw))
+            capture = sdk.DecodeExecutionProfile.from_dict(native_capture_profile)
             assets = sdk.load_native_segment_assets(
                 database,
                 execution_profile=capture,
                 tp_size=config.tp_size,
-                source_binding=native_source_binding,
                 analytic_model=native_analytic_model,
                 source_work_policy=native_source_work_policy,
+                repeated_points=repeated_points,
             )
             policy = assets.source_policy
-            if progress_kind == "empirical":
-                from sglang_simulator.time_predictor.dspark_progress import (
-                    EmpiricalDSparkProgress,
-                )
-
-                _require(
-                    config.tp_size == 2 and policy.golden_law is None,
-                    "empirical progress requires the natural TP2 source",
-                )
-                progress_path, _, progress_sha = _asset(
-                    progress_artifact, "progress_artifact"
-                )
-                progress = EmpiricalDSparkProgress(
-                    progress_path, expected_sha256=progress_sha
-                )
-            elif progress_kind == "source_golden351":
+            if progress_kind == "source_golden351":
                 from sglang_simulator.time_predictor.dspark_golden_progress import (
                     SourceGoldenDSparkProgress,
                 )
@@ -203,9 +146,8 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
                     GivenMeanDSparkProgress,
                 )
 
-                _, raw, _ = _asset(given_acceptance, "given_acceptance")
                 progress = GivenMeanDSparkProgress(
-                    policy, model_seed=model_seed, given=json.loads(raw)
+                    policy, model_seed=model_seed, mean_acceptance=mean_acceptance
                 )
             _require(
                 progress.topology == (config.tp_size, 1, 1),
@@ -232,10 +174,6 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
                     assets,
                     cost_evidence_path=native_cost_evidence_path,
                 )
-                _require(
-                    costs.assets.to_dict() == assets.to_dict(),
-                    "numeric cost factory assets differ from progress source assets",
-                )
             self.dspark_runtime = DSparkNativeRuntime(
                 session=DSparkSession(costs, progress),
                 topology=DSparkTopology(config.tp_size, 1, 1),
@@ -254,13 +192,9 @@ class SimOpusDSparkTimePredictor(InferTimePredictor):
         self._identity = dict(
             model_id=model_id,
             model_revision=model_revision,
-            provider_revision=provider_revision,
-            checkpoint=checkpoint,
             framework_version=config.backend_version,
             system=system,
             native_assets=assets.to_dict(),
-            capture_sha256=capture_sha,
-            source_binding=copy.deepcopy(native_source_binding),
             progress_kind=progress_kind,
             progress_model_ref=progress.model_ref,
             initial_draft_buffer="cold",

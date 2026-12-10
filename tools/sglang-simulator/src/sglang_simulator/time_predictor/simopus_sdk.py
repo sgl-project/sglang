@@ -9,14 +9,14 @@ def load_sdk():
     return package, import_module("simopus.sdk")
 
 
-def open_database(sdk, system, backend_version, *, perfdb_dir, database_mode):
+def open_database(sdk, system, backend_version, *, database_mode):
     """Open the SimOpus performance data of one GPU and SGLang version.
 
-    ``PerfDB`` is the read scope of the SDK.
+    ``PerfDB`` is the read scope of the SDK. It finds the PerfDB as every SimOpus
+    command does: the directory ``SIMOPUS_PERFDB_DIR`` names, else the installed one.
     """
     return sdk.PerfDB(
         system,
-        perfdb_dir=perfdb_dir,
         backend="sglang",
         version=backend_version,
         database_mode=database_mode,

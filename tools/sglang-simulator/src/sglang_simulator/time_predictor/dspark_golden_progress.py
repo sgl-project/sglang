@@ -2,7 +2,7 @@
 
 SHA256/mod100 is an explicit simulator sampling algorithm. It models the pinned
 match-expected law; it does not replay native Torch CPU generator consumption.
-The SDK owns original-source/material verification and the marginal cost contract.
+The SDK owns the marginal cost contract.
 """
 
 from __future__ import annotations
@@ -29,18 +29,12 @@ def _canonical(value):
 class SourceGoldenDSparkProgress:
     """One modeled choice per DECODE event, with idempotent before-work retries.
 
-    This law represents TP2/TP4/TP8 B1-B64, with ADP1/PP1. SDK policy verifies static
-    Q5/Q6, captures and the golden cost realization. Session resolves every
-    measured phase before calling this owner. Missing costs never draw progress.
+    This law represents TP2/TP4/TP8 B1-B64, with ADP1/PP1, for the runs whose stored
+    acceptance law it is. Session resolves every measured phase before calling this
+    owner. Missing costs never draw progress.
     """
 
     def __init__(self, source_policy, *, model_seed):
-        from simopus.sdk import NativeSegmentSourcePolicy
-
-        _require(
-            type(source_policy) is NativeSegmentSourcePolicy,
-            "golden progress requires an SDK-verified native source policy",
-        )
         _require(
             type(model_seed) is int and model_seed >= 0,
             "golden progress requires an explicit nonnegative integer model_seed",

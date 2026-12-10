@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import re
-from pathlib import Path
 from typing import Any
 
 from sglang_simulator.simulation.types import SchedulerConfig
@@ -138,14 +136,6 @@ def _canonical_dtype(value: Any) -> str | None:
     }.get(normalized, normalized)
 
 
-def _sha256(path: str | Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 class SimOpusTimePredictor(InferTimePredictor):
     """Call one SimOpus UMD estimate for one prepared SGLang forward."""
 
@@ -159,14 +149,12 @@ class SimOpusTimePredictor(InferTimePredictor):
         *,
         model_id: str | None,
         system: str | None,
-        systems_root: str | None,
         database_mode: str = "SILICON",
         attn_kernel_impl: str | None,
         decode_attn_kernel_impl: str | None = None,
         attn_dtype: str | None,
         kv_cache_dtype: str | None,
         model_revision: str | None,
-        provider_revision: str | None,
         execution_profile: dict[str, Any] | None = None,
         decode_execution_profile: dict[str, Any] | None = None,
         **kwargs,
@@ -183,7 +171,6 @@ class SimOpusTimePredictor(InferTimePredictor):
         required = {
             "model_id": model_id,
             "system": system,
-            "systems_root": systems_root,
             "backend_version": config.backend_version,
             "attn_kernel_impl": attn_kernel_impl,
             "attn_dtype": attn_dtype,
@@ -214,13 +201,6 @@ class SimOpusTimePredictor(InferTimePredictor):
                 "incompatible_runtime",
                 "SimOpus provider requires database_mode='SILICON'",
             )
-        if provider_revision is not None and not _FULL_COMMIT.fullmatch(
-            str(provider_revision)
-        ):
-            raise _error(
-                "provider_initialization_failed",
-                "provider_revision must be null or a full lowercase commit",
-            )
         if not _FULL_COMMIT.fullmatch(str(model_revision)):
             raise _error(
                 "provider_initialization_failed",
@@ -231,9 +211,6 @@ class SimOpusTimePredictor(InferTimePredictor):
         self._model_id = str(model_id)
         self._model_revision = str(model_revision)
         self._system = str(system)
-        self._provider_revision = (
-            None if provider_revision is None else str(provider_revision)
-        )
         self._context_attn_kernel_impl = str(attn_kernel_impl)
         self._decode_attn_kernel_impl = str(decode_attn_kernel_impl or attn_kernel_impl)
         self._runtime = {
@@ -288,11 +265,7 @@ class SimOpusTimePredictor(InferTimePredictor):
                 "invalid_decode_execution_profile",
                 f"invalid SimOpus decode execution profile: {error}",
             ) from error
-        (
-            self._provider,
-            self._provider_version,
-            self._stack_digest,
-        ) = self._build_provider(str(systems_root))
+        self._provider, self._provider_version = self._build_provider()
         self._validate_model_geometry(model)
         self._calls = dict.fromkeys(("total", "context", "mixed", "decode"), 0)
 
@@ -361,26 +334,14 @@ class SimOpusTimePredictor(InferTimePredictor):
                 mismatches=mismatches,
             )
 
-    def _build_provider(self, systems_root: str) -> tuple[Any, str, str | int | None]:
+    def _build_provider(self) -> tuple[Any, str]:
         try:
             package, sdk = load_sdk()
             build_umd_static_model = sdk.build_umd_static_model
-
-            # An SDK without a source revision reports None, and so does a
-            # configuration written for it.
-            actual_revision = getattr(package, "__revision__", None)
-            if actual_revision != self._provider_revision:
-                raise _error(
-                    "incompatible_runtime",
-                    "configured provider_revision does not match SimOpus",
-                    configured_revision=self._provider_revision,
-                    actual_revision=actual_revision,
-                )
             database = open_database(
                 sdk,
                 self._system,
                 str(self.config.backend_version),
-                perfdb_dir=systems_root,
                 database_mode="SILICON",
             )
             provider = build_umd_static_model(
@@ -389,12 +350,7 @@ class SimOpusTimePredictor(InferTimePredictor):
                 backend="sglang",
                 revision=self._model_revision,
             )
-            return (
-                provider,
-                package.__version__,
-                # A label of the stored stack; an SDK that has none reports nothing.
-                getattr(database, "stack_sha256", None),
-            )
+            return provider, package.__version__
         except (ImportError, AttributeError) as error:
             raise _error(
                 "provider_initialization_failed",
@@ -456,7 +412,6 @@ class SimOpusTimePredictor(InferTimePredictor):
             "simopus": {
                 "contract": PROVIDER_CONTRACT,
                 "provider_version": self._provider_version,
-                "provider_revision": self._provider_revision,
                 "model_id": self._model_id,
                 "model_revision": self._model_revision,
                 "system": self._system,
@@ -464,7 +419,6 @@ class SimOpusTimePredictor(InferTimePredictor):
                 "framework_version": str(self.config.backend_version),
                 "database_profile": "framework",
                 "database_mode": "silicon",
-                "stack_digest": self._stack_digest,
                 "topology": {
                     "tp": self.config.tp_size,
                     "ep": self.config.ep_size,

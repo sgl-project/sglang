@@ -7,6 +7,8 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from functools import wraps
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import zmq
 from sglang_simulator.compat import validate_coordinator_endpoint
@@ -149,7 +151,7 @@ class CoordinatedScheduler:
         pending_work: Callable[[], bool] | None = None,
         predict_prompt_ms: Callable[[int, int], float] = lambda count, tokens: 0.0,
     ):
-        endpoint = validate_coordinator_endpoint(endpoint)
+        endpoint = validate_coordinator_endpoint(endpoint, bind=True)
         # Model defaults can resolve cadence absent from the raw launch arguments.
         _validate_prefill_cadence_runtime(scheduler)
         self.scheduler = scheduler
@@ -169,8 +171,14 @@ class CoordinatedScheduler:
         self._input_waiter = None
         try:
             self._socket.setsockopt(zmq.LINGER, 0)
-            self._socket.setsockopt(zmq.IPV6, 1)
+            # Keep LAST_ENDPOINT in the loopback address family the driver uses.
+            self._socket.setsockopt(zmq.IPV6, int(endpoint.startswith("tcp://[")))
             self._socket.bind(endpoint)
+            if urlsplit(endpoint).port == 0:
+                bound_endpoint = self._socket.getsockopt_string(zmq.LAST_ENDPOINT)
+                (Path(Envs.output_dir()) / "coordinator-endpoint").write_text(
+                    bound_endpoint + "\n", encoding="utf-8"
+                )
             channels = getattr(scheduler, "ipc_channels", scheduler)
             payload_socket = getattr(channels, "recv_from_tokenizer", None)
             if isinstance(payload_socket, zmq.Socket):

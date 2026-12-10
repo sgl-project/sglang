@@ -76,8 +76,8 @@ def _simulator_overrides(target=None):
     return overrides
 
 
-def validate_coordinator_endpoint(endpoint: str) -> str:
-    """Limit the initial single-driver protocol to explicit loopback TCP."""
+def validate_coordinator_endpoint(endpoint: str, *, bind: bool = False) -> str:
+    """A loopback TCP endpoint. Only the listener may ask for an ephemeral port."""
     try:
         parsed = urlsplit(endpoint)
         address = ipaddress.ip_address(parsed.hostname or "")
@@ -85,7 +85,7 @@ def validate_coordinator_endpoint(endpoint: str) -> str:
             parsed.scheme == "tcp"
             and address.is_loopback
             and parsed.port is not None
-            and 0 < parsed.port < 65536
+            and (parsed.port > 0 or bind)
             and not parsed.path
             and not parsed.query
             and not parsed.fragment
@@ -100,7 +100,7 @@ def validate_coordinator_endpoint(endpoint: str) -> str:
 
 
 def _validate_coordinator_server_args(args, endpoint: str) -> None:
-    validate_coordinator_endpoint(endpoint)
+    validate_coordinator_endpoint(endpoint, bind=True)
     if os.getenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE").upper() != "OFFLINE":
         raise ValueError("coordinator requires OFFLINE")
     for name in (

@@ -54,7 +54,7 @@ class ConfigManager:
 
     @classmethod
     def resolve_simopus_path(cls, path: str | None) -> str | None:
-        """Resolve the SimOpus systems directory relative to its config file."""
+        """Resolve a file of the SimOpus predictor relative to its config file."""
         if not path:
             return path
         path = Path(os.path.expandvars(path)).expanduser()
@@ -293,20 +293,16 @@ class ConfigManager:
                     "name",
                     "model_id",
                     "model_revision",
-                    "provider_revision",
-                    "systems_root",
                     "database_mode",
                     "native_capture_profile",
                     "progress_kind",
-                    "progress_artifact",
-                    "given_acceptance",
+                    "mean_acceptance",
                     "model_seed",
-                    "native_source_binding",
                     "native_analytic_model",
                     "native_source_work_policy",
+                    "repeated_points",
                     "native_cost_evidence_path",
                     "output_token_id",
-                    "model_config_root",
                     "prompt_kernel_source",
                 }
                 unknown = sorted(predictor_config.keys() - fields)
@@ -329,40 +325,10 @@ class ConfigManager:
                     for key, value in predictor_config.items()
                     if key != "name"
                 }
-                options["systems_root"] = cls.resolve_simopus_path(
-                    options.get("systems_root")
-                )
-                for key in (
-                    "native_capture_profile",
-                    "progress_artifact",
-                    "given_acceptance",
-                    "native_analytic_model",
-                ):
-                    if options.get(key) is not None:
-                        options[key] = {
-                            **options[key],
-                            "path": cls.resolve_simopus_path(options[key].get("path")),
-                        }
-                if options.get("native_source_binding") is not None:
-                    from sglang_simulator.time_predictor.simopus_sdk import load_sdk
-
-                    try:
-                        _, sdk = load_sdk()
-                        resolve_binding = sdk.resolve_native_source_binding
-                    except (ImportError, AttributeError) as error:
-                        from sglang_simulator.time_predictor.base import PredictorError
-
-                        raise PredictorError(
-                            "provider_initialization_failed",
-                            "SimOpus lacks the public source-binding contract",
-                        ) from error
-                    options["native_source_binding"] = resolve_binding(
-                        options["native_source_binding"],
-                        base_dir=Path(Envs.config_path()).resolve().parent,
+                if options.get("native_cost_evidence_path") is not None:
+                    options["native_cost_evidence_path"] = cls.resolve_simopus_path(
+                        options["native_cost_evidence_path"]
                     )
-                for key in ("native_cost_evidence_path", "model_config_root"):
-                    if options.get(key) is not None:
-                        options[key] = cls.resolve_simopus_path(options[key])
                 return SimOpusDSparkTimePredictor(
                     model,
                     hw,
@@ -377,26 +343,15 @@ class ConfigManager:
                 SimOpusTimePredictor,
             )
 
-            obsolete_fields = sorted(
-                {"contract_version", "reduction_policy"} & predictor_config.keys()
-            )
-            if obsolete_fields:
-                raise ValueError(
-                    "obsolete SimOpus predictor configuration fields: "
-                    + ", ".join(obsolete_fields)
-                )
-
             supported_fields = {
                 "name",
                 "model_id",
-                "systems_root",
                 "database_mode",
                 "attn_kernel_impl",
                 "decode_attn_kernel_impl",
                 "attn_dtype",
                 "kv_cache_dtype",
                 "model_revision",
-                "provider_revision",
                 "execution_profile",
                 "decode_execution_profile",
             }
@@ -413,16 +368,12 @@ class ConfigManager:
                 config=sched_config,
                 model_id=predictor_config.get("model_id"),
                 system=config.get("platform", {}).get("accelerator", {}).get("name"),
-                systems_root=cls.resolve_simopus_path(
-                    predictor_config.get("systems_root")
-                ),
                 database_mode=predictor_config.get("database_mode", "SILICON"),
                 attn_kernel_impl=predictor_config.get("attn_kernel_impl"),
                 decode_attn_kernel_impl=predictor_config.get("decode_attn_kernel_impl"),
                 attn_dtype=predictor_config.get("attn_dtype"),
                 kv_cache_dtype=predictor_config.get("kv_cache_dtype"),
                 model_revision=predictor_config.get("model_revision"),
-                provider_revision=predictor_config.get("provider_revision"),
                 execution_profile=predictor_config.get("execution_profile"),
                 decode_execution_profile=predictor_config.get(
                     "decode_execution_profile"

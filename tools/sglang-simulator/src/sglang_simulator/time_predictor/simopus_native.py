@@ -5,7 +5,6 @@ Evaluated query records are deliberately distinct from committed native events.
 """
 
 import gzip
-import hashlib
 import json
 import math
 from pathlib import Path
@@ -42,7 +41,6 @@ class SimOpusNativeCostAdapter:
         *,
         execution_profile,
         tp_size,
-        source_binding=None,
         analytic_model=None,
         source_work_policy=None,
         model_revision="main",
@@ -55,7 +53,6 @@ class SimOpusNativeCostAdapter:
                 database,
                 execution_profile=execution_profile,
                 tp_size=tp_size,
-                source_binding=source_binding,
                 analytic_model=analytic_model,
                 source_work_policy=source_work_policy,
             )
@@ -116,7 +113,6 @@ class SimOpusNativeCostAdapter:
         self._sink_gzip = False
         self._sink_zstd = False
         self._zstd_codec = None
-        self._digest = hashlib.sha256()
         self._bytes = 0
         self._evidence_level = evidence_level()
         self._omit_cpu_detail = not metrics_cpu_detail_enabled()
@@ -249,7 +245,7 @@ class SimOpusNativeCostAdapter:
         return mode, inputs, requests
 
     def query_phase(self, phase, step):
-        from simopus.sdk import PerfDataNotAvailableError, PredictionResult
+        from simopus.sdk import PerfDataNotAvailableError
 
         try:
             mode, inputs, requests = self._phase_inputs(phase, step)
@@ -298,55 +294,20 @@ class SimOpusNativeCostAdapter:
                 getattr(error, "code", "invalid_execution_profile"),
                 f"native prepared stage refused: {phase}",
             ) from error
-        if type(result) is not PredictionResult:
-            raise PredictorError("data_unavailable", "missing structured SDK evidence")
-        # Revalidate nested evidence before publishing or returning event time.
-        try:
-            document = result.to_dict()
-            PredictionResult.from_dict(document)
-            scope = result.runtime_resolved["work_scope"]
-            expected_source = {"silicon"}
-            if self.assets.source_work_policy is not None:
-                expected_source.add("empirical")
-            if self.assets.analytic_model is not None:
-                expected_source.add("sol")
-            if not (
-                scope["complete_dspark_worker_phase"] == phase
-                and scope["complete_worker_partition"] is False
-                and scope["unmodeled_worker_segments"]
-                and scope["token_progress_modeled"] is False
-                and result.operation
-                == ("prefill" if mode == "EXTEND" else "decode_forward")
-                and result.source in expected_source
-                and result.nodes
-                and all(node.queries for node in result.nodes)
-                and result.runtime_input["forward_mode"] == mode
-                and result.runtime_input["requests"]
-                == [request.to_dict() for request in arguments["requests"]]
-                and _encoded(result.runtime_input["runtime"])
-                == _encoded(arguments["runtime"])
-                and result.runtime_input["execution_profile"]
-                == self.assets.capture_profile.to_dict()
-            ):
-                raise ValueError("SDK result has incompatible work scope or provenance")
-            record = {
-                "event": "evaluated_phase_cost",
-                "forward_id": step.forward_id,
-                "request_ids": [r.rid for r in group.requests],
-                "phase": phase,
-                "committed_event": False,
-                "prediction": document,
-            }
-            line = _encoded(record) + b"\n"
-            cost = DSparkPhaseCost(
-                phase,
-                result.latency_ms / 1000,
-                "simopus:" + hashlib.sha256(line).hexdigest(),
-            )
-        except (KeyError, TypeError, ValueError) as error:
-            raise PredictorError(
-                "data_unavailable", "invalid native stage result or query evidence"
-            ) from error
+        record = {
+            "event": "evaluated_phase_cost",
+            "forward_id": step.forward_id,
+            "request_ids": [r.rid for r in group.requests],
+            "phase": phase,
+            "committed_event": False,
+            "prediction": result.to_dict(),
+        }
+        line = _encoded(record) + b"\n"
+        cost = DSparkPhaseCost(
+            phase,
+            result.latency_ms / 1000,
+            f"simopus:{step.forward_id}:{phase}",
+        )
         if self._sink_failed:
             raise PredictorError("data_unavailable", "evaluated-cost evidence failed")
         if self._sink is not None:
@@ -366,7 +327,6 @@ class SimOpusNativeCostAdapter:
                 raise PredictorError(
                     "data_unavailable", "evaluated-cost evidence failed"
                 ) from error
-        self._digest.update(line)
         self._bytes += len(line)
         self.last_evaluations.append(record)
         counts = self._counts.setdefault(
@@ -393,7 +353,6 @@ class SimOpusNativeCostAdapter:
                 "evaluated_evidence": {
                     "path": None,
                     "bytes": None,
-                    "sha256": None,
                     "persisted": False,
                     "write_failed": False,
                     "retention_policy": "metrics",
@@ -401,8 +360,7 @@ class SimOpusNativeCostAdapter:
                     "omitted_by_policy": True,
                     "requested_path": self._requested_sink_path,
                     "full_native_cost_ledger_available": False,
-                    "full_cost_digest_available": False,
-                    "cost_reference_scheme": "forward/phase; not a cost digest",
+                    "cost_reference_scheme": "forward/phase",
                     "query_source_classification_available": False,
                 },
             }
@@ -412,13 +370,11 @@ class SimOpusNativeCostAdapter:
             "evaluated_evidence": {
                 "path": self._sink_path,
                 "bytes": self._bytes,
-                "sha256": self._digest.hexdigest(),
                 "persisted": self._sink is not None,
                 "write_failed": self._sink_failed,
                 **(
                     {
                         "compression": "zstd" if self._sink_zstd else "gzip",
-                        "digest_scope": "uncompressed_jsonl",
                     }
                     if self._sink_gzip or self._sink_zstd
                     else {}
