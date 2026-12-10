@@ -7,7 +7,7 @@ from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_hip, is_sm103
 from sglang.srt.environ import envs
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
@@ -23,6 +23,9 @@ if _FINALIZE_GATE_COLUMN_CHUNK not in (0,) + _FINALIZE_GATE_COLUMN_CHUNKS:
     )
 # The column-chunk grid covers the small-grid range only, unless raised.
 _FINALIZE_GATE_COLUMN_CHUNK_MAX_TOKENS = envs.SGLANG_MOE_FINALIZE_GATE_COLUMN_CHUNK_MAX_TOKENS.get()
+# GB300: from this many tokens the fused finalize + gate launches without PDL; right after
+# FC2 a PDL launch of a prefill-sized grid runs slower. Same arithmetic.
+_FINALIZE_NO_PDL_MIN_TOKENS_SM103 = 8192
 
 
 
@@ -500,7 +503,9 @@ if _Q38C_EXTEND_PATH:
         if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
             config["num_warps"] = min(config["num_warps"], 8)
 
-        use_pdl = is_arch_support_pdl()
+        use_pdl = is_arch_support_pdl() and not (
+            guard_or_false(num_tokens >= _FINALIZE_NO_PDL_MIN_TOKENS_SM103) and is_sm103()
+        )
         pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
         if (
@@ -587,7 +592,9 @@ else:
         if guard_or_false(num_tokens >= 1024) or is_batch_invariant_mode_enabled():
             config["num_warps"] = min(config["num_warps"], 8)
 
-        use_pdl = is_arch_support_pdl()
+        use_pdl = is_arch_support_pdl() and not (
+            guard_or_false(num_tokens >= _FINALIZE_NO_PDL_MIN_TOKENS_SM103) and is_sm103()
+        )
         pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
 
         if (

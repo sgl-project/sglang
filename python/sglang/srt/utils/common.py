@@ -350,6 +350,12 @@ def is_sm121() -> bool:
     return is_cuda() and torch.cuda.get_device_capability() == (12, 1)
 
 
+# GB300 / B300.
+@lru_cache(maxsize=1)
+def is_sm103() -> bool:
+    return is_cuda() and torch.cuda.get_device_capability() == (10, 3)
+
+
 @lru_cache(maxsize=1)
 def _is_intel_amx_backend_available():
     try:
