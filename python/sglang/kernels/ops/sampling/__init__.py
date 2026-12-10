@@ -162,7 +162,6 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
                 and logits.shape[1] >= 4096
             ):
                 from sgl_kernel_npu.operators.sample import row_argmax
-
                 return row_argmax(logits)
             return torch.argmax(logits, dim=-1)
 
