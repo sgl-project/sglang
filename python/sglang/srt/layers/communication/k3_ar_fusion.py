@@ -6,7 +6,7 @@ Auto-enabled on SM100/SM103 when the TP symmetric workspace has multicast; ``SGL
 Glue between the model and the ``nvlink_comm`` all-reduce and the
 ``fused_all_reduce_{push,pull}`` norm kernels. Small messages take the 1-shot
 push through the group's symmetric workspace; large ones take the in-place NVLS
-2-shot, which needs its input to be a :func:`symm_buffer` slice and otherwise
+2-shot, which needs its input to be a :class:`SymmBuffer` slice and otherwise
 falls back to the regular all-reduce.
 
 Call-site contract when the fusion is active: ``enabled()`` was
@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Tuple, overload
 
+import msgspec
 import torch
 
 import sglang.srt.runtime_context as ctx
@@ -73,7 +74,7 @@ _PULL_LARGE_NUM_BLOCKS = 24
 _LOW_SM_PULL_BLOCKS = 4
 _LOW_SM_PULL_UNROLL = 8
 
-# :func:`symm_buffer` names: o_proj's [rows, hidden_size] output, and the MoE
+# :class:`SymmBuffer` names: o_proj's [rows, hidden_size] output, and the MoE
 # [latent | shared] pair flattened to rows x (moe_hidden_size + hidden_size).
 ATTN_O_PROJ = "attn_o_proj"
 MOE_LATENT_SHARED = "moe_latent_shared"
@@ -163,25 +164,6 @@ def enabled() -> bool:
     return _get_state() is not None
 
 
-# name -> (width, dtype) of every TP-group buffer symm_buffer may create.
-_DECLARED: dict[str, Tuple[int, torch.dtype]] = {}
-
-
-def declare_buffer(name: str, width: int, dtype: torch.dtype = torch.bfloat16) -> None:
-    assert _DECLARED.setdefault(name, (width, dtype)) == (width, dtype), name
-
-
-def bind_declared() -> None:
-    """Allocate the TP workspace and every declared buffer now (collective)."""
-    state = _get_state()
-    if state is None:
-        return
-    state.lease.finalize()
-    for name, (width, dtype) in _DECLARED.items():
-        if _get_buffer(name, width, dtype, None) is None:
-            raise RuntimeError(f"K3 symm buffer {name!r} has no multicast mapping")
-
-
 class _Buffer(NamedTuple):
     region: torch.Tensor  # flat [max_rows * width]
     base: int  # local VA of region[0]
@@ -263,43 +245,95 @@ def _create_buffer(name: str, width: int, dtype: torch.dtype, group_name: str):
     return buf
 
 
-def symm_buffer(
-    name: str,
-    rows: int,
-    width: int,
-    dtype: torch.dtype,
-    group_name: Optional[str] = None,
-):
-    """``[rows, width]`` view of a named persistent symmetric buffer.
+class SymmBuffer(msgspec.Struct, frozen=True, kw_only=True):
+    """Handle on a named persistent symmetric buffer, bound by
+    :func:`finalize_buffers` or on first use (collective over its group).
 
     The pull reduces in place on the input's multicast alias, so every rank must
     resolve the same ``(buffer, offset)``; a per-forward symm-pool allocation does
     not, because torch's caching allocator breaks ties on the absolute address and
     ``rendezvous`` validates sizes only.
 
-    ``group_name`` defaults to the TP group, the one the fused all-reduce reduces
+    ``group_name`` None is the TP group, the one the fused all-reduce reduces
     over; a caller reducing over another group (SP-MoE's attention TP group) passes
     its own. Each name belongs to one group, so the name alone identifies it.
     """
-    assert group_name is not None or name in _DECLARED, f"undeclared {name!r}"
-    buf = _get_buffer(name, width, dtype, group_name)
-    if buf is None:
-        raise RuntimeError(f"K3 symm buffer {name!r} has no multicast mapping")
-    assert 0 < rows <= buf.max_rows and width == buf.width and dtype == buf.region.dtype
-    return buf.region[:rows]
+
+    name: str
+    width: int
+    dtype: torch.dtype
+    group_name: Optional[str]
+    fallback: bool
+
+    def rows(self, n: int) -> torch.Tensor:
+        buf = self._bind()
+        assert buf is not None and 0 < n <= buf.max_rows, (self.name, n)
+        return buf.region[:n]
+
+    def try_rows(self, n: int) -> Optional[torch.Tensor]:
+        """:meth:`rows`, or None for the caller's NCCL path."""
+        if n > _max_buffer_rows():
+            return None
+        buf = self._bind()
+        if buf is None:
+            return None
+        assert n > 0, self.name
+        return buf.region[:n]
+
+    def _bind(self) -> Optional[_Buffer]:
+        group_name = self.group_name
+        if group_name is None:
+            from sglang.srt.runtime_context import get_parallel
+
+            group_name = get_parallel().tp_group.cpu_group.group_name
+        buf = ctx.get_buffer(
+            f"k3_symm:{self.name}",
+            lambda: _create_buffer(self.name, self.width, self.dtype, group_name),
+        )
+        if buf is not _NO_MULTICAST:
+            return buf
+        if not self.fallback:
+            raise RuntimeError(f"K3 symm buffer {self.name!r} has no multicast mapping")
+        return None
 
 
-def _get_buffer(
-    name: str, width: int, dtype: torch.dtype, group_name: Optional[str]
-) -> Optional[_Buffer]:
-    if group_name is None:
-        from sglang.srt.runtime_context import get_parallel
+# In request order, which finalize_buffers keeps within each kind.
+_REQUESTS: dict[str, SymmBuffer] = {}
 
-        group_name = get_parallel().tp_group.cpu_group.group_name
-    buf = ctx.get_buffer(
-        f"k3_symm:{name}", lambda: _create_buffer(name, width, dtype, group_name)
-    )
-    return None if buf is _NO_MULTICAST else buf
+
+def request_buffer(
+    name: str,
+    width: int,
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    group_name: Optional[str] = None,
+    fallback: bool = False,
+) -> SymmBuffer:
+    """The handle for buffer ``name``. ``fallback``: the caller has an NCCL path
+    and reads it with :meth:`SymmBuffer.try_rows`."""
+    held = _REQUESTS.get(name)
+    if held is None:
+        held = _REQUESTS[name] = SymmBuffer(
+            name=name,
+            width=width,
+            dtype=dtype,
+            group_name=group_name,
+            fallback=fallback,
+        )
+    assert (held.width, held.dtype) == (width, dtype), held
+    return held
+
+
+def finalize_buffers(*, fallback: bool) -> None:
+    """Bind the TP workspace and the requested buffers now (collective): those
+    without an NCCL path first, then, with ``fallback``, the others."""
+    state = _get_state()
+    if state is None:
+        return
+    state.lease.finalize()
+    for buf in sorted(_REQUESTS.values(), key=lambda b: b.fallback):
+        if fallback or not buf.fallback:
+            buf._bind()
 
 
 def find_mc_ptr(x: torch.Tensor) -> Optional[int]:
@@ -313,9 +347,9 @@ def find_mc_ptr(x: torch.Tensor) -> Optional[int]:
 
 
 def get_mc_ptr(x: torch.Tensor) -> int:
-    """Multicast VA of ``x``, which must be a :func:`symm_buffer` slice."""
+    """Multicast VA of ``x``, which must be a :class:`SymmBuffer` slice."""
     mc = find_mc_ptr(x)
-    assert mc is not None, "K3 fused pull input is not a symm_buffer slice"
+    assert mc is not None, "K3 fused pull input is not a SymmBuffer slice"
     return mc
 
 
@@ -344,29 +378,6 @@ def extend_rows(x: torch.Tensor, rows: int) -> Optional[torch.Tensor]:
         if buf.base == ptr and x.shape[1] == buf.width and rows <= buf.max_rows:
             return buf.region[:rows]
     return None
-
-
-def try_symm_buffer(
-    name: str, rows: int, width: int, dtype: torch.dtype
-) -> Optional[torch.Tensor]:
-    """TP-group :func:`symm_buffer`, or None when ``rows`` exceeds its reserved rows
-    or it has no multicast mapping."""
-    if rows > _max_buffer_rows():
-        return None
-    buf = _get_buffer(name, width, dtype, None)
-    if buf is None:
-        return None
-    assert 0 < rows and width == buf.width and dtype == buf.region.dtype
-    return buf.region[:rows]
-
-
-def reserve_buffer(name: str, width: int, dtype: torch.dtype) -> bool:
-    """Create the TP-group buffer ``name`` now; False when it has no multicast."""
-    buf = _get_buffer(name, width, dtype, None)
-    if buf is None:
-        return False
-    assert width == buf.width and dtype == buf.region.dtype
-    return True
 
 
 def all_reduce(

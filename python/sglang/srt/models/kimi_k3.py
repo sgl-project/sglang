@@ -559,14 +559,6 @@ def _route_sp_o_proj_output(o_proj: RowParallelLinear) -> None:
         o_proj.forward = _sp_o_proj_forward
 
 
-def _k3_symm_o_proj_out(o_proj: RowParallelLinear, x: torch.Tensor) -> torch.Tensor:
-    """Symmetric storage for o_proj's TP-partial output; the fused attention
-    all-reduce reduces it in place."""
-    return k3_ar_fusion.symm_buffer(
-        k3_ar_fusion.ATTN_O_PROJ, x.shape[0], o_proj.output_size, x.dtype
-    )
-
-
 def _uses_latent_moe(config: KimiLinearConfig) -> bool:
     """Whether the MoE layers' routed experts run in a latent space narrower
     than the hidden size (Latent MoE)."""
@@ -864,6 +856,11 @@ class KimiK3MoE(nn.Module):
             self.routed_expert_down_proj = None
             self.routed_expert_norm = None
             self.routed_expert_up_proj = None
+        self._sp_gather = k3_sp_collective.request_all_gather(hidden_size)
+        # Requested by _merge_front_weights once the fused front is decided.
+        self._ar_latent_shared: Optional[k3_ar_fusion.SymmBuffer] = None
+        self._sp_latent: Optional[k3_ar_fusion.SymmBuffer] = None
+        self._sp_shared: Optional[k3_ar_fusion.SymmBuffer] = None
 
         # Static eligibility for fusing the latent all-reduce with the RMSNorm
         # epilogue (SGLANG_K3_AR_FUSION): kernel needs latent == NORM_DIM and
@@ -968,9 +965,12 @@ class KimiK3MoE(nn.Module):
         if self._eligible_for_fused_front:
             latent = self.moe_hidden_size
             hidden = self.routed_expert_up_proj.output_size
-            k3_ar_fusion.declare_buffer(k3_ar_fusion.MOE_LATENT_SHARED, latent + hidden)
-            k3_sp_collective.declare_partial(k3_sp_collective.SP_MOE_LATENT, latent)
-            k3_sp_collective.declare_partial(k3_sp_collective.SP_MOE_SHARED, hidden)
+            if k3_ar_fusion.enabled():
+                self._ar_latent_shared = k3_ar_fusion.request_buffer(
+                    k3_ar_fusion.MOE_LATENT_SHARED, latent + hidden
+                )
+            self._sp_latent = k3_sp_collective.request_partial("moe_latent", latent)
+            self._sp_shared = k3_sp_collective.request_partial("moe_shared", hidden)
 
     @cached_property
     def _routed_needs_reduce(self):
@@ -1779,15 +1779,10 @@ class KimiK3MoE(nn.Module):
         latent_numel = num_tokens * self.moe_hidden_size
         if scatters:
             buf = None
-        elif k3_ar_fusion.enabled():
+        elif self._ar_latent_shared is not None:
             # the shared-expert AR is pull-only, so its input must be a
-            # symm_buffer slice for every rank to resolve the same offset
-            buf = k3_ar_fusion.symm_buffer(
-                k3_ar_fusion.MOE_LATENT_SHARED,
-                num_tokens,
-                self.moe_hidden_size + hidden_size,
-                hidden_states.dtype,
-            ).view(-1)
+            # SymmBuffer slice for every rank to resolve the same offset
+            buf = self._ar_latent_shared.rows(num_tokens).view(-1)
         else:
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
@@ -1795,11 +1790,9 @@ class KimiK3MoE(nn.Module):
                 buf = hidden_states.new_empty(latent_numel + num_tokens * hidden_size)
 
         if buf is None:
-            latent = k3_sp_collective.sp_partial_rows(
-                k3_sp_collective.SP_MOE_LATENT, hidden_states, self.moe_hidden_size
-            )
+            latent = k3_sp_collective.sp_partial_rows(self._sp_latent, hidden_states)
             shared_output = k3_sp_collective.sp_partial_rows(
-                k3_sp_collective.SP_MOE_SHARED, hidden_states, hidden_size
+                self._sp_shared, hidden_states
             )
         else:
             latent = buf[:latent_numel].view(num_tokens, self.moe_hidden_size)
@@ -1931,7 +1924,7 @@ class KimiK3MoE(nn.Module):
                     valid_token_count=valid_token_count,
                 )
             full = k3_sp_collective.sp_all_gather(
-                hidden_states, layernorm_sp.sp_num_tokens()
+                hidden_states, layernorm_sp.sp_num_tokens(), buffer=self._sp_gather
             )
             if self.routed_expert_up_proj is None:
                 # Not a latent MoE: the output is a TP-partial sum.
@@ -2316,10 +2309,13 @@ class KimiK3DeltaAttention(nn.Module):
             # buffer, which needs the GEMM to write into caller-owned storage
             self.all_reduce_fusion = False
             self.o_proj.use_dp_attention_reduce = True
-        if self.all_reduce_fusion:
-            k3_ar_fusion.declare_buffer(
+        self._o_proj_out = (
+            k3_ar_fusion.request_buffer(
                 k3_ar_fusion.ATTN_O_PROJ, self.o_proj.output_size
             )
+            if self.all_reduce_fusion
+            else None
+        )
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
 
@@ -2811,8 +2807,8 @@ class KimiK3DeltaAttention(nn.Module):
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
         )
-        if self.all_reduce_fusion:
-            out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
+        if self._o_proj_out is not None:
+            out = self._o_proj_out.rows(core_attn_out.shape[0])
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
         return self.o_proj(core_attn_out)[0]
@@ -2915,22 +2911,21 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # buffer, which needs the GEMM to write into caller-owned storage
             self.all_reduce_fusion = False
         if self.all_reduce_fusion:
-            k3_ar_fusion.declare_buffer(
-                k3_ar_fusion.ATTN_O_PROJ, self.o_proj.output_size
-            )
             # Hand the GEMM a slice of the persistent symmetric buffer
-            # (k3_ar_fusion.symm_buffer); the fused AR reduces it in place.
+            # (a k3_ar_fusion.SymmBuffer); the fused AR reduces it in place.
             # The captured name must differ from the gate block's
             # `_orig_o_proj_forward` — closures capture the __init__ local by
             # reference, and reusing it would rebind to this wrapper (recursion).
             _symm_inner_o_proj_forward = self.o_proj.forward
-            _symm_o_proj = self.o_proj
+            _symm_o_proj_out = k3_ar_fusion.request_buffer(
+                k3_ar_fusion.ATTN_O_PROJ, self.o_proj.output_size
+            )
 
             def _symm_o_proj_forward(x, *args, **kwargs):
                 return _symm_inner_o_proj_forward(
                     x,
                     *args,
-                    output_tensor=_k3_symm_o_proj_out(_symm_o_proj, x),
+                    output_tensor=_symm_o_proj_out.rows(x.shape[0]),
                     **kwargs,
                 )
 
@@ -3264,7 +3259,7 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
-        k3_sp_collective.declare_all_gather(config.hidden_size)
+        self._sp_gather = k3_sp_collective.request_all_gather(config.hidden_size)
         self.layer_idx = layer_idx
         self._is_moe_layer = _is_moe_layer(config, layer_idx)
         self.next_full_attention_layer_id = None
@@ -3420,7 +3415,7 @@ class KimiK3DecoderLayer(nn.Module):
             return self._attend(hidden_states, positions, forward_batch, zero_allocator)
         # Attention takes every row, and its output is a TP-partial sum.
         rows = k3_sp_collective.sp_all_gather(
-            hidden_states, layernorm_sp.sp_num_tokens()
+            hidden_states, layernorm_sp.sp_num_tokens(), buffer=self._sp_gather
         )
         with get_forward().scoped(sp_active=False):
             partial = self._attend(rows, positions, forward_batch, zero_allocator)
@@ -4421,9 +4416,9 @@ class KimiK3LinearForCausalLM(nn.Module):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
 
-        # After the front merges above, which declare the MoE buffers.
+        # After the front merges above, which request the MoE buffers.
         if layernorm_sp.layernorm_sp_enabled():
-            k3_sp_collective.bind_declared()
+            k3_sp_collective.finalize_buffers()
 
 
 class KimiK3ForConditionalGeneration(nn.Module):
