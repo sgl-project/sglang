@@ -2095,7 +2095,8 @@ class Envs:
         SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
     )
     # ROCm: the fused DFLASH grouped-conv kernels also take a group count that is not
-    # a power of two; the normed output is then within one BF16 ulp of aiter's.
+    # a power of two; the normed output can then differ from aiter's in rare elements by a
+    # few BF16 ulps.
     SGLANG_OPT_DFLASH_FUSED_CONV_ANY_GROUPS = EnvBool(
         SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get
     )
