@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Paired closed-loop gate between two eval_robotwin.py runs.
 
-Episodes are matched by (task, scene seed). The gate passes when the lower
+A run directory holds run.json (with the client's noise_seed) and
+results/*.jsonl, one record per episode with task, seed, instruction and
+success; runs of other clients in this layout compare the same way.
+Episodes are matched by (task, seed). The gate passes when the lower
 bound of the confidence interval of the success-rate difference (candidate
 minus baseline) stays above -margin, and exits non-zero otherwise.
 """
@@ -96,7 +99,23 @@ def _task_rows(pairs: list[tuple]) -> list[dict]:
     return rows
 
 
-def _report(pairs: list[tuple], *, args, same_noise: bool) -> dict:
+def _verdict(*, low: float, high: float, margin: float) -> str:
+    if low >= -margin:
+        return "PASS"
+    if high < 0:
+        return "FAIL (regression: the whole interval is below zero)"
+    return "FAIL (inconclusive: the interval reaches below the margin; add episodes)"
+
+
+def _report(
+    pairs: list[tuple],
+    *,
+    same_noise: bool,
+    margin_pp: float,
+    confidence: float,
+    resamples: int,
+    seed: int,
+) -> dict:
     rows = _task_rows(pairs)
     episodes = len(pairs)
     baseline = sum(row["baseline"] for row in rows)
@@ -104,17 +123,9 @@ def _report(pairs: list[tuple], *, args, same_noise: bool) -> dict:
     lost = sum(row["lost"] for row in rows)
     gained = sum(row["gained"] for row in rows)
     low, high = _bootstrap_interval(
-        pairs, confidence=args.confidence, resamples=args.resamples, seed=args.seed
+        pairs, confidence=confidence, resamples=resamples, seed=seed
     )
-    margin = args.margin_pp / 100
-    if low >= -margin:
-        verdict = "PASS"
-    elif high < 0:
-        verdict = "FAIL (regression: the whole interval is below zero)"
-    else:
-        verdict = (
-            "FAIL (inconclusive: the interval reaches below the margin; add episodes)"
-        )
+    margin = margin_pp / 100
     return {
         "episodes": episodes,
         "tasks": len(rows),
@@ -122,13 +133,13 @@ def _report(pairs: list[tuple], *, args, same_noise: bool) -> dict:
         "baseline_success": baseline / episodes,
         "candidate_success": candidate / episodes,
         "difference": (candidate - baseline) / episodes,
-        "confidence": args.confidence,
+        "confidence": confidence,
         "interval": [low, high],
         "lost": lost,
         "gained": gained,
         "mcnemar_p": _mcnemar_exact(lost, gained),
         "margin": margin,
-        "verdict": verdict,
+        "verdict": _verdict(low=low, high=high, margin=margin),
         "per_task": rows,
     }
 
@@ -192,7 +203,14 @@ def main() -> None:
         run_pairs, run_same_noise = _pair_runs(baseline_dir, candidate_dir, run=run)
         pairs += run_pairs
         same_noise = same_noise and run_same_noise
-    report = _report(pairs, args=args, same_noise=same_noise)
+    report = _report(
+        pairs,
+        same_noise=same_noise,
+        margin_pp=args.margin_pp,
+        confidence=args.confidence,
+        resamples=args.resamples,
+        seed=args.seed,
+    )
     _print_report(report)
     if args.json is not None:
         args.json.write_text(json.dumps(report, indent=1) + "\n")
