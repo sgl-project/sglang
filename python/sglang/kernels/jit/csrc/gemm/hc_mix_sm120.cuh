@@ -26,6 +26,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cuda.h>  // CUDA_VERSION
 #include <cuda_bf16.h>
 
 namespace sglang::hc_mix_sm120 {
@@ -67,14 +68,57 @@ struct alignas(32) u32x8 {
   uint32_t v[8];
 };
 
+// One 32-byte access per lane. .v8.b32 needs PTX ISA 8.8 (CUDA 12.9); older
+// toolkits issue the same bytes as two 16-byte accesses with the same qualifiers.
+#if CUDA_VERSION >= 12090
+#define HC_MIX_SM120_LOAD(QUAL, r, ptr)                                                                                \
+  asm volatile(                                                                                                        \
+      "ld.global" QUAL ".v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"                                               \
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7]) \
+      : "l"(ptr)                                                                                                       \
+      : "memory")
+#define HC_MIX_SM120_STORE(r, ptr)                                        \
+  asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" \
+               :                                                          \
+               : "l"(ptr),                                                \
+                 "r"(r.v[0]),                                             \
+                 "r"(r.v[1]),                                             \
+                 "r"(r.v[2]),                                             \
+                 "r"(r.v[3]),                                             \
+                 "r"(r.v[4]),                                             \
+                 "r"(r.v[5]),                                             \
+                 "r"(r.v[6]),                                             \
+                 "r"(r.v[7])                                              \
+               : "memory")
+#else
+#define HC_MIX_SM120_LOAD(QUAL, r, ptr)                                                                                \
+  asm volatile(                                                                                                        \
+      "ld.global" QUAL                                                                                                 \
+      ".v4.b32 {%0, %1, %2, %3}, [%8];\n\t"                                                                            \
+      "ld.global" QUAL ".v4.b32 {%4, %5, %6, %7}, [%8+16];"                                                            \
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7]) \
+      : "l"(ptr)                                                                                                       \
+      : "memory")
+#define HC_MIX_SM120_STORE(r, ptr)                   \
+  asm volatile(                                      \
+      "st.global.v4.b32 [%0], {%1, %2, %3, %4};\n\t" \
+      "st.global.v4.b32 [%0+16], {%5, %6, %7, %8};"  \
+      :                                              \
+      : "l"(ptr),                                    \
+        "r"(r.v[0]),                                 \
+        "r"(r.v[1]),                                 \
+        "r"(r.v[2]),                                 \
+        "r"(r.v[3]),                                 \
+        "r"(r.v[4]),                                 \
+        "r"(r.v[5]),                                 \
+        "r"(r.v[6]),                                 \
+        "r"(r.v[7])                                  \
+      : "memory")
+#endif
+
 __device__ __forceinline__ u32x8 load_weight(void const* ptr) {
   u32x8 r;
-  asm volatile(
-      "ld.global.nc.L1::no_allocate.L2::256B.v8.b32 "
-      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
-      : "l"(ptr)
-      : "memory");
+  HC_MIX_SM120_LOAD(".nc.L1::no_allocate.L2::256B", r, ptr);
   return r;
 }
 
@@ -82,22 +126,13 @@ __device__ __forceinline__ u32x8 load_weight(void const* ptr) {
 // across the wait.
 __device__ __forceinline__ u32x8 load_weight_now(void const* ptr) {
   u32x8 r;
-  asm volatile(
-      "ld.global.L1::no_allocate.L2::256B.v8.b32 "
-      "{%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
-      : "l"(ptr)
-      : "memory");
+  HC_MIX_SM120_LOAD(".L1::no_allocate.L2::256B", r, ptr);
   return r;
 }
 
 __device__ __forceinline__ u32x8 load_value(void const* ptr) {
   u32x8 r;
-  asm volatile(
-      "ld.global.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
-      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
-      : "l"(ptr)
-      : "memory");
+  HC_MIX_SM120_LOAD("", r, ptr);
   return r;
 }
 
@@ -106,11 +141,7 @@ __device__ __forceinline__ void prefetch_l2(void const* ptr) {
 }
 
 __device__ __forceinline__ void store_value(void* ptr, u32x8 const& r) {
-  asm volatile(
-      "st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};"
-      :
-      : "l"(ptr), "r"(r.v[0]), "r"(r.v[1]), "r"(r.v[2]), "r"(r.v[3]), "r"(r.v[4]), "r"(r.v[5]), "r"(r.v[6]), "r"(r.v[7])
-      : "memory");
+  HC_MIX_SM120_STORE(r, ptr);
 }
 
 __device__ __forceinline__ float low_value(uint32_t pair) {
