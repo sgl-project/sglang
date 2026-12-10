@@ -119,11 +119,26 @@ def _gamma(hidden):
     return (1 + 0.1 * torch.randn(hidden, device="cuda", generator=g)).bfloat16()
 
 
-def _check(outs, refs):
-    """Equal to the reference up to accumulation order (2 ulp, rarely); identical on every rank."""
+def _check(outs, refs, row_atol=None):
+    """Equal to the reference up to accumulation order (2 ulp, rarely); identical on every rank.
+
+    ``row_atol`` scales the absolute tolerance to that fraction of each reference row's RMS. Use it for
+    outputs whose upstream rounding differences pass through a norm, where a fixed ``atol`` is too tight
+    for elements near zero.
+    """
     assert len(outs) == len(refs), (len(outs), len(refs))
     for out, ref in zip(outs, refs):
-        torch.testing.assert_close(out.float(), ref.float(), rtol=1.6e-2, atol=1e-5)
+        if row_atol is None:
+            torch.testing.assert_close(out.float(), ref.float(), rtol=1.6e-2, atol=1e-5)
+        else:
+            o, r = out.float(), ref.float()
+            atol = (row_atol * r.square().mean(-1, keepdim=True).sqrt()).clamp_min(1e-5)
+            diff = (o - r).abs()
+            bad = (diff > atol + 1.6e-2 * r.abs()) | (o.isnan() != r.isnan())
+            assert not bad.any(), (
+                f"{int(bad.sum())} of {bad.numel()} elements beyond tolerance; "
+                f"worst |diff| {diff.nan_to_num(0).max().item():.3e}"
+            )
         mismatch = (out.float() != ref.float()).float().mean().item()
         assert mismatch < 1e-3, (
             f"{mismatch:.2e} of the elements differ from the unfused reference"
@@ -340,7 +355,10 @@ def test_mhc(rows, kind):
         )
         assert len(outs) == 5 and outs[4] is scales
         refs = _mhc_ref(_all_reduce(partial), residual, post, comb, pre, gamma)
-        _check(outs[:3], refs)
+        _check(outs[:2], refs[:2])
+        # finalize, the post mix and the collapse all round before the norm, so a 1-ulp difference upstream
+        # can grow to a few ulp in a normalized element; bound it at one bf16 ulp of the row's RMS
+        _check(outs[2:3], refs[2:3], row_atol=2**-7)
         _check_quant(outs[2], outs[3], outs[4], refs[2])
         # a freshly allocated tile gives the same bytes
         fresh = (
