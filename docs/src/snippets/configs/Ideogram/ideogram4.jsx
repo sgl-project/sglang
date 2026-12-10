@@ -4,6 +4,9 @@ export const config = (() => {
       nf4: "ideogram-ai/ideogram-4-nf4",
       fp8: "ideogram-ai/ideogram-4-fp8",
       nvfp4: "Comfy-Org/Ideogram-4",
+      dev46: "ideogram-ai/Ideogram-4.6-dev",
+      dev46fp8: "ideogram-ai/Ideogram-4.6-dev-fp8",
+      dev46nf4: "ideogram-ai/Ideogram-4.6-dev-nf4",
       fast: "fal/ideogram-v4-fast",
       instant: "fal/ideogram-v4-instant",
     })[s.checkpoint || "nf4"];
@@ -12,6 +15,9 @@ export const config = (() => {
       "--model-path " + modelOf(s),
       ...(s.hw === "xeon" ? ["--port {{PORT}}"] : ["--num-gpus 1", "--performance-mode auto", "--port {{PORT}}"]),
     ];
+    if (s.hw === "arc_b" && ["fast", "instant"].includes(s.checkpoint)) {
+      flags.splice(flags.length - 1, 0, "--dit-layerwise-offload");
+    }
     let gpus = 1;
     let t = { tp_size: 1, ulysses_degree: 1, ring_degree: 1 };
     const env = [];
@@ -19,8 +25,31 @@ export const config = (() => {
     const errors = [];
     if (s.hw === "xeon") env.push("SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu");
     env.push("HF_TOKEN=$HF_TOKEN");
+    if (s.hw === "rtx5090" && ["nf4", "fp8"].includes(s.checkpoint)) {
+      flags.push("--attention-backend torch_sdpa");
+      if (s.checkpoint === "fp8") {
+        env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
+        flags.push("--component-residency dit=resident text_encoder=component-offload vae=component-offload");
+      } else {
+        flags.push("--component-residency all=resident");
+      }
+    }
+    if (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)) {
+      if (s.checkpoint === "dev46") {
+        flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+      } else if (s.checkpoint === "dev46fp8") {
+        env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
+        flags.push("--component-residency all=resident");
+      } else {
+        flags.push("--component-residency all=resident");
+      }
+    }
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
+    if (s.checkpoint?.startsWith("dev46") && ["xeon", "arc_b"].includes(s.hw))
+      errors.push("Choose an NVIDIA GPU for the Ideogram 4.6 dev recipes.");
+    if (s.mode === "edit" && !s.checkpoint?.startsWith("dev46"))
+      errors.push("Ordered multi-image editing requires an Ideogram 4.6 dev checkpoint.");
     if (s.checkpoint === "fast")
       warnings.push(
         "Floating-point Fast inference bypasses its intended NVFP4 path and may degrade quality; use Instant for local inference.",
@@ -36,13 +65,17 @@ export const config = (() => {
     ulysses_degree: 1,
     ring_degree: 1,
     checkpoint: "nf4",
+    mode: "t2i",
   };
   const config = {
     modelName: "Ideogram 4",
-    supportedHardware: ["cuda", "b200", "xeon"],
+    supportedHardware: ["cuda", "h200", "b200", "rtx5090", "xeon", "arc_b"],
     hardware: [
       { id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" },
-      { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+      { id: "h200", label: "H200", vram: "141 GB", vendor: "hopper" },
+      { id: "rtx5090", label: "RTX 5090", vram: "32 GB", vendor: "nvidia" },
+      { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+      { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
     ],
     groupHardware: false,
     matchDims: [],
@@ -54,10 +87,27 @@ export const config = (() => {
         default: "nf4",
         options: [
           { id: "nf4", label: "ideogram-4-nf4" },
-          { id: "fp8", label: "ideogram-4-fp8" },
-          { id: "nvfp4", label: "Ideogram-4", disabled: (s) => s.hw === "xeon", disableReason: "NVFP4 requires a Blackwell GPU." },
+          { id: "fp8", label: "ideogram-4-fp8", showWhen: (s) => s.hw !== "arc_b" },
+          { id: "nvfp4", label: "Ideogram-4", showWhen: (s) => s.hw !== "arc_b", disabled: (s) => s.hw === "xeon", disableReason: "NVFP4 requires a Blackwell GPU." },
+          { id: "dev46", label: "4.6 dev BF16", showWhen: (s) => !["arc_b", "xeon"].includes(s.hw) },
+          { id: "dev46fp8", label: "4.6 dev FP8", showWhen: (s) => !["arc_b", "xeon"].includes(s.hw) },
+          { id: "dev46nf4", label: "4.6 dev NF4", showWhen: (s) => !["arc_b", "xeon"].includes(s.hw) },
           { id: "fast", label: "ideogram-v4-fast" },
           { id: "instant", label: "ideogram-v4-instant" },
+        ],
+      },
+      {
+        id: "mode",
+        title: "Task",
+        scope: "base",
+        default: "t2i",
+        options: [
+          { id: "t2i", label: "Text to image" },
+          {
+            id: "edit",
+            label: "Multi-image editing",
+            showWhen: (s) => Boolean(s.checkpoint?.startsWith("dev46")),
+          },
         ],
       },
     ],
@@ -65,18 +115,21 @@ export const config = (() => {
       defaultSelection: defaults,
       resource: {
         limits: { nodes: { min: 1, max: 1 }, gpus_per_node: { min: 1, max: 1 } },
-        verifiedRecipes: ["cuda", "b200", "xeon"].map((hw) => {
-          const s = { ...defaults, hw };
-          const p = plan(s);
-          return {
-            ...s,
-            id: hw + "-documented",
-            gpus_per_node: p.gpus,
-            ...p.topology,
-            default: true,
-            unverified: true,
-          };
-        }),
+        verifiedRecipes: [
+          ...["cuda", "b200", "xeon", "arc_b"].map((hw) => ({
+            ...defaults, hw, id: hw + "-documented", default: true, unverified: true,
+          })),
+          ...["h200", "rtx5090"].flatMap((hw) => ["nf4", "fp8"].map((checkpoint) => ({
+            ...defaults, hw, checkpoint, id: hw + "-" + checkpoint,
+            default: checkpoint === "nf4",
+          }))),
+          ...["dev46", "dev46fp8", "dev46nf4"].flatMap((checkpoint) =>
+            ["t2i", "edit"].map((mode) => ({
+              ...defaults, hw: "rtx5090", checkpoint, mode, id: "rtx5090-" + checkpoint + "-" + mode,
+              default: false,
+            })),
+          ),
+        ],
         autoTopology: (s) => plan(s).topology,
         validateTopology: (s, t) => {
           const p = plan(s);
@@ -103,7 +156,11 @@ export const config = (() => {
               }
             : p.topology;
         const errors = config.commandBuilder.resource.validateTopology(s, topology);
-        const status = errors.length ? "error" : "unverified";
+        const verified =
+          errors.length === 0 &&
+          ((["h200", "rtx5090"].includes(s.hw) && ["fp8", "nf4"].includes(s.checkpoint)) ||
+            (s.hw === "rtx5090" && ["dev46", "dev46fp8", "dev46nf4"].includes(s.checkpoint)));
+        const status = errors.length ? "error" : verified ? "verified" : "unverified";
         const flags = [...p.flags];
         if (!flags.some((flag) => flag.startsWith("--port "))) flags.push("--port {{PORT}}");
         const automaticSP =
@@ -116,7 +173,7 @@ export const config = (() => {
         return {
           match: { hw: s.hw },
           nnodes: 1,
-          verified: false,
+          verified,
           flags,
           env: p.env || [],
           builder: {
@@ -125,7 +182,7 @@ export const config = (() => {
             errors,
             warnings: [
               ...(p.warnings || []),
-              "Documented recipe; this exact server and request combination has not been HTTP-verified.",
+              ...(verified ? [] : ["This exact server and request combination has not been HTTP-verified."]),
             ],
             verification: { serve: status, request: status },
           },
@@ -137,45 +194,84 @@ export const config = (() => {
       PORT: { target: "command", label: "Server port", default: "30010" },
       CURL_HOST: { target: "curl", label: "Server host", default: "127.0.0.1" },
       CURL_PORT: { target: "curl", label: "Request port", default: "30010" },
+      IMAGE_PATH: {
+        target: "curl",
+        label: "Primary reference image",
+        default: "cup.png",
+        showWhen: (s) => s.mode === "edit" && Boolean(s.checkpoint?.startsWith("dev46")),
+      },
+      IMAGE_PATH_2: {
+        target: "curl",
+        label: "Second reference image",
+        default: "palette.png",
+        showWhen: (s) => s.mode === "edit" && Boolean(s.checkpoint?.startsWith("dev46")),
+      },
     },
-    curl: (s) =>
-      [
+    curl: (s) => {
+      if (s.mode === "edit" && s.checkpoint?.startsWith("dev46")) {
+        return [
+          "curl --fail-with-body -sS http://{{CURL_HOST}}:{{CURL_PORT}}/v1/images/edits",
+          `-F 'model=${modelOf(s)}'`,
+          "-F 'prompt=Use the colors in the second image to repaint the cup in the first.'",
+          "-F 'image=@{{IMAGE_PATH}}'",
+          "-F 'image=@{{IMAGE_PATH_2}}'",
+          "-F 'size=1024x1024'",
+          "-F 'seed=0'",
+          "-F 'output_format=png'",
+          "-F 'response_format=b64_json'",
+        ].join(" \\\n  ");
+      }
+      return [
         "curl -sS http://{{CURL_HOST}}:{{CURL_PORT}}/v1/images/generations",
         "-H 'Content-Type: application/json'",
         "-d '" +
           JSON.stringify(
             {
               model: modelOf(s),
-              prompt: "A quiet lakeside cabin at sunrise",
-              n: 1,
-              response_format: "b64_json",
-              ...{
-                prompt: ["fast", "instant"].includes(s.checkpoint)
-                  ? JSON.stringify({
-                      high_level_description:
-                        "A bold typographic poster centered on the exact words INSTANT BY FAL, printed in black and electric orange on warm white paper.",
+              prompt: s.checkpoint?.startsWith("dev46")
+                ? "A quiet bookstore at dusk with a hand-lettered OPEN sign."
+                : JSON.stringify(
+                ["fast", "instant"].includes(s.checkpoint)
+                  ? {
+                      high_level_description: "A bold typographic poster centered on the exact words INSTANT BY FAL, printed in black and electric orange on warm white paper.",
                       compositional_deconstruction: {
                         background: "Warm white textured paper with generous negative space.",
-                        elements: [
-                          {
-                            type: "text",
-                            text: "INSTANT BY FAL",
-                            desc: "Large uppercase geometric sans-serif lettering, precisely centered.",
-                          },
-                        ],
+                        elements: [{
+                          type: "text",
+                          bbox: [100, 350, 900, 650],
+                          text: "INSTANT BY FAL",
+                          desc: "Large uppercase geometric sans-serif lettering, precisely centered.",
+                          color_palette: ["#161616", "#F46821"],
+                        }],
                       },
-                    })
-                  : "A cinematic poster of a quiet bookstore at dusk with elegant hand-lettered signage",
-                size: "1024x1024",
-                seed: 0,
-                ...(!["fast", "instant"].includes(s.checkpoint) ? { preset: "V4_QUALITY_48" } : {}),
-              },
+                    }
+                  : {
+                      high_level_description: "A quiet bookstore at dusk with a hand-lettered OPEN sign.",
+                      compositional_deconstruction: {
+                        background: "A blue storefront lit by warm light from the window.",
+                        elements: [{
+                          type: "text",
+                          bbox: [350, 400, 650, 600],
+                          text: "OPEN",
+                          desc: "Cream lettering centered on the glass door.",
+                          color_palette: ["#FFF0CB"],
+                        }],
+                      },
+                    },
+              ),
+              n: 1,
+              response_format: "b64_json",
+              output_format: "png",
+              size: "1024x1024",
+              seed: 0,
+              ...(["nf4", "fp8", "nvfp4"].includes(s.checkpoint || "nf4") ? { preset: s.hw === "rtx5090" ? "V4_DEFAULT_20" : "V4_QUALITY_48" } : {}),
             },
             null,
             2,
           ) +
           "'",
-      ].join(" \\\n  "),
+      ].join(" \\\n  ");
+    },
     runModes: ["python"],
     showPlaygroundLink: false,
     github: { cookbookModel: modelOf(defaults) },
