@@ -21,7 +21,20 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_grouped_gemm_metadata,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
+
+
+@triton.jit
+def _e4m3_bits_to_f16(b):
+    """OCP e4m3fn bytes (as int32) -> FP16 with integer ops, bitwise torch's
+    float8_e4m3fn -> float16 for all 256 codes. e4m3's exponent and mantissa land in
+    FP16's low exponent and top mantissa bits; * 2^8 is the bias difference (15 - 7),
+    exact for subnormals too. The NaN codes keep their mantissa as torch does."""
+    bits = (((b & 0x80) << 8) | ((b & 0x7F) << 7)).to(tl.int16)
+    value = bits.to(tl.float16, bitcast=True) * 256.0
+    nan = (bits | 0x7C00).to(tl.float16, bitcast=True)
+    return tl.where((b & 0x7F) == 0x7F, nan, value)
 
 
 @triton.jit
@@ -36,6 +49,7 @@ def _nvfp4_weight_tile(
     K: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    INT_SCALE_DECODE: tl.constexpr,
 ):
     """(BN, BK) BF16 tile of e2m1 values times their e4m3 block-16 scales."""
     rows = expert * N + cols
@@ -50,9 +64,18 @@ def _nvfp4_weight_tile(
     bits = ((nibbles & 8) << 12) | ((nibbles & 7) << 9)
     values = bits.to(tl.float16, bitcast=True) * 16384.0
     scale_cols = k0 // 16 + tl.arange(0, BK // 16)
-    scales = tl.load(
-        WS + rows[:, None] * (K // 16) + scale_cols[None, :], col_mask[:, None]
-    ).to(tl.float16)
+    if INT_SCALE_DECODE:
+        # Off gfx950 Triton emulates the fp8 -> fp16 convert in software.
+        scale_offsets = rows[:, None] * (K // 16) + scale_cols[None, :]
+        scales = _e4m3_bits_to_f16(
+            tl.load(
+                WS.to(tl.pointer_type(tl.uint8)) + scale_offsets, col_mask[:, None]
+            ).to(tl.int32)
+        )
+    else:
+        scales = tl.load(
+            WS + rows[:, None] * (K // 16) + scale_cols[None, :], col_mask[:, None]
+        ).to(tl.float16)
     # Exact in FP16 like _nvfp4_native_tile. In FP32 the scale broadcast became
     # v_pk_mul_f32 reading the scale pair through op_sel, which on gfx950 sometimes
     # zeroes the low result in lanes 48-63 (seen at BN = BK = 128).
@@ -102,6 +125,10 @@ else:
     experts_gluon = None
 # Whether experts can take the MFMA order of experts_gluon (mfma_order_*).
 MFMA_ORDER = experts_gluon is not None
+# Read once: the software NVFP4 tile decodes its e4m3 scales with integer ops.
+INT_SCALE_DECODE = (
+    not NATIVE_CVT and envs.SGLANG_OPT_INKLING2_ROCM_INT_SCALE_DECODE.get()
+)
 
 
 @triton.jit
@@ -296,6 +323,7 @@ def _grouped_dequant_gemm(
     BN: tl.constexpr,
     BK: tl.constexpr,
     K_SPLIT: tl.constexpr,
+    INT_SCALE_DECODE: tl.constexpr,
 ):
     entry = tl.load(Schedule + tl.program_id(0))
     if entry == -1:
@@ -322,7 +350,9 @@ def _grouped_dequant_gemm(
         elif NVFP4 and NATIVE_CVT:
             w = _nvfp4_native_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         elif NVFP4:
-            w = _nvfp4_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+            w = _nvfp4_weight_tile(
+                W, WS, expert, cols, col_mask, k0, N, K, BN, BK, INT_SCALE_DECODE
+            )
         elif NATIVE_CVT:
             w = _mxfp8_native_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         else:
@@ -441,6 +471,16 @@ def expert_gemm(
     run the Gluon kernel, which is bitwise the Triton one."""
     dst2src, counts, offsets = route_info.dst2src, route_info.counts, route_info.offsets
     nvfp4 = weight.dtype == torch.uint8
+    if (
+        nvfp4
+        and INT_SCALE_DECODE
+        and not NATIVE_CVT
+        and scales.dtype != torch.float8_e4m3fn
+    ):
+        raise TypeError(
+            f"SGLANG_OPT_INKLING2_ROCM_INT_SCALE_DECODE decodes the NVFP4 block scales "
+            f"as OCP float8_e4m3fn bytes; got {scales.dtype}"
+        )
     assert x.dtype == activation_dtype(weight.dtype), x.dtype
     assert not mfma_order or MFMA_ORDER
     num_local = weight.shape[0]
@@ -504,6 +544,7 @@ def expert_gemm(
             cfg.bn,
             cfg.bk,
             k_split,
+            INT_SCALE_DECODE,
             num_warps=cfg.warps,
             num_stages=cfg.stages,
         )

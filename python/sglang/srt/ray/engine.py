@@ -233,8 +233,9 @@ class RayEngine(Engine):
         # Set before super().__init__(): it launches the subprocesses, which need
         # the group to schedule the scheduler actors onto.
         self._placement_group = kwargs.pop("placement_group", None)
-        if kwargs.get("dllm_algorithm") == "NemotronFastDiffuser":
-            kwargs.setdefault("use_ray", True)
+        # This class always launches scheduler actors. Model/serving validation
+        # must see that mode before ServerArgs resolves driver-side checks.
+        kwargs["use_ray"] = True
         if "log_level" not in kwargs:
             kwargs["log_level"] = "error"
         # Schedulers are separate Ray actors; default to the Ray-backed
