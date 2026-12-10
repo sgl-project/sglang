@@ -19,6 +19,10 @@ from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
     get_allocator_from_storage,
 )
+from sglang.srt.mem_cache.pool_host.npu_host_memory import (
+    create_memfabric_host_backend,
+    memfabric_host_memory_enabled,
+)
 from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
@@ -223,6 +227,14 @@ class MambaPoolHost(HostKVCache):
 
     def init_kv_buffer(self):
         _host_alloc = ALLOC_MEMORY_FUNCS[self._buffer_device.type]
+        if self._buffer_device.type == "npu" and memfabric_host_memory_enabled():
+            backend = create_memfabric_host_backend(
+                self.get_mapping_lengths(),
+                allocator=self.allocator,
+                device=self._buffer_device,
+            )
+            if backend is not None:
+                _host_alloc = backend.alloc
 
         def alloc_func(dims, *, dtype, device, pin_memory, allocator):
             # conv-only linear attention has no ssm state: mmap can't map the
