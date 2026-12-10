@@ -3618,10 +3618,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",
@@ -3668,9 +3669,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6edef65bd27791a43ef77d3a31b61469e3b98022e06cf1e120c96fd8f3fb30de"
+checksum = "90942a87f3c3058330b0f0e8237a48a3832396c3ea72947440f25656c16f1581"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -3691,9 +3692,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-core"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4674d7f5d87878e3525adfe24e0861f5207455b077be255a817193f730a9cb16"
+checksum = "0d751ef6ab10364de9f59178871257c5a20648fc26081f864fb84009c55d281f"
 dependencies = [
  "serde",
  "serde_json",
@@ -3702,9 +3703,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-encoding"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1eeb2a844faa20387d13295d1249ecba15dbb4ebfc9009c08e9d38ac992e400"
+checksum = "6b6f405b69a7c9c78e6486634f2428fd3b24f4893e2f10ac8108db2dc80b6f1d"
 dependencies = [
  "aho-corasick",
  "serde",
@@ -3717,9 +3718,9 @@ dependencies = [
 
 [[package]]
 name = "sgl-deepseek-recipe-macros"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9beed3a02499be64426c4a938606bf7d9e292f79cd62781531065f4d6df00770"
+checksum = "3a6b6a56493c41b4250a5150af1a3f2a751661400abf090948c292211672aa8c"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3791,6 +3792,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tonic-prost",
+ "tonic-types",
  "tower",
  "tower-http",
  "tracing",
@@ -4332,6 +4334,17 @@ dependencies = [
  "syn 2.0.119",
  "tempfile",
  "tonic-build",
+]
+
+[[package]]
+name = "tonic-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ab1b02061f83d519bba3caa167f88f261ef05720ab8ebc954ade70de3348e8"
+dependencies = [
+ "prost",
+ "prost-types",
+ "tonic",
 ]
 
 [[package]]

@@ -24,7 +24,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.scheduler import Scheduler
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def setUpModule():
@@ -96,6 +96,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler.tree_cache = SimpleNamespace(
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
         scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
@@ -119,6 +120,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             rid="test-req",
             bootstrap_host=bootstrap_host,
             origin_input_ids=[0] * input_len,
+            bidir_prefix_len=-1,
             sampling_params=SimpleNamespace(
                 max_new_tokens=max_new_tokens, min_new_tokens=min_new_tokens
             ),

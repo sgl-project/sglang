@@ -45,7 +45,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=39, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 def _pages(allocator, full_tokens, swa_tokens):
@@ -1144,7 +1144,9 @@ class TestTriGeometry(CustomTestCase):
                 if not urgent:
                     event.fired = True
                     fa.set_latest_forward_done_event(None)
-                with patch("torch.cuda.current_stream", return_value=stream):
+                with patch.object(
+                    fa.device_module, "current_stream", return_value=stream
+                ):
                     fa.flush_for_allocation()
                     self.assertFalse(fa.usage.pending_by_key())
                     n = max(
