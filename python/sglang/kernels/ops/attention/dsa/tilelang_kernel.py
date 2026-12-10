@@ -8,7 +8,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
-from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype_for_device, is_fp8_fnuz
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_sm90_supported
 from sglang.srt.utils.device import is_sail
 
@@ -938,6 +938,7 @@ def sparse_mla_fwd_decode_partial_fp8(
     block_I=64,
     inner_iter=1,
     threads=256,
+    fp8_dtype: Optional[str] = None,
 ):
     assert d_v in (256, 512), f"only support d_v=256 or d_v=512, got {d_v}"
     assert topk % block_I == 0, (
@@ -947,8 +948,9 @@ def sparse_mla_fwd_decode_partial_fp8(
     # Softmax scores are in [0, 1]. We scale by fp8_max_val before FP8 cast
     # to better utilize FP8 dynamic range, then apply the inverse scale after GEMM.
     # This is numerically safe because softmax output is bounded by 1.
-    fp8_dtype = "float8_e4m3fnuz" if _is_fp8_fnuz else "float8_e4m3fn"
-    fp8_max_val = 240.0 if _is_fp8_fnuz else 448.0
+    fp8_dtype = FP8 if fp8_dtype is None else fp8_dtype
+    assert fp8_dtype in ("float8_e4m3fn", "float8_e4m3fnuz")
+    fp8_max_val = 240.0 if fp8_dtype == "float8_e4m3fnuz" else 448.0
     s_inv_scale_const = fp8_max_val
     s_scale_const = 1.0 / fp8_max_val
 
@@ -1266,6 +1268,7 @@ def tilelang_sparse_fwd(
                 block_I=block_I,
                 inner_iter=inner_iter,
                 threads=threads,
+                fp8_dtype=str(kv.dtype).removeprefix("torch."),
             )
         else:
             if use_cuda_bf16_split:
@@ -1335,7 +1338,10 @@ def fp8_paged_mqa_logits_kernel(
     block_size: int = 64,
     clear_accum: bool = True,
     split_kv: int = 1,
+    fp8_dtype: Optional[str] = None,
 ) -> Any:
+    fp8_dtype = FP8 if fp8_dtype is None else fp8_dtype
+    assert fp8_dtype in ("float8_e4m3fn", "float8_e4m3fnuz")
     N = T.symbolic("batch_size")
     L = T.symbolic("max_table_length")
     S = T.symbolic("max_seq_len")
@@ -1359,7 +1365,7 @@ def fp8_paged_mqa_logits_kernel(
         }
     )
     def fp8_paged_mqa_logits(
-        q: T.Tensor[(N, H, D), FP8],
+        q: T.Tensor[(N, H, D), fp8_dtype],
         kvcache_u8: T.Tensor[(C, BLOCK_BYTES), UINT8],
         weight: T.Tensor[(N, H), FP32],
         seq_lens: T.Tensor[(N,), INT32],
@@ -1376,7 +1382,7 @@ def fp8_paged_mqa_logits_kernel(
             i_start = pid_split * stride
             n_iters = T.max(0, T.min(stride, np_total - i_start))
 
-            q_smem = T.alloc_shared((H, D), FP8)
+            q_smem = T.alloc_shared((H, D), fp8_dtype)
             q_s_frag = T.alloc_fragment((H,), FP32)
             T.copy(q[bx, 0, 0], q_smem)
             T.copy(weight[bx, 0], q_s_frag)
@@ -1386,7 +1392,7 @@ def fp8_paged_mqa_logits_kernel(
                 page = page_table[bx, i]
                 k_smem_u8 = T.alloc_shared((1, B * D), UINT8)
                 T.copy(kvcache_u8[page : page + 1, 0:SCALE_OFFSET], k_smem_u8)
-                k_smem = T.view(k_smem_u8, (B, D), FP8)
+                k_smem = T.view(k_smem_u8, (B, D), fp8_dtype)
                 k_s_smem_u8 = T.alloc_shared((1, B * 4), UINT8)
                 T.copy(
                     kvcache_u8[page : page + 1, SCALE_OFFSET:BLOCK_BYTES],
@@ -1446,12 +1452,16 @@ def tilelang_fp8_paged_mqa_logits(
 
     NUM_CU = 256
     split_kv = split_kv = max(1, min(max_seq_len // block_size, NUM_CU // batch_size))
+    cache_dtype = fp8_dtype_for_device(kvcache_fp8.device.index)
+    if q_fp8.dtype != cache_dtype:
+        q_fp8 = q_fp8.to(cache_dtype)
     kernel = fp8_paged_mqa_logits_kernel(
         head_dim=head_dim,
         num_heads=num_heads,
         block_size=block_size,
         clear_accum=clean_logits,
         split_kv=split_kv,
+        fp8_dtype=str(cache_dtype).removeprefix("torch."),
     )
     q_fp8 = q_fp8.view(batch_size, num_heads, head_dim)
     kvcache_u8 = kvcache_fp8.view(-1, block_size * (head_dim + 4))

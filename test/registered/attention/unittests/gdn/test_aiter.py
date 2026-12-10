@@ -1,7 +1,10 @@
 import importlib.util
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
 from sglang.srt.environ import envs
@@ -126,7 +129,18 @@ class TestAiterGDNVerifyBackendPolicy(CustomTestCase):
             linear_attn_verify_backend="aiter",
             enable_linear_replayssm_spec=True,
         )
-        with override_platform(is_sm100=False), override_platform(is_cuda=False):
+        # This is a backend-policy unit test, not a checkpoint-loading test.
+        # The ReplaySSM policy also inspects the model family before rejecting
+        # AITER verify; provide a local non-Mamba2 config instead of resolving
+        # the deliberately fake model_path through HuggingFace.
+        with (
+            patch(
+                "sglang.srt.arg_groups.attention_hook.model_config_of",
+                return_value=SimpleNamespace(hf_config=PretrainedConfig()),
+            ),
+            override_platform(is_sm100=False),
+            override_platform(is_cuda=False),
+        ):
             with self.assertRaisesRegex(ValueError, "verify-backend aiter"):
                 handle_linear_attn_backend(args)
 

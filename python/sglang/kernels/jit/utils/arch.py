@@ -21,7 +21,7 @@ from sglang.kernels.jit.utils.common import (
     is_hip_runtime,
     is_musa_runtime,
     is_sail_runtime,
-    rocm_gcn_arch_name,
+    rocm_uses_fp8_fnuz,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils.device import is_cuda
@@ -187,7 +187,7 @@ def get_default_target_flags(
         flags = ["-DUSE_ROCM", "-std=c++20", "-O3"]
         if with_device:
             # Must match the --offload-arch that toolchain.target_flags emits.
-            if "gfx942" in rocm_gcn_arch_name():
+            if rocm_uses_fp8_fnuz():
                 flags.append("-DHIP_FP8_TYPE_FNUZ=1")
             else:
                 flags.append("-DHIP_FP8_TYPE_E4M3=1")
