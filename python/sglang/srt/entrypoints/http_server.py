@@ -2357,6 +2357,46 @@ async def _send_disaggregation_warmup_requests(
         )
 
 
+def _run_sampled_decode_warmup(url, headers, ssl_verify, warmup_timeout):
+    """GB300 TEP: before ready, run the paths that otherwise JIT-compile or capture on the first
+    served requests: a long chunked prefill (QSA union prefill) and top_k-20 sampled decode at
+    every batch size up to max_running_requests (at most 16): the sharded top-k race and the lazily
+    captured post-verify graphs."""
+    from sglang.srt.runtime_context import get_schedule
+
+    timeout = warmup_timeout if warmup_timeout > 0 else 600
+    sampling = {"temperature": 1.0, "top_k": 20, "top_p": 0.95, "max_new_tokens": 16, "ignore_eos": True}
+    ctx = _global_state.tokenizer_manager.model_config.context_len
+    t0 = time.perf_counter()
+    # A ~180k-token prompt from scratch reaches the union prefill's CP kernel; 40k does not.
+    long_len = min(180001, ctx - 64)
+    batches = [[[1000 + (i * 7919) % 30000 for i in range(long_len)]]]
+    max_bs = min(get_schedule().max_running_requests or 4, 16)
+    for bs in range(1, max_bs + 1):
+        batches.append([[2000 + 131 * b + i for i in range(64)] for b in range(bs)])
+    for ids in batches:
+        res = requests.post(
+            url + "/generate",
+            json={"input_ids": ids, "sampling_params": [dict(sampling) for _ in ids]},
+            headers=headers,
+            timeout=timeout,
+            verify=ssl_verify,
+        )
+        assert res.status_code == 200, f"{res.text}"
+    logger.info(
+        f"Sampled decode warmup done (prefill {long_len} tokens, sampled decode bs 1-{max_bs}) "
+        f"in {time.perf_counter() - t0:.1f} s"
+    )
+
+
+def _sampled_decode_warmup_applies() -> bool:
+    from sglang.srt.layers.dp_attention import is_tep_layout
+    from sglang.srt.utils import get_device_sm
+
+    # Read through NVML: this process keeps torch.cuda uninitialized.
+    return get_device_sm() == 103 and is_tep_layout()
+
+
 def _execute_server_warmup(server_args: ServerArgs):
     headers = {}
     url = server_args.url()
@@ -2499,6 +2539,8 @@ def _execute_server_warmup(server_args: ServerArgs):
                 verify=ssl_verify,
             )
             assert res.status_code == 200, f"{res.text}"
+            if model_info["is_generation"] and _sampled_decode_warmup_applies():
+                _run_sampled_decode_warmup(url, headers, ssl_verify, warmup_timeout)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
 
         else:
