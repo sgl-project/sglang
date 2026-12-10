@@ -205,14 +205,19 @@ class SchedulerWeightUpdaterManager:
         return None
 
     def _check_disk_only_admission(
-        self, runners: List[Tuple[str, Any]]
+        self, runners: List[Tuple[str, Any]], recv_req: UpdateWeightFromDiskReqInput
     ) -> Optional[str]:
-        """Enforce single-runner and idle/overlap-drained admission before disk mutation."""
+        """Enforce single-runner, cache-flush, and idle/overlap admission before disk mutation."""
         if not any(
             self._supported_transports(runner) == frozenset({"disk"})
             for _, runner in runners
         ):
             return None
+        if not recv_req.flush_cache:
+            return (
+                "Native MLX update_weights_from_disk requires flush_cache=True "
+                "so stale KV and radix caches from prior weights are cleared."
+            )
         if self.draft_worker is not None or len(runners) != 1:
             return (
                 "Native MLX update_weights_from_disk supports only a single "
@@ -235,7 +240,7 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
         runners = self._select_runners()
-        if (err := self._check_disk_only_admission(runners)) is not None:
+        if (err := self._check_disk_only_admission(runners, recv_req)) is not None:
             return UpdateWeightFromDiskReqOutput(
                 success=False, message=err, num_paused_requests=0
             )

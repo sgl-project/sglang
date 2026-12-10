@@ -25,6 +25,7 @@ state.
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -1722,10 +1723,11 @@ class MlxModelRunner:
                 raise ValueError(f"Invalid weight_map in {index_path}")
             shard_names = list(dict.fromkeys(weight_map.values()))
             shard_paths = []
-            resolved_dir = model_dir.resolve()
+            base_dir = Path(os.path.abspath(model_dir))
             for name in shard_names:
-                shard_path = (model_dir / str(name)).resolve()
-                if not shard_path.is_relative_to(resolved_dir):
+                rel_name = Path(str(name))
+                shard_path = Path(os.path.abspath(model_dir / rel_name))
+                if rel_name.is_absolute() or not shard_path.is_relative_to(base_dir):
                     raise ValueError(f"Invalid shard path outside model_dir: {name}")
                 if not shard_path.is_file():
                     raise FileNotFoundError(f"Missing weight shard: {shard_path}")
