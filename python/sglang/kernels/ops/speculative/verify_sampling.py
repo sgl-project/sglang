@@ -5,6 +5,8 @@ A name is ``None`` where the platform has no kernel for it.
 
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_musa, is_npu
 
+SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE = False
+
 if is_npu():
     try:
         from sgl_kernel_npu.operators.speculative import (
@@ -16,6 +18,15 @@ if is_npu():
     except ImportError:
         chain_speculative_sampling_triton = None
         tree_speculative_sampling_target_only = None
+    else:
+        try:
+            from sgl_kernel_npu.operators.speculative.tree_speculative_sampling_target_only import (
+                SUPPORTS_EXACT_TREE_ACCEPTANCE,
+            )
+        except ImportError:
+            pass
+        else:
+            SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE = SUPPORTS_EXACT_TREE_ACCEPTANCE
 else:
     from sglang.kernels.ops.speculative.reject_sampling import (
         chain_speculative_sampling_triton,

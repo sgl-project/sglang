@@ -8,7 +8,6 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple
 
 import torch
-
 from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.sampling import softmax as sampling_softmax
 from sglang.kernels.ops.speculative.spec_tree import (
@@ -17,6 +16,7 @@ from sglang.kernels.ops.speculative.spec_tree import (
     verify_tree_greedy_func,
 )
 from sglang.kernels.ops.speculative.verify_sampling import (
+    SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE,
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
@@ -873,6 +873,7 @@ def _tree_accept(
         is_dp_attention_enabled,
     )
     from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.speculative.spec_info import SpecInputType
     from sglang.srt.speculative.spec_utils import (
         SIMULATE_ACC_LEN,
         SIMULATE_ACC_TOKEN_MODE,
@@ -936,6 +937,12 @@ def _tree_accept(
         init=not fused_verify,
     )
 
+    capture_mask = (
+        SUPPORTS_EXACT_NPU_TREE_ACCEPTANCE
+        and verify_input.spec_input_type is SpecInputType.EAGLE_VERIFY
+        and getattr(sampling_info, "sampling_mask_batch_indices", None) is not None
+    )
+    mask_target_probs = None
     # Sample tokens
     target_predict = None
     accept_lens = None
@@ -1131,6 +1138,8 @@ def _tree_accept(
             threshold_acc=get_spec().speculative_accept_threshold_acc,
             deterministic=True,
         )
+        if capture_mask:
+            mask_target_probs = target_probs
         del (
             target_probs,
             draft_probs,
@@ -1232,6 +1241,37 @@ def _tree_accept(
     # name no longer flips semantics mid-function (naming doc C2).
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
+    if capture_mask:
+        from sglang.srt.runtime_context import get_exec
+        from sglang.srt.speculative.spec_sampling_mask import (
+            build_ascend_tree_sampling_mask,
+        )
+
+        if not greedy and mask_target_probs is None:
+            raise RuntimeError(
+                "Missing target probabilities for the Ascend EAGLE sampling mask."
+            )
+        output = build_ascend_tree_sampling_mask(
+            sampling_info,
+            mask_target_probs,
+            predict,
+            accept_index,
+            accept_lens,
+            get_exec().features.sampling_mask_max_tokens,
+        )
+        tp_group = (
+            get_parallel().attn_tp_group
+            if is_dp_attention_enabled()
+            else get_parallel().tp_group
+        )
+        if tp_group.world_size > 1:
+            # Replicas must agree when a captured row exceeds the transport limit.
+            torch.distributed.all_reduce(
+                output.statuses,
+                op=torch.distributed.ReduceOp.MAX,
+                group=tp_group.device_group,
+            )
+        logits_output.sampling_mask_output = output
     return predict, accept_lens, accept_index
 
 
