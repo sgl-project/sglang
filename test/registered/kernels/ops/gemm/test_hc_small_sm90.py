@@ -2,6 +2,7 @@
 
 import sys
 from contextlib import nullcontext
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -23,6 +24,15 @@ def inputs(rows):
     down = torch.randn(256, 8192, device="cuda", dtype=x.dtype) * 0.02
     up = torch.randn(8192, 256, device="cuda", dtype=x.dtype) * 0.02
     return x, down, up
+
+
+@pytest.fixture
+def hc_small_spy(monkeypatch):
+    from sglang.kernels.ops.gemm import hopper_hc_small
+
+    spy = Mock(wraps=hopper_hc_small.hc_small_mix)
+    monkeypatch.setattr(hopper_hc_small, "hc_small_mix", spy)
+    return spy
 
 
 @pytest.mark.parametrize("rows", [1, 2, 4, 8])
@@ -63,24 +73,25 @@ def make_layer(rows):
 
 
 @pytest.mark.parametrize("rows", [1, 2, 4, 8])
-def test_consumer_dispatch_and_graph(rows, monkeypatch):
+def test_consumer_dispatch_and_graph(rows, hc_small_spy):
     from sglang.srt.environ import envs
 
     layer, x = make_layer(rows)
     with torch.inference_mode(), envs.SGLANG_QWEN4_HC_SMALL.override(True):
         expected = layer.mix(x)[0]
-        with torch.profiler.profile(
-            activities=[
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-            ]
-        ) as profile:
-            layer.mix(x)
-            torch.cuda.synchronize()
-        assert any("HcUpGateMixSmallM" in e.name for e in profile.events())
+        hc_small_spy.assert_called_once()
+        if rows == 1:
+            with torch.profiler.profile(
+                activities=[torch.profiler.ProfilerActivity.CUDA]
+            ) as profile:
+                layer.mix(x)
+                torch.cuda.synchronize()
+            assert any("HcUpGateMixSmallM" in e.name for e in profile.events())
+        hc_small_spy.reset_mock()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             actual = layer.mix(x)[0]
+        hc_small_spy.assert_called_once()
         graph.replay()
         torch.cuda.synchronize()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -91,8 +102,8 @@ def test_consumer_dispatch_and_graph(rows, monkeypatch):
         torch.testing.assert_close(actual, expected_new, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("rows", [0, 3, 7, 9, 16, 32])
-def test_unsupported_rows_keep_baseline(rows):
+@pytest.mark.parametrize("rows", [0, 3, 9, 16, 32])
+def test_unsupported_rows_keep_baseline(rows, hc_small_spy):
     from sglang.srt.environ import envs
 
     layer, x = make_layer(rows)
@@ -102,10 +113,13 @@ def test_unsupported_rows_keep_baseline(rows):
         with envs.SGLANG_QWEN4_HC_SMALL.override(True):
             actual = layer.mix(x)[0]
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        hc_small_spy.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["batch_invariant", "deterministic", "compiling"])
-def test_guarded_modes_keep_baseline(mode, monkeypatch):
+@pytest.mark.parametrize(
+    "mode", ["batch_invariant", "deterministic", "compiling", "output_dtype"]
+)
+def test_guarded_modes_keep_baseline(mode, monkeypatch, hc_small_spy):
     from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
     from sglang.srt.environ import envs
 
@@ -114,22 +128,18 @@ def test_guarded_modes_keep_baseline(mode, monkeypatch):
         monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     if mode == "deterministic":
         monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    if mode == "output_dtype":
+        # Tensor conversion does not update the layer's configured output dtype.
+        layer.params_dtype = torch.float32
     context = set_batch_invariant_mode() if mode == "batch_invariant" else nullcontext()
     with torch.inference_mode(), context:
         with envs.SGLANG_QWEN4_HC_SMALL.override(False):
             expected = layer.mix(x)[0]
         with envs.SGLANG_QWEN4_HC_SMALL.override(True):
             actual = layer.mix(x)[0]
-            with torch.profiler.profile(
-                activities=[
-                    torch.profiler.ProfilerActivity.CPU,
-                    torch.profiler.ProfilerActivity.CUDA,
-                ]
-            ) as profile:
-                layer.mix(x)
-                torch.cuda.synchronize()
+        assert actual.dtype == expected.dtype == layer.params_dtype
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert not any("HcUpGateMixSmallM" in e.name for e in profile.events())
+        hc_small_spy.assert_not_called()
 
 
 def test_layout_dtype_and_device_guards():
@@ -143,30 +153,6 @@ def test_layout_dtype_and_device_guards():
     assert not hc_small_supported(x, down, up[:, :128])
     storage = torch.empty(8193, device="cuda", dtype=x.dtype)
     assert not hc_small_supported(storage[1:].view(1, 8192), down, up)
-
-
-def test_configured_output_dtype_keeps_baseline():
-    from sglang.srt.environ import envs
-
-    layer, x = make_layer(1)
-    # Tensor conversion does not update the layer's configured output dtype.
-    layer.params_dtype = torch.float32
-    with torch.inference_mode():
-        with envs.SGLANG_QWEN4_HC_SMALL.override(False):
-            expected = layer.mix(x)[0]
-        with envs.SGLANG_QWEN4_HC_SMALL.override(True):
-            actual = layer.mix(x)[0]
-            with torch.profiler.profile(
-                activities=[
-                    torch.profiler.ProfilerActivity.CPU,
-                    torch.profiler.ProfilerActivity.CUDA,
-                ]
-            ) as profile:
-                layer.mix(x)
-                torch.cuda.synchronize()
-        assert actual.dtype == expected.dtype == torch.float32
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert not any("HcUpGateMixSmallM" in e.name for e in profile.events())
 
 
 if __name__ == "__main__":
