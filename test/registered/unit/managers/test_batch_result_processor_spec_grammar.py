@@ -1,20 +1,33 @@
-"""Unit tests for Spec V2 grammar truncation in _resolve_spec_v2_tokens.
+"""Unit tests for Spec V2 grammar truncation in resolve_output_ids.
 
 The grammar-constrained spec path stops accepting at the grammar-terminating
 token, so the over-drafted suffix is never committed to KV nor emitted.
 """
 
 import unittest
+from collections import deque
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from typing import Callable, List, Optional, Tuple
+from unittest.mock import MagicMock, Mock
 
 import torch
 
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.layers.logits_processor import (
+    LogitsProcessorOutput,
+    TokenCustomizedInfo,
+)
+from sglang.srt.managers.io_struct import row_output_ids, unwrap_from_pickle
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
+)
+from sglang.srt.managers.scheduler_components.output_streamer import (
+    SchedulerOutputStreamer,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
@@ -28,11 +41,12 @@ from sglang.srt.sampling.sampling_params import (
     REQUEST_REASONING_END_TOKEN_IDS_KEY,
     SamplingParams,
 )
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
 
 class _FakeGrammar:
@@ -72,14 +86,22 @@ class _FakeBatch:
         self.has_grammar = any(req.grammar is not None for req in reqs)
         self.forward_mode = _FakeForwardMode()
         self.spec_algorithm = _FakeSpecAlgorithm()
+        self.return_logprob = False
+        self.is_prefill_only = False
+        self.forward_iter = 1
+        self.mamba_track_mask_cpu = None
+
+    def batch_size(self) -> int:
+        return len(self.reqs)
 
 
 def _make_processor() -> SchedulerBatchResultProcessor:
     return SchedulerBatchResultProcessor(
         is_generation=True,
-        disaggregation_mode=None,
         model_config=SimpleNamespace(
-            think_end_ids=None, self_opened_think_start_ids=None
+            think_end_ids=None,
+            think_end_lookahead_id=None,
+            self_opened_think_start_ids=None,
         ),
         token_to_kv_pool_allocator=None,
         tree_cache=None,
@@ -122,6 +144,100 @@ def _make_result(num_draft_tokens, accept_lens, flat_tokens):
         next_token_ids=torch.tensor(flat_tokens, dtype=torch.long),
         accept_lens=torch.tensor(accept_lens, dtype=torch.long),
         speculative_num_draft_tokens=num_draft_tokens,
+    )
+
+
+def _decode_output_ids(processor, result, batch):
+    output_ids, _ = processor._normalize_decode_outputs(
+        batch=batch,
+        result=result,
+        still_in_batch_rows=[True] * len(batch.reqs),
+        logits_output=None,
+    )
+    return output_ids
+
+
+def _make_running_req(rid: str, terminate_after: Optional[int]) -> Req:
+    """A streaming request mid-decode, its prompt committed. ``terminate_after``
+    is its grammar's length, None for a request without one."""
+    req = _make_req(terminate_after=0)
+    req.rid = rid
+    req.stream = True
+    req.grammar = None if terminate_after is None else _FakeGrammar(terminate_after)
+    req.kv.kv_committed_len = len(req.origin_input_ids)
+    return req
+
+
+class _RecordingAuxiliaryOutput:
+    """A host auxiliary output that keeps the commits it is given."""
+
+    def __init__(self):
+        self.consumed = []
+
+    def consume(self, batch, commits) -> None:
+        self.consumed.append(list(commits))
+
+
+class _DecodeRetire:
+    """A processor that retires decode results into a real output streamer.
+
+    ``outputs`` holds each payload sent, ``released`` each request released, and
+    ``left`` the requests that are no longer in the batch.
+    """
+
+    def __init__(self, test: CustomTestCase):
+        enter_scope(test, published_topology(ranks={"dp_rank": 0}))
+        self.outputs = []
+        self.released = []
+        self.left = []
+        tree_cache = SimpleNamespace(
+            supports_mamba=lambda: False, request_mamba_only=False
+        )
+        metrics_reporter = Mock()
+        metrics_reporter.num_generated_tokens = 0
+        metrics_reporter.forward_ct_decode = 0
+        retirer = release_only_retirer(tree_cache=tree_cache)
+        retirer.release_observer = self.released.append
+        self.processor = replace(
+            _make_processor(),
+            token_to_kv_pool_allocator=Mock(),
+            tree_cache=tree_cache,
+            metrics_reporter=metrics_reporter,
+            output_streamer=SchedulerOutputStreamer(
+                send_to_detokenizer=SimpleNamespace(send_output=self.outputs.append),
+                tree_cache=None,
+                server_args=SimpleNamespace(enable_lmcache=False),
+                is_generation=True,
+                spec_algorithm=SpeculativeAlgorithm.EAGLE,
+                skip_tokenizer_init=False,
+                enable_hicache_storage=lambda: False,
+            ),
+            request_retirer=retirer,
+            still_in_batch=lambda req: not any(req is gone for gone in self.left),
+        )
+
+    def sent_tokens(self) -> List[Tuple[str, List[int], Optional[dict]]]:
+        """(rid, tokens, finish reason) of every row sent, in order."""
+        return [
+            (rid, list(row_output_ids(output, i)), output.finished_reasons[i])
+            for output in self.outputs
+            for i, rid in enumerate(output.rids)
+        ]
+
+
+def _req_state(req: Req) -> dict:
+    """What a decode step leaves on a request, apart from what it sent."""
+    return dict(
+        output_ids=list(req.output_ids),
+        kv_committed_len=req.kv.kv_committed_len,
+        finished_len=req.finished_len,
+        grammar_finished=None if req.grammar is None else req.grammar.finished,
+        grammar_accepted=None if req.grammar is None else list(req.grammar.accepted),
+        spec_verify_ct=req.spec_verify_ct,
+        spec_num_correct_drafts=req.spec_num_correct_drafts,
+        customized_info=req.customized_info,
+        send_token_offset=req.send_token_offset,
+        finished_output=req.finished_output,
     )
 
 
@@ -189,7 +305,7 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         batch.out_cache_loc = torch.tensor([1, 2, 3])
         result = _make_result(4, [3], [101, 102, 103, 0])
 
-        processor._resolve_spec_v2_tokens(result, batch, [True])
+        _decode_output_ids(processor, result, batch)
 
         spans = tracker._lookup_spans(torch.tensor([1, 2, 3, 7, 5, 6]))
         self.assertEqual(
@@ -204,14 +320,47 @@ class TestSpecV2GrammarTruncation(CustomTestCase):
         # stride=4, accept_len=3 -> proposed [101, 102, 103]; grammar finishes at 102.
         result = _make_result(4, [3], [101, 102, 103, 0])
 
-        predict_tokens = proc._resolve_spec_v2_tokens(result, _FakeBatch([req]), [True])
+        predict_tokens = _decode_output_ids(proc, result, _FakeBatch([req]))
 
         self.assertEqual(predict_tokens, [[101, 102]])
         # No pre-claim: commit the full retained run (no -1 refund).
         self.assertEqual(req.kv.kv_committed_len, 2)
 
+    def test_output_ids_the_barrier_resolved_advance_the_grammar_once(self):
+        req = _make_req(terminate_after=2)
+        proc = _make_processor()
+        batch = _FakeBatch([req])
+        result = _make_result(4, [3], [101, 102, 103, 0])
+
+        # The sampling barrier, inside the next verify, then result processing.
+        output_ids = proc.resolve_output_ids(result, batch)
+        predict_tokens = _decode_output_ids(proc, result, batch)
+
+        self.assertIs(predict_tokens, output_ids)
+        self.assertEqual(predict_tokens, [[101, 102]])
+        self.assertEqual(req.grammar.accepted, [101, 102])
+        self.assertEqual(req.kv.kv_committed_len, 2)
+
 
 class TestReasoningTokenAccounting(CustomTestCase):
+    def test_reasoning_count_stops_before_lookahead(self):
+        """The first tool token belongs to the call, including in batched decode."""
+        processor = _make_processor()
+        processor.model_config.think_end_ids = [7]
+        processor.model_config.think_end_lookahead_id = 8
+        for batches, expected in (
+            ([10, [11, 7, 8]], 3),
+            ([10, [11, 8, 12]], 2),
+            ([8, 12], 0),
+        ):
+            with self.subTest(batches=batches):
+                req = _make_req(terminate_after=99)
+                req.require_reasoning = True
+                for batch in batches:
+                    processor._maybe_update_reasoning_tokens(req, batch)
+                self.assertTrue(req._is_reasoning_over)
+                self.assertEqual(req.reasoning_tokens, expected)
+
     def test_multi_token_end_can_span_decode_steps(self):
         req = _make_req(terminate_after=99)
         req.require_reasoning = True
@@ -348,7 +497,10 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                 result = _make_result(3, [3], [4, 5, 6])
                 result.num_correct_drafts_per_req_cpu = [2]
                 result.num_non_draft_tokens_per_req = non_draft
-                result.grammar_retained_tokens = [retained]
+                if retained is None:
+                    req.grammar = None
+                else:
+                    result.output_ids = [retained]
                 self.assertEqual(
                     processor._mamba_can_cache_finished_req(req, result, 0), expected
                 )
@@ -382,7 +534,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                     finalize_release_on_finish=lambda req: None,
                 ),
             )
-            tokens = processor._resolve_spec_v2_tokens(result, batch, [True])[0]
+            tokens = _decode_output_ids(processor, result, batch)[0]
             req.output_ids.extend(tokens)
             req.update_finish_state(len(tokens))
             self.assertTrue(req.finished())
@@ -393,6 +545,292 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             release_kv_cache(req, tree, checkpoint=True)
             tree.checkpoint.assert_not_called()
             self.assertTrue(req.kv.is_kv_released)
+
+
+class TestEmitDecodeOutput(CustomTestCase):
+    """emit_decode_output sends a queued spec result ahead of its retire."""
+
+    def _retire_whole_and_split(
+        self, build: Callable[[], Tuple[List[Req], GenerationBatchResult]]
+    ) -> Tuple[_DecodeRetire, List[Req], GenerationBatchResult]:
+        """Retire ``build``'s result whole, then a second copy as an early emit
+        followed by its retire, and check both sent and left the same. Returns the
+        split run."""
+        whole = _DecodeRetire(self)
+        whole_reqs, whole_result = build()
+        whole.processor.process_batch_result_decode(
+            _FakeBatch(whole_reqs), whole_result
+        )
+
+        split = _DecodeRetire(self)
+        reqs, result = build()
+        batch = _FakeBatch(reqs)
+        committed_lens = [req.kv.kv_committed_len for req in reqs]
+        split.processor.emit_decode_output(result, batch)
+        # The emit sent the step and settled nothing that holds memory.
+        self.assertEqual(len(split.outputs), 1)
+        self.assertEqual(split.released, [])
+        self.assertEqual([req.kv.kv_committed_len for req in reqs], committed_lens)
+        split.processor.process_batch_result_decode(batch, result)
+
+        self.assertEqual(split.outputs, whole.outputs)
+        self.assertEqual(
+            [_req_state(req) for req in reqs], [_req_state(req) for req in whole_reqs]
+        )
+        self.assertEqual(
+            [req.rid for req in split.released], [req.rid for req in whole.released]
+        )
+        return split, reqs, result
+
+    def test_running_requests_stream_once(self):
+        """Grammar-truncated and plain rows go out at the emit; a row whose
+        request already left sends nothing."""
+
+        def build():
+            reqs = [
+                _make_running_req("grammar", terminate_after=99),
+                _make_running_req("plain", terminate_after=None),
+            ]
+            return reqs, _make_result(4, [3, 2], [101, 102, 103, 0, 201, 202, 0, 0])
+
+        split, reqs, _ = self._retire_whole_and_split(build)
+
+        self.assertEqual(
+            split.sent_tokens(),
+            [("grammar", [101, 102, 103], None), ("plain", [201, 202], None)],
+        )
+        self.assertEqual([req.kv.kv_committed_len for req in reqs], [6, 5])
+        self.assertEqual(split.released, [])
+
+    def test_finishing_request_streams_its_finish_before_its_release(self):
+        """The grammar ends inside the accepted run: the emit sends the kept
+        tokens with the finish reason, and the retire releases the request."""
+
+        def build():
+            reqs = [_make_running_req("done", terminate_after=2)]
+            return reqs, _make_result(4, [3], [101, 102, 103, 0])
+
+        split, reqs, _ = self._retire_whole_and_split(build)
+
+        [(rid, tokens, finish_reason)] = split.sent_tokens()
+        self.assertEqual((rid, tokens), ("done", [101, 102]))
+        self.assertEqual(finish_reason, reqs[0].finished_reason.to_json())
+        self.assertTrue(reqs[0].grammar.finished)
+        self.assertEqual(split.released, reqs)
+
+    def test_aborted_request_streams_its_abort(self):
+        """An abort that landed before the launch finishes the request at the
+        emit, with the reason the whole retire reports."""
+
+        def build():
+            reqs = [_make_running_req("aborted", terminate_after=99)]
+            reqs[0].to_finish = FINISH_ABORT("client disconnected")
+            return reqs, _make_result(4, [2], [101, 102, 0, 0])
+
+        split, reqs, _ = self._retire_whole_and_split(build)
+
+        [(_, _, finish_reason)] = split.sent_tokens()
+        self.assertIsInstance(reqs[0].finished_reason, FINISH_ABORT)
+        self.assertEqual(finish_reason, reqs[0].finished_reason.to_json())
+        self.assertEqual(split.released, reqs)
+
+    def test_customized_info_and_auxiliary_output_go_out_with_the_emit(self):
+        """Typed per-token values and the step's auxiliary output are collected
+        once, for the tokens the emit commits."""
+        auxiliary_outputs = []
+
+        def build():
+            reqs = [_make_running_req("probed", terminate_after=99)]
+            result = _make_result(4, [2], [101, 102, 0, 0])
+            result.logits_output = LogitsProcessorOutput(
+                next_token_logits=None,
+                customized_info={
+                    "probe": TokenCustomizedInfo(torch.tensor([[0.25, 0.5, 0.75, 1.0]]))
+                },
+            )
+            result.auxiliary_host_output = _RecordingAuxiliaryOutput()
+            auxiliary_outputs.append(result.auxiliary_host_output)
+            return reqs, result
+
+        split, reqs, _ = self._retire_whole_and_split(build)
+
+        [output] = split.outputs
+        self.assertEqual(
+            unwrap_from_pickle(output.customized_info), {"probe": [[0.25, 0.5]]}
+        )
+        whole_auxiliary, split_auxiliary = auxiliary_outputs
+        self.assertEqual(len(split_auxiliary.consumed), 1)
+        self.assertEqual(split_auxiliary.consumed, whole_auxiliary.consumed)
+        self.assertEqual(split_auxiliary.consumed[0][0].token_ids, (101, 102))
+
+    def test_second_emit_sends_nothing(self):
+        retire = _DecodeRetire(self)
+        req = _make_running_req("once", terminate_after=99)
+        batch = _FakeBatch([req])
+        result = _make_result(4, [2], [101, 102, 0, 0])
+
+        retire.processor.emit_decode_output(result, batch)
+        retire.processor.emit_decode_output(result, batch)
+
+        self.assertEqual(retire.sent_tokens(), [("once", [101, 102], None)])
+        self.assertEqual(list(req.output_ids), [101, 102])
+        self.assertEqual(req.spec_verify_ct, 1)
+
+    def test_result_the_emit_refuses_is_retired_whole(self):
+        """Without a grammar in the batch, or with output only the retire
+        attaches, the emit leaves the result and its requests untouched."""
+
+        def not_decode(batch, result, req):
+            batch.forward_mode = SimpleNamespace(is_decode=lambda: False)
+
+        def no_grammar(batch, result, req):
+            batch.has_grammar = False
+
+        def no_speculation(batch, result, req):
+            batch.spec_algorithm = SpeculativeAlgorithm.NONE
+
+        def batch_logprobs(batch, result, req):
+            batch.return_logprob = True
+
+        def hidden_states(batch, result, req):
+            req.return_hidden_states = True
+
+        def custom_logit_processor(batch, result, req):
+            req.custom_logit_processor = "processor"
+
+        def untyped_customized_info(batch, result, req):
+            result.logits_output = LogitsProcessorOutput(
+                next_token_logits=None, customized_info={"grounding": [None]}
+            )
+
+        def weight_version_record(batch, result, req):
+            result.kv_weight_version_record = object()
+
+        for refuse in (
+            not_decode,
+            no_grammar,
+            no_speculation,
+            batch_logprobs,
+            hidden_states,
+            custom_logit_processor,
+            untyped_customized_info,
+            weight_version_record,
+        ):
+            with self.subTest(case=refuse.__name__):
+                retire = _DecodeRetire(self)
+                req = _make_running_req("whole", terminate_after=99)
+                batch = _FakeBatch([req])
+                result = _make_result(4, [2], [101, 102, 0, 0])
+                refuse(batch, result, req)
+
+                retire.processor.emit_decode_output(result, batch)
+
+                self.assertFalse(result.output_emitted)
+                self.assertEqual(retire.outputs, [])
+                self.assertEqual(list(req.output_ids), [])
+                self.assertEqual(req.grammar.accepted, [])
+
+    def test_retire_raises_when_its_rows_differ_from_the_emitted_rows(self):
+        retire = _DecodeRetire(self)
+        req = _make_running_req("left", terminate_after=99)
+        batch = _FakeBatch([req])
+        result = _make_result(4, [2], [101, 102, 0, 0])
+        retire.processor.emit_decode_output(result, batch)
+
+        retire.left.append(req)
+
+        with self.assertRaises(RuntimeError):
+            retire.processor.process_batch_result_decode(batch, result)
+
+    def test_emit_raises_when_streaming_first_would_shorten_the_owned_kv(self):
+        """A request that finishes without a stop position owns all the KV it
+        committed; one that committed past its output cannot be streamed first."""
+        retire = _DecodeRetire(self)
+        req = _make_running_req("ahead", terminate_after=99)
+        req.to_finish = FINISH_ABORT("client disconnected")
+        req.kv.kv_committed_len += 1
+        batch = _FakeBatch([req])
+        result = _make_result(4, [2], [101, 102, 0, 0])
+
+        with self.assertRaises(RuntimeError):
+            retire.processor.emit_decode_output(result, batch)
+
+        self.assertEqual(retire.outputs, [])
+
+
+class _StreamModule:
+    """Stands for the scheduler's device module: tracks the current stream."""
+
+    def __init__(self, current: str) -> None:
+        self.current = current
+
+    @contextmanager
+    def StreamContext(self, stream: str):
+        previous, self.current = self.current, stream
+        try:
+            yield
+        finally:
+            self.current = previous
+
+
+class TestSamplingBarrierOutput(CustomTestCase):
+    """The sampling barrier streams queued results only on a scheduler that opts in."""
+
+    def _run_barrier(self, scheduler_cls) -> Tuple[_DecodeRetire, Req, object]:
+        """Runs the barrier as the worker's sample does, under the forward
+        stream; ``sent_on`` holds the current stream at each payload sent."""
+        retire = _DecodeRetire(self)
+        req = _make_running_req("queued", terminate_after=99)
+        result = _make_result(4, [2], [101, 102, 0, 0])
+        scheduler = scheduler_cls.__new__(scheduler_cls)
+        scheduler.batch_result_processor = retire.processor
+        scheduler.result_queue = deque([(_FakeBatch([req]), result)])
+        self.streams = _StreamModule(current="forward")
+        scheduler.device_module = self.streams
+        scheduler.schedule_stream = "schedule"
+        self.sent_on = []
+        sender = retire.processor.output_streamer.send_to_detokenizer
+        send_output = sender.send_output
+
+        def send_and_record_stream(output) -> None:
+            self.sent_on.append(self.streams.current)
+            send_output(output)
+
+        sender.send_output = send_and_record_stream
+
+        scheduler._sampling_barrier()
+
+        return retire, req, result
+
+    def test_stock_scheduler_only_advances_the_grammar(self):
+        retire, req, result = self._run_barrier(Scheduler)
+
+        self.assertEqual(req.grammar.accepted, [101, 102])
+        self.assertFalse(result.output_emitted)
+        self.assertEqual(retire.outputs, [])
+
+    def test_scheduler_that_opts_in_streams_the_queued_result(self):
+        class _EmittingScheduler(Scheduler):
+            def _emits_output_at_grammar_barrier(self) -> bool:
+                return True
+
+        retire, req, result = self._run_barrier(_EmittingScheduler)
+
+        self.assertEqual(req.grammar.accepted, [101, 102])
+        self.assertEqual(retire.sent_tokens(), [("queued", [101, 102], None)])
+
+    def test_barrier_streams_on_the_schedule_stream(self):
+        """A streamer's device work at stream time must not queue on the forward
+        stream behind the verify the barrier runs inside."""
+
+        class _EmittingScheduler(Scheduler):
+            def _emits_output_at_grammar_barrier(self) -> bool:
+                return True
+
+        self._run_barrier(_EmittingScheduler)
+
+        self.assertEqual(self.sent_on, ["schedule"])
+        self.assertEqual(self.streams.current, "forward")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import (
     Dict,
     List,
@@ -38,10 +39,32 @@ class Model(msgspec.Struct):
         doc="Whether weight loading overlaps startup.",
     )
 
-    # Runtime-only binding: loaders/runners scope the immutable model-owned value.
+    # Runtime-only binding: a runner's model scope selects its role's resolved
+    # layout; a caller that builds a model without a runner binds it itself.
+    # None outside a model scope.
     shared_experts = Derived(
-        fn="sglang.srt.configs.shared_experts.default_shared_experts_config",
-        doc="Shared-expert layout of the model being constructed or executed.",
+        doc="Shared-expert layout (SharedExpertsConfig) of the model being constructed or executed.",
+        default=None,
+    )
+
+    execution_configs = Derived(
+        doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
+        default=MappingProxyType({}),
+    )
+    # Runtime-only: the MoE choices (MoeBackends) of the model being built or
+    # executed, selected by a model scope. None outside one.
+    moe_backends = Derived(
+        doc="MoE runner and all-to-all choices (MoeBackends) of the current model.",
+        default=None,
+    )
+    # Runtime-only binding: a runner's model scope selects its model's entry.
+    linear_attn_backends = Derived(
+        doc=(
+            "Linear-attention kernels (LinearAttnBackends) of the model being "
+            "built or executed; None outside a model scope or for a model "
+            "without linear attention."
+        ),
+        default=None,
     )
 
     # -------------------------------------------------------------------------
@@ -149,7 +172,9 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 'Which model-config parser to use. "auto" picks "mistral" '
-                'via the is_mistral_model name heuristic, else "hf" '
+                "via the is_mistral_model name heuristic or when the checkpoint "
+                "ships params.json with no config.json or with Mistral-native "
+                'consolidated weights, else "hf" '
                 "(AutoConfig over config.json). Plugins can register additional "
                 "parsers via @register_model_config_parser."
             )
@@ -235,7 +260,13 @@ class Model(msgspec.Struct):
         str,
         Arg(
             help=(
-                'Data type for kv cache storage. "auto" will use model data type. '
+                'Data type for kv cache storage. "auto" resolves per model and '
+                "hardware: the model data type, unless the checkpoint declares "
+                "an FP8 KV cache or the model sets its own default. On CUDA, "
+                "DeepSeek sparse-attention (DSA) models resolve to fp8_e4m3 on "
+                "SM100 and newer when the checkpoint allows FP8 KV and has no "
+                "attention sinks, and to bfloat16 otherwise. Pin a dtype when "
+                "comparing precision. "
                 '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
                 'by the FA4 backend. "nvfp4" selects '
@@ -451,7 +482,7 @@ class Model(msgspec.Struct):
         Arg(
             help="How the weight cache daemon shares weights with engines: "
             "'torch_ipc' (CUDA IPC handles; the engine dies with the daemon) or "
-            "'vmm_fd' (CUDA VMM allocations passed as file descriptors; the "
+            "'vmm_fd' (CUDA or HIP VMM allocations passed as file descriptors; the "
             "engine maps them at addresses it reserves and keeps them if the "
             "daemon exits). The daemon's setting picks the transport, and "
             "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "

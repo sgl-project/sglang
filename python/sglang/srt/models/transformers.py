@@ -61,8 +61,8 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.models.utils import AutoWeightsLoader, WeightsMapper
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import get_device
 from sglang.srt.utils.custom_op import direct_register_custom_op
@@ -1142,6 +1142,11 @@ class MoEMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+    def release_moe_layer_registry(self) -> None:
+        """Empty the module-level MoE layer registry, which keeps every layer and
+        its expert weights alive."""
+        _TRANSFORMERS_MOE_LAYERS.clear()
+
     @classmethod
     def get_model_config_for_expert_location(
         cls, config
@@ -1217,8 +1222,6 @@ class MoEMixin:
             0,
         )
         reduce_results = num_shared_experts == 0
-
-        renormalize = getattr(text_config, "norm_topk_prob", top_k > 1)
 
         # Activation function
         activation = "silu"

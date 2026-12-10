@@ -1,6 +1,7 @@
 """ROCm forward of Inkling2Attention: the Triton backend's relative-bias attention."""
 
 from sglang.kernels.ops.attention.inkling2_attn import gate_sink
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.quantization.unquant import _prefer_triton_a16w16
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_parallel
@@ -76,6 +77,7 @@ def apply_wo_ud(layer, x):
     equal up to 64 rows."""
     if (
         _aiter_a16w16 is not None
+        and not is_batch_invariant_mode_enabled()
         and layer.bias is None
         and _prefer_triton_a16w16(x, layer.weight)
     ):
@@ -84,9 +86,8 @@ def apply_wo_ud(layer, x):
 
 
 def fused_kv_write_buffers(layer, forward_batch, dtype):
-    """The backend's (k_buffer, v_buffer, loc) for layer (through a hybrid backend's
-    full-attention backend) when its rows are of dtype, else None."""
-    backend = get_attn_backend()
-    backend = getattr(backend, "full_attn_backend", backend)
+    """The (k_buffer, v_buffer, loc) for layer of the backend serving this forward,
+    when its rows are of dtype, else None."""
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
     buffers = backend.get_fused_kv_write_buffers(layer, forward_batch)
     return buffers if buffers is not None and buffers[0].dtype == dtype else None
