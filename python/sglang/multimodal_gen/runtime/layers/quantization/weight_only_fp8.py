@@ -157,6 +157,57 @@ def _apply_weight_only_fp8_linear(
     return F.linear(x, dequant_weight, bias)
 
 
+def w8a8_shared_input_rows(
+    linears: list[nn.Module], x: torch.Tensor
+) -> torch.Tensor | None:
+    """The concatenated outputs of FP8 linears that read the same ``x``, from
+    one quantization of ``x`` and one rowwise W8A8 GEMM; None if any of them
+    cannot take that path.
+
+    Their weights and scales are packed into consecutive rows of one buffer on
+    first use (no extra copy). At Ideogram's w1|w3 shape on MI350X one
+    N=24576 GEMM takes 531 us against 2 x 323 us.
+    """
+    from sglang.multimodal_gen.runtime.layers.linear import (
+        pack_rows_into_one_buffer,
+        rows_of_one_buffer,
+    )
+
+    for linear in linears:
+        if not (
+            isinstance(linear, WeightOnlyFP8Linear)
+            or (
+                isinstance(linear, WeightOnlyFP8ColumnParallelLinear)
+                and not linear.gather_output
+            )
+        ):
+            return None
+        if not linear._fp8_dequant_decided:
+            _maybe_promote_fp8_weight(linear, x_dtype=x.dtype)
+        if (
+            not linear.enable_fused_w8a8
+            or linear.bias is not None
+            or linear.weight.dtype != FP8_WEIGHT_DTYPE
+            or (linear.compute_dtype or x.dtype) != x.dtype
+        ):
+            return None
+    weights = [linear.weight.data for linear in linears]
+    if not (
+        _can_apply_fused_w8a8_fp8_linear(x, weights[0], weights[0], x.dtype)
+        and _can_apply_rocm_rowwise_w8a8(x, weights[0])
+    ):
+        return None
+    weight = rows_of_one_buffer(weights)
+    scale = rows_of_one_buffer([linear.weight_scale.data for linear in linears])
+    if weight is None or scale is None:
+        pack_rows_into_one_buffer([linear.weight for linear in linears])
+        pack_rows_into_one_buffer([linear.weight_scale for linear in linears])
+        weight = rows_of_one_buffer([linear.weight.data for linear in linears])
+        scale = rows_of_one_buffer([linear.weight_scale.data for linear in linears])
+    _log_w8a8_fp8_gemm_warning_once()
+    return _apply_rocm_rowwise_w8a8_linear(x, weight, scale, None)
+
+
 class WeightOnlyFP8Linear(nn.Module):
     """Storage-only e4m3 FP8 linear with row-wise weight scales."""
 
