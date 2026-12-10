@@ -161,6 +161,7 @@ from sglang.srt.utils import (
     normalize_serialized_named_tensor_payloads,
     numa_utils,
     set_ulimit,
+    warn_if_torch_cuda_untested,
 )
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -2011,6 +2012,7 @@ def _set_envs_and_config(server_args: ServerArgs):
                 "0.4.12",
                 "Please reinstall the latest version with `pip install sglang-kernel --force-reinstall`",
             )
+            warn_if_torch_cuda_untested()
 
     # Signal handlers can only be registered from the main thread.
     if threading.current_thread() is threading.main_thread():
