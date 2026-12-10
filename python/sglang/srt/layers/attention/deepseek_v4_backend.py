@@ -360,13 +360,13 @@ def _flashmla_v41_splits_kv(
 class LowRatioCompressorOps(Protocol):
     """A plugin's kernels for fused decode / static-verify low-ratio compression.
 
-    A caller passes these ops only for batches they serve, deciding alike on every
-    rank. ``project`` replaces the compressor projection. Where the layer keeps a
-    combined index-K cache, ``fused_compress_and_index_k`` replaces the KV and
-    index-K stores; otherwise SGLang stores the plugin's projection.
+    Callers select the same ops on every rank. ``project`` can return None to
+    use the stock projection. For a combined index-K cache, the fused store
+    returns False before writing to request both stock stores. Returning True
+    or None means the plugin completed both stores.
     """
 
-    def project(self, layer: Any, x: torch.Tensor) -> torch.Tensor: ...
+    def project(self, layer: Any, x: torch.Tensor) -> Optional[torch.Tensor]: ...
 
     def fused_compress_and_index_k(
         self,
@@ -385,7 +385,7 @@ class LowRatioCompressorOps(Protocol):
         kv_score: Optional[torch.Tensor],
         ring_size: int,
         draft_len: int,
-    ) -> None: ...
+    ) -> Optional[bool]: ...
 
 
 def _low_ratio_source_projections(
@@ -4040,7 +4040,7 @@ class DeepseekV4AttnBackend(
         )
         if plugin_ops is not None and index_k_cache is not None:
             assert out_loc is not None
-            plugin_ops.fused_compress_and_index_k(
+            stored = plugin_ops.fused_compress_and_index_k(
                 layer=layer,
                 projected=proj,
                 freqs_cis=freqs_cis,
@@ -4056,7 +4056,8 @@ class DeepseekV4AttnBackend(
                 ring_size=state.ring_size if state is not None else 1,
                 draft_len=draft_len,
             )
-            return
+            if stored is not False:
+                return
 
         if layer.compress_ratio == 1:
             # At ratio 1, c1_out_loc equals the int64 raw_out_loc supplied by the scheduler.

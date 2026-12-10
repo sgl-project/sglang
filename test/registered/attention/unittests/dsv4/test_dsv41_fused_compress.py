@@ -292,9 +292,9 @@ class TestFusedLowRatioCompress(CustomTestCase):
         override.install()
         cls.addClassCleanup(override.restore)
 
-    def _check_step(self, t, ratio: int):
+    def _check_step(self, t, ratio: int, compressor_ops=None):
         DeepseekV4AttnBackend._low_ratio_compress_fused(
-            t.backend, t.layer, t.x, t.req, t.pos
+            t.backend, t.layer, t.x, t.req, t.pos, compressor_ops=compressor_ops
         )
         ref_kv, ref_index = _reference(t, ratio)
         torch.cuda.synchronize()
@@ -320,6 +320,20 @@ class TestFusedLowRatioCompress(CustomTestCase):
         for ratio in (1, 2):
             with self.subTest(ratio=ratio):
                 self._check_step(_build(64, ratio, seed=164 + ratio), ratio)
+
+    def test_declined_plugin_store_matches_the_unfused_chain(self):
+        class DecliningOps:
+            def project(self, layer, x):
+                return None
+
+            def fused_compress_and_index_k(self, **kwargs):
+                return False
+
+        for ratio in (1, 2):
+            with self.subTest(ratio=ratio):
+                self._check_step(
+                    _build(32, ratio, seed=132 + ratio), ratio, DecliningOps()
+                )
 
     def test_pair_state_survives_the_next_decode_step(self):
         t = _build(8, 2, seed=3000)
