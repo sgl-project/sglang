@@ -42,7 +42,6 @@ from sglang.srt.disaggregation.common.messages import (
     Watermark,
     WireAuxData,
     WireChunkReady,
-    WireError,
     WireRegister,
     WireStagingReq,
     WireStagingRsp,
@@ -1158,17 +1157,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     f"decode={registration_info.dst_attn_tp_size}"
                 )
         state_types = getattr(self.kv_args, "state_types", [])
-        if (
-            StateType.DRAFT_RING in state_types
-            and self.kv_args.draft_kv_ring_paged
-            and registration_info.dst_attn_tp_size != self.attn_tp_size
-        ):
+        if StateType.DRAFT_RING in state_types and self.kv_args.draft_kv_ring_paged:
             # An MHA draft's ring rows hold this rank's head shard, sent unsliced.
-            return False, (
-                "A DFLASH MHA draft KV ring needs the same attention TP size: "
-                f"prefill={self.attn_tp_size}, "
-                f"decode={registration_info.dst_attn_tp_size}"
-            )
+            # Under CP-TP group sharing the registered TP is the CP size: decode
+            # pairs its TP rank r with CP rank r, whose plain-TP draft holds
+            # head shard r.
+            registered_attn_tp_size = self.attn_tp_size
+            if registration_info.dst_attn_tp_size != registered_attn_tp_size:
+                (registered_attn_tp_size, _), _ = self._registered_attn_tp_cp()
+            if registration_info.dst_attn_tp_size != registered_attn_tp_size:
+                return False, (
+                    "A DFLASH MHA draft KV ring needs the same attention TP size: "
+                    f"prefill={registered_attn_tp_size}, "
+                    f"decode={registration_info.dst_attn_tp_size}"
+                )
         fully_checked = True
         for i, st in enumerate(state_types):
             if not self._is_generic_kvcache_state_type(st):
@@ -2721,6 +2723,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     and self.attn_tp_size
                     != target_rank_registration_info.dst_attn_tp_size
                 )
+                if st == StateType.DRAFT_RING and getattr(
+                    self.kv_args, "draft_kv_ring_paged", False
+                ):
+                    # An MHA draft's ring is head-sharded: pairing checked equal
+                    # registered TP sizes, so this rank sends its own rows to its
+                    # peer, also under CP-TP group sharing (attn TP 1, CP n).
+                    has_heterogeneous_attn_tp = False
                 slice_kv_heads = (
                     has_heterogeneous_attn_tp
                     and not self.is_mla_backend
@@ -3850,28 +3859,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             accept_abort_ack=self.enable_deferred_decode_kv_release,
             parse_kv_status=self.parse_legacy_kv_status,
         )
-
-    def _serve_control_messages(self, recv, parse, handle) -> None:
-        """Parse and handle each control message until teardown."""
-        while not self._stopped:
-            msg = recv()
-            if msg is None:
-                continue
-            try:
-                parsed = parse(msg)
-            except ValueError as e:
-                # WireError, msgspec.DecodeError, and the UnicodeDecodeError
-                # msgspec before 0.23 raises for a str field that is not
-                # UTF-8. Only the parse is guarded, so a handler's own
-                # ValueError still surfaces.
-                logger.error("Dropping a PD control message: %s", e)
-                continue
-            if parsed is None:
-                continue
-            try:
-                handle(parsed)
-            except WireError as e:
-                logger.error("Dropping a PD control message: %s", e)
 
     def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
         mooncake_session_id = decode_kv_args.mooncake_session_id

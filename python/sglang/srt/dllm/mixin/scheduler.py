@@ -10,7 +10,10 @@ from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -76,7 +79,9 @@ class SchedulerDllmMixin:
 
         running_bs = len(running_batch.reqs)
         self._ack_waiting_health_checks()
-        self.waiting_queue.reorder(self.policy.calc_priority(self.waiting_queue))
+        self.waiting_queue.reorder(
+            self.schedule_planner.calc_priority(self.waiting_queue)
+        )
 
         # Create prefill adder with resource constraints
         adder = self._create_dllm_prefill_adder(running_bs, running_batch=running_batch)
