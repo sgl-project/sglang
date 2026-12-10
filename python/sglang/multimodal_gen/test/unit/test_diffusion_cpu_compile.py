@@ -1,3 +1,4 @@
+import inspect
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -728,6 +729,11 @@ def test_regional_hook_preserves_plain_block_dict_and_skips_untargeted_instances
     assert runner._regional_target_ids == frozenset({id(transformer.blocks[0])})
     assert "forward" not in vars(transformer.blocks[0])
     assert "forward" not in vars(transformer.blocks[1])
+    assert tuple(inspect.signature(transformer.blocks[0].forward).parameters) == (
+        "hidden_states",
+        "timestep",
+        "text_kv",
+    )
 
     output = _run_with_request(
         runner,
