@@ -236,6 +236,9 @@ class HiSparseAllocatorBase(BaseTokenToKVPoolAllocator):
         else:
             deferred.append(self._copy_for_free_group(free_index))
 
+    # Frees act at once: free() clears the full-to-hisparse mapping immediately.
+    frees_act_at_once = True
+
     def free_group_begin(self):
         super().free_group_begin()
         self.full_free_group = []

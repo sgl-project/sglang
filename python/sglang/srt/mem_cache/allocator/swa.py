@@ -193,6 +193,11 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
     @property
     def frees_act_at_once(self) -> bool:
+        # Hybrid SWA free_swa() clears full_to_swa_index_mapping in place on
+        # the freeing stream (get_and_clear_swa_pages / index_fill_), whereas
+        # per-request ring mode and PureSWATokenToKVPoolAllocator do not.
+        if not getattr(self, "_swa_req_ring", False):
+            return True
         return (
             self.full_attn_allocator.frees_act_at_once
             or self.swa_attn_allocator.frees_act_at_once
@@ -838,6 +843,10 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         self._kvcache = kvcache
         self.swa_attn_allocator.clear()
         self._kvcache.register_mapping(self.full_to_swa_index_mapping)
+
+    @property
+    def frees_act_at_once(self) -> bool:
+        return self.swa_attn_allocator.frees_act_at_once
 
     def available_size(self):
         return self.swa_attn_allocator.available_size()
