@@ -4,8 +4,6 @@ import asyncio
 import logging
 from functools import partial
 
-import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
@@ -21,6 +19,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_mm
 from sglang.srt.rust_extensions import load_rust_extension
 
@@ -117,7 +116,9 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
                     self.cpu_patchify, image, self.hf_config
                 )
             if self.keep_mm_features_on_device:
-                patches = patches.to(torch.device("cuda", self.server_args.base_gpu_id))
+                patches = patches.to(
+                    current_platform.get_device(self.server_args.base_gpu_id)
+                )
             metadata = {"n_vit_h": h, "n_vit_w": w}
             if plan is not None:
                 metadata[GPU_PLAN_KEY] = plan

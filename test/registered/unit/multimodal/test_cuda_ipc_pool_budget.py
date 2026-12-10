@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
 from sglang.srt.multimodal.transport import feature_transport
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -74,7 +76,7 @@ class TestCudaIpcPoolAllocation(CustomTestCase):
         self.context_created_on = []
         patcher = patch.object(
             feature_transport,
-            "_create_cuda_context",
+            "_create_device_context",
             side_effect=self.context_created_on.append,
         )
         patcher.start()
@@ -89,7 +91,11 @@ class TestCudaIpcPoolAllocation(CustomTestCase):
         self.assertEqual(self.allocated_on, [])
         self.assertIsNone(transport.cudaipc_mmfeature_pool)
 
-        features = [SimpleNamespace(is_cuda=True), SimpleNamespace(is_cuda=True)]
+        # The transport reads the tensor's device type, not is_cuda.
+        features = [
+            SimpleNamespace(device=torch.device("cuda")),
+            SimpleNamespace(device=torch.device("cuda")),
+        ]
         proxies = [transport._wrap_tensor_for_cuda_ipc(f) for f in features]
 
         self.assertEqual(self.allocated_on, [3])

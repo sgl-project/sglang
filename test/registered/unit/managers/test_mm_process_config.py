@@ -178,21 +178,30 @@ class TestNpuIpcFeatureTransport(CustomTestCase):
         """An unrecognized name silently degrades to cpu, so pin that npu_ipc
         is wired onto the IPC path with its shared feature pool."""
         from sglang.srt.multimodal.transport import feature_transport
+        from sglang.srt.runtime_context import get_parallel
 
-        # Pool sizing divides the budget by the published tokenizer worker count.
+        # Pool sizing reads the published worker count; the consumer count
+        # reads the published topology.
         override = get_context().override_server_args(tokenizer_worker_num=1)
         override.install()
         self.addCleanup(override.restore)
 
-        with patch.object(feature_transport, "MmItemMemoryPool") as memory_pool:
+        with (
+            get_parallel().override(attn_dp_enabled=False, tp_size=1, tp_rank=0),
+            patch.object(feature_transport, "_create_device_context"),
+            patch.object(feature_transport, "MmItemMemoryPool") as memory_pool,
+        ):
             transport = feature_transport.MultimodalFeatureTransport(
                 "npu_ipc", base_gpu_id=0, skip_mm_pool=False
             )
+            # The pool is allocated by the first feature, not at construction.
+            self.assertIsNone(transport.cudaipc_mmfeature_pool)
+            pool = transport.get_cuda_ipc_pool()
 
         self.assertEqual(transport.mm_feature_transport, "npu_ipc")
         self.assertTrue(transport.use_cuda_ipc)
         self.assertTrue(transport.keep_mm_features_on_device)
-        self.assertIs(transport.cudaipc_mmfeature_pool, memory_pool.return_value)
+        self.assertIs(pool, memory_pool.return_value)
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):
@@ -230,10 +239,9 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
         from sglang.srt.multimodal.transport import memory_pool
 
         # Pin the CUDA value-write ack branch so the test stays host-platform
-        # independent; the NPU plain-fill branch has its own test.
+        # independent; the NPU plain-fill branch has its own test. Offsets
+        # follow the platform's control-word width.
         consumer = memory_pool.StreamOrderedPoolConsumerMixin()
-        # NPU stamps 64-bit control words, so both the ack offset and the stride
-        # follow the platform's CONTROL_WORD_BYTES rather than a hardcoded 4.
         ready_byte_offset = 64
         ack_byte_offset = ready_byte_offset + memory_pool.CONTROL_WORD_BYTES
         consumer._init_stream_ordered_consumer(
@@ -316,8 +324,6 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
                 1000, 0, consumer_count=4, pool_bytes=pool_bytes
             )
 
-        # One contiguous plain-kernel fill over all four ack words replaces the
-        # per-rank runtime value writes of the CUDA protocol.
         write.assert_not_called()
         start = 64 + memory_pool.CONTROL_WORD_BYTES
         stop = start + 4 * memory_pool.CONTROL_WORD_BYTES

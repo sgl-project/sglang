@@ -875,6 +875,7 @@ def run_dp_sharded_vision_model_on_items(
     if parallel.attn_tp_size == 1 or get_mm().mm_feature_transport not in (
         "cuda_ipc",
         "cuda_vmm",
+        "npu_ipc",
     ):
         return run_dp_sharded_mrope_vision_model(
             vision_model, None, grid_thw_list, **kwargs
