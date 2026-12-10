@@ -111,7 +111,7 @@ engines with different settings can share a master without reading each
 other's objects, but they do not share cache hits: set the same options on
 every engine that should. Page packing requires PP=1 and no page-interleaved KV
 sharding. With `linker_load_staging_mb`, startup checks that the staging buffer
-holds the largest page object.
+holds the largest packed page object.
 
 ### Decode context parallelism (DCP)
 
