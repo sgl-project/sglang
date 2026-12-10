@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Iterator
 from typing import TYPE_CHECKING, Iterable, List, Optional, Sequence
 
 import msgspec
@@ -25,8 +24,6 @@ from sglang.srt.managers.schedule_policy import (
     CLIP_MAX_NEW_TOKENS,
     running_request_token_reserve,
 )
-from sglang.srt.mem_cache.radix_cache import TreeNode
-from sglang.srt.mem_cache.unified_cache.component_type import BASE_COMPONENT_TYPE
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -107,19 +104,6 @@ def _starving_target(
     return (preferred or starving_reqs or [None])[0]
 
 
-def _radix_path(tree_cache: BasePrefixCache, handle: object) -> Iterator:
-    """Yield each device edge and its full-attention lock count."""
-    node = tree_cache.resolve_node_handle(handle)
-    while getattr(node, "parent", None) is not None:
-        refs = (
-            node.lock_ref
-            if isinstance(node, TreeNode)
-            else node.component_data[BASE_COMPONENT_TYPE].lock_ref
-        )
-        yield node, len(node.key), refs
-        node = node.parent
-
-
 class PrefixReleaseBudget:
     """Track virtual unlocks without changing the live tree."""
 
@@ -131,7 +115,7 @@ class PrefixReleaseBudget:
     def retain_prefix(self, handle: object) -> int:
         """Keep a new match pinned and return its previously evictable tokens."""
         evictable = 0
-        for node, tokens, refs in _radix_path(self.tree_cache, handle):
+        for node, tokens, refs in self.tree_cache.full_lock_path(handle):
             if node not in self.retained_nodes and refs == 0:
                 evictable += tokens
             self.retained_nodes.add(node)
@@ -140,7 +124,7 @@ class PrefixReleaseBudget:
     def release(self, victim: Req) -> int:
         """Count the private tail and edges whose last lock this release drops."""
         freed = victim.kv.kv_allocated_len - victim.kv.cache_protected_len
-        for node, tokens, refs in _radix_path(self.tree_cache, victim.last_node):
+        for node, tokens, refs in self.tree_cache.full_lock_path(victim.last_node):
             released = self.released_locks.get(node, 0) + 1
             self.released_locks[node] = released
             if released == refs and node not in self.retained_nodes:
@@ -191,7 +175,8 @@ def plan_decode_preemption(
             + page_size
         )
     deficit = need + chunked_charge - (have_tokens - sum(reserves))
-    if deficit <= 0:
+    # PrefillBudget requires its charge to be strictly below the budget.
+    if deficit < 0:
         return None
 
     # Least attained service first: the most decoded output; heavy-tailed
@@ -209,7 +194,7 @@ def plan_decode_preemption(
     )
     if (
         sum(reserves[i] + running_reqs[i].kv.kv_allocated_len for i in candidates)
-        < deficit
+        <= deficit
     ):
         return None
 
@@ -218,7 +203,7 @@ def plan_decode_preemption(
     for i in candidates:
         chosen.append(i)
         freed += reserves[i] + budget.release(running_reqs[i])
-        if freed >= deficit:
+        if freed > deficit:
             return DecodePreemptionPlan(
                 target_rid=target.rid,
                 target_wait_s=now_s - target.time_stats.wait_queue_entry_time,

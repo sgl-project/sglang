@@ -78,9 +78,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     UnifiedTreeCoreInterface,
     uses_joint_lru,
 )
-from sglang.srt.mem_cache.utils import (
-    get_eviction_strategy,
-)
+from sglang.srt.mem_cache.utils import get_eviction_strategy
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import assert_int64_array
 
@@ -1419,6 +1417,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         self._binding.adjust_component_size(
             node_id, self._ids.core(component_type), delta
         )
+
+    def full_lock_path(self, node_id: NodeId) -> list[tuple[NodeId, int, int]]:
+        return self._binding.full_lock_path(node_id)
 
     def collect_path_info(
         self, end_node_ids: Sequence[NodeId]
