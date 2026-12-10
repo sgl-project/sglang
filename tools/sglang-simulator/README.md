@@ -395,13 +395,14 @@ The run has two passes with a transfer step between them:
    A prefill prefix hit already on the device is sent on its own when its batch
    starts, ahead of the forward, as SGLang does by default. A send moves whole
    pages, so a partial last page is charged as a full one. Sends of one request
-   are serial. As in SGLang, each prefill instance shards its sends over
-   `transfer_queues` queues by decode instance, and each queue sends one wave at
-   a time. Queues moving data out of one prefill instance, or into one decode
-   instance, share its bandwidth. Queue admission compares only each request's
-   next eligible wave, which becomes eligible after its predecessor finishes.
-   Cross-request order can therefore differ from strict production enqueue FIFO;
-   this is a timing-model approximation, not a replay of the worker queue.
+   are serial. As in SGLang's Mooncake backend, each prefill instance shards
+   its sends over `transfer_queues` queues by bootstrap room, and each queue
+   sends one wave at a time. Queues moving data out of one prefill instance, or
+   into one decode instance, share its bandwidth. Queue admission compares only
+   each request's next eligible wave, which becomes eligible after its
+   predecessor finishes. Cross-request order can therefore differ from strict
+   production enqueue FIFO; this is a timing-model approximation, not a replay
+   of the worker queue.
 3. The decode pass always starts each request at the end of its own prefill and holds
    it in the transfer queue until the part of the transfer that prefill did not
    hide has elapsed.
@@ -460,7 +461,7 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
 | `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
-| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). Decode instance `j` uses queue `j % transfer_queues`. Default `4`. |
+| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). A request uses the queue Mooncake picks from its bootstrap room (a SplitMix64 hash modulo `transfer_queues`), so the requests of one decode instance spread over all queues. Default `4`. |
 | `visible_scale` | Scales only the wait decode observes; send times are unchanged. Default `1.0`. |
 | `chunked_prefill` | `false` sends each request in one wave. |
 | `seed` | Seed for excursion sampling, derived per request so runs are reproducible. |

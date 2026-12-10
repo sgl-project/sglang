@@ -363,6 +363,10 @@ class PDDisaggBenchmarkRunner(BaseBenchmarkRunner):
             self.routes,
             kv_layouts,
             kv_cfg,
+            rooms={
+                req.extra_args["rid"]: req.extra_args["bootstrap_room"]
+                for req in dataset
+            },
             accelerator_bandwidth=None if nominal_gb is None else nominal_gb * 1e9,
         )
         self.transfers = plan.transfers

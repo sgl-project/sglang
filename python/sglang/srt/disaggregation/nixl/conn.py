@@ -3746,8 +3746,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
             self._prefetch_staging_reqs(room, upto_tokens=upto_tokens)
 
-        # Shard by destination (mirror mooncake): same dst endpoint(s) -> same
-        # worker, keeping a room's chunks on one private staging buffer.
+        # Shard by destination: same dst endpoint(s) -> same worker, keeping
+        # a room's chunks on one private staging buffer.
         session_port_sum = sum(
             info.dst_port for info in self.transfer_infos[room].values()
         )
