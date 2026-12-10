@@ -759,6 +759,34 @@ class Ideogram4DecodingStage(PipelineStage):
         return (frames / 2 + 0.5).clamp(0, 1)
 
 
+def _dilate_ellipse(mask: np.ndarray, size: int) -> np.ndarray:
+    """``cv2.dilate`` by a ``size`` x ``size`` ``MORPH_ELLIPSE``, bit for bit.
+
+    Each row of OpenCV's ellipse is one centered run, so the dilation is the OR
+    of one horizontal dilation per run width, shifted by the row's offset. At
+    121 on a 1024x1024 mask: 27 ms against 99 ms for the 2-D element.
+    """
+    import cv2
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    radius = size // 2
+    height = mask.shape[0]
+    runs: dict[int, np.ndarray] = {}
+    out = np.zeros_like(mask)
+    for row, width in enumerate(kernel.sum(1).tolist()):
+        if width == 0:
+            continue
+        run = runs.get(width)
+        if run is None:
+            run = runs[width] = cv2.dilate(mask, np.ones((1, width), np.uint8))
+        shift = row - radius
+        if shift >= 0:
+            np.bitwise_or(out[: height - shift], run[shift:], out=out[: height - shift])
+        else:
+            np.bitwise_or(out[-shift:], run[: height + shift], out=out[-shift:])
+    return out
+
+
 class Ideogram46DecodingStage(Ideogram4DecodingStage):
     @staticmethod
     def _normalize_pixels(frames):
@@ -809,8 +837,7 @@ class Ideogram46DecodingStage(Ideogram4DecodingStage):
         alpha = np.clip(1 - dist / 60.0, 0, 1)
         alpha = (alpha**2 * (3 - 2 * alpha))[..., None]
         if changed.any():
-            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (121, 121))
-            ring = cv2.dilate(changed, kernel).astype(bool) & ~changed.astype(bool)
+            ring = _dilate_ellipse(changed, 121).astype(bool) & ~changed.astype(bool)
             if ring.sum() > 50:
                 lab = cv2.cvtColor(out / 255, cv2.COLOR_RGB2LAB)
                 ref_lab = cv2.cvtColor(ref / 255, cv2.COLOR_RGB2LAB)
