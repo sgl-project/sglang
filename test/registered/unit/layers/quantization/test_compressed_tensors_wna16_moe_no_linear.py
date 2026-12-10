@@ -273,6 +273,19 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
             "router_weight_on_input_top_k_2": {
                 "runner_overrides": {"apply_router_weight_on_input": True}
             },
+            "clamp_limit_only": {"runner_overrides": {"gemm1_clamp_limit": 7.0}},
+            "gpt_oss_swiglu": {
+                "runner_overrides": {"gemm1_alpha": 1.702, "gemm1_clamp_limit": 7.0}
+            },
+            "non_interleaved_swiglu": {
+                "runner_overrides": {
+                    "gemm1_alpha": 1.702,
+                    "gemm1_beta": 1.0,
+                    "gemm1_clamp_limit": 7.0,
+                    "gate_up_interleaved": False,
+                }
+            },
+            "swiglu_limit": {"runner_overrides": {"swiglu_limit": 10.0}},
             "lora": {"enable_lora": True},
             "lora_paths": {"lora_paths": ["adapter"]},
             "eplb": {"enable_eplb": True},
@@ -280,6 +293,11 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
         for name, kwargs in cases.items():
             with self.subTest(name=name):
                 scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO, **kwargs)
+
+                self.assertIs(type(scheme), CompressedTensorsWNA16TritonMoE)
+        for backend in (MoeRunnerBackend.CUTLASS, MoeRunnerBackend.MARLIN):
+            with self.subTest(backend=backend):
+                scheme = self._xpu_moe_scheme(backend)
 
                 self.assertIs(type(scheme), CompressedTensorsWNA16TritonMoE)
 
@@ -298,6 +316,9 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
                 )
 
                 self.assertIsInstance(scheme, XPUCompressedTensorsWNA16MoE)
+        scheme = self._xpu_moe_scheme(MoeRunnerBackend.INTEL_XPU)
+
+        self.assertIsInstance(scheme, XPUCompressedTensorsWNA16MoE)
 
     def test_xpu_native_scheme_refuses_triton_quant_info(self):
         scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO)
@@ -336,6 +357,7 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
         """compressed-tensors stores code + 8; the native kernel reads signed INT4."""
         experts, hidden, intermediate, group_size = 2, 64, 32, 32
         scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO, group_size=group_size)
+        scheme.create_moe_runner(torch.nn.Module(), MoeRunnerConfig(top_k=2))
         w13_codes = torch.randint(0, 16, (experts, hidden, 2 * intermediate))
         w2_codes = torch.randint(0, 16, (experts, intermediate, hidden))
         layer = torch.nn.Module()
@@ -361,6 +383,41 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
                 self.assertTrue(
                     torch.equal(_signed_nibbles(packed), codes.transpose(1, 2) - 8)
                 )
+
+    def test_xpu_clamp_set_after_selection_uses_the_triton_packing(self):
+        """A model that sets gemm1_clamp_limit after building FusedMoE got an unclamped native SiLU."""
+        experts, hidden, intermediate, group_size = 2, 64, 32, 32
+        scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO, group_size=group_size)
+        triton_scheme = self._xpu_moe_scheme(
+            MoeRunnerBackend.TRITON, group_size=group_size
+        )
+        runner_config = MoeRunnerConfig(top_k=2)
+        scheme.create_moe_runner(torch.nn.Module(), runner_config)
+        runner_config.gemm1_clamp_limit = 7.0
+        layers = []
+        w13_codes = torch.randint(0, 16, (experts, hidden, 2 * intermediate))
+        w2_codes = torch.randint(0, 16, (experts, intermediate, hidden))
+        for each_scheme in (scheme, triton_scheme):
+            layer = torch.nn.Module()
+            for name, codes in (("w13", w13_codes), ("w2", w2_codes)):
+                k, n = codes.shape[1], codes.shape[2]
+                setattr(layer, f"{name}_weight_packed", _pack_int32_along_k(codes))
+                setattr(
+                    layer,
+                    f"{name}_weight_scale",
+                    torch.nn.Parameter(
+                        torch.ones(experts, k // group_size, n, dtype=torch.bfloat16),
+                        requires_grad=False,
+                    ),
+                )
+            each_scheme.process_weights_after_loading(layer)
+            layers.append(layer)
+
+        self.assertTrue(scheme.runner.runner_backend.is_triton())
+        for name in ("w13_weight_packed", "w2_weight_packed"):
+            self.assertTrue(
+                torch.equal(getattr(layers[0], name), getattr(layers[1], name))
+            )
 
     def test_explicit_triton_rejects_unvalidated_layout(self):
         quant_config = CompressedTensorsConfig.from_config(
