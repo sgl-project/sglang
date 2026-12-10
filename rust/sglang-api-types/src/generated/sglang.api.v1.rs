@@ -1288,6 +1288,11 @@ pub struct GenerateRequest {
     /// its receive address there. Requires unexpanded input_ids and a rid.
     #[prost(string, optional, tag = "41")]
     pub encoder_handoff: ::core::option::Option<::prost::alloc::string::String>,
+    /// Native gRPC Decode only. Requires one streaming text sequence. Check
+    /// GetServerInfo for support and wait for GenerationAttached before using
+    /// ResumeGenerate. If the handshake is lost the initial outcome is unknown.
+    #[prost(bool, optional, tag = "42")]
+    pub enable_resume: ::core::option::Option<bool>,
 }
 /// Per-request Unlimited-OCR options. The processor owns mode validation and
 /// defaults: an absent image_mode uses "gundam", an empty prefix adds no tokens.
@@ -1516,12 +1521,43 @@ pub struct GenerateStreamError {
     #[prost(uint32, optional, tag = "2")]
     pub index: ::core::option::Option<u32>,
 }
+/// An opaque capability scoped to one listener's boot and DP rank.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GenerationHandle {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub instance_id: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "3")]
+    pub dp_rank: u32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GenerationLease {
+    #[prost(message, optional, tag = "1")]
+    pub handle: ::core::option::Option<GenerationHandle>,
+    /// Increases on every successful resume. Only the current fence can ACK or
+    /// cancel this execution.
+    #[prost(uint64, tag = "2")]
+    pub fence: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GenerationAttached {
+    #[prost(message, optional, tag = "1")]
+    pub lease: ::core::option::Option<GenerationLease>,
+    #[prost(uint64, tag = "2")]
+    pub acknowledged_through: u64,
+}
 /// One item of the gRPC Generate stream: a frame, or one request's failure
 /// (the stream continues — other batch items may still be running). On HTTP
 /// the same failure is an in-stream SSE error frame.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenerateStreamItem {
-    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2")]
+    /// One cursor per frame, including in-stream failures and terminal frames.
+    /// Starts at 1 on resumable executions. Zero on the handshake and on all
+    /// ordinary streams. A frame may contain any number of token IDs.
+    #[prost(uint64, tag = "4")]
+    pub sequence: u64,
+    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2, 3")]
     pub item: ::core::option::Option<generate_stream_item::Item>,
 }
 /// Nested message and enum types in `GenerateStreamItem`.
@@ -1532,6 +1568,9 @@ pub mod generate_stream_item {
         Frame(super::GenerateResponse),
         #[prost(message, tag = "2")]
         Error(super::GenerateStreamError),
+        /// The first message on an opted-in Generate or a successful resume.
+        #[prost(message, tag = "3")]
+        Attached(super::GenerationAttached),
     }
 }
 /// One media item's source and per-item hints. Unknown keys are an error: a
@@ -3849,6 +3888,10 @@ pub struct AbortRequest {
     /// this call, including HTTP chat/completions.
     #[prost(bool, tag = "2")]
     pub abort_all: bool,
+    /// Exact cancellation of an opted-in execution. Mutually exclusive with rid
+    /// and abort_all. An obsolete fence returns ABORTED.
+    #[prost(message, optional, tag = "3")]
+    pub lease: ::core::option::Option<GenerationLease>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AbortResponse {
@@ -3857,6 +3900,31 @@ pub struct AbortResponse {
     /// False for an unknown/already-finished ID; repeated aborts are harmless.
     #[prost(bool, tag = "1")]
     pub success: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ResumeGenerateRequest {
+    #[prost(message, optional, tag = "1")]
+    pub handle: ::core::option::Option<GenerationHandle>,
+    /// Must equal the server's confirmed cursor. On mismatch,
+    /// FAILED_PRECONDITION carries the decimal cursor in the
+    /// sglang-acknowledged-through trailing metadata. Deduplicate replayed
+    /// frames by (handle, sequence) against the client's committed cursor.
+    #[prost(uint64, tag = "2")]
+    pub after_seq: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AckGenerationRequest {
+    #[prost(message, optional, tag = "1")]
+    pub lease: ::core::option::Option<GenerationLease>,
+    /// Cannot exceed the last frame offered to this subscription. Duplicate
+    /// and smaller cursors are idempotent.
+    #[prost(uint64, tag = "2")]
+    pub through_seq: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct AckGenerationResponse {
+    #[prost(uint64, tag = "1")]
+    pub acknowledged_through: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HealthCheckRequest {}
@@ -3898,6 +3966,56 @@ pub struct GetModelInfoResponse {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetServerInfoRequest {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetLoadRequest {
+    /// Optional assertion of the addressed listener's DP rank. A different rank
+    /// is INVALID_ARGUMENT. Discover the other listeners through GetServerInfo.
+    #[prost(uint32, optional, tag = "1")]
+    pub dp_rank: ::core::option::Option<u32>,
+    /// Include the listener's live admission budget for a new resumable Generate.
+    #[prost(bool, tag = "2")]
+    pub include_decode_replay_capacity: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DecodeReplayCapacity {
+    /// Opaque identity of the underlying slot pool for its lifetime. Reports with
+    /// the same pool_id describe one budget, even through different endpoints.
+    #[prost(string, tag = "1")]
+    pub pool_id: ::prost::alloc::string::String,
+    /// How many new resumable generations the pool can admit at the time of this
+    /// read. Zero means full or draining. Existing handles do not need a new slot.
+    #[prost(uint32, tag = "2")]
+    pub available_slots: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetLoadResponse {
+    #[prost(uint32, tag = "1")]
+    pub dp_rank: u32,
+    /// The owning-runtime identity reported by this listener's GetServerInfo.
+    #[prost(string, tag = "2")]
+    pub instance_id: ::prost::alloc::string::String,
+    /// UTC Unix seconds when the scheduler sampled the load. A successful read
+    /// can return an old sample. Clients can apply their own freshness policy.
+    #[prost(double, tag = "3")]
+    pub snapshot_unix_seconds: f64,
+    #[prost(uint64, tag = "4")]
+    pub num_running_requests: u64,
+    #[prost(uint64, tag = "5")]
+    pub num_waiting_requests: u64,
+    #[prost(uint64, tag = "6")]
+    pub num_waiting_uncached_tokens: u64,
+    #[prost(uint64, tag = "7")]
+    pub num_used_tokens: u64,
+    #[prost(uint64, tag = "8")]
+    pub max_total_num_tokens: u64,
+    #[prost(uint64, tag = "9")]
+    pub max_running_requests: u64,
+    /// Present only when requested and supported by this Decode listener. The
+    /// listener samples this during the RPC, separately from snapshot_unix_seconds.
+    /// An absent message means unknown. A sample does not reserve a slot.
+    #[prost(message, optional, tag = "10")]
+    pub decode_replay_capacity: ::core::option::Option<DecodeReplayCapacity>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetServerInfoResponse {
     #[prost(string, tag = "1")]
@@ -3947,6 +4065,9 @@ pub struct GetServerInfoResponse {
     /// cluster-wide epoch, health check, or request-cleanup proof.
     #[prost(string, tag = "16")]
     pub instance_id: ::prost::alloc::string::String,
+    /// True on a native Decode listener configured for opted-in resume.
+    #[prost(bool, optional, tag = "17")]
+    pub decode_resume: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeploymentInfo {

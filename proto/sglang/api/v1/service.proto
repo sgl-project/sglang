@@ -25,6 +25,12 @@ service SglangService {
   // errors, pre-submit failures end the RPC with a gRPC status.
   rpc Generate(GenerateRequest) returns (stream GenerateStreamItem);
 
+  // Attach to an existing execution on its original Decode listener. Never
+  // creates another request. An obsolete subscription ends with ABORTED.
+  rpc ResumeGenerate(ResumeGenerateRequest) returns (stream GenerateStreamItem);
+  // Confirm the highest contiguous frame committed by the current subscriber.
+  rpc AckGeneration(AckGenerationRequest) returns (AckGenerationResponse);
+
   // `/health_generate`: fires a 1-token probe and watches the response
   // heartbeat. UNAVAILABLE on a stalled pipeline.
   rpc HealthCheck(HealthCheckRequest) returns (HealthCheckResponse);
@@ -35,6 +41,10 @@ service SglangService {
   // `/server_info`: one control round-trip, shaped through the runtime-metric
   // allowlist (never the raw server-args dump, which embeds keys).
   rpc GetServerInfo(GetServerInfoRequest) returns (GetServerInfoResponse);
+
+  // Read the load snapshot of this listener's DP rank without contacting the
+  // scheduler. UNAVAILABLE when no usable snapshot can be read.
+  rpc GetLoad(GetLoadRequest) returns (GetLoadResponse);
 
   // `/hicache/storage-backend`: configuration snapshot and runtime attach/detach.
   rpc GetHiCacheStorage(GetHiCacheStorageRequest) returns (HiCacheStatus);
@@ -52,8 +62,9 @@ service SglangService {
   // Cancel by the native rid used by HTTP `/generate` or gRPC Generate, or
   // cancel all active frontend generations with abort_all. HTTP chat/completion
   // response IDs are not supported as rid selectors.
-  // Duplicate native IDs cancel all matching generations. A later reuse of the
-  // ID is unaffected. Internal control/detokenization requests are not targeted.
+  // Duplicate native IDs cancel all matching ordinary generations. Resumable
+  // executions require the current lease. A later reuse of the ID is unaffected.
+  // Internal control/detokenization requests are not targeted.
   rpc Abort(AbortRequest) returns (AbortResponse);
 
   // `/set_internal_state`: override numeric scheduler knobs on every DP rank;
@@ -203,6 +214,9 @@ message AbortRequest {
   // When true, rid must be empty. Targets all frontend generations active at
   // this call, including HTTP chat/completions.
   bool abort_all = 2;
+  // Exact cancellation of an opted-in execution. Mutually exclusive with rid
+  // and abort_all. An obsolete fence returns ABORTED.
+  GenerationLease lease = 3;
 }
 
 message AbortResponse {
@@ -210,6 +224,26 @@ message AbortResponse {
   // requested. Not an acknowledgement that the scheduler has stopped yet.
   // False for an unknown/already-finished ID; repeated aborts are harmless.
   bool success = 1;
+}
+
+message ResumeGenerateRequest {
+  GenerationHandle handle = 1;
+  // Must equal the server's confirmed cursor. On mismatch,
+  // FAILED_PRECONDITION carries the decimal cursor in the
+  // sglang-acknowledged-through trailing metadata. Deduplicate replayed
+  // frames by (handle, sequence) against the client's committed cursor.
+  uint64 after_seq = 2;
+}
+
+message AckGenerationRequest {
+  GenerationLease lease = 1;
+  // Cannot exceed the last frame offered to this subscription. Duplicate
+  // and smaller cursors are idempotent.
+  uint64 through_seq = 2;
+}
+
+message AckGenerationResponse {
+  uint64 acknowledged_through = 1;
 }
 
 message HealthCheckRequest {}
@@ -242,6 +276,42 @@ message GetModelInfoResponse {
 }
 
 message GetServerInfoRequest {}
+
+message GetLoadRequest {
+  // Optional assertion of the addressed listener's DP rank. A different rank
+  // is INVALID_ARGUMENT. Discover the other listeners through GetServerInfo.
+  optional uint32 dp_rank = 1;
+  // Include the listener's live admission budget for a new resumable Generate.
+  bool include_decode_replay_capacity = 2;
+}
+
+message DecodeReplayCapacity {
+  // Opaque identity of the underlying slot pool for its lifetime. Reports with
+  // the same pool_id describe one budget, even through different endpoints.
+  string pool_id = 1;
+  // How many new resumable generations the pool can admit at the time of this
+  // read. Zero means full or draining. Existing handles do not need a new slot.
+  uint32 available_slots = 2;
+}
+
+message GetLoadResponse {
+  uint32 dp_rank = 1;
+  // The owning-runtime identity reported by this listener's GetServerInfo.
+  string instance_id = 2;
+  // UTC Unix seconds when the scheduler sampled the load. A successful read
+  // can return an old sample. Clients can apply their own freshness policy.
+  double snapshot_unix_seconds = 3;
+  uint64 num_running_requests = 4;
+  uint64 num_waiting_requests = 5;
+  uint64 num_waiting_uncached_tokens = 6;
+  uint64 num_used_tokens = 7;
+  uint64 max_total_num_tokens = 8;
+  uint64 max_running_requests = 9;
+  // Present only when requested and supported by this Decode listener. The
+  // listener samples this during the RPC, separately from snapshot_unix_seconds.
+  // An absent message means unknown. A sample does not reserve a slot.
+  DecodeReplayCapacity decode_replay_capacity = 10;
+}
 
 message GetServerInfoResponse {
   string model_path = 1;
@@ -278,6 +348,8 @@ message GetServerInfoResponse {
   // `PortArgs.instance_id` (shared IPC/load snapshot namespace). Not a
   // cluster-wide epoch, health check, or request-cleanup proof.
   string instance_id = 16;
+  // True on a native Decode listener configured for opted-in resume.
+  optional bool decode_resume = 17;
 }
 
 message DeploymentInfo {
