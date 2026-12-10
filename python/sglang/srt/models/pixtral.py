@@ -65,9 +65,10 @@ from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import is_cuda
+from sglang.srt.utils import get_device_capability, is_cuda, is_hip
 
 _is_cuda = is_cuda()
+_is_hip = is_hip()
 
 PATCH_MERGE = "patch_merge"
 
@@ -946,12 +947,15 @@ def _apply_pixtral_rotary_emb(
 
 def _native_qkv_backend() -> Optional[str]:
     # FA3, FA4 and aiter take fp16/bf16 only, and the Triton kernel's fp32 dots run in
-    # TF32; an fp32 model keeps SDPA unless the default is Triton and TF32 is allowed.
+    # TF32 (xf32 on gfx94x); an fp32 model keeps SDPA unless Triton's dots are fp32-exact
+    # (gfx90a has no xf32) or TF32 is allowed.
     if torch.get_default_dtype() != torch.float32:
         return None
     default = default_mm_attention_backend()
-    tf32_allowed = torch.get_float32_matmul_precision() != "highest"
-    if default == "sdpa" or (default == "triton_attn" and tf32_allowed):
+    triton_fp32_ok = torch.get_float32_matmul_precision() != "highest" or (
+        _is_hip and get_device_capability() < (9, 4)
+    )
+    if default == "sdpa" or (default == "triton_attn" and triton_fp32_ok):
         return None
     return "sdpa"
 

@@ -278,6 +278,20 @@ def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):
         finally:
             torch.set_default_dtype(prev_dtype)
             torch.set_float32_matmul_precision(prev_precision)
+    # gfx90a (MI250) runs Triton's fp32 dots in fp32, so its Triton default stays.
+    torch.set_default_dtype(torch.float32)
+    torch.set_float32_matmul_precision("highest")
+    try:
+        monkeypatch.setattr(
+            pixtral, "default_mm_attention_backend", lambda: "triton_attn"
+        )
+        monkeypatch.setattr(pixtral, "_is_hip", True)
+        for capability, want_sdpa in (((9, 0), False), ((9, 4), True)):
+            monkeypatch.setattr(pixtral, "get_device_capability", lambda: capability)
+            assert (pixtral._native_qkv_backend() == "sdpa") == want_sdpa
+    finally:
+        torch.set_default_dtype(prev_dtype)
+        torch.set_float32_matmul_precision(prev_precision)
 
 
 if __name__ == "__main__":
