@@ -1,10 +1,12 @@
 """How preprocessed multimodal features reach the scheduler."""
 
-from typing import List
+import asyncio
+import functools
+from typing import Iterable, List, Optional
 
 import torch
 
-from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.transport.cuda_ipc import (
     MM_FEATURE_CACHE_SIZE,
     MM_ITEM_MEMORY_POOL_RECYCLE_INTERVAL,
@@ -117,6 +119,47 @@ class MultimodalFeatureTransport:
             use_pool_handle_cache=self.use_ipc_pool_handle_cache,
         )
         return proxy if proxy is not None else tensor.cpu()
+
+
+async def move_cuda_ipc_features_to_host(
+    *,
+    mm_inputs_batch: Iterable[Optional[MultimodalProcessorOutput]],
+    pool: Optional[MmItemMemoryPool],
+) -> None:
+    """Replace each published feature with a host copy and return its lease."""
+    updates = [
+        (item, field, value)
+        for mm_inputs in mm_inputs_batch
+        if mm_inputs is not None
+        for item in mm_inputs.mm_items
+        for field, value in (
+            ("feature", item.feature),
+            ("precomputed_embeddings", item.precomputed_embeddings),
+        )
+        if isinstance(value, CudaIpcTensorTransportProxy)
+    ]
+    if updates:
+        # Only this job returns the leases; a cancelled caller must not drop it
+        # from the executor queue before a worker starts it.
+        future = asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(_move_proxies_to_host, pool=pool, updates=updates)
+        )
+        await asyncio.shield(future)
+
+
+def _move_proxies_to_host(*, pool: MmItemMemoryPool, updates) -> None:
+    for index, (item, field, proxy) in enumerate(updates):
+        try:
+            setattr(item, field, pool.move_proxy_to_host(proxy))
+        except BaseException:
+            for _, _, pending in updates[index:]:
+                try:
+                    pool.cancel_proxy(pending)
+                except Exception:
+                    logger.warning(
+                        "Failed to return a CUDA IPC pool lease", exc_info=True
+                    )
+            raise
 
 
 def _create_cuda_ipc_pool(base_gpu_id: int) -> MmItemMemoryPool:

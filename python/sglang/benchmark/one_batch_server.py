@@ -267,8 +267,8 @@ class BenchArgs:
             type=str,
             nargs="+",
             default=("CPU", "GPU"),
-            choices=["CPU", "GPU", "XPU"],
-            help="Profiler activities: CPU, GPU, XPU. use torch profiler.",
+            choices=["CPU", "GPU", "XPU", "MLU"],
+            help="Profiler activities: CPU, GPU, XPU, MLU. use torch profiler.",
         )
         parser.add_argument(
             "--profile-start-step",

@@ -1,5 +1,5 @@
 default_stages: [pre-commit, pre-push, manual]
-exclude: ^(python/sglang/multimodal_gen/csrc|python/sglang/kernels/ops/diffusion/render|python/sglang/kernels/ops/attention/flash_attn/cute|python/sglang/kernels/jit/csrc/diffusion/vsa_block_sparse_sm100|python/sglang/kernels/tlx_ops/)
+exclude: ^(python/sglang/multimodal_gen/csrc|python/sglang/kernels/ops/diffusion/render|python/sglang/kernels/ops/attention/flash_attn/cute|python/sglang/kernels/jit/csrc/diffusion/vsa_block_sparse_sm100|python/sglang/kernels/ops/(gemm/tlx_mm|gemm/tlx_mm_invariance|gemm/tlx_router_gemm|layernorm/tlx_rmsnorm|layernorm/tlx_norm_residual_norm|attention/tlx_qk_norm_rope_kv_cache|moe/tlx_moe)\.py$)
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -135,6 +135,12 @@ repos:
         entry: node docs/scripts/export_commands.mjs
         language: system
         files: ^(docs/src/snippets/(_deployment\.jsx|configs/.*)|docs/cookbook/.*\.mdx|docs/scripts/export_commands\.mjs|python/sglang/cli/_commands/.*)$
+        pass_filenames: false
+      - id: generate-cookbook-model-index
+        name: regenerate the Cookbook model index from page tags
+        entry: node docs/scripts/gen_cookbook_model_index.mjs
+        language: system
+        files: ^docs/(docs\.json|cookbook/.*\.mdx|src/snippets/cookbook/model-index\.jsx|scripts/gen_cookbook_model_index\.mjs)$
         pass_filenames: false
       - id: check-registered-tests
         name: validate registered test CI registries

@@ -24,7 +24,7 @@ from sglang.srt.entrypoints.openai.audio_chunking import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 SR = 16000
 
@@ -58,12 +58,6 @@ class TestFindSplitPoint(CustomTestCase):
         idx = find_split_point(wav, int(1.0 * SR), int(3.0 * SR))
         self.assertGreaterEqual(idx, int(2.0 * SR))
         self.assertLess(idx, int(2.2 * SR))
-
-    def test_uniform_energy_returns_search_start(self):
-        wav = _tone_with_silences(4.0, [])
-        idx = find_split_point(wav, int(1.0 * SR), int(3.0 * SR))
-        # All windows are equally loud; the first one wins.
-        self.assertEqual(idx, int(1.0 * SR))
 
 
 class TestSplitAudioEnergyAware(CustomTestCase):

@@ -36,8 +36,12 @@ import torch
 import triton
 import triton.language as tl
 
-# Measured on GB300 (K=V=128); any BV keeps the fold bit-identical, re-tune freely.
+from sglang.kernels.arch import current_arch
+
+# Measured on GB300 = 8, SM107 (VR200) = 16 (K=V=128); any BV keeps the fold
+# bit-identical, re-tune freely.
 KDA_FOLD_BLOCK_V = 8
+KDA_FOLD_BLOCK_V_SM107 = 16
 
 
 @triton.jit
@@ -206,7 +210,10 @@ def commit_kda_replayssm_spec(
     num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
+    block_v = (
+        KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
+    )
+    BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:
@@ -289,7 +296,10 @@ def commit_kda_replayssm_spec_all_layers(
     num_layers, num_slots, HV, V, K = checkpoint_state.shape
     B = ssm_state_indices.shape[0]
     BK = triton.next_power_of_2(K)
-    BV = min(triton.next_power_of_2(V), KDA_FOLD_BLOCK_V)
+    block_v = (
+        KDA_FOLD_BLOCK_V_SM107 if current_arch().is_sm(10, 7) else KDA_FOLD_BLOCK_V
+    )
+    BV = min(triton.next_power_of_2(V), block_v)
     grid = (triton.cdiv(V, BV), B, HV * num_layers)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
     if has_track:

@@ -9,8 +9,8 @@ from unittest import mock
 import torch
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
-from sglang.srt.managers.schedule_batch import ReqKvInfo
-from sglang.srt.managers.schedule_policy import PrefillAdder
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     InsertParams,
@@ -180,12 +180,16 @@ class UnifiedRadixCacheStorageFixtures(UnifiedRadixCacheFixtures):
         req.cache_request_handle = req_id
         req.extra_key = extra_key
         req.cache_salt = cache_salt
+        req.media_prefix_identity = f.media_identity
         req.prefix_len = prefix_len
         req.last_node = cache.root_node_handle() if last_node is None else last_node
         joint = cache.match_prefix(
             MatchPrefixParams(
                 key=RadixKey(
-                    array("q", f.key_tokens), extra_key=extra_key, cache_salt=cache_salt
+                    array("q", f.key_tokens),
+                    extra_key=extra_key,
+                    cache_salt=cache_salt,
+                    media_identity=f.media_identity,
                 )
             )
         )
@@ -552,6 +556,7 @@ class UnifiedRadixCacheStorageFixtures(UnifiedRadixCacheFixtures):
             rid=req_id.rid,
             cache_request_handle=req_id,
             prefix_len=sib.device_prefix_len,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(cache_protected_len=sib.device_prefix_len),
         )
         self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req))

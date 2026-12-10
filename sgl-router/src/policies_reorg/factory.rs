@@ -148,7 +148,9 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
             model.policy,
             PolicyKind::PowerOfTwo | PolicyKind::CacheAware | PolicyKind::SessionAware
         ),
-        "reorg routing supports power_of_two, cache_aware, and session_aware"
+        "--policy {} requires --chat-routing legacy; the default routing supports \
+         power_of_two, cache_aware and session_aware",
+        model.policy
     );
     ensure!(
         model.bucket_config.is_none(),
@@ -156,7 +158,7 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
     );
     ensure!(
         model.decode_policy == DecodePolicyKind::PowerOfTwo,
-        "reorg routing requires --decode-policy power_of_two"
+        "--decode-policy legacy_host_affinity requires --chat-routing legacy"
     );
     if let Some(filters) = &model.eligibility {
         ensure!(
@@ -164,17 +166,17 @@ pub fn validate(model: &ModelConfig) -> Result<()> {
                 .filters
                 .iter()
                 .all(|filter| *filter == FilterKind::Overloaded),
-            "reorg routing only supports --filter overloaded"
+            "--filter prefix_cache requires --chat-routing legacy"
         );
     }
     if let Some(affinity) = &model.affinity {
         ensure!(
             !affinity.stable_pair && affinity.session_affinity_mode == SessionAffinityMode::Bucket,
-            "reorg routing uses bucket-scoped sessions without --stable-pair"
+            "--stable-pair and the global-* session affinity modes require --chat-routing legacy"
         );
         ensure!(
             affinity.min_load_choices == 2,
-            "reorg cache fallback requires --min-load-choices 2"
+            "--min-load-choices other than 2 requires --chat-routing legacy"
         );
     }
     Ok(())

@@ -297,6 +297,7 @@ def _loop_worker(rank, path, level, drift_round):
         def __init__(self):
             self.token_to_kv_pool_allocator = allocator
             self.tree_cache = None
+            self.enable_unified_cache_external_linker = False
             self.recv_skipper = None
             self.uocr_runtime = None
             self.device = "cpu"
@@ -313,6 +314,7 @@ def _loop_worker(rank, path, level, drift_round):
                 may_launch=lambda: True,
             )
             self.request_receiver = NS(recv_requests=self._recv_requests)
+            self.flush_wrapper = NS(prepare_pp_probe=lambda vote: False)
             self.metrics_reporter = NS(record_scheduler_active=lambda start: None)
             self.invariant_checker = NS(run=lambda *args: None)
             self.new_token_ratio_tracker = NS(current=0.5)

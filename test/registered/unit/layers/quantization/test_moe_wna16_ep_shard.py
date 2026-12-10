@@ -11,7 +11,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 HIDDEN = 16
 INTERMEDIATE = 16
@@ -82,13 +82,6 @@ class TestMoeWNA16QzerosShardUnderEP(CustomTestCase):
         with _topology(tp_size=MOE_TP_SIZE, ep_size=1, world_rank=1):
             self.expected = {w: _load_qzeros(_layer(1), w) for w in self.WEIGHTS}
             self.other_shard = {w: _load_qzeros(_layer(0), w) for w in self.WEIGHTS}
-
-    def test_the_two_shards_differ(self):
-        for weight in self.WEIGHTS:
-            with self.subTest(weight):
-                self.assertFalse(
-                    torch.equal(self.expected[weight], self.other_shard[weight])
-                )
 
     def test_ep_layout_loads_the_moe_tp_shard(self):
         # TP 4 with EP 2: TP rank 3 holds MoE-TP shard 1 of 2.

@@ -5,6 +5,8 @@ from typing import Dict, List, Optional, Tuple, Type
 from transformers import PreTrainedTokenizerBase
 
 from sglang.srt.entrypoints.openai.protocol import (
+    JSON_RESPONSE_FORMATS,
+    ChatCompletionMessageContentTextPart,
     ChatCompletionRequest,
     ResponsesRequest,
 )
@@ -21,17 +23,23 @@ from sglang.srt.function_call.kimik3_format import (
     strip_response_wrappers,
 )
 from sglang.srt.function_call.muse_glimmer_format import (
+    COMMENTARY_RECIPIENT,
     EOM,
     EOT,
     MAX_CHANNEL_MARKER,
     MESSAGE,
+    REASONING_RECIPIENT,
     RECIPIENT_RE,
     START,
     could_start_header,
     has_atem_markers,
     partial_marker_len,
 )
-from sglang.srt.parser.answer_frame import AnswerFrame, InklingAnswerFrame
+from sglang.srt.parser.answer_frame import (
+    AnswerFrame,
+    InklingAnswerFrame,
+    MuseAnswerFrame,
+)
 from sglang.srt.parser.beam import BeamReasoningDetector
 from sglang.srt.parser.harmony_parser import HarmonyParser
 from sglang.srt.parser.inkling_tokenizer import (
@@ -121,6 +129,19 @@ class BaseReasoningFormatDetector:
 
     def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
         return tokenizer.encode(self.think_end_token, add_special_tokens=False)
+
+    def get_think_end_lookahead_id(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> Optional[int]:
+        """Token that ends the reasoning without belonging to it; None if none."""
+        return None
+
+    def get_optional_think_start_token_id(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> Optional[int]:
+        """Optional reasoning opener; None means reasoning starts with the first token.
+        A token ID allows the model to begin with either reasoning or an answer."""
+        return None
 
     def get_self_opened_think_start_token_ids(
         self, tokenizer: PreTrainedTokenizerBase
@@ -522,6 +543,50 @@ class IQuestQ1ReasoningDetector(BaseReasoningFormatDetector):
         )
 
 
+class Step5Detector(BaseReasoningFormatDetector):
+    """Step5 always reasons first; ``<tool_call>`` also ends the reasoning."""
+
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = True,
+        continue_final_message: bool = False,
+        previous_content: str | list | None = "",
+        force_nonempty_content: bool = False,
+    ):
+        if isinstance(previous_content, list):
+            previous_content = " ".join(
+                part.text
+                for part in previous_content
+                if isinstance(part, ChatCompletionMessageContentTextPart)
+            )
+        super().__init__(
+            "<think>",
+            "</think>",
+            force_reasoning=True,
+            stream_reasoning=stream_reasoning,
+            tool_start_token="<tool_call>",
+            continue_final_message=continue_final_message,
+            previous_content=previous_content or "",
+            force_nonempty_content=force_nonempty_content,
+        )
+        if self._find_tool_start(self.previous_content) != -1:
+            self._in_reasoning = False
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        # The template opens the think block; text after it ends cannot reopen it,
+        # and only a leading <think> is the model's own opening tag.
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=new_text)
+        pending = self._buffer + new_text
+        if not (
+            pending.startswith(self.think_start_token)
+            or self.think_start_token.startswith(pending)
+        ):
+            self.stripped_think_start = True
+        return super()._parse_streaming_increment_impl(new_text)
+
+
 class Qwen3Detector(BaseReasoningFormatDetector):
     """
     Detector for Qwen3 models (e.g., Qwen/Qwen3-235B-A22B).
@@ -569,6 +634,93 @@ class Qwen3Detector(BaseReasoningFormatDetector):
         )
 
 
+class Qwen4ReasoningDetector(BaseReasoningFormatDetector):
+    """Reasoning of Qwen4: the prompt opens the think block and ``</think>`` closes it.
+
+    The generation prompt ends with ``<think>``, or with ``<think></think>`` when
+    thinking is off, so the output never opens a block itself: with thinking off
+    all of it is the answer, and with thinking on only ``</think>`` ends the
+    reasoning. A ``<think>`` or ``<tool_call>`` written inside either part is text.
+    """
+
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = False,
+        continue_final_message: bool = False,
+        previous_content: str = "",
+        force_nonempty_content: bool = False,
+    ):
+        super().__init__(
+            "<think>",
+            "</think>",
+            think_excluded_tokens=[
+                "<tool_call>",
+                "</tool_call>",
+                "<|im_end|>",
+                "<|endoftext|>",
+            ],
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            continue_final_message=continue_final_message,
+            previous_content=previous_content,
+            thinks_internally=True,
+            reasoning_default="enable_thinking",
+            force_nonempty_content=force_nonempty_content,
+        )
+        # A continued assistant message never reopens the block either.
+        self._in_reasoning = force_reasoning and (
+            self.think_end_token not in self.previous_content
+        )
+        # An echoed opening token is dropped only at the very start of the output.
+        self._at_output_start = not self.previous_content
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=text)
+        if self._at_output_start:
+            text = text.removeprefix(self.think_start_token)
+        reasoning_text, _, normal_text = text.partition(self.think_end_token)
+        return StreamingParseResult(
+            reasoning_text=reasoning_text, normal_text=normal_text
+        )
+
+    def _strip_leading_think_start(self, text: str) -> str:
+        return text
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        if not self._in_reasoning:
+            return StreamingParseResult(normal_text=new_text)
+        current_text = self._buffer + new_text
+        if self._at_output_start:
+            if (
+                self.think_start_token.startswith(current_text)
+                and current_text != self.think_start_token
+            ):
+                self._buffer = current_text
+                return StreamingParseResult()
+            current_text = current_text.removeprefix(self.think_start_token)
+            self._at_output_start = False
+
+        reasoning_text, end_token, normal_text = current_text.partition(
+            self.think_end_token
+        )
+        if end_token:
+            self._buffer = ""
+            self._in_reasoning = False
+            return StreamingParseResult(
+                reasoning_text=reasoning_text, normal_text=normal_text
+            )
+        if not self.stream_reasoning:
+            self._buffer = current_text
+            return StreamingParseResult()
+        holdback = self._ends_with_partial_token(current_text, self.think_end_token)
+        self._buffer = current_text[len(current_text) - holdback :]
+        return StreamingParseResult(
+            reasoning_text=current_text[: len(current_text) - holdback]
+        )
+
+
 class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
     """Reasoning of ERNIE 5.5 Flash: ``<ernie:think> ... </ernie:think>``.
 
@@ -582,6 +734,7 @@ class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
         continue_final_message: bool = False,
         previous_content: str = "",
         force_nonempty_content: bool = False,
+        prompt_closed_reasoning: bool = False,
     ):
         super().__init__(
             "<ernie:think>",
@@ -601,6 +754,9 @@ class Ernie5_5ReasoningDetector(BaseReasoningFormatDetector):
             reasoning_default="enable_thinking",
             force_nonempty_content=force_nonempty_content,
         )
+        if continue_final_message and prompt_closed_reasoning:
+            # Other renderers append the prefix as is, left to the base detection.
+            self._in_reasoning = False
 
 
 class KimiDetector(BaseReasoningFormatDetector):
@@ -1377,6 +1533,25 @@ class MiniMaxM3Detector(BaseReasoningFormatDetector):
         return super().parse_streaming_increment(new_text)
 
 
+def _single_token_id(tokenizer: PreTrainedTokenizerBase, marker: str) -> Optional[int]:
+    # mistral-common encodes marker text as plain pieces ([/THINK] -> "[/", "TH",
+    # "INK", "]"), while the model emits the marker as one control token.
+    token_id = tokenizer.convert_tokens_to_ids(marker)
+    if (
+        isinstance(token_id, int)
+        and tokenizer.convert_ids_to_tokens(token_id) == marker
+    ):
+        return token_id
+    return None
+
+
+# The tool-call framing the Mistral tool parser accepts, including the forms
+# streaming leaves without their closing "]".
+_MISTRAL_TOOL_CALLS = "[TOOL_CALLS"
+_MISTRAL_ARGS = "[ARGS"
+_JSON_VALUE_START = re.compile(r"[{\[]")
+
+
 class MistralDetector(BaseReasoningFormatDetector):
     """
     Detector for Mistral models with reasoning (e.g., Mistral-Small-4-119B-2603).
@@ -1395,16 +1570,153 @@ class MistralDetector(BaseReasoningFormatDetector):
         previous_content: str = "",
         force_nonempty_content: bool = False,
     ):
+        # The model opens its own [THINK] block; forcing reasoning would route a
+        # think-free reply (e.g. under a JSON response_format) into reasoning.
         super().__init__(
             "[THINK]",
             "[/THINK]",
-            force_reasoning=force_reasoning,
+            force_reasoning=False,
             stream_reasoning=stream_reasoning,
             continue_final_message=continue_final_message,
             previous_content=previous_content,
             reasoning_default="mistral",
             force_nonempty_content=force_nonempty_content,
         )
+        self._pending_reasoning = ""
+        # Tool-call framing: reasoning markers in a payload's JSON strings are
+        # argument text.
+        self._in_tool_header = False
+        self._payload_depth = 0
+        self._payload_in_string = False
+        self._payload_escaped = False
+        if self.previous_content:
+            # A continued message may close and reopen blocks; its last marker counts.
+            self._in_reasoning = False
+            self._split(self.previous_content, hold_partial=False)
+
+    def get_think_end_token_ids(self, tokenizer: PreTrainedTokenizerBase) -> List[int]:
+        token_id = _single_token_id(tokenizer, self.think_end_token)
+        if token_id is None:
+            return super().get_think_end_token_ids(tokenizer)
+        return [token_id]
+
+    def get_optional_think_start_token_id(
+        self, tokenizer: PreTrainedTokenizerBase
+    ) -> Optional[int]:
+        return _single_token_id(tokenizer, self.think_start_token)
+
+    def _split(self, text: str, hold_partial: bool) -> StreamingParseResult:
+        reasoning, normal = [], []
+        while text:
+            end, marker = self._scan(text, hold_partial)
+            (reasoning if self._in_reasoning else normal).append(text[:end])
+            text = text[end:]
+            if marker is not None:
+                text = text[len(marker) :]
+                self._enter(marker, normal)
+            elif end == 0:
+                break
+        self._buffer = text
+        return StreamingParseResult(
+            normal_text="".join(normal), reasoning_text="".join(reasoning)
+        )
+
+    def _scan(self, text: str, hold_partial: bool) -> Tuple[int, Optional[str]]:
+        """Length of content before the next marker, and that marker; None with
+        a held-back tail, or where a tool-call payload starts or ends."""
+        think = (self.think_start_token, self.think_end_token)
+        if self._in_reasoning:
+            return self._find_marker(text, think, hold_partial)
+        if self._payload_depth:
+            return self._scan_payload(text, hold_partial)
+        if not self._in_tool_header:
+            return self._find_marker(text, think + (_MISTRAL_TOOL_CALLS,), hold_partial)
+        end, marker = self._find_marker(
+            text, think + (_MISTRAL_TOOL_CALLS, _MISTRAL_ARGS), hold_partial
+        )
+        payload = _JSON_VALUE_START.search(text, 0, end)
+        if payload is None:
+            return end, marker
+        self._in_tool_header = False
+        self._payload_depth = 1
+        return payload.end(), None
+
+    def _find_marker(
+        self, text: str, markers: Tuple[str, ...], hold_partial: bool
+    ) -> Tuple[int, Optional[str]]:
+        hits = [(text.find(m), m) for m in markers if m in text]
+        if hits:
+            return min(hits)
+        keep = (
+            max(self._ends_with_partial_token(text, m) for m in markers)
+            if hold_partial
+            else 0
+        )
+        return len(text) - keep, None
+
+    def _scan_payload(self, text: str, hold_partial: bool) -> Tuple[int, Optional[str]]:
+        think = (self.think_start_token, self.think_end_token)
+        for i, ch in enumerate(text):
+            if self._payload_in_string:
+                if self._payload_escaped:
+                    self._payload_escaped = False
+                elif ch == "\\":
+                    self._payload_escaped = True
+                elif ch == '"':
+                    self._payload_in_string = False
+                continue
+            if ch == "[":
+                # Outside strings a marker is not JSON, so it still ends a malformed payload.
+                for marker in think:
+                    head = text[i : i + len(marker)]
+                    if head == marker:
+                        return i, marker
+                    if (
+                        hold_partial
+                        and len(head) < len(marker)
+                        and marker.startswith(head)
+                    ):
+                        return i, None
+            if ch == '"':
+                self._payload_in_string = True
+            elif ch in "{[":
+                self._payload_depth += 1
+            elif ch in "}]":
+                self._payload_depth -= 1
+                if self._payload_depth == 0:
+                    return i + 1, None
+        return len(text), None
+
+    def _enter(self, marker: str, normal: List[str]) -> None:
+        if marker in (_MISTRAL_TOOL_CALLS, _MISTRAL_ARGS):
+            normal.append(marker)
+            self._in_tool_header = True
+            return
+        self._in_reasoning = marker == self.think_start_token
+        self._in_tool_header = False
+        self._payload_depth = 0
+        self._payload_in_string = False
+        self._payload_escaped = False
+
+    def _detect_and_parse_impl(self, text: str) -> StreamingParseResult:
+        return self._split(text, hold_partial=False)
+
+    def _parse_streaming_increment_impl(self, new_text: str) -> StreamingParseResult:
+        ret = self._split(self._buffer + new_text, hold_partial=True)
+        if not self.stream_reasoning:
+            self._pending_reasoning += ret.reasoning_text
+            ret.reasoning_text = ""
+            if not self._in_reasoning:
+                ret.reasoning_text, self._pending_reasoning = (
+                    self._pending_reasoning,
+                    "",
+                )
+        return ret
+
+    def finish(self) -> StreamingParseResult:
+        self._buffer = self._pending_reasoning + self._buffer
+        self._pending_reasoning = ""
+        return super().finish()
 
 
 class HunyuanDetector(BaseReasoningFormatDetector):
@@ -2246,6 +2558,9 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
     terminator and the partial body is still attributed to whichever channel was open.
     """
 
+    def get_answer_frame(self) -> Optional[AnswerFrame]:
+        return MuseAnswerFrame()
+
     def __init__(
         self,
         stream_reasoning: bool = True,
@@ -2254,6 +2569,7 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         previous_content: str = "",
         force_nonempty_content: bool = False,
         tool_call_parser_active: bool = False,
+        commentary_is_reasoning: bool = False,
     ):
         super().__init__(
             " to=self" + MESSAGE,
@@ -2270,9 +2586,16 @@ class MuseGlimmerDetector(BaseReasoningFormatDetector):
         self._pending_reasoning = ""
         self._tool_call_parser_active = tool_call_parser_active
         self._saw_reasoning_block = False
+        # With constrained output the visible content is the constrained answer
+        # alone, so `to=commentary` updates are returned as reasoning instead.
+        self._reasoning_recipients = (
+            (REASONING_RECIPIENT, COMMENTARY_RECIPIENT)
+            if commentary_is_reasoning
+            else (REASONING_RECIPIENT,)
+        )
 
     def _sink(self, recipient: Optional[str]) -> str:
-        return "reasoning" if recipient == "self" else "normal"
+        return "reasoning" if recipient in self._reasoning_recipients else "normal"
 
     def _consume(self, flush: bool, preserve_channels: bool = False) -> Tuple[str, str]:
         """Drain self._buffer into (reasoning, normal).
@@ -2454,6 +2777,7 @@ class ReasoningParser:
         "poolside_v1": _PoolsideV1Detector,
         "qwen3": Qwen3Detector,
         "qwen3-thinking": Qwen3Detector,
+        "qwen4": Qwen4ReasoningDetector,
         "ernie55": Ernie5_5ReasoningDetector,
         "minimax": Qwen3Detector,
         "minimax-append-think": MiniMaxAppendThinkDetector,
@@ -2461,6 +2785,7 @@ class ReasoningParser:
         "nanbeige": Qwen3Detector,
         "step3": DeepSeekR1Detector,
         "step3p5": DeepSeekR1Detector,
+        "step5": Step5Detector,
         "mistral": MistralDetector,
         "nemotron_3": Nemotron3Detector,
         "granite_thinking_parser": GraniteThinkingDetector,
@@ -2527,7 +2852,7 @@ class ReasoningParser:
             and request.messages[-1].role == "assistant"
         ):
             kwargs["continue_final_message"] = True
-            kwargs["previous_content"] = request.messages[-1].content
+            kwargs["previous_content"] = request.continuation_prefix()
 
         if chat_template_kwargs.get("force_nonempty_content") is True:
             kwargs["force_nonempty_content"] = True
@@ -2557,10 +2882,35 @@ class ReasoningParser:
             if "tokenizer" in sig.parameters:
                 kwargs["tokenizer"] = tokenizer
 
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and request._prompt_closed_reasoning
+            and "prompt_closed_reasoning"
+            in inspect.signature(detector_class).parameters
+        ):
+            kwargs["prompt_closed_reasoning"] = True
+
         if tool_call_parser_active:
             sig = inspect.signature(detector_class)
             if "tool_call_parser_active" in sig.parameters:
                 kwargs["tool_call_parser_active"] = True
+        if (
+            isinstance(request, ChatCompletionRequest)
+            and (
+                request.regex is not None
+                or request.ebnf is not None
+                or (
+                    request.response_format is not None
+                    and request.response_format.type in JSON_RESPONSE_FORMATS
+                )
+            )
+        ) or (
+            isinstance(request, ResponsesRequest)
+            and request.has_json_schema_constraint()
+        ):
+            sig = inspect.signature(detector_class)
+            if "commentary_is_reasoning" in sig.parameters:
+                kwargs["commentary_is_reasoning"] = True
 
         if prefix is None:
             prefix = getattr(request, "_response_parser_prefix", "")
