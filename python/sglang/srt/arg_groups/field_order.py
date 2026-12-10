@@ -605,5 +605,9 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "enable_fault_tolerance",
+    "fault_tolerance_on_error_strategy",
+    "fault_tolerance_timeout",
+    "fault_tolerance_pause_timeout",
 )
 # fmt: on

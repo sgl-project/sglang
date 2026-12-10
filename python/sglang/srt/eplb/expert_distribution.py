@@ -242,7 +242,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def adopt_single_pass_gatherers(self, previous: ExpertDistributionRecorder):
         """Take over ``previous``'s gatherers, which a kept decode graph writes.
-        Shrink only: a grow recaptures and needs gatherers at its own width."""
+        A grow recaptures and needs new gatherers at its expanded width."""
         if not isinstance(previous, _ExpertDistributionRecorderReal):
             return
         kept = previous._single_pass_gatherers
