@@ -111,6 +111,7 @@ class TestPrefillAdder(CustomTestCase):
         )
         tree_cache.buffer_pipeline = None
         tree_cache.window_checkpoint_interval.return_value = 0
+        tree_cache.window_reprefill_tail_tokens.return_value = 0
         tree_cache.logical_page_size = 1
         return tree_cache
 
@@ -1943,7 +1944,7 @@ class TestPrefillAdder(CustomTestCase):
         # BUG REGRESSION. Matching the session's next turn, before admission,
         # must not mark the row in use, or the continuation and turn deadlock.
         next_turn = SimpleNamespace(
-            session=turn.session, kv=ReqKvInfo(), to_finish=None
+            session=turn.session, kv=ReqKvInfo(), to_finish=None, shares_history=False
         )
         self.assertIsNotNone(
             session.try_match_prefix(SimpleNamespace(req=next_turn, key=list(range(4))))
