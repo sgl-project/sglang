@@ -921,6 +921,13 @@ class DSANPUIndexerMixin:
                     cu_seqlens_q = getattr(_fm, "quant_indexer_cu_seqlens_q", None)
                     seqused_k = getattr(_fm, "quant_indexer_seqused_k", None)
                     metadata = getattr(_fm, "quant_indexer_metadata", None)
+                    if shard is not None:
+                        # The backend pre-plan above is full-width, but the
+                        # query is sharded per TP rank (prefill token shard or
+                        # decode/verify request shard). cu_seqlens_q /
+                        # seqused_k / metadata must be derived from the LOCAL
+                        # (shard) seqlens -- force the inline fallback below.
+                        cu_seqlens_q = seqused_k = metadata = None
                     if metadata is None:
                         cum_q = actual_seq_lengths_q.to(torch.int32)  # (b,) cumsum
                         cu_seqlens_q = torch.cat([cum_q.new_zeros(1), cum_q])

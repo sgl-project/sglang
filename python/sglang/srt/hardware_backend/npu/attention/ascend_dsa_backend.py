@@ -476,12 +476,31 @@ def _get_topk_npu(
     pool = get_token_to_kv_pool()
     kv = pool.layer_router.read(layer_id)
     pool, layer_id = kv.view, kv.view_layer_id
+    from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_MXFP4,
+        QUANT_MODE_MXFP8,
+        QUANT_MODE_TOKEN_FP8,
+        QUANT_MODE_TOKEN_INT8,
+    )
+
+    # Drive the recipe off the pool's resolved quant mode. Relying on the
+    # _quantize_npu_indexer_activation default (added for the v2 path) would
+    # silently re-quantize this legacy pool_key_indexer path with MXFP8.
+    pool_quant_mode = getattr(pool, "indexer_quant_mode", None)
+    if pool_quant_mode in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+        raise NotImplementedError(
+            "The kpool-compressed DSA indexer (pool_key_indexer) does not "
+            "support the v2 MX quantized-indexer recipes (mxfp8 / fp4_e2m1). "
+            "Use a token-wise recipe (--indexer-kv-cache-dtype=fp8_e4m3 or "
+            "int8) or disable the quantized indexer."
+        )
+
     quant_mode = -1  # unquant BF16
     weights_dtype = torch.bfloat16
-    if pool.indexer_kv_store_int8:
+    if pool_quant_mode == QUANT_MODE_TOKEN_INT8:
         quant_mode = 2  # INT8 quant
         weights_dtype = torch.float16
-    elif pool.indexer_quant:
+    elif pool_quant_mode == QUANT_MODE_TOKEN_FP8:
         quant_mode = 0  # FP8 per-token-head quant
 
     indexer_kwargs = {}
@@ -496,6 +515,7 @@ def _get_topk_npu(
             pool.index_k_store_dtype,
             pool.index_k_scale_dtype,
             kpool_query=True,
+            quant_mode=pool_quant_mode,
         )
         if quant_mode == 2:
             # PI requires positive descales, including padding rows.

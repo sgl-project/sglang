@@ -1116,7 +1116,12 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     self.index_k_buffer = torch.zeros(
                         (
                             self.num_indexer_layers,
-                            self.size // (self.page_size * self.index_kpool) + self.index_page_padding,
+                            # index_size, not self.size: under DCP the index KV
+                            # is replicated and written at the allocator-global
+                            # loc (up to index_size == size * dcp_size), so the
+                            # buffer must span index_size rows (pre-PR used
+                            # index_size too; the OOB guard below does as well).
+                            self.index_size // (self.page_size * self.index_kpool) + self.index_page_padding,
                             self.page_size,
                             1,
                             self.index_head_dim // 2,
@@ -1129,7 +1134,9 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     self.index_k_buffer = torch.zeros(
                         (
                             self.num_indexer_layers,
-                            self.size // (self.page_size * self.index_kpool) + self.index_page_padding,
+                            # index_size, not self.size: see the MXFP4 branch
+                            # above -- under DCP the write loc reaches index_size.
+                            self.index_size // (self.page_size * self.index_kpool) + self.index_page_padding,
                             self.page_size,
                             1,
                             self.index_head_dim,
@@ -1423,13 +1430,16 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
         buf = self.index_k_scale_buffer[self._get_indexer_slot(layer_id)]
-        if self.indexer_quant_mode in (
-            QUANT_MODE_TOKEN_INT8,
-            QUANT_MODE_TOKEN_FP8,
-        ):
-            # Token-wise scale, one per token-head: FP16 (mode 0) or FP32
-            # (quant_mode 1, v2), k_descale (block_num, block_size, k_n, 1).
+        if self.indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
+            # v1 op (npu_quant_lightning_indexer): per-token FP16 scale,
+            # k_descale (block_num, block_size, k_n, 1) as allocated.
             return buf
+        if self.indexer_quant_mode == QUANT_MODE_TOKEN_FP8:
+            # v2 op (quant_lightning_indexer, mode 1): per-token FP32 scale,
+            # k_descale (block_num, block_size, k_n). The buffer stores a
+            # trailing (1,) (one scale per token-head); squeeze it to match
+            # the op contract, mirroring the query descale's squeeze(-1).
+            return buf.squeeze(-1)
         # E8M0 view of the raw byte storage: (block_num, block_size, k_n, d/64, 2),
         # the k_descale layout quant_lightning_indexer (v2) expects with
         # quant_mode 3/5 and layout_k PA_BBND.
