@@ -6,9 +6,11 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.test.ascend.test_ascend_utils import maybe_stub_modules
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=5, suite="extra-a-test-npu")
+maybe_stub_modules("torch_npu", "sgl_kernel_npu")
 
 
 class TestNpuHybridPleCommit(unittest.TestCase):
