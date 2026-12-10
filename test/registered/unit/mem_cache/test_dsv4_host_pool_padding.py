@@ -18,7 +18,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
-# DeepSeek-V4.1-Flash's C128 indexer pool: 3 layers of 8,704-byte page rows, so a
+# DeepSeek-V4.1-Flash's C2 indexer pool: 3 layers of 8,704-byte page rows, so a
 # page is 26,112 B, 6.375 blocks of 4 KiB.
 LAYERS, ITEM_BYTES, PAGES, SLOT_PAGE_SIZE = 3, 8704, 8, 4
 
@@ -37,7 +37,7 @@ class TestDeepSeekV4HostPoolPadding(CustomTestCase):
             get_context().override_server_args(),
         ):
             host = DeepSeekV4PagedHostPool(
-                pool_name="deepseek_v4_c128_indexer",
+                pool_name=PoolName.DEEPSEEK_V4_C2_INDEXER,
                 device_buffers=device_buffers,
                 item_bytes=ITEM_BYTES,
                 num_host_pages=pages,
@@ -98,6 +98,28 @@ class TestDeepSeekV4HostPoolPadding(CustomTestCase):
         )
         self.assertEqual(raw[:, host.page_bytes :].count_nonzero().item(), 0)
 
+    def test_mooncake_registers_every_padded_page(self):
+        """A pool padded for NIXL keeps its layout when Mooncake is attached
+        later, so Mooncake registers up to the end of the last page."""
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            MooncakeBaseStore,
+        )
+
+        for direct_io, last_page_end in (
+            ("1", (PAGES - 1) * 7 * 4096 + LAYERS * ITEM_BYTES),
+            ("0", PAGES * LAYERS * ITEM_BYTES),
+        ):
+            with self.subTest(direct_io=direct_io):
+                host, _ = self._pool(direct_io)
+                store = mock.Mock()
+                store.register_buffer.return_value = 0
+                MooncakeBaseStore.register_buffer(
+                    mock.Mock(store=store), host.kv_buffer
+                )
+                store.register_buffer.assert_called_once_with(
+                    host.kv_buffer.data_ptr(), last_page_end
+                )
+
     def test_nixl_odirect_round_trip_is_zero_copy(self):
         """HiCacheNixl moves the padded pages in place under O_DIRECT, more than
         a bounce buffer's 128 at a time, and each file is the page's whole blocks."""
@@ -113,7 +135,13 @@ class TestDeepSeekV4HostPoolPadding(CustomTestCase):
 
         pages, moved = 400, 200
         host, _ = self._pool(direct_io="1", pages=pages)
-        with mock.patch.dict(os.environ, {"SGLANG_HICACHE_NIXL_USE_DIRECT_IO": "1"}):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_HICACHE_NIXL_USE_DIRECT_IO": "1",
+                "SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR": test_dir,
+            },
+        ):
             storage_config = HiCacheStorageConfig(
                 tp_rank=0,
                 tp_size=1,
@@ -125,7 +153,10 @@ class TestDeepSeekV4HostPoolPadding(CustomTestCase):
                 is_page_first_layout=True,
                 model_name="test_model",
                 enable_storage_metrics=False,
-                extra_config={"plugin": {"posix": {"active": True}}},
+                extra_config={
+                    "plugin": {"posix": {"active": True}},
+                    "l3_cleaner_enabled": False,
+                },
             )
             try:
                 cache = HiCacheNixl(storage_config=storage_config, file_path=test_dir)

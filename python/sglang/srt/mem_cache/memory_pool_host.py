@@ -343,34 +343,35 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 allocator=self.allocator,
                 registration_granularity_bytes=self.layer_num * self.item_bytes,
             )
-        elif self.page_stride_bytes != self.page_bytes:
-            logger.info(
-                "V4 paged pool '%s': page stride %d bytes for %d-byte pages "
-                "(%.2f GB of padding) for the storage backend.",
-                self.pool_name,
-                self.page_stride_bytes,
-                self.page_bytes,
-                num_host_pages * (self.page_stride_bytes - self.page_bytes) / 1e9,
-            )
-            self.kv_buffer = alloc_padded_pages(
-                alloc_func,
-                (self.layer_num, 1, self.item_bytes),
-                num_host_pages,
-                self.page_stride_bytes,
-                self.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
         elif self.layout == "page_first_direct":
-            self.kv_buffer = alloc_func(
-                (num_host_pages, self.layer_num, 1, self.item_bytes),
-                dtype=self.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-                registration_granularity_bytes=self.layer_num * self.item_bytes,
-            )
+            if self.page_stride_bytes != self.page_bytes:
+                logger.info(
+                    "V4 paged pool '%s': page stride %d bytes for %d-byte pages "
+                    "(%.2f GB of padding) for the storage backend.",
+                    self.pool_name,
+                    self.page_stride_bytes,
+                    self.page_bytes,
+                    num_host_pages * (self.page_stride_bytes - self.page_bytes) / 1e9,
+                )
+                self.kv_buffer = alloc_padded_pages(
+                    alloc_func,
+                    (self.layer_num, 1, self.item_bytes),
+                    num_host_pages,
+                    self.page_stride_bytes,
+                    self.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
+            else:
+                self.kv_buffer = alloc_func(
+                    (num_host_pages, self.layer_num, 1, self.item_bytes),
+                    dtype=self.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                    registration_granularity_bytes=self.layer_num * self.item_bytes,
+                )
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
 
