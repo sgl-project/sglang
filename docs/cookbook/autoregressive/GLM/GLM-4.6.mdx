@@ -2,6 +2,7 @@
 title: GLM-4.6
 metatags:
     description: "Deploy GLM-4.6 with SGLang - 200K context window, superior coding, advanced reasoning, and enhanced agentic capabilities."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

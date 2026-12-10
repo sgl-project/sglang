@@ -2,6 +2,7 @@
 title: EmbeddingGemma 2
 description: Serve Google's multimodal EmbeddingGemma 2 model (text, image, video, audio) with SGLang.
 tag: NEW
+modalities: [text]
 ---
 
 ## Overview
@@ -25,7 +26,7 @@ SGLang detects the `EmbeddingGemma2Model` architecture and configures it automat
 
 ## Prerequisites
 
-- An NVIDIA CUDA GPU. The model weighs about 1.5 GB in BF16, so any data-center GPU works.
+- An NVIDIA CUDA GPU or Intel Xeon CPU. The model weighs about 1.5 GB in BF16.
 - A Transformers build that includes EmbeddingGemma 2 (`model_type: embedding_gemma2`). Older releases fail at startup with `Transformers does not recognize this architecture`.
 - An SGLang build that includes EmbeddingGemma 2 support:
 
@@ -40,6 +41,16 @@ Run the model in BF16 (the checkpoint default) or FP32. Do not use FP16: the mod
 ```bash
 sglang serve \
   --model-path google/embeddinggemma-2 \
+  --host 0.0.0.0
+```
+
+On Intel Xeon CPUs:
+
+```bash
+sglang serve \
+  --model-path google/embeddinggemma-2 \
+  --device cpu \
+  --disable-overlap-schedule \
   --host 0.0.0.0
 ```
 
@@ -165,11 +176,11 @@ Each input item produces one embedding. In this API, an item carries at most one
 
 ## Input limits
 
-All modalities share the 8,192-token context. Requests that exceed it fail with HTTP 400 (`The input (N tokens) is longer than the model's context length (8192 tokens).`).
+All modalities share the 8,192-token context, of which a request's input may use 8,186 tokens. Longer requests fail with HTTP 400 (`Input length (N tokens) exceeds the maximum allowed length (8186 tokens). This model's maximum context length is 8186 tokens on this server. ...`); requests with images, video, or audio get a `Multimodal prompt is too long after expanding multimodal tokens.` prefix.
 
 | Modality | Cost | Max, single modality |
 | :-- | :-- | :-- |
-| Text | 1 token per subword | 8,192 tokens |
+| Text | 1 token per subword | 8,186 tokens |
 | Image | up to 280 tokens per image | about 29 images |
 | Video | up to 140 tokens per sampled frame | about 58 frames |
 | Audio | 25 tokens per second | about 327 seconds |

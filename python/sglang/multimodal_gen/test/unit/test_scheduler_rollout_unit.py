@@ -653,7 +653,6 @@ class TestSchedulerFlowGRPOStepAlignmentUnit(unittest.TestCase):
 
         # --- Part 2: rollout_return_step_indices gates dit trajectory append ---
         lat = torch.zeros(1, 4, 8, 8)
-        ts = torch.tensor(0.5)
 
         def _recorded_steps(return_step_indices: list[int] | None) -> list[int]:
             # Three loop steps, then the final latent appended at step_index=T=3.
