@@ -5,7 +5,7 @@ import json
 import math
 import os
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from typing import Any, ClassVar
 
@@ -1307,6 +1307,21 @@ class PipelineConfig:
                 # If it's a nested ModelConfig, update it recursively
                 if isinstance(current_value, ModelConfig):
                     current_value.update_model_config(new_value)
+                elif isinstance(current_value, CFGPolicy) and isinstance(
+                    new_value, dict
+                ):
+                    unknown = new_value.keys() - {"parallel_uses_serial_arithmetic"}
+                    if unknown:
+                        raise ValueError(
+                            f"Unknown cfg_policy settings: {sorted(unknown)}"
+                        )
+                    if not isinstance(
+                        new_value.get("parallel_uses_serial_arithmetic", False), bool
+                    ):
+                        raise ValueError(
+                            "cfg_policy.parallel_uses_serial_arithmetic must be a boolean"
+                        )
+                    setattr(self, key, replace(current_value, **new_value))
                 elif isinstance(current_value, tuple) and all(
                     isinstance(v, ModelConfig) for v in current_value
                 ):

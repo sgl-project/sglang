@@ -1,10 +1,18 @@
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
+from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_T2V_A14B_Config
+from sglang.multimodal_gen.configs.pipeline_configs.zimage import (
+    ZImageCFGPolicy,
+    ZImagePipelineConfig,
+)
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
@@ -21,6 +29,44 @@ class _PipelineConfig:
 
     def postprocess_cfg_noise(self, batch, noise_pred, noise_pred_cond):
         return noise_pred
+
+
+class TestCFGPolicyConfig(unittest.TestCase):
+    def test_load_serial_cfg_with_single_rank_vae(self):
+        config = Wan2_2_T2V_A14B_Config()
+        self.assertFalse(config.cfg_policy.parallel_uses_serial_arithmetic)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "wan22.cfg.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "cfg_policy": {"parallel_uses_serial_arithmetic": True},
+                        "vae_config": {"use_parallel_decode": False},
+                    }
+                )
+            )
+            config.load_from_json(str(path))
+
+        self.assertIsInstance(config.cfg_policy, CFGPolicy)
+        self.assertTrue(config.cfg_policy.parallel_uses_serial_arithmetic)
+        self.assertFalse(config.vae_config.use_parallel_decode)
+
+    def test_cfg_policy_merge_preserves_model_policy_type(self):
+        config = ZImagePipelineConfig()
+        config.update_pipeline_config(
+            {"cfg_policy": {"parallel_uses_serial_arithmetic": True}}
+        )
+        self.assertIsInstance(config.cfg_policy, ZImageCFGPolicy)
+
+    def test_cfg_policy_rejects_malformed_options(self):
+        for override in (
+            {"parallel_uses_serial_arithmetic": "false"},
+            {"branches": []},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                Wan2_2_T2V_A14B_Config().update_pipeline_config(
+                    {"cfg_policy": override}
+                )
 
 
 class TestCFGGating(unittest.TestCase):
