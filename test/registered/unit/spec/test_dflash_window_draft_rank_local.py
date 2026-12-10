@@ -46,7 +46,9 @@ def _server(
     draft_backend="cutedsl_mla",
     unified_memory=False,
     megakernel=False,
+    kv_ring=False,
 ):
+    """``kv_ring``: SGLANG_ENABLE_DFLASH_DRAFT_KV_RING; None leaves it unset."""
     spec = SimpleNamespace(
         speculative_draft_window_size=draft_window_size,
         speculative_draft_attention_backend=draft_backend,
@@ -67,6 +69,11 @@ def _server(
         ),
         patch.object(
             model_config, "_nvidia_megakernel_enabled", return_value=megakernel
+        ),
+        (
+            contextlib.nullcontext()
+            if kv_ring is None
+            else envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.override(kv_ring)
         ),
     ):
         yield
@@ -145,6 +152,9 @@ class TestDFlashWindowDraftRankLocal(CustomTestCase):
             # The DCP-sharded draft KV ring keeps the DCP draft attention.
             with envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.override(True):
                 self.assertFalse(dflash_draft_attends_rank_local(_draft(), 8))
+        # The KV ring is on by default, so by default it is the one that runs.
+        with _server(kv_ring=None):
+            self.assertFalse(dflash_draft_attends_rank_local(_draft(), 8))
 
     def test_rocm_keeps_its_rank_sharded_window_verify(self):
         with _server(), patch.object(model_config, "is_hip", return_value=True):
