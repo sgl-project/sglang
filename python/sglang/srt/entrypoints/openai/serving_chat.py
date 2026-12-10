@@ -56,6 +56,7 @@ from sglang.srt.entrypoints.openai.parallel_prompt_encode import (
     parallel_prompt_encode,
 )
 from sglang.srt.entrypoints.openai.protocol import (
+    JSON_RESPONSE_FORMATS,
     ChatCompletionMessageContentTextPart,
     ChatCompletionMessageContentVideoPart,
     ChatCompletionMessageGenericParam,
@@ -128,6 +129,7 @@ from sglang.srt.parser.hunyuan_reasoning import (
 from sglang.srt.parser.jinja_template_utils import (
     MEDIA_URL_PART_TYPES,
     jinja_template_reads_reasoning_content,
+    jinja_template_reads_variable,
     process_content_for_template_format,
 )
 from sglang.srt.parser.python_chat_template import render_chat_segments
@@ -148,6 +150,8 @@ from sglang.srt.parser.response_template import (
 )
 from sglang.srt.parser.template_detection import detect_inline_system_support
 from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_OFF,
+    set_request_answer_frame,
     set_request_reasoning_end_token_ids,
     set_request_reasoning_in_grammar,
     set_request_reasoning_open,
@@ -243,6 +247,17 @@ def normalize_assistant_tool_call_arguments(
             except ValueError:
                 if strict:
                     raise
+
+
+def _inject_supernode_peer_hint(
+    raw_request: Optional[Request], sampling_params: dict[str, Any]
+) -> None:
+    peer_hint = raw_request.headers.get("x-sgl-supernode-peer") if raw_request else None
+    if peer_hint and len(peer_hint) <= 256:
+        sampling_params["custom_params"] = {
+            **(sampling_params.get("custom_params") or {}),
+            "supernode_peer": peer_hint,
+        }
 
 
 def _extract_max_dynamic_patch(request: ChatCompletionRequest):
@@ -491,8 +506,24 @@ class OpenAIServingChat(OpenAIServingBase):
         self._uses_mistral_common_tokenizer = is_mistral_common_tokenizer(
             self.tokenizer_manager.tokenizer
         )
-        self._template_reads_reasoning_content = (
-            self._chat_template_reads_reasoning_content()
+        self._template_reads_reasoning_content = jinja_template_reads_reasoning_content(
+            self._default_chat_template()
+        )
+        # An answer frame that constrains only the answer needs the template to
+        # state the requested format; without that the grammar stays unframed.
+        answer_frame = (
+            self._reasoning_detector.get_answer_frame()
+            if self._reasoning_detector is not None
+            else None
+        )
+        self._template_states_response_format = (
+            answer_frame is not None and answer_frame.reads_format_from_template
+        )
+        self._answer_frame_off = (
+            self._template_states_response_format
+            and not jinja_template_reads_variable(
+                self._default_chat_template(), "response_format"
+            )
         )
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
@@ -533,11 +564,33 @@ class OpenAIServingChat(OpenAIServingBase):
             # nothing; keep the long-standing text path.
             return False
 
-    def _chat_template_reads_reasoning_content(self) -> bool:
+    def _default_chat_template(self) -> Optional[str]:
         template = self.default_chat_template_kwargs.get("chat_template")
         if template is None and self.tokenizer_manager.tokenizer is not None:
             template = self.tokenizer_manager.tokenizer.chat_template
-        return jinja_template_reads_reasoning_content(template)
+        return template
+
+    def _template_response_format(
+        self, request: ChatCompletionRequest
+    ) -> Optional[dict]:
+        """The JSON response_format the chat template states to the model, only
+        for an answer frame that relies on it; every other template renders as
+        before."""
+        response_format = request.response_format
+        if (
+            not self._template_states_response_format
+            or response_format is None
+            or response_format.type not in JSON_RESPONSE_FORMATS
+        ):
+            return None
+        return response_format.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+    def _set_answer_frame_off(self, sampling_params: dict) -> None:
+        if self._answer_frame_off and any(
+            sampling_params.get(key) is not None
+            for key in ("json_schema", "regex", "ebnf")
+        ):
+            set_request_answer_frame(sampling_params, ANSWER_FRAME_OFF)
 
     def _handle_last_assistant_message(
         self,
@@ -1341,6 +1394,7 @@ class OpenAIServingChat(OpenAIServingBase):
         set_request_reasoning_end_token_ids(
             sampling_params, processed_messages.reasoning_end_token_ids
         )
+        self._set_answer_frame_off(sampling_params)
         set_request_reasoning_open(
             sampling_params,
             processed_messages.require_reasoning
@@ -1360,6 +1414,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # Extract custom labels from raw request headers
         custom_labels = self.extract_custom_labels(raw_request)
+        _inject_supernode_peer_hint(raw_request, sampling_params)
 
         # Extract routed_dp_rank from header (has higher priority than body)
         effective_routed_dp_rank = self.extract_routed_dp_rank_from_header(
@@ -2247,6 +2302,9 @@ class OpenAIServingChat(OpenAIServingBase):
             extra_template_kwargs = {}
             if request.reasoning_effort is not None:
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
+            template_response_format = self._template_response_format(request)
+            if template_response_format is not None:
+                extra_template_kwargs["response_format"] = template_response_format
             if request.chat_template_kwargs:
                 extra_template_kwargs.update(request.chat_template_kwargs)
             uses_image_placeholders = uses_mistral_common_image_placeholders(
