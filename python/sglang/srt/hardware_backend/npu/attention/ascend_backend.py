@@ -2088,7 +2088,6 @@ class AscendAttnBackend(AttentionBackend):
         actual_seq_lengths_kv,
         *,
         block_table,
-        padded_heads=None,
         tile_size=None,
     ):
         if self.qk_rope_head_dim == 0 and (
@@ -2122,9 +2121,6 @@ class AscendAttnBackend(AttentionBackend):
 
         assert q_nope.dtype == q_pe.dtype == torch.bfloat16
         query = torch.cat((q_nope, q_pe), dim=-1).contiguous()
-        heads = query.shape[1]
-        if padded_heads is not None and heads < padded_heads:
-            query = torch.nn.functional.pad(query, (0, 0, 0, padded_heads - heads))
         if tile_size is None:
             tile_size = (
                 getattr(self.token_to_kv_pool, "quant_block_size", None)
@@ -2158,7 +2154,7 @@ class AscendAttnBackend(AttentionBackend):
         )
         if isinstance(output, tuple):
             output = output[0]
-        return output[:, :heads].contiguous() if padded_heads is not None else output
+        return output
 
     def do_cp_attn_fia(
         self,

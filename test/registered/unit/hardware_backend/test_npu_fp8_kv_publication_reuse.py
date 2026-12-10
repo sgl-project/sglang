@@ -168,7 +168,7 @@ def test_fp8_prefill_dispatches_before_the_generic_cp_path():
 
 
 @pytest.fixture
-def fp8_prefill():
+def fp8_prefill(monkeypatch):
     module_path = (
         Path(__file__).parents[4]
         / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
@@ -205,7 +205,9 @@ def fp8_prefill():
         "fp8_prefill_attention_test", module_path
     )
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, stubs):
+    with monkeypatch.context() as m:
+        for name, stub in stubs.items():
+            m.setitem(sys.modules, name, stub)
         spec.loader.exec_module(module)
 
     host_rows = 3 * 256
@@ -218,7 +220,6 @@ def fp8_prefill():
         page_size=128,
         start_layer=0,
         sparse_topk=3,
-        budget=SimpleNamespace(copy_sfa_query_heads=2),
         host_kv_buffer=[layer_0, layer_1],
         host_source_indices=Mock(
             side_effect=lambda rows, positions: rows * 256 + positions
@@ -239,8 +240,11 @@ def fp8_prefill():
     return module, backend, copy_fp8_kv_rows, shard
 
 
+@pytest.mark.parametrize(("heads", "kernel_heads"), [(4, 4), (12, 16), (48, 48)])
 def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
     fp8_prefill,
+    heads,
+    kernel_heads,
 ):
     module, backend, copy_fp8_kv_rows, _ = fp8_prefill
     batch = SimpleNamespace(
@@ -251,11 +255,13 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
         extend_seq_lens=torch.tensor([1, 1, 0]),
         forward_mode=ForwardMode.EXTEND,
     )
+    q = torch.randn((2, heads, 512))
+    q_rope = torch.randn((2, heads, 64))
     result = module.forward_fp8_prefill_attention(
         backend,
-        torch.zeros((2, 1, 512)),
-        torch.zeros((2, 1, 64)),
-        SimpleNamespace(layer_id=0, tp_q_head_num=1, scaling=0.1),
+        q,
+        q_rope,
+        SimpleNamespace(layer_id=0, tp_q_head_num=heads, scaling=0.1),
         batch,
         torch.zeros((2, 3), dtype=torch.int32),
     )
@@ -263,14 +269,16 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
     copy_fp8_kv_rows.assert_called_once()
     backend._forward_fp8_sparse.assert_called_once()
     args, kwargs = backend._forward_fp8_sparse.call_args
-    assert result is args[0]
+    assert args[0].shape == (2, kernel_heads, 512)
+    assert args[1].shape == (2, kernel_heads, 64)
+    torch.testing.assert_close(args[1][:, :heads], q_rope)
+    torch.testing.assert_close(result, q)
     assert args[5].tolist() == [1, 2]
     assert args[6].tolist() == [1, 129]
     plan = backend.forward_metadata.sparse_kv_fused_prefill_plan
     assert kwargs["block_table"] is plan.block_table
     assert plan.block_table.tolist() == [[0, 0], [1, 2]]
     assert kwargs["block_table"] is not backend.forward_metadata.block_tables
-    assert kwargs["padded_heads"] == 2
     assert kwargs["tile_size"] == 128
 
 
