@@ -437,15 +437,16 @@ __global__ void __launch_bounds__(128) prefill_scan_kernel(
   }
   __syncthreads();
 
-  if (tid <= num_local) {
-    local_offsets[tid] = expert_off[tid];
-  }
   if (tid < num_local) {
     const int base = expert_off[tid];
+    local_offsets[tid] = base;
     local_offs[tid] = expert_off[tid + 1];
     for (int t = 0; t < num_tiles; ++t) {
       tile_offsets[t * num_local + tid] += base;
     }
+  }
+  if (tid == 0) {
+    local_offsets[num_local] = expert_off[num_local];
   }
 }
 

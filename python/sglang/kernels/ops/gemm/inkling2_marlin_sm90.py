@@ -57,10 +57,6 @@ SWIGLU_BLOCK = 256
 GROUPED_MIN_ROWS_PER_EXPERT = 64
 # Bounds transient BF16 dequantized weights per layer (~324 MiB w13 / 162 MiB w2 at EP4).
 MAX_DEQUANT_BYTES = 512 << 20
-SWIGLU_SINGLE_PASS_MAX_N = 2048
-GATHER_BLOCK = 1024
-GATHER_GRID_MAX = 2048
-SORTED_SWIGLU_GRID_MAX = 4096
 # <= 256 tokens at top_k=8 where compact decode beats Marlin on both uniform (1.54x-2.69x)
 # and skewed (1.18x-2.66x) routes; 512 skewed regresses (0.82x-0.93x).
 DECODE_COMPACT_MAX_IDS = 2048
@@ -724,6 +720,9 @@ def uses_grouped_gemm(
         not hasattr(torch, "_grouped_mm")
         or tokens <= 0
         or num_local <= 0
+        or num_local > DECODE_COMPACT_MAX_EXPERTS
+        or top_k <= 0
+        or top_k > OPS_MAX_TOP_K
         or tokens * top_k < num_global * GROUPED_MIN_ROWS_PER_EXPERT
     ):
         return False
@@ -768,362 +767,6 @@ def dequant(marlin, out_size: int, width: int) -> torch.Tensor:
         use_pdl = is_arch_support_pdl()
         _dequant_module(nvfp4, use_pdl).run(weight, scales, out, out_size, width)
     return out
-
-
-@triton.jit
-def _gather_local_rows(
-    X,
-    Dst2Src,
-    Offsets,
-    Out,
-    LocalSrc2Dst,
-    num_local,
-    TOP_K: tl.constexpr,
-    K: tl.constexpr,
-    BLOCK: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
-):
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-    base = tl.load(Offsets)
-    local_rows = tl.load(Offsets + num_local) - base
-    for r in range(tl.program_id(0), local_rows, tl.num_programs(0)):
-        r64 = r.to(tl.int64)
-        src = tl.load(Dst2Src + (base + r).to(tl.int64)).to(tl.int64)
-        tl.store(LocalSrc2Dst + src, r)
-        token = src // TOP_K
-        for col_start in tl.static_range(0, K, BLOCK):
-            cols = col_start + tl.arange(0, BLOCK)
-            mask = cols < K
-            v = tl.load(X + token * K + cols, mask, other=0)
-            tl.store(Out + r64 * K + cols, v, mask)
-
-
-def gather_local_rows(
-    xq: torch.Tensor, dst2src: torch.Tensor, offsets: torch.Tensor, top_k: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather this rank's expert-sorted input rows into Out[:local_rows] and
-    record LocalSrc2Dst[src] = local_row in one pass (zero D2H sync)."""
-    n = dst2src.numel()
-    width = xq.shape[1]
-    num_local = offsets.numel() - 1
-    out = torch.empty((n, width), dtype=xq.dtype, device=xq.device)
-    local_src2dst = torch.empty((n,), dtype=torch.int32, device=xq.device)
-    if n and num_local > 0:
-        pdl = is_arch_support_pdl()
-        _gather_local_rows[(min(n, GATHER_GRID_MAX),)](
-            xq,
-            dst2src,
-            offsets,
-            out,
-            local_src2dst,
-            num_local,
-            top_k,
-            width,
-            GATHER_BLOCK,
-            USE_PDL=pdl,
-            num_warps=8,
-            **({"launch_pdl": True} if pdl else {}),
-        )
-    return out, local_src2dst
-
-
-@triton.jit
-def _swiglu_fake_quantize_sorted_1pass(
-    X,
-    Ids,
-    Dst2Src,
-    Gammas,
-    Offsets,
-    XAmax,
-    WAmax,
-    WDenominator,
-    Y,
-    YAmax,
-    start,
-    num_local,
-    TOP_K: tl.constexpr,
-    N: tl.constexpr,
-    N_POW2: tl.constexpr,
-    GATE_CAP: tl.constexpr,
-    UP_CAP: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
-):
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-    base = tl.load(Offsets)
-    local_rows = tl.load(Offsets + num_local) - base
-    cols = tl.arange(0, N_POW2)
-    mask = cols < N
-    pair_idx = tl.arange(0, 2)[None, :]
-    col_offs = 2 * cols[:, None] + pair_idx
-    pair_mask = mask[:, None] & (pair_idx < 2)
-    for r in range(tl.program_id(0), local_rows, tl.num_programs(0)):
-        r64 = r.to(tl.int64)
-        src = tl.load(Dst2Src + (base + r).to(tl.int64)).to(tl.int64)
-        expert = tl.load(Ids + src) - start
-        scale = _row_scale(XAmax, WAmax, WDenominator, expert, src // TOP_K)
-        gamma = tl.load(Gammas + src)
-        gu = tl.load(X + r64 * (2 * N) + col_offs, pair_mask, other=0)
-        gate, up = tl.split(gu.to(tl.float32))
-        gate = (gate * scale).to(tl.bfloat16).to(tl.float32)
-        up = (up * scale).to(tl.bfloat16).to(tl.float32)
-        y = _capped_swiglu(gate, up, gamma, GATE_CAP, UP_CAP)
-        y = y.to(tl.bfloat16).to(tl.float32)
-        y = tl.where(mask, y, 0.0)
-        amax = tl.max(tl.abs(y), 0)
-        tl.store(YAmax + r64, amax)
-        q = tl.reshape(
-            _nvfp4_values(tl.reshape(y, (N_POW2 // 16, 16)), amax), (N_POW2,)
-        )
-        tl.store(Y + r64 * N + cols, q.to(Y.dtype.element_ty), mask)
-
-
-@triton.jit
-def _swiglu_fake_quantize_sorted_2pass(
-    X,
-    Ids,
-    Dst2Src,
-    Gammas,
-    Offsets,
-    XAmax,
-    WAmax,
-    WDenominator,
-    Y,
-    YAmax,
-    start,
-    num_local,
-    TOP_K: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK: tl.constexpr,
-    GATE_CAP: tl.constexpr,
-    UP_CAP: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
-):
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-    base = tl.load(Offsets)
-    local_rows = tl.load(Offsets + num_local) - base
-    pair_idx = tl.arange(0, 2)[None, :]
-    for r in range(tl.program_id(0), local_rows, tl.num_programs(0)):
-        r64 = r.to(tl.int64)
-        src = tl.load(Dst2Src + (base + r).to(tl.int64)).to(tl.int64)
-        expert = tl.load(Ids + src) - start
-        scale = _row_scale(XAmax, WAmax, WDenominator, expert, src // TOP_K)
-        gamma = tl.load(Gammas + src)
-        amax = tl.zeros((), tl.float32)
-        for chunk in range(tl.cdiv(N, BLOCK)):
-            cols = chunk * BLOCK + tl.arange(0, BLOCK)
-            mask = cols < N
-            gu = tl.load(
-                X + r64 * (2 * N) + 2 * cols[:, None] + pair_idx,
-                mask[:, None] & (pair_idx < 2),
-                other=0,
-            )
-            gate, up = tl.split(gu.to(tl.float32))
-            gate = (gate * scale).to(tl.bfloat16).to(tl.float32)
-            up = (up * scale).to(tl.bfloat16).to(tl.float32)
-            y = _capped_swiglu(gate, up, gamma, GATE_CAP, UP_CAP)
-            y = tl.where(mask, y.to(tl.bfloat16).to(tl.float32), 0.0)
-            amax = tl.maximum(amax, tl.max(tl.abs(y), 0))
-        tl.store(YAmax + r64, amax)
-        for chunk in range(tl.cdiv(N, BLOCK)):
-            cols = chunk * BLOCK + tl.arange(0, BLOCK)
-            mask = cols < N
-            gu = tl.load(
-                X + r64 * (2 * N) + 2 * cols[:, None] + pair_idx,
-                mask[:, None] & (pair_idx < 2),
-                other=0,
-            )
-            gate, up = tl.split(gu.to(tl.float32))
-            gate = (gate * scale).to(tl.bfloat16).to(tl.float32)
-            up = (up * scale).to(tl.bfloat16).to(tl.float32)
-            y = _capped_swiglu(gate, up, gamma, GATE_CAP, UP_CAP)
-            y = y.to(tl.bfloat16).to(tl.float32)
-            q = tl.reshape(
-                _nvfp4_values(tl.reshape(y, (BLOCK // 16, 16)), amax), (BLOCK,)
-            )
-            tl.store(Y + r64 * N + cols, q.to(Y.dtype.element_ty), mask)
-
-
-def swiglu_fake_quantize_sorted(
-    acc,
-    ids,
-    dst2src,
-    gammas,
-    offsets,
-    scales,
-    start,
-    num_local,
-    top_k,
-    caps,
-    out_dtype=torch.bfloat16,
-):
-    """Single-pass register-resident SwiGLU + NVFP4 fake-quantization over
-    this rank's compact expert-sorted rows acc[:local_rows] (zero D2H sync)."""
-    rows, width = acc.shape[0], acc.shape[1] // 2
-    y = torch.empty((rows, width), dtype=out_dtype, device=acc.device)
-    amax = torch.empty(rows, dtype=torch.float32, device=acc.device)
-    if not rows or num_local <= 0:
-        return y, amax
-    x_amax, w_amax, w_denominator = scales
-    pdl = is_arch_support_pdl()
-    launch = {"launch_pdl": True} if pdl else {}
-    grid = (min(rows, SORTED_SWIGLU_GRID_MAX),)
-    if width <= SWIGLU_SINGLE_PASS_MAX_N:
-        n_pow2 = max(16, triton.next_power_of_2(width))
-        _swiglu_fake_quantize_sorted_1pass[grid](
-            acc,
-            ids,
-            dst2src,
-            gammas,
-            offsets,
-            x_amax,
-            w_amax,
-            w_denominator,
-            y,
-            amax,
-            start,
-            num_local,
-            top_k,
-            width,
-            n_pow2,
-            *caps,
-            USE_PDL=pdl,
-            num_warps=8 if n_pow2 >= 1024 else 4,
-            enable_fp_fusion=False,
-            **launch,
-        )
-    else:
-        _swiglu_fake_quantize_sorted_2pass[grid](
-            acc,
-            ids,
-            dst2src,
-            gammas,
-            offsets,
-            x_amax,
-            w_amax,
-            w_denominator,
-            y,
-            amax,
-            start,
-            num_local,
-            top_k,
-            width,
-            SWIGLU_BLOCK,
-            *caps,
-            USE_PDL=pdl,
-            num_warps=4,
-            enable_fp_fusion=False,
-            **launch,
-        )
-    return y, amax
-
-
-@triton.jit
-def _swiglu_fake_quantize_sorted_mxfp8(
-    X,
-    Dst2Src,
-    Gammas,
-    Offsets,
-    Y,
-    num_local,
-    N: tl.constexpr,
-    BLOCK: tl.constexpr,
-    GATE_CAP: tl.constexpr,
-    UP_CAP: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
-):
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-    base = tl.load(Offsets)
-    local_rows = tl.load(Offsets + num_local) - base
-    pair_idx = tl.arange(0, 2)[None, :]
-    for r in range(tl.program_id(0), local_rows, tl.num_programs(0)):
-        r64 = r.to(tl.int64)
-        src = tl.load(Dst2Src + (base + r).to(tl.int64)).to(tl.int64)
-        gamma = tl.load(Gammas + src)
-        for col_start in tl.static_range(0, N, BLOCK):
-            cols = col_start + tl.arange(0, BLOCK)
-            mask = cols < N
-            gu = tl.load(
-                X + r64 * (2 * N) + 2 * cols[:, None] + pair_idx,
-                mask[:, None] & (pair_idx < 2),
-                other=0,
-            )
-            gate, up = tl.split(gu.to(tl.float32))
-            y = _capped_swiglu(gate, up, gamma, GATE_CAP, UP_CAP)
-            y = y.to(tl.bfloat16).to(tl.float32)
-            values, exponent = _mxfp8_block(tl.reshape(y, (BLOCK // 32, 32)))
-            q = values.to(tl.float32) * _ue8m0(exponent)[:, None]
-            tl.store(Y + r64 * N + cols, tl.reshape(q, (BLOCK,)).to(tl.bfloat16), mask)
-
-
-def swiglu_fake_quantize_sorted_mxfp8(
-    acc, dst2src, gammas, offsets, num_local, caps
-) -> torch.Tensor:
-    """SwiGLU + MXFP8 fake-quantization over this rank's compact expert-sorted
-    rows acc[:local_rows] (zero D2H sync)."""
-    rows, width = acc.shape[0], acc.shape[1] // 2
-    y = torch.empty((rows, width), dtype=torch.bfloat16, device=acc.device)
-    if rows and num_local > 0:
-        pdl = is_arch_support_pdl()
-        _swiglu_fake_quantize_sorted_mxfp8[(min(rows, SORTED_SWIGLU_GRID_MAX),)](
-            acc,
-            dst2src,
-            gammas,
-            offsets,
-            y,
-            num_local,
-            width,
-            SWIGLU_BLOCK,
-            *caps,
-            USE_PDL=pdl,
-            num_warps=4,
-            enable_fp_fusion=False,
-            **({"launch_pdl": True} if pdl else {}),
-        )
-    return y
-
-
-@triton.jit
-def _sorted_partial(
-    X,
-    Ids,
-    LocalSrc2Dst,
-    XAmax,
-    WAmax,
-    WDenominator,
-    Y,
-    start,
-    num_local,
-    TOP_K: tl.constexpr,
-    N: tl.constexpr,
-    BLOCK: tl.constexpr,
-    USE_PDL: tl.constexpr = False,
-):
-    if USE_PDL:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
-    token = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    mask = cols < N
-    total = tl.zeros((BLOCK,), tl.float32)
-    for k in tl.static_range(TOP_K):
-        row = token * TOP_K + k
-        expert = tl.load(Ids + row) - start
-        if (expert >= 0) & (expert < num_local):
-            local_row = tl.load(LocalSrc2Dst + row).to(tl.int64)
-            x = tl.load(X + local_row * N + cols, mask, other=0)
-            if XAmax is not None:
-                scale = _row_scale(XAmax, WAmax, WDenominator, expert, local_row)
-                x = (x * scale).to(tl.bfloat16)
-            total += x.to(tl.float32)
-    tl.store(Y + token * N + cols, total, mask)
 
 
 @functools.cache
@@ -1244,19 +887,6 @@ def uses_decode_compact(
     if nvfp4_w13 != nvfp4_w2:
         return False
     return _decode_warps(nvfp4_w13, hidden) > 0 and _decode_warps(nvfp4_w2, inter) > 0
-
-
-def can_use_prefill_route_sm90(
-    num_local: int, width: int, device: torch.device
-) -> bool:
-    """Whether Hopper large-M prefill can use the CUDA counting-sort + gather."""
-    return (
-        device.type == "cuda"
-        and _is_sm90_device(device.index)
-        and 0 < num_local <= DECODE_COMPACT_MAX_EXPERTS
-        and 0 < width <= OPS_MAX_HIDDEN
-        and width % 8 == 0
-    )
 
 
 def fake_quantize_sm90(x: torch.Tensor, nvfp4: bool):
@@ -1525,7 +1155,7 @@ def sorted_partial(
         out = torch.empty((tokens, width), dtype=torch.float32, device=x.device)
     if not out.numel():
         return out
-    if (
+    assert (
         x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -1537,69 +1167,43 @@ def sorted_partial(
         and 0 < width <= OPS_MAX_HIDDEN
         and width % 8 == 0
         and 0 < top_k <= OPS_MAX_TOP_K
-    ):
-        ids_i32 = ids.contiguous().flatten()
-        if ids_i32.dtype != torch.int32:
-            ids_i32 = ids_i32.to(torch.int32)
-        src2dst_i32 = local_src2dst.contiguous().flatten()
-        if src2dst_i32.dtype != torch.int32:
-            src2dst_i32 = src2dst_i32.to(torch.int32)
-        nvfp4 = scales[0] is not None
-        out_bf16 = out.dtype == torch.bfloat16
-        mod = _ops_module(is_arch_support_pdl())
-        if nvfp4:
-            y_amax, w2_amax, w2_denom = scales
-            fn = (
-                mod.sorted_partial_nvfp4_bf16
-                if out_bf16
-                else mod.sorted_partial_nvfp4_f32
-            )
-            fn(
-                x,
-                ids_i32,
-                src2dst_i32,
-                y_amax,
-                w2_amax,
-                w2_denom,
-                out,
-                start,
-                num_local,
-                top_k,
-            )
-        else:
-            empty_f32 = empty_sentinel(x.device, torch.float32)
-            fn = (
-                mod.sorted_partial_mxfp8_bf16
-                if out_bf16
-                else mod.sorted_partial_mxfp8_f32
-            )
-            fn(
-                x,
-                ids_i32,
-                src2dst_i32,
-                empty_f32,
-                empty_f32,
-                empty_f32,
-                out,
-                start,
-                num_local,
-                top_k,
-            )
-        return out
-    pdl = is_arch_support_pdl()
-    _sorted_partial[(tokens, triton.cdiv(width, 1024))](
-        x,
-        ids,
-        local_src2dst,
-        *scales,
-        out,
-        start,
-        num_local,
-        top_k,
-        width,
-        1024,
-        USE_PDL=pdl,
-        enable_fp_fusion=False,
-        **({"launch_pdl": True} if pdl else {}),
-    )
+    ), "sorted_partial requires SM90 contiguous BF16 inputs within op bounds"
+    ids_i32 = ids.contiguous().flatten()
+    if ids_i32.dtype != torch.int32:
+        ids_i32 = ids_i32.to(torch.int32)
+    src2dst_i32 = local_src2dst.contiguous().flatten()
+    if src2dst_i32.dtype != torch.int32:
+        src2dst_i32 = src2dst_i32.to(torch.int32)
+    out_bf16 = out.dtype == torch.bfloat16
+    mod = _ops_module(is_arch_support_pdl())
+    if scales[0] is not None:
+        y_amax, w2_amax, w2_denom = scales
+        fn = mod.sorted_partial_nvfp4_bf16 if out_bf16 else mod.sorted_partial_nvfp4_f32
+        fn(
+            x,
+            ids_i32,
+            src2dst_i32,
+            y_amax,
+            w2_amax,
+            w2_denom,
+            out,
+            start,
+            num_local,
+            top_k,
+        )
+    else:
+        empty_f32 = empty_sentinel(x.device, torch.float32)
+        fn = mod.sorted_partial_mxfp8_bf16 if out_bf16 else mod.sorted_partial_mxfp8_f32
+        fn(
+            x,
+            ids_i32,
+            src2dst_i32,
+            empty_f32,
+            empty_f32,
+            empty_f32,
+            out,
+            start,
+            num_local,
+            top_k,
+        )
     return out

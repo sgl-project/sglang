@@ -866,39 +866,15 @@ class Inkling2Experts(nn.Module):
             xq, x_amax = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=True)
         else:
             xq = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=False)
-        use_sm90_route = marlin_sm90.can_use_prefill_route_sm90(
-            num_local, hidden_size, x.device
-        )
-        if use_sm90_route:
-            (
-                local_offs,
-                local_offsets,
-                local_dst2src,
-                local_src2dst,
-                local_expert,
-                local_gamma,
-                x_sorted,
-            ) = marlin_sm90.prefill_route_gather(
-                flat, gammas, xq, start, num_local, top_k
-            )
-            dst2src = local_dst2src
-            offsets = local_offsets
-        else:
-            if flat.numel() <= ROUTE_MAX_IDS:
-                _, dst2src, _, _, offsets, *_ = route_metadata(
-                    flat, gammas, start, num_local, self.num_global_experts
-                )
-            else:
-                sorted_ids, permutation = torch.sort(flat.to(torch.int16), stable=True)
-                _, offsets_all, _, _ = compute_grouped_gemm_metadata(
-                    sorted_ids, self.num_global_experts, block_size_m=128
-                )
-                offsets = offsets_all[start : start + num_local + 1]
-                dst2src = permutation.to(torch.int32)
-            local_offs = (offsets[1:] - offsets[0]).to(torch.int32)
-            x_sorted, local_src2dst = marlin_sm90.gather_local_rows(
-                xq, dst2src, offsets, top_k
-            )
+        (
+            local_offs,
+            local_offsets,
+            local_dst2src,
+            local_src2dst,
+            local_expert,
+            local_gamma,
+            x_sorted,
+        ) = marlin_sm90.prefill_route_gather(flat, gammas, xq, start, num_local, top_k)
         del xq
         w13_bf16 = marlin_sm90.dequant(self._marlin["w13"], w13_n, hidden_size)
         acc = torch._grouped_mm(
@@ -908,47 +884,23 @@ class Inkling2Experts(nn.Module):
             out_dtype=torch.bfloat16,
         )
         del x_sorted, w13_bf16
-        use_compact_swiglu = (
-            use_sm90_route
-            and inter <= marlin_sm90.OPS_MAX_INTER
-            and inter % (16 if nvfp4 else 32) == 0
-        )
         if nvfp4:
-            if use_compact_swiglu:
-                hidden_act, hidden_amax = marlin_sm90.swiglu_fake_quantize_compact(
-                    acc,
-                    local_dst2src,
-                    local_expert,
-                    local_gamma,
-                    local_offsets,
-                    (x_amax, self.w13_amax, self.w13_outer_scale_denominator),
-                    num_local,
-                    top_k,
-                    caps,
-                )
-            else:
-                hidden_act, hidden_amax = marlin_sm90.swiglu_fake_quantize_sorted(
-                    acc,
-                    flat,
-                    dst2src,
-                    gammas,
-                    offsets,
-                    (x_amax, self.w13_amax, self.w13_outer_scale_denominator),
-                    start,
-                    num_local,
-                    top_k,
-                    caps,
-                )
+            hidden_act, hidden_amax = marlin_sm90.swiglu_fake_quantize_compact(
+                acc,
+                local_dst2src,
+                local_expert,
+                local_gamma,
+                local_offsets,
+                (x_amax, self.w13_amax, self.w13_outer_scale_denominator),
+                num_local,
+                top_k,
+                caps,
+            )
             scales = (hidden_amax, self.w2_amax, self.w2_outer_scale_denominator)
         else:
-            if use_compact_swiglu:
-                hidden_act = marlin_sm90.swiglu_fake_quantize_compact_mxfp8(
-                    acc, local_gamma, local_offsets, num_local, caps
-                )
-            else:
-                hidden_act = marlin_sm90.swiglu_fake_quantize_sorted_mxfp8(
-                    acc, dst2src, gammas, offsets, num_local, caps
-                )
+            hidden_act = marlin_sm90.swiglu_fake_quantize_compact_mxfp8(
+                acc, local_gamma, local_offsets, num_local, caps
+            )
             scales = (None, None, None)
         del acc
         w2_bf16 = marlin_sm90.dequant(self._marlin["w2"], w2_n, inter)
