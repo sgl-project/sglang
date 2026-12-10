@@ -12,7 +12,6 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
@@ -28,7 +27,6 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
@@ -208,9 +206,6 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        spec_info = forward_batch.spec_info
-        if isinstance(spec_info, EagleDraftExtendInput) and spec_info.kv_only:
-            return self.forward_kv_only(input_ids, positions, forward_batch)
         selected_rows = self._selected_layer_rows(forward_batch)
         if selected_rows is not None:
             return self._forward_selected_rows(
@@ -245,36 +240,6 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             logits_output, hc_hidden_states, forward_batch
         )
         return logits_output
-
-    def supports_forward_kv_only(self, *, kv_cache_dtype: torch.dtype) -> bool:
-        del kv_cache_dtype
-        # The KV-only pass writes through QwenSparseAttnBackend, the QSA draft-extend backend.
-        return is_qwen_qsa(self.config)
-
-    @torch.no_grad()
-    def forward_kv_only(
-        self,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        forward_batch: ForwardBatch,
-    ) -> LogitsProcessorOutput:
-        """Write draft K/V and index keys of these tokens; no logits or hidden states."""
-        spec_info = forward_batch.spec_info
-        with self._npu_quant_context():
-            # Every row in a KV-only pass is a prompt position, so the target's
-            # multimodal embeddings (when present) are valid for all of them.
-            input_embeds = forward_batch.mm_input_embeds
-            if input_embeds is None:
-                input_embeds = self.model.embed_tokens(input_ids)
-            hidden_states = spec_info.hidden_states
-            if not forward_batch.forward_mode.is_idle():
-                hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
-            self.model.forward_kv_only(
-                positions=positions,
-                forward_batch=forward_batch,
-                hidden_states=hidden_states,
-            )
-        return LogitsProcessorOutput(next_token_logits=None)
 
     def _selected_layer_rows(self, forward_batch: ForwardBatch):
         from sglang.srt.layers.dp_attention import require_gathered_buffer

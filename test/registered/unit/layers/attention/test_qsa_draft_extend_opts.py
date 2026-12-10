@@ -1,4 +1,4 @@
-"""Unit tests for QSA draft-extend selected-rows, KV-only prefill, and no-sync PLE reset."""
+"""Unit tests for QSA draft-extend selected rows and no-sync PLE reset."""
 
 import unittest
 from contextlib import nullcontext
@@ -20,7 +20,6 @@ from sglang.srt.layers.attention.qwen_sparse_attn_backend import (  # noqa: E402
 from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP  # noqa: E402
-from sglang.srt.speculative import eagle_worker_v2 as eagle_mod  # noqa: E402
 from sglang.srt.speculative.eagle_info import EagleDraftExtendInput  # noqa: E402
 
 
@@ -109,133 +108,6 @@ class TestQSADraftExtendOpts(CustomTestCase):
         )
         self.assertEqual(len(stored), 1)
         self.assertEqual(out_cached.shape, (2, 4))
-
-    def test_can_split_prefill_draft_extend_for_qwen4_mtp(self):
-        mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
-        worker = eagle_mod.EagleDraftWorker.__new__(eagle_mod.EagleDraftWorker)
-        # The DSA FP8 prefill exclusion must not reach a QSA draft.
-        worker.draft_runner = SimpleNamespace(
-            model=mtp, kv_cache_dtype=torch.float8_e4m3fn
-        )
-
-        parallel = SimpleNamespace(
-            attn_dp_enabled=False, enable_prefill_cp=False, dcp_enabled=False
-        )
-        exec_cfg = SimpleNamespace(
-            features=SimpleNamespace(enable_return_indexer_topk=False),
-            kernel=SimpleNamespace(dsa_prefill_backend="flashmla_auto"),
-        )
-        with (
-            patch.object(eagle_mod, "_is_cuda", True),
-            patch.object(eagle_mod, "get_parallel", return_value=parallel),
-            patch.object(eagle_mod, "get_exec", return_value=exec_cfg),
-        ):
-            mtp.config = SimpleNamespace(
-                indexer_n_heads=4,
-                indexer_kv_heads=1,
-                indexer_head_dim=64,
-                indexer_budget=2048,
-                indexer_compress_ratio=4,
-            )
-            self.assertTrue(worker._can_split_prefill_draft_extend())
-            # A non-QSA draft extends through a backend without a KV-only write.
-            mtp.config = SimpleNamespace()
-            self.assertFalse(worker._can_split_prefill_draft_extend())
-
-    def test_prefill_split_runs_group_aligned_tails_on_the_next_embeddings(self):
-        # Prompts of 9 and 7 tokens at QSA ratio 4: tails of 1 and 3 rows.
-        extend_lens, seq_lens = [9, 7], torch.tensor([9, 7])
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            input_ids=torch.arange(100, 116),
-            out_cache_loc=torch.arange(16),
-            prefix_lens=[0, 0],
-            extend_lens=extend_lens,
-            extend_num_tokens=16,
-            seq_lens=seq_lens,
-            seq_lens_cpu=seq_lens.clone(),
-            seq_lens_sum=16,
-            return_logprob=False,
-            extend_input_logprob_token_ids=None,
-            global_num_tokens=None,
-            draft_global_num_tokens=None,
-            chunked_req_next_prompt_token=None,
-        )
-        kv_forwards, tail_calls, split_tails = [], [], []
-        worker = eagle_mod.EagleDraftWorker.__new__(eagle_mod.EagleDraftWorker)
-        worker.can_split_prefill_draft_extend = True
-        worker.qsa_compress_ratio = 4
-        worker.draft_runtime = SimpleNamespace(note_draft_extend=lambda: None)
-        worker.draft_runner = SimpleNamespace(
-            prefill_cuda_graph_runner=None, forward=kv_forwards.append
-        )
-        worker.target_worker = SimpleNamespace(
-            model_runner=SimpleNamespace(prefill_cuda_graph_runner=None)
-        )
-        worker._draft_canary_ctx = lambda forward_batch: nullcontext()
-        worker._run_draft_extend_for_prefill = lambda b, **kw: tail_calls.append(
-            (b, kw)
-        )
-        mm_embeds = torch.arange(16, dtype=torch.float32)[:, None]
-        with (
-            patch.object(
-                eagle_mod,
-                "should_split_prefill_draft_extend",
-                lambda b, **kw: split_tails.append(kw["tail_lens"]) or True,
-            ),
-            patch.object(
-                eagle_mod.ForwardBatch,
-                "init_new",
-                lambda b, runner, **kw: SimpleNamespace(batch=b, mm_input_embeds=None),
-            ),
-        ):
-            worker._draft_extend_for_prefill(
-                batch,
-                target_hidden_states=torch.zeros(16, 2),
-                next_token_ids=torch.tensor([7, 8]),
-                mm_input_embeds=mm_embeds,
-            )
-        self.assertEqual(split_tails, [[1, 3]])
-        self.assertEqual(kv_forwards[0].batch.extend_lens, [8, 4])
-        torch.testing.assert_close(
-            kv_forwards[0].mm_input_embeds.flatten(),
-            torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13.0]),
-        )
-        tail_batch, tail_kwargs = tail_calls[0]
-        self.assertEqual(tail_batch.prefix_lens, [8, 4])
-        self.assertEqual(tail_batch.input_ids.tolist(), [7, 114, 115, 8])
-        # Each tail row takes the next prompt row's embedding; a request's last row
-        # is embedded from its tail token by the draft model.
-        torch.testing.assert_close(
-            tail_kwargs["mm_input_embeds"].flatten(), torch.tensor([8, 14, 15, 15.0])
-        )
-
-    def test_forward_kv_only_preserves_multimodal_prefix_embeddings(self):
-        mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)
-        seen = []
-        mtp._npu_quant_context = lambda: nullcontext()
-        mtp._mtp_input_fusion = lambda emb, hid: emb + hid
-        mtp.model = SimpleNamespace(
-            embed_tokens=lambda ids: torch.full((ids.numel(), 4), -99.0),
-            forward_kv_only=lambda positions, forward_batch, hidden_states: seen.append(
-                hidden_states.clone()
-            ),
-        )
-        mm_embeds = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-        spec_info = EagleDraftExtendInput(hidden_states=torch.ones(3, 4), kv_only=True)
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            mm_input_embeds=mm_embeds.clone(),
-            contains_mm_inputs=lambda: True,
-            extend_start_loc=torch.tensor([0]),
-            extend_seq_lens=torch.tensor([3]),
-            spec_info=spec_info,
-        )
-        out = mtp.forward_kv_only(
-            torch.tensor([1, 2, 3]), torch.tensor([0, 1, 2]), batch
-        )
-        self.assertIsNone(out.next_token_logits)
-        torch.testing.assert_close(seen[0], mm_embeds + 1.0)
 
     def test_forward_selected_rows_slices_2d_mrope_positions(self):
         mtp = Qwen4ExpForCausalLMMTP.__new__(Qwen4ExpForCausalLMMTP)

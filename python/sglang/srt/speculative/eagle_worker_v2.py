@@ -94,7 +94,6 @@ from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec,
     organize_draft_results,
     per_step_draft_out_cache_loc,
-    prefill_draft_extend_tail_lens,
     should_split_prefill_draft_extend,
     split_prefill_draft_extend,
 )
@@ -252,10 +251,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         # Eager draft-extend seed buffer (graph paths use their own static ones).
         self.dsa_extend_topk_buf: Optional[torch.Tensor] = None
         self.can_split_prefill_draft_extend = self._can_split_prefill_draft_extend()
-        qsa_profile = parse_qsa_profile(self.draft_runner.model_config.hf_config)
-        self.qsa_compress_ratio = (
-            1 if qsa_profile is None else qsa_profile.compress_ratio
-        )
         self.tree_mask_mode = default_tree_mask_mode()
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
@@ -1136,29 +1131,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 slots.
         """
         self.draft_runtime.note_draft_extend()
-        if self.can_split_prefill_draft_extend:
-            tail_lens = prefill_draft_extend_tail_lens(
-                batch, qsa_compress_ratio=self.qsa_compress_ratio
-            )
-            if should_split_prefill_draft_extend(
+        if self.can_split_prefill_draft_extend and should_split_prefill_draft_extend(
+            batch,
+            mm_input_embeds=mm_input_embeds,
+            draft_prefill_graph_max_tokens=_prefill_graph_max_tokens(
+                self.draft_runner.prefill_cuda_graph_runner
+            ),
+            target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
+                self.target_worker.model_runner.prefill_cuda_graph_runner
+            ),
+        ):
+            return self._draft_extend_for_prefill_split(
                 batch,
+                target_hidden_states=target_hidden_states,
+                next_token_ids=next_token_ids,
                 mm_input_embeds=mm_input_embeds,
-                draft_prefill_graph_max_tokens=_prefill_graph_max_tokens(
-                    self.draft_runner.prefill_cuda_graph_runner
-                ),
-                target_prefill_graph_max_tokens=_prefill_graph_max_tokens(
-                    self.target_worker.model_runner.prefill_cuda_graph_runner
-                ),
-                tail_lens=tail_lens,
-            ):
-                return self._draft_extend_for_prefill_split(
-                    batch,
-                    target_hidden_states=target_hidden_states,
-                    next_token_ids=next_token_ids,
-                    mm_input_embeds=mm_input_embeds,
-                    iteration_ids=iteration_ids,
-                    tail_lens=tail_lens,
-                )
+                iteration_ids=iteration_ids,
+            )
 
         # Construct input_ids
         if not batch.forward_mode.is_idle():
@@ -1206,6 +1195,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         return (
             supports_forward_kv_only is not None
             and supports_forward_kv_only(kv_cache_dtype=kv_cache_dtype)
+            # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
+            # while the last-token pass reads the cache; flashmla_auto may pick one.
+            and not (
+                kv_cache_dtype == torch.float8_e4m3fn
+                and get_exec().kernel.dsa_prefill_backend
+                in (
+                    "flashmla_sparse",
+                    "flashmla_sparse_q8",
+                    "triton_sparse_mla",
+                    "flashmla_auto",
+                )
+            )
             and not get_parallel().attn_dp_enabled
             and not get_parallel().enable_prefill_cp
             # The split is not validated with decode context parallel's KV layout.
@@ -1223,15 +1224,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         next_token_ids: torch.Tensor,
         mm_input_embeds: Optional[torch.Tensor],
         iteration_ids: Optional[IterationIds],
-        tail_lens: Optional[List[int]],
     ) -> EagleDraftInput:
-        """Write the draft KV of every request's tokens but its tail without attention
-        or MoE, then run the full draft layer on the tails."""
+        """Write the draft KV of every request's tokens but its last without attention
+        or MoE, then run the full draft layer on the last tokens."""
         tail_tokens = _eagle_prefill_tail_tokens(batch, next_token_ids)
-        kv_batch, tail_batch, kv_rows, tail_rows, tail_input_rows = (
-            split_prefill_draft_extend(
-                batch, tail_tokens=tail_tokens, tail_lens=tail_lens
-            )
+        kv_batch, last_batch, kv_rows, last_rows = split_prefill_draft_extend(
+            batch, tail_tokens=tail_tokens
         )
 
         kv_batch.spec_info = EagleDraftExtendInput(
@@ -1253,16 +1251,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         with self._draft_canary_ctx(forward_batch):
             self.draft_runner.forward(forward_batch)
 
-        # The draft model embeds each request's last row from its tail token.
+        # The draft model embeds each last row from its tail token.
         return self._run_draft_extend_for_prefill(
-            tail_batch,
-            target_hidden_states=target_hidden_states[tail_rows],
+            last_batch,
+            target_hidden_states=target_hidden_states[last_rows],
             next_token_ids=next_token_ids,
             mm_input_embeds=(
-                None if mm_input_embeds is None else mm_input_embeds[tail_input_rows]
+                None if mm_input_embeds is None else mm_input_embeds[last_rows]
             ),
             iteration_ids=iteration_ids,
-            write_cols=None if iteration_ids is None else tail_rows,
+            write_cols=None if iteration_ids is None else last_rows,
         )
 
     def _run_draft_extend_for_prefill(

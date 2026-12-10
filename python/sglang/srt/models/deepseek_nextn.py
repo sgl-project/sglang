@@ -373,18 +373,6 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
                 get_exec().kernel.dsa_prefill_backend,
             )
         )
-        # With an FP8 cache and no prefix, these DSA prefills read fresh KV,
-        # while the last-token pass reads the cache; flashmla_auto may pick one.
-        fp8_prefill_reads_fresh_kv = (
-            kv_cache_dtype == torch.float8_e4m3fn
-            and get_exec().kernel.dsa_prefill_backend
-            in (
-                "flashmla_sparse",
-                "flashmla_sparse_q8",
-                "triton_sparse_mla",
-                "flashmla_auto",
-            )
-        )
         # forward_kv_only runs the indexer and RoPE itself, so an override of these
         # hooks would see only the last-token pass.
         default_hooks = all(
@@ -392,12 +380,7 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
             is getattr(DeepseekMLAForwardMixin, hook)
             for hook in ("run_mla_indexer", "prepare_mla_qkv")
         )
-        return (
-            attn.use_dsa
-            and not trtllm_fuses_rope
-            and not fp8_prefill_reads_fresh_kv
-            and default_hooks
-        )
+        return attn.use_dsa and not trtllm_fuses_rope and default_hooks
 
     @torch.no_grad()
     def forward_kv_only(

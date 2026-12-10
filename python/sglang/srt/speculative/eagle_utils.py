@@ -165,15 +165,11 @@ def should_split_prefill_draft_extend(
     mm_input_embeds: Optional[torch.Tensor],
     draft_prefill_graph_max_tokens: int,
     target_prefill_graph_max_tokens: int,
-    tail_lens: Optional[List[int]] = None,
 ) -> bool:
     """Whether the draft extend after this prefill runs as a KV-only pass over
-    every request's tokens but its tail, plus a pass over the tails
-    (``tail_lens`` tokens per request, default 1)."""
+    every request's tokens but its last, plus a pass over the last tokens."""
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    if tail_lens is None:
-        tail_lens = [1] * len(batch.extend_lens)
     return (
         batch.forward_mode == ForwardMode.EXTEND
         and batch.input_embeds is None
@@ -185,13 +181,13 @@ def should_split_prefill_draft_extend(
             or all(req.multimodal_inputs is None for req in batch.reqs)
         )
         # The KV-only batch would get an empty extend, which the kpool planner rejects.
-        and all(e > t for e, t in zip(batch.extend_lens, tail_lens, strict=True))
+        and min(batch.extend_lens) > 1
         # DSA attends to requests no longer than this densely, which costs little to skip;
-        # the tail pass would also read their prefixes back from the cache.
+        # the last-token pass would also read their prefixes back from the cache.
         and batch.seq_lens_cpu.max().item()
         > envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()
         # A captured draft prefill graph replays the full layer for batches it fits.
-        and batch.extend_num_tokens - sum(tail_lens)
+        and batch.extend_num_tokens - len(batch.extend_lens)
         > max(_MAX_UNSPLIT_PREFILL_DRAFT_EXTEND_TOKENS, draft_prefill_graph_max_tokens)
         # 0 = the target captured no prefill graph. A batch above that bound can
         # replay none of them, and splitting those measured slower on B300.
@@ -202,85 +198,44 @@ def should_split_prefill_draft_extend(
     )
 
 
-def prefill_draft_extend_tail_lens(
-    batch: ScheduleBatch, *, qsa_compress_ratio: int
-) -> Optional[List[int]]:
-    """Tokens per request for the full draft layer after the KV-only pass under QSA,
-    so each tail starts on a compression-group boundary; None means one token each."""
-    if qsa_compress_ratio <= 1:
-        return None
-    return [
-        (p + e - 1) % qsa_compress_ratio + 1
-        for p, e in zip(batch.prefix_lens, batch.extend_lens, strict=True)
-    ]
-
-
 def split_prefill_draft_extend(
-    batch: ScheduleBatch,
-    *,
-    tail_tokens: torch.Tensor,
-    tail_lens: Optional[List[int]] = None,
-) -> Tuple[ScheduleBatch, ScheduleBatch, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Split the prefill's draft extend into a KV-only batch of every request's tokens
-    but its last ``tail_lens`` (default 1) and a batch of those tails; also return each
-    batch's prefill rows and the rows whose next-token inputs the tail rows take."""
+    batch: ScheduleBatch, *, tail_tokens: torch.Tensor
+) -> Tuple[ScheduleBatch, ScheduleBatch, torch.Tensor, torch.Tensor]:
+    """Split the prefill's draft extend into a batch of every request's tokens but
+    its last and a batch of the last tokens; also return the prefill rows of each."""
     extend_lens = batch.extend_lens
     bs = len(extend_lens)
-    single_token_tails = tail_lens is None or all(t == 1 for t in tail_lens)
-    if tail_lens is None:
-        tail_lens = [1] * bs
-    ends = torch.tensor(extend_lens, dtype=torch.int64).cumsum(0)
-    tails = torch.tensor(tail_lens, dtype=torch.int64)
-    row_req = torch.repeat_interleave(torch.arange(bs), torch.tensor(extend_lens))
-    in_tail = torch.arange(batch.extend_num_tokens) >= (ends - tails)[row_req]
-    kv_rows = (~in_tail).nonzero().squeeze(1)
-    tail_rows = in_tail.nonzero().squeeze(1)
-    host_index = [kv_rows, tail_rows]
-    if not single_token_tails:
-        # A tail row's draft input is the next prompt row; each request's last row
-        # takes its tail token instead, so it points at itself.
-        tail_input_rows = torch.minimum(
-            tail_rows + 1, torch.repeat_interleave(ends - 1, tails)
-        )
-        host_index += [tail_input_rows, tails.cumsum(0) - 1, tails]
+    last_rows = torch.tensor(extend_lens, dtype=torch.int64).cumsum(0) - 1
+    keep = torch.ones(batch.extend_num_tokens, dtype=torch.bool)
+    keep[last_rows] = False
+    kv_rows = keep.nonzero().squeeze(1)
 
     device = batch.input_ids.device
     if is_pin_memory_available(device):
-        host_index = [rows.pin_memory() for rows in host_index]
-    device_index = [rows.to(device, non_blocking=True) for rows in host_index]
-    kv_rows, tail_rows = device_index[:2]
-    tail_input_rows = tail_rows if single_token_tails else device_index[2]
+        kv_rows, last_rows = kv_rows.pin_memory(), last_rows.pin_memory()
+    kv_rows = kv_rows.to(device, non_blocking=True)
+    last_rows = last_rows.to(device, non_blocking=True)
 
     # The draft input at a prompt row is the next prompt token.
     kv_batch = copy.copy(batch)
     kv_batch.input_ids = batch.input_ids[kv_rows + 1]
     kv_batch.out_cache_loc = batch.out_cache_loc[kv_rows]
-    kv_batch.extend_lens = [n - t for n, t in zip(extend_lens, tail_lens, strict=True)]
-    kv_batch.extend_num_tokens = batch.extend_num_tokens - sum(tail_lens)
-    if single_token_tails:
-        kv_batch.seq_lens = batch.seq_lens - 1
-        kv_batch.seq_lens_cpu = batch.seq_lens_cpu - 1
-    else:
-        kv_batch.seq_lens = batch.seq_lens - device_index[4].to(batch.seq_lens.dtype)
-        kv_batch.seq_lens_cpu = batch.seq_lens_cpu - tails.to(batch.seq_lens_cpu.dtype)
+    kv_batch.extend_lens = [n - 1 for n in extend_lens]
+    kv_batch.extend_num_tokens = batch.extend_num_tokens - bs
+    kv_batch.seq_lens = batch.seq_lens - 1
+    kv_batch.seq_lens_cpu = batch.seq_lens_cpu - 1
     kv_batch.seq_lens_sum = (
-        batch.seq_lens_sum - sum(tail_lens) if batch.seq_lens_sum is not None else None
+        batch.seq_lens_sum - bs if batch.seq_lens_sum is not None else None
     )
 
     last_batch = copy.copy(batch)
-    if single_token_tails:
-        last_batch.input_ids = tail_tokens
-    else:
-        tail_input_ids = batch.input_ids[tail_input_rows]
-        tail_input_ids.index_copy_(0, device_index[3], tail_tokens)
-        last_batch.input_ids = tail_input_ids
-    last_batch.out_cache_loc = batch.out_cache_loc[tail_rows]
+    last_batch.input_ids = tail_tokens
+    last_batch.out_cache_loc = batch.out_cache_loc[last_rows]
     last_batch.prefix_lens = [
-        p + n - t
-        for p, n, t in zip(batch.prefix_lens, extend_lens, tail_lens, strict=True)
+        p + n - 1 for p, n in zip(batch.prefix_lens, extend_lens, strict=True)
     ]
-    last_batch.extend_lens = list(tail_lens)
-    last_batch.extend_num_tokens = sum(tail_lens)
+    last_batch.extend_lens = [1] * bs
+    last_batch.extend_num_tokens = bs
 
     for sub_batch in (kv_batch, last_batch):
         # The draft never returns logprobs; the per-token logprob inputs
@@ -295,7 +250,7 @@ def split_prefill_draft_extend(
         if batch.draft_global_num_tokens is not None:
             sub_batch.draft_global_num_tokens = [sub_batch.extend_num_tokens]
             sub_batch.draft_global_num_tokens_for_logprob = [bs]
-    return kv_batch, last_batch, kv_rows, tail_rows, tail_input_rows
+    return kv_batch, last_batch, kv_rows, last_rows
 
 
 def organize_draft_results(
