@@ -1253,8 +1253,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_state_indices=cache_indices,
             )
 
-        # Skip split + reshape + separate gating kernel by consuming
-        # the packed mixed_qkv directly in a single fused Triton kernel.
+        # Skip split + reshape + contiguous copies by consuming the packed
+        # mixed_qkv directly in the fused packed decode kernel.
         if self.kernel_dispatcher.supports_packed_decode:
             core_attn_out = self.kernel_dispatcher.packed_decode(
                 mixed_qkv=mixed_qkv,

@@ -13,6 +13,7 @@ from cutlass.cute.runtime import from_dlpack
 logger = logging.getLogger(__name__)
 
 _compiled_kernels: Dict[Tuple, object] = {}
+_device_sm_major: Dict[torch.device, int] = {}
 _SUPPORTED_STATE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 _SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
 
@@ -23,15 +24,35 @@ NUM_THREADS = WARPS_PER_BLOCK * 32
 TARGET_CTAS = 768
 
 
-def _select_tile_v(N: int, HV: int, V: int, state_dtype: torch.dtype) -> int:
-    """Pick the largest valid tile_v whose grid launches at least TARGET_CTAS CTAs."""
-    # Each CTA processes 4 V-rows/iter for FP32 (1/warp) and 8 V-rows/iter for
-    # 16-bit states (2/warp), so candidate tile sizes scale with rows/iter.
-    candidates = (
-        (64, 32, 16, 8)
-        if state_dtype in (torch.bfloat16, torch.float16)
-        else (32, 16, 8, 4)
-    )
+def _get_sm_major(device: torch.device) -> int:
+    sm_major = _device_sm_major.get(device)
+    if sm_major is None:
+        sm_major = torch.cuda.get_device_capability(device)[0]
+        _device_sm_major[device] = sm_major
+    return sm_major
+
+
+def _select_tile_v(
+    N: int,
+    HV: int,
+    V: int,
+    state_dtype: torch.dtype,
+    sm_major: Optional[int] = None,
+) -> int:
+    """Pick the largest valid tile_v whose grid launches at least TARGET_CTAS CTAs.
+
+    Each CTA processes 4 V-rows/iter for FP32 (1/warp) and 8 V-rows/iter for
+    16-bit states (2/warp). On SM100+ (Blackwell), FP32 benefits from up to
+    tile_v=32 (8 iters/warp) to amortize Q/K/gating loads; on SM90 (Hopper),
+    capping FP32 at tile_v=16 (4 iters/warp) keeps 2x more CTAs active to hide
+    HBM3 latency.
+    """
+    if state_dtype in (torch.bfloat16, torch.float16):
+        candidates = (64, 32, 16, 8)
+    elif sm_major is not None and sm_major >= 10:
+        candidates = (32, 16, 8, 4)
+    else:
+        candidates = (16, 8, 4)
     for tile_v in candidates:
         if V % tile_v == 0 and N * HV * (V // tile_v) >= TARGET_CTAS:
             return tile_v
@@ -163,21 +184,39 @@ def _define_kernels():
             v_iters = v_per_warp // v_groups
             v_start = v_block * tile_v + warp_idx * v_per_warp
 
-            rH_raw = cute.make_rmem_tensor((elems,), state_dtype)
+            # Double-buffer V-row state loads in registers so global loads for
+            # iteration vi + 1 overlap with the math, warp shuffles, and store
+            # of iteration vi.
+            rH_buf0 = cute.make_rmem_tensor((elems,), state_dtype)
+            rH_buf1 = cute.make_rmem_tensor((elems,), state_dtype)
             rH = cute.make_rmem_tensor((elems,), cutlass.Float32)
+
+            v_first = v_start + v_sub
+            gH_first = cute.local_tile(
+                h0_source[(pool_idx, i_hv, v_first, None)], (elems,), (k_lane,)
+            )
+            cute.autovec_copy(gH_first, rH_buf0)
+            r_v = cutlass.Float32(v[i_n, i_hv, v_first])
 
             for vi in cutlass.range_constexpr(v_iters):
                 v_global = v_start + vi * v_groups + v_sub
-                r_v = cutlass.Float32(v[i_n, i_hv, v_global])
-
                 gH_tile = cute.local_tile(
                     h0_source[(pool_idx, i_hv, v_global, None)], (elems,), (k_lane,)
                 )
-                cute.autovec_copy(gH_tile, rH_raw)
+                rH_cur = rH_buf0 if (vi % 2 == 0) else rH_buf1
+                rH_next = rH_buf1 if (vi % 2 == 0) else rH_buf0
+                r_v_next = r_v
+                if vi + 1 < v_iters:
+                    v_next = v_start + (vi + 1) * v_groups + v_sub
+                    gH_next = cute.local_tile(
+                        h0_source[(pool_idx, i_hv, v_next, None)], (elems,), (k_lane,)
+                    )
+                    cute.autovec_copy(gH_next, rH_next)
+                    r_v_next = cutlass.Float32(v[i_n, i_hv, v_next])
 
                 sum_hk = cutlass.Float32(0.0)
                 for j in cutlass.range_constexpr(elems):
-                    h_val = cutlass.Float32(rH_raw[j]) * r_g
+                    h_val = cutlass.Float32(rH_cur[j]) * r_g
                     rH[j] = h_val
                     sum_hk += h_val * rK[j]
 
@@ -197,10 +236,10 @@ def _define_kernels():
                 sum_hq = cutlass.Float32(0.0)
                 for j in cutlass.range_constexpr(elems):
                     h_new = rH[j] + rK[j] * v_new
-                    rH_raw[j] = state_dtype(h_new)
+                    rH_cur[j] = state_dtype(h_new)
                     sum_hq += h_new * rQ[j]
 
-                cute.autovec_copy(rH_raw, gH_tile)
+                cute.autovec_copy(rH_cur, gH_tile)
 
                 if k_lanes == 32:
                     for offset in [16, 8, 4, 2, 1]:
@@ -215,6 +254,8 @@ def _define_kernels():
 
                 if k_lane == 0:
                     o[i_n, i_hv, v_global] = o.element_type(sum_hq)
+
+                r_v = r_v_next
 
     return gdn_decode_kernel
 
@@ -287,13 +328,16 @@ def _get_jit_function():
     return _jit_function
 
 
-def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes, tile_v):
-    """Get or compile the kernel for given dimensions and tensor dtypes.
+def _get_compiled_kernel(
+    N, H, HV, K, V, h0_source, q_flat, k_flat, v_flat, tensor_dtypes, tile_v
+):
+    """Get or compile the kernel for given dimensions, tensor dtypes, and strides.
 
-    ``h0_source`` is the caller's real state pool (``[pool_size, HV, V, K]``):
-    ``from_dlpack`` bakes its exact dtype and strides into the compiled kernel,
-    so non-FP32 state pools (BF16/FP16) and envelope-strided pools compile
-    against their true layout.
+    ``h0_source``, ``q_flat``, ``k_flat``, and ``v_flat`` are the caller's real
+    tensors so ``from_dlpack`` bakes their exact dtypes and static strides
+    (including non-FP32 state pools, envelope-strided pools, and packed
+    ``mixed_qkv`` slices) into the compiled kernel with zero dynamic-stride
+    register overhead.
     """
     global _compiled_kernels
 
@@ -302,14 +346,19 @@ def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes, tile_v):
     device = h0_source.device
     (
         q_dtype,
-        k_dtype,
-        v_dtype,
+        _k_dtype,
+        _v_dtype,
         a_dtype,
         b_dtype,
         A_log_dtype,
         dt_bias_dtype,
         indices_dtype,
     ) = tensor_dtypes
+    qkv_strides = (
+        tuple(q_flat.stride()),
+        tuple(k_flat.stride()),
+        tuple(v_flat.stride()),
+    )
     key = (
         N,
         H,
@@ -318,6 +367,7 @@ def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes, tile_v):
         V,
         pool_size,
         tuple(h0_source.stride()),
+        qkv_strides,
         state_dtype,
         tensor_dtypes,
         tile_v,
@@ -328,9 +378,6 @@ def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes, tile_v):
 
     # CuTe launches skip dtype checks; compiling with mismatched dtypes causes
     # silent bit reinterpretation (or OOB writes for state_dtype / indices_dtype).
-    q = torch.zeros(N, H, K, dtype=q_dtype, device=device)
-    k = torch.zeros(N, H, K, dtype=k_dtype, device=device)
-    v = torch.zeros(N, HV, V, dtype=v_dtype, device=device)
     a = torch.zeros(N, HV, dtype=a_dtype, device=device)
     b = torch.zeros(N, HV, dtype=b_dtype, device=device)
     o = torch.zeros(N, HV, V, dtype=q_dtype, device=device)
@@ -343,9 +390,9 @@ def _get_compiled_kernel(N, H, HV, K, V, h0_source, tensor_dtypes, tile_v):
 
     compiled_kernel = cute.compile(
         kernel_func,
-        from_dlpack(q, assumed_align=16),
-        from_dlpack(k, assumed_align=16),
-        from_dlpack(v, assumed_align=16),
+        from_dlpack(q_flat.detach(), assumed_align=16),
+        from_dlpack(k_flat.detach(), assumed_align=16),
+        from_dlpack(v_flat.detach(), assumed_align=16),
         from_dlpack(a, assumed_align=16),
         from_dlpack(b, assumed_align=16),
         from_dlpack(A_log, assumed_align=16),
@@ -392,6 +439,42 @@ def _check_compiled_constants(
         )
 
 
+def _as_strided_or_contiguous_3d(
+    t: torch.Tensor, N: int, num_heads: int, head_dim: int
+) -> torch.Tensor:
+    """Return a 3D ``(N, num_heads, head_dim)`` view without copying when safe.
+
+    Accepts ``(1, N, H, D)``, ``(N, 1, H, D)``, or ``(N, H, D)`` views (such as
+    slices from packed ``mixed_qkv``) provided the inner dims are compact,
+    non-broadcast strides are positive, and every row start is 16B-aligned for
+    128-bit vectorized loads. Otherwise falls back to a 16B-aligned contiguous
+    copy.
+    """
+    t3: Optional[torch.Tensor] = None
+    if t.ndim == 4:
+        if t.shape == (N, 1, num_heads, head_dim):
+            t3 = t.squeeze(1)
+        elif t.shape == (1, N, num_heads, head_dim):
+            t3 = t.squeeze(0)
+    elif t.ndim == 3 and t.shape == (N, num_heads, head_dim):
+        t3 = t
+
+    if (
+        t3 is not None
+        and t3.stride(2) == 1
+        and (t3.stride(1) == head_dim if num_heads > 1 else t3.stride(1) > 0)
+        and t3.stride(0) > 0
+        and (N <= 1 or (t3.stride(0) * t3.element_size() % 16 == 0))
+        and t3.data_ptr() % 16 == 0
+    ):
+        return t3
+
+    t_contig = t.contiguous().reshape(N, num_heads, head_dim)
+    if t_contig.data_ptr() % 16 != 0:
+        t_contig = t_contig.clone()
+    return t_contig
+
+
 def cutedsl_fused_sigmoid_gating_delta_rule_update(
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
@@ -407,6 +490,7 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
     use_qk_l2norm_in_kernel: bool = True,
     softplus_beta: float = 1.0,
     softplus_threshold: float = 20.0,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """CuTe DSL implementation of fused sigmoid gating delta rule update.
 
@@ -416,12 +500,40 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
     """
     del cu_seqlens
 
-    B_q, T_q, H, K = q.shape
-    HV = v.shape[2]
-    V = v.shape[3]
     N = initial_state_indices.shape[0]
+    if q.ndim == 4:
+        if k.ndim != 4 or v.ndim != 4:
+            raise ValueError(
+                "CuTe DSL GDN decode expects matching q, k, v ranks; "
+                f"got q.ndim={q.ndim}, k.ndim={k.ndim}, v.ndim={v.ndim}"
+            )
+        B_q, T_q, H, K = q.shape
+        HV = v.shape[2]
+        V = v.shape[3]
+        if (B_q, T_q) not in ((N, 1), (1, N)):
+            raise ValueError(
+                "CuTe DSL GDN decode expects one token per sequence in [N, 1] or [1, N] layout; "
+                f"got q.shape={tuple(q.shape)}, N={N}"
+            )
+        o_shape = (B_q, T_q, HV, V)
+    elif q.ndim == 3:
+        if k.ndim != 3 or v.ndim != 3:
+            raise ValueError(
+                "CuTe DSL GDN decode expects matching q, k, v ranks; "
+                f"got q.ndim={q.ndim}, k.ndim={k.ndim}, v.ndim={v.ndim}"
+            )
+        N_q, H, K = q.shape
+        HV, V = v.shape[1], v.shape[2]
+        if N_q != N:
+            raise ValueError(
+                f"CuTe DSL GDN decode expects q.shape[0] == N; got q.shape={tuple(q.shape)}, N={N}"
+            )
+        o_shape = (N, HV, V)
+    else:
+        raise ValueError(
+            f"CuTe DSL GDN decode expects 3D or 4D q/k/v; got q.shape={tuple(q.shape)}"
+        )
 
-    is_varlen_decode = B_q == 1 and T_q == N and N > 1
     _check_compiled_constants(
         K=K,
         scale=scale,
@@ -436,12 +548,6 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
             f"and HV % H == 0; got H={H}, HV={HV}, K={K}, V={V}"
         )
 
-    if (B_q, T_q) not in ((N, 1), (1, N)):
-        raise ValueError(
-            "CuTe DSL GDN decode expects one token per sequence in [N, 1] or [1, N] layout; "
-            f"got q.shape={tuple(q.shape)}, N={N}"
-        )
-
     if initial_state_source.dtype not in _SUPPORTED_STATE_DTYPES:
         raise ValueError(
             "CuTe DSL GDN decode only supports initial_state_source dtypes "
@@ -454,9 +560,21 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
             f"{_SUPPORTED_INDEX_DTYPES}; got {initial_state_indices.dtype}"
         )
 
-    o_shape = (1, N, HV, V) if is_varlen_decode else (N, 1, HV, V)
+    if out is not None:
+        if (
+            tuple(out.shape) != o_shape
+            or out.dtype != q.dtype
+            or out.device != q.device
+            or not out.is_contiguous()
+            or out.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"CuTe DSL GDN decode expects contiguous 16B-aligned out with shape {o_shape}, "
+                f"dtype {q.dtype}, device {q.device}; got shape={tuple(out.shape)}, "
+                f"dtype={out.dtype}, device={out.device}, contiguous={out.is_contiguous()}"
+            )
     if N == 0:
-        return q.new_empty(o_shape)
+        return out if out is not None else q.new_empty(o_shape)
 
     slot_elems = HV * V * K
     if initial_state_source.dim() == 1:
@@ -497,20 +615,16 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
             f"got A_log.shape={tuple(A_log.shape)}, dt_bias.shape={tuple(dt_bias.shape)}"
         )
 
-    q_flat = q.contiguous().reshape(N, H, K)
-    if q_flat.data_ptr() % 16 != 0:
-        q_flat = q_flat.clone()
-    k_flat = k.contiguous().reshape(N, H, K)
-    if k_flat.data_ptr() % 16 != 0:
-        k_flat = k_flat.clone()
-    v_flat = v.contiguous().reshape(N, HV, V)
+    q_flat = _as_strided_or_contiguous_3d(q, N, H, K)
+    k_flat = _as_strided_or_contiguous_3d(k, N, H, K)
+    v_flat = _as_strided_or_contiguous_3d(v, N, HV, V)
     a_flat = a.contiguous().reshape(N, HV)
     b_flat = b.contiguous().reshape(N, HV)
     A_log_flat = A_log.contiguous().reshape(HV)
     dt_bias_flat = dt_bias.contiguous().reshape(HV)
     indices_flat = initial_state_indices.contiguous()
 
-    o = q.new_empty(o_shape)
+    o = out if out is not None else q.new_empty(o_shape)
     o_flat = o.view(N, HV, V)
 
     tensor_dtypes = (
@@ -523,9 +637,11 @@ def cutedsl_fused_sigmoid_gating_delta_rule_update(
         dt_bias_flat.dtype,
         indices_flat.dtype,
     )
-    tile_v = _select_tile_v(N, HV, V, h0_source.dtype)
+    tile_v = _select_tile_v(
+        N, HV, V, h0_source.dtype, sm_major=_get_sm_major(h0_source.device)
+    )
     compiled_kernel = _get_compiled_kernel(
-        N, H, HV, K, V, h0_source, tensor_dtypes, tile_v
+        N, H, HV, K, V, h0_source, q_flat, k_flat, v_flat, tensor_dtypes, tile_v
     )
 
     stream = cuda.CUstream(torch.cuda.current_stream(h0_source.device).cuda_stream)
