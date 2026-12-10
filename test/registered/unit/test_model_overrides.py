@@ -2488,5 +2488,59 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
+class TestBf16MoeSm100RunnerDefaults(CustomTestCase):
+    """BF16 Mixtral, Qwen2-MoE and DeepSeek-V2 default to flashinfer_trtllm on
+    SM100; anything not validated there (quantized checkpoints, an explicit
+    runner, an A2A backend, other GPUs) keeps auto."""
+
+    _ARCHS = ("MixtralForCausalLM", "Qwen2MoeForCausalLM", "DeepseekV2ForCausalLM")
+
+    def _declarations(
+        self,
+        arch,
+        *,
+        is_sm100=True,
+        quantization=None,
+        quantization_config=None,
+        moe_runner_backend="auto",
+        moe_a2a_backend="none",
+    ):
+        args = SimpleNamespace(
+            quantization=quantization,
+            moe_runner_backend=moe_runner_backend,
+            moe_a2a_backend=moe_a2a_backend,
+        )
+        hf_config = SimpleNamespace(architectures=[arch])
+        if quantization_config is not None:
+            hf_config.quantization_config = quantization_config
+        with override_platform(is_sm100=is_sm100):
+            return collect_model_override_declarations(arch, args, hf_config)
+
+    def test_bf16_on_sm100_defaults_to_flashinfer_trtllm(self):
+        for arch in self._ARCHS:
+            with self.subTest(arch=arch):
+                self.assertEqual(
+                    self._declarations(arch),
+                    [
+                        (
+                            "_bf16_moe_sm100_runner_overrides",
+                            {"moe_runner_backend": "flashinfer_trtllm"},
+                        )
+                    ],
+                )
+
+    def test_unvalidated_configs_keep_auto(self):
+        for arch in self._ARCHS:
+            for kwargs in (
+                {"is_sm100": False},
+                {"quantization": "fp8"},
+                {"quantization_config": {"quant_method": "awq"}},
+                {"moe_runner_backend": "triton"},
+                {"moe_a2a_backend": "deepep"},
+            ):
+                with self.subTest(arch=arch, **kwargs):
+                    self.assertEqual(self._declarations(arch, **kwargs), [])
+
+
 if __name__ == "__main__":
     unittest.main()
