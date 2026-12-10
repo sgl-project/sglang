@@ -374,8 +374,7 @@ def topk_transform_paged_v2(
     ``trigger_at_entry`` builds a separate module whose kernels release their PDL
     dependents at entry instead of after the selection: only for a dependent
     that reads nothing this call writes before its own PDL wait (the Kimi K3.1
-    megakernel's MLA query, which co-runs with the selection). Stock callers
-    keep the default trigger.
+    megakernel's MLA query, which co-runs with the selection).
     """
     if is_xpu():
         if out_raw_indices is not None:

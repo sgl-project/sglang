@@ -24,16 +24,11 @@ _EXPERT_SHARDS = {
 }
 
 
-# Rows of the indexer's wk (index head dim) and weights_proj (index heads) the plugin's query front
-# reads after the MLA rows (sgl_nvidia_mega kimi_k31 projection_storage.qf_columns).
+# wk and weights_proj rows the plugin's query front reads (sgl_nvidia_mega kimi_k31 projection_storage.qf_columns).
 _INDEXER_ROWS = (128, 32)
 
 
 def check_mla_parts(parts):
-    """Raise unless ``parts`` (q_a + kv_a, MLA gate, indexer wk, indexer weights_proj) are the
-    BF16 [rows, 7168] projections the plugin packs, with the indexer rows it reads. The plugin's
-    query front always reads the indexer rows, so a host that cannot pack them is refused at
-    attach time."""
     if any(p.dtype != torch.bfloat16 or p.shape[1] != 7168 for p in parts):
         raise ValueError(
             "K31 verify packs BF16 [rows, 7168] MLA and indexer projections, got "
@@ -93,9 +88,7 @@ class K31VerifyHostBinding:
                     raise ValueError(
                         "K31 verify requires NoPE index-K on every MLA layer"
                     )
-                # [q_a | kv_a | gate | wk | weights_proj]: the plugin's input projection also
-                # computes the index-K rows and the head-gate logits (its sparse verify query
-                # front, QF); the MLA gate stays at 2112 so the MLA kernels read the same columns.
+                # [q_a | kv_a | gate | wk | weights_proj]; the MLA kernels read the same gate columns.
                 parts = (
                     m.fused_qkv_a_proj_with_mqa.weight,
                     m.g_proj.weight,
@@ -121,8 +114,7 @@ class K31VerifyHostBinding:
                 offset += rows
             m.__dict__["_k31_verify_projection_storage"] = packed
             if is_mla and m.indexer._wk_gate_weight is not None:
-                # Stock's merged [wk | weights_proj] decode alias (prepare_merged_k_gate): the same
-                # rows, adjacent in this storage; repointing it frees the old merged copy.
+                # Repoint prepare_merged_k_gate's [wk | weights_proj] alias here, freeing its copy.
                 k0 = parts[0].shape[0] + parts[1].shape[0]
                 m.indexer._wk_gate_weight = packed[
                     k0 : k0 + parts[2].shape[0] + parts[3].shape[0]
@@ -159,8 +151,7 @@ class K31VerifyHostBinding:
                     scalar(1.0 if qm.q_scale_float is None else qm.q_scale_float),
                     scalar(1.0 if qm.k_scale_float is None else qm.k_scale_float),
                     float(indexer.k_norm.variance_epsilon),
-                    # The indexer's top-k (keys selected per query row): the plugin sizes its
-                    # selection and admits its sparse cores by it.
+                    # The plugin sizes its sparse selection by the indexer's top-k.
                     float(indexer.index_topk),
                 )
             else:

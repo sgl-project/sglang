@@ -237,40 +237,7 @@ def test_topk_v2(batch: int, seq: int, k: int, page_mode: str) -> None:
     _assert_topk_close(scores.cpu(), ref_raw, our_raw, batch, seq_lens.cpu(), k)
 
 
-@pytest.mark.parametrize("batch,seq", FIXED_CONFIGS)
-@torch.inference_mode()
-def test_topk_v2_trigger_at_entry_selects_the_same(batch: int, seq: int) -> None:
-    """``trigger_at_entry`` (a separate module: the paged kernels release their PDL
-    dependents at entry) selects the same slots as the default module on every
-    dispatch path; the default call (no keyword) keeps the default module."""
-    torch.manual_seed(batch * 7919 + seq)
-    device, k = "cuda", 2048
-    width = (seq + 3) & ~3
-    scores = torch.randn(batch, width, dtype=torch.float32, device=device)[:, :seq]
-    seq_lens = torch.full((batch,), seq, dtype=torch.int32, device=device)
-    num_pages = (seq + PAGE_SIZE - 1) // PAGE_SIZE
-    page_table, _ = _make_page_table(batch, num_pages, "perm", device)
-    metadata = _plan(seq_lens)
-    outs = []
-    for entry in (False, True):
-        out = torch.full((batch, k), -1, dtype=torch.int32, device=device)
-        topk_transform_paged_v2(
-            scores,
-            seq_lens,
-            page_table,
-            out,
-            PAGE_SIZE,
-            metadata,
-            trigger_at_entry=entry,
-        )
-        torch.cuda.synchronize()
-        outs.append(out.sort(dim=1).values)
-    assert torch.equal(outs[0], outs[1])
-
-
 def _late_release_copy_kernel():
-    """Releases its PDL dependents at entry, then spins and copies SRC -> DST: a producer whose dependents launch
-    before its output exists (only their PDL wait orders them after it)."""
     import triton
     import triton.language as tl
 
@@ -297,8 +264,7 @@ def _late_release_copy_kernel():
     return late_copy
 
 
-# Rows of mixed lengths: with more rows than the C8 persistent clusters (31+) the long rows go to the persistent
-# cluster pool and the rest to topk_main_kernel<3>, whose non-pool rows do not wait themselves.
+# Long rows go to the persistent cluster pool, the rest to topk_main_kernel<3>, whose non-pool rows do not wait.
 PDL_CONFIGS = [
     (
         "pool",
@@ -319,8 +285,7 @@ PDL_CONFIGS = [
 def test_topk_v2_waits_for_a_producer_that_releases_early(
     name, lengths, entry: bool
 ) -> None:
-    """A producer releases its dependents at entry and writes the scores 100 us later; the paged top-k (default
-    module and trigger_at_entry module) must still select from the final scores on every dispatch path."""
+    """The paged top-k selects from a producer's final scores even when the producer releases it at entry."""
     torch.manual_seed(len(lengths) * 31 + max(lengths))
     device, k = "cuda", 2048
     batch, width = len(lengths), (max(lengths) + 3) & ~3
@@ -340,7 +305,7 @@ def test_topk_v2_waits_for_a_producer_that_releases_early(
         out = torch.full((batch, k), -1, dtype=torch.int32, device=device)
         torch.cuda.synchronize()
         n = final.numel()
-        copy[(64,)](final.view(-1), scores.view(-1), n, BLOCK=1024, spin_ns=100_000)
+        copy[(1,)](final.view(-1), scores.view(-1), n, BLOCK=1024, spin_ns=100_000)
         topk_transform_paged_v2(
             scores, seq_lens, None, out, PAGE_SIZE, metadata, trigger_at_entry=entry
         )

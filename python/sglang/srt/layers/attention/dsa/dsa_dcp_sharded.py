@@ -217,9 +217,8 @@ class DcpTopKMerge:
     ) -> Optional[DcpTopKMerge]:
         """Collective over ``group``. None unless it has 8 ranks (16 with the
         megakernel), top-k is 2048, and its GPUs share NVLink multicast.
-        ``cand_k``: candidates per rank the buffer is sized for (default by
-        world, ``_DCP_MERGE_CAND_K_BY_WORLD`` or ``_DCP_MERGE_CAND_K``; the K3.1
-        context-split merge sizes its own)."""
+        ``cand_k``: candidates per rank the buffer holds; None picks the per-world
+        default (the K3.1 megakernel's split merge passes its own)."""
         import torch.distributed._symmetric_memory as symm_mem
 
         # the certificate counts rank q's keys as positions p % world == q

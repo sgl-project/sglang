@@ -64,9 +64,7 @@ static_assert(SGL_TOPK_MODE >= 0 && SGL_TOPK_MODE <= 2, "SGL_TOPK_MODE must be 0
 #else
 #define SGL_TOPK_MODE_NAMESPACE_BASE SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE)
 #endif
-// The entry-trigger module (topk_v2.cuh SGL_TOPK_TRIGGER_AT_ENTRY) too: otherwise its launchers share the default
-// module's once-per-device init flags (runtime::init_per_device static variables unify across the loaded modules) and
-// its cluster kernels launch without their attributes when the default module initialised first.
+// Own namespace for the entry module, else it shares the default module's init_per_device flags.
 #ifdef SGL_TOPK_TRIGGER_AT_ENTRY
 #define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(SGL_TOPK_MODE_NAMESPACE_BASE, _entry)
 #else
