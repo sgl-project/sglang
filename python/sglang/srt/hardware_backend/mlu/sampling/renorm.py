@@ -78,7 +78,9 @@ def top_k_top_p_pivot(
         return sorted_desc[:, -1:]
     k_index = None
     if top_k is not None:
-        k_index = _as_per_row_tensor(top_k, sorted_desc, torch.int64).clamp(1, width) - 1
+        k_index = (
+            _as_per_row_tensor(top_k, sorted_desc, torch.int64).clamp(1, width) - 1
+        )
     if top_p is None:
         return sorted_desc.gather(1, k_index)
     p = _as_per_row_tensor(top_p, sorted_desc, torch.float32)

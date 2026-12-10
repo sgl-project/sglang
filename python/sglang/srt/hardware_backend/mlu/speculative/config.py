@@ -42,9 +42,9 @@ def validate_speculative_config(cfg: ResolvingConfig) -> None:
         raise ValueError(
             "MLU speculative target and draft must use the same attention backend."
         )
-    if (
-        cfg.speculative_draft_window_size is not None
-        and attention_backends != ("triton", "triton")
+    if cfg.speculative_draft_window_size is not None and attention_backends != (
+        "triton",
+        "triton",
     ):
         logger.warning(
             "--speculative-draft-window-size=%s is ignored by the native MLU "
