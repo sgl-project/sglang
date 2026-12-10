@@ -45,7 +45,7 @@ def _merge(
     V,
     I,
     OUT,
-    ROWS: tl.constexpr,
+    ROWS,
     PARTS: tl.constexpr,
     RANK_MAJOR: tl.constexpr,
     PACK: tl.constexpr,
