@@ -65,6 +65,7 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
 )
 from sglang.srt.layers.logits_processor import (
+    SCREENED_GREEDY,
     VERIFY_FULL_LOGITS,
     VERIFY_LOGITS_VARIANTS,
     VERIFY_VOCAB_SHARDS,
@@ -293,6 +294,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     attention_variant_sizes: Optional[frozenset[int]] = None
     # The target-verify logits formats, (None,) unless the target shards its verify
     logits_graph_variants: tuple = (None,)
+    _capture_screened_head = False
     _verify_logits_processor: Optional[LogitsProcessor] = None
     # Set in __init__: which DSpark runner's prep the glue graph serves past the guard.
     _draft_metadata_glue = False
@@ -462,6 +464,22 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self._verify_logits_processor is not None
             else (None,)
         )
+
+        if (
+            envs.SGLANG_QWEN4_SCREENED_GREEDY_HEAD.get()
+            and self.capture_forward_mode == ForwardMode.DECODE
+            and 1 in self.capture_bs
+            and not self.enable_torch_compile
+            and not self.capture_hidden_mode.need_capture()
+            and not self.require_mlp_sync
+            and not self.enable_two_batch_overlap
+            and not get_foundry_adapter().enabled
+            and type(self) is DecodeCudaGraphRunner
+        ):
+            from sglang.srt.layers.screened_greedy import prepare_screened_head
+
+            model_runner.screened_greedy_head = prepare_screened_head(model_runner)
+            self._capture_screened_head = model_runner.screened_greedy_head is not None
 
         self.ragged_verify_mode = (
             ragged_verify_compact_graphs_enabled(self.model_runner.spec_algorithm)
@@ -816,6 +834,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _resolve_logits_variant(
         self, forward_batch: ForwardBatch, *, padded: bool = False
     ) -> Optional[str]:
+        if self._capture_screened_head and not padded:
+            from sglang.srt.layers.screened_greedy import can_screen_decode
+
+            if can_screen_decode(self.model_runner, forward_batch):
+                return SCREENED_GREEDY
         processor = self._verify_logits_processor
         if processor is None:
             return None
@@ -1284,6 +1307,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             spec_info=spec_info,
             ragged_verify_layout=capture_ragged_verify_layout,
             capture_hidden_mode=self.capture_hidden_mode,
+            defer_logits_to_eager=get_capture_logits_variant() == SCREENED_GREEDY,
             # Maintained only under expert parallelism; None elsewhere so routing
             # does not mask every row against a never-filled zero count.
             num_token_non_padded=(
@@ -1436,7 +1460,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 with capture_lora_variant(variant_label):
                     for attention_variant in attention_variants:
                         _set_capture_attention_variant(attention_variant)
-                        for logits_variant in self.logits_graph_variants:
+                        logits_variants = (
+                            (None, SCREENED_GREEDY)
+                            if self._capture_screened_head and bs == 1
+                            else self.logits_graph_variants
+                        )
+                        for logits_variant in logits_variants:
                             self._set_profile_trace_tag(
                                 bs,
                                 variant_label,
@@ -2162,13 +2191,14 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if envs.SGLANG_LOG_DECODE_GRAPH_KEY.get():
                 logger.info(
                     "Decode graph replay: worker=%s key_size=%s (%s) mode=%s raw_bs=%d "
-                    "attention=%s%s",
+                    "attention=%s logits=%s%s",
                     "draft" if self.model_runner.is_draft_worker else "target",
                     self._replay_graph_key.size,
                     "num_tokens" if self.ragged_verify_mode else "bs",
                     forward_batch.forward_mode.name,
                     forward_batch.batch_size,
                     self._replay_graph_key.attention_variant,
+                    self._replay_graph_key.logits_variant,
                     (
                         f" slots={self._ragged_capture_slots(self._replay_graph_key.size)}"
                         if self.ragged_verify_mode
@@ -2234,6 +2264,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
 
     def _process_output_after_replay(self, output, forward_batch: ForwardBatch):
         """Optional eager tail executed after graph replay and inside its timer."""
+        if self._capture_screened_head and output.deferred_head_input is not None:
+            from sglang.srt.layers.screened_greedy import finish_screened_decode
+
+            return finish_screened_decode(self.model_runner, output, forward_batch)
         return output
 
     def get_spec_info(self, num_tokens: int, ragged_verify_layout=None):

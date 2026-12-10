@@ -330,6 +330,7 @@ class ModelRunner:
     watermark: Optional[WatermarkEngine] = None
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
+    screened_greedy_head = None
     canary_manager: Optional[CanaryManager] = None
 
     @property
@@ -408,6 +409,11 @@ class ModelRunner:
         # draft runners, which serve adapters' target model unadapted.
         self.lora_manager: Optional[LoRAManager] = None
         self.device = get_device().device
+        bf16_reduction = envs.SGLANG_ALLOW_BF16_REDUCED_PRECISION_REDUCTION.get()
+        if self.device == "cuda" and bf16_reduction is not None:
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = (
+                bf16_reduction
+            )
         self.draft_attention_backend = resolve_draft_attention_backend(
             draft_attention_backend=draft_attention_backend,
             is_draft_worker=is_draft_worker,
@@ -610,6 +616,12 @@ class ModelRunner:
     def init_msprobe(self):
         self.msprobe_debugger = misc_utils.create_msprobe_debugger()
 
+    def _model_for_weight_update(self):
+        # Release the derived pack before the updater can mutate the model,
+        # including writes in a partially failed online update.
+        self.screened_greedy_head = None
+        return self.model
+
     def init_weight_updater(self):
         self.weight_updater = WeightUpdater(
             tp_rank=get_parallel().tp_rank,
@@ -617,7 +629,7 @@ class ModelRunner:
             gpu_id=self.gpu_id,
             model_config=self.model_config,
             custom_weight_loaders=get_model().custom_weight_loader,
-            get_model=lambda: self.model,
+            get_model=self._model_for_weight_update,
             update_model_fields=self.update_model_fields,
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
