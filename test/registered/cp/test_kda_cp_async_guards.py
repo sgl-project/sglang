@@ -132,10 +132,8 @@ class TestKdaAsyncGuards(unittest.TestCase):
             fused.assert_not_called()
 
     def test_shared_bcg_constructor_does_not_reserve_for_other_models(self):
-        from sglang.srt.layers.cp.bcg.interleave_bcg import (
-            InterleaveCPBCGInput,
-            PrefillCPBCGInput,
-        )
+        from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
+        from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
 
         runner = SimpleNamespace(
             max_num_tokens=8192,
@@ -156,10 +154,8 @@ class TestKdaAsyncGuards(unittest.TestCase):
             allocate.assert_not_called()
 
     def test_shared_bcg_delegates_to_model_eligibility_hook(self):
-        from sglang.srt.layers.cp.bcg.interleave_bcg import (
-            InterleaveCPBCGInput,
-            PrefillCPBCGInput,
-        )
+        from sglang.srt.layers.cp.bcg.bcg import PrefillCPBCGInput
+        from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
 
         model = SimpleNamespace(prepare_kda_cp_async_graph=Mock())
         runner = SimpleNamespace(
