@@ -19,11 +19,16 @@ def _jit_dequant_module() -> Module:
     major, minor = cuda.capability if cuda is not None else (0, 0)
     if major != 10:
         raise RuntimeError(
-            f"MSA-v1 compact NVFP4 dequant requires SM100/SM103, got sm{major}{minor}"
+            f"MSA-v1 compact NVFP4 dequant requires SM100/SM103/SM107, got sm{major}{minor}"
         )
+    # SM107 (Rubin): ptxas rejects the QMUL4 PTX for sm_107a; build the FP16 path.
+    extra_cuda_cflags = (
+        ["-DSGLANG_MSA_V1_FORCE_FP16_DEQUANT"] if (major, minor) == (10, 7) else None
+    )
     return load_jit(
         "msa_v1_compact_nvfp4_dequant",
         cuda_files=["minimax/msa_v1/attn/dequant.cuh"],
+        extra_cuda_cflags=extra_cuda_cflags,
         cuda_wrappers=[
             (
                 "gather_dequant_pair",

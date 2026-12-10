@@ -164,6 +164,20 @@ class MmItemMemoryPool:
             generation=proxy.generation,
         )
 
+    def move_proxy_to_host(self, proxy: "CudaIpcTensorTransportProxy") -> torch.Tensor:
+        """Copy an undispatched slice to host memory, then return its lease."""
+        ipc_extra = proxy.proxy_state["ipc_extra"]
+        host_bytes = self._pool.copy_lease_to_host(
+            start=ipc_extra["pool_byte_offset"],
+            nbytes=ipc_extra["nbytes"],
+            ready_byte_offset=proxy.ready_byte_offset,
+            generation=proxy.generation,
+        )
+        self.cancel_proxy(proxy)
+        return host_bytes.view(ipc_extra["recons_dtype"]).reshape(
+            ipc_extra["recons_shape"]
+        )
+
     def _warn_pool_full_once(self, nbytes: int):
         if self._pool_full_warned:
             return

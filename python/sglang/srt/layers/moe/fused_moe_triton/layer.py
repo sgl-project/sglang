@@ -86,7 +86,6 @@ from sglang.srt.runtime_context import (
     process_model_config,
 )
 from sglang.srt.utils import (
-    cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
     is_hip,
@@ -99,7 +98,6 @@ from sglang.srt.utils.custom_op import register_custom_op
 
 _is_hip = is_hip()
 _is_sail = is_sail()
-_is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _use_aiter = use_aiter()
