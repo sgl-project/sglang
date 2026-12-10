@@ -1155,6 +1155,22 @@ class Envs:
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark: the same router logits feed the vendored tlx.ops.moe_routing (sigmoid top-k with the
+    # correction bias), which sums router_gemm's split-K partials itself, in place of the fused routing op. Implies
+    # the TLX router GEMM. Plain Triton plus TLX layouts: needs TLX (uTLX 3.9.0.post6+ or fbtriton).
+    SGLANG_USE_TLX_MOE_ROUTING = EnvBool(False)
+    # gfx950 ROCm Muse Spark at TP8 = EP8: each rank also keeps 1/8 of every MXFP4 expert, and decode steps of 1-64
+    # rows run the experts, the unpooler, its all-reduce and the FFN boundary in one tlx.ops.tpmoe_mxfp4 launch
+    # (sglang.srt.rocm_muse_spark.tlx_decode_moe). Needs fbtriton's TLX.
+    SGLANG_USE_TLX_TP_MOE = EnvBool(False)
+    # gfx950 ROCm Muse Spark at TP8 = EP8: decode steps of 1-64 rows run the output projection, its all-reduce, the
+    # attention boundary and the MoE routing front end in one tlx.ops.mm_all_reduce_norm_residual_norm launch.
+    # Needs TLX: fbtriton, or uTLX 3.9.0.post8+ for boundaries without a residual gate.
+    SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE = EnvBool(False)
+    # gfx950 ROCm Muse Spark: other decode steps of up to 8 rows sum the output projection's partials and run the
+    # attention boundary in one tlx.ops.all_reduce_norm_residual_norm launch. Needs TLX (uTLX 3.9.0.post8+ or
+    # fbtriton).
+    SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY = EnvBool(False)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
