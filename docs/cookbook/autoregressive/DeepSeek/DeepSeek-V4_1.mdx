@@ -85,28 +85,17 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 ## Agentic Long-Context Deployment
 
-Agentic workloads reuse long prompt prefixes across turns. Select hardware, checkpoint, deployment shape, and concurrency to see the linked [InferenceX](https://inferencex.semianalysis.com/) run and copyable commands in process launch order.
+Agentic workloads, such as coding agents and other multi-turn, tool-using assistants, send long prompts whose prefixes grow and repeat from turn to turn. Serving them well depends on reusing the KV cache across turns, offloading it beyond GPU memory, and keeping each session on the workers that already hold its prefix. This section gives complete launch commands for such deployments, each benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) and linked to the run that measured it. Pick a hardware platform, checkpoint, deployment shape, concurrency, KV cache offloading mechanism and router to get every process of the deployment as a raw command, one tab per process in launch order.
 
-- **Router.** Choose SGLang or Dynamo where available.
-- **KV offload.** Keep KV on the GPU or offload it to host RAM with HiCache or to an external store with Mooncake. Mooncake requires `--enable-unified-cache-external-linker` support.
-- **Container image.** Use the listed image; some flags are build-specific.
+- **Router.** Each configuration was submitted behind one front door: Dynamo (`dynamo.frontend` with `dynamo.sglang` workers) or SGLang (`sglang.launch_server`, behind a router when there are several workers or DP-attention ranks).
+- **KV offload.** Choose among these KV cache offloading mechanisms: none (GPU KV only), HiCache (host DRAM), or a Mooncake store attached through the external linker. The Mooncake option needs an image whose SGLang build includes `--enable-unified-cache-external-linker`.
+- **Container image.** Run the commands inside the image listed for each configuration. Several are SGLang nightly images, so flag names follow that image.
 
 import { AgentX } from "/src/snippets/_agentx.jsx";
 import { agentx } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1.jsx";
 import { agentxMi355x } from "/src/snippets/agentx/deepseek-ai/deepseek-v4_1-mi355x.jsx";
 
 <AgentX data={[agentx, agentxMi355x]} />
-
-### MI355X deployment measured with SemiAnalysis InferenceX
-
-Select **MI355X**. The [InferenceX submission](https://github.com/SemiAnalysisAI/InferenceX/pull/5503), still in progress, runs DSpark (block size 5) on the FP4 checkpoint: TP2 at concurrency 1–32, TP4 at 1–16, DP2 at 32–64, and DEP2 with HiCache at 128–256. Concurrency counts live sessions, not requests.
-
-- **Low concurrency (TP2, TP4).** Every point sets `--enable-amd-monokernel`. The monokernel refuses `SGLANG_HIP_DSV41_INDEX_K_PAGE8`, so that layout stays off here. At TP2 concurrency 32, eight running requests with five drafts each give 48 rows, which fit the monokernel launch.
-- **Scheduling.** A longer `--prefill-decode-interval` runs more decode rounds between prefill batches, trading TTFT for P90 inter-token latency: 192 up to concurrency 8, then 96 at 16 and, on TP2, 8 at 32. `--schedule-policy lpm` pairs with it up to concurrency 8 and admits the longest cached prefix first. `--swa-prefix-tails` grows with concurrency, from 128 to 4096.
-- **Running-request cap.** TP2 caps `--max-running-requests` below the session count from concurrency 2 (1, 1, 2, 4, 8 at concurrency 2, 4, 8, 16, 32), and TP4 does at concurrency 2 (1). Sessions past the cap queue instead of joining the decode batch, which keeps each token stream at small-batch speed and lifts P90 interactivity at the cost of TTFT.
-- **DP attention (concurrency 32–256).** The same two GPUs run two attention-DP ranks (`--attn-dp-size 2`). DP2 keeps the MoE tensor parallel. DEP2 adds `--ep-size 2` and `SGLANG_DP_SHARED_EXPERT_LOCAL=1`, which runs the shared expert on each rank's local rows before the DP gather, and keeps one engram host table per node instead of one per rank.
-- **Router.** DP2 and DEP2 put `sgl-router` with `--dp-aware` and `--policy session_aware` in front of the worker. The router sends `routed_dp_rank` and pins each session to one DP rank by the `x-smg-routing-key` header, so clients must send the session ID in that header. The 14400 s timeouts replace the router's 180 s stream-idle and 600 s stale-request defaults, which cut long AgentX requests.
-- **HiCache (DEP2).** `--hicache-size 240` is GB per rank, 480 GB across both ranks, with direct I/O, the `page_first_direct` layout, and write-back. Scale it to your host memory, which must also hold the engram table and the server processes.
 
 ## 1. Model Introduction
 
@@ -241,7 +230,7 @@ To enable HiCache, open the **HiCache** card in the [Playground above](#playgrou
 
 The Write policy knob controls the GPU → CPU write and defaults to `write_through` (the upstream default): every page is mirrored to the CPU tier as it is written. `write_through_selective` backs up only hot data and `write_back` defers the copy to eviction, trading cache freshness for host-side I/O.
 
-The card is not offered on MI355X: hierarchical cache has not been validated on ROCm for this model yet. The DEP2 deployment in [Agentic Long-Context Deployment](#agentic-long-context-deployment) does run HiCache on MI355X.
+The card is not offered on MI355X: hierarchical cache has not been validated on ROCm for this model yet.
 
 Only the L2 tier is exposed here. For the storage (L3) tier and the canonical flag set, see the [HiCache best-practices recipe](../../../docs/advanced_features/hicache_best_practices) and the [HiCache documentation](../../../docs/advanced_features/hicache).
 
