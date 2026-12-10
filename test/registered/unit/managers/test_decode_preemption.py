@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
@@ -299,6 +300,14 @@ class TestIsPreemptible(CustomTestCase):
         r.num_preemptions = 2  # == max_per_req
         r.preempt_resume_output_len = 0
         self.assertFalse(is_preemptible(r, **kw))
+
+    def test_streaming_session_turn_is_not_preemptible(self):
+        kw = dict(quantum_tokens=512, max_per_req=2)
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                r = _running("r", input_len=1_000, output_len=3_000)
+                r.session = Session(capacity_of_str_len=1, streaming=streaming)
+                self.assertEqual(is_preemptible(r, **kw), not streaming)
 
 
 class TestPreemptDecodeRelease(CustomTestCase):

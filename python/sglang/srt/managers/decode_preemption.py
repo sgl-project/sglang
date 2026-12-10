@@ -68,6 +68,10 @@ def is_preemptible(req: Req, *, quantum_tokens: int, max_per_req: int) -> bool:
     # input_embeds request that has streamed output cannot re-prefill.
     if req.finished() or req.beam_group is not None or not req.resumable_by_reprefill:
         return False
+    # A streaming-session turn parks its KV row in the session slot on release,
+    # so releasing it frees nothing.
+    if req.session is not None and req.session.streaming:
+        return False
     if req.num_preemptions >= max_per_req:
         return False
     # The quantum doubles per release, so every request keeps progressing.
