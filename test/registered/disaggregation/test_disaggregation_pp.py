@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import requests
 
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.run_eval import run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
 )
@@ -175,12 +174,13 @@ class TestDisaggregationPrefillPPHybridAccuracy(PDDisaggregationServerBase):
             base_url=self.base_url,
             model=self.model,
             eval_name="gsm8k",
-            api="completion",
             max_tokens=512,
             num_examples=200,
             num_threads=128,
+            # Qwen3.5 thinks by default; 512 tokens fit only a direct answer.
+            chat_template_kwargs={"enable_thinking": False},
         )
-        metrics = run_eval(args)
+        metrics = run_sgl_eval(args)
         print(f"{metrics=}")
 
         self.assertGreater(metrics["score"], 0.60)
