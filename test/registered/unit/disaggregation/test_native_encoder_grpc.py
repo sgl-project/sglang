@@ -4,7 +4,7 @@ import asyncio
 import tempfile
 import threading
 import unittest
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from importlib.resources import files
 from pathlib import Path
 from unittest.mock import patch
@@ -88,9 +88,9 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
             response_deserializer=self.response.FromString,
         )
 
-    def _image(self, sources=("A",), **parts):
+    def _image(self, sources=("A",), *, rid="r", **parts):
         return self.request(
-            rid="r", media={"modality": "image", "sources": sources}, **parts
+            rid=rid, media={"modality": "image", "sources": sources}, **parts
         )
 
     async def test_selected_replica_and_transfer_completion(self):
@@ -207,21 +207,25 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         await asyncio.wait_for(self.entered.wait(), 3)
         closing = asyncio.create_task(self.listener.aclose())
         try:
-            await asyncio.sleep(0)
-            # Wait for a fresh connection to observe that admission has stopped,
-            # while the old connection still has an accepted request pending.
+            # The bound port must refuse TCP connections before the accepted
+            # RPC finishes. A socket left in the backlog never does this.
+            async with asyncio.timeout(3):
+                while True:
+                    try:
+                        _, writer = await asyncio.open_connection(
+                            "127.0.0.1", self.port
+                        )
+                    except ConnectionRefusedError:
+                        break
+                    writer.close()
+                    with suppress(ConnectionResetError):
+                        await writer.wait_closed()
+                    await asyncio.sleep(0.01)
             async with grpc.aio.insecure_channel(f"127.0.0.1:{self.port}") as channel:
                 rpc = self._rpc(channel)
-                new_request = self._image()
-                new_request.rid = "after-shutdown"
                 with self.assertRaises(grpc.aio.AioRpcError) as rejected:
-                    await rpc(new_request, timeout=1)
-                # Tonic stops accepting connections during the drain. A new
-                # socket may remain in the TCP backlog until the drain ends.
-                self.assertIn(
-                    rejected.exception.code(),
-                    (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED),
-                )
+                    await rpc(self._image(rid="after-shutdown"), timeout=3)
+                self.assertEqual(rejected.exception.code(), grpc.StatusCode.UNAVAILABLE)
             self.assertFalse(call.done())
         finally:
             self.release.set()
@@ -235,12 +239,13 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
         entered = asyncio.Event()
         release = threading.Event()
 
-        def submit(_part, completion):
+        def submit(batch):
             loop.call_soon_threadsafe(entered.set)
             if release.wait(5):
-                completion.finish(200, "")
+                for _, completion in batch:
+                    completion.finish(200, "")
 
-        listener = self.listener_cls("127.0.0.1:0", submit)
+        listener = self.listener_cls("127.0.0.1:0", submit, 256)
         try:
             target = f"127.0.0.1:{listener.port}"
             async with (
@@ -258,6 +263,63 @@ class TestNativeEncoderGrpc(unittest.IsolatedAsyncioTestCase, CustomTestCase):
                 finally:
                     release.set()
                 await active
+        finally:
+            await asyncio.to_thread(listener.close)
+
+    async def test_pending_budget_batches_waiting_parts(self):
+        loop = asyncio.get_running_loop()
+        first_received = asyncio.Event()
+        release_first = threading.Event()
+        batch_sizes = []
+
+        def submit(batch):
+            batch_sizes.append(len(batch))
+            if len(batch_sizes) == 1:
+                loop.call_soon_threadsafe(first_received.set)
+                if not release_first.wait(8):
+                    return
+            for _, completion in batch:
+                completion.finish(200, "")
+
+        listener = self.listener_cls("127.0.0.1:0", submit, 66)
+        try:
+            async with grpc.aio.insecure_channel(
+                f"127.0.0.1:{listener.port}"
+            ) as channel:
+                rpc = self._rpc(channel)
+                # The first part costs two MiB with its metadata. Sixty-four
+                # small parts fit behind it while Python submission is held.
+                first = rpc(
+                    self._image(("A" * (1024 * 1024),), rid="large"), timeout=10
+                )
+                burst = []
+                try:
+                    await asyncio.wait_for(first_received.wait(), 3)
+                    burst = [
+                        asyncio.ensure_future(rpc(self._image(rid=f"r{i}"), timeout=10))
+                        for i in range(65)
+                    ]
+                    done, _ = await asyncio.wait(
+                        burst, timeout=3, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    self.assertEqual(len(done), 1)
+                    with self.assertRaises(grpc.aio.AioRpcError) as overloaded:
+                        next(iter(done)).result()
+                    self.assertEqual(
+                        overloaded.exception.code(), grpc.StatusCode.RESOURCE_EXHAUSTED
+                    )
+                finally:
+                    release_first.set()
+                    results = await asyncio.gather(
+                        first, *burst, return_exceptions=True
+                    )
+
+                self.assertIsInstance(results[0], self.response)
+                self.assertEqual(
+                    sum(isinstance(result, self.response) for result in results), 65
+                )
+                self.assertEqual(batch_sizes, [1, 64])
+                await rpc(self._image(rid="after-burst"), timeout=3)
         finally:
             await asyncio.to_thread(listener.close)
 

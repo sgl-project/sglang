@@ -320,6 +320,10 @@ def handle_grpc_args(server_args: Any):
                     "--encoder-only with --grpc-port serves native gRPC alongside HTTP; "
                     "--grpc-mode and managed --sidecar are unsupported in this mode."
                 )
+            if envs.SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB.get() <= 0:
+                raise ValueError(
+                    "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB must be positive."
+                )
             return
         if cfg.api_key or cfg.admin_api_key:
             raise ValueError(

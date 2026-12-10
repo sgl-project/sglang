@@ -176,7 +176,8 @@ service SglangService {
 service EncoderService {
   // Encode one modality on the addressed replica. With zmq_to_scheduler the
   // send can wait for Prefill to register. Submit the matching Generate
-  // concurrently. The reply carries no tensors.
+  // concurrently. The reply carries no tensors. The replica returns
+  // RESOURCE_EXHAUSTED when its pending encoder handoff budget is full.
   rpc Encode(EncodeRequest) returns (EncodeResponse);
 }
 
@@ -190,17 +191,14 @@ message EncoderMediaPart {
 }
 
 message EncodeRequest {
-  reserved 2;
-  reserved "image_data";
-
   // Logical request ID shared with Prefill. Do not append a part suffix.
   string rid = 1;
   // Defaults to one part. The index is zero-based.
-  optional uint32 num_parts = 3;
-  uint32 part_idx = 4;
+  optional uint32 num_parts = 2;
+  uint32 part_idx = 3;
   // Required. The modality and sources describe one part. The index matches the
   // position of this modality in Generate's encoder_handoff.parts.
-  EncoderMediaPart media = 5;
+  EncoderMediaPart media = 4;
 }
 
 message EncodeResponse {}

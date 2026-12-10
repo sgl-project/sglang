@@ -5123,6 +5123,25 @@ class TestGrpcServerArgs(CustomTestCase):
                     self._args(encoder_only=True, grpc_port=50051, **invalid)
                 )
 
+    def test_encoder_keeps_local_media_allowlist_with_rust_server_enabled(self):
+        with envs.SGLANG_RUST_SERVER.override(True):
+            validation_hook.validate_rust_server_unsupported_args(
+                self._args(encoder_only=True, allowed_local_media_paths="/media")
+            )
+            with self.assertRaisesRegex(ValueError, "--allowed-local-media-paths"):
+                validation_hook.validate_rust_server_unsupported_args(
+                    self._args(allowed_local_media_paths="/media")
+                )
+
+    def test_encoder_native_grpc_requires_positive_handoff_budget(self):
+        with (
+            envs.SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB.override(0),
+            self.assertRaisesRegex(
+                ValueError, "SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB"
+            ),
+        ):
+            handle_grpc_args(self._args(encoder_only=True, grpc_port=50051))
+
     def test_env_grpc_port_enables_native(self):
         sa = self._args(port=30000)
         with (

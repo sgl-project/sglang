@@ -3827,13 +3827,13 @@ pub struct EncodeRequest {
     #[prost(string, tag = "1")]
     pub rid: ::prost::alloc::string::String,
     /// Defaults to one part. The index is zero-based.
-    #[prost(uint32, optional, tag = "3")]
+    #[prost(uint32, optional, tag = "2")]
     pub num_parts: ::core::option::Option<u32>,
-    #[prost(uint32, tag = "4")]
+    #[prost(uint32, tag = "3")]
     pub part_idx: u32,
     /// Required. The modality and sources describe one part. The index matches the
     /// position of this modality in Generate's encoder_handoff.parts.
-    #[prost(message, optional, tag = "5")]
+    #[prost(message, optional, tag = "4")]
     pub media: ::core::option::Option<EncoderMediaPart>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

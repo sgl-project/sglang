@@ -7,6 +7,7 @@ from contextvars import copy_context
 from functools import partial
 
 from sglang.srt.disaggregation.encoder import create_part_req_id
+from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
@@ -43,17 +44,19 @@ async def serve_encoder_grpc(address, encode, listener_cls):
             logger.exception("Native encode failed for %s", rid)
             completion.finish(500, "encoder request failed")
 
-    def schedule(part, completion):
-        if closing:
-            completion.finish(503, "encoder is stopping")
-            return
-        # A disconnected caller does not cancel an active TP collective.
-        task = loop.create_task(dispatch(part, completion))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+    def schedule(batch):
+        for part, completion in batch:
+            if closing:
+                completion.finish(503, "encoder is stopping")
+                continue
+            # A disconnected caller does not cancel an active TP collective.
+            task = loop.create_task(dispatch(part, completion))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
 
     submit = partial(loop.call_soon_threadsafe, schedule, context=copy_context())
-    listener = listener_cls(address, submit)
+    pending_mib = envs.SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB.get()
+    listener = listener_cls(address, submit, pending_mib)
     try:
         yield listener.port
     finally:

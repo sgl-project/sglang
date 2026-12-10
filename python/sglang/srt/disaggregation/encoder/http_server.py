@@ -98,7 +98,7 @@ async def _lifespan(app: FastAPI):
                     serve_encoder_grpc(
                         address.to_host_port_str(),
                         _encode_part,
-                        app.state.grpc_listener,
+                        app.state.grpc_listener_cls,
                     )
                 )
             yield
@@ -219,7 +219,7 @@ def launch_server(server_args: ServerArgs):
     configure_logger(server_args, prefix=" encode_server")
     publish(server_args, role="encoder")
     if get_serving().grpc_port is not None:
-        app.state.grpc_listener = load_encoder_grpc_listener()
+        app.state.grpc_listener_cls = load_encoder_grpc_listener()
     if get_parallel().num_dp_ranks > 1:
         dp_dispatcher = launch_dp_runtime(server_args)
         # runtime initializes multiprocess metrics before spawning;

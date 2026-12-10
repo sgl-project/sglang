@@ -227,7 +227,7 @@ class TestEncoderLifespan(CustomTestCase):
         async def run(dp_mode, grpc_port):
             events = []
             listener_cls = object()
-            app = SimpleNamespace(state=SimpleNamespace(grpc_listener=listener_cls))
+            app = SimpleNamespace(state=SimpleNamespace(grpc_listener_cls=listener_cls))
 
             @asynccontextmanager
             async def listener(address, encode, constructor):

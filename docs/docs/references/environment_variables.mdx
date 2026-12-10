@@ -2409,8 +2409,13 @@ MPS and does not read them.
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_GRPC_PORT</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Port for the native gRPC server (<code>sglang.api.v1</code>); requires the Rust server (<code>SGLANG_RUST_SERVER=1</code>).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Port for native <code>sglang.api.v1</code> gRPC. Encoder-only launches serve <code>EncoderService</code> directly. Language serving requires <code>SGLANG_RUST_SERVER=1</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Not set</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Budget in MiB for decoded gRPC parts waiting for the encoder runtime. Each part uses at least 1 MiB of the budget. Requests that exceed the available budget receive <code>RESOURCE_EXHAUSTED</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>256</code></td>
     </tr>
   </tbody>
 </table>

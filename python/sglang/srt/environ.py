@@ -2254,10 +2254,10 @@ class Envs:
     # ===================================================================
     # Native gRPC server
     # ===================================================================
-    # Native gRPC server. SGLANG_GRPC_PORT is the env fallback for the
-    # --grpc-port CLI flag; setting either enables the Rust server's native
-    # gRPC listener (requires SGLANG_RUST_SERVER).
+    # Fallback for --grpc-port. Encoder-only launches serve EncoderService
+    # directly. Language serving requires SGLANG_RUST_SERVER.
     SGLANG_GRPC_PORT = EnvInt(None)
+    SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB = EnvInt(256)
 
     # ===================================================================
     # NUMA and CPU affinity

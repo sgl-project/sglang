@@ -5188,7 +5188,8 @@ pub mod encoder_service_client {
         }
         /// Encode one modality on the addressed replica. With zmq_to_scheduler the
         /// send can wait for Prefill to register. Submit the matching Generate
-        /// concurrently. The reply carries no tensors.
+        /// concurrently. The reply carries no tensors. The replica returns
+        /// RESOURCE_EXHAUSTED when its pending encoder handoff budget is full.
         pub async fn encode(
             &mut self,
             request: impl tonic::IntoRequest<super::EncodeRequest>,
@@ -5220,7 +5221,8 @@ pub mod encoder_service_server {
     pub trait EncoderService: std::marker::Send + std::marker::Sync + 'static {
         /// Encode one modality on the addressed replica. With zmq_to_scheduler the
         /// send can wait for Prefill to register. Submit the matching Generate
-        /// concurrently. The reply carries no tensors.
+        /// concurrently. The reply carries no tensors. The replica returns
+        /// RESOURCE_EXHAUSTED when its pending encoder handoff budget is full.
         async fn encode(
             &self,
             request: tonic::Request<super::EncodeRequest>,

@@ -81,6 +81,11 @@ in Generate. Prefill receives the embeddings over ZMQ and the gRPC reply
 confirms transfer completion. A duplicate in-flight part receives `ALREADY_EXISTS`
 over gRPC or HTTP 409 from `/encode`.
 
+The encoder gRPC listener budgets 256 MiB for decoded parts waiting for the
+encoder runtime. Each part uses at least 1 MiB of the budget. Set
+`SGLANG_ENCODER_GRPC_HANDOFF_BUDGET_MIB` to change the budget. When a part exceeds
+the available capacity, `Encode` returns `RESOURCE_EXHAUSTED` before scheduling it.
+
 ### Encoder transfer with Mooncake
 
 `--encoder-transfer-backend mooncake` controls **how encoder outputs are transferred** between encoder and language/prefill services. It is an encoder transfer option and can be used independently of the global multimodal embedding cache.
