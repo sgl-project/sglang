@@ -46,19 +46,30 @@ class LocalAttentionMetadataBuilder:
         self.req_to_token_row_width = req_to_token_row_width
         self.device = device
         self.swa_translate = swa_translate
+        # Read-only index vectors kept off the caller's mutable `buffers` dict
+        # so replay stays pure GPU tensor ops without polluting graph buffers.
+        self._arange_bs: Optional[torch.Tensor] = None
+        self._page_offsets: Optional[torch.Tensor] = None
 
     def applies(self, layer: RadixAttention, metadata: FlashAttentionMetadata) -> bool:
         return metadata.local_attn_metadata is not None and layer.use_irope
 
     def alloc_cuda_graph_buffers(self, max_bs: int) -> Dict[str, torch.Tensor]:
         page_size = self.page_size or 1
-        attn_chunk_size = self.attention_chunk_size
-        max_virtual_batches = max_bs * (
-            (self.req_to_token_row_width + attn_chunk_size - 1) // attn_chunk_size
+        # Decode CUDA graphs run exactly one query token per request, so every
+        # request maps to exactly one local block: virtual_batches == bs. Do not
+        # size by the worst-case prompt/context width (that would allocate
+        # max_bs * num_chunks * max_pages_per_block, e.g. 1 GiB at 1M context).
+        max_virtual_batches = max_bs
+        max_pages_per_block = (self.attention_chunk_size + page_size - 1) // page_size
+        self._arange_bs = torch.arange(
+            max_virtual_batches + 1, dtype=torch.int32, device=self.device
         )
-        max_pages_per_block = (attn_chunk_size + page_size - 1) // page_size
+        self._page_offsets = torch.arange(
+            max_pages_per_block, dtype=torch.int64, device=self.device
+        )
         return {
-            "local_query_start_loc": torch.zeros(
+            "local_query_start_loc": torch.arange(
                 max_virtual_batches + 1, dtype=torch.int32, device=self.device
             ),
             "local_seqused_k": torch.zeros(
@@ -78,20 +89,6 @@ class LocalAttentionMetadataBuilder:
         if self.swa_translate is not None:
             return self.swa_translate(page_table).to(torch.int32)
         return page_table
-
-    def _graph_page_table(
-        self, metadata: FlashAttentionMetadata, bs: int, max_seq_len: int
-    ) -> torch.Tensor:
-        # CUDA-graph metadata already holds page ids, and swa_page_table is the
-        # same table translated into the swa pool; the token-slot mapping must
-        # not be applied to either. Columns are pages, so slice by pages.
-        table = (
-            metadata.swa_page_table
-            if self.swa_translate is not None
-            else metadata.page_table
-        )
-        num_pages = (max_seq_len + self.page_size - 1) // self.page_size
-        return table[:bs, :num_pages]
 
     def build(
         self,
@@ -137,32 +134,14 @@ class LocalAttentionMetadataBuilder:
         buffers: Dict[str, torch.Tensor],
     ) -> LocalAttentionMetadata:
         """Views of the preallocated buffers sized to what this capture needs."""
-        seq_lens_capture = metadata.cache_seqlens_int32
-        max_seq_len = int(seq_lens_capture.max().item())
-
-        (
-            seqlens_q_local_np,
-            cu_seqlens_q_local_np,
-            seqlens_k_local_np,
-            block_table_local_np,
-        ) = make_local_attention_virtual_batches(
-            self.attention_chunk_size,
-            metadata.cu_seqlens_q.cpu().numpy(),
-            seq_lens_capture.cpu().numpy(),
-            self._graph_page_table(metadata, bs, max_seq_len),
-            self.page_size,
-            preserve_attn_chunk_size=True,
-        )
-        q_len = len(cu_seqlens_q_local_np)
-        k_len = len(seqlens_k_local_np)
-        b0 = block_table_local_np.shape[0] if block_table_local_np.shape[0] > 0 else bs
-        b1 = block_table_local_np.shape[1] if block_table_local_np.shape[1] > 0 else 1
         return LocalAttentionMetadata(
-            local_query_start_loc=buffers["local_query_start_loc"][:q_len],
-            local_seqused_k=buffers["local_seqused_k"][:k_len],
-            local_block_table=buffers["local_block_table"][:b0, :b1],
+            local_query_start_loc=buffers["local_query_start_loc"][: bs + 1],
+            local_seqused_k=buffers["local_seqused_k"][:bs],
+            local_block_table=buffers["local_block_table"][:bs, :],
             local_max_query_len=1,
-            local_max_seq_len=max_seq_len,
+            local_max_seq_len=min(
+                self.attention_chunk_size, self.req_to_token_row_width
+            ),
         )
 
     def update_for_replay(
@@ -172,54 +151,78 @@ class LocalAttentionMetadataBuilder:
         *,
         buffers: Dict[str, torch.Tensor],
     ) -> None:
-        """Refill the preallocated buffers in place before a CUDA-graph replay."""
+        """Refill the preallocated buffers in place before a CUDA-graph replay.
+
+        Zero-sync: every step is a GPU tensor op, shapes/dtypes are static, so no
+        value is ever read back to the host.
+        """
+        if bs == 0:
+            return
         local_q_buf = buffers["local_query_start_loc"]
         local_k_buf = buffers["local_seqused_k"]
         local_block_buf = buffers["local_block_table"]
 
-        # Decode: one query token per request.
-        cu_seqlens_q = torch.arange(
-            bs + 1, device=local_q_buf.device, dtype=local_q_buf.dtype
-        )
+        chunk = self.attention_chunk_size
+        page_size = self.page_size or 1
+
+        # Decode: one query token per request -> cu_seqlens_q is [0, 1, ..., bs].
+        if (
+            self._arange_bs is None
+            or self._arange_bs.device != local_q_buf.device
+            or self._arange_bs.dtype != local_q_buf.dtype
+            or self._arange_bs.numel() < bs + 1
+        ):
+            self._arange_bs = torch.arange(
+                max(local_q_buf.shape[0], bs + 1),
+                dtype=local_q_buf.dtype,
+                device=local_q_buf.device,
+            )
+        local_q_buf[: bs + 1].copy_(self._arange_bs[: bs + 1])
+        if bs + 1 < local_q_buf.shape[0]:
+            local_q_buf[bs + 1 :].fill_(0)
+
         seqlens = metadata.cache_seqlens_int32[:bs]
-        # Rows past bs and columns past the live pages hold stale ids.
-        max_seq_len = int(seqlens.max().item())
-        sliced_page_table = self._graph_page_table(metadata, bs, max_seq_len)
-
-        (
-            seqlens_q_local_np,
-            cu_seqlens_q_local_np,
-            seqlens_k_local_np,
-            block_table_local,
-        ) = make_local_attention_virtual_batches(
-            self.attention_chunk_size,
-            cu_seqlens_q.cpu().numpy(),
-            seqlens.cpu().numpy(),
-            sliced_page_table,
-            self.page_size,
-            preserve_attn_chunk_size=True,
+        # Tokens of the last (current) chunk: L - floor((L-1)/chunk)*chunk.
+        local_k = torch.where(
+            seqlens > 0,
+            seqlens - ((seqlens - 1) // chunk) * chunk,
+            torch.zeros_like(seqlens),
         )
+        local_k_buf[:bs].copy_(local_k)
+        if bs < local_k_buf.shape[0]:
+            local_k_buf[bs:].fill_(0)
 
-        device = local_q_buf.device
-        cu_seqlens_q_local = torch.from_numpy(cu_seqlens_q_local_np).to(device)
-        seqlens_k_local = torch.from_numpy(seqlens_k_local_np).to(device)
-        block_table_local = block_table_local.to(device)
-        q_len = cu_seqlens_q_local.shape[0]
-        k_len = seqlens_k_local.shape[0]
-        b0, b1 = block_table_local.shape
+        start_pages = ((seqlens - local_k) // page_size).to(torch.int64)
 
-        local_q_buf[:q_len].copy_(cu_seqlens_q_local)
-        local_q_buf[q_len:].fill_(0)
-        local_k_buf[:k_len].copy_(seqlens_k_local)
-        local_k_buf[k_len:].fill_(0)
-        local_block_buf[:b0, :b1].copy_(block_table_local)
-        local_block_buf[b0:, :].fill_(0)
-        local_block_buf[:b0, b1:].fill_(0)
+        table = (
+            metadata.swa_page_table
+            if self.swa_translate is not None
+            else metadata.page_table
+        )
+        table_bs = table[:bs]
+        max_cols = table_bs.shape[1]
+        max_pages = local_block_buf.shape[1]
+        # Gather the full per-block row exactly like the NumPy reference: clip
+        # out-of-range columns to the last live page table column.
+        if (
+            self._page_offsets is None
+            or self._page_offsets.device != local_block_buf.device
+            or self._page_offsets.numel() < max_pages
+        ):
+            self._page_offsets = torch.arange(
+                max_pages, dtype=torch.int64, device=local_block_buf.device
+            )
+        page_offsets = self._page_offsets[:max_pages]
+        col_idx = start_pages.unsqueeze(1) + page_offsets.unsqueeze(0)
+        col_idx.clamp_(0, max(max_cols - 1, 0))
+        local_block_buf[:bs].copy_(torch.gather(table_bs, 1, col_idx))
+        if bs < local_block_buf.shape[0]:
+            local_block_buf[bs:].fill_(0)
 
         if metadata.local_attn_metadata is not None:
             lam = metadata.local_attn_metadata
-            lam.local_max_query_len = int(seqlens_q_local_np.max())
-            lam.local_max_seq_len = int(seqlens_k_local_np.max())
+            lam.local_max_query_len = 1
+            lam.local_max_seq_len = min(chunk, self.req_to_token_row_width)
 
 
 def make_local_attention_virtual_batches(
