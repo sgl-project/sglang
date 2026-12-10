@@ -389,7 +389,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             include_mtp=not kvc.is_draft_worker and kvc.spec_algorithm.is_eagle(),
         )
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
-            get_fp8_indexer_fixed_bytes,
             is_fused_sparse_kv_offload_enabled,
         )
 
@@ -398,13 +397,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             use_mla_backend=kvc.use_mla_backend,
             is_draft_worker=kvc.is_draft_worker,
         )
-        if self._fused_sparse_kv and kvc.kv_cache_dtype == torch.float8_e4m3fn:
-            self._fixed_overhead_bytes += get_fp8_indexer_fixed_bytes(
-                model_config=kvc.model_config,
-                num_layers=num_layers,
-                start_layer=kvc.layer_info.start_layer,
-                page_size=get_schedule().page_size,
-            )
 
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.

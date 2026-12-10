@@ -1202,11 +1202,7 @@ class TestEagleConfigurator(CustomTestCase):
                 cfg._compute_cell_size(mr, num_layers=4), target_indexer_bytes
             )
             self.assertEqual(cfg._cell_size, target_indexer_bytes + draft_bytes)
-            self.assertEqual(
-                cfg._fixed_overhead_bytes,
-                128 * 128 * torch.bfloat16.itemsize
-                + page_size * 2 * torch.float32.itemsize,
-            )
+            self.assertEqual(cfg._fixed_overhead_bytes, 0)
 
             with patch.dict("sys.modules", {copy_sfa_module: copy_sfa}):
                 cfg.calculate_pool_sizes(1 << 30, page_size)
