@@ -1022,15 +1022,8 @@ class TestEventLoop(CustomTestCase):
         self.assertEqual(order.index("bind"), 64)
         self.assertGreaterEqual(ctl.soft_watchdog.feed.call_count, 203)
 
-    def test_expiry_and_load_reports_get_a_turn_during_a_backlog(self):
-        ctl, tokenizer, _ = self.controller()
-        order = []
-        ctl._dispatch_from_tokenizer = lambda req: order.append("msg")
-        ctl.rank_binder = Mock(expire=lambda: order.append("expire"))
-        reader = Mock(spec=ZmqShmLoadSnapshotReader)
-        reader.poll.side_effect = lambda: order.append("poll")
-        ctl.load_snapshot_reader = reader
-        # A tokenizer that keeps 64 more requests queued for every turn.
+    def serve_backlog(self, ctl):
+        """Serve a tokenizer that keeps 64 more requests queued for 4 turns."""
         sock = ctl.recv_from_tokenizer
         turns = []
 
@@ -1051,12 +1044,37 @@ class TestEventLoop(CustomTestCase):
             ),
         ):
             ctl._serve_ready_sockets()
+
+    def test_expiry_and_load_reports_get_a_turn_during_a_backlog(self):
+        ctl, _, _ = self.controller()
+        order = []
+        ctl._dispatch_from_tokenizer = lambda req: order.append("msg")
+        ctl.rank_binder = Mock(expire=lambda: order.append("expire"))
+        reader = Mock(spec=ZmqShmLoadSnapshotReader)
+        reader.poll.side_effect = lambda: order.append("poll")
+        ctl.load_snapshot_reader = reader
+        self.serve_backlog(ctl)
         self.assertEqual(order.count("msg"), 4 * 64)
         # Before every turn of 64, and once more for the turn that finds none.
         for turn in range(5):
             start = turn * 66
             self.assertEqual(order[start : start + 2], ["expire", "poll"])
         self.assertEqual(order.count("expire"), 5)
+
+    def test_switch_off_backlog_turns_only_drain(self):
+        ctl, _, _ = self.controller()
+        ctl.rank_binder = None
+        ctl._dispatch_from_tokenizer = Mock()
+        reader = Mock(spec=ZmqShmLoadSnapshotReader)
+        ctl.load_snapshot_reader = reader
+        with patch.object(
+            ctl, "_drains_load_reports", wraps=ctl._drains_load_reports
+        ) as drains:
+            self.serve_backlog(ctl)
+        self.assertEqual(ctl._dispatch_from_tokenizer.call_count, 4 * 64)
+        # Checked once for the wake-up, not once per turn of 64.
+        drains.assert_called_once_with()
+        reader.poll.assert_not_called()
 
     def test_owned_load_reports_are_drained_as_they_arrive(self):
         ctl, _, _ = self.controller()
