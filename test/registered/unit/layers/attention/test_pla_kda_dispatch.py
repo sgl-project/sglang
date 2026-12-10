@@ -818,10 +818,13 @@ class TestPLAKDADispatch(CustomTestCase):
 
     def test_both_commit_callers_keep_cuda_and_sail_separate(self):
         from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid
+        from sglang.srt.layers.attention.linear import utils as linear_utils
         from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
         from sglang.srt.speculative import spec_utils
 
         pool = SimpleNamespace(
+            verify_scratch_by_request_unit=False,
+            replayssm_is_mamba2=False,
             replayssm_is_kda=True,
             replayssm_spec_fold=True,
             replayssm_request_ring=True,
@@ -849,10 +852,7 @@ class TestPLAKDADispatch(CustomTestCase):
                     patch.object(hybrid, "is_sail", return_value=sail),
                     patch.object(spec_utils, "is_sail", return_value=sail),
                     patch.object(
-                        hybrid, "pp_spec_stable_rows_enabled", return_value=True
-                    ),
-                    patch.object(
-                        spec_utils, "pp_spec_stable_rows_enabled", return_value=True
+                        linear_utils, "pp_spec_stable_rows_enabled", return_value=True
                     ),
                     patch.object(spec_utils, "mambaish_config", return_value=True),
                     patch.object(spec_utils, "built_megakernel", return_value=None),
@@ -888,7 +888,7 @@ class TestPLAKDADispatch(CustomTestCase):
                 for name, expected in (
                     ("state_batch_indices", slots.working),
                     ("mamba_track_indices", slots.track),
-                    ("ring_indices", slots.ring),
+                    ("ring_indices", slots.request_units),
                     ("src_indices_raw", request_rows),
                     ("accept_lens", steps + 1),
                     ("mamba_steps_to_track", track_steps),
