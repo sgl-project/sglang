@@ -443,3 +443,12 @@ register_kernel(
         capabilities=_SM120,
     )
 )
+
+register_kernel(
+    KernelSpec(
+        op="moe.nvfp4_moe_zen_sm120",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.sm120_nvfp4_moe_zen:nvfp4_moe_zen",
+        capabilities=_SM12X,
+    )
+)

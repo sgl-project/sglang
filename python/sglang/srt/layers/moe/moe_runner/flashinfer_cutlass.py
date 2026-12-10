@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -336,6 +337,37 @@ def _run_flashinfer_cutlass(
             pair_w2_weight=quant_info.pair_w2_weight,
             # Preserve FlashInfer target/draft tactic discovery during autotuning.
             use_mtp=_sm120_mtp_mma_supported() and not _flashinfer_autotune_active(),
+        )
+        if result is not None:
+            return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
+    zen_moe_mode = envs.SGLANG_SM120_NVFP4_MOE_ZEN.get()
+    if (
+        zen_moe_mode > 0
+        and quant_info.quant_type == "fp4"
+        and runner_config.is_gated
+        and runner_config.activation == "silu"
+        and runner_config.moe_ep_size == runner_config.moe_tp_size == 1
+        and x_sf is None
+        and not enable_alltoall
+        and quant_info.swiglu_alpha is None
+        and quant_info.swiglu_beta is None
+        and quant_info.swiglu_limit is None
+        and is_sm120()
+        and not is_batch_invariant_mode_enabled()
+        and not _flashinfer_autotune_active()
+    ):
+        from sglang.kernels.ops.moe.sm120_nvfp4_moe_zen import try_zen_nvfp4_moe
+
+        result = try_zen_nvfp4_moe(
+            x,
+            quant_info.w13_weight,
+            quant_info.w2_weight,
+            quant_info.quant_scales,
+            topk_ids,
+            topk_weights,
+            output_dtype=output_dtype,
+            mode=zen_moe_mode,
+            out=output,
         )
         if result is not None:
             return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
