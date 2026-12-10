@@ -15,7 +15,7 @@ limitations under the License.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
 import torch
 
@@ -297,26 +297,33 @@ class PagedTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: Optional[torch.Tensor],
         req_to_token_write: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         swa: Optional[Tuple[PagedTokenToKVPoolAllocator, torch.Tensor]] = None,
+        *,
+        make_room: Optional[Callable[[int], object]] = None,
     ):
         """req_to_token_write=(req_to_token, req_pool_indices): read last_loc from
         and write the new slot to req_to_token in the same launch (last_loc unused).
-        swa=(swa_allocator, full_to_swa): also allocate and map the SWA slot."""
+        swa=(swa_allocator, full_to_swa): also allocate and map the SWA slot.
+        make_room reclaims capacity for a shortfall in the static KV pool."""
         if self.debug_mode:
             assert torch.all(
                 (last_loc + 2) % self.page_size == seq_lens % self.page_size
             )
-
-        bs = len(seq_lens)
-        allocators = [self] if swa is None else [self, swa[0]]
-        for a in allocators:
-            if bs > len(a.free_pages):
-                a.merge_and_sort_free()
 
         num_new_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu,
             page_size=self.page_size,
             decode=True,
         )
+        if make_room is not None:
+            num_new_tokens = num_new_pages * self.page_size
+            if num_new_tokens > self.available_size():
+                make_room(num_new_tokens)
+
+        bs = len(seq_lens)
+        allocators = [self] if swa is None else [self, swa[0]]
+        for a in allocators:
+            if bs > len(a.free_pages):
+                a.merge_and_sort_free()
         if any(num_new_pages > len(a.free_pages) for a in allocators):
             return None
 

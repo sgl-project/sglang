@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.allocator.page_interleave import (
     new_chain_rotation_base,
     page_interleave_shard_size,
 )
+from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.advance import (
     TrackingAdvance,
@@ -389,13 +390,16 @@ class StaticKVStorage:
         batch: Optional[ScheduleBatch] = None,
     ) -> Optional[torch.Tensor]:
         allocator = self._allocator
-        # Over estimate the number of tokens: assume each request needs a new page.
-        make_room(len(seq_lens) * allocator.page_size)
+        extra_alloc_kwargs = {}
+        if type(allocator) is PagedTokenToKVPoolAllocator:
+            # Reuse the page-crossing count the allocator already computes.
+            extra_alloc_kwargs["make_room"] = make_room
+        else:
+            make_room(len(seq_lens) * allocator.page_size)
 
         # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
         # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
-        extra_alloc_kwargs = {}
         if req_to_token_write is not None:
             extra_alloc_kwargs["req_to_token_write"] = req_to_token_write
         if is_dsv4:
