@@ -603,11 +603,11 @@ WORKDIR /src
 
 FROM scratch AS mega_source_1
 # glm53-flash-agentx: this branch always builds the GLM-5.3-Flash megakernel line
-# (sgl-nvidia-mega branch glm53-flash-agentx/consolidated) at the commit in
-# docker/mega-release-ref.txt. The release workflows' SGL_NVIDIA_MEGA_REF /
+# (sgl-nvidia-mega PR #143 head, also branch glm53-flash-agentx/consolidated) at the
+# commit in docker/mega-release-ref.txt. The release workflows' SGL_NVIDIA_MEGA_REF /
 # SGL_NVIDIA_MEGA_COMMIT (Mega main) are ignored.
 ARG SGL_NVIDIA_MEGA_REPO="https://github.com/sgl-project/sgl-nvidia-mega.git"
-ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=3ab139bf34093eaebbc8bf6c045c1f31bd49b0c7
+ARG GLM53_FLASH_AGENTX_MEGA_COMMIT=00a3751db14d6ee852b09b4cd971f9cdda33179c
 ADD --keep-git-dir=true ${SGL_NVIDIA_MEGA_REPO}#${GLM53_FLASH_AGENTX_MEGA_COMMIT} /src/
 
 FROM mega_source_${ENABLE_SGL_NVIDIA_MEGA} AS mega_source

@@ -3,11 +3,13 @@
 ## Branch `glm53-flash-agentx/consolidated`
 
 On this branch, `docker/Dockerfile` always builds Mega from
-`https://github.com/sgl-project/sgl-nvidia-mega.git` (branch
-`glm53-flash-agentx/consolidated`) at `GLM53_FLASH_AGENTX_MEGA_COMMIT`, which equals
-`docker/mega-release-ref.txt`. It ignores the `SGL_NVIDIA_MEGA_REF` /
+`https://github.com/sgl-project/sgl-nvidia-mega.git` at
+`GLM53_FLASH_AGENTX_MEGA_COMMIT`, which equals `docker/mega-release-ref.txt`: the head
+of sgl-nvidia-mega PR #143 (`glm5-next-sm103`) when it was pinned, also held by branch
+`glm53-flash-agentx/consolidated`. It ignores the `SGL_NVIDIA_MEGA_REF` /
 `SGL_NVIDIA_MEGA_COMMIT` arguments that CI passes (Mega `main`), so CI and local
-builds of this branch contain the same Mega commit. To move the pin, update both.
+builds of this branch contain the same Mega commit. To move the pin (for example to a
+newer PR #143 head), update both.
 
 `lmsysorg/sglang:dev-glm53-flash-agentx` (alias `dev-cu13-glm53-flash-agentx`,
 `linux/amd64` and `linux/arm64`) is built from this branch by
