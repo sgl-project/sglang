@@ -141,20 +141,47 @@ HF_TOKEN=$HF_TOKEN SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0 sglang serve \
   --port 30010
 ```
 
+- **BF16 + online MXFP8** (opt-in approximate Blackwell fast path; quantizes DiT linear layers to MXFP8 at load time while streaming the BF16 text encoder layerwise for low VRAM and full 2048×2048 headroom; replace `--component-residency` with `all=resident` for the fastest 1024×1024 latency):
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --quantization mxfp8 \
+  --component-residency dit=resident text_encoder=layerwise-offload vae=resident \
+  --port 30010
+```
+
+- **BF16 + online NVFP4** (fastest single-card Blackwell approximate path; quantizes interior DiT blocks to NVFP4 and edge blocks to MXFP8 at load time, keeping all components GPU-resident):
+
+```bash
+HF_TOKEN=$HF_TOKEN sglang serve \
+  --model-path ideogram-ai/Ideogram-4.6-dev \
+  --num-gpus 1 \
+  --performance-mode auto \
+  --quantization nvfp4 \
+  --component-residency all=resident \
+  --port 30010
+```
+
 At 1024×1024, batch size 1, and the default 12-step `V4_6_TURBO_12` preset on a single 32 GB RTX 5090, warm HTTP medians were:
 
-| Checkpoint | 1024×1024 T2I | 1024×1024 2-image edit | Peak reserved GPU memory | Peak allocated GPU memory | Component placement and settings |
+| Checkpoint / mode | 1024×1024 T2I | 1024×1024 2-image edit | Peak reserved GPU memory | Peak allocated GPU memory | Component placement and settings |
 | --- | ---: | ---: | ---: | ---: | --- |
-| BF16 | 5.26 s | 7.21 s | 23.07 GiB | 20.03 GiB | `dit=resident text_encoder=layerwise-offload vae=resident` |
-| NF4 | 5.42 s | 7.46 s | 15.32 GiB | 12.93 GiB | `all=resident` |
-| FP8 | 5.68 s | 7.64 s | 20.69 GiB | 19.00 GiB | `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` |
-| FP8 (approximate W8A8) | 3.12 s | 4.59 s | 21.50 GiB | 19.00 GiB | `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`, `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` |
+| BF16 | 5.08 s | 6.87 s | 23.02 GiB | 20.03 GiB | `dit=resident text_encoder=layerwise-offload vae=resident` |
+| NF4 | 5.14 s | 6.95 s | 15.46 GiB | 12.93 GiB | `all=resident` |
+| FP8 | 5.16 s | 6.95 s | 20.50 GiB | 19.00 GiB | `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0` |
+| FP8 (approximate W8A8) | 3.03 s | 4.34 s | 21.43 GiB | 19.00 GiB | `all=resident`, `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`, `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` |
+| BF16 (online MXFP8, low VRAM) | 2.73 s | 3.80 s | 15.74 GiB | 11.64 GiB | `--quantization mxfp8`, `dit=resident text_encoder=layerwise-offload vae=resident` |
+| BF16 (online MXFP8, 1024² resident) | 2.53 s | 3.65 s | 28.12 GiB | 25.74 GiB | `--quantization mxfp8`, `all=resident` |
+| BF16 (online NVFP4) | 1.86 s | 2.75 s | 25.10 GiB | 22.79 GiB | `--quantization nvfp4`, `all=resident` |
 
-Each latency is the median of three sequential HTTP requests after one warmup per mode, using distinct prompts on every request (no conditioning-cache hits), seed 42, and Base64 PNG decoding. The 2-image edit benchmark passed a 1024×1024 primary image and a 512×512 color-palette reference with default snapback enabled. All runs used eager execution and the default SM120 `torch_sdpa` attention backend (PyTorch 2.14.1+cu130, Transformers 5.19.0, bitsandbytes 0.50.2).
+Each latency is the median of three sequential HTTP requests after one warmup per mode, using distinct prompts on every request (no conditioning-cache hits), seed 42, and Base64 PNG decoding. The 2-image edit benchmark passed a 1024×1024 primary image and a 512×512 color-palette reference with default snapback enabled. All runs used eager execution, default `lossless` quality fusions (pass `"quality": "exact"` in the request to retain bit-exact reference arithmetic), and the default SM120 `torch_sdpa` attention backend (PyTorch 2.14.1+cu130, Transformers 5.19.0, bitsandbytes 0.50.2).
 
-- **Attention and graph modes**: explicit `fa` and `flashinfer_fa2` matched `torch_sdpa` in steady-state BF16 latency (5.24 s T2I / 7.19 s edit) while adding 4–20 s of cold JIT startup; Breakable CUDA Graph was slower on 1024×1024 T2I (6.32 s) and used more reserved VRAM (24.29 GiB).
-- **Placement tradeoffs**: BF16 with `dit=component-offload text_encoder=component-offload` ran slower on T2I (7.10 s) and hit CUDA OOM during 2-image edits (30.14 GiB reserved). With `dit=resident text_encoder=layerwise-offload vae=resident`, BF16 also cleared 1536×1024 (8.26 s) and 1024×1536 (8.46 s) across 10 consecutive requests at 25.70 GiB peak reserved. Omitting `--component-residency` under `--performance-mode auto` runs all three checkpoints end to end (NF4: 5.39 s T2I / 7.42 s edit at 15.32 GiB; FP8 with `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`: 6.07 s T2I / 8.05 s edit at 13.84 GiB reserved, a lower-VRAM option; BF16: 6.06 s T2I / 7.94 s edit at 22.75 GiB).
-- **FP8 cache and approximate W8A8**: disabling `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE` matched cached FP8 pixel for pixel while cutting peak reserved VRAM from 30.02 GiB to 20.69 GiB. Adding `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` is an opt-in approximate path that quantizes activations to FP8 (T2I SSIM 0.9395, RGB MAE 9.35/255 against weight-only FP8 at seed 42) to cut latency to 3.12 s T2I / 4.59 s edit.
+- **Attention and graph modes**: explicit `fa` and `flashinfer_fa2` matched `torch_sdpa` in steady-state BF16 latency while adding 4–20 s of cold JIT startup; Breakable CUDA Graph was slower on 1024×1024 T2I (6.32 s) and used more reserved VRAM (24.29 GiB).
+- **Placement and resolution headroom**: BF16 with `dit=component-offload text_encoder=component-offload` ran slower on T2I (7.10 s) and hit CUDA OOM during 2-image edits (30.14 GiB reserved). With `dit=resident text_encoder=layerwise-offload vae=resident`, BF16 cleared 1536×1024 in 8.09 s and 2048×2048 in 28.79 s (29.65 GiB peak reserved / 27.16 GiB allocated). Omitting `--component-residency` under `--performance-mode auto` runs all three checkpoints end to end (NF4: 5.39 s T2I / 7.42 s edit at 15.32 GiB; FP8 with `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0`: 6.07 s T2I / 8.05 s edit at 13.84 GiB reserved, a lower-VRAM option; BF16: 6.06 s T2I / 7.94 s edit at 22.75 GiB).
+- **FP8 cache and approximate quantization tradeoffs**: disabling `SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE` matched cached FP8 pixel for pixel while cutting peak reserved VRAM from 30.02 GiB to 20.50 GiB. Adding `SGLANG_DIFFUSION_ENABLE_W8A8_FP8_GEMM=1` is an opt-in approximate path (T2I SSIM 0.9403, RGB MAE 5.33/255; edit SSIM 1.0000, MAE 0.11/255 against weight-only FP8 at seed 42) that cuts latency to 3.03 s T2I / 4.34 s edit. On Blackwell GPUs, starting from the BF16 checkpoint with `--quantization mxfp8` reaches 2.73 s T2I / 3.80 s edit with layerwise text-encoder offload (15.74 GiB reserved; also clears 1536×1024 in 4.96 s and 2048×2048 in 17.65 s with zero allocator retries) or 2.53 s T2I / 3.65 s edit with `all=resident` at 1024×1024 (28.12 GiB reserved; OOMs at 2048×2048), matching BF16 closely (T2I SSIM 0.9153, MAE 7.26/255; edit SSIM 1.0000, MAE 0.19/255). `--quantization nvfp4` with `all=resident` reaches 1.86 s T2I / 2.75 s edit (2.73× / 2.50× faster than BF16; 1536×1024 in 3.49 s, 2048×2048 in 15.30 s) with stronger composition drift on T2I (T2I SSIM 0.7583, MAE 16.12/255; edit SSIM 0.9974, MAE 0.79/255 against BF16).
 
 #### Two-GPU RTX 5090 and 2048×2048 scaling
 

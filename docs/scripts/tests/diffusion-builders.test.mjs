@@ -609,6 +609,28 @@ test("structured prompts and realtime protocols remain model-specific", () => {
     }
   }
   assert.ok(resolve(ideogram, { hw: "rtx5090", checkpoint: "nf4", mode: "edit" }).builder.errors.length);
+  for (const quantization of ["mxfp8", "nvfp4"]) {
+    for (const mode of ["t2i", "edit"]) {
+      const q = resolve(ideogram, { hw: "rtx5090", checkpoint: "dev46", quantization, mode });
+      assert.equal(q.verified, true);
+      assert.deepEqual(q.builder.errors, []);
+      assert.ok(q.flags.includes(`--quantization ${quantization}`));
+      if (quantization === "mxfp8") {
+        assert.ok(q.flags.includes("--component-residency dit=resident text_encoder=layerwise-offload vae=resident"));
+      } else {
+        assert.ok(q.flags.includes("--component-residency all=resident"));
+      }
+      assert.equal(resolve(ideogram, { hw: "b200", checkpoint: "dev46", quantization, mode }).verified, false);
+    }
+    assert.equal(
+      ideogram.commandBuilder.resource.limits.gpus_per_node.disabledWhen(
+        selection(ideogram, { hw: "rtx5090", checkpoint: "dev46", quantization }),
+      ),
+      true,
+    );
+    assert.ok(resolve(ideogram, { hw: "rtx5090", gpus_per_node: 2, checkpoint: "dev46", quantization }).builder.errors.length);
+    assert.ok(resolve(ideogram, { hw: "h200", checkpoint: "dev46", quantization }).builder.errors.length);
+  }
   const gpuLimit = ideogram.commandBuilder.resource.limits.gpus_per_node;
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46" })), false);
   assert.equal(gpuLimit.disabledWhen(selection(ideogram, { hw: "rtx5090", checkpoint: "dev46fp8" })), false);

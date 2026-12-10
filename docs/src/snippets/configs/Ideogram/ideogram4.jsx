@@ -11,7 +11,11 @@ export const config = (() => {
       instant: "fal/ideogram-v4-instant",
     })[s.checkpoint || "nf4"];
   const plan = (s) => {
-    const isTwoGpu5090 = s.hw === "rtx5090" && ["dev46", "dev46fp8"].includes(s.checkpoint) && Number(s.gpus_per_node) === 2;
+    const quant = s.checkpoint === "dev46" ? s.quantization || "native" : "native";
+    const isTwoGpu5090 =
+      s.hw === "rtx5090" &&
+      ((s.checkpoint === "dev46" && quant === "native") || s.checkpoint === "dev46fp8") &&
+      Number(s.gpus_per_node) === 2;
     const flags = [
       "--model-path " + modelOf(s),
       ...(s.hw === "xeon"
@@ -44,13 +48,32 @@ export const config = (() => {
         if (s.checkpoint === "dev46fp8") env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
         flags.push("--component-residency all=resident");
       } else if (s.checkpoint === "dev46") {
-        flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+        if (quant === "mxfp8") {
+          flags.push("--quantization mxfp8");
+          flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+        } else if (quant === "nvfp4") {
+          flags.push("--quantization nvfp4");
+          flags.push("--component-residency all=resident");
+        } else {
+          flags.push("--component-residency dit=resident text_encoder=layerwise-offload vae=resident");
+        }
       } else if (s.checkpoint === "dev46fp8") {
         env.push("SGLANG_DIFFUSION_FP8_WEIGHT_DEQUANT_CACHE=0");
         flags.push("--component-residency all=resident");
       } else {
         flags.push("--component-residency all=resident");
       }
+    } else if (s.checkpoint === "dev46" && quant !== "native") {
+      flags.push("--quantization " + quant);
+    }
+    if (s.checkpoint === "dev46" && quant !== "native") {
+      if (!["rtx5090", "b200"].includes(s.hw))
+        errors.push("Online " + quant.toUpperCase() + " quantization requires a Blackwell GPU (RTX 5090 or B200).");
+      warnings.push(
+        "Online " +
+          quant.toUpperCase() +
+          " quantizes DiT linear layers at load time; outputs are approximate and may differ from native BF16.",
+      );
     }
     if (s.checkpoint === "nvfp4" && s.hw !== "b200")
       errors.push("The documented NVFP4 recipe requires Blackwell; select B200.");
@@ -74,6 +97,7 @@ export const config = (() => {
     ring_degree: 1,
     checkpoint: "nf4",
     mode: "t2i",
+    quantization: "native",
   };
   const config = {
     modelName: "Ideogram 4",
@@ -118,6 +142,28 @@ export const config = (() => {
           },
         ],
       },
+      {
+        id: "quantization",
+        title: "Online quantization",
+        scope: "serve",
+        default: "native",
+        showWhen: (s) => s.checkpoint === "dev46" && ["rtx5090", "b200"].includes(s.hw),
+        description:
+          "Native BF16 preserves release precision. Online MXFP8 and NVFP4 quantize the DiT on Blackwell at load time for faster inference; outputs are approximate. Restart to change.",
+        options: [
+          { id: "native", label: "Native BF16", recommended: true },
+          {
+            id: "mxfp8",
+            label: "MXFP8 DiT (Blackwell)",
+            showWhen: (s) => s.checkpoint === "dev46" && ["rtx5090", "b200"].includes(s.hw),
+          },
+          {
+            id: "nvfp4",
+            label: "NVFP4 DiT (Blackwell)",
+            showWhen: (s) => s.checkpoint === "dev46" && ["rtx5090", "b200"].includes(s.hw),
+          },
+        ],
+      },
     ],
     commandBuilder: {
       defaultSelection: defaults,
@@ -127,7 +173,12 @@ export const config = (() => {
           gpus_per_node: {
             min: 1,
             max: 2,
-            disabledWhen: (s) => !(s.hw === "rtx5090" && ["dev46", "dev46fp8"].includes(s.checkpoint)),
+            disabledWhen: (s) =>
+              !(
+                s.hw === "rtx5090" &&
+                ((s.checkpoint === "dev46" && (s.quantization || "native") === "native") ||
+                  s.checkpoint === "dev46fp8")
+              ),
             disabledValue: 1,
           },
         },
