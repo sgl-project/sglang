@@ -54,6 +54,12 @@ impl Config {
             validate_bucket_config(bucket_config)?;
         }
         self.model.sampling_overrides.validate()?;
+        if let Some(ratio) = self.observability.trace.trace_sampler_ratio {
+            ensure!(
+                (0.0..=1.0).contains(&ratio),
+                "--trace-sampler-ratio must be between 0.0 and 1.0 (got {ratio})"
+            );
+        }
         ensure!(
             self.proxy.request_timeout_secs > 0,
             "request_timeout_secs must be greater than zero"
