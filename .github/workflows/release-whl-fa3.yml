@@ -42,7 +42,8 @@ jobs:
   build:
     if: github.repository == 'sgl-project/sglang'
     # One wheel: x86_64 only (FA3 targets sm_80/sm_86/sm_90a), and abi3
-    # (cp310-abi3), built with the oldest CPython it supports.
+    # (cp310-abi3, set by wheel.py-api in sgl_fa3/pyproject.toml). Built with
+    # CPython 3.12: torch 2.15 has no wheels for 3.10, and the build installs it.
     runs-on: x64-kernel-build-node
     steps:
       - name: Clean workspace (remove root-owned files from prior runs)
@@ -60,10 +61,10 @@ jobs:
           ref: ${{ inputs.branch || 'sgl-kernel' }}
           path: sgl-flash-attn
 
-      - name: Set up Python 3.10
+      - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.12"
 
       - name: Set wheel version
         run: |
@@ -75,7 +76,7 @@ jobs:
           # Parallel compile units (CMAKE_BUILD_PARALLEL_LEVEL). Overrides the build
           # node's BUILD_JOBS=16, which overloads the node on the FA3 kernels.
           BUILD_JOBS: "8"
-        run: bash sgl-flash-attn/sgl_fa3/scripts/build.sh 3.10 13.4 "${{ github.workspace }}"
+        run: bash sgl-flash-attn/sgl_fa3/scripts/build.sh 3.12 13.4 "${{ github.workspace }}"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
