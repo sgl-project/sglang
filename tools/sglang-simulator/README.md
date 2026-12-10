@@ -106,17 +106,18 @@ The maintained tests define the supported first-version scope:
 
 - [`test/test_simulation_sglang_runner.py`](test/test_simulation_sglang_runner.py):
   direct Python use of the repository-level
-  [`SGLangBenchmarkRunner`](../../benchmark/simulator/bench_runner.py);
+  [`SGLangBenchmarkRunner`](../../benchmark/simulator/bench_runner.py), including
+  paged decode and device, host, and storage cache hits;
 - [`test/test_simulation_sglang_serving.py`](test/test_simulation_sglang_serving.py):
-  server plus benchmark-client use through the HTTP serving path with the
-  installed estimator SDK, ML, and replay predictors and ShareGPT or
-  timestamped traffic;
+  BLOCKING HTTP serving with Replay for independent DP and multi-node attention DP;
 - [`test/test_simulation_offline_blocking.py`](test/test_simulation_offline_blocking.py):
-  equivalent logical results in `OFFLINE` and `BLOCKING` modes;
+  request pacing and token counts in `OFFLINE` and `BLOCKING` modes;
 - [`test/test_simulation_cache_hit_ratio.py`](test/test_simulation_cache_hit_ratio.py):
-  reusable-prefix accounting and cache-tier hit metrics across repeated runs;
+  single-instance HTTP serving with a timestamped trace and prefix-cache reuse
+  across repeated ShareGPT runs;
 - [`test/test_aisimulate_predictor.py`](test/test_aisimulate_predictor.py):
-  real-SDK prefill/decode prediction and prefix reuse in SOL and SILICON modes.
+  batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
+  in SOL and SILICON modes, including uneven and idle ranks.
 - [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
   1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
@@ -194,12 +195,50 @@ both terminals for every run.
 Pass deployment parallelism as ordinary SGLang options, for example
 `--tp-size 4 --ep-size 4`, or use the native `--config deployment.yaml`.
 Python callers can pass the same fields to `SGLangSimulationEngine` or pass
-a `ServerArgs` to `SGLangBenchmarkRunner`. Single-replica TP/EP uses one
+a `ServerArgs` to `SGLangBenchmarkRunner`, which selects the implementation
+from `SGLANG_SIMULATOR_OUTPUT_MODE`. To select wall-clock benchmarking directly,
+import `SGLangBlockingBenchmarkRunner` from `benchmark.simulator.bench_runner`.
+Single-replica TP/EP uses one
 scheduler process. The runner constructs the checkpoint architecture on the
 meta device with the target rank's group sizes and quantization. The native
 pool configurator budgets against the simulated accelerator, accounts for
 rank-local parameter and buffer storage, and constructs the native KV layout.
 Requests, page allocation, and cache eviction operate on normal scheduler state.
+
+Multiple replicas require `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING`. Set `--dp-size` for
+independent replicas or `--attn-dp-size` for attention replicas within TP.
+For four devices with two attention replicas and four expert shards, pass
+`--tp-size 4 --attn-dp-size 2 --ep-size 4`. Each replica runs its own
+request queue and prefix cache. ModelRunner creates a Gloo group of the attention-TP/CP leaders. At each
+forward they gather their local batches at attention-DP rank 0. Only this process
+loads the predictor. The runner calls `predict_step(batches)` with a tuple of local
+`ScheduleBatch` objects in attention-DP rank order, including idle ranks. With one
+rank, the tuple contains just the local batch. The root
+broadcasts the duration to every worker in the enclosing TP group. The step
+waits for the latest input transfer and preceding forward across those workers.
+Grouped ML bundles use global MoE work and per-rank attention features. Replay and
+legacy ML bundles use the largest local estimate. AISimulate passes one scheduled-request
+descriptor per rank to the SDK's `estimate_forward_pass_time_ms`, including
+empty ranks and each request's extend and past-KV lengths. For attention DP,
+omit `predictor.workload_distribution` to use the SDK's native distribution.
+CPU simulation uses one worker per TP rank and Gloo for coordination. On hosts with fewer NUMA nodes than workers, set
+`SGLANG_CPU_OMP_THREADS_BIND` to one CPU core range per worker, separated by
+`|`, and pass `--max-total-tokens`.
+
+For Attention DP across two NTP-synchronized hosts, start the simulator on both
+with `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING` and the same model and simulator
+configuration. For two TP ranks per host and two attention replicas, pass
+`--tp-size 4 --attn-dp-size 2 --nnodes 2 --dist-init-addr <node-0-ip>:50000`
+on both hosts. Add `--node-rank 0` on the first and `--node-rank 1` on the second.
+Use `--host 0.0.0.0 --port 30000` to make the HTTP endpoint accessible and point
+the serving benchmark at `http://<node-0-ip>:30000`. Workers use system wall
+time for shared forward deadlines and assume each host already runs NTP.
+
+When comparing a CPU simulation with a CUDA deployment, copy the resolved
+KV dtype, page size and placement settings from the real server's
+`/server_info`. In particular, pass `--ple-offload-embedding` when the Qwen
+server enables it. The simulator then excludes the host embedding shard
+from its estimate of resident GPU weights.
 
 ModelRunner predicts a duration from each forward's extend and past-KV lengths.
 The native overlap loop can submit another forward while an earlier result is
@@ -219,11 +258,15 @@ process/HTTP path, see
 | `OFFLINE` | Advances the simulator's logical clock without sleeping. |
 | `BLOCKING` | Sleeps for predicted forward and visible L2-to-L1 load latency. |
 
-Use server-side simulator metrics for comparisons. Client wall-clock duration is
-not the simulated timeline in `OFFLINE` mode. When using the benchmark adapter,
-make sure its `SGLANG_SIMULATOR_OUTPUT_DIR` matches the server's output directory
-so the printed table and `benchmark.json` are sourced from the current run's
-`metrics.json`.
+In `BLOCKING`, point your usual serving client at the simulator. For example,
+run `python -m sglang.benchmark.serving` with the same arguments used for a real
+server. The client measures TTFT, inter-token latency, throughput and end-to-end
+duration. The simulator keeps no request or iteration history. Profiling, an
+admin key and a shared output directory are unnecessary for these measurements.
+
+In `OFFLINE`, use the simulator benchmark adapter and point its
+`SGLANG_SIMULATOR_OUTPUT_DIR` at the server's output directory. The serving
+table and benchmark file then use the logical-time measurements from `metrics.json`.
 
 ## Configuration
 
@@ -256,9 +299,9 @@ A simulator configuration has three sections:
 - `scheduler` supplies predictor backend metadata and simulator timing options.
   Set TP and EP through the native SGLang options `--tp-size` and `--ep-size`.
   The simulator rejects parallel sizes in this JSON section, including the old
-  `cp_size`. It supports single-node, single-replica TP/EP. Enabling PP, DP
-  (including attention DP, MoE DP and DWDP), context parallelism, or multi-node
-  execution raises an error at startup.
+  `cp_size`. It supports single-node TP/EP and, in BLOCKING mode, DP including attention DP.
+  Multi-node execution requires Attention DP. Enabling PP, MoE DP, DWDP, or
+  context parallelism raises an error at startup.
   The ML regressor uses batch features. Select a bundle trained for the
   deployment topology when changing these widths.
 
@@ -276,7 +319,7 @@ Supported predictors:
 | Predictor | Purpose |
 |---|---|
 | `aisimulate` | Operator and module performance-database estimation. |
-| `ml` | A trained sklearn-compatible 18-feature latency model. |
+| `ml` | A trained sklearn-compatible batch or grouped-step latency model. |
 | `replay` | Exact or nearest-neighbor batch-composition replay. |
 
 Relative predictor paths are resolved from the simulator configuration location.
@@ -286,8 +329,8 @@ Environment variables in paths use `${NAME}` syntax.
 
 Use [collect_baseline](src/sglang_simulator/tools/collect_baseline/README.md) to capture request traces
 and synchronized batch steps from a real SGLang server. Then use
-[train_ml_time_predictor](src/sglang_simulator/tools/train_ml_time_predictor/README.md) to train an
-18-feature latency model. Installing the package provides `sglang-simulator-collect`
+[train_ml_time_predictor](src/sglang_simulator/tools/train_ml_time_predictor/README.md) to train a
+batch or grouped-step latency model. Installing the package provides `sglang-simulator-collect`
 and `sglang-simulator-train`, including a small collected training example.
 
 ## Prefill-decode disaggregation
@@ -424,9 +467,12 @@ original exception, so they cannot continue into a later benchmark.
 Requirements:
 
 - PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
-  `BLOCKING` is rejected before starting PD instances because its wall clock
-  cannot replay the workload and modelled KV deadlines. Non-PD simulation
-  continues to support both modes.
+  The paired runner replays workload timestamps and modelled KV deadlines.
+  To benchmark a standalone Decode server with a live client, use
+  `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING`, `--disaggregation-mode decode`
+  and `--disaggregation-transfer-backend fake`. Send each request with
+  `bootstrap_host="2.2.2.2"` and a unique `bootstrap_room`. SGLang's fake
+  receiver completes the handoff locally, including with Attention DP.
 - Prefill `ServerArgs` keep a valid production transfer backend so upstream
   argument checks still apply. The simulator entry point swaps in no-network
   managers, senders and receivers inside the simulation process only and never
@@ -505,8 +551,7 @@ token and `prefill` for every other batch; `prefill_scale_factor` and
 Set `scheduler.ignore_cpu_overhead` to `true` to keep the simulator's own host
 time off the simulated clock. It requires the default `OFFLINE` simulation mode;
 `BLOCKING` times forwards on the wall clock and rejects it.
-Both modes exclude feature construction and predictor execution from host
-overhead. OFFLINE also excludes that cost from its logical clock. BLOCKING
+OFFLINE excludes feature construction and predictor execution from its logical clock. BLOCKING
 starts the device deadline at forward submission and sleeps only for the
 remaining time. A prediction that overruns that deadline can still delay
 client-visible completion.
