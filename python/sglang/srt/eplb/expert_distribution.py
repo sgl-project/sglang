@@ -155,10 +155,6 @@ class ExpertDistributionRecorder(ABC):
         yield
 
     @contextmanager
-    def with_debug_name(self, debug_name):
-        yield
-
-    @contextmanager
     def disable_this_region(self):
         yield
 
@@ -259,9 +255,6 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
     def with_current_layer(self, layer_idx):
         return self._current_layer_idx.with_value(layer_idx)
-
-    def with_debug_name(self, debug_name):
-        return self._current_debug_name.with_value(debug_name)
 
     @contextmanager
     def with_forward_pass(self, forward_pass_id: int, forward_batch: ForwardBatch):

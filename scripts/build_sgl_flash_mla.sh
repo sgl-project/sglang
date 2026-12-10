@@ -8,17 +8,19 @@
 #   FLASHMLA_SRC:   path to a checkout of sgl-project/FlashMLA (submodules included)
 #   ARCH:           x86_64 (default) or aarch64
 #
+# Env:
+#   TORCH_VER: torch the wheel is built against, from the PyTorch cu134 channel
+#              (default: the Dockerfile's).
+#
 # Writes:
-#   <FLASHMLA_SRC>/dist/      — wheel tagged +cu130 and manylinux2014
-#   <FLASHMLA_SRC>/dist-pypi/ — the same wheel with +cu130 stripped
+#   <FLASHMLA_SRC>/dist/      — wheel tagged +cu134 and manylinux2014
+#   <FLASHMLA_SRC>/dist-pypi/ — the same wheel with +cu134 stripped
 #                               (PyPI rejects local-version segments)
 #
 # On the two version numbers: the kernels are compiled by CUDA 13.4, because they
 # use `cvt` with `.scaled::n2::ue8m0` (nvcc >= 13.1) and older toolkits emit
-# suboptimal instructions for them. The +cu130 tag describes the *runtime* the
-# wheel is published for: the extensions link libcudart.so.13, whose SONAME
-# carries only the major version, and call no cudart API newer than 13.0, so a
-# 13.4-built wheel loads against the cu130 torch SGLang ships.
+# suboptimal instructions for them. The +cu134 tag describes the *runtime* the
+# wheel is published for (torch from the PyTorch cu134 channel).
 set -ex
 
 if [ $# -lt 3 ]; then
@@ -30,14 +32,17 @@ PYTHON_VERSION="$1"
 CUDA_VERSION="$2"
 FLASHMLA_SRC="$(cd "$3" && pwd)"
 ARCH="${4:-$(uname -i)}"
+CU_TAG=cu134
 
-case "${CUDA_VERSION}" in
-  13.4) CU_TAG=cu130 ;;
-  *)
-    echo "Unsupported CUDA_VERSION: ${CUDA_VERSION} (the kernels require 13.4)" >&2
-    exit 1
-    ;;
-esac
+if [ "${CUDA_VERSION}" != "13.4" ]; then
+  echo "Unsupported CUDA_VERSION: ${CUDA_VERSION} (the kernels require 13.4)" >&2
+  exit 1
+fi
+
+TORCH_BUILD_ARGS=()
+if [ -n "${TORCH_VER:-}" ]; then
+  TORCH_BUILD_ARGS+=(--build-arg TORCH_VER="${TORCH_VER}")
+fi
 
 if [ "${ARCH}" = "aarch64" ]; then
   BASE_IMG="pytorch/manylinuxaarch64-builder"
@@ -52,12 +57,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DOCKERFILE="${REPO_ROOT}/docker/sgl-flash-mla.Dockerfile"
 RENAME_SCRIPT="${SCRIPT_DIR}/rename_sgl_flash_mla_whl.sh"
 
-DEPS_TAG="sgl-flash-mla-deps:cuda${CUDA_VERSION}-${PY_TAG}-${ARCH}"
+DEPS_TAG="sgl-flash-mla-deps:cuda${CUDA_VERSION}-${CU_TAG}-torch${TORCH_VER:-default}-${PY_TAG}-${ARCH}"
 
 echo "----------------------------------------"
 echo "PYTHON_VERSION: ${PYTHON_VERSION}"
 echo "CUDA_VERSION:   ${CUDA_VERSION}"
 echo "CU_TAG:         ${CU_TAG}"
+echo "TORCH_VER:      ${TORCH_VER:-<Dockerfile default>}"
 echo "ARCH:           ${ARCH}"
 echo "BASE_IMG:       ${BASE_IMG}"
 echo "FLASHMLA_SRC:   ${FLASHMLA_SRC}"
@@ -70,6 +76,7 @@ docker build \
   --build-arg ARCH="${ARCH}" \
   --build-arg PYTHON_VERSION="${PYTHON_VERSION}" \
   --build-arg PYTHON_TAG="${PY_TAG}" \
+  "${TORCH_BUILD_ARGS[@]}" \
   -t "${DEPS_TAG}" \
   --network=host
 

@@ -36,3 +36,6 @@ def default_local_keys(view: ShardedLogitsView) -> torch.Tensor | None:
 
 def default_speculative_runtime_hooks() -> SpeculativeRuntimeHooks:
     return SpeculativeRuntimeHooks(local_keys=default_local_keys)
+
+
+STOCK_SPECULATIVE_RUNTIME_HOOKS = default_speculative_runtime_hooks()
