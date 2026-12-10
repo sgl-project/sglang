@@ -47,9 +47,11 @@ def rocm_pinnable_share_bytes(
 def _ttm_limit_bytes() -> Optional[int]:
     try:
         with open("/sys/module/ttm/parameters/pages_limit") as f:
-            return int(f.read()) * resource.getpagesize()
+            pages = int(f.read())
     except (OSError, ValueError):
         return None
+    # A loaded but unused TTM module reports zero until a device binds to it.
+    return pages * resource.getpagesize() if pages > 0 else None
 
 
 def _gtt_free_bytes(sysfs_root: Path = Path("/sys/class/drm")) -> Optional[int]:
