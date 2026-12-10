@@ -97,6 +97,35 @@ impl MambaComponent {
         }
     }
 
+    #[inline]
+    fn tier_cost_<K: ChildKeyType>(
+        &self,
+        tree_core: &UnifiedTreeCore<K>,
+        tier: MambaCostTier,
+    ) -> Option<(f64, f64)> {
+        let cost = self.state_cost?;
+        // Host state_cost needs HiCache and skips window-gated trees
+        // (Full+SWA+Mamba), where an ancestor can keep a Mamba slot after an
+        // earlier SWA segment is evicted.
+        if matches!(tier, MambaCostTier::Host)
+            && (!tree_core.enable_hicache || tree_core.slot_of_family(Family::Window).is_some())
+        {
+            return None;
+        }
+        Some(cost)
+    }
+
+    #[inline]
+    fn tier_state_mut_<K: ChildKeyType>(
+        tree_core: &mut UnifiedTreeCore<K>,
+        tier: MambaCostTier,
+    ) -> &mut crate::unified_tree_core::MambaCostState {
+        &mut tree_core
+            .mamba_cost
+            .as_mut()
+            .expect("mamba_cost state exists when state_cost is enabled")[tier.idx()]
+    }
+
     /// Stamp a state at the tier's watermark: cached, resumed, or released by
     /// its last request. Watermarks are monotonic non-decreasing, so existing
     /// heap entries stay valid lower bounds.
@@ -106,29 +135,34 @@ impl MambaComponent {
         tier: MambaCostTier,
         node_idx: NodeIdx_,
     ) {
-        if self.state_cost.is_some() {
-            let tidx = tier.idx();
-            let watermark = tree_core.mamba_cost[tidx].watermark;
-            tree_core.arena.node_mut(node_idx).mamba_cost[tidx].stamp = watermark;
+        if self.tier_cost_(tree_core, tier).is_none() {
+            return;
         }
+        let node_id = tree_core.arena.node(node_idx).id;
+        let state = Self::tier_state_mut_(tree_core, tier);
+        let watermark = state.watermark;
+        state.records.entry(node_id).or_default().stamp = watermark;
     }
 
-    /// Push a node onto the tier's lazy min-heap with a fresh generation tag.
+    /// Push a node onto the tier's lazy min-heap with a fresh monotonic generation tag.
     fn cost_push_<K: ChildKeyType>(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tier: MambaCostTier,
         node_idx: NodeIdx_,
     ) {
-        let tidx = tier.idx();
-        let priority = self.cost_priority_(tree_core, tier, node_idx);
-        let (node_id, heap_gen) = {
-            let node = tree_core.arena.node_mut(node_idx);
-            let rec = &mut node.mamba_cost[tidx];
-            rec.heap_gen += 1;
-            (node.id, rec.heap_gen)
-        };
-        tree_core.mamba_cost[tidx]
+        let node_id = tree_core.arena.node(node_idx).id;
+        let state = Self::tier_state_mut_(tree_core, tier);
+        let watermark = state.watermark;
+        state.next_gen += 1;
+        let heap_gen = state.next_gen;
+        let rec = state.records.entry(node_id).or_default();
+        if rec.stamp.is_nan() {
+            rec.stamp = watermark;
+        }
+        rec.heap_gen = heap_gen;
+        let priority = rec.stamp + rec.gain;
+        state
             .heap
             .push(Reverse((CostPriority(priority), node_id, heap_gen)));
     }
@@ -141,13 +175,14 @@ impl MambaComponent {
         node_idx: NodeIdx_,
         clear_gain: bool,
     ) {
-        if self.state_cost.is_none() {
+        if self.tier_cost_(tree_core, tier).is_none() {
             return;
         }
-        let tidx = tier.idx();
-        let watermark = tree_core.mamba_cost[tidx].watermark;
+        let node_id = tree_core.arena.node(node_idx).id;
         {
-            let rec = &mut tree_core.arena.node_mut(node_idx).mamba_cost[tidx];
+            let state = Self::tier_state_mut_(tree_core, tier);
+            let watermark = state.watermark;
+            let rec = state.records.entry(node_id).or_default();
             rec.stamp = watermark;
             if clear_gain {
                 rec.gain = 0.0;
@@ -169,11 +204,16 @@ impl MambaComponent {
         tier: MambaCostTier,
         node_idx: NodeIdx_,
     ) {
-        if self.state_cost.is_none() {
+        if self.tier_cost_(tree_core, tier).is_none() {
             return;
         }
-        let tidx = tier.idx();
-        tree_core.arena.node_mut(node_idx).mamba_cost[tidx].gain = 0.0;
+        let node_id = tree_core.arena.node(node_idx).id;
+        if let Some(rec) = Self::tier_state_mut_(tree_core, tier)
+            .records
+            .get_mut(&node_id)
+        {
+            rec.gain = 0.0;
+        }
         let mut stack: Vec<NodeIdx_> = tree_core
             .arena
             .node(node_idx)
@@ -184,7 +224,13 @@ impl MambaComponent {
         while let Some(x) = stack.pop() {
             if Self::has_fallback_checkpoint_(tree_core, tier, x) {
                 if Self::has_tier_value_(tree_core, tier, x) {
-                    tree_core.arena.node_mut(x).mamba_cost[tidx].gain = 0.0;
+                    let x_id = tree_core.arena.node(x).id;
+                    if let Some(rec) = Self::tier_state_mut_(tree_core, tier)
+                        .records
+                        .get_mut(&x_id)
+                    {
+                        rec.gain = 0.0;
+                    }
                     if tier.is_persistent() && Self::tier_lru_(tree_core, tier).in_list(Some(x)) {
                         self.cost_push_(tree_core, tier, x);
                     }
@@ -196,23 +242,6 @@ impl MambaComponent {
         if tier.is_persistent() {
             self.cost_maybe_compact_(tree_core, tier);
         }
-    }
-
-    /// A state's priority from its last known gain; pins an unset stamp once
-    /// at the current watermark so it never drifts upward across pops.
-    fn cost_priority_<K: ChildKeyType>(
-        &self,
-        tree_core: &mut UnifiedTreeCore<K>,
-        tier: MambaCostTier,
-        node_idx: NodeIdx_,
-    ) -> f64 {
-        let tidx = tier.idx();
-        let watermark = tree_core.mamba_cost[tidx].watermark;
-        let rec = &mut tree_core.arena.node_mut(node_idx).mamba_cost[tidx];
-        if rec.stamp.is_nan() {
-            rec.stamp = watermark;
-        }
-        rec.stamp + rec.gain
     }
 
     /// Recompute the prefill to rebuild a state from the nearest shallower
@@ -241,34 +270,45 @@ impl MambaComponent {
         let span = (depth - fallback) as f64;
         let quadratic = (depth * depth - fallback * fallback) as f64;
         let gain = d * span + e * quadratic / 2e5;
-        let tidx = tier.idx();
-        tree_core.arena.node_mut(node_idx).mamba_cost[tidx].gain = gain;
-        self.cost_priority_(tree_core, tier, node_idx)
+        let node_id = tree_core.arena.node(node_idx).id;
+        let state = Self::tier_state_mut_(tree_core, tier);
+        let watermark = state.watermark;
+        let rec = state.records.entry(node_id).or_default();
+        if rec.stamp.is_nan() {
+            rec.stamp = watermark;
+        }
+        rec.gain = gain;
+        rec.stamp + rec.gain
     }
 
-    /// Rebuild a tier's min-heap from its LRU list using cached gains (O(N)).
+    /// Rebuild a tier's min-heap from its LRU list in O(N), reusing the
+    /// heap's backing vector so one-slot walks avoid reallocating.
     fn cost_rebuild_heap_<K: ChildKeyType>(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
         tier: MambaCostTier,
     ) {
-        let tidx = tier.idx();
-        let lru_len = Self::tier_lru_(tree_core, tier).len();
-        let mut entries = Vec::with_capacity(lru_len);
+        let mut entries =
+            std::mem::take(&mut Self::tier_state_mut_(tree_core, tier).heap).into_vec();
+        entries.clear();
         let mut cursor = Self::tier_lru_(tree_core, tier).get_lru_no_lock(&tree_core.arena);
         while let Some(x) = cursor {
             let next = Self::tier_lru_(tree_core, tier).get_prev_no_lock(x, &tree_core.arena);
-            let priority = self.cost_priority_(tree_core, tier, x);
-            let (node_id, heap_gen) = {
-                let node = tree_core.arena.node_mut(x);
-                let rec = &mut node.mamba_cost[tidx];
-                rec.heap_gen += 1;
-                (node.id, rec.heap_gen)
-            };
+            let node_id = tree_core.arena.node(x).id;
+            let state = Self::tier_state_mut_(tree_core, tier);
+            let watermark = state.watermark;
+            state.next_gen += 1;
+            let heap_gen = state.next_gen;
+            let rec = state.records.entry(node_id).or_default();
+            if rec.stamp.is_nan() {
+                rec.stamp = watermark;
+            }
+            rec.heap_gen = heap_gen;
+            let priority = rec.stamp + rec.gain;
             entries.push(Reverse((CostPriority(priority), node_id, heap_gen)));
             cursor = next;
         }
-        tree_core.mamba_cost[tidx].heap = BinaryHeap::from(entries);
+        Self::tier_state_mut_(tree_core, tier).heap = BinaryHeap::from(entries);
     }
 
     /// Compact a persistent heap once stale entries exceed live LRU members.
@@ -277,11 +317,11 @@ impl MambaComponent {
         tree_core: &mut UnifiedTreeCore<K>,
         tier: MambaCostTier,
     ) {
-        let tidx = tier.idx();
         let lru_len = Self::tier_lru_(tree_core, tier).len();
+        let heap_len = Self::tier_state_mut_(tree_core, tier).heap.len();
         if lru_len == 0 {
-            tree_core.mamba_cost[tidx].heap.clear();
-        } else if tree_core.mamba_cost[tidx].heap.len() > 2 * lru_len + 64 {
+            Self::tier_state_mut_(tree_core, tier).heap.clear();
+        } else if heap_len > 2 * lru_len + 64 {
             self.cost_rebuild_heap_(tree_core, tier);
         }
     }
@@ -315,14 +355,21 @@ impl MambaComponent {
         tier: MambaCostTier,
         cost: (f64, f64),
     ) -> Option<NodeIdx_> {
-        let tidx = tier.idx();
         while let Some(Reverse((CostPriority(priority), node_id, heap_gen))) =
-            tree_core.mamba_cost[tidx].heap.pop()
+            Self::tier_state_mut_(tree_core, tier).heap.pop()
         {
             let Ok(x) = tree_core.arena.resolve(node_id) else {
+                Self::tier_state_mut_(tree_core, tier)
+                    .records
+                    .remove(&node_id);
                 continue;
             };
-            if tree_core.arena.node(x).mamba_cost[tidx].heap_gen != heap_gen {
+            if Self::tier_state_mut_(tree_core, tier)
+                .records
+                .get(&node_id)
+                .map(|r| r.heap_gen)
+                != Some(heap_gen)
+            {
                 continue;
             }
             if !self.cost_is_candidate_(tree_core, tier, x) {
@@ -330,15 +377,15 @@ impl MambaComponent {
             }
             let current = self.cost_refresh_priority_(tree_core, tier, x, cost);
             if current > priority {
-                tree_core.mamba_cost[tidx].heap.push(Reverse((
+                Self::tier_state_mut_(tree_core, tier).heap.push(Reverse((
                     CostPriority(current),
                     node_id,
                     heap_gen,
                 )));
                 continue;
             }
-            tree_core.mamba_cost[tidx].watermark =
-                tree_core.mamba_cost[tidx].watermark.max(current);
+            let state = Self::tier_state_mut_(tree_core, tier);
+            state.watermark = state.watermark.max(current);
             return Some(x);
         }
         None
@@ -945,7 +992,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
     /// Clear the device-eviction walk cursor state.
     fn evict_device_end(&self, tree_core: &mut UnifiedTreeCore<K>) {
         if self.state_cost.is_some() {
-            tree_core.mamba_cost[MambaCostTier::Device.idx()]
+            Self::tier_state_mut_(tree_core, MambaCostTier::Device)
                 .heap
                 .clear();
         }
@@ -1282,7 +1329,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
         cache_actions: &mut CacheActions,
     ) {
         let ct = MAMBA;
-        if let Some(cost) = self.state_cost {
+        if let Some(cost) = self.tier_cost_(tree_core, MambaCostTier::Host) {
             self.cost_maybe_compact_(tree_core, MambaCostTier::Host);
             while tracker[&ct] < num_tokens {
                 let Some(cur) = self.cost_pop_(tree_core, MambaCostTier::Host, cost) else {

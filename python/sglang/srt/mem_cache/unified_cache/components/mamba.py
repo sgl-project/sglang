@@ -24,7 +24,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
-from sglang.srt.mem_cache.kv.plan import TREE_STATE
+from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
@@ -101,11 +101,14 @@ class _MambaCostTier:
         self.gain_key = "host_cost_gain" if is_host else "cost_gain"
         self.gen_key = "host_cost_gen" if is_host else "cost_gen"
         self.watermark = 0.0
-        self.heap: list[tuple[float, int, int, UnifiedTreeNode]] = []
+        self.heap: list[tuple[float, int, int]] = []
 
     def reset(self) -> None:
         self.watermark = 0.0
         self.heap.clear()
+
+    def _active(self) -> bool:
+        return not self.is_host or self.component.tree_core.enable_hicache
 
     def _lru(self):
         ct = self.component.component_type
@@ -139,6 +142,8 @@ class _MambaCostTier:
     def mark_used(self, node: UnifiedTreeNode) -> None:
         """Stamp a checkpoint at the current watermark. Because the watermark is
         monotonic non-decreasing, any existing heap entry stays a valid lower bound."""
+        if not self._active():
+            return
         cd = node.component_data[self.component.component_type]
         cd.metadata[self.stamp_key] = self.watermark
 
@@ -146,10 +151,12 @@ class _MambaCostTier:
         cd = node.component_data[self.component.component_type]
         gen = cd.metadata.get(self.gen_key, 0) + 1
         cd.metadata[self.gen_key] = gen
-        heapq.heappush(self.heap, (self.priority(node), node.id, gen, node))
+        heapq.heappush(self.heap, (self.priority(node), node.id, gen))
 
     def admit(self, node: UnifiedTreeNode, *, clear_gain: bool = False) -> None:
         """Stamp a checkpoint entering this tier and enqueue it if persistent."""
+        if not self._active():
+            return
         cd = node.component_data[self.component.component_type]
         cd.metadata[self.stamp_key] = self.watermark
         if clear_gain:
@@ -163,6 +170,8 @@ class _MambaCostTier:
         own, which may predate a shallower checkpoint, and those of the nearest
         checkpoints below it. Their seeds fall to their stamps, a lower bound,
         so the walk recomputes them before trusting the order."""
+        if not self._active():
+            return
         ct = self.component.component_type
         node.component_data[ct].metadata.pop(self.gain_key, None)
         lru = self._lru() if self.persistent else None
@@ -205,13 +214,13 @@ class _MambaCostTier:
     def _rebuild_heap(self) -> None:
         ct = self.component.component_type
         lru = self._lru()
-        heap: list[tuple[float, int, int, UnifiedTreeNode]] = []
+        heap: list[tuple[float, int, int]] = []
         x = lru.get_lru_no_host_lock() if self.is_host else lru.get_lru_no_lock()
         while x is not None:
             cd = x.component_data[ct]
             gen = cd.metadata.get(self.gen_key, 0) + 1
             cd.metadata[self.gen_key] = gen
-            heap.append((self.priority(x), x.id, gen, x))
+            heap.append((self.priority(x), x.id, gen))
             x = (
                 lru.get_prev_no_host_lock(x)
                 if self.is_host
@@ -250,16 +259,20 @@ class _MambaCostTier:
 
     def pop(self) -> Optional[UnifiedTreeNode]:
         ct = self.component.component_type
+        arena = self.component.tree_core._node_arena
         heap = self.heap
         while heap:
-            priority, node_id, gen, node = heapq.heappop(heap)
+            priority, node_id, gen = heapq.heappop(heap)
+            node = arena.get(node_id)
+            if node is None:
+                continue
             if node.component_data[ct].metadata.get(self.gen_key, 0) != gen:
                 continue
             if not self.is_candidate(node):
                 continue
             current = self.refresh_gain(node)
             if current > priority:
-                heapq.heappush(heap, (current, node_id, gen, node))
+                heapq.heappush(heap, (current, node_id, gen))
                 continue
             self.watermark = max(self.watermark, current)
             return node
@@ -308,9 +321,13 @@ class MambaComponent(TreeComponent):
             if self.state_cost is not None
             else None
         )
+        # Window-gated trees (Full+SWA+Mamba) keep host LRU: an ancestor can
+        # hold a Mamba slot after its SWA segment is evicted, so counting it as
+        # a resumable fallback would underprice the deeper resumable checkpoint.
+        has_window = any(slot.family == TREE_WINDOW for slot in params.tree_slots)
         self._host_cost = (
             _MambaCostTier(self, self.state_cost, is_host=True)
-            if self.state_cost is not None
+            if self.state_cost is not None and not has_window
             else None
         )
         from sglang.srt.mem_cache.kv_cache_configurator import (
@@ -657,7 +674,11 @@ class MambaComponent(TreeComponent):
             if self._device_cost is not None:
                 self._device_cost.mark_used(node)
                 self._device_cost.forget_gains(node)
-            if self._host_cost is not None and not had_host_value:
+            if (
+                self._host_cost is not None
+                and self.tree_core.enable_hicache
+                and not had_host_value
+            ):
                 self._host_cost.forget_gains(node)
             self._emit_excess_path_states_eviction(node, cache_actions)
             return

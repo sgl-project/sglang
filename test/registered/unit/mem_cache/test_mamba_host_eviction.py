@@ -460,6 +460,117 @@ class TestMambaHostEviction(CustomTestCase):
                 self.assertTrue(present, f"depth={depth} should have survived")
         core.sanity_check([], [])
 
+    def test_host_state_cost_heap_stores_node_ids_and_skips_deleted_leaves(self):
+        """Python host heap stores node IDs rather than node objects so Full KV
+        host-leaf eviction does not pin deleted nodes in the heap."""
+        if self.tree_core_backend != "python":
+            return
+        core = self._make_core(use_state_cost=True, host_only=False)
+        root = core.root_node_handle()
+        for prefix_base, length, slot in ((100, 5, 1), (200, 15, 2)):
+            key = list(range(prefix_base, prefix_base + length))
+            ins = core.insert_host(
+                root,
+                _key(key),
+                torch.arange(
+                    prefix_base * 10, prefix_base * 10 + length, dtype=torch.int64
+                ),
+                [f"id{prefix_base}_{i}" for i in range(length)],
+            )
+            core.commit_hicache_transfers(
+                root,
+                CacheTransferPhase.PREFETCH,
+                {
+                    ComponentType.MAMBA: [
+                        PoolTransfer(
+                            name=PoolName.MAMBA,
+                            host_indices=torch.tensor([slot], dtype=torch.int64),
+                        )
+                    ]
+                },
+                cache_actions=[],
+                insert_result=ins,
+                pool_storage_result=PoolTransferResult(
+                    kv_hit_pages=length,
+                    extra_pool_hit_pages={PoolName.MAMBA: 1},
+                ),
+            )
+
+        mamba = core.components_by_type[ComponentType.MAMBA]
+        self.assertTrue(mamba._host_cost.heap)
+        for entry in mamba._host_cost.heap:
+            self.assertEqual(len(entry), 3)
+            self.assertIsInstance(entry[1], int)
+
+        # Evict the shallow host leaf via Full KV, then pop host Mamba.
+        self._drain_eviction(core.drive_host_eviction(ComponentType.FULL, 5))
+        self.assertEqual(self._evict_host(core, 1), 1)
+        self.assertFalse(self._resumes_at_end(core, list(range(200, 215))))
+        core.sanity_check([], [])
+
+    def test_window_gated_tree_keeps_host_lru_under_state_cost(self):
+        """Full+SWA+Mamba disables host state_cost and keeps host LRU."""
+        if self.tree_core_backend != "python":
+            return
+        allocator = Mock()
+        allocator.device = torch.device("cpu")
+        allocator.hands_out_virtual_ids = False
+        rtp = Mock(spec=HybridReqToTokenPool)
+        rtp.holds_state_slots = True
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=rtp,
+            token_to_kv_pool_allocator=allocator,
+            page_size=1,
+            enable_mamba_extra_buffer=True,
+            eviction_policy="state_cost",
+            eviction_policy_config={"d": 1.0, "e": 0.0},
+            tree_slots=tree_slots_of(
+                (ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+                checkpoint_interval=256,
+            ),
+        )
+        cache = SimpleNamespace(
+            token_to_kv_pool_allocator=allocator,
+            enable_session_radix_cache=False,
+            tree_components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+        )
+        with get_context().override_server_args(
+            enable_hierarchical_cache=True,
+            _mamba_cache_chunk_size=256,
+            mamba_max_states_per_path=-1,
+        ):
+            mamba = MambaComponent(cache, params, slot_of(params, ComponentType.MAMBA))
+        self.assertIsNotNone(mamba._device_cost)
+        self.assertIsNone(mamba._host_cost)
+
+    def test_hicache_off_skips_host_gain_invalidation_walk(self):
+        """Restoring an internal device checkpoint with HiCache off must not
+        walk descendants for host gains."""
+        if self.tree_core_backend != "python":
+            return
+        core = self._make_core(use_state_cost=True, host_only=False)
+        core.enable_hicache = False
+        parent_key = list(range(4))
+        child_key = list(range(8))
+        self._insert_device_checkpoint(core, parent_key, slot_id=1)
+        self._insert_device_checkpoint(core, child_key, slot_id=2)
+
+        # Evict the internal parent state (gain=4) on device.
+        core.evict_device_start(ComponentType.MAMBA, 1)
+        tracker = {ComponentType.MAMBA: 0}
+        while tracker[ComponentType.MAMBA] < 1:
+            victim, step = core.evict_device_next_node(ComponentType.MAMBA, tracker)
+            tracker[ComponentType.MAMBA] += step.tracker.get(ComponentType.MAMBA, 0)
+            if victim is not None:
+                break
+        core.evict_device_end(ComponentType.MAMBA)
+
+        mamba = core.components_by_type[ComponentType.MAMBA]
+        mamba._host_cost.forget_gains = Mock(wraps=mamba._host_cost.forget_gains)
+        self._insert_device_checkpoint(core, parent_key, slot_id=3)
+        mamba._host_cost.forget_gains.assert_not_called()
+
 
 class TestMambaHostEvictionRustCore(TestMambaHostEviction):
     """Parity suite against the compiled Rust TreeCore (default on Linux)."""

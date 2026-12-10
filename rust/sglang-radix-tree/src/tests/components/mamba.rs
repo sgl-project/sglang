@@ -1317,13 +1317,16 @@ fn host_state_cost_demotion_prefetch_host_leaf_and_reset() {
     assert_eq!(step.tracker[&MAMBA], 1);
     assert!(tc.arena.resolve(shallow).is_err());
     assert!(host_slot_present(&tc, deep));
-    assert!(tc.mamba_cost[MambaCostTier::Host.idx()].watermark >= 2.0);
+    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
+    assert!(host_state.watermark >= 2.0);
     tc.sanity_check(&[], &[]);
 
-    // Reset must clear host watermark and heap.
+    // Reset must clear host watermark, heap, and records.
     tc.reset();
-    assert_eq!(tc.mamba_cost[MambaCostTier::Host.idx()].watermark, 0.0);
-    assert!(tc.mamba_cost[MambaCostTier::Host.idx()].heap.is_empty());
+    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
+    assert_eq!(host_state.watermark, 0.0);
+    assert!(host_state.heap.is_empty());
+    assert!(host_state.records.is_empty());
 }
 
 #[test]
@@ -1344,7 +1347,12 @@ fn host_state_cost_persistent_heap_compacts_under_churn() {
         nodes.push((depth, nid));
     }
     // Compaction keeps heap bounded by 2 * len(host_lru) + 64.
-    assert!(tc.mamba_cost[MambaCostTier::Host.idx()].heap.len() <= 2 * 100 + 64);
+    assert!(
+        tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()]
+            .heap
+            .len()
+            <= 2 * 100 + 64
+    );
 
     let step = tc.drive_host_eviction(MAMBA, 10);
     assert_eq!(step.tracker[&MAMBA], 10);
@@ -1359,6 +1367,88 @@ fn host_state_cost_persistent_heap_compacts_under_churn() {
         }
     }
     tc.sanity_check(&[], &[]);
+}
+
+#[test]
+fn lru_tree_does_not_allocate_mamba_cost_state() {
+    let tc = mamba_core(/* page_size = */ 1);
+    assert!(tc.mamba_cost.is_none());
+}
+
+#[test]
+fn state_cost_hicache_off_skips_host_cost_bookkeeping() {
+    let mut tc = state_cost_core();
+    let parent = vec![1, 2];
+    let child = vec![1, 2, 3, 4];
+    tc.insert(&insert_params_mamba(&parent, &[10, 11], Some(1)));
+    tc.insert(&insert_params_mamba(&child, &[10, 11, 12, 13], Some(2)));
+    // Evict the internal parent state (gain=2), then restore it with HiCache off.
+    walk_state_cost(&mut tc, /* states = */ 1);
+    tc.insert(&insert_params_mamba(&parent, &[10, 11], Some(3)));
+    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
+    assert!(host_state.records.is_empty());
+    assert!(host_state.heap.is_empty());
+}
+
+#[test]
+fn device_state_cost_reuses_heap_backing_capacity() {
+    let mut tc = state_cost_core();
+    for i in 0..8i64 {
+        let key = vec![100 + i, 200 + i];
+        tc.insert(&insert_params_mamba(
+            &key,
+            &[i * 10 + 1, i * 10 + 2],
+            Some(i + 1),
+        ));
+    }
+    walk_state_cost(&mut tc, /* states = */ 1);
+    let cap_after_first = tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Device.idx()]
+        .heap
+        .capacity();
+    assert!(cap_after_first >= 7);
+    walk_state_cost(&mut tc, /* states = */ 1);
+    let cap_after_second = tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Device.idx()]
+        .heap
+        .capacity();
+    assert_eq!(cap_after_first, cap_after_second);
+}
+
+#[test]
+fn host_state_cost_keeps_host_lru_on_window_gated_tree() {
+    let mut tc = UnifiedTreeCore::new(
+        CacheInitParams {
+            page_size: 1,
+            swa_sliding_window_size: Some(2),
+            mamba_cache_chunk_size: Some(256),
+            mamba_host_only_checkpoint: true,
+            eviction_policy: "state_cost".to_string(),
+            state_cost: Some((1.0, 0.0)),
+            ..CacheInitParams::default()
+        },
+        vec![FULL, SWA, MAMBA],
+    );
+    tc.set_hicache_enabled();
+
+    let insert_hybrid_host = |tc: &mut UnifiedTreeCore<Vec<i64>>, key: &Vec<i64>, slot: i64| {
+        let kv: Vec<i64> = (1..=key.len() as i64).map(|i| slot * 1000 + i).collect();
+        let mut params = insert_params_mamba(key, &kv, None);
+        params.mamba_host_value = Some(Tensor::from_slice(&[slot]));
+        tc.insert(&params)
+            .last_device_node_id
+            .expect("hybrid host insert returns last_device_node_id")
+    };
+
+    // Deep checkpoint inserted first (older in host LRU), shallow second (newer).
+    let deep = insert_hybrid_host(&mut tc, &vec![1, 2, 3, 4, 5, 6], 1);
+    let shallow = insert_hybrid_host(&mut tc, &vec![9, 10], 2);
+
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    // Window-gated trees keep host LRU, so the older deep checkpoint evicts first.
+    assert!(!host_slot_present(&tc, deep));
+    assert!(host_slot_present(&tc, shallow));
+    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
+    assert!(host_state.heap.is_empty());
 }
 
 #[test]
