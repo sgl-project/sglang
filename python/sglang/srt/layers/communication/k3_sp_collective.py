@@ -546,22 +546,29 @@ def _sp_partial_name(name: str) -> str:
     return f"sp_partial_{name}"
 
 
-def reserve_sp_buffers(
-    *,
-    gather_width: int,
-    partial_widths: dict[str, int],
-    dtype: torch.dtype = torch.bfloat16,
-) -> None:
+# name -> width of every buffer sp_all_gather or sp_partial_rows reads.
+_DECLARED: dict[str, int] = {}
+
+
+def declare_all_gather(width: int) -> None:
+    _DECLARED[_sp_gather_name(width)] = width
+
+
+def declare_partial(name: str, width: int) -> None:
+    _DECLARED[_sp_partial_name(name)] = width
+
+
+def bind_declared() -> None:
+    """Bind K3 all-reduce fusion's buffers, then the SP ones (collective)."""
+    k3_ar_fusion.bind_declared()
     if not _sp_multicast():
         return
-    names = {_sp_gather_name(gather_width): gather_width}
-    names.update((_sp_partial_name(n), w) for n, w in partial_widths.items())
     reserved = [
         name
-        for name, width in names.items()
-        if k3_ar_fusion.reserve_buffer(name, width, dtype)
+        for name, width in _DECLARED.items()
+        if k3_ar_fusion.reserve_buffer(name, width, torch.bfloat16)
     ]
-    missing = sorted(set(names) - set(reserved))
+    missing = sorted(set(_DECLARED) - set(reserved))
     logger.info(
         "K3 LayerNorm SP multicast buffers reserved before KV cache sizing: %s%s",
         reserved,

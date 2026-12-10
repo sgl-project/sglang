@@ -563,7 +563,7 @@ def _k3_symm_o_proj_out(o_proj: RowParallelLinear, x: torch.Tensor) -> torch.Ten
     """Symmetric storage for o_proj's TP-partial output; the fused attention
     all-reduce reduces it in place."""
     return k3_ar_fusion.symm_buffer(
-        k3_ar_fusion.ATTN_O_PROJ, x.shape[0], o_proj.weight.shape[0], x.dtype
+        k3_ar_fusion.ATTN_O_PROJ, x.shape[0], o_proj.output_size, x.dtype
     )
 
 
@@ -965,6 +965,12 @@ class KimiK3MoE(nn.Module):
                 "writes do not refresh. Restart with SGLANG_K3_SHARDED_MOE=0 "
                 "to allow online updates."
             )
+        if self._eligible_for_fused_front:
+            latent = self.moe_hidden_size
+            hidden = self.routed_expert_up_proj.output_size
+            k3_ar_fusion.declare_buffer(k3_ar_fusion.MOE_LATENT_SHARED, latent + hidden)
+            k3_sp_collective.declare_partial(k3_sp_collective.SP_MOE_LATENT, latent)
+            k3_sp_collective.declare_partial(k3_sp_collective.SP_MOE_SHARED, hidden)
 
     @cached_property
     def _routed_needs_reduce(self):
@@ -1908,27 +1914,6 @@ class KimiK3MoE(nn.Module):
         # starts; only `a`'s producer can still be in flight at PDL entry.
         return _add3(out, shared_output, prefix_sum, prefetch_bc=True)
 
-    def ar_fusion_buffer_width(self, hidden_size: int) -> Optional[int]:
-        if not self._eligible_for_fused_front:
-            return None
-        return self.moe_hidden_size + hidden_size
-
-    @property
-    def _sp_scatters_fused_front(self) -> bool:
-        return (
-            not _uses_ep_a2a()
-            and self.routed_expert_up_proj is not None
-            and self._eligible_for_fused_front
-        )
-
-    def sp_partial_widths(self, hidden_size: int) -> dict[str, int]:
-        if not self._sp_scatters_fused_front:
-            return {}
-        return {
-            k3_sp_collective.SP_MOE_LATENT: self.moe_hidden_size,
-            k3_sp_collective.SP_MOE_SHARED: hidden_size,
-        }
-
     def _forward_sp_rows(
         self,
         hidden_states: torch.Tensor,
@@ -1948,13 +1933,13 @@ class KimiK3MoE(nn.Module):
             full = k3_sp_collective.sp_all_gather(
                 hidden_states, layernorm_sp.sp_num_tokens()
             )
-            if self._sp_scatters_fused_front:
-                return self._forward_fused(full, prefix_sum=prefix_sum, scatters=True)
             if self.routed_expert_up_proj is None:
                 # Not a latent MoE: the output is a TP-partial sum.
                 return k3_sp_collective.sp_reduce_scatter(self.forward(full))
-            out = layernorm_sp.shard_token_rows(self.forward(full))
-            return out if prefix_sum is None else out + prefix_sum
+            if not self._eligible_for_fused_front:
+                out = layernorm_sp.shard_token_rows(self.forward(full))
+                return out if prefix_sum is None else out + prefix_sum
+            return self._forward_fused(full, prefix_sum=prefix_sum, scatters=True)
 
     def _forward_cp_shard_rows(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This rank's CP rows of the complete output, for rows gathered
@@ -2331,6 +2316,10 @@ class KimiK3DeltaAttention(nn.Module):
             # buffer, which needs the GEMM to write into caller-owned storage
             self.all_reduce_fusion = False
             self.o_proj.use_dp_attention_reduce = True
+        if self.all_reduce_fusion:
+            k3_ar_fusion.declare_buffer(
+                k3_ar_fusion.ATTN_O_PROJ, self.o_proj.output_size
+            )
         conv_weights = self.qkv_conv1d.weight.squeeze(1)
         bias = self.qkv_conv1d.bias
 
@@ -2926,6 +2915,9 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             # buffer, which needs the GEMM to write into caller-owned storage
             self.all_reduce_fusion = False
         if self.all_reduce_fusion:
+            k3_ar_fusion.declare_buffer(
+                k3_ar_fusion.ATTN_O_PROJ, self.o_proj.output_size
+            )
             # Hand the GEMM a slice of the persistent symmetric buffer
             # (k3_ar_fusion.symm_buffer); the fused AR reduces it in place.
             # The captured name must differ from the gate block's
@@ -3272,6 +3264,7 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
+        k3_sp_collective.declare_all_gather(config.hidden_size)
         self.layer_idx = layer_idx
         self._is_moe_layer = _is_moe_layer(config, layer_idx)
         self.next_full_attention_layer_id = None
@@ -4428,36 +4421,9 @@ class KimiK3LinearForCausalLM(nn.Module):
                 rank0_log("Precompiled the Kimi-K3 KDA prefill kernel.")
             break
 
-        # After the front merges above, which decide the SP MoE path.
+        # After the front merges above, which declare the MoE buffers.
         if layernorm_sp.layernorm_sp_enabled():
-            self._reserve_layernorm_sp_buffers()
-
-    def _reserve_layernorm_sp_buffers(self) -> None:
-        hidden_size = self.config.hidden_size
-        fusion_widths: dict[str, int] = {}
-        partial_widths: dict[str, int] = {}
-        for layer in self.model.layers:
-            if isinstance(layer, PPMissingLayer):
-                continue
-            if layer.self_attn.all_reduce_fusion:
-                fusion_widths[k3_ar_fusion.ATTN_O_PROJ] = (
-                    layer.self_attn.o_proj.weight.shape[0]
-                )
-            if not isinstance(layer.mlp, KimiK3MoE):
-                continue
-            moe_width = layer.mlp.ar_fusion_buffer_width(hidden_size)
-            if moe_width is not None:
-                fusion_widths[k3_ar_fusion.MOE_LATENT_SHARED] = moe_width
-            partial_widths.update(layer.mlp.sp_partial_widths(hidden_size))
-        # Bind what has no NCCL fallback before the SP buffers that have one.
-        if k3_ar_fusion.enabled():
-            k3_ar_fusion.finalize_workspace()
-            for name, width in fusion_widths.items():
-                if not k3_ar_fusion.reserve_buffer(name, width, torch.bfloat16):
-                    raise RuntimeError(f"K3 symm buffer {name!r} has no multicast")
-        k3_sp_collective.reserve_sp_buffers(
-            gather_width=hidden_size, partial_widths=partial_widths
-        )
+            k3_sp_collective.bind_declared()
 
 
 class KimiK3ForConditionalGeneration(nn.Module):

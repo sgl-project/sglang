@@ -163,10 +163,23 @@ def enabled() -> bool:
     return _get_state() is not None
 
 
-def finalize_workspace() -> None:
+# name -> (width, dtype) of every TP-group buffer symm_buffer may create.
+_DECLARED: dict[str, Tuple[int, torch.dtype]] = {}
+
+
+def declare_buffer(name: str, width: int, dtype: torch.dtype = torch.bfloat16) -> None:
+    assert _DECLARED.setdefault(name, (width, dtype)) == (width, dtype), name
+
+
+def bind_declared() -> None:
+    """Allocate the TP workspace and every declared buffer now (collective)."""
     state = _get_state()
-    assert state is not None
+    if state is None:
+        return
     state.lease.finalize()
+    for name, (width, dtype) in _DECLARED.items():
+        if _get_buffer(name, width, dtype, None) is None:
+            raise RuntimeError(f"K3 symm buffer {name!r} has no multicast mapping")
 
 
 class _Buffer(NamedTuple):
@@ -268,6 +281,7 @@ def symm_buffer(
     over; a caller reducing over another group (SP-MoE's attention TP group) passes
     its own. Each name belongs to one group, so the name alone identifies it.
     """
+    assert group_name is not None or name in _DECLARED, f"undeclared {name!r}"
     buf = _get_buffer(name, width, dtype, group_name)
     if buf is None:
         raise RuntimeError(f"K3 symm buffer {name!r} has no multicast mapping")
