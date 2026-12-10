@@ -427,7 +427,7 @@ def set_dp_buffer_len_from_batch(forward_batch: ForwardBatch) -> None:
         forward_batch.dp_padding_mode.is_max_len(),
         global_num_tokens,
         forward_batch.global_num_tokens_gpu,
-        getattr(forward_batch, "dp_max_num_tokens_cpu", None),
+        forward_batch.dp_max_num_tokens_cpu,
     )
 
 

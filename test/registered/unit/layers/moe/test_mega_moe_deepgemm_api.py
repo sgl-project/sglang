@@ -332,17 +332,29 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 return fb
 
             try:
+                buf = SimpleNamespace(
+                    group=SimpleNamespace(size=lambda: 8),
+                    num_max_tokens_per_rank=2048,
+                )
+
                 # Both DP ranks run prepare_mlp_sync_batch and publish the same
-                # cross-DP max (8192 -> 2048/rank).
+                # cross-DP max (8192 -> 2048/rank) and rank-invariant hint.
                 for local_dp_tokens in (8192, 512):
                     fb = run_prepare_mlp_sync(local_dp_tokens, [8192, 512])
                     self.assertEqual(fb.global_num_tokens_padded_cpu, [local_dp_tokens])
                     self.assertEqual(get_dp_max_num_tokens(), 8192)
+                    self.assertEqual(mega_moe._mega_moe_global_tokens_hint(buf), 16384)
                     self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
                     self.assertTrue(mega_moe.should_use_mega_moe(localized_moe, local))
 
+                # Unequal loads below the buffer cap also share one hint across
+                # ranks (2048 * 2 = 4096, never rank-local 2048 vs 512).
+                for local_dp_tokens in (2048, 512):
+                    run_prepare_mlp_sync(local_dp_tokens, [2048, 512])
+                    self.assertEqual(mega_moe._mega_moe_global_tokens_hint(buf), 4096)
+
                 # When prefill graphs force MAX_LEN bucketing, both ranks round
-                # the cross-DP max to the same bucket (5000 -> 8192 -> 2048/rank).
+                # the cross-DP max to the same bucket and emit the same hint.
                 with get_flags().dp.override(prefill_graph_has_dp_gather=True):
                     for local_dp_tokens, expected_local in (
                         (5000, 8192),
@@ -355,7 +367,24 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                             fb.global_num_tokens_padded_cpu, [expected_local]
                         )
                         self.assertEqual(get_dp_max_num_tokens(), 8192)
+                        self.assertEqual(
+                            mega_moe._mega_moe_global_tokens_hint(buf), 16384
+                        )
                         self.assertTrue(mega_moe.should_use_mega_moe(moe, local))
+
+                    for local_dp_tokens in (2048, 512):
+                        run_prepare_mlp_sync(
+                            local_dp_tokens, [2048, 512], can_run_prefill_cg=True
+                        )
+                        self.assertEqual(get_dp_max_num_tokens(), 4096)
+                        self.assertEqual(
+                            mega_moe._mega_moe_global_tokens_hint(buf), 8192
+                        )
+
+                # Singleton DP without dp_max_num_tokens must not leak a
+                # rank-local hint.
+                set_dp_buffer_len(512, 512, False, [512], None, dp_max_num_tokens=None)
+                self.assertIsNone(mega_moe._mega_moe_global_tokens_hint(buf))
 
                 # When DP0 exceeds cap (8200 -> 2050/rank), DP1 ([512]) must
                 # also fall back so all EP ranks stay on the same dispatch path.

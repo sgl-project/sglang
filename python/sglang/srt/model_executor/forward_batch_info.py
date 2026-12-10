@@ -952,26 +952,23 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         all_dp_global_num_tokens = None
         if len(global_num_tokens) == 1:
-            all_dp_global_num_tokens_source = getattr(
-                batch, "all_dp_global_num_tokens", None
-            )
-            if (
-                all_dp_global_num_tokens_source is not None
-                and len(all_dp_global_num_tokens_source) > 1
-            ):
-                from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+            from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 
-                if get_moe_a2a_backend().is_megamoe():
-                    if (
-                        self.spec_info is not None
-                        and not batch.dp_spec_prefill_coordination_applied
-                    ):
-                        all_dp_global_num_tokens = [
-                            x * self.spec_info.num_tokens_per_req
-                            for x in all_dp_global_num_tokens_source
-                        ]
-                    else:
-                        all_dp_global_num_tokens = all_dp_global_num_tokens_source
+            if (
+                get_moe_a2a_backend().is_megamoe()
+                and batch.all_dp_global_num_tokens is not None
+                and len(batch.all_dp_global_num_tokens) > 1
+            ):
+                if (
+                    self.spec_info is not None
+                    and not batch.dp_spec_prefill_coordination_applied
+                ):
+                    all_dp_global_num_tokens = [
+                        x * self.spec_info.num_tokens_per_req
+                        for x in batch.all_dp_global_num_tokens
+                    ]
+                else:
+                    all_dp_global_num_tokens = batch.all_dp_global_num_tokens
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
         self.global_num_tokens_cpu = global_num_tokens

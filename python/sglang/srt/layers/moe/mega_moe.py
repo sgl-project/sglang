@@ -767,11 +767,21 @@ def run_mega_routed_experts(
 
 def _mega_moe_global_tokens_hint(buf) -> Optional[int]:
     counts = get_dp_global_num_tokens()
-    if not counts or buf.group.size() % len(counts) != 0:
+    if not counts:
         return None
     if get_is_capture_mode() or is_dsa_enable_prefill_cp():
         return None
-    return min(int(sum(counts)), buf.group.size() * buf.num_max_tokens_per_rank)
+    parallel = get_parallel()
+    if len(counts) == 1 and parallel.attn_dp_size > 1:
+        dp_max = get_dp_max_num_tokens()
+        if dp_max is None or buf.group.size() % parallel.attn_dp_size != 0:
+            return None
+        total = int(dp_max) * parallel.attn_dp_size
+    else:
+        if buf.group.size() % len(counts) != 0:
+            return None
+        total = int(sum(counts))
+    return min(total, buf.group.size() * buf.num_max_tokens_per_rank)
 
 
 def _interleave_mega_moe_gate_up(t: torch.Tensor, gran: int = 8) -> torch.Tensor:
