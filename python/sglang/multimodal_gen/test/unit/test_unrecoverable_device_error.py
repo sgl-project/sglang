@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import
     SyncExecutor,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
+from sglang.multimodal_gen.runtime.utils.device_errors import DiffusionRuntimeError
 
 # the two errors reported in #38167, verbatim
 _DRIVER_ERROR = "CUDA driver error: device not ready"
@@ -136,6 +137,7 @@ def _run_grouped_requests(worker, monkeypatch, error, replica_size):
         (RuntimeError(_DRIVER_ERROR), 1),
         (torch.OutOfMemoryError("allocator OOM"), 2),
         (torch.AcceleratorError("CUDA error: out of memory"), 2),
+        (DiffusionRuntimeError("graph registration failed"), 2),
     ],
 )
 def test_grouped_request_fatal_error_exits_the_worker(

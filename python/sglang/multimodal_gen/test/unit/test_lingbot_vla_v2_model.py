@@ -1,20 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
 from huggingface_hub import constants as hub_constants
+from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 from transformers import Qwen3VLConfig
 
 from sglang.kernels import PlatformInfo, select_kernel
+from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.loader.utils import initialize_model
 from sglang.multimodal_gen.runtime.models.vlas import (
     LingbotVlaV2Policy,
+    lingbot_vla_v2_core,
     lingbot_vla_v2_policy,
 )
 from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_core import (
@@ -27,6 +33,8 @@ from sglang.multimodal_gen.runtime.models.vlas.lingbot_vla_v2_policy import (
     _release_path,
 )
 from sglang.multimodal_gen.runtime.pipelines import lingbot_vla_v2
+from sglang.multimodal_gen.runtime.utils.device_errors import DiffusionRuntimeError
+from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Flash SDPA")
@@ -61,14 +69,24 @@ def observation():
 
 @pytest.fixture(scope="module")
 def reference_checkpoint(tmp_path_factory):
+    return _make_checkpoint(tmp_path_factory, kv_heads=2)
+
+
+@pytest.fixture(scope="module")
+def tp_checkpoint(tmp_path_factory):
+    # Keep the original single-rank fixture and give TP4 one KV head per rank.
+    return _make_checkpoint(tmp_path_factory, kv_heads=4)
+
+
+def _make_checkpoint(tmp_path_factory, kv_heads):
     root = tmp_path_factory.mktemp("lingbot-policy")
     text = {
         "vocab_size": 32,
         "hidden_size": 32,
         "intermediate_size": 48,
         "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
+        "num_attention_heads": 2 * kv_heads,
+        "num_key_value_heads": kv_heads,
         "head_dim": 8,
         "pad_token_id": 0,
         "eos_token_id": 3,
@@ -257,7 +275,7 @@ def test_pipeline_loads_entire_policy_in_requested_precision(
     config = SimpleNamespace(
         inputs_normalized=True, dit_precision=option, enable_action_cuda_graph=False
     )
-    args = SimpleNamespace(pipeline_config=config, revision="release")
+    args = SimpleNamespace(pipeline_config=config, revision="release", tp_size=2)
     assert pipeline.load_modules(args) == {"policy": load.return_value}
     load.assert_called_once_with(
         pipeline.model_path,
@@ -265,6 +283,7 @@ def test_pipeline_loads_entire_policy_in_requested_precision(
         revision="release",
         inputs_normalized=True,
         dtype=dtype,
+        tp_size=2,
         enable_action_cuda_graph=False,
     )
 
@@ -330,6 +349,187 @@ def test_image_pad_in_prompt_is_a_language_token(tiny_policy, observation):
     observation["lang_tokens"][0, 0] = image_pad
     actual = tiny_policy.predict(observation, noise=None, seed=17, num_steps=1)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _load_and_check_local_weights(model, reference, root, dtype, group, monkeypatch):
+    # Derive each rank's expected slice from the actual dense and local shapes,
+    # independently of the loader's shard metadata.
+    dense_state = reference.state_dict()
+    split_axes, expected_reads = {}, {}
+    for name, param in model.named_parameters():
+        full = dense_state[name]
+        if full.shape == param.shape:
+            continue
+        (axis,) = [i for i, size in enumerate(full.shape) if size != param.shape[i]]
+        width = param.shape[axis]
+        assert full.shape[axis] == width * group.world_size
+        split_axes[name] = axis
+        index = [slice(None)] * full.ndim
+        start = group.rank_in_group * width
+        index[axis] = slice(start, start + width)
+        expected_reads[_raw_name(name)] = tuple(index)
+    assert set(split_axes.values()) == {0, 1, 2}
+    seen = set()
+
+    @contextmanager
+    def checked_open(*args, **kwargs):
+        with safe_open(*args, **kwargs) as handle:
+
+            def get_tensor(name):
+                assert name not in expected_reads
+                return handle.get_tensor(name)
+
+            def get_slice(name):
+                view = handle.get_slice(name)
+                if name not in expected_reads:
+                    return view
+
+                def read(index):
+                    assert index == expected_reads[name]
+                    seen.add(name)
+                    return view[index]
+
+                checked = MagicMock(wraps=view)
+                checked.__getitem__.side_effect = read
+                return checked
+
+            yield SimpleNamespace(
+                keys=handle.keys, get_tensor=get_tensor, get_slice=get_slice
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lingbot_vla_v2_policy, "safe_open", checked_open)
+        _load_weights(model, root, dtype=dtype, device="cpu", tp_group=group)
+    assert seen == expected_reads.keys()
+    for name, axis in split_axes.items():
+        actual = model.get_parameter(name)
+        assert actual.lingbot_tp_dim == axis
+        expected = dense_state[name].chunk(group.world_size, axis)[group.rank_in_group]
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
+@pytest.mark.parametrize("tp_size", [2, 4])
+@pytest.mark.parametrize(
+    ("dtype", "batched"),
+    [(torch.float32, False), (torch.float32, True), (torch.bfloat16, False)],
+)
+def test_parallel_heads_experts_and_actions(
+    tp_checkpoint, observation, monkeypatch, tp_size, dtype, batched
+):
+    root, _, config = tp_checkpoint
+    store = torch.distributed.HashStore()
+
+    def new_group(rank):
+        group = torch.distributed.ProcessGroupGloo(
+            store, rank, tp_size, timedelta(seconds=30)
+        )
+
+        def reduce(tensor):
+            assert tensor.dtype == torch.float32
+            group.allreduce([tensor]).wait()
+            return tensor
+
+        def broadcast(tensor):
+            group.broadcast(tensor, 0).wait()
+            return tensor
+
+        return SimpleNamespace(
+            world_size=tp_size,
+            rank_in_group=rank,
+            is_first_rank=rank == 0,
+            all_reduce=reduce,
+            broadcast=broadcast,
+        )
+
+    def infer(model):
+        with torch.inference_mode():
+            for layer in model.action_model.layers:
+                layer.mlp.use_batched_experts = batched
+            kv, mask, offset = model.prefix_model(**prefix_inputs)
+            prediction = model.action_model(state, noise, (kv, mask, offset), 2)
+            return kv, prediction
+
+    state = observation["state"].to(dtype)
+    prefix_inputs = {k: v for k, v in observation.items() if k != "state"}
+    prefix_inputs["images"] = prefix_inputs["images"].to(dtype)
+    noise = torch.linspace(-1, 1, 20).view(1, 5, 4).to(dtype)
+    cpu = torch.device("cpu")
+    reference = initialize_model(LingbotVlaV2Policy, config, dtype, cpu)
+    _load_weights(reference, root, dtype=dtype, device=cpu)
+    full_kv, expected = infer(reference)
+    with ThreadPoolExecutor(tp_size) as pool:
+        models = []
+        for group in pool.map(new_group, range(tp_size)):
+            monkeypatch.setattr(parallel_state, "_TP", group)
+            local = initialize_model(
+                LingbotVlaV2Policy, {**config, "tp_size": tp_size}, dtype, cpu
+            )
+            _load_and_check_local_weights(
+                local, reference, root, dtype, group, monkeypatch
+            )
+            language = local.prefix_model.qwen.language_model.layers[0]
+            mlp = local.action_model.layers[0].mlp
+            assert language.mlp.up_proj.weight.shape == (48 // tp_size, 32)
+            assert mlp.experts.gate_proj.shape == (3, 12 // tp_size, 16)
+            assert mlp.experts.up_proj.shape == (3, 12 // tp_size, 16)
+            assert mlp.experts.down_proj.shape == (3, 16, 12 // tp_size)
+            assert mlp.shared_expert.up_proj.weight.shape == (8 // tp_size, 16)
+            models.append(local)
+        results = list(pool.map(infer, models))
+
+        # A mixed batch must follow rank zero's seed and explicit noise per row.
+        def grouped(model, rank):
+            explicit = torch.full((50, 4), rank + 0.5, dtype=dtype)
+            actions = model.predict_grouped(
+                [observation, {**observation, "state": state + 1}],
+                [None, explicit],
+                [17 + rank, 42],
+                num_steps=2,
+            )
+            assert (explicit == rank + 0.5).all()
+            return actions
+
+        expected_batch = grouped(reference, 0)
+        batches = list(pool.map(grouped, models, range(tp_size)))
+        for actions in batches:
+            torch.testing.assert_close(actions, batches[0], atol=0, rtol=0)
+            torch.testing.assert_close(actions, expected_batch)
+    for rank, (kv, actual) in enumerate(results):
+        for pair, target in zip(kv, full_kv, strict=True):
+            for cache, full in zip(pair, target, strict=True):
+                torch.testing.assert_close(
+                    cache, full.chunk(tp_size, dim=2)[rank], atol=2e-5, rtol=2e-5
+                )
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(actual, results[0][1], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("kv_heads", "expert_width", "group_size", "message"),
+    [
+        (3, 12, 4, "KV heads"),
+        (4, 15, 4, "routed expert intermediate size"),
+        (4, 12, 2, "group size"),
+    ],
+)
+def test_invalid_tensor_parallel_layout(
+    monkeypatch, kv_heads, expert_width, group_size, message
+):
+    config = SimpleNamespace(
+        text_config=SimpleNamespace(
+            num_attention_heads=8, num_key_value_heads=kv_heads, intermediate_size=48
+        )
+    )
+    monkeypatch.setattr(
+        lingbot_vla_v2_core,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=group_size),
+    )
+    with pytest.raises(ValueError, match=message):
+        LingbotVlaV2Policy(
+            config, ExpertConfig(expert_size=expert_width), "cpu", tp_size=4
+        )
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -410,11 +610,48 @@ def test_request_bypasses_ten_step_graph(tiny_policy, observation):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
+@pytest.mark.parametrize("fail_registration", [False, True])
+def test_tp_graph_registration_before_replay(fail_registration):
+    # Only the public TP group context should be needed to capture a graph.
+    events = []
+
+    @contextmanager
+    def graph_capture(ctx):
+        with torch.cuda.stream(ctx.stream):
+            events.append("enter")
+            yield
+            assert not torch.cuda.is_current_stream_capturing()
+            events.append("register")
+            if fail_registration:
+                raise RuntimeError("registration failed")
+
+    def forward(x):
+        events.append(
+            "capture" if torch.cuda.is_current_stream_capturing() else "eager"
+        )
+        return (x + 1,)
+
+    runner = VLATensorGraphRunner(
+        "test",
+        enabled=True,
+        max_entries=1,
+        tp_group=SimpleNamespace(graph_capture=graph_capture),
+    )
+    x = torch.ones(2, device="cuda")
+    if fail_registration:
+        with pytest.raises(DiffusionRuntimeError, match="registration failed"):
+            runner.run(forward, (x,))
+    else:
+        torch.testing.assert_close(runner.run(forward, (x,))[0], x + 1)
+        torch.testing.assert_close(runner.run(forward, (x + 2,))[0], x + 3)
+    # A local eager retry could enter collectives while peers are replaying.
+    assert events == ["eager", "enter", "capture", "register"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graphs")
 def test_action_graph_refreshes_inputs_and_preserves_previous_result(
     tiny_policy, observation
 ):
-    from sglang.multimodal_gen.runtime.vla.cuda_graph import VLATensorGraphRunner
-
     model = tiny_policy.cuda()
     model.device = torch.device("cuda")
     for layer in model.action_model.layers:
@@ -469,6 +706,17 @@ def test_action_graph_refreshes_inputs_and_preserves_previous_result(
     assert (grouped.captures, grouped.hits, grouped.evictions) == (2, 1, 0)
     torch.testing.assert_close(predict(cases[-1]), expected[-1], rtol=0, atol=0)
     assert model.action_graph.cache_info().captures == info.captures
+
+    from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+        _release_device_state,
+    )
+
+    # The sleep/wake controller calls this before migrating model parameters.
+    _release_device_state(model)
+    assert model.action_graph.cache_info().size == 0
+    assert model.grouped_action_graph.cache_info().size == 0
+    torch.testing.assert_close(predict(cases[-1]), expected[-1], rtol=0, atol=0)
+    assert model.action_graph.cache_info().captures == info.captures + 1
 
 
 @pytest.mark.parametrize("requested", [None, "release", "1" * 40])

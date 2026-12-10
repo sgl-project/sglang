@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import msgspec
 import torch
 
+from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
+    GraphCaptureContext,
+    GroupCoordinator,
+)
+from sglang.multimodal_gen.runtime.utils.device_errors import DiffusionRuntimeError
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.vla.prefix_cache import (
     PrefixContext,
@@ -512,9 +518,17 @@ class VLATensorGraphRunner:
     address). The returned tensors are overwritten by the next replay.
     """
 
-    def __init__(self, name: str, *, enabled: bool, max_entries: int):
+    def __init__(
+        self,
+        name: str,
+        *,
+        enabled: bool,
+        max_entries: int,
+        tp_group: GroupCoordinator | None = None,
+    ):
         self.name = name
         self.enabled = enabled and max_entries > 0
+        self.tp_group = tp_group
         self._cache = _BoundedCaptureCache(name, max_entries, evict_on_miss=True)
         self._disabled_signatures: set[Any] = set()
         self._capture_stream: torch.cuda.Stream | None = None
@@ -535,7 +549,10 @@ class VLATensorGraphRunner:
         device_module = torch.get_device_module(device)
         if self._capture_stream is None:
             self._capture_stream = device_module.Stream(device=device)
-        if self._graph_pool is None:
+        # A TP capture can outlive cache eviction via caller-held outputs or
+        # peer mappings. Let each graph own its pool: a cached shared handle
+        # can still refer to a retired pool after its last graph was reset.
+        if self.tp_group is None and self._graph_pool is None:
             self._graph_pool = get_or_create_global_graph_memory_pool(device_module)
             set_graph_pool_id(self._graph_pool)
         static_inputs = tuple(t.detach().clone() for t in inputs)
@@ -545,8 +562,17 @@ class VLATensorGraphRunner:
             fn(*static_inputs)
         self._capture_stream.synchronize()
         graph = torch.cuda.CUDAGraph()
-        with device_module.graph(
-            cuda_graph=graph, pool=self._graph_pool, stream=self._capture_stream
+        # The TP group registers the captured buffers before the first replay.
+        tp_capture = (
+            self.tp_group.graph_capture(GraphCaptureContext(self._capture_stream))
+            if self.tp_group is not None
+            else nullcontext()
+        )
+        with (
+            tp_capture,
+            device_module.graph(
+                cuda_graph=graph, pool=self._graph_pool, stream=self._capture_stream
+            ),
         ):
             static_outputs = tuple(fn(*static_inputs))
         self._capture_stream.synchronize()
@@ -581,7 +607,12 @@ class VLATensorGraphRunner:
                 static.copy_(value)
             captured.graph.replay()
             return captured.static_outputs
-        except Exception:
+        except Exception as exc:
+            # Peers may be in a collective. Never retry one TP rank eagerly.
+            if self.tp_group is not None:
+                raise DiffusionRuntimeError(
+                    f"{self.name} distributed CUDA graph failed: {exc}"
+                ) from exc
             self._disabled_signatures.add(signature)
             self._cache.discard(signature)
             self._cache.mark_failure()

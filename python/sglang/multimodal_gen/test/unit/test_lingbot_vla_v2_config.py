@@ -248,10 +248,26 @@ def test_precision_from_pipeline_args(tmp_path):
     assert action_metadata(args)["output"]["dtype"] == "float32"
 
 
-def test_rejects_multi_gpu(tmp_path):
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_tensor_parallel_serving(tmp_path, tp_size):
     args = make_server(tmp_path)
-    args.tp_size = 2
-    with pytest.raises(ValueError, match="one GPU"):
+    args.num_gpus = args.tp_size = tp_size
+    args.pipeline_config.validate_server_args(args)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"num_gpus": 4, "tp_size": 2},
+        {"sp_degree": 2},
+        {"enable_cfg_parallel": True},
+        {"num_gpus": 2, "tp_size": 2, "use_fsdp_inference": True},
+    ],
+)
+def test_rejects_incompatible_parallelism(tmp_path, overrides):
+    args = make_server(tmp_path)
+    vars(args).update(overrides)
+    with pytest.raises(ValueError, match="tensor parallel"):
         args.pipeline_config.validate_server_args(args)
 
 
