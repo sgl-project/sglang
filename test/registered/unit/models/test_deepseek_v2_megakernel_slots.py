@@ -90,5 +90,66 @@ class TestMlpGateUpAct(CustomTestCase):
                 slot.assert_not_called()
 
 
+class TestMoeSharedOutputFold(CustomTestCase):
+    def _moe(self, **overrides):
+        """A MoE whose shared experts run inline and whose experts return 1s."""
+        moe = SimpleNamespace(
+            _fuse_shared_experts_inside_sbo=False,
+            is_nextn=False,
+            num_fused_shared_experts=0,
+            alt_stream=None,
+            gate=MagicMock(),
+            topk=MagicMock(),
+            experts=MagicMock(return_value=torch.ones(2, 4), reduce_results=False),
+            _forward_shared_experts=lambda x: torch.full((2, 4), 2.0),
+            routed_scaling_factor=2.5,
+            routed_scaling_factor_fused_in_topk=True,
+        )
+        moe.__dict__.update(overrides)
+        return moe
+
+    def _forward(self, moe, slot):
+        with get_forward().scoped(
+            megakernel_slots=MegakernelSlots(moe_shared_output_fold=slot)
+        ):
+            return deepseek_v2.DeepseekV2MoE.forward_deepep(
+                moe, torch.zeros(2, 4), None
+            )
+
+    def test_a_done_fold_returns_the_shared_output_it_added_into(self):
+        def fold(moe, shared_output, ready_event):
+            self.assertIsNone(ready_event)  # inline shared experts: nothing to join
+            shared_output.add_(1.0)
+            return SimpleNamespace(done=True, joined=True)
+
+        out = self._forward(self._moe(), fold)
+        self.assertTrue(torch.equal(out, torch.full((2, 4), 3.0)))
+
+        # A fold that did not take the call leaves SGLang's add.
+        out = self._forward(
+            self._moe(), lambda *a: SimpleNamespace(done=False, joined=False)
+        )
+        self.assertTrue(torch.equal(out, torch.full((2, 4), 3.0)))
+
+    def test_only_an_unscaled_unreduced_add_is_offered(self):
+        """SGLang scales the routed output itself unless the scale is fused into
+        top-k, and a reduced MoE output would add the shared output once per rank."""
+        for name, moe in (
+            ("scaled", self._moe(routed_scaling_factor_fused_in_topk=False)),
+            (
+                "reduced",
+                self._moe(
+                    experts=MagicMock(
+                        return_value=torch.ones(2, 4), reduce_results=True
+                    )
+                ),
+            ),
+        ):
+            with self.subTest(name):
+                slot = MagicMock()
+                self._forward(moe, slot)
+                slot.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
