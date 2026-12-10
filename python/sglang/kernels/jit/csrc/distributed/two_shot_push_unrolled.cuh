@@ -35,20 +35,30 @@ inline constexpr int64_t kTwoShotPushUnrolledMinBytes =
                           : 0}
     << 20;
 
-/// 2shot_push_pairs (gfx1250 partition mode, TP4 / TP6 / TP8 over 2-4 accelerators,
-/// ranks 2g, 2g + 1 on accelerator g): the per-vector kernel takes 256-thread blocks,
-/// 11-31% faster than the block-size rule from 512 KB; the unrolled kernel runs
-/// above 3 MB at TP4 and above 2 MB at TP6 / TP8, where it overtakes the per-vector
-/// kernel, and gathers through the partition pairs above 8 MB at TP4, above 2 MB at
-/// TP6 and above 2.5 MB at TP8, where that beats the flat all-gather with a late rank.
+/// 2shot_push_pairs (gfx1250 partition mode, ranks 2g, 2g + 1 on accelerator g:
+/// TP4 / TP6 / TP8 over 2-4 accelerators of one node, TP12 / TP16 over 6-8 across
+/// two): the per-vector kernel takes 256-thread blocks, 11-31% faster than the
+/// block-size rule from 512 KB, and 512 at TP12, 16-25% faster than 256 at
+/// 512 KB - 1 MB. The unrolled kernel runs above 3 MB at TP4, above 2 MB at TP6 /
+/// TP8 and above 1 MB at TP12, where it overtakes the per-vector kernel, and at
+/// every size at TP16. It gathers through the partition pairs above 8 MB at TP4,
+/// above 2 MB at TP6, above 2.5 MB at TP8 and above 6 MB at TP12 / TP16, where that
+/// beats the flat all-gather with a late rank.
 template <uint32_t kWorldSize>
-inline constexpr int64_t kTwoShotPushPairsUnrolledMinBytes = int64_t{kWorldSize == 4 ? 3073 : 2049} << 10;
+inline constexpr int64_t kTwoShotPushPairsUnrolledMinBytes =
+    int64_t{
+        kWorldSize == 4    ? 3073
+        : kWorldSize <= 8  ? 2049
+        : kWorldSize == 12 ? 1025
+                           : 0}
+    << 10;
 template <uint32_t kWorldSize>
 inline constexpr int64_t kTwoShotPushPairsGatherMinBytes =
     int64_t{
         kWorldSize == 4   ? 8193
         : kWorldSize == 6 ? 2049
-                          : 2561}
+        : kWorldSize == 8 ? 2561
+                          : 6145}
     << 10;
 
 /// `all_reduce_2shot_push_kernel` with the ring_simple memory pipeline: same

@@ -452,7 +452,8 @@ struct AllReduceKernel {
     const auto pairs = algo == "2shot_push_pairs";
     CHECK_HOST(algo == "1shot_pull" || algo == "2shot_pull" || algo == "1shot_push" || algo == "2shot_push" || pairs)
         << algo;
-    CHECK_HOST(!pairs || kWorldSize == 4 || kWorldSize == 6 || kWorldSize == 8) << algo;
+    CHECK_HOST(!pairs || kWorldSize == 4 || kWorldSize == 6 || kWorldSize == 8 || kWorldSize == 12 || kWorldSize == 16)
+        << algo;
     CHECK_HOST(comm.get_world_size() == kWorldSize) << comm.get_world_size();
     CHECK_HOST(in.IsContiguous() && is_type<T>(in.dtype()) && in.device().device_type == kDLGPU);
     const auto num_elems_int64 = in.numel();
@@ -484,7 +485,7 @@ struct AllReduceKernel {
       // MI350X: from 128 KB a full block per CU beats the narrower pick for
       // 1shot_push (TP4/6 -4..-8%, TP8 up to -22%); 2shot_push does not gain
       if (!two_shot && num_vecs >= 8192) block_size = 1024u;
-      if (pairs) block_size = 256u;
+      if (pairs) block_size = kWorldSize <= 8 ? 256u : 512u;
       if constexpr (kWorldSize <= 16) {
         // the unrolled kernel gives every peer a warp; smaller grids take the per-vector kernel
         const bool enough_warps = push.default_blocks * (kTwoShotPushThreads / device::kWarpThreads) >= kWorldSize - 1;

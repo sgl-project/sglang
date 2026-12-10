@@ -284,7 +284,14 @@ def test_two_shot_push_single_block(
 @pytest.mark.parametrize("dtype", TEST_DTYPES)
 @pytest.mark.parametrize(
     "nbytes",
-    [1536 * 1024, 2304 * 1024, 3 * 1024 * 1024, 8 * 1024 * 1024, 12 * 1024 * 1024],
+    [
+        768 * 1024,
+        1536 * 1024,
+        2304 * 1024,
+        3 * 1024 * 1024,
+        8 * 1024 * 1024,
+        12 * 1024 * 1024,
+    ],
 )
 @torch.inference_mode()
 def test_two_shot_push_pairs(nbytes: int, dtype: torch.dtype, use_graph: bool) -> None:
