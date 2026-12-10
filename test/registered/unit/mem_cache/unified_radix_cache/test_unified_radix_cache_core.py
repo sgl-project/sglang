@@ -1155,6 +1155,52 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         cache.sanity_check()
 
     @requires_swa_only
+    def test_swa_evict_clears_a_shallower_prompt_end_on_a_repeat(self):
+        """Prompt ends checkpointed at two windows, one, then two again: the repeat
+        still runs through the shallower one, so that window goes first."""
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        idle, path = self._swa_window_seqs(allocator, (1000, 1), (5000, 2))
+        self._insert(cache, allocator, req_to_token_pool, idle)
+        window = len(path) // 2
+        for end in (2 * window, window, 2 * window):
+            self._insert_prompt_end(cache, allocator, path[:end])
+
+        self._swa_evict(cache, window)
+        self.assertEqual(self._swa_match_len(cache, idle), len(idle))
+        self.assertEqual(self._swa_match_len(cache, path[:window]), 0)
+        cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_spares_a_fork_its_branches_still_read(self):
+        """A short fork right below a freed window has no full window of its own,
+        but each branch's window runs through it, so it outlives a stale window."""
+        page_size = self.cfg.page_size
+        window_pages = -(-self.cfg.sliding_window_size // page_size)
+        if window_pages < 4:
+            self.skipTest("needs a window of four pages or more")
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        idle, freed, chat = self._swa_window_seqs(
+            allocator, (1000, 1), (5000, 1), (9000, 2)
+        )
+        half = window_pages // 2 * page_size
+        fork = self._make_seq(6000, window_pages // 2)
+        branches = [self._make_seq(start, window_pages // 2) for start in (7000, 8000)]
+        self._insert(cache, allocator, req_to_token_pool, idle)
+        for tokens in (freed + fork, *(freed + fork + b for b in branches)):
+            value = self._alloc(allocator, len(tokens))
+            params = InsertParams(key=RadixKey(array("q", tokens)), value=value)
+            params.set_evicted_seqlen(ComponentType.SWA, len(freed))
+            cache.insert(params)
+        self._insert(cache, allocator, req_to_token_pool, chat)
+
+        self._swa_evict(cache, half)
+        for branch in branches:
+            full = freed + fork + branch
+            self.assertEqual(self._swa_match_len(cache, full), len(full))
+        self.assertEqual(self._swa_match_len(cache, idle), len(idle))
+        cache.sanity_check()
+
+    @requires_swa_only
     def test_swa_evict_keeps_lru_order_for_a_window_locked_while_passed(self):
         """A window locked when a walk passes it keeps its LRU place, so after an
         unlock without an access it still goes before younger tails."""
@@ -1284,6 +1330,43 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self._swa_evict(cache, len(top) + len(short))
         self.assertEqual(self._swa_match_len(cache, idle), len(idle))
         cache.sanity_check()
+
+    @requires_swa_only
+    def test_swa_evict_moves_past_a_leaf_the_caller_could_not_free(self):
+        """A stale leaf the caller fails to free, as after a failed backup, is passed
+        for the rest of the walk, so the next step offers another victim."""
+        page_size = self.cfg.page_size
+        if self.cfg.sliding_window_size <= 2 * page_size:
+            self.skipTest("needs a freed page and a live page within one window")
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        idle, chunk, rest = self._swa_window_seqs(
+            allocator, (1, 1), (5000, 1), (6000, 1)
+        )
+        idle_leaf = self._insert(
+            cache, allocator, req_to_token_pool, idle
+        ).last_device_node
+        self._insert(cache, allocator, req_to_token_pool, chunk)
+        # A freed page below chunk's window, then a one-page leaf with no full window.
+        tokens = chunk + rest[: 2 * page_size]
+        value = self._alloc(allocator, len(tokens))
+        params = InsertParams(key=RadixKey(array("q", tokens)), value=value)
+        params.set_evicted_seqlen(ComponentType.SWA, len(chunk) + page_size)
+        short_leaf = cache.insert(params).last_device_node
+        tracker = {ComponentType.FULL: 0, ComponentType.SWA: 0}
+
+        cache.tree_core.evict_device_start(ComponentType.SWA, 10 * len(idle))
+        try:
+            # Chunk's stale window is tombstoned, then the short leaf is offered.
+            self.assertEqual(
+                cache._evict_device_next_node(ComponentType.SWA, tracker)[0], None
+            )
+            offered = cache._evict_device_next_node(ComponentType.SWA, tracker)[0]
+            self.assertEqual(offered, short_leaf)
+            # Left in place, it is not offered again.
+            offered = cache._evict_device_next_node(ComponentType.SWA, tracker)[0]
+            self.assertEqual(offered, idle_leaf)
+        finally:
+            cache.tree_core.evict_device_end(ComponentType.SWA)
 
     @requires_swa_only
     def test_swa_evict_reclaims_past_a_fork_its_own_walk_made_stale(self):

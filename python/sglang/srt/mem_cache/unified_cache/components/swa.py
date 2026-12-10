@@ -116,6 +116,8 @@ class SWAComponent(TreeComponent):
         self._evict_device_collapse_leaves = True
         # Spared nodes to recheck once the running walk ends.
         self._evict_device_pending_recheck: list[UnifiedTreeNode] = []
+        # The first pass's last candidate, passed if the caller could not free it.
+        self._evict_device_offered: Optional[UnifiedTreeNode] = None
 
     component_type = ComponentType.SWA
     pool_name = PoolName.SWA
@@ -609,10 +611,7 @@ class SWAComponent(TreeComponent):
         """Mark ``node`` as a prompt end; the previous prompt end on its path,
         which this prompt runs through, loses its mark."""
         ct = self.component_type
-        metadata = node.component_data[ct].metadata
-        if metadata.get("prompt_end"):
-            return
-        metadata["prompt_end"] = True
+        node.component_data[ct].metadata["prompt_end"] = True
         x = node.parent
         while x is not self.tree_core.root_node:
             if x.component_data[ct].metadata.pop("prompt_end", None):
@@ -636,15 +635,19 @@ class SWAComponent(TreeComponent):
 
     def _recheck_window_below(self, node: UnifiedTreeNode) -> None:
         """Recheck the descendants whose window reaches into ``node``."""
+        window = self.sliding_window_size
         stack = [(node, 0)]
         while stack:
             parent, base = stack.pop()
+            reached = [
+                (child, base + len(child.key))
+                for child in parent.children.values()
+                if base + len(child.key) < window
+            ]
             # By id, so both cores recheck in the same order.
-            for child in sorted(parent.children.values(), key=lambda c: c.id):
-                tokens_below = base + len(child.key)
-                if tokens_below < self.sliding_window_size:
-                    self._recheck_spared(child)
-                    stack.append((child, tokens_below))
+            for child, tokens_below in sorted(reached, key=lambda c: c[0].id):
+                self._recheck_spared(child)
+                stack.append((child, tokens_below))
 
     def _recheck_spared(self, node: UnifiedTreeNode) -> None:
         """Return a spared, unlocked ``node`` to the walk if it no longer ends a branch;
@@ -789,27 +792,38 @@ class SWAComponent(TreeComponent):
 
     def _is_in_branch_tail(self, node: UnifiedTreeNode) -> bool:
         """Whether tombstoning ``node`` leaves a match point without a full window:
-        a leaf, a fork or a prompt-end checkpoint lies less than one window below it,
-        and the window behind that point is live."""
+        a leaf, a fork or a prompt-end checkpoint lies less than one window below it
+        on a live path, and the window behind that point is live."""
         ct = self.component_type
         window = self.sliding_window_size
-        top, tokens = node, len(node.key)
-        while not node.component_data[ct].metadata.get("prompt_end"):
-            if len(node.children) != 1:
-                break
-            (node,) = node.children.values()
-            if self._is_swa_dead(node):
-                return False
-            tokens += len(node.key)
-            if tokens - len(top.key) >= window:
-                return False
-        node = top.parent
-        while tokens < window and node is not self.tree_core.root_node:
-            if self._is_swa_dead(node):
-                return False
-            tokens += len(node.key)
-            node = node.parent
-        return True
+        above = self._live_tokens_above(node)
+        # (candidate, tokens from node's start to the candidate's end)
+        stack = [(node, len(node.key))]
+        while stack:
+            x, tokens = stack.pop()
+            is_match_point = len(x.children) != 1 or x.component_data[ct].metadata.get(
+                "prompt_end"
+            )
+            if is_match_point and tokens + above >= window:
+                return True
+            for child in x.children.values():
+                below = tokens + len(child.key)
+                if below - len(node.key) < window and not self._is_swa_dead(child):
+                    stack.append((child, below))
+        return False
+
+    def _live_tokens_above(self, node: UnifiedTreeNode) -> int:
+        """Live SWA tokens above ``node``, up to one window; a full window at the root."""
+        window = self.sliding_window_size
+        tokens, x = 0, node.parent
+        while tokens < window:
+            if x is self.tree_core.root_node:
+                return window
+            if self._is_swa_dead(x):
+                return tokens
+            tokens += len(x.key)
+            x = x.parent
+        return tokens
 
     def _is_swa_dead(self, node: UnifiedTreeNode) -> bool:
         cd = node.component_data[self.component_type]
@@ -834,9 +848,15 @@ class SWAComponent(TreeComponent):
             if x is None:
                 self._evict_device_spares_tails = False
                 self._restart_device_walk()
+            elif x is self._evict_device_offered:
+                # The caller could not free it (a failed backup, a pinned child):
+                # pass it this walk and recheck it once the walk ends.
+                lru.spare(x)
+                self._recheck_spared(x)
             elif x.component_data[ct].lock_ref > 0 or self._is_in_branch_tail(x):
                 lru.spare(x)
             else:
+                self._evict_device_offered = x
                 self._evict_device_cursor = x
                 return
 
@@ -844,6 +864,7 @@ class SWAComponent(TreeComponent):
         """Begin the device-eviction walk at the spare marker."""
         self._evict_device_request_cnt = request_cnt
         self._evict_device_spares_tails = True
+        self._evict_device_offered = None
         if self.tree_core.enable_session_radix_cache:
             self.tree_core.lru_lists[self.component_type].cursor_begin()
         self._evict_device_cursor = None
@@ -866,8 +887,11 @@ class SWAComponent(TreeComponent):
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
-        if self._evict_device_cursor is not None and not lru.in_list(
-            self._evict_device_cursor
+        reclaiming = not self._evict_device_spares_tails
+        if (
+            reclaiming
+            and self._evict_device_cursor is not None
+            and not lru.in_list(self._evict_device_cursor)
         ):
             self._evict_device_cursor = (
                 lru.cursor_next() if enabled else lru.get_lru_no_lock()
@@ -875,6 +899,7 @@ class SWAComponent(TreeComponent):
         if tracker[ct] >= self._evict_device_request_cnt:
             return None
         self._skip_branch_tails()
+        reclaiming = not self._evict_device_spares_tails
         if self._evict_device_cursor is None or not lru.in_list(
             self._evict_device_cursor
         ):
@@ -887,11 +912,12 @@ class SWAComponent(TreeComponent):
             and x in self.tree_core.evictable_device_leaves
             and (not enabled or self._can_evict_leaf_atomically(x))
         ):
-            self._evict_device_cursor = (
-                lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
-            )
+            if reclaiming:
+                self._evict_device_cursor = (
+                    lru.cursor_next() if enabled else lru.get_prev_no_lock(x)
+                )
             return x.id
-        if not enabled:
+        if reclaiming and not enabled:
             self._evict_device_cursor = lru.get_prev_no_lock(x)
         cd = x.component_data[ct]
         if (
@@ -938,7 +964,7 @@ class SWAComponent(TreeComponent):
             host_frees=host_frees,
             cache_actions=cache_actions,
         )
-        if enabled:
+        if reclaiming and enabled:
             self._evict_device_cursor = lru.cursor_next()
         return None
 
@@ -948,6 +974,7 @@ class SWAComponent(TreeComponent):
         if self.tree_core.enable_session_radix_cache:
             lru.cursor_end()
         self._evict_device_cursor = None
+        self._evict_device_offered = None
         self._evict_device_collapse_leaves = True
         for node in self._evict_device_pending_recheck:
             self._recheck_spared_now(node)

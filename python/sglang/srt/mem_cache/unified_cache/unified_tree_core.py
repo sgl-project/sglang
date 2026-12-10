@@ -535,11 +535,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for slot in params.tree_slots:
             self._family_slot_ids.setdefault(slot.family, slot_ids[slot.component])
         self._independent_windows = windows_stand_alone(params.tree_slots)
-        self._window_slot_ids = {
+        self._window_slot_ids = tuple(
             slot_ids[slot.component]
             for slot in params.tree_slots
             if slot.family == TREE_WINDOW
-        }
+        )
         self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
@@ -2591,8 +2591,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Deleted nodes must not linger in duplicate tracking as ghosts.
         self.full_host_duplicates.pop(node.id, None)
         self._unregister_node(node)
-        for component in self.components:
-            component.on_leaf_removed(parent)
+        for window in self._window_slot_ids:
+            self.components_by_type[window].on_leaf_removed(parent)
 
     def _evict_component_and_detach_lru(
         self,

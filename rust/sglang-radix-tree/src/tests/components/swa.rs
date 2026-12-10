@@ -3634,6 +3634,31 @@ fn device_walk_rechecks_the_window_above_a_freed_window() {
     tc.sanity_check(&[], &[]);
 }
 
+#[test]
+fn device_walk_moves_past_a_leaf_the_caller_could_not_free() {
+    let mut tc = swa_core(/* window = */ 4, /* page_size = */ 1);
+    let (mut idle, mut busy) = (vec![], vec![]);
+    let idle_tail = swa_extend(&mut tc, &mut idle, &[1, 2, 3, 4]);
+    let chunk_window = swa_extend(&mut tc, &mut busy, &[10, 11, 12, 13]);
+    swa_extend(&mut tc, &mut busy, &[14]);
+    let short = swa_extend(&mut tc, &mut busy, &[15]);
+    for node in [idle_tail, chunk_window, short] {
+        store_swa_device(&mut tc, node);
+    }
+
+    tc.evict_device_start(SWA, 100);
+    let tracker = swa_tracker();
+    // Chunk's stale window is tombstoned, then the short leaf is offered.
+    assert_eq!(tc.evict_device_next_node(SWA, &tracker).0, None);
+    let short_id = tc.arena.node(short).id;
+    assert_eq!(tc.evict_device_next_node(SWA, &tracker).0, Some(short_id));
+    // Left in place, as after a failed backup, it is not offered again.
+    let idle_id = tc.arena.node(idle_tail).id;
+    assert_eq!(tc.evict_device_next_node(SWA, &tracker).0, Some(idle_id));
+    tc.evict_device_end(SWA);
+    tc.sanity_check(&[], &[]);
+}
+
 fn internal_swa_write_back_fixture(
     window: usize,
     page_size: usize,

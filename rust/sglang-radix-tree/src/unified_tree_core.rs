@@ -530,6 +530,8 @@ pub struct ComponentState {
     pub(crate) evict_device_spares_tails: bool,
     /// Spared nodes to recheck once the running walk ends.
     pub(crate) evict_device_pending_recheck: Vec<NodeIdx_>,
+    /// The first pass's last candidate, passed if the caller could not free it.
+    pub(crate) evict_device_offered: Option<NodeIdx_>,
     /// The walk evicts this component alone from device leaves, never collapsing
     /// a leaf with its Full value (a joint walk's SWA side).
     pub(crate) evict_device_strip_only: bool,
@@ -895,6 +897,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         state.is_evict_device_ongoing = true;
         state.evict_device_request_cnt = request_cnt;
         state.evict_device_spares_tails = true;
+        state.evict_device_offered = None;
         state.evict_device_cursor = None;
         state.evict_device_pending_node = None;
         state.evict_device_pending_num_tokens = 0;
@@ -3705,9 +3708,8 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         for component in &self.components {
             component.on_node_removed(node_handle);
         }
-        for i in 0..self.components.len() {
-            let component = Arc::clone(&self.components[i]);
-            component.on_leaf_removed(self, parent);
+        if let Some(window) = self.try_component_by_type_(SWA) {
+            window.on_leaf_removed(self, parent);
         }
     }
 
