@@ -6,22 +6,22 @@ Media the client supplied but that cannot be fetched or decoded must raise
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 import asyncio
 import base64
 import binascii
-import errno
 import io
 import traceback
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import requests
 from PIL import Image
 
-from sglang.srt.multimodal.media_io import CLIENT_MEDIA_EXCEPTIONS, ImageData
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
@@ -107,32 +107,6 @@ class TestBadInputIsClientError(CustomTestCase):
             self._assert_client_error(b"definitely not a video", Modality.VIDEO)
 
 
-class TestServerFaultStaysServerError(CustomTestCase):
-    """``load_video`` catches the decoder broadly; these are the exclusions."""
-
-    def _assert_server_error(self, side_effect):
-        with patch(
-            "sglang.srt.multimodal.media_io.VideoDecoderWrapper",
-            side_effect=side_effect,
-        ):
-            with self.assertRaises(RuntimeError):
-                _StubProcessor._load_single_item(b"payload", Modality.VIDEO)
-
-    def test_missing_decoder_backend(self):
-        self._assert_server_error(ImportError("no decoder backend installed"))
-
-    def test_decoder_oom(self):
-        self._assert_server_error(MemoryError("out of memory"))
-
-    def test_image_source_os_error(self):
-        with patch(
-            "sglang.srt.multimodal.media_io.get_image_bytes",
-            side_effect=OSError(errno.EMFILE, "too many open files"),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "(?i)too many open files"):
-                _StubProcessor._load_single_item("file:///image.png", Modality.IMAGE)
-
-
 class TestBadInputDoesNotLeakMedia(CustomTestCase):
     """Loader failures must not expose request media in formatted exceptions."""
 
@@ -176,9 +150,13 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
     def test_encoder_redacts_decoder_details(self):
         from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessor
         from sglang.srt.disaggregation.encoder.server import BadRequestError
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderMediaProcessorConfig,
+        )
 
         processor = object.__new__(EncoderPreprocessor)
         processor.use_image_processor_gpu = False
+        processor.encoder_media_processor_config = EncoderMediaProcessorConfig()
         with (
             patch(
                 "sglang.srt.disaggregation.encoder.preprocessor.load_image",
@@ -213,19 +191,6 @@ class TestBadInputDoesNotLeakMedia(CustomTestCase):
         self.assertIsNone(ctx.exception.__context__)
 
 
-class TestClientMediaExceptions(CustomTestCase):
-    def test_tuple_covers_the_documented_families(self):
-        for exc_type in (
-            requests.exceptions.HTTPError,
-            requests.exceptions.ConnectionError,
-            requests.exceptions.Timeout,
-            binascii.Error,  # invalid base64
-            Image.DecompressionBombError,
-        ):
-            with self.subTest(exc_type=exc_type.__name__):
-                self.assertTrue(issubclass(exc_type, CLIENT_MEDIA_EXCEPTIONS))
-
-
 class _LoaderStub(_StubProcessor):
     async def process_mm_data_async(self, *args, **kwargs):
         raise NotImplementedError
@@ -247,6 +212,65 @@ class TestPlaceholderMismatchIsClientError(CustomTestCase):
                         image_data=[Image.new("RGB", (8, 8))],
                     )
                 )
+
+    def test_glm_v_requires_placeholders_only_for_real_images(self):
+        """Reject dropped images while accepting video-only batch items."""
+        import torch
+
+        from sglang.srt.multimodal.processors.glm4v import Glm4vImageProcessor
+
+        processor = object.__new__(Glm4vImageProcessor)
+        processor.hf_config = SimpleNamespace()
+        processor.IMAGE_TOKEN = "<|image|>"
+        processor._processor = SimpleNamespace()
+        processor.video_config = {}
+        processor.skip_tokenizer_init = False
+        processor.mm_tokens = MultimodalSpecialTokens(
+            image_token="<|image|>",
+            image_token_id=99,
+            video_token="<|video|>",
+            video_token_id=100,
+        ).build(None)
+        image = Image.new("RGB", (8, 8))
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as processor.io_executor,
+            patch.object(
+                processor,
+                "process_and_combine_mm_data_async",
+                new=AsyncMock(
+                    return_value=([], torch.tensor([100]), SimpleNamespace())
+                ),
+            ),
+            patch(
+                "sglang.srt.multimodal.processors.glm4v.MRotaryEmbedding.get_rope_index_glm4v",
+                return_value=(torch.zeros(3, 1, 1), torch.zeros(1)),
+            ),
+        ):
+            with self.subTest("real image without a placeholder"):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    r"Received 1 image\(s\), but the prompt has no <\|image\|>",
+                ):
+                    asyncio.run(
+                        processor.process_mm_data_async(
+                            image_data=[image, None],
+                            input_text="Describe this image.",
+                            request_obj=SimpleNamespace(video_data=None),
+                        )
+                    )
+
+            with self.subTest("video-only batch item"):
+                output = asyncio.run(
+                    processor.process_mm_data_async(
+                        image_data=[None],
+                        input_text="Describe this video: <|video|>",
+                        request_obj=SimpleNamespace(
+                            video_data=[{"format": "processor_output"}]
+                        ),
+                    )
+                )
+                self.assertEqual(output.input_ids, [100])
 
 
 if __name__ == "__main__":

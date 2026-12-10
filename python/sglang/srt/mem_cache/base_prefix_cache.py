@@ -40,7 +40,7 @@ from sglang.srt.runtime_context import get_observability, get_parallel
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import HiCacheController
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
-    from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
+    from sglang.srt.managers.req import Req, ReqKvInfo
     from sglang.srt.mem_cache.buffer_mode.pipeline import BufferModePipeline
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
@@ -82,6 +82,8 @@ class MatchPrefixParams:
     # matched state, and the slot is bound with the request's row.
     defer_cow_slot: bool = False
     req: Optional[Req] = None
+    # Whether a match with a req also probes the external KV store (linker).
+    probe_external: bool = True
 
 
 @dataclasses.dataclass
@@ -107,6 +109,11 @@ class InsertParams:
     # Prepare held the running request's state back from the tree; the request
     # keeps its tracked checkpoint for a later insert.
     mamba_checkpoint_deferred: bool = False
+    # Prepare found no free state slot to publish the running request's
+    # checkpoint: the tree takes nothing, and retirement measures from the
+    # request's own frontier. Cleanup then clears the request's checkpoint
+    # (`mamba_last_track_seqlen`), as it does after a publication.
+    mamba_checkpoint_dropped: bool = False
 
     # DSV4 NPU C128 sidecar pages, one page id per physical C128 page group.
     c128_value: Optional[torch.Tensor] = None
@@ -482,10 +489,15 @@ def _dfs_weight_order(
 class BasePrefixCache(ABC, PrefixCacheTrait):
     """Cache can be indexed by either rid or key."""
 
+    supports_media_prefix = False
+
     metrics_collector: Optional[RadixCacheMetricsCollector] = (
         None  # metrics collector for the cache
     )
     cache_controller: Optional[HiCacheController] = None
+    # Whether an attached storage backend publishes its own residency as KV
+    # events (HiCacheStorage.publishes_kv_events) through this cache.
+    storage_kv_events_enabled: bool = False
     buffer_pipeline: Optional[BufferModePipeline] = None
     storage_prefetch_retries: Optional[StoragePrefetchRetries] = None
     # Set by caches with an L3 storage backend and storage metrics enabled.
@@ -540,6 +552,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def supports_fast_match_prefix(self) -> bool:
         return False
 
+    def probes_external_store(self) -> bool:
+        """Whether a match with a req looks up an external KV store."""
+        return False
+
     def touch_prefix(self, key: RadixKey) -> None:
         """Bump LRU recency along ``key``'s cached path. Unlike ``match_prefix``,
         never allocates, loads, or queries external tiers."""
@@ -590,9 +606,17 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         state slots it needs from one take made ahead; nothing here."""
         return nullcontext()
 
-    def free_kv_row(self, kv: Any, ranges: list[tuple[int, int]]) -> None:
+    def free_kv_row(
+        self,
+        kv: Any,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         """Give back ascending, disjoint, half-open row-position ranges
         of the ``kv`` record's row; one call keeps a shared page freed once.
+        ``rotation_base`` is the row's rotation base under logical-page KV
+        sharding; with it the allocator frees the pages without a host sync.
         """
         from sglang.srt.mem_cache.common import free_kv_row_segments
         from sglang.srt.mem_cache.kv.advance import coalesce_ranges
@@ -607,6 +631,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
             [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
             window_evicted_seqlen=kv.get_evicted_seqlen(window_sub_pool_of(allocator)),
             window_dead_lo=kv.window_dead_lo(global_page_size),
+            rotation_base=rotation_base,
         )
 
     @abstractmethod
@@ -941,6 +966,16 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     def forwards_kv_hints(self) -> bool:
         """Whether request ``kv_hints`` reach an attached storage backend."""
         return False
+
+    def storage_kv_hint_sources(self) -> list[dict]:
+        """The attached storage backend's router source on this rank, if any.
+
+        See HiCacheStorage.get_kv_hint_source.
+        """
+        cc = self.cache_controller
+        backend = cc.storage_backend if cc is not None else None
+        source = backend.get_kv_hint_source() if backend is not None else None
+        return [source] if source is not None else []
 
     def forwards_kv_hint_actions(self, kv_hints: Optional[KvHintsEnvelope]) -> bool:
         """Whether this request's ``kv_hints`` would reach the storage backend."""

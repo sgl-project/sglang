@@ -2,6 +2,7 @@
 title: Laguna-XS.2
 metatags:
     description: "Deploy Poolside's Laguna-XS.2 hybrid SWA + MoE model with SGLang on NVIDIA H200 / B200 — agentic coding with hybrid reasoning and tool calling."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

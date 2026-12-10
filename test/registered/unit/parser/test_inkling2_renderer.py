@@ -1,6 +1,5 @@
 """Chat rendering and response parsing across token boundaries."""
 
-import functools
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -18,10 +17,9 @@ from sglang.srt.parser.inkling_renderer import (
     load_tml_renderers,
     render_inkling_messages,
 )
-from sglang.srt.parser.inkling_tokenizer import INKLING_SPECIAL_TOKEN_IDS
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=14, suite="base-a-test-cpu")
 
 
 def _ids(*parts, spec="inkling2"):
@@ -312,59 +310,6 @@ def test_renders_and_parses_off_the_creating_thread(spec):
     ]
 
 
-def test_inkling2_rejects_what_the_checkpoint_cannot_represent(serving_context):
-    """The checkpoint keeps the native audio IDs as unused tokens and must match
-    native H200k on every structural ID and on ordinary BPE."""
-    from sglang.srt.entrypoints.openai.chat_encoding import encode_simple_chat
-
-    audio = {"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}
-    with pytest.raises(ValueError, match="does not accept audio input"):
-        render_inkling_messages([{"role": "user", "content": [audio]}], spec="inkling2")
-    parser = InklingOutputParser(
-        separate_reasoning=True, parse_tool_calls=True, spec="inkling2"
-    )
-    reserved = INKLING_SPECIAL_TOKEN_IDS["<|content_audio_input|>"]
-    with pytest.raises(ValueError, match=f"{reserved} is a reserved token"):
-        parser.feed(_ids("<|message_model|>", "<|content_text|>", "a", [reserved]))
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on <\\|message_user"):
-        _inkling2_serving(_served_tokenizer(shift="<|message_user|>"))
-    o200k = _served_tokenizer(ordinary=load_tml_renderers().tokenizer.encode_ordinary)
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on ordinary text"):
-        _inkling2_serving(o200k)
-    with pytest.raises(ValueError, match="H200kBaseChatTokenizer on ordinary text"):
-        encode_simple_chat(
-            tokenizer=o200k,
-            spec="inkling2",
-            messages=[{"role": "user", "content": "q"}],
-        )
-
-
-@pytest.mark.parametrize(
-    "reasoning_parser,accepted", [(None, True), ("inkling", True), ("qwen3", False)]
-)
-def test_inkling2_tool_parser_aliases_token_output(reasoning_parser, accepted):
-    """inkling2 selects token-level output like inkling, and mixing it with
-    another format's reasoning parser stays a startup error."""
-    from sglang.srt.entrypoints.openai.serving_inkling import (
-        InklingChatEncodingAdapter,
-    )
-
-    def build():
-        return InklingChatEncodingAdapter(
-            tokenizer=None,
-            reasoning_parser=reasoning_parser,
-            tool_call_parser="inkling2",
-            chat_hooks=Mock(),
-        )
-
-    if not accepted:
-        with pytest.raises(ValueError, match="Inkling token parsing requires"):
-            build()
-        return
-    adapter = build()
-    assert adapter.output is adapter
-
-
 @pytest.mark.parametrize("incremental", [False, True])
 def test_held_reasoning_streams_only_at_the_thinking_boundary(
     serving_context, served, incremental
@@ -500,97 +445,6 @@ def test_abort_never_completes_an_open_tool_call(serving_context, served, increm
     )
 
 
-_TOOL_CALL_HISTORY = [
-    {"role": "user", "content": "Weather in SF?"},
-    {
-        "role": "assistant",
-        "reasoning_content": "plan",
-        "content": None,
-        "tool_calls": [
-            {
-                "id": "c1",
-                "type": "function",
-                "function": {"name": "weather", "arguments": '{"city": "SF"}'},
-            }
-        ],
-    },
-    {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
-]
-
-
-def _contains(ids, sub):
-    return any(ids[i : i + len(sub)] == sub for i in range(len(ids)))
-
-
-def _named(messages, name):
-    return [
-        {**message, "name": name} if message["role"] == "assistant" else message
-        for message in messages
-    ]
-
-
-_render2 = functools.partial(
-    render_inkling_messages, tools=[_WEATHER_TOOL], spec="inkling2"
-)
-_TOOL_NAME_HEADER = ("<|message_model|>", "weather", "<|content_invoke_tool_json|>")
-_EMPTY_HEADER = ("<|message_model|>", "<|content_invoke_tool_json|>")
-
-
-@pytest.mark.parametrize("mode", ["independent", "drop_name"])
-def test_unnamed_tool_calls_render_with_empty_headers(mode):
-    """Without assistant names, independent and drop_name both write
-    <|message_model|><|content_invoke_tool_json|>: only the header name differs from
-    tool_name; the declaration, thinking, payload and tool result do not."""
-    tool_name = _render2(_TOOL_CALL_HISTORY)
-    empty = _render2(_TOOL_CALL_HISTORY, tool_call_author_name_mode=mode)
-    assert _contains(tool_name, _ids(*_TOOL_NAME_HEADER))
-    assert not _contains(tool_name, _ids(*_EMPTY_HEADER))
-    assert _contains(empty, _ids(*_EMPTY_HEADER))
-    assert not _contains(empty, _ids(*_TOOL_NAME_HEADER))
-    assert len(tool_name) - len(empty) == len(_ids("weather"))
-    assert _contains(empty, _ids("<|message_tool|>", "weather", "<|content_text|>"))
-
-
-def test_independent_mode_writes_the_assistant_name():
-    """independent writes a named assistant's own name in every header of its turn,
-    the tool call's included; tool_name refuses that name on a tool call."""
-    named = _named(_TOOL_CALL_HISTORY, "helper")
-    ids = _render2(named, tool_call_author_name_mode="independent")
-    assert _contains(
-        ids, _ids("<|message_model|>", "helper", "<|content_invoke_tool_json|>")
-    )
-    assert _contains(ids, _ids("<|message_model|>", "helper", "<|content_thinking|>"))
-    assert not _contains(ids, _ids(*_TOOL_NAME_HEADER))
-    with pytest.raises(Exception, match="incompatible"):
-        _render2(named)
-
-
-def test_drop_name_mode_drops_assistant_names():
-    """drop_name renders a named conversation exactly as the unnamed one."""
-    named = _named(_TOOL_CALL_HISTORY, "helper") + [
-        {"role": "assistant", "name": "helper", "content": "It is sunny."}
-    ]
-    unnamed = [
-        {key: value for key, value in message.items() if key != "name"}
-        for message in named
-    ]
-    assert _render2(named, tool_call_author_name_mode="drop_name") == _render2(
-        unnamed, tool_call_author_name_mode="drop_name"
-    )
-
-
-def test_tool_call_author_name_mode_needs_an_inkling2_checkpoint():
-    with pytest.raises(ValueError, match="must be one of"):
-        render_inkling_messages(
-            _TOOL_CALL_HISTORY, spec="inkling2", tool_call_author_name_mode="anonymous"
-        )
-    for mode in ("independent", "drop_name"):
-        with pytest.raises(ValueError, match="needs an inkling2 checkpoint"):
-            render_inkling_messages(
-                _TOOL_CALL_HISTORY, spec="inkling", tool_call_author_name_mode=mode
-            )
-
-
 @pytest.mark.parametrize("per_token", [False, True])
 def test_parses_a_tool_call_with_an_anonymous_header(per_token):
     output_ids = _ids(
@@ -604,63 +458,6 @@ def test_parses_a_tool_call_with_an_anonymous_header(per_token):
     assert [(call.name, json.loads(call.arguments)) for call in parsed.tool_calls] == [
         ("weather", {"city": "SF"})
     ]
-
-
-@pytest.mark.parametrize("mode", ["tool_name", "independent", "drop_name"])
-def test_tool_call_author_name_mode_comes_from_the_server_flag(served, mode):
-    """--inkling2-tool-call-author-name-mode switches the header chat prompts render."""
-    from sglang.srt.runtime_context import publish, reset_context
-    from sglang.srt.server_args import ServerArgs
-
-    reset_context()
-    publish(
-        ServerArgs(model_path="dummy", inkling2_tool_call_author_name_mode=mode),
-        role="tokenizer",
-    )
-    try:
-        adapter = _inkling2_serving(served)._encoding_adapter
-    finally:
-        reset_context()
-    assert adapter._tool_call_author_name_mode == mode
-
-
-@pytest.mark.parametrize(
-    "flag,checkpoint,expected",
-    [
-        (None, None, "tool_name"),
-        (None, "independent", "independent"),
-        (None, "drop_name", "drop_name"),
-        ("tool_name", "independent", "tool_name"),
-        ("drop_name", "independent", "drop_name"),
-    ],
-)
-def test_tool_call_author_name_mode_defaults_to_the_checkpoint_config(
-    flag, checkpoint, expected
-):
-    """The flag wins; without it, config.json's text_config.tool_call_author_name_mode;
-    without that, tool_name."""
-    from sglang.srt.configs.inkling2 import Inkling2ModelConfig
-    from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
-        _inkling_tool_call_author_name_mode,
-    )
-
-    text_config = (
-        Inkling2ModelConfig()
-        if checkpoint is None
-        else Inkling2ModelConfig(tool_call_author_name_mode=checkpoint)
-    )
-    ctx = SimpleNamespace(
-        inkling2_tool_call_author_name_mode=flag,
-        hf_config=SimpleNamespace(text_config=text_config),
-    )
-    assert _inkling_tool_call_author_name_mode(ctx) == expected
-
-
-def test_checkpoint_tool_call_author_name_mode_is_validated():
-    from sglang.srt.configs.inkling2 import Inkling2ModelConfig
-
-    with pytest.raises(ValueError, match="tool_call_author_name_mode"):
-        Inkling2ModelConfig(tool_call_author_name_mode="anonymous")
 
 
 if __name__ == "__main__":

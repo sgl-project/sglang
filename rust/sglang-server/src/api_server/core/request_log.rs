@@ -37,6 +37,7 @@ use serde::ser::{SerializeMap, SerializeSeq}; // codespell:ignore ser
 use serde_json::ser::Formatter; // codespell:ignore ser
 use serde_json::{Map, Value};
 
+use super::flat_top_logprobs::TopLogprobKeys;
 use super::frame::CoreOutput;
 use super::metrics::ExtensionCounter;
 use crate::message::config::{RequestLogConfig, ServerArgs};
@@ -344,6 +345,11 @@ impl RequestLog {
                     incremental: request.stream && self.incremental_streaming_output,
                     output,
                     prompt_token_ids: request.prompt_token_ids.clone(),
+                    top_logprobs: TopLogprobKeys::new(
+                        request.return_logprob,
+                        request.top_logprobs_num,
+                        request.flat_top_logprobs,
+                    ),
                     in_flight,
                     log_metrics,
                     admitted: false,
@@ -856,6 +862,12 @@ fn media_item(item: &MmItem) -> Value {
             if let Some(detail) = &hints.detail {
                 item.insert("detail".into(), detail.as_str().into());
             }
+            if let Some(num_frames) = hints.num_frames {
+                item.insert("num_frames".into(), num_frames.into());
+            }
+            if let Some(min_frames) = hints.min_frames {
+                item.insert("min_frames".into(), min_frames.into());
+            }
             if let Some(max_frames) = hints.max_frames {
                 item.insert("max_frames".into(), max_frames.into());
             }
@@ -881,6 +893,10 @@ pub(crate) struct RequestRecord {
     output: Arc<Mutex<CoreOutput>>,
     /// The prompt ids its `out` reports, when the request asked for them.
     prompt_token_ids: Option<PromptTokenIdsSlot>,
+    /// Its native `/generate` top-logprob keys past the schema's (the flat
+    /// layouts, a selector's weights), which `out` reports as the response
+    /// does.
+    top_logprobs: Option<TopLogprobKeys>,
     /// Its in-flight entry, until it finishes or is dropped.
     in_flight: Option<u64>,
     /// Python's `log_metrics`: false for the health probe, which a crash dump
@@ -955,7 +971,19 @@ impl RequestRecord {
             .prompt_token_ids
             .as_ref()
             .and_then(|slot| slot.get().cloned());
-        python_out(output, &self.rid, e2e_latency)
+        let finished = output.finish_reason.is_some();
+        let keys = self.top_logprobs.clone().and_then(|mut keys| {
+            keys.observe(&output);
+            keys.frame(&mut output, finished)
+        });
+        let mut out = python_out(output, &self.rid, e2e_latency);
+        if let Some(keys) = keys
+            && let Some(Value::Object(meta_info)) = out.get_mut("meta_info")
+            && let Ok(Value::Object(keys)) = serde_json::to_value(&keys)
+        {
+            meta_info.extend(keys);
+        }
+        out
     }
 
     fn unregister(&mut self) {
@@ -2139,19 +2167,28 @@ impl Formatter for PythonJsonFormatter {
 }
 
 /// Drop `keys` (the server-added ones) from a request's, or each batch item's,
-/// `sampling_params.custom_params`.
+/// `sampling_params.custom_params`, and the `custom_params` that held only
+/// them, which the client did not send.
 fn omit_custom_params(sampling_params: &mut Value, keys: &[String]) {
     if keys.is_empty() {
         return;
     }
     let strip = |params: &mut Value| {
-        if let Some(custom) = params
+        let Some(params) = params.as_object_mut() else {
+            return;
+        };
+        let Some(custom) = params
             .get_mut("custom_params")
             .and_then(Value::as_object_mut)
-        {
-            for key in keys {
-                custom.remove(key);
-            }
+        else {
+            return;
+        };
+        let held = custom.len();
+        for key in keys {
+            custom.remove(key);
+        }
+        if custom.is_empty() && held > 0 {
+            params.remove("custom_params");
         }
     };
     match sampling_params {

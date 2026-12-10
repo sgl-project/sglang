@@ -13,6 +13,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     Literal,
@@ -55,10 +56,11 @@ if TYPE_CHECKING:
         GenerateReqInput,
         TokenizedGenerateReqInput,
     )
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
     from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+    from sglang.srt.speculative.domino_corrector import CorrectorContext
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +125,18 @@ def poll_and_all_reduce_pp(
     ]
 
 
+# Failure reasons recorded for a transfer the client or decode asked to stop.
+ABORT_REASON_REQUEST = "Aborted by AbortReq."
+ABORT_REASON_DECODE = "Aborted by decode-side abort notification."
+# Reported by a rank that succeeded locally when the agreed outcome is an abort.
+ABORT_REASON_PEER = "Aborted by a requested abort on another rank."
+_ABORT_FAILURE_REASONS = frozenset({ABORT_REASON_REQUEST, ABORT_REASON_DECODE})
+
+
+def is_abort_failure_reason(failure_reason: Optional[str]) -> bool:
+    return failure_reason in _ABORT_FAILURE_REASONS
+
+
 def poll_and_all_reduce_prefill_pp(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
@@ -132,15 +146,12 @@ def poll_and_all_reduce_prefill_pp(
     pp_size: int,
     pp_poll_send_window: PPSyncSendWindow,
     p2p_tag: P2PTag,
-    release: bool = False,
 ) -> List[int]:
     """PP0 polls every stage's status and forwards its polls to the other
-    stages. With release, a transfer concludes only once every stage has."""
+    stages."""
     polls: List[int] = []
     if pp_rank == 0:
-        polls = _poll_prefill_pp0(
-            pollers, attn_cp_cpu_group, attn_tp_cpu_group, release=release
-        )
+        polls = _poll_prefill_pp0(pollers, attn_cp_cpu_group, attn_tp_cpu_group)
     # Propagate PP0's data to other ranks
     polls = pp_sync_polls(
         polls, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
@@ -189,11 +200,32 @@ def _poll_prefill_pp0(
     pollers: List[CommonKVSender],
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
-    release: bool = False,
 ) -> List[int]:
-    polls = _poll_with_failure_injection_pp(pollers, release=release)
-    polls = _all_reduce_polls(polls, attn_tp_cpu_group)
-    return _all_reduce_polls(polls, attn_cp_cpu_group)
+    polls = _poll_with_failure_injection_pp(pollers)
+    return all_reduce_attn_tp_cp(polls, attn_cp_cpu_group, attn_tp_cpu_group)
+
+
+def poll_and_all_reduce_transfer_release_pp(
+    pollers: List[CommonKVSender],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+    pp_group: GroupCoordinator,
+    pp_rank: int,
+    pp_size: int,
+    pp_poll_send_window: PPSyncSendWindow,
+    p2p_tag: P2PTag,
+) -> Tuple[List[int], FrozenSet[int]]:
+    """PP0 decides which transfers conclude and which failures are requested
+    aborts; every stage applies that one decision."""
+    decision = None
+    if pp_rank == 0:
+        local_polls = _poll_with_failure_injection_pp(pollers, release=True)
+        decision = _agree_transfer_release(
+            local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
+        )
+    return pp_sync_polls(
+        decision, pp_group, pp_rank, pp_size, pp_poll_send_window, p2p_tag
+    )
 
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:
@@ -540,9 +572,8 @@ def check_state_wire(
             raise RuntimeError(
                 f"PD state entry mismatch: only the {role} server registers a "
                 f"DFLASH draft KV ring ({wire[-2:]}). Each server resolves the "
-                f"ring on its own: unset SGLANG_ENABLE_DFLASH_DRAFT_KV_RING on the "
-                f"{role} server, or set it to 1 on both and align the flags the "
-                "ring needs."
+                f"ring on its own: set SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the "
+                f"{role} server, or align the flags that turn the ring on."
             )
     raise RuntimeError(
         f"PD state entry mismatch: prefill server registers {prefill_wire}, but "
@@ -667,6 +698,49 @@ def poll_and_all_reduce_attn_cp_tp_group(
     return _all_reduce_polls(polls, attn_cp_cpu_group)
 
 
+def poll_and_all_reduce_transfer_release(
+    pollers,
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> Tuple[List[int], FrozenSet[int]]:
+    """Reduced polls, plus the indices of the failed transfers that every attn
+    TP/CP rank saw as a requested abort."""
+    local_polls = _poll_with_failure_injection(pollers)
+    return _agree_transfer_release(
+        local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
+    )
+
+
+def _agree_transfer_release(
+    local_polls: List[int],
+    pollers,
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> Tuple[List[int], FrozenSet[int]]:
+    polls = all_reduce_attn_tp_cp(local_polls, attn_cp_cpu_group, attn_tp_cpu_group)
+    if KVPoll.Failed not in polls:
+        return polls, frozenset()
+    failed = [i for i, poll in enumerate(polls) if poll == KVPoll.Failed]
+    # A rank whose own poll did not fail holds no reason and stays neutral;
+    # the MIN reduce lets a transfer error on any rank outrank an abort.
+    aborted = [
+        int(local_polls[i] != KVPoll.Failed or pollers[i].failed_by_requested_abort())
+        for i in failed
+    ]
+    aborted = all_reduce_attn_tp_cp(aborted, attn_cp_cpu_group, attn_tp_cpu_group)
+    return polls, frozenset(i for i, flag in zip(failed, aborted) if flag)
+
+
+def all_reduce_attn_tp_cp(
+    flags: List[int],
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """MIN over attn TP, then attn CP, so every rank of one DP shard agrees."""
+    flags = _all_reduce_polls(flags, attn_tp_cpu_group)
+    return _all_reduce_polls(flags, attn_cp_cpu_group)
+
+
 def poll_and_all_reduce_with_staging(
     decode_reqs,
     staging_handler,
@@ -736,9 +810,38 @@ class CustomizedInfoError(ValueError):
     pass
 
 
+def encode_customized_info(customized_info: Optional[Dict[str, List[Any]]]) -> bytes:
+    """The bytes a request's ``customized_info`` takes in the metadata row."""
+    if customized_info is None:
+        return b""
+    try:
+        return msgspec.msgpack.encode(
+            customized_info,
+            enc_hook=lambda obj: enc_hook(
+                obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
+            ),
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
+
+
 class MetadataBuffers:
     CUSTOMIZED_INFO_SLOTS = slice(6, 8)
     DEFAULT_TOP_LOGPROBS_NUM = 128
+
+    @classmethod
+    def hidden_states_buffer_index(
+        cls, customized_info: bool, sampling_mask: bool
+    ) -> int:
+        """Position of ``output_hidden_states`` in ``get_buf_infos``: after the
+        optional customized-info and sampling-mask buffers and the two
+        speculative top-k ones."""
+        return (
+            cls.CUSTOMIZED_INFO_SLOTS.start
+            + 2 * customized_info
+            + 3 * sampling_mask
+            + 2
+        )
 
     def __init__(
         self,
@@ -912,6 +1015,10 @@ class MetadataBuffers:
                 self.output_customized_info,
                 self.output_customized_info_len,
             ]
+        hidden_states_index = self.hidden_states_buffer_index(
+            self.output_customized_info is not None, self.enable_sampling_mask
+        )
+        assert bufs[hidden_states_index] is self.output_hidden_states
         ptrs = [buf.data_ptr() for buf in bufs]
         data_lens = [buf.nbytes for buf in bufs]
         item_lens = [buf[0].nbytes for buf in bufs]
@@ -973,19 +1080,7 @@ class MetadataBuffers:
                     "capacity on both prefill and decode."
                 )
             return
-        try:
-            payload = (
-                b""
-                if req.customized_info is None
-                else msgspec.msgpack.encode(
-                    req.customized_info,
-                    enc_hook=lambda obj: enc_hook(
-                        obj.detach().cpu() if isinstance(obj, torch.Tensor) else obj
-                    ),
-                )
-            )
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise CustomizedInfoError(f"Invalid customized_info: {exc}") from exc
+        payload = encode_customized_info(req.customized_info)
         if len(payload) > self.output_customized_info.shape[1]:
             raise CustomizedInfoError(
                 f"customized_info payload ({len(payload)} bytes) exceeds "
@@ -1006,9 +1101,13 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_buf(self, req: Req):
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
         self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
+        self.output_ids[req.metadata_buffer_index][0] = (
+            req.output_ids[0] if first_output_id is None else first_output_id
+        )
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
@@ -1944,13 +2043,16 @@ def setup_state_kv_args(
     window_tails: Optional[Dict[str, int]] = None,
     draft_kv_ring: Optional[DFlashDraftKVRing] = None,
     empty_draft_kv_ring: bool = False,
+    corrector_context: Optional[CorrectorContext] = None,
+    empty_corrector_context: bool = False,
 ) -> None:
     """Register the storage's state entries in its wire order, and the flags
     peers read from its token KV layout. ``window_tails`` gives the tail each
     window sub-pool carries (`KVStorage.retained_window_lengths`); peers agree on it.
-    A DFLASH draft KV ring's rows and floor go after the storage's entries:
-    readers that zip against the storage's wire entries skip them, and the wire
-    check and the checksum filter find them there."""
+    A DFLASH corrector window's rows and floor, then a DFLASH draft KV ring's,
+    go after the storage's entries: readers that zip against the storage's wire
+    entries skip them, and the wire check and the checksum filter find them
+    there."""
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -2004,6 +2106,16 @@ def setup_state_kv_args(
             key_bytes,
             owner_view.index_bytes_per_token - key_bytes,
         )
+    if corrector_context is not None:
+        append_state_component(
+            kv_args, StateType.CORRECTOR_RING, *corrector_context.buf_infos()
+        )
+        append_state_component(
+            kv_args, StateType.REQUEST_ROW, *corrector_context.floor_buf_infos()
+        )
+    elif empty_corrector_context:
+        append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
+        append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
         append_state_component(
@@ -2024,9 +2136,9 @@ def setup_state_kv_args(
     kv_args.is_hybrid_mla_backend = (
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types
     )
+    kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
         kv_args.kv_buf_groups = 3 if owner_view.index_head_dim is not None else 2
-        kv_args.hidden_kv_layers = total_kv_layers
         kv_args.draft_kv_layers = (
             _token_kv_view(draft_token_to_kv_pool).layer_num
             if draft_token_to_kv_pool is not None
@@ -2141,7 +2253,7 @@ def is_unadmitted_reject(req: Req) -> bool:
 
     `req.is_retracted` catches the two re-entries that declare nothing:
     priority preemption and the pause/retract-all path both requeue through a
-    bare `_add_request_to_queue`. `release_req` always calls
+    bare `_add_request_to_queue`. `RequestRetirer.retract` always calls
     `reset_for_retract`, which sets it, and its clear sites all run downstream
     of these doors. The resource markers stay as a second line of defence --
     on their own they miss a `seqlen <= 1` preemption, whose KV is already

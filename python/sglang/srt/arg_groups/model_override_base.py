@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 MODEL_OVERRIDES: Dict[str, Dict[str, Any]] = {
     # These models require bfloat16 regardless of the requested dtype.
     "MistralLarge3ForCausalLM": {"dtype": "bfloat16"},
+    "MistralLarge4ForCausalLM": {"dtype": "bfloat16"},
     "PixtralForConditionalGeneration": {"dtype": "bfloat16"},
 }
 
@@ -274,6 +275,21 @@ def startup_weight_load_overlap_of(cfg: Any) -> bool:
     return cfg.startup_weight_load_mode == "overlap"
 
 
+def launches_before_result_of(cfg: Any) -> bool:
+    """`launches_before_result`: the overlap loop only (the scheduler picks the
+    PP loop first). MLX's overlap loop also launches before the result, but no
+    reader handles it, so the fact stays False there."""
+    from sglang.srt.hardware_backend.mlx.runtime import use_mlx
+
+    return cfg.pp_size == 1 and not cfg.disable_overlap_schedule and not use_mlx()
+
+
+def runs_ahead_of_forwards_of(cfg: Any) -> bool:
+    """`runs_ahead_of_forwards`: the torch overlap and PP loops. MLX's overlap
+    loop is not covered, as for `launches_before_result`."""
+    return cfg.pp_size > 1 or launches_before_result_of(cfg)
+
+
 def decode_state_free_radix_of(cfg: Any) -> bool:
     """Whether a PD decode radix tree keeps FULL KV only; hybrid-SSM models only."""
     from sglang.srt.environ import envs
@@ -299,6 +315,16 @@ def mamba_extra_buffer_of(cfg: Any) -> bool:
     )
 
 
+def mamba_decode_tracking_of(cfg: Any) -> bool:
+    if cfg.disable_mamba_decode_tracking:
+        if cfg.speculative_algorithm is not None:
+            raise ValueError(
+                "Disabling Mamba decode tracking does not support speculative decoding"
+            )
+        return False
+    return mamba_extra_buffer_of(cfg)
+
+
 def _forces_eagle_topk_one(speculative_algorithm: str) -> bool:
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -308,6 +334,63 @@ def _forces_eagle_topk_one(speculative_algorithm: str) -> bool:
     return str(speculative_algorithm).upper() == SpeculativeAlgorithm.DFLASH.name
 
 
+# Head dims (qk == vo) that trtllm-gen ships paged-KV kernels for on SM100/SM103,
+# in both phases. Context also has 80; decode does not. flashinfer-ai/flashinfer#9900.
+_TRTLLM_GEN_MHA_HEAD_DIMS = (64, 128, 256, 512)
+
+
+def _attn_head_dim_pairs(model_config) -> tuple:
+    return (
+        (model_config.head_dim, model_config.v_head_dim),
+        (model_config.swa_head_dim, model_config.swa_v_head_dim),
+    )
+
+
+def trtllm_gen_mha_serves_head_dims(model_config) -> bool:
+    """Whether trtllm-gen has SM100 paged MHA kernels for the model's head dims.
+
+    A missing kernel only surfaces at CUDA-graph capture or the first request
+    ("Missing TRTLLM-GEN kernel"), and FlashInfer exposes no query for it.
+    """
+    return all(
+        qk == vo and qk in _TRTLLM_GEN_MHA_HEAD_DIMS
+        for qk, vo in _attn_head_dim_pairs(model_config)
+    )
+
+
+def fa4_sm100_serves_head_dims(model_config) -> bool:
+    """Mirrors the SM100 rule in flash_attn/cute/interface.py:_validate_head_dims
+    for 16-bit K/V: 8..128 in steps of 8, or the (192, 128) and (256, 256) kernels.
+    """
+    return all(
+        (8 <= qk <= 128 and 8 <= vo <= 128 and qk % 8 == 0 and vo % 8 == 0)
+        or (qk, vo) in ((192, 128), (256, 256))
+        for qk, vo in _attn_head_dim_pairs(model_config)
+    )
+
+
+def _sm100_mha_backend(model_config) -> str:
+    # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
+    if model_config.has_asymmetric_kv:
+        return "fa4"
+    if trtllm_gen_mha_serves_head_dims(model_config):
+        return "trtllm_mha"
+    backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
+    missing = sorted(
+        {
+            (qk, vo)
+            for qk, vo in _attn_head_dim_pairs(model_config)
+            if not (qk == vo and qk in _TRTLLM_GEN_MHA_HEAD_DIMS)
+        }
+    )
+    logger.info(
+        "trtllm-gen has no SM100 MHA kernels for (head_dim, v_head_dim) %s; using %s.",
+        ", ".join(map(str, missing)),
+        backend,
+    )
+    return backend
+
+
 def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     """Whether FlashInfer's FA2 prefill handles every (qk, vo) head-dim pair.
 
@@ -315,13 +398,9 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     multiple of 256. Other dims read out of bounds or return wrong results, and
     FlashInfer 0.7.5 rejects them in plan() (flashinfer-ai/flashinfer#4312).
     """
-    pairs = (
-        (model_config.head_dim, model_config.v_head_dim),
-        (model_config.swa_head_dim, model_config.swa_v_head_dim),
-    )
     return all(
         qk % 64 == 0 and vo % 64 == 0 and (vo <= 256 or vo % 256 == 0)
-        for qk, vo in pairs
+        for qk, vo in _attn_head_dim_pairs(model_config)
     )
 
 
@@ -331,7 +410,9 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
 
     1. Models with MHA Architecture (e.g: Llama, QWen)
         1.1 We will turn on FA3 on hopper unless user use spec decode with topk > 1 or page_size > 1.
-        1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1.
+        1.2 Use trtllm_mha for SM100/SM103 (Blackwell B200/GB200/B300) excluding spec with topk > 1,
+           when trtllm-gen ships kernels for the model's head dims. Otherwise use fa4 if it
+           supports them (and for asymmetric K/V), else triton.
            Note: trtllm_mha does not support SM120, which will fall back to flashinfer.
         1.3 In other cases, we will use flashinfer if available and its FA2 prefill
             handles the model's head dims, otherwise use triton.
@@ -373,11 +454,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
                 or _forces_eagle_topk_one(cfg.speculative_algorithm)
             )
         ):
-            # trtllm_mha requires equal K/V row widths; fa4 carries
-            # v_head_dim through.
-            if model_config.has_asymmetric_kv:
-                return "fa4"
-            return "trtllm_mha"
+            return _sm100_mha_backend(model_config)
         elif get_platform().is_hip:
             return "aiter"
         elif is_mps():
@@ -451,3 +528,20 @@ def is_no_spec_infer_or_topk_one(cfg):
         cfg.speculative_eagle_topk == 1
         and (cfg.page_size == 1 or cfg.page_size is None)
     )
+
+
+def require_static_dspark_ragged_verify(cfg: Any, context: str) -> None:
+    if (cfg.speculative_algorithm or "").upper() != "DSPARK":
+        return
+    # lazy: ragged_verify imports torch at top level.
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    ragged_mode = read_ragged_verify_mode()
+    if ragged_mode is not RaggedVerifyMode.STATIC:
+        raise ValueError(
+            f"{context} requires SGLANG_RAGGED_VERIFY_MODE=static: "
+            f"verify assumes a uniform window per request (got {ragged_mode.value!r})."
+        )
