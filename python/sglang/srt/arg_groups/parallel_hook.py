@@ -250,6 +250,33 @@ def handle_shared_experts_tp(server_args: Any):
         )
 
 
+def handle_lm_head_vp(server_args: Any):
+    cfg = resolving_view(server_args)
+    size = cfg.lm_head_vp_size
+    if size == 1:
+        return
+    if size < 1 or cfg.tp_size % size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must be a positive number that divides "
+            f"the TP size ({cfg.tp_size})."
+        )
+    # GPUs serving one attention DP replica.
+    replica_size = cfg.tp_size // cfg.attn_dp_size
+    if replica_size % size != 0 and size % replica_size != 0:
+        raise ValueError(
+            f"--lm-head-vp-size ({size}) must divide or be a multiple of "
+            f"TP size / attention DP size ({replica_size})."
+        )
+    # TODO(kpham-sgl): Extend VP to other architectures by picking the group in ParallelLMHead.
+    model_arch = (
+        None
+        if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE
+        else model_config_of(server_args).hf_config.architectures[0]
+    )
+    if model_arch != "DeepseekV4ForCausalLM":
+        raise ValueError("--lm-head-vp-size currently supports only DeepSeek-V4.")
+
+
 _KDA_DWDP_LOAD_FORMATS_REFUSED = (
     "sharded_state",
     "presharded",

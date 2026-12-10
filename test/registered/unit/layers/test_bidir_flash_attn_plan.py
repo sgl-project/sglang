@@ -152,6 +152,7 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         backend.allow_bidirectional_attention_in_extend = False
         backend.dcp_size = 1
         backend.enable_deterministic = False
+        backend._use_dflash_draft_verify = False
         backend.use_verify_gfx115 = False
         backend.verify_mla_draft_fwd = None
         backend.use_verify_shared_kv = False
@@ -257,6 +258,7 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         backend.allow_bidirectional_attention_in_extend = False
         backend.dcp_size = 1
         backend.enable_deterministic = False
+        backend._use_dflash_draft_verify = False
         backend.use_verify_gfx115 = False
         backend.verify_mla_draft_fwd = None
         backend.use_verify_shared_kv = False

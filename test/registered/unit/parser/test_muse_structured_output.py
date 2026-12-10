@@ -1,0 +1,257 @@
+"""Muse Glimmer / Muse Spark Open structured output: the answer frame, its cache
+key, and the request plumbing that selects it.
+
+A Muse turn is ``to=self`` / ``to=commentary`` messages, then either the
+``to=user`` answer or tool calls. A JSON response_format must constrain only the
+answer: started at the first ``<|eom|>``, the model can only pad whitespace or
+write its next header into the JSON; applied to a tool call, it cannot call the
+tool.
+"""
+
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+import xgrammar as xgr
+from xgrammar import TokenizerInfo
+from xgrammar.testing import _is_grammar_accept_string
+
+from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarBackend
+from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
+from sglang.srt.entrypoints.openai.protocol import (
+    ChatCompletionRequest,
+    ResponsesRequest,
+)
+from sglang.srt.function_call.muse_glimmer_format import (
+    END_OF_TEXT,
+    EOT,
+    MUSE_SPECIAL_TOKEN_IDS,
+)
+from sglang.srt.parser.answer_frame import _muse_tool_recipient_ebnf
+from sglang.srt.parser.reasoning_parser import MuseGlimmerDetector, ReasoningParser
+from sglang.srt.sampling.sampling_params import (
+    ANSWER_FRAME_ALLOWS_TOOLS,
+    ANSWER_FRAME_OFF,
+    get_request_answer_frame,
+)
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"result": {"type": "integer"}},
+    "required": ["result"],
+    "additionalProperties": False,
+}
+KEY = ("json", json.dumps(SCHEMA))
+RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {"name": "a", "schema": SCHEMA},
+}
+TEXT_FORMAT = {"format": {"type": "json_schema", "name": "a", "schema": SCHEMA}}
+TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+VOCAB_SIZE = max(MUSE_SPECIAL_TOKEN_IDS.values()) + 1
+
+REASONING = " to=self<|message|>Plan.<|eom|><|start|>assistant"
+COMMENTARY = " to=commentary<|message|>Working.<|eom|><|start|>assistant"
+ANSWER = ' to=user<|message|>{"result": 4}'
+TOOL_CALL = " to=get_weather<|message|><atem:function_calls>x</atem:function_calls>"
+
+
+def _encode(text):
+    """ASCII bytes, with Muse special tokens as their single ids."""
+    ids, i = [], 0
+    while i < len(text):
+        token = next((t for t in MUSE_SPECIAL_TOKEN_IDS if text.startswith(t, i)), None)
+        if token:
+            ids.append(MUSE_SPECIAL_TOKEN_IDS[token])
+            i += len(token)
+        else:
+            ids.append(ord(text[i]))
+            i += 1
+    return ids
+
+
+def _chat(**kwargs):
+    return ChatCompletionRequest(
+        model="m", messages=[{"role": "user", "content": "hi"}], **kwargs
+    )
+
+
+@pytest.fixture(scope="module")
+def reasoner():
+    # ASCII plus Muse's framing IDs keeps these checks independent of model files.
+    vocab = [""] * VOCAB_SIZE
+    for token_id in range(128):
+        vocab[token_id] = chr(token_id)
+    for token, token_id in MUSE_SPECIAL_TOKEN_IDS.items():
+        vocab[token_id] = token
+    stops = [MUSE_SPECIAL_TOKEN_IDS[EOT], MUSE_SPECIAL_TOKEN_IDS[END_OF_TEXT]]
+    info = TokenizerInfo(vocab, stop_token_ids=stops)
+    tokenizer = SimpleNamespace(
+        encode=lambda text, add_special_tokens=False: _encode(text),
+        decode=lambda ids, **_: "".join(vocab[i] for i in ids),
+        init_xgrammar=lambda: (info, None),
+    )
+    return ReasonerGrammarBackend(
+        XGrammarGrammarBackend(tokenizer, VOCAB_SIZE),
+        SimpleNamespace(detector=MuseGlimmerDetector()),
+        tokenizer,
+    )
+
+
+def _accepts(reasoner, mode, turn):
+    """Whether the request grammar for ``mode`` admits ``turn``, then <|eot|>."""
+    key = reasoner.get_request_grammar_key(
+        KEY, input_ids=[], thinking_budget=None, answer_frame=mode
+    )
+    grammar = reasoner._init_value_dispatch(key, reasoning=True)
+    for token_id in _encode(turn) + [MUSE_SPECIAL_TOKEN_IDS[EOT]]:
+        mask = torch.full((1, (VOCAB_SIZE + 31) // 32), -1, dtype=torch.int32)
+        grammar.fill_vocab_mask(mask, 0)
+        if not int(mask[0, token_id // 32].item()) & (1 << (token_id % 32)):
+            return False
+        grammar.accept_token(token_id)
+    return grammar.is_terminated()
+
+
+@pytest.mark.parametrize(
+    ("recipient", "is_tool"),
+    [
+        ("functions.get_weather", True),
+        ("users_db", True),  # extends a role name
+        ("commentar", True),  # prefix of a role name
+        ("user", False),
+        ("self", False),
+        ("commentary", False),
+        ("", False),
+    ],
+)
+def test_tool_recipient_is_any_name_except_a_role(recipient, is_tool):
+    """A tool branch that admitted `user` would reach the answer unconstrained."""
+    grammar = xgr.Grammar.from_ebnf(_muse_tool_recipient_ebnf())
+    assert _is_grammar_accept_string(grammar, f" to={recipient}") is is_tool
+
+
+@pytest.mark.parametrize(
+    ("turn", "framed", "with_tools", "unframed"),
+    [
+        # The bug: the answer header follows the reasoning, so the JSON must
+        # start after `to=user`, not at the first <|eom|>.
+        (REASONING + ANSWER, True, True, False),
+        (REASONING + COMMENTARY + ANSWER, True, True, False),
+        (ANSWER, True, True, False),
+        (REASONING + " to=user<|message|>four", False, False, False),
+        # Tools offered: the turn may end in calls, and without a tool result
+        # it cannot both call and answer.
+        (REASONING + TOOL_CALL, False, True, False),
+        (
+            " to=get_weather<|message|>a<|eom|><|start|>assistant" + ANSWER,
+            False,
+            False,
+            False,
+        ),
+        # Unframed, for a template that does not state the format: main's
+        # grammar, JSON from the reasoning's end.
+        (' to=self<|message|>Plan.<|eom|>{"result": 4}', False, False, True),
+    ],
+)
+def test_answer_frame_constrains_only_the_answer(
+    reasoner, turn, framed, with_tools, unframed
+):
+    assert _accepts(reasoner, None, turn) is framed
+    assert _accepts(reasoner, ANSWER_FRAME_ALLOWS_TOOLS, turn) is with_tools
+    assert _accepts(reasoner, ANSWER_FRAME_OFF, turn) is unframed
+
+
+def test_cache_key_separates_frame_modes_and_budgets(reasoner, monkeypatch):
+    """Requests share compiled grammars by key; a collision serves the wrong one."""
+    monkeypatch.setattr(reasoner, "enable_token_filter", True)
+    keys = {
+        reasoner.get_request_grammar_key(
+            KEY, input_ids=[], thinking_budget=budget, answer_frame=mode
+        )
+        for budget in (None, 8)
+        for mode in (None, ANSWER_FRAME_ALLOWS_TOOLS, ANSWER_FRAME_OFF)
+    }
+    # Four framed variants, plus one unframed key: main applies the budget there.
+    assert len(keys) == 5
+    # A prompt that already opened the answer has no room for a tool call.
+    open_answer = _encode("<|start|>") + [140680, 328, 76976] + _encode("<|message|>")
+    assert reasoner.get_request_grammar_key(
+        KEY,
+        input_ids=open_answer,
+        thinking_budget=None,
+        answer_frame=ANSWER_FRAME_ALLOWS_TOOLS,
+    ) == reasoner.get_request_grammar_key(
+        KEY, input_ids=open_answer, thinking_budget=None
+    )
+
+
+@pytest.mark.parametrize("stream_chunk", [None, 3])
+@pytest.mark.parametrize(
+    ("request_", "commentary_is_reasoning"),
+    [
+        (_chat(response_format=RESPONSE_FORMAT), True),
+        (ResponsesRequest(model="m", input="hi", text=TEXT_FORMAT), True),
+        (_chat(), False),
+    ],
+)
+def test_commentary_is_reasoning_under_a_json_format(
+    request_, commentary_is_reasoning, stream_chunk
+):
+    """Under a JSON format, content must be the constrained answer alone."""
+    turn = REASONING + COMMENTARY + ANSWER
+    parser = ReasoningParser(model_type="muse", stream_reasoning=True, request=request_)
+    if stream_chunk is None:
+        reasoning, normal = parser.parse_non_stream(turn)
+    else:
+        parts = [
+            parser.parse_stream_chunk(turn[i : i + stream_chunk])
+            for i in range(0, len(turn), stream_chunk)
+        ]
+        reasoning = "".join(r or "" for r, _ in parts)
+        normal = "".join(n or "" for _, n in parts)
+    assert ("Working." in reasoning) is commentary_is_reasoning
+    if commentary_is_reasoning:
+        assert json.loads(normal) == {"result": 4}
+
+
+@pytest.mark.parametrize(
+    ("request_", "mode"),
+    [
+        (
+            _chat(tools=TOOLS, response_format=RESPONSE_FORMAT),
+            ANSWER_FRAME_ALLOWS_TOOLS,
+        ),
+        (
+            _chat(tools=TOOLS, tool_choice="none", response_format=RESPONSE_FORMAT),
+            None,
+        ),
+        (_chat(tools=TOOLS), None),
+        (
+            ResponsesRequest(
+                model="m",
+                input="hi",
+                tools=[{"type": "function", "name": "f", "parameters": {}}],
+                text=TEXT_FORMAT,
+            ),
+            ANSWER_FRAME_ALLOWS_TOOLS,
+        ),
+    ],
+)
+def test_requests_offering_tools_let_the_answer_give_way(request_, mode):
+    if isinstance(request_, ChatCompletionRequest):
+        params = request_.to_sampling_params(
+            stop=[], model_generation_config={}, tool_call_constraint=None
+        )
+    else:
+        params = request_.to_sampling_params()
+    assert get_request_answer_frame(params.get("custom_params")) == mode
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

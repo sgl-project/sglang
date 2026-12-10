@@ -407,6 +407,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _backend_can_run_prefill_cuda_graph = None
     # The backend's batch-dependent check, judged from a ScheduleBatch for the DP vote.
     _backend_vote_prefill_cuda_graph = None
+    _backend_prefill_graph_replay_matches_eager = None
     _captured_attn_metadata_max_bs: Optional[int] = None
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
@@ -441,6 +442,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         self._backend_vote_prefill_cuda_graph = getattr(
             model_runner.attn_backend, "vote_prefill_cuda_graph", None
+        )
+        self._backend_prefill_graph_replay_matches_eager = getattr(
+            model_runner.attn_backend, "prefill_graph_replay_matches_eager", None
         )
         prefill_attn_backend = getattr(
             model_runner.attn_backend, "prefill_backend", model_runner.attn_backend
@@ -1647,6 +1651,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # No exact-shape check: load_batch bucket-pads; only reject
         # disproportionate padding waste.
         padded_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        route_matches = self._backend_prefill_graph_replay_matches_eager
+        if route_matches is not None and not route_matches(
+            batch_size, num_tokens, padded_num_tokens
+        ):
+            return False
         is_below_minimum_capture = 0 < num_tokens < self.capture_num_tokens[0]
         if (
             not is_below_minimum_capture
@@ -1654,6 +1663,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
         return True
+
+    def can_replay_dp_padding(self, logical_counts, bucket_tokens) -> bool:
+        route_matches = self._backend_prefill_graph_replay_matches_eager
+        # Request-count checks already passed the local votes. Recheck every
+        # rank's reduction route against the shared bucket before DP padding.
+        return route_matches is None or all(
+            route_matches(None, count, bucket_tokens) for count in logical_counts
+        )
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
         # DP check: group verdict from the schedule-time all-gather
