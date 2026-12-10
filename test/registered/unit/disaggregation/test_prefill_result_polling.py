@@ -1,5 +1,6 @@
 """CPU coverage for continuous input polling and coordinated prefill completion."""
 
+import itertools
 import multiprocessing
 import tempfile
 import unittest
@@ -33,7 +34,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
-from sglang.srt.managers.schedule_policy import SchedulePolicy
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -50,8 +51,12 @@ from sglang.srt.managers.scheduler_pp_mixin import (
     SchedulerPPMixin,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -60,6 +65,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
 from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=94, suite="base-a-test-cpu")
 
@@ -199,6 +205,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.waiting_queue = IndexedReqList(ListKind.WAITING)
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
+        self.kv_release_gate = None
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False
@@ -410,7 +417,9 @@ class TestPrefillResultPolling(CustomTestCase):
             def get_new_batch_prefill(self, running_batch):
                 if self.iteration > 0 and not self.result_processes[1]:
                     self.admission_attempts.append(self.iteration)
-                    self.policy.calc_priority(self.waiting_queue, running_batch)
+                    self.schedule_planner.calc_priority(
+                        self.waiting_queue, running_batch.reqs
+                    )
                     return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
                 return super().get_new_batch_prefill(running_batch)
 
@@ -440,7 +449,7 @@ class TestPrefillResultPolling(CustomTestCase):
                     window_reprefill_tail_tokens=lambda req=None: 0,
                     match_prefix=match_prefix,
                 )
-                scheduler.policy = SchedulePolicy(
+                scheduler.schedule_planner = SchedulePlanner(
                     "fcfs", scheduler.tree_cache, False, False, False
                 )
                 scheduler.ngram_embedding_manager.prepare_for_forward = Mock(
@@ -1404,6 +1413,560 @@ class TestIntermediateChunkSend(CustomTestCase):
                     self.assertIs(wait_event, scheduler.launch_event)
                 else:
                     self.assertIsNone(wait_event)
+
+
+class _OrderedStream:
+    """A GPU stream. `after` is the newest forward its queued work runs behind."""
+
+    def __init__(self, order):
+        self.order = order
+        self.after = 0
+
+    def wait_event(self, event):
+        self.after = max(self.after, event.after)
+
+    def wait_stream(self, stream):
+        self.after = max(self.after, stream.after)
+
+    def __enter__(self):
+        self.order.streams.append(self)
+
+    def __exit__(self, *exc):
+        self.order.streams.pop()
+
+
+class _OrderedEvent:
+    """A GPU event. `after` is the newest forward it completes behind."""
+
+    def __init__(self, order):
+        self.order = order
+        self.after = 0
+
+    def record(self, stream=None):
+        self.after = (stream or self.order.current_stream()).after
+
+    def query(self):
+        return self.after <= self.order.ended
+
+    def synchronize(self):
+        self.order.ended = max(self.order.ended, self.after)
+
+
+class _StreamOrder:
+    """Stands in for the device module of one PP stage. Forwards end in launch
+    order, and no earlier than something waits for them: `ended` is the newest
+    one a host wait has covered."""
+
+    def __init__(self):
+        self.ended = 0
+        self.streams = [_OrderedStream(self)]
+
+    def Stream(self, **kwargs):
+        return _OrderedStream(self)
+
+    def Event(self, **kwargs):
+        return _OrderedEvent(self)
+
+    def current_stream(self):
+        return self.streams[-1]
+
+
+class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
+    """The last stage of a PP prefill pipeline: the real loop, checkpoints and
+    sends over a real radix tree. The model forward, the other stages and the
+    transfer engine are stand-ins, which record the forward that writes each KV
+    slot and the forwards each send is ordered behind."""
+
+    chunked_req = Scheduler.chunked_req
+    _apply_war_barrier = Scheduler._apply_war_barrier
+
+    def __init__(
+        self,
+        arrivals,
+        chunk_tokens,
+        read_done_fastpath,
+        paused=(),
+        bootstrapped_at=None,
+    ):
+        # Iteration -> (rid, input ids) of the request that arrives in it.
+        self.arrivals = dict(arrivals)
+        self.chunk_tokens = chunk_tokens
+        self.read_done_fastpath = read_done_fastpath
+        # Iterations the engine is paused in, so that they launch nothing.
+        self.paused = paused
+        # Rid -> iteration its bootstrap completes in; the others arrive bootstrapped.
+        self.bootstrapped_at = bootstrapped_at or {}
+        self.iteration = -1
+        self.forward_ct = 0
+        self.launched_earlier = 0
+        self.writers = {}
+        # (rid, slot, forward that writes the slot, newest forward the send is
+        # ordered behind, newest forward launched in an earlier iteration)
+        self.reads = []
+        # (rid, forward of the event the send waits for), one per send.
+        self.waits = []
+        # Rid -> newest forward launched before the iteration of its last result.
+        self.launched_before_result = {}
+
+        self.device = "cpu"
+        self.device_module = order = _StreamOrder()
+        self.schedule_stream = order.current_stream()
+        self.forward_stream = self.forward_stream_ctx = order.Stream()
+        self.copy_stream = self.copy_stream_ctx = order.Stream()
+        self._war_barrier_enabled = True
+        self.model_worker = SimpleNamespace(
+            last_shared_read_runner=SimpleNamespace(shared_read_done_event=None)
+        )
+
+        self.req_to_token_pool = ReqToTokenPool(
+            size=4, row_width=64, device="cpu", enable_memory_saver=False
+        )
+        self.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
+            size=128,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=MHATokenToKVPool(
+                size=128,
+                page_size=1,
+                dtype=torch.bfloat16,
+                head_num=1,
+                head_dim=8,
+                layer_num=1,
+                device="cpu",
+                enable_memory_saver=False,
+            ),
+            need_sort=False,
+        )
+        self.tree_cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                page_size=1,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+
+        self.pp_group = SimpleNamespace(
+            is_first_rank=False, is_last_rank=True, cpu_group=None
+        )
+        self.attn_tp_group = None
+        # This stage's outputs come back to it around the ring of stages.
+        self.output_ring = deque()
+        self.spec_algorithm = SpeculativeAlgorithm.NONE
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.transfer_backend = TransferBackend.MOONCAKE
+        self.enable_staging = False
+        self.enable_unified_cache_external_linker = False
+        self.kv_checksum_computer = None
+        # MLA: a layout the early-send gate leaves on the result path.
+        self.kv_manager = SimpleNamespace(
+            is_mla_backend=True,
+            kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
+            kv_shard_size=1,
+            enable_all_cp_ranks_for_transfer=False,
+            is_dummy_cp_rank=False,
+            prepare_send_state_indices=lambda state_indices: state_indices,
+            add_transfer_request=self.add_transfer_request,
+            deferred_bootstrap=None,
+        )
+        self.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            queue=[],
+            pp_rank=0,
+            pp_size=1,
+            pp_poll_send_window=None,
+            admit_room_waiters=lambda: None,
+            move_bootstrapped=lambda dst, polls=None: [],
+            finalize_bootstrap=self.finalize_bootstrap,
+            kv_manager=self.kv_manager,
+        )
+        self.attn_cp_cpu_group = None
+        self.attn_tp_cpu_group = None
+        self.scheduler_stage_metrics = None
+        self.disagg_metadata_buffers = SimpleNamespace(set_buf=lambda req: None)
+        self.disagg_prefill_transfer_queue = _sending()
+        self.waiting_queue = IndexedReqList(ListKind.WAITING)
+        self.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        self.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
+        self.pause_state = PauseState()
+        self.dp_attn_adapter = SimpleNamespace(
+            maybe_prepare_mlp_sync_batch=lambda batch: batch
+        )
+        self.future_map = Mock()
+        self.batch_result_processor = Mock()
+        self.metrics_reporter = Mock()
+        self.invariant_checker = Mock()
+        self.maybe_send_health_check_signal = Mock()
+        self.process_pending_chunked_abort = Mock()
+        self._process_hicache_events = Mock()
+        self.process_disagg_prefill_transfer_queue = Mock()
+        self.on_idle = Mock()
+
+    def run(self):
+        def all_stages_vote_alike(votes, vote, group=None):
+            votes[:] = [vote] * len(votes)
+
+        def consensus_polls(sections, *args):
+            return [
+                [
+                    KVPoll.WaitingForInput
+                    if self.bootstrapped_at[sender.bootstrap_room] <= self.iteration
+                    else KVPoll.Bootstrapping
+                    for sender in section
+                ]
+                for section in sections
+            ]
+
+        with (
+            patch("torch.distributed.all_gather_object", all_stages_vote_alike),
+            patch(
+                "sglang.srt.disaggregation.prefill"
+                ".poll_and_all_reduce_prefill_pp_sections",
+                consensus_polls,
+            ),
+        ):
+            try:
+                self.event_loop_pp_disagg_prefill()
+            except _StopLoop:
+                pass
+
+    def increment_scheduler_iterations(self):
+        pass
+
+    def ingest_requests(self, stop_at_pause=False):
+        self.iteration += 1
+        self.launched_earlier = self.forward_ct
+        if self.iteration in self.paused:
+            self.pause_state.pause()
+        else:
+            self.pause_state.resume()
+        if not (
+            self.arrivals
+            or self.chunked_req is not None
+            or any(mb is not None for mb in self.mbs)
+        ):
+            raise _StopLoop
+        return []
+
+    def _pp_recv_typed_dict(self, expected_kind="default", all_gather_group=None):
+        return (self.output_ring.popleft() if expected_kind == "output" else {}), None
+
+    def _pp_send_dict_to_next_stage(
+        self, tensor_dict, async_send=True, msg_type="default", ready_event=None
+    ):
+        self.output_ring.append(tensor_dict)
+        return []
+
+    def _admit(self, rid, input_ids):
+        req = Req(
+            rid,
+            None,
+            array("q", input_ids),
+            SamplingParams(max_new_tokens=1),
+            bootstrap_host="10.0.0.1",
+        )
+        self.req_to_token_pool.alloc([req])
+        req.init_next_round_input(tree_cache=self.tree_cache)
+        self.req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(0, req.prefix_len)),
+            self.tree_cache.path_device_indices(req.last_node),
+        )
+        req.lock = self.tree_cache.lock(req.last_node)
+        req.metadata_buffer_index = 0
+        req.pending_bootstrap = rid in self.bootstrapped_at
+        sender = req.disagg_kv_sender = object.__new__(CommonKVSender)
+        sender.kv_mgr = self.kv_manager
+        sender.bootstrap_room = rid
+        sender.supports_host_tensor_indices = True
+        sender.conclude_state = None
+        sender.curr_idx = 0
+        sender.num_kv_indices = len(input_ids)
+        sender.aux_index = 0
+        sender._transfer_start_time = None
+        sender._next_send_wait_event = None
+        sender.trace_ctx = Mock()
+        sender._record_transfer_indices = Mock()
+        return req
+
+    def finalize_bootstrap(self, req):
+        req.pending_bootstrap = False
+        # As the real one: a parked sender keeps its wait event across init.
+        req.disagg_kv_sender.init(len(req.origin_input_ids), req.metadata_buffer_index)
+        return True
+
+    def get_new_batch_prefill(self, running_batch):
+        """One request per batch, up to chunk_tokens of it: matched against the
+        real tree when it arrives, and given real slots."""
+        req = self.chunked_req
+        if req is not None:
+            req.init_next_round_input()
+        elif self.arrivals and min(self.arrivals) <= self.iteration:
+            req = self._admit(*self.arrivals.pop(min(self.arrivals)))
+        else:
+            return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+        input_len = len(req.origin_input_ids)
+        end = min(input_len, req.prefix_len + self.chunk_tokens)
+        self.req_to_token_pool.write(
+            (req.kv.req_pool_idx, slice(req.prefix_len, end)),
+            self.token_to_kv_pool_allocator.alloc(end - req.prefix_len),
+        )
+        req.kv.set_row_len(end)
+        req.extend_end = end
+        still_chunking = end < input_len
+        dst = self.chunked_reqs if still_chunking else self.prefill_launched_reqs
+        if req.owner_list is not dst:
+            move([req], dst)
+        batch = ScheduleBatch(
+            reqs=[req],
+            forward_mode=ForwardMode.EXTEND,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            chunked_req=req if still_chunking else None,
+        )
+        return NextBatchPlan(batch_to_run=batch, running_batch=running_batch)
+
+    def run_batch(self, batch, pp_proxy_tensors=None):
+        self.forward_ct += 1
+        batch.forward_iter = self.forward_ct
+        batch.add_inflight_step()
+        if self.read_done_fastpath:
+            # As maybe_publish_prefill_shared_read_done: recorded behind the
+            # forward's shared reads, ahead of its KV writes.
+            read_done = self.device_module.Event()
+            read_done.record()
+            self.model_worker.last_shared_read_runner.shared_read_done_event = read_done
+        self.forward_stream.after = self.forward_ct
+        (req,) = batch.reqs
+        row = self.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        for slot in row[req.prefix_len : req.extend_end].tolist():
+            self.writers[slot] = self.forward_ct
+        return GenerationBatchResult(next_token_ids=torch.tensor([11]))
+
+    def process_batch_result(self, batch, result):
+        for req in batch.reqs:
+            self.launched_before_result[req.rid] = self.launched_earlier
+        self.process_batch_result_disagg_prefill(batch, result)
+        batch.drop_inflight_step()
+
+    def add_transfer_request(
+        self, room, kv_indices, *args, wait_event, indices_event, **kwargs
+    ):
+        self.waits.append((room, wait_event.after if wait_event else 0))
+        # The transfer worker synchronizes on both events before it reads.
+        ordered_after = max(
+            self.device_module.ended, wait_event.after if wait_event else 0
+        )
+        ordered_after = max(ordered_after, indices_event.after)
+        for slot in kv_indices.tolist():
+            self.reads.append(
+                (room, slot, self.writers[slot], ordered_after, self.launched_earlier)
+            )
+
+
+class TestPPResultSend(CustomTestCase):
+    # (pp_size, pp_async_batch_depth): the loop is their sum deep, and a result
+    # is processed that many iterations less one after its launch.
+    LOOPS = ((2, 0), (3, 0), (4, 0), (2, 1))
+
+    def _check_shared_prefix_sends(
+        self, pp_size, async_batch_depth, read_done_fastpath, parked=None
+    ):
+        """Run `whole` and `chunked`, which compute the same uncached prefix in
+        different microbatches. ``parked``: whole's result is processed before
+        its bootstrap completes, so whole is sent an iteration later, off the
+        result path; "idle" pauses the result's iteration, so that it launches
+        nothing, and "busy" lets it launch. "write_through": the cache publishes
+        whole only when its bootstrap completes, after chunked's first chunk.
+        "write_back_at_bootstrap": the same, and the cache is no longer
+        write-through from the iteration that bootstrap completes in."""
+        loop_size = pp_size + async_batch_depth
+        write_through = parked in ("write_through", "write_back_at_bootstrap")
+        shared = list(range(1, 9))
+        # Its first chunk is checkpointed right before whole's result, or, for a
+        # write-through cache, launched in the iteration of that result.
+        chunked_arrival = loop_size - 1 if write_through else max(1, loop_size - 2)
+        arrivals = {
+            0: ("whole", shared + list(range(100, 104))),
+            chunked_arrival: ("chunked", shared + list(range(200, 216))),
+        }
+        # Unrelated requests fill the iterations in between: in a deeper loop the
+        # forward launched right after whole's is not the newest before its result.
+        for iteration in range(1, chunked_arrival):
+            arrivals[iteration] = (f"other{iteration}", [300 + iteration])
+        topology = dict(
+            pp_size=pp_size,
+            pp_async_batch_depth=async_batch_depth,
+            page_size=1,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+        )
+        stage_kwargs = dict(chunk_tokens=12, read_done_fastpath=read_done_fastpath)
+        if parked:
+            topology.update(disaggregation_decode_allocation_policy="prefill_complete")
+            stage_kwargs.update(bootstrapped_at={"whole": loop_size})
+        if parked == "idle":
+            stage_kwargs.update(paused={loop_size - 1})
+        if write_through:
+            # The chunk is checkpointed in an iteration that launches nothing.
+            stage_kwargs.update(
+                paused={loop_size}, bootstrapped_at={"whole": loop_size + 1}
+            )
+
+        def uses_write_through(cache):
+            if parked == "write_back_at_bootstrap" and stage.iteration > loop_size:
+                return False
+            return write_through
+
+        with (
+            published_topology(**topology),
+            patch(
+                "sglang.srt.disaggregation.prefill._uses_write_through_cache",
+                uses_write_through,
+            ),
+        ):
+            stage = _PPPrefillStage(arrivals, **stage_kwargs)
+            stage.run()
+        slots = {"whole": set(), "chunked": set()}
+        for rid, slot, *_ in stage.reads:
+            slots.setdefault(rid, set()).add(slot)
+        # One of the two rows was rebound to the other's prefix slots.
+        self.assertEqual(len(slots["whole"] & slots["chunked"]), len(shared))
+        whole_writers = {writer for rid, _, writer, *_ in stage.reads if rid == "whole"}
+        launched = stage.launched_before_result["whole"]
+        # Every iteration before the one of whole's result launched a forward.
+        self.assertEqual(launched, loop_size - 1)
+        if write_through:
+            # It was whole's, at its first checkpoint: onto slots written by a
+            # forward launched from the iteration of its result on.
+            self.assertGreater(max(whole_writers), launched)
+        elif loop_size >= 3:
+            # It was whole's, at its result: onto slots written by the newest
+            # forward launched before that iteration, which is not its own.
+            self.assertEqual(max(whole_writers), launched)
+            self.assertGreater(len(whole_writers), 1)
+        self.assertEqual(
+            {
+                (rid, writer, ordered_after)
+                for rid, _, writer, ordered_after, _ in stage.reads
+                if writer > ordered_after
+            },
+            set(),
+            "a send reads KV of a forward it is not ordered behind: "
+            "(request, that forward, newest forward the send waits for)",
+        )
+        self.assertEqual(
+            {
+                (rid, ordered_after, launched_earlier)
+                for rid, *_, ordered_after, launched_earlier in stage.reads
+                if ordered_after > launched_earlier
+            },
+            set(),
+            "a send waits for a forward launched in its own iteration: (request, "
+            "newest forward the send waits for, newest forward launched earlier)",
+        )
+        return stage
+
+    def test_sends_follow_the_forwards_that_wrote_their_kv(self):
+        """From a loop three iterations deep up, the chunked request's first chunk
+        enters the tree before the other's result is processed, so that result's
+        checkpoint rebinds its row to slots that a forward launched after its own
+        writes."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                self._check_shared_prefix_sends(pp_size, depth, read_done_fastpath)
+
+    def test_parked_send_follows_the_forwards_that_wrote_its_kv(self):
+        """A parked request is sent when its bootstrap completes, at the start of
+        an iteration: after one that launched nothing, the WAR barrier has not
+        ordered the scheduler behind the newest forward."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                self._check_shared_prefix_sends(
+                    pp_size, depth, read_done_fastpath, parked="idle"
+                )
+
+    def test_parked_send_waits_for_no_forward_launched_after_its_result(self):
+        """The result's checkpoint is the last to rebind a parked request's row,
+        so its send needs no forward that the loop launched from that iteration
+        on, while the request waited for its bootstrap."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                stage = self._check_shared_prefix_sends(
+                    pp_size, depth, read_done_fastpath, parked="busy"
+                )
+                launched = stage.launched_before_result["whole"]
+                self.assertEqual(
+                    {
+                        launched_earlier
+                        for rid, *_, launched_earlier in stage.reads
+                        if rid == "whole" and launched_earlier <= launched
+                    },
+                    set(),
+                    f"no forward was launched between whole's result, after forward "
+                    f"{launched}, and its send: newest forward launched before the send",
+                )
+                self.assertEqual(
+                    {
+                        waited_for
+                        for rid, waited_for in stage.waits
+                        if rid == "whole" and waited_for > launched
+                    },
+                    set(),
+                    f"whole's send waits for a forward launched after forward "
+                    f"{launched}, the newest one launched before its result",
+                )
+
+    def test_parked_send_follows_a_checkpoint_at_bootstrap_completion(self):
+        """A write-through cache publishes a parked request only when its bootstrap
+        completes. That checkpoint, not the result's, rebinds its row, and the
+        slots may be of a chunk launched after the result was processed."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                self._check_shared_prefix_sends(
+                    pp_size, depth, read_done_fastpath, parked="write_through"
+                )
+
+    def test_parked_send_follows_a_checkpoint_after_the_write_policy_changed(self):
+        """A request parked behind a write-through cache is first published when its
+        bootstrap completes, also if the cache is write-back by then. The send's
+        event follows what that checkpoint did, not the write policy at the time."""
+        for (pp_size, depth), read_done_fastpath in itertools.product(
+            self.LOOPS, (True, False)
+        ):
+            with self.subTest(
+                pp_size=pp_size,
+                async_batch_depth=depth,
+                read_done_fastpath=read_done_fastpath,
+            ):
+                self._check_shared_prefix_sends(
+                    pp_size,
+                    depth,
+                    read_done_fastpath,
+                    parked="write_back_at_bootstrap",
+                )
 
 
 if __name__ == "__main__":

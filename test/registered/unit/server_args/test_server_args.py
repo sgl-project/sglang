@@ -626,16 +626,42 @@ class TestPrepareServerArgs(CustomTestCase):
                     **generic_offload,
                 ).resolve_once()
 
-    def test_weight_cache_daemon_allows_static_eplb(self):
+    def test_weight_cache_allows_a_static_expert_layout(self):
         args = ServerArgs(
             model_path="dummy",
             weight_cache_mode="daemon",
-            enable_eplb=True,
+            ep_num_redundant_experts=2,
         )
 
         # This validation runs before model construction and should allow the
-        # daemon to build the same static EPLB layout as the engine.
+        # daemon to build the same static expert layout as the engine.
         handle_load_format(args)
+
+    def test_weight_cache_refuses_eplb(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                enable_eplb=True,
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "--enable-eplb"),
+            ):
+                handle_load_format(args)
+
+    def test_weight_cache_refuses_elastic_ep(self):
+        for mode in ("daemon", "client"):
+            args = ServerArgs(
+                model_path="dummy",
+                weight_cache_mode=mode,
+                elastic_ep_backend="mooncake",
+            )
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(ValueError, "elastic EP"),
+            ):
+                handle_load_format(args)
 
     def test_eplb_recorder_mode_compatibility(self):
         def make_args(mode):
@@ -6146,48 +6172,6 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 envs.SGLANG_RUST_SERVER.override(rust_server),
             ):
                 args(**kwargs).check_server_args()
-
-
-class TestShortestPrefillLoadScalingArgs(CustomTestCase):
-    def check(self, **kwargs):
-        ServerArgs(
-            model_path="dummy",
-            served_model_name="dummy",
-            page_size=1,
-            chunked_prefill_size=4096,
-            **kwargs,
-        ).check_server_args()
-
-    def test_each_invalid_combination_is_rejected(self):
-        on = dict(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-        )
-        for kwargs in (
-            dict(on, shortest_prefill_budget_min_ratio=-0.1),
-            dict(on, shortest_prefill_boundary_decay_start_chunks=float("inf")),
-            dict(shortest_prefill_boundary_decay_start_chunks=1.0),
-            dict(on, shortest_prefill_budget_min_ratio=1.5),
-            dict(on, shortest_prefill_budget_doubling_chunks=0.0),
-            dict(
-                on,
-                shortest_prefill_budget_min_ratio=0.0,
-                shortest_prefill_budget_doubling_chunks=1.0,
-            ),
-            dict(shortest_prefill_boundary_halving_chunks=1.0),
-            dict(on, shortest_prefill_aging_factor=0.5),
-            dict(on, dllm_algorithm="LowConfidence"),
-        ):
-            with self.subTest(**kwargs), self.assertRaises(ValueError):
-                self.check(**kwargs)
-
-    def test_explicit_zeros_are_accepted(self):
-        self.check(
-            schedule_policy="shortest-prefill-first",
-            shortest_prefill_boundary_halving_chunks=1.0,
-            shortest_prefill_boundary_decay_start_chunks=0.0,
-            shortest_prefill_budget_min_ratio=0.0,
-        )
 
 
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
