@@ -367,5 +367,84 @@ def test_minicpm_text_stream_skips_tool_event_translation(minicpm_serving, monke
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_namespace_tools_reach_a_generic_template(stream):
+    """Namespace tools (Codex's multi-agent tools) must reach a model without its own
+    namespace support as flat tools, and its calls must report the public namespace."""
+    serving = make_serving()
+    serving.tool_call_parser = "qwen3_coder"
+    captured = []
+    raw = (
+        "Spawning.\n<tool_call>\n<function=multi_agent_v1__spawn_agent>\n"
+        "<parameter=message>\ncount files\n</parameter>\n</function>\n</tool_call>"
+    )
+
+    async def generate(adapted, raw_request):
+        for index in range(1, len(raw) + 1) if stream else [len(raw)]:
+            yield engine_chunk(raw[:index], index, finish=index == len(raw))
+
+    def render(chat_request, is_multimodal):
+        captured.append(chat_request)
+        return MessageProcessingResult(
+            prompt="<|im_start|>assistant\n",
+            prompt_ids=[1, 2, 3],
+            image_data=None,
+            audio_data=None,
+            video_data=None,
+            modalities=[],
+            stop=[],
+        )
+
+    serving.tokenizer_manager.generate_request = generate
+    tools = [
+        {"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+        namespace(name="spawn_agent", namespace="multi_agent_v1"),
+    ]
+
+    async def run():
+        response = await serving.create_responses(
+            ResponsesRequest(
+                model="x", stream=stream, store=False, input="Go", tools=tools
+            )
+        )
+        if stream:
+            events = event_payloads([e async for e in response])
+            response = next(
+                e["response"] for e in events if e["type"] == "response.completed"
+            )
+        else:
+            response = response.model_dump()
+        assert [t.function.name for t in captured[-1].tools] == [
+            "exec_command",
+            "multi_agent_v1__spawn_agent",
+        ]
+        call = response["output"][-1]
+        assert call["type"] == "function_call"
+        assert call["name"] == "spawn_agent" and call["namespace"] == "multi_agent_v1"
+        assert json.loads(call["arguments"]) == {"message": "count files"}
+        await serving.create_responses(
+            ResponsesRequest(
+                model="x",
+                store=False,
+                tools=tools,
+                input=[
+                    call,
+                    {
+                        "type": "function_call_output",
+                        "call_id": call["call_id"],
+                        "output": "3",
+                    },
+                ],
+            )
+        )
+        replay = next(
+            m for m in captured[-1].messages if getattr(m, "tool_calls", None)
+        )
+        assert replay.tool_calls[0].function.name == "multi_agent_v1__spawn_agent"
+
+    with patch.object(serving, "_apply_conversation_template", side_effect=render):
+        asyncio.run(run())
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

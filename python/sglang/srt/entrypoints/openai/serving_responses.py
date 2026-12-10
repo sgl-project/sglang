@@ -484,9 +484,19 @@ class OpenAIServingResponses(OpenAIServingChat):
             return self.create_error_response(arguments_error, param="input")
 
         tool_adapter = None
-        if self._tool_adapter_cls is not None:
+        tool_adapter_cls = self._tool_adapter_cls
+        # Muse's template renders namespaces itself; for the other models, without
+        # a shell tool the Beam adapter only flattens namespace members.
+        if (
+            tool_adapter_cls is None
+            and self.tool_call_parser != "muse"
+            and any(tool.type == "namespace" for tool in request.tools)
+            and not any(tool.type == "shell" for tool in request.tools)
+        ):
+            tool_adapter_cls = BeamToolAdapter
+        if tool_adapter_cls is not None:
             try:
-                request, tool_adapter = self._tool_adapter_cls.from_request(
+                request, tool_adapter = tool_adapter_cls.from_request(
                     request,
                     tool_call_parser=self.tool_call_parser,
                     input_items=self._response_input_history(request),
