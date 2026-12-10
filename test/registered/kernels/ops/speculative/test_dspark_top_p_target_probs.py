@@ -329,6 +329,19 @@ class TestTopPOneCall(TestTopPFusedSoftmax):
                     )
                     union = kept | ref
                     self.assertTrue(bool(union.eq(kept).all() or union.eq(ref).all()))
+                    # Exactly one tie group apart: the tokens in one set and not the
+                    # other share a single probability.
+                    self.assertEqual(
+                        soft[row][kept ^ ref].unique().numel(), 1, (kind, top_p)
+                    )
+                    # Each row is still the renorm of the softmax over its own set.
+                    for probs, mask in ((got[row], kept), (want[row], ref)):
+                        torch.testing.assert_close(
+                            probs[mask].double(),
+                            soft[row][mask] / soft[row][mask].sum(),
+                            rtol=2e-6,
+                            atol=0,
+                        )
         print(
             f"plain radix: {differing} of {rows_seen} rows keep a different tie group"
         )
