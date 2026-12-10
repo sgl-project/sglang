@@ -1134,5 +1134,25 @@ class TestWindowDemandWithoutPrefixSharing(CustomTestCase):
         )
 
 
+    def test_forward_cadenced_decode_window_bound(self):
+        # Forward-cadenced eviction (windows_retire_by_forward) can check right
+        # before a whole page is freed and then wait an entire eviction_interval
+        # before the next check. With page=256, window=128, interval=384,
+        # cached=1024, prompt_end=1028, peak growth past the cursor is 1024.
+        demand = request_demand(
+            4,
+            2000,
+            windows={"swa": 128},
+            page_size=256,
+            prefill_retire_lag=0,
+            eviction_interval=384,
+            decode_retire_lag=0,
+            cached_tokens=1024,
+            shares_prefixes=True,
+            retire_by_forward=True,
+        )
+        self.assertGreaterEqual(demand.window_tokens["swa"], 1024)
+
+
 if __name__ == "__main__":
     unittest.main()
