@@ -3806,6 +3806,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
+                if not waiting_req_bytes:
+                    logger.warning(
+                        "Ignoring empty message on prefill bootstrap socket."
+                    )
+                    continue
                 logger.debug(
                     f"Received multipart with total byte size {sum(len(x) for x in waiting_req_bytes)}"
                 )
@@ -3831,28 +3836,38 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if self._handle_abort_notification(waiting_req_bytes):
                     continue
 
-                assert waiting_req_bytes[0] == GUARD, (
-                    f"First message should be {GUARD}. Foreign traffic?"
-                )
-                waiting_req_bytes = waiting_req_bytes[1:]
-                room = waiting_req_bytes[0].decode("ascii")
-                agent_name = waiting_req_bytes[3].decode("ascii")
-                if room == "None":
-                    # Register new peer and save KV base pointers.
-                    self._add_remote_peer(
-                        KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                if waiting_req_bytes[0] != GUARD:
+                    logger.warning(
+                        "Ignoring unexpected message on prefill bootstrap socket "
+                        "(expected %r, got %r). Foreign traffic?",
+                        GUARD,
+                        waiting_req_bytes[0][:32],
                     )
-                    logger.debug(f"Register KVArgs from {agent_name} successfully")
                     continue
-                room = int(room)
+                try:
+                    waiting_req_bytes = waiting_req_bytes[1:]
+                    room = waiting_req_bytes[0].decode("ascii")
+                    agent_name = waiting_req_bytes[3].decode("ascii")
+                    if room == "None":
+                        # Register new peer and save KV base pointers.
+                        self._add_remote_peer(
+                            KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
+                        )
+                        logger.debug(f"Register KVArgs from {agent_name} successfully")
+                        continue
+                    room = int(room)
+                    transfer_info = TransferInfo.from_zmq(waiting_req_bytes)
+                except (IndexError, UnicodeDecodeError, ValueError):
+                    logger.warning(
+                        "Ignoring malformed prefill bootstrap frame on engine_rank=%s.",
+                        self.kv_args.engine_rank,
+                        exc_info=True,
+                    )
+                    continue
                 if room not in self.transfer_infos:
                     self.transfer_infos[room] = {}
-                self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
-                    waiting_req_bytes
-                )
-                required_dst_info_num = self.transfer_infos[room][
-                    agent_name
-                ].required_dst_info_num
+                self.transfer_infos[room][agent_name] = transfer_info
+                required_dst_info_num = transfer_info.required_dst_info_num
                 logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
                 if len(self.transfer_infos[room]) == required_dst_info_num:
                     logger.debug(f"{room=} is bootstrapped")
