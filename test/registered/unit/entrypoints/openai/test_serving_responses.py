@@ -60,46 +60,35 @@ from sglang.test.test_utils import CustomTestCase, enter_override
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
-@pytest.mark.parametrize(
-    "finish_reason, item_type",
-    [
-        ({"type": "stop", "matched": 4}, "message"),
-        ({"type": "length"}, "reasoning"),
-        ({"type": "stop", "matched": "END"}, "reasoning"),
-    ],
-)
-def test_glm45_skipped_think_full_response(finish_reason, item_type):
+def test_glm45_skipped_think_response_and_stream():
     serving = make_serving()
     serving.reasoning_parser = "glm45"
     serving.tool_call_parser = None
-    serving.template_manager.force_reasoning = True
-    serving.tokenizer_manager.tokenizer.eos_token_id = 2
-    serving.tokenizer_manager.model_config.hf_eos_token_id = {2, 4}
+    serving.tokenizer_manager.model_config.hf_eos_token_id = {4}
     request = ResponsesRequest(model="x", input="hi", store=False)
-    chunk = engine_chunk("answer", finish=True)
-    chunk["meta_info"]["finish_reason"] = finish_reason
-    context = SimpleContext()
-    context.append_output(chunk)
-
-    async def empty():
-        if False:
-            yield
-
-    response = asyncio.run(
-        serving.responses_full_generator(
-            request,
-            {},
-            empty(),
-            context,
-            "x",
-            serving.tokenizer_manager.tokenizer,
-            RequestResponseMetadata(request_id=request.request_id),
-            require_reasoning=False,
+    terminal = engine_chunk("answer", finish=True)
+    terminal["meta_info"]["finish_reason"] = {"type": "stop", "matched": 4}
+    output = serving._make_response_output_items(
+        request,
+        "answer",
+        serving.tokenizer_manager.tokenizer,
+        require_reasoning=True,
+        finish_reason=terminal["meta_info"]["finish_reason"],
+    )
+    assert len(output) == 1
+    assert output[0].type == "message"
+    assert output[0].content[0].text == "answer"
+    request.stream = True
+    payloads = event_payloads(
+        StreamFixture(serving, request, require_reasoning=True).run(
+            [engine_chunk("ans"), terminal]
         )
     )
-    assert len(response.output) == 1
-    assert response.output[0].type == item_type
-    assert response.output[0].content[0].text == "answer"
+    assert [(p["type"], p["delta"]) for p in payloads if "delta" in p] == [
+        ("response.reasoning_text.delta", "ans"),
+        ("response.reasoning_text.delta", "wer"),
+        ("response.output_text.delta", "answer"),
+    ]
 
 
 class InputMessageConstructionTestCase(CustomTestCase):

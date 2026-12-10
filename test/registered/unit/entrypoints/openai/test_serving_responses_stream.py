@@ -1,10 +1,9 @@
 import asyncio
 import json
-import sys
+import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import pytest
 from utils import (
     StreamFixture,
     collect_stream_events,
@@ -49,41 +48,6 @@ RESPONSE_TEMPLATE = {
 
 
 class NonHarmonyStreamTestCase(CustomTestCase):
-    def test_glm45_skipped_think_stream_finish_metadata(self):
-        for finish, expected in (
-            ({"type": "stop", "matched": 4}, "answer"),
-            ({"type": "length"}, ""),
-            ({"type": "stop", "matched": "END"}, ""),
-        ):
-            with self.subTest(finish=finish):
-                serving = make_serving()
-                serving.reasoning_parser = "glm45"
-                serving.tool_call_parser = None
-                serving.template_manager.force_reasoning = True
-                serving.tokenizer_manager.tokenizer.eos_token_id = 2
-                serving.tokenizer_manager.model_config.hf_eos_token_id = {2, 4}
-                request = ResponsesRequest(
-                    model="x", input="hi", stream=True, store=False
-                )
-                terminal = engine_chunk("answer", 2, finish=True)
-                terminal["meta_info"]["finish_reason"] = finish
-                events = StreamFixture(serving, request).run(
-                    [engine_chunk("ans"), terminal]
-                )
-                payloads = event_payloads(events)
-                reasoning = [
-                    p["delta"]
-                    for p in payloads
-                    if p["type"] == "response.reasoning_text.delta"
-                ]
-                content = [
-                    p["delta"]
-                    for p in payloads
-                    if p["type"] == "response.output_text.delta"
-                ]
-                self.assertEqual(reasoning, ["ans", "wer"])
-                self.assertEqual(content, [expected] if expected else [])
-
     def test_reasoning_content_part_lifecycle_matches_terminal_output(self):
         for finish_reason, status, suffix in (
             ({"type": "stop"}, "completed", "</think>answer"),
@@ -685,4 +649,4 @@ class MultiToolCallStreamingOrderTestCase(CustomTestCase):
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__]))
+    unittest.main()

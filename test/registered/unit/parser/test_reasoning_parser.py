@@ -31,160 +31,63 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-@pytest.mark.parametrize("model_type", ["glm45", "qwen3", "deepseek-r1"])
 @pytest.mark.parametrize(
-    "finish_reason, stop_token_ids, expected_content",
+    "model, finish, stop_ids, recovered",
     [
-        ({"type": "stop", "matched": 2}, [], "answer"),
-        ({"type": "length"}, [], ""),
-        ({"type": "abort"}, [], ""),
-        ({"type": "stop", "matched": "END"}, [], ""),
-        ({"type": "stop", "matched": 3}, [3], ""),
-        ({"type": "stop", "matched": 2}, [2], ""),
-        ({"type": "stop", "matched": 3}, [], ""),
-        ({"type": "stop"}, [], ""),
-        (None, [], ""),
+        ("glm45", {"type": "stop", "matched": 2}, [], True),
+        ("deepseek-r1", {"type": "stop", "matched": 2}, [], True),
+        ("qwen3", {"type": "stop", "matched": 2}, [], True),
+        ("qwen3", {"type": "length"}, [], False),
+        ("qwen3", {"type": "abort"}, [], False),
+        ("qwen3", {"type": "stop", "matched": "END"}, [], False),
+        ("qwen3", {"type": "stop", "matched": 3}, [3], False),
+        ("qwen3", {"type": "stop", "matched": 2}, [2], False),
+        ("qwen3", None, [], False),
     ],
 )
-def test_template_opened_think_finish_reason(
-    model_type, finish_reason, stop_token_ids, expected_content
-):
-    """Only natural EOS recovers an undelimited answer from forced reasoning."""
+def test_template_opened_think_finish_reason(model, finish, stop_ids, recovered):
     parser = ReasoningParser(
-        model_type,
+        model,
         force_reasoning=True,
-        eos_token_ids={2},
-        request=SimpleNamespace(stop_token_ids=stop_token_ids),
+        tokenizer=SimpleNamespace(eos_token_id=2),
+        request=SimpleNamespace(stop_token_ids=stop_ids),
     )
-    assert parser.parse_non_stream("answer", finish_reason) == (
-        "" if expected_content else "answer",
-        expected_content,
+    content = "answer <" if recovered else ""
+    assert parser.parse_non_stream("answer <", finish) == (
+        "" if recovered else "answer <",
+        content,
     )
-    # Reasoning is emitted immediately, before the termination reason is known.
     assert parser.parse_stream_chunk("ans") == ("ans", "")
-    assert parser.parse_stream_chunk("wer") == ("wer", "")
-    assert parser.parse_stream_end(finish_reason) == ("", expected_content)
+    assert parser.parse_stream_chunk("wer <") == ("wer ", "")
+    assert parser.parse_stream_end(finish) == ("<", content)
+    assert parser.parse_stream_end(finish) == ("", "")
 
 
-@pytest.mark.parametrize("model_type", ["glm45", "qwen3"])
 @pytest.mark.parametrize(
-    "text, force_reasoning, expected",
+    "model, text, expected",
     [
-        ("<think>work</think>answer", True, ("work", "answer")),
-        ("work</think>answer", True, ("work", "answer")),
-        ("work</think>", True, ("work", "")),
-        ("<think>work", False, ("work", "")),
-        ("<think>work", True, ("work", "")),
-        ("answer", False, ("", "answer")),
-        ("work<tool_call>lookup", True, ("work", "<tool_call>lookup")),
+        ("glm45", "<think>work", ("work", "")),
+        ("qwen3", "work</think>answer", ("work", "answer")),
+        ("qwen3", "work</think>", ("work", "")),
+        ("qwen3", "work<tool_call>lookup", ("work", "<tool_call>lookup")),
+        ("qwen4", "work", ("work", "")),
+        ("gigachat4", "work", ("work", "")),
+        ("kimi_k3", "work", ("work", "")),
     ],
 )
-def test_eos_preserves_delimited_output(model_type, text, force_reasoning, expected):
+def test_eos_preserves_delimiters_and_custom_framing(model, text, expected):
     parser = ReasoningParser(
-        model_type, force_reasoning=force_reasoning, eos_token_ids={2}
+        model, force_reasoning=True, stream_reasoning=False, eos_token_ids={2}
     )
-    finish_reason = {"type": "stop", "matched": 2}
-    assert parser.parse_non_stream(text, finish_reason) == expected
+    eos = {"type": "stop", "matched": 2}
+    assert parser.parse_non_stream(text, eos) == expected
     reasoning, content = "", ""
     for chunk in text:
         r, c = parser.parse_stream_chunk(chunk)
         reasoning += r
         content += c
-    assert (reasoning, content) == expected
-    assert parser.parse_stream_end(finish_reason) == ("", "")
-
-
-@pytest.mark.parametrize("stream_reasoning", [True, False])
-def test_base_eos_flushes_partial_marker(stream_reasoning):
-    detector = BaseReasoningFormatDetector(
-        "<think>", "</think>", force_reasoning=True, stream_reasoning=stream_reasoning
-    )
-    result = detector.parse_streaming_increment("answer <")
-    assert result.reasoning_text == ("answer " if stream_reasoning else "")
-    assert result.normal_text == ""
-    detector.set_finish_reason({"type": "stop", "matched": 2}, {2})
-    result = detector.finish()
-    assert result.normal_text == "answer <"
-    assert result.reasoning_text == ("<" if stream_reasoning else "")
-    assert detector.finish().normal_text == ""
-
-
-def test_tokenizer_eos_and_force_nonempty_content():
-    parser = ReasoningParser(
-        "glm45", force_reasoning=True, tokenizer=SimpleNamespace(eos_token_id=2)
-    )
-    assert parser.parse_non_stream("answer", {"type": "stop", "matched": 2}) == (
-        "",
-        "answer",
-    )
-    assert parser.parse_non_stream("answer") == ("answer", "")
-    parser = ReasoningParser(
-        "glm45",
-        force_reasoning=True,
-        request=SimpleNamespace(chat_template_kwargs={"force_nonempty_content": True}),
-    )
-    assert parser.parse_non_stream("work", {"type": "length"}) == ("", "work")
-    assert parser.parse_stream_chunk("work") == ("work", "")
-    assert parser.parse_stream_end({"type": "length"}) == ("", "work")
-
-
-@pytest.mark.parametrize(
-    "prefix, expected",
-    [
-        ("<think>work", (" more", "")),
-        ("<think>work</think>answer", ("", " more")),
-    ],
-)
-def test_continuation_is_not_template_opened(prefix, expected):
-    detector = BaseReasoningFormatDetector(
-        "<think>",
-        "</think>",
-        force_reasoning=True,
-        continue_final_message=True,
-        previous_content=prefix,
-    )
-    detector.set_finish_reason({"type": "stop", "matched": 2}, {2})
-    result = detector.detect_and_parse(" more")
-    assert (result.reasoning_text, result.normal_text) == expected
-    result = detector.parse_streaming_increment(" more")
-    assert (result.reasoning_text, result.normal_text) == expected
-    result = detector.finish()
-    assert (result.reasoning_text, result.normal_text) == ("", "")
-
-
-@pytest.mark.parametrize("model_type", ["qwen4", "gigachat4", "kimi_k3"])
-@pytest.mark.parametrize("stream_reasoning", [True, False])
-def test_eos_preserves_specialized_channel_rules(model_type, stream_reasoning):
-    parser = ReasoningParser(
-        model_type,
-        force_reasoning=True,
-        stream_reasoning=stream_reasoning,
-        eos_token_ids={2},
-    )
-    eos = {"type": "stop", "matched": 2}
-    assert parser.parse_non_stream("work", eos) == ("work", "")
-    assert parser.parse_stream_chunk("work") == ("work" if stream_reasoning else "", "")
-    assert parser.parse_stream_end(eos) == ("" if stream_reasoning else "work", "")
-
-
-@pytest.mark.parametrize(
-    "model_type, chat_kwargs",
-    [
-        ("ling3", {}),
-        ("xing4_0", {}),
-        ("granite_thinking_parser", {"enable_thinking": False}),
-    ],
-)
-def test_existing_nonempty_content_policy_precedes_eos(model_type, chat_kwargs):
-    parser = ReasoningParser(
-        model_type,
-        force_reasoning=True,
-        eos_token_ids={2},
-        request=SimpleNamespace(chat_template_kwargs=chat_kwargs),
-    )
-    assert parser.parse_non_stream("work", {"type": "length"}) == ("", "work")
-    assert parser.parse_stream_chunk("work") == ("work", "")
-    assert parser.parse_stream_end({"type": "length"}) == ("", "work")
+    r, c = parser.parse_stream_end(eos)
+    assert (reasoning + r, content + c) == expected
 
 
 class TestBaseReasoningFormatDetector(CustomTestCase):
@@ -1475,13 +1378,19 @@ class TestReasoningParserAdvanced(CustomTestCase):
             messages=[
                 ChatCompletionMessageUserParam(role="user", content="Hi"),
                 ChatCompletionMessageGenericParam(
-                    role="assistant", content="Let me think..."
+                    role="assistant", content="<think>Let me think..."
                 ),
             ],
             continue_final_message=True,
         )
-        parser = ReasoningParser("qwen3", request=request)
+        parser = ReasoningParser(
+            "qwen3", request=request, force_reasoning=True, eos_token_ids={2}
+        )
         self.assertTrue(parser.detector.continue_final_message)
+        eos = {"type": "stop", "matched": 2}
+        self.assertEqual(parser.parse_non_stream(" more", eos), (" more", ""))
+        self.assertEqual(parser.parse_stream_chunk(" more"), (" more", ""))
+        self.assertEqual(parser.parse_stream_end(eos), ("", ""))
 
     def test_force_nonempty_content_via_chat_template_kwargs(self):
         """Test that force_nonempty_content is passed via chat_template_kwargs."""

@@ -72,13 +72,10 @@ class StreamingParseResult:
 
 
 class BaseReasoningFormatDetector:
-    """Parse delimited reasoning, either all at once or incrementally.
+    """Parse delimited reasoning, with optional recovery of implicit blocks at EOS.
 
-    With ``eos_implies_content``, a forced block without an explicit opener or
-    closer is a skipped-think answer on natural EOS. Streaming keeps reasoning
-    immediate and replays it as content at EOS; already emitted deltas cannot
-    be retracted. Detectors whose own framing determines the channel disable
-    this fallback even when they reuse the base buffering or finish methods.
+    Streaming replays the recovered answer as content; emitted reasoning cannot
+    be retracted. Custom framing can opt out with ``eos_implies_content=False``.
     """
 
     def __init__(
@@ -118,9 +115,6 @@ class BaseReasoningFormatDetector:
         self._force_nonempty_content = force_nonempty_content
         self._accumulated_reasoning = ""
         self._finished_on_eos = False
-        self._eos_implies_content = eos_implies_content
-        # stripped_think_start can also mean a subclass disabled opener detection.
-        self._saw_think_start = False
 
         self.continue_final_message = continue_final_message
         if self.continue_final_message:
@@ -134,6 +128,12 @@ class BaseReasoningFormatDetector:
             self._in_reasoning = True
         if self.think_end_token in self.previous_content:
             self._in_reasoning = False
+
+        self._eos_content_eligible = (
+            eos_implies_content
+            and force_reasoning
+            and self.think_start_token not in self.previous_content
+        )
 
     @property
     def in_reasoning(self) -> bool:
@@ -188,15 +188,6 @@ class BaseReasoningFormatDetector:
             and matched not in stop_token_ids
         )
 
-    def _skipped_thinking(self) -> bool:
-        return (
-            self._eos_implies_content
-            and self.force_reasoning
-            and self._finished_on_eos
-            and not self._saw_think_start
-            and self.think_start_token not in self.previous_content
-        )
-
     def _find_tool_start(self, text: str, preceded_by: str = "") -> int:
         """Index of the first tool_start_token that interrupts reasoning, or -1.
 
@@ -248,7 +239,11 @@ class BaseReasoningFormatDetector:
                     normal_text=normal_text, reasoning_text=reasoning_text
                 )
             if end_idx == -1:
-                if self._skipped_thinking() and self.think_start_token not in text:
+                if (
+                    self._eos_content_eligible
+                    and self._finished_on_eos
+                    and self.think_start_token not in text
+                ):
                     return StreamingParseResult(normal_text=processed_text)
                 # Assume reasoning was truncated before end token
                 return StreamingParseResult(
@@ -279,9 +274,7 @@ class BaseReasoningFormatDetector:
             Streams reasoning content as it arrives
         """
         ret = self._parse_streaming_increment_impl(new_text)
-        if self._force_nonempty_content or (
-            self._eos_implies_content and self.force_reasoning
-        ):
+        if self._force_nonempty_content or self._eos_content_eligible:
             if self._in_reasoning:
                 self._accumulated_reasoning += ret.reasoning_text
             else:
@@ -310,7 +303,7 @@ class BaseReasoningFormatDetector:
             # Write back, or stream_reasoning=False carries the token into finish().
             self._buffer = current_text
             self.stripped_think_start = True
-            self._saw_think_start = True
+            self._eos_content_eligible = False
             self._in_reasoning = True
 
         end_idx = current_text.find(self.think_end_token) if self._in_reasoning else -1
@@ -429,7 +422,7 @@ class BaseReasoningFormatDetector:
                 return StreamingParseResult(normal_text=normal_text)
             return StreamingParseResult()
 
-        if self._skipped_thinking():
+        if self._eos_content_eligible and self._finished_on_eos:
             normal_text = self._accumulated_reasoning + buffer
             self._accumulated_reasoning = ""
             return StreamingParseResult(
