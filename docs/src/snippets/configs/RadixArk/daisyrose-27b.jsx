@@ -116,11 +116,9 @@ export const config = {
       options: [
         { id: "low-latency", label: "Low-Latency",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer"] },
         { id: "high-throughput", label: "High-Throughput",
           disabled: (sel) => sel.hw === "arc_b",
-          disableReason: "BMG does not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
       ],
     },
