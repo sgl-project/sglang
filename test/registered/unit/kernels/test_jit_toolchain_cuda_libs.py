@@ -64,5 +64,12 @@ def test_versioned_cudart_prefers_the_soname(cuda_root):
     assert toolchain._cudart_link_flag() == "-l:libcudart.so.13"
 
 
+def test_dangling_cudart_symlink_is_skipped(cuda_root):
+    # The soname still points at a patch release that has since been removed.
+    _touch(cuda_root / "lib" / "libcudart.so.13.0.96")
+    (cuda_root / "lib" / "libcudart.so.13").symlink_to("libcudart.so.13.0.48")
+    assert toolchain._cudart_link_flag() == "-l:libcudart.so.13.0.96"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
