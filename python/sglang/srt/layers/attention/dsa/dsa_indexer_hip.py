@@ -91,9 +91,10 @@ def store_fp4_index_k(
     )
 
 
-def uses_dcp_paged_logits_grid(dcp_size: int, rows: int) -> bool:
+def uses_dcp_paged_logits_grid(dcp_size: int, rows: int, heads: int) -> bool:
     """Whether the decode / verify paged logits take dcp_paged_logits_kwargs' grid."""
-    return dcp_size > 1 and rows <= 128
+    # measured on 32 index heads; 64 heads run 3-4x slower at 8 waves per EU
+    return dcp_size > 1 and rows <= 128 and heads == 32
 
 
 def paged_logits_persistent_schedule(

@@ -99,8 +99,10 @@ class TestDSAIndexerHip(CustomTestCase):
         )
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
 
-        self.assertTrue(dsa_indexer_hip.uses_dcp_paged_logits_grid(8, 72))
-        self.assertFalse(dsa_indexer_hip.uses_dcp_paged_logits_grid(1, 72))
+        self.assertTrue(dsa_indexer_hip.uses_dcp_paged_logits_grid(8, 72, HEADS))
+        self.assertFalse(dsa_indexer_hip.uses_dcp_paged_logits_grid(1, 72, HEADS))
+        # DeepSeek-V3.2's 64 index heads run 3-4x slower on this grid
+        self.assertFalse(dsa_indexer_hip.uses_dcp_paged_logits_grid(8, 72, 64))
         gen = torch.Generator(device="cuda").manual_seed(0)
         rows, pages = 72, 40
         lens = torch.randint(1, pages * PAGE, (rows,), generator=gen, device="cuda")

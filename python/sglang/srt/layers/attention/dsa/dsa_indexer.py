@@ -1721,7 +1721,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             schedule_kwargs = {}
             # gfx950: balance the grid over each row's real length, not a fixed split
             if _use_aiter_preshuffle and _is_gfx95_supported:
-                if dsa_indexer_hip.uses_dcp_paged_logits_grid(dcp_size, q_offset):
+                if dsa_indexer_hip.uses_dcp_paged_logits_grid(
+                    dcp_size, q_offset, q_fp8.shape[1]
+                ):
                     schedule_kwargs = dsa_indexer_hip.dcp_paged_logits_kwargs(
                         forward_batch, layer_id, row_lens, max_seq_len
                     )
