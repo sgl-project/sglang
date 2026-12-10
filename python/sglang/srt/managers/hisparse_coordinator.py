@@ -72,7 +72,7 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.srt.mem_cache.pool_host.mha import HiSparseMHATokenToKVPoolHost
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
@@ -606,6 +606,7 @@ class HiSparseCoordinator:
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.top_k = top_k
+        self.num_tail_slots = 0
         self.device_buffer_size = device_buffer_size
         self.device = device
         self.swap_in_block_size = swap_in_block_size
@@ -669,6 +670,16 @@ class HiSparseCoordinator:
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
+                self.num_tail_slots = self.mem_pool_device.index_kpool - 1
+                if self.num_tail_slots and _is_xpu:
+                    raise ValueError(
+                        "HiSparse KPool tail columns are not supported on XPU yet."
+                    )
+                self.top_k += self.num_tail_slots
+                if self.device_buffer_size < self.top_k:
+                    raise ValueError(
+                        "HiSparse device_buffer_size must cover top-k and tail columns."
+                    )
                 self.mem_pool_host = MLATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
@@ -684,6 +695,13 @@ class HiSparseCoordinator:
                     page_size=self.mem_pool_device.page_size,
                     layout="layer_first",
                     override_kv_cache_dim=self.mem_pool_device.kv_cache_dim,
+                    allocator_type=(
+                        "shm"
+                        if envs.SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM.get()
+                        and get_disagg().disaggregation_mode == "decode"
+                        and get_disagg().disaggregation_transfer_backend == "nixl"
+                        else "default"
+                    ),
                 )
                 self.item_size_bytes = self.mem_pool_host.token_stride_size
         self.page_size = self.mem_pool_device.page_size
@@ -1488,6 +1506,8 @@ class HiSparseCoordinator:
             if self.is_dsv4_hisparse
             else load_cache_to_device_buffer_mla
         )
+        if not self.is_dsv4_hisparse and not _is_xpu:
+            plan["num_tail_slots"] = self.num_tail_slots
         skip_io_kwargs = {} if _is_xpu else dict(skip_io=self.skip_io)
         swap_in_fn(
             top_k_tokens=top_k_result,

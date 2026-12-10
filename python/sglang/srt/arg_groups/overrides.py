@@ -688,6 +688,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     """
     from sglang.srt.configs.model_config import (
         dsa_shared_kv_providers,
+        get_dsa_index_kpool,
         is_deepseek_dsa,
         is_kimi_k31,
     )
@@ -733,6 +734,13 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         and not get_platform().is_hip
     )
 
+    hisparse_fp8_kpool = (
+        view.enable_hisparse
+        and kv_cache_dtype == "fp8_e4m3"
+        and not get_platform().is_hip
+        and get_dsa_index_kpool(hf_config) > 1
+    )
+
     if getattr(hf_config, "learnable_sink", False):
         backend = "flashmla_sparse"
         declared = _pin_dsa_backends(
@@ -750,7 +758,7 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
         )
         return declared
 
-    if is_glm_sm12_fp8:
+    if is_glm_sm12_fp8 and not hisparse_fp8_kpool:
         backend = "flashinfer_sparse_mla"
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
@@ -765,22 +773,28 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
     if view.enable_hisparse:
         from sglang.srt.arg_groups.hisparse_hook import _hisparse_default_backend
 
-        backend = _hisparse_default_backend(kv_cache_dtype)
+        # KPool appends tail columns that the packed-FP8 decode paths do not
+        # consume. Use the raw-FP8 TileLang layout for both phases instead.
+        backend = (
+            "tilelang"
+            if hisparse_fp8_kpool
+            else _hisparse_default_backend(kv_cache_dtype)
+        )
         if not user_set_prefill:
             declared["dsa_prefill_backend"] = backend
         if not user_set_decode:
             declared["dsa_decode_backend"] = backend
         prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
         decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
-        if (
-            not get_platform().is_hip
-            and kv_cache_dtype == "fp8_e4m3"
-            and "tilelang" in (prefill, decode)
-        ):
-            raise ValueError("CUDA TileLang FP8 KV does not support HiSparse.")
-        # The hisparse allow-list in hisparse_hook is platform- but not
-        # dtype-aware, so an explicitly requested backend still has to clear the
-        # shared backend/kv-cache-dtype rules before this arm returns early.
+        if hisparse_fp8_kpool and (prefill != "tilelang" or decode != "tilelang"):
+            raise ValueError(
+                "CUDA HiSparse with FP8 KV and index_kpool > 1 requires both DSA "
+                "backends to be tilelang: packed-FP8 backends do not support KPool "
+                "tail columns in this path. Use --dsa-prefill-backend tilelang "
+                "--dsa-decode-backend tilelang; "
+                f"got prefill={prefill!r}, decode={decode!r}."
+            )
+        # HiSparse also requires compatible KV layouts on both DSA backends.
         _check_dsa_backend_constraints(
             kv_cache_dtype,
             prefill,

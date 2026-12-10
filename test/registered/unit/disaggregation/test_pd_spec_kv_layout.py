@@ -176,6 +176,36 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             kv_cache_dtype="bf16",
         )
 
+    def test_active_drain_capability_round_trips_per_rank(self):
+        for enabled in (True, False, None, "false"):
+            with self.subTest(enabled=enabled):
+                server = bootstrap_server()
+                self.assertEqual(
+                    register(server, self.row, drain_ack_enabled=True).status, 200
+                )
+                response = register(
+                    server, self.row, pp_rank=1, drain_ack_enabled=enabled
+                )
+                self.assertEqual(response.status, 400 if enabled == "false" else 200)
+                if response.status != 200:
+                    continue
+                for rank, expected in ((0, True), (1, enabled)):
+                    query = dict(
+                        prefill_dp_rank="0",
+                        prefill_cp_rank="0",
+                        target_tp_rank="0",
+                        target_pp_rank=str(rank),
+                    )
+                    response = asyncio.run(
+                        server._handle_route_get(SimpleNamespace(query=query))
+                    )
+                    self.assertEqual(response.status, 200)
+                    payload = json.loads(response.text)
+                    if expected is None:
+                        self.assertNotIn("drain_ack_enabled", payload)
+                    else:
+                        self.assertIs(payload["drain_ack_enabled"], expected)
+
     def test_draftless_ranks_are_compatible(self):
         cases = [
             ((None, DSPARK), DSPARK),

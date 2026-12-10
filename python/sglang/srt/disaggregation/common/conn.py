@@ -233,6 +233,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    drain_ack_enabled: Optional[bool] = None
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -443,7 +444,8 @@ class CommonKVManager(BaseKVManager):
         self.failure_records: Dict[int, str] = {}
         self.failure_lock = threading.Lock()
         # Change only through _add_staging_outstanding / _pop_staging_outstanding:
-        # under PP they also sync the room's held flag, under _staging_lock.
+        # under PP they also sync the room's held flag. SHM uses the
+        # same lock because its reaper can finish chunks concurrently.
         self._staging_outstanding: Dict[int, int] = {}
         self._staging_lock = threading.Lock()
         self._deferred_ack_targets: Dict[int, Dict[Tuple[str, int], AckTarget]] = {}
@@ -868,7 +870,11 @@ class CommonKVManager(BaseKVManager):
         finished, and return the new count. A room not counted yet starts at 0,
         or, with if_counted, stays uncounted (returns 0)."""
         pp = isinstance(self.request_status, PPConsensusStore)
-        with self._staging_lock if pp else nullcontext():
+        with (
+            self._staging_lock
+            if pp or getattr(self, "shm_enabled", False)
+            else nullcontext()
+        ):
             count = self._staging_outstanding.get(room)
             if count is None and if_counted:
                 return 0
@@ -880,7 +886,11 @@ class CommonKVManager(BaseKVManager):
 
     def _pop_staging_outstanding(self, room: int) -> None:
         pp = isinstance(self.request_status, PPConsensusStore)
-        with self._staging_lock if pp else nullcontext():
+        with (
+            self._staging_lock
+            if pp or getattr(self, "shm_enabled", False)
+            else nullcontext()
+        ):
             self._staging_outstanding.pop(room, None)
             if pp:
                 self._sync_staging_held(room)
@@ -1555,7 +1565,9 @@ class CommonKVManager(BaseKVManager):
             + self.attn_cp_rank
         )
 
-    def _send_abort_ack(self, room: int, target: AckTarget) -> None:
+    def _send_abort_ack(
+        self, room: int, target: AckTarget, *, nonblocking: bool = False
+    ) -> bool:
         """Best-effort ack that this rank's transfer for an aborted room drained."""
         try:
             na = NetworkAddress(target.ip, target.port)
@@ -1564,13 +1576,16 @@ class CommonKVManager(BaseKVManager):
                 prefill_rank=self._prefill_unique_rank(),
                 generation=target.generation,
             )
-            self._send_multipart_locked(
-                na.to_tcp(),
-                self.encode_to_decode(ack, host=target.ip, port=target.port),
-                is_ipv6=na.is_ipv6,
-            )
+            parts = self.encode_to_decode(ack, host=target.ip, port=target.port)
+            if nonblocking:
+                return self._send_multipart_locked(
+                    na.to_tcp(), parts, is_ipv6=na.is_ipv6, nonblocking=True
+                )
+            self._send_multipart_locked(na.to_tcp(), parts, is_ipv6=na.is_ipv6)
+            return True
         except Exception as e:
             logger.debug(f"Failed to send drained ABORT_ACK for room {room}: {e}")
+            return False
 
     def _maybe_ack_drained_abort(self, room: int) -> None:
         """Send the deferred ack once an aborted room's chunks have drained
@@ -2193,6 +2208,7 @@ class CommonKVManager(BaseKVManager):
             "system_dp_rank": self.system_dp_rank,
             "rank_ip": self.local_ip,
             "rank_port": self.rank_port,
+            "drain_ack_enabled": self.enable_deferred_decode_kv_release is True,
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.kv_cache_dtype_str,
             "transfer_backend": self.transfer_backend,
@@ -2272,8 +2288,12 @@ class CommonKVManager(BaseKVManager):
             f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
         )
 
-    def _connect(self, endpoint: str, is_ipv6: bool = False):
-        with self._socket_lock:
+    def _connect(
+        self, endpoint: str, is_ipv6: bool = False, *, nonblocking: bool = False
+    ):
+        if not self._socket_lock.acquire(blocking=not nonblocking):
+            return None
+        try:
             sock = self._socket_cache.get(endpoint)
             if sock is not None:
                 monitor = self._monitor_cache.get(endpoint)
@@ -2314,17 +2334,45 @@ class CommonKVManager(BaseKVManager):
             self._monitor_cache[endpoint] = sock.get_monitor_socket(
                 zmq.EVENT_DISCONNECTED
             )
-            self._socket_send_locks.setdefault(endpoint, threading.Lock())
             return sock
+        finally:
+            self._socket_lock.release()
 
     def _send_multipart_locked(
-        self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
-    ):
-        # Cached sockets are shared across sender threads and zmq sockets are
-        # not thread-safe; serialize sends per endpoint.
-        sock = self._connect(endpoint, is_ipv6=is_ipv6)
-        with self._socket_send_locks[endpoint]:
-            sock.send_multipart(parts)
+        self,
+        endpoint: str,
+        parts: List[bytes],
+        is_ipv6: bool = False,
+        *,
+        nonblocking: bool = False,
+    ) -> bool:
+        if not self._socket_lock.acquire(blocking=not nonblocking):
+            return False
+        try:
+            lock = self._socket_send_locks.get(endpoint)
+            if lock is None:
+                lock = self._socket_send_locks[endpoint] = threading.Lock()
+        finally:
+            self._socket_lock.release()
+        # A disconnect can replace the socket in _connect. Hold the same
+        # endpoint lock from lookup through send, including across reconnects.
+        if not lock.acquire(blocking=not nonblocking):
+            return False
+        try:
+            sock = self._connect(endpoint, is_ipv6=is_ipv6, nonblocking=nonblocking)
+            if sock is None:
+                return False
+            if nonblocking:
+                sock.send_multipart(parts, flags=zmq.DONTWAIT)
+            else:
+                sock.send_multipart(parts)
+            return True
+        except zmq.Again:
+            if not nonblocking:
+                raise
+            return False
+        finally:
+            lock.release()
 
     def get_mha_kv_ptrs_with_pp(
         self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
@@ -3397,6 +3445,20 @@ class CommonKVReceiver(BaseKVReceiver):
             all_bootstrap_infos.extend(self.bootstrap_infos)
 
         self.bootstrap_infos = all_bootstrap_infos
+        if getattr(self.kv_mgr.kv_args, "requires_host_drain", False) is True and any(
+            info.get("drain_ack_enabled") is not True for info in self.bootstrap_infos
+        ):
+            self.kv_mgr.record_failure(
+                self.bootstrap_room,
+                "HiSparse host receive requires active drain acknowledgments from "
+                "every prefill rank. Enable deferred decode KV release on prefill "
+                "and use a peer version that advertises this capability.",
+            )
+            self.conclude_state = KVPoll.Failed
+            self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
+            self.ensure_abort_notified()
+            self.invalidate_cached_bootstrap_infos()
+            self.bootstrap_infos = None
 
     def invalidate_cached_bootstrap_infos(self) -> None:
         with self.kv_mgr.connection_lock:
@@ -3853,6 +3915,9 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         system_dp_rank = data["system_dp_rank"]
         rank_ip = data["rank_ip"]
         rank_port = int(data["rank_port"])
+        drain_ack_enabled = data.get("drain_ack_enabled")
+        if drain_ack_enabled is not None and type(drain_ack_enabled) is not bool:
+            return web.Response(text="drain_ack_enabled must be a boolean", status=400)
         page_size = int(data["page_size"])
         kv_cache_dtype = data["kv_cache_dtype"]
         kv_layout = data.get("kv_layout")
@@ -3967,6 +4032,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                drain_ack_enabled=drain_ack_enabled,
             )
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
@@ -4072,7 +4138,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = dataclasses.asdict(bootstrap_info)
+        if bootstrap_info.drain_ack_enabled is None:
+            payload.pop("drain_ack_enabled")
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()

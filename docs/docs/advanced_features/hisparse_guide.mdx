@@ -6,15 +6,15 @@ metatags:
 
 HiSparse reduces per-request GPU memory consumption during the decode phase by maintaining only a small "hot" KV buffer on GPU while keeping complete KV data in CPU pinned memory. Combined with PD disaggregation, it enables significantly higher decode concurrency.
 
-> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Additionally, HiSparse currently requires **PD disaggregation mode** and is enabled on the **decode instance** only.
+> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, GLM-5.3-Flash, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Additionally, HiSparse currently requires **PD disaggregation mode** and is enabled on the **decode instance** only.
 
 ## Why HiSparse?
 
 In long-context LLM inference, each decoding request holds a full-length KV cache on GPU, limiting the number of concurrent requests a decode instance can serve. HiSparse addresses this by:
 
-- **Reducing GPU memory per request**: Each request occupies only a fixed-size device buffer (e.g., 4KB tokens) instead of the full sequence length.
+- **Reducing GPU memory per request**: Each request occupies only a fixed-size device buffer (e.g., 4096 tokens) instead of the full sequence length.
 - **On-demand swap-in**: A CUDA kernel dynamically loads the top-k most relevant KV entries from host memory based on attention scores.
-- **Transparent to prefill**: HiSparse is entirely a decode-side optimization; the prefill instance requires no changes.
+- **Decode-side storage**: Enable HiSparse only on decode. The optional shared-memory transfer path requires configuration on both prefill and decode.
 
 ## Design Overview
 
@@ -32,19 +32,18 @@ Each decode step follows this flow:
 
 ### PD Disaggregation Integration (Direct-to-Host)
 
-In PD disaggregation mode, the prefill instance transfers KV cache directly into the decode instance's host pool via RDMA, bypassing the GPU entirely on the decode side. This eliminates the transient GPU memory spike during KV transfer and removes the staging DMA step.
+In PD disaggregation mode, prefill transfers KV directly into decode's pinned host pool, without a temporary destination GPU KV buffer. Use a host-memory-capable transfer backend, such as NIXL or Mooncake with RDMA. On the same Linux/CUDA node, NIXL also supports an optional [shared-memory D2H path](#intra-node-kv-transfer-with-shared-memory).
 
-```
-Prefill GPU  ──RDMA──▶  Decode Host Pool (CPU pinned memory)
-                              │
-                              ▼
-                     alloc device buffer (4KB)
-                              │
-                              ▼
-                     swap-in kernel (on-demand top-k)
+```text
+Prefill GPU ── RDMA or intra-node SHM (D2H) ──▶ Decode pinned host KV
+                                                          │
+                                                          ▼
+                                               GPU hot buffer (top-k)
 ```
 
 For DeepSeek V4, the direct-to-host path writes only C4 KV into the decode host pool. The c4_indexer and C128 KV remain device-to-device transfers.
+
+HiSparse host receive requires `SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE=1` (the default) and a backend supporting drain acknowledgments. Startup rejects unsupported configurations. After an in-flight transfer is aborted, decode retains published host destinations until all ranks confirm drain; a timeout or peer disconnect alone does not make those pages reusable.
 
 ## Server Arguments
 
@@ -163,7 +162,84 @@ python3 -m sglang.launch_server \
     --hisparse-config='{"top_k": 2048, "device_buffer_size": 6144, "host_to_device_ratio": 10, "swap_in_block_size": 960}'
 ```
 
-> **Note**: For DSA models, `--kv-cache-dtype` defaults to `auto`, which resolves to `fp8_e4m3` on SM100+ (Blackwell) and on MI355X (gfx950) with AITER enabled and the `triton` or `tilelang` DSA backends, and `bfloat16` elsewhere. Pass `--kv-cache-dtype bfloat16` to keep a BF16 KV cache. The DSA decode backend is automatically selected based on KV dtype (`bfloat16` → `flashmla_sparse`, `fp8_e4m3` → `flashmla_kv`), except for GLM DSA models on SM120/SM121 with `fp8_e4m3`, which use `flashinfer_sparse_mla`. DSA backend flags apply only to DSA models; DeepSeek V4 uses its own `dsv4` attention backend.
+> **Note**: For DSA models, `--kv-cache-dtype` defaults to `auto`, which resolves to `fp8_e4m3` on SM100+ (Blackwell) and on MI355X (gfx950) with AITER enabled and the `triton` or `tilelang` DSA backends, and `bfloat16` elsewhere. Pass `--kv-cache-dtype bfloat16` to keep a BF16 KV cache. CUDA FP8 KPool models such as GLM-5.3-Flash require TileLang for both DSA phases with HiSparse; see [backend selection](#key-notes). DSA backend flags do not apply to DeepSeek V4, which uses its own `dsv4` attention backend.
+
+### Intra-node KV transfer with shared memory
+
+Set `SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM=1` on **both P and D** with `--disaggregation-transfer-backend nixl`. The prefill process maps the decode process’s pinned host KV pool and writes DSA KV directly into its pages using CUDA D2H. GPU-resident KDA state and completion notifications continue through NIXL. The KV copy does not require RDMA. Leaving the variable unset preserves the existing NIXL path.
+
+Requirements:
+
+- Linux/NVIDIA CUDA, with both processes on the same node, in the same network namespace, and running under the same user ID.
+- Matching attention TP sizes, PP1/DCP1, and compatible flat MLA/DSA host KV layouts on both peers.
+- No staging buffer or draft KV. This shared-memory path does not support speculative decoding.
+- Keep deferred decode KV release enabled on both peers. Incompatible SHM layouts are rejected during bootstrap; transient socket failures can retry.
+
+For hybrid models such as GLM-5.3-Flash, only DSA KV uses host storage; KDA recurrent state remains on GPU. With FP8 KV and `index_kpool > 1`, CUDA HiSparse selects TileLang by default and rejects explicitly incompatible DSA backends. Configure both phases as TileLang on **P and D** so their KV layouts match.
+
+The following example uses 8 × H200, P on GPUs 0–3 and D on GPUs 4–7, with TP4/EP4 and no speculative decoding. Replace the model path with your local GLM-5.3-Flash weights. Run each command in a separate terminal. UCX loopback and CUDA IPC carry the remaining intra-node NIXL traffic.
+
+```bash Prefill
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM=1 \
+SGLANG_DISAGGREGATION_NIXL_BACKEND=UCX \
+UCX_NET_DEVICES=lo \
+UCX_TLS=tcp,cuda_copy,cuda_ipc,self,sm \
+sglang serve \
+  --model-path /path/to/GLM-5.3-Flash \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 4 \
+  --moe-runner-backend triton \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --linear-attn-prefill-backend triton \
+  --linear-attn-decode-backend triton \
+  --mem-fraction-static 0.75 \
+  --max-running-requests 48 \
+  --cuda-graph-max-bs-decode 48 \
+  --chunked-prefill-size 8192 \
+  --cuda-graph-backend-prefill breakable \
+  --disaggregation-transfer-backend nixl \
+  --disaggregation-mode prefill \
+  --disaggregation-bootstrap-port 8998 \
+  --nccl-port 29500 \
+  --host 127.0.0.1 \
+  --port 31000
+```
+
+```bash Decode
+CUDA_VISIBLE_DEVICES=4,5,6,7 \
+SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM=1 \
+SGLANG_DISAGGREGATION_NIXL_BACKEND=UCX \
+UCX_NET_DEVICES=lo \
+UCX_TLS=tcp,cuda_copy,cuda_ipc,self,sm \
+sglang serve \
+  --model-path /path/to/GLM-5.3-Flash \
+  --trust-remote-code \
+  --tp-size 4 \
+  --ep-size 4 \
+  --moe-runner-backend triton \
+  --kv-cache-dtype fp8_e4m3 \
+  --dsa-prefill-backend tilelang \
+  --dsa-decode-backend tilelang \
+  --linear-attn-prefill-backend triton \
+  --linear-attn-decode-backend triton \
+  --mem-fraction-static 0.75 \
+  --max-running-requests 48 \
+  --cuda-graph-max-bs-decode 48 \
+  --enable-hisparse \
+  --hisparse-config '{"top_k":2048,"device_buffer_size":4096,"host_to_device_ratio":2,"swap_in_block_size":960}' \
+  --disaggregation-transfer-backend nixl \
+  --disaggregation-mode decode \
+  --disaggregation-decode-host-receive-threshold 1 \
+  --nccl-port 29501 \
+  --host 127.0.0.1 \
+  --port 32000
+```
+
+Connect a [PD router](/docs/advanced_features/pd_disaggregation#router-integration) to `http://127.0.0.1:31000` and `http://127.0.0.1:32000`, using the same model path as its model ID.
 
 ### MiniMax M3
 
@@ -204,10 +280,9 @@ python3 -m sglang.benchmark.serving \
 
 ### Key Notes
 
-- The prefill instance does not need `--enable-hisparse`; it is unaware of HiSparse.
+- Set `--enable-hisparse` only on decode. For intra-node KV transfer through shared memory, set `SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM=1` on both peers.
 - On the decode instance, `--enable-hisparse` is required for HiSparse; `--hisparse-config` is optional and falls back to the defaults listed above.
-- For DSA models, `--kv-cache-dtype bfloat16` uses `flashmla_sparse`, and `--kv-cache-dtype fp8_e4m3` uses `flashmla_kv`.
-- On SM120/SM121 (e.g. RTX PRO 6000, RTX 5090) with GLM DSA models and `--kv-cache-dtype fp8_e4m3`, both DSA backends resolve to `flashinfer_sparse_mla`, which is the only DSA kernel available on that architecture. HiSparse accepts it there; no extra flag is needed.
+- On CUDA, BF16 DSA HiSparse defaults to `flashmla_sparse`. FP8 KPool models with tail columns, such as GLM-5.3-Flash (`index_kpool > 1`), default to `tilelang` for both phases; incompatible explicit choices fail during argument resolution. Other FP8 DSA models retain `flashmla_kv` defaults, except GLM DSA on SM120/SM121 without KPool tails, which defaults to `flashinfer_sparse_mla`. ROCm and XPU retain their platform-specific backend selection.
 - For DeepSeek V4, DSA backend flags are not applicable. DeepSeek V4 uses the `dsv4` attention backend and `fp8_e4m3` KV cache by default.
 - `host_to_device_ratio` should be configured based on the host machine's available memory. For example:
   - **~1 TB** host memory → `host_to_device_ratio: 5`

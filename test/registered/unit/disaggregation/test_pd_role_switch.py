@@ -373,13 +373,9 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
         # ABORT for an unknown room takes the "ignoring" branch and still
         # ACKs, giving a side-effect-free probe of the receive loop.
         m.request_status = {}
+        m._socket_lock = threading.Lock()
         m._socket_send_locks = {}
-
-        def _connect(endpoint, is_ipv6=False):
-            m._socket_send_locks.setdefault(endpoint, threading.Lock())
-            return m._connect.return_value
-
-        m._connect = MagicMock(side_effect=_connect)
+        m._connect = MagicMock()
         self.m = m
         self._push = self._ctx.socket(zmq.PUSH)
         self._push.connect(f"tcp://127.0.0.1:{port}")

@@ -47,6 +47,8 @@ class _ConcreteReceiver(CommonKVReceiver):
 def _manager(manager_class=CommonKVManager):
     """Construct control-plane state without creating an engine or worker threads."""
     manager = manager_class.__new__(manager_class)
+    manager.shm_enabled = False
+    manager.shm_descriptor = None
     manager.request_status = {}
     manager.prefill_response_tracker = {}
     manager.required_prefill_response_num_table = {}
@@ -88,6 +90,7 @@ def _fetching_receiver(connection_pool):
         connection_pool=connection_pool,
         connection_lock=threading.Lock(),
         is_mla_backend=False,
+        kv_args=SimpleNamespace(requires_host_drain=False),
     )
     receiver.bootstrap_addr = "prefill:8998"
     receiver.bootstrap_room = 1
@@ -120,6 +123,62 @@ class TestReceiverConnectionPool(CustomTestCase):
             connection_pool["prefill:8998_0_0_0"],
             receiver._connection_pool_entries["prefill:8998_0_0_0"],
         )
+
+    def test_host_receive_requires_active_drain_on_every_prefill_rank(self):
+        """Missing or disabled remote ACK support must fail before host publish."""
+        for required, active in (
+            (True, True),
+            (True, False),
+            (True, None),
+            (False, None),
+        ):
+            with self.subTest(required=required, active=active):
+                rows = [
+                    {
+                        "rank_ip": "10.0.0.1",
+                        "rank_port": 2001,
+                        "drain_ack_enabled": True,
+                    },
+                    {"rank_ip": "10.0.0.2", "rank_port": 2002},
+                ]
+                if active is not None:
+                    rows[1]["drain_ack_enabled"] = active
+                receiver = _fetching_receiver({"prefill:8998_0_0_0": rows})
+                receiver.conclude_state = None
+                receiver.kv_mgr.kv_args = SimpleNamespace(requires_host_drain=required)
+                receiver.kv_mgr.record_failure = Mock()
+                receiver.kv_mgr.update_status = Mock()
+                receiver.kv_mgr.enable_deferred_decode_kv_release = True
+                receiver.kv_mgr.local_ip, receiver.kv_mgr.rank_port = "127.0.0.1", 5000
+                receiver.init_time = None
+                receiver._abort_generation = None
+                receiver.abort_notified = False
+                receiver.encode_to_prefill = legacy.encode
+                sockets = {row["rank_port"]: Mock() for row in rows}
+                receiver._connect_to_bootstrap_server = lambda info: (
+                    sockets[info["rank_port"]],
+                    threading.Lock(),
+                )
+                receiver._setup_bootstrap_infos()
+                if required and active is not True:
+                    self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+                    self.assertIsNone(receiver.bootstrap_infos)
+                    self.assertFalse(receiver.kv_mgr.connection_pool)
+                    receiver.ensure_abort_notified()
+                    for sock in sockets.values():
+                        sock.send_multipart.assert_called_once_with(
+                            [b"ABORT", b"1", b"127.0.0.1", b"5000"]
+                        )
+                    receiver.kv_mgr.record_failure.assert_called_once()
+                    self.assertIn(
+                        "drain acknowledgments",
+                        receiver.kv_mgr.record_failure.call_args.args[1],
+                    )
+                else:
+                    self.assertEqual(receiver.bootstrap_infos, rows)
+                    receiver.kv_mgr.record_failure.assert_not_called()
+                    for sock in sockets.values():
+                        sock.send_multipart.assert_not_called()
 
     @patch("sglang.srt.disaggregation.common.conn.time.time", return_value=3.0)
     def test_waiting_timeout_invalidates_cached_generation(self, _mock_time):
@@ -164,6 +223,7 @@ class TestReceiverControlMessages(CustomTestCase):
             kv_data_lens=[256],
             kv_item_lens=[16],
             kv_data_mem_kinds=["VRAM"],
+            dsa_kv_format=None,
             kv_layer_ids=[7],
             aux_data_ptrs=[0x2000],
             aux_item_lens=[64],

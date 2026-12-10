@@ -236,9 +236,8 @@ def _jit_sparse_module(
     skip_io: bool = False,
     pass_through_device_locs: bool = False,
     late_bound_host_base: bool = False,
+    num_tail_slots: int = 0,
 ) -> Module:
-    # The four bool flags are compile-time kernel flags; the all-False
-    # private-host instantiation stays byte-identical.
     template_args = make_cpp_args(
         block_size,
         num_top_k,
@@ -251,6 +250,7 @@ def _jit_sparse_module(
         skip_io,
         pass_through_device_locs,
         late_bound_host_base,
+        num_tail_slots,
     )
     cache_args = make_cpp_args(
         item_size_bytes,
@@ -265,6 +265,7 @@ def _jit_sparse_module(
         skip_io,
         pass_through_device_locs,
         late_bound_host_base,
+        num_tail_slots,
     )
     return load_jit(
         "sparse_cache",
@@ -361,11 +362,26 @@ def _load_cache_to_device_buffer_mla(
     skip_io: bool,
     device_locs: torch.Tensor | None,
     host_binding: torch.Tensor | None,
+    num_tail_slots: int = 0,
 ) -> None:
     assert hot_buffer_size >= num_top_k, (
         f"hot_buffer_size ({hot_buffer_size}) must be >= num_top_k ({num_top_k})"
     )
 
+    if (
+        top_k_tokens.ndim != 2
+        or top_k_tokens.shape[1] != num_top_k
+        or top_k_device_locs.shape != top_k_tokens.shape
+        or top_k_tokens.dtype != torch.int32
+        or top_k_device_locs.dtype != torch.int32
+        or top_k_tokens.stride(1) != 1
+        or top_k_device_locs.stride(1) != 1
+    ):
+        raise ValueError(
+            "HiSparse top-k must be int32 [batch, num_top_k] with contiguous columns."
+        )
+    if not 0 <= num_tail_slots < num_top_k:
+        raise ValueError("HiSparse tail slots must be in [0, num_top_k).")
     record_miss_plan = miss_src is not None
     # Both extra sources are opt-in per caller: passing the tensor compiles that
     # branch in, omitting it keeps the two-source private-host kernel.
@@ -382,6 +398,7 @@ def _load_cache_to_device_buffer_mla(
         skip_io=skip_io,
         pass_through_device_locs=pass_through_device_locs,
         late_bound_host_base=late_bound_host_base,
+        num_tail_slots=num_tail_slots,
     )
 
     empty = torch.empty(0, device=top_k_tokens.device)
@@ -472,8 +489,12 @@ def load_cache_to_device_buffer_mla(
     skip_io: bool = False,
     device_locs: torch.Tensor | None = None,
     host_binding: torch.Tensor | None = None,
+    num_tail_slots: int = 0,
 ) -> None:
     """Generic MLA hisparse swap-in: device + host both linear (stride=item_size_bytes).
+
+    num_tail_slots counts trailing KPool columns, valid independently of the
+    ordinary top-k prefix for short sequences.
 
     Optional miss_src/miss_dst/miss_count record the miss plan for replay by
     copy_cache_planned_mla; skip_io elides only the KV bytes (timing probe, or the
@@ -514,6 +535,7 @@ def load_cache_to_device_buffer_mla(
         miss_dst=miss_dst,
         miss_count=miss_count,
         skip_io=skip_io,
+        num_tail_slots=num_tail_slots,
     )
 
 

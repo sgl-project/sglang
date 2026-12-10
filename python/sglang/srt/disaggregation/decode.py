@@ -887,8 +887,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
 
     def _init_kv_manager(self) -> CommonKVManager:
+        kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
+        # HiSparse receives directly into host pages. A timeout cannot prove
+        # remote writes have stopped, so the backend must acknowledge drain.
+        if self.scheduler.enable_hisparse and (
+            not envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.get()
+            or not kv_manager_class.supports_deferred_decode_kv_release
+        ):
+            raise ValueError(
+                "HiSparse decode host receive requires transfer drain acknowledgments: "
+                "enable SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE and use "
+                "a backend supporting deferred decode KV release."
+            )
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
         kv_args = kv_args_class()
+        kv_args.requires_host_drain = self.scheduler.enable_hisparse
 
         attn_tp_size = get_parallel().attn_tp_size
         kv_args.engine_rank = self.tp_rank % (attn_tp_size)
@@ -962,6 +975,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         )
         if self.transfer_backend == TransferBackend.NIXL:
             kv_args.kv_data_mem_kinds = kv_data_mem_kinds
+            if (
+                envs.SGLANG_DISAGGREGATION_NIXL_INTRA_NODE_SHM.get()
+                and self.scheduler.enable_hisparse
+            ):
+                kv_args.shm_pool = transfer_kv_pool
         setup_page_row_kv_args(
             kv_args,
             token_to_kv_pool=self.token_to_kv_pool,
@@ -1131,7 +1149,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         kv_args.ib_device = get_disagg().disaggregation_ib_device
         kv_args.gpu_id = get_device().gpu_id
-        kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
         kv_manager = kv_manager_class(
             kv_args,
             DisaggregationMode.DECODE,
@@ -3736,6 +3753,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         )
         kv_manager._staging_handler = self.staging_handler
 
+    def _requires_host_drain(self, decode_req: DecodeRequest) -> bool:
+        # HiSparse receives KV directly into its own host pool, independently
+        # of the HiCache host-staging path.
+        return self.scheduler.enable_hisparse or (
+            self.enable_host_receive and decode_req.host_staged
+        )
+
     def _is_host_destination(self, decode_req: DecodeRequest) -> bool:
         return self.enable_host_receive and decode_req.host_staged
 
@@ -3863,7 +3887,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     [decode_req.req],
                     decode_req.req.return_logprob,
                 )
-                requires_host_drain = self._is_host_destination(decode_req)
+                requires_host_drain = self._requires_host_drain(decode_req)
                 deferred_release_enabled = (
                     self.enable_deferred_kv_release
                     and decode_req.kv_receiver.kv_mgr.enable_deferred_decode_kv_release
@@ -3883,6 +3907,10 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     # already hold destinations; this path always reaches
                     # _do_release, which clears the tracker.
                     decode_req.kv_receiver.ensure_abort_notified(force_arm=True)
+                if self.scheduler.enable_hisparse and deferred_release_enabled:
+                    # No notified peer means metadata was never published; no
+                    # remote write can still reference these host pages.
+                    requires_host_drain = decode_req.kv_receiver.abort_notified
                 failed.append(
                     (
                         i,
@@ -4074,6 +4102,13 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             and receiver.kv_mgr.enable_deferred_decode_kv_release
         ):
             return True
+        if self.scheduler.enable_hisparse:
+            if decode_req.awaiting_publish or decode_req.pending_metadata is not None:
+                return True
+            receiver.ensure_abort_notified(force_arm=True)
+            return receiver.kv_mgr.is_abort_release_safe(
+                decode_req.req.bootstrap_room, self._required_abort_acks(decode_req)
+            )
         if self._is_host_destination(decode_req):
             return receiver.is_abort_release_safe()
         hold = next(
@@ -4141,9 +4176,15 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         ready = []
         releases = list(self._deferred_releases.items())
         for decode_req, _, deadline, _, required_acks in releases:
-            if self._is_host_destination(decode_req):
+            if self._requires_host_drain(decode_req):
                 # A timeout cannot prove that a remote write has stopped.
-                is_drained = decode_req.kv_receiver.is_abort_release_safe()
+                is_drained = (
+                    decode_req.kv_receiver.kv_mgr.is_abort_release_safe(
+                        decode_req.req.bootstrap_room, required_acks
+                    )
+                    if self.scheduler.enable_hisparse
+                    else decode_req.kv_receiver.is_abort_release_safe()
+                )
                 is_ready = is_drained
             else:
                 is_drained = decode_req.kv_receiver.kv_mgr.is_abort_release_safe(

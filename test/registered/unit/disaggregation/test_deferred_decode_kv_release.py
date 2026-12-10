@@ -950,8 +950,51 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
         world_size.start()
         self.addCleanup(world_size.stop)
 
+    def test_host_receive_rejects_missing_drain_support_at_startup(self):
+        """An unsupported backend must fail before allocating transfer buffers."""
+        from sglang.srt.disaggregation.base.conn import BaseKVManager
+        from sglang.srt.disaggregation.fake.conn import FakeKVManager
+        from sglang.srt.disaggregation.nixl.conn import NixlKVManager
+
+        class ReachedBufferSetup(Exception):
+            pass
+
+        for hisparse, deferred, backend, rejected in (
+            (True, False, CommonKVManager, True),
+            (True, True, FakeKVManager, True),
+            (True, True, BaseKVManager, True),
+            (True, True, NixlKVManager, False),
+            (False, False, FakeKVManager, False),
+        ):
+            with self.subTest(hisparse=hisparse, deferred=deferred, backend=backend):
+                queue = decode_mod.DecodePreallocQueue.__new__(
+                    decode_mod.DecodePreallocQueue
+                )
+                queue.scheduler = SimpleNamespace(enable_hisparse=hisparse)
+                queue.transfer_backend = "fake"
+
+                def get_class(transfer_backend, kind):
+                    if kind == decode_mod.KVClassType.MANAGER:
+                        return backend
+                    raise ReachedBufferSetup
+
+                with (
+                    patch.object(decode_mod, "get_kv_class", side_effect=get_class),
+                    decode_mod.envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(
+                        deferred
+                    ),
+                ):
+                    if rejected:
+                        with self.assertRaisesRegex(ValueError, "HiSparse.*drain"):
+                            queue._init_kv_manager()
+                    else:
+                        with self.assertRaises(ReachedBufferSetup):
+                            queue._init_kv_manager()
+
     def _queue(self, mgr, log):
         q = _make_pop_queue()
+        q.scheduler.enable_hisparse = True
+        q.deferred_kv_release_timeout = -1
         q.request_retirer = release_only_retirer(
             q.tree_cache,
             SimpleNamespace(
@@ -972,6 +1015,9 @@ class TestHiSparseDestinationFollowsTheHold(CustomTestCase):
         ):
             q.move_transferred(IndexedReqList(ListKind.WAITING))
             at_failure = list(log)
+            # A deadline cannot make HiSparse host pages safe to reuse.
+            q.resolve_deferred_releases()
+            self.assertEqual(log, at_failure)
             generation = mgr.register_deferred_abort_room(room)
             for prefill_rank in (0, 1):
                 mgr.note_abort_ack(room, prefill_rank, generation)
