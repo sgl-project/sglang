@@ -40,6 +40,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.bailing_moe import BailingMoEBlock, BailingMoEForCausalLM
 from sglang.srt.models.bailing_moe_linear import (
     BailingMoELinearDecoderLayer,
@@ -51,7 +52,6 @@ from sglang.srt.models.bailing_moe_v3 import (
 from sglang.srt.models.bailing_moe_v3 import (
     BailingMoeV3ForCausalLM,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
 
@@ -80,7 +80,6 @@ class BailingMoEModelNextN(nn.Module):
         self.end_layer = 1
         self.total_num_layers = 1
         self.vocab_size = config.vocab_size
-        config.for_nextn_model = True
 
         if quant_config is not None and quant_config.get_name() == "modelopt_fp4":
             logger.debug(
@@ -219,6 +218,13 @@ class BailingMoeForCausalLMNextN(nn.Module):
             return 0
         return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config)
 
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        # The MTP layer's limits sit after the target decoder layers' entries.
+        if not _is_bailing_moe_v3_config(hf_config):
+            return ()
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(hf_config)
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -268,6 +274,11 @@ class BailingMoeForCausalLMNextN(nn.Module):
         # that enables KDA-style layers on NextN doesn't hit AttributeError.
         BailingMoeV3ForCausalLM.weight_direct_load(param, loaded_weight)
 
+    def _resolve_shared_expert_weight_name(self, weight_name: str) -> str:
+        return BailingMoeV3ForCausalLM._resolve_shared_expert_weight_name(
+            self, weight_name
+        )
+
     @torch.no_grad()
     def forward(
         self,
@@ -275,6 +286,8 @@ class BailingMoeForCausalLMNextN(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
+        if getattr(self.config, "is_vl_nextn", False):
+            positions = forward_batch.mrope_positions
         hidden_states = self.model(input_ids, positions, forward_batch)
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch

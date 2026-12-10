@@ -598,7 +598,7 @@ def softmax_temp_flashinfer(
             "softmax_temp_flashinfer requires flashinfer.sampling.softmax, "
             "which is unavailable in this environment"
         )
-    num_rows, vocab = logits.shape[0], logits.shape[-1]
+    num_rows = logits.shape[0]
     bs = num_rows // rows_per_request
     assert bs * rows_per_request == num_rows, (
         f"num_rows {num_rows} not divisible by rows_per_request {rows_per_request}"

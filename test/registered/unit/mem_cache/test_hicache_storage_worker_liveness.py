@@ -26,9 +26,9 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
-register_cpu_ci(est_time=70, suite="base-a-test-cpu")
+register_cpu_ci(est_time=118, suite="base-a-test-cpu")
 
 PAGE = 2
 
@@ -264,9 +264,7 @@ def _two_rank_stop_drains_in_flight_transfers(rank, rendezvous):
 class TestStorageWorkersAcrossRanks(unittest.TestCase):
     def _spawn(self, fn):
         with tempfile.TemporaryDirectory(prefix="hicache-workers-") as directory:
-            torch.multiprocessing.spawn(
-                fn, args=(f"{directory}/store",), nprocs=2, join=True
-            )
+            fork_ranks(fn, args=(f"{directory}/store",), nprocs=2)
 
     def test_backend_failures_keep_the_ack_sequence(self):
         self._spawn(_two_rank_backend_failures_keep_the_ack_sequence)
@@ -346,6 +344,8 @@ class TestHostResourceRelease(CustomTestCase):
                 cache.cache_controller = cc
                 cache.linker = None
                 cache.host_pool_group = SimpleNamespace(destroy=buffer.clear)
+                cache._pending_restore_backups = []
+                cache._backup_copy_events = []
 
                 def backup():
                     cc.storage_stop_event.wait()
