@@ -36,35 +36,46 @@ class NPUSwiglu(BaseActivation):
 _NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
 
 
-def _is_clipped_swiglu_unavailable(exc: Exception) -> bool:
-    """Return True only when the runtime/CANN/SoC lacks npu_clipped_swiglu."""
+def _is_fatal_clipped_swiglu_error(exc: Exception) -> bool:
+    """Return True for OOM or device/execution faults that must re-raise."""
     if isinstance(exc, torch.OutOfMemoryError):
-        return False
+        return True
     msg = str(exc).lower()
-    if "aclnnclippedswiglu" in msg and (
-        "libopapi" in msg
-        or "get aclnnclippedswiglu" in msg
-        or "function not found" in msg
-        or "aclnnclippedswiglu not found" in msg
-        or "aclnnclippedswiglugetworkspacesize not found" in msg
-    ):
-        return True
-    if (
-        "could not run" in msg
-        and "npu_clipped_swiglu" in msg
-        and ("'privateuse1' backend" in msg or "'npu' backend" in msg)
-    ):
-        return True
     return any(
         marker in msg
         for marker in (
-            "unsupported on this cann",
-            "unsupported on this soc",
-            "unsupported soc",
-            "unsupported cann",
-            "does not support this soc",
+            "out of memory",
+            "oom",
+            "aicore",
+            "507015",
+            "stream not found",
+            "invalid stream",
+            "161001",
+            "aclnn_err_param_nullptr",
         )
     )
+
+
+def _probe_clipped_swiglu_support(
+    clipped_op, hidden_states: torch.Tensor, limit_val: float
+) -> bool:
+    """Probe with a minimal contiguous (1, 2) tensor to test device/CANN support."""
+    try:
+        probe = hidden_states.new_zeros((1, 2))
+        clipped_op(
+            probe,
+            alpha=1.0,
+            limit=limit_val,
+            bias=0.0,
+            interleaved=False,
+        )
+    except torch.OutOfMemoryError:
+        raise
+    except (RuntimeError, NotImplementedError, TypeError) as probe_exc:
+        if _is_fatal_clipped_swiglu_error(probe_exc):
+            raise
+        return False
+    return True
 
 
 def try_npu_clipped_swiglu(
@@ -87,7 +98,8 @@ def try_npu_clipped_swiglu(
         return None
 
     cache_key = (getattr(hidden_states.device, "index", None), hidden_states.dtype)
-    if _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key) is False:
+    cached = _NPU_CLIPPED_SWIGLU_SUPPORT.get(cache_key)
+    if cached is False:
         return None
 
     try:
@@ -98,9 +110,24 @@ def try_npu_clipped_swiglu(
             bias=0.0,
             interleaved=False,
         )
-    except (RuntimeError, NotImplementedError) as exc:
-        if _is_clipped_swiglu_unavailable(exc):
+    except (RuntimeError, NotImplementedError, TypeError) as exc:
+        if _is_fatal_clipped_swiglu_error(exc):
+            raise
+        if isinstance(exc, TypeError):
             _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
+            return None
+        if cached is not True:
+            if not _probe_clipped_swiglu_support(clipped_op, hidden_states, limit_val):
+                _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
+                return None
+            _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
+        if isinstance(exc, NotImplementedError):
+            return None
+        msg = str(exc).lower()
+        if any(
+            marker in msg
+            for marker in ("unsupported", "not support", "not implement", "unimplement")
+        ):
             return None
         raise
 
