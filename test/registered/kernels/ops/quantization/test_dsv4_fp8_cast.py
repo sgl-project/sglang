@@ -203,6 +203,10 @@ class TestDsv4RecoveredFp8Cache(CustomTestCase):
                     got, _ = reader(q, cache, indices, 1, cache, indices, 1, 1.0)
                 self.assertTrue(torch.equal(got, expected))
 
+    @unittest.skipUnless(
+        torch.version.hip is not None and int(torch.version.hip.split(".")[0]) >= 7,
+        "TileLang numerical coverage requires ROCm 7 rocWMMA headers",
+    )
     def test_tilelang_indexer_reader_roundtrip(self):
         from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
             tilelang_fp8_paged_mqa_logits,
