@@ -161,7 +161,9 @@ class NemotronShortcutLayout:
 def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     """Index-key width when SDSA serves this model's attention, else None. The
     MTP draft's attention is dense, so its KV pool has no index cache."""
-    if hf_config.architectures[0] == MTP_ARCH:
+    if not isinstance(hf_config, PretrainedConfig):
+        return None
+    if (hf_config.architectures or [None])[0] == MTP_ARCH:
         return None
     text_config = hf_config.get_text_config()
     if is_nemotron_shortcut_text_config(text_config):
@@ -169,11 +171,22 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
     return None
 
 
+def _is_nemotron_shortcut_config(config: PretrainedConfig) -> bool:
+    return is_nemotron_shortcut_text_config(config.get_text_config())
+
+
+def _nemotron_shortcut_layout(config: PretrainedConfig) -> NemotronShortcutLayout:
+    return NemotronShortcutLayout(config.get_text_config())
+
+
+# The predicate and view unwrap the text config themselves instead of setting
+# unwrap_text_config: the registry would then call get_text_config() on every
+# unregistered config, including ones that are not PretrainedConfig.
 register_linear_attn_model(
     LinearAttnModelSpec(
         config_class=PretrainedConfig,
-        config_predicate=is_nemotron_shortcut_text_config,
-        config_view=NemotronShortcutLayout,
+        config_predicate=_is_nemotron_shortcut_config,
+        config_view=_nemotron_shortcut_layout,
         backend_class_name=(
             "sglang.srt.layers.attention.linear.gdp_backend.GDPAttnBackend"
         ),
@@ -181,7 +194,6 @@ register_linear_attn_model(
         uses_mamba_radix_cache=True,
         support_mamba_cache=True,
         support_mamba_cache_extra_buffer=True,
-        unwrap_text_config=True,
         full_attn_backend_factory_name=(
             "sglang.srt.layers.attention.sdsa_backend.create_sdsa_backend"
         ),

@@ -124,6 +124,11 @@ class TestLayout(CustomTestCase):
             result is not None and isinstance(result[1], NemotronShortcutLayout)
         )
 
+    def test_registry_skips_configs_without_get_text_config(self):
+        # Other models' tests pass plain namespaces for hf_config.
+        fake = SimpleNamespace(architectures=["SomeOtherModel"])
+        self.assertIsNone(get_linear_attn_spec(fake))
+
     def test_state_shape_shards_every_conv_block_by_head(self):
         config = _text_config()
         for tp in (1, 2, 4):
@@ -167,6 +172,8 @@ class TestSdsaGating(CustomTestCase):
         other = _Config(architectures=["SomeOtherModel"])
         other.text_config = PretrainedConfig(index_topk=2048, index_head_dim=128)
         self.assertIsNone(sdsa_index_head_dim(other))
+        # The KV-pool builder asks for every hybrid model, some with fake configs.
+        self.assertIsNone(sdsa_index_head_dim(SimpleNamespace()))
 
     def test_mtp_draft_has_no_index_cache(self):
         # The draft's attention is dense; its KV pool and memory budget must agree.
