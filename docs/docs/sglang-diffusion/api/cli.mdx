@@ -104,7 +104,8 @@ Use `sglang generate --help` and `sglang serve --help` for the full argument lis
 - `--warmup-mode {off|request|server}`: control startup warmup for `sglang serve`; `off` skips warmup, `request` primes the request path, and `server` runs a full synthetic server warmup before serving traffic
 - `--enable-torch-compile {true|false}`: compile native diffusion hot paths. When no warmup mode is configured, this also enables server warmup so first real requests do not pay compile latency.
 - `--offload-during-compile {true|false}`: when compile warmup is active, temporarily layerwise-offload DiT weights and move resident non-DiT components off-device so `max-autotune` fits on tighter-memory GPUs; the configured serving residency is restored before real traffic. Skipped under existing layerwise offload, Cache-DiT, or FSDP.
-- `--enable-breakable-cuda-graph {true|false}`: capture supported DiT forwards as breakable CUDA graph segments to reduce launch overhead. Each served shape is captured separately at warmup: pass every served resolution in `--warmup-resolutions` (and the frame count in `--warmup-num-frames` for video), otherwise only the model default shape is captured and other shapes run eager. Unset, it is on for `LTX2TwoStagePipeline` on LTX-2/LTX-2.3 when CUDA serving on GPUs with at least 130 GiB keeps the DiTs resident (server warmup; no torch.compile, Cache-DiT, batching, or `--lora-path`; LTX-2.3 in `resident` mode, its default on those GPUs). On a model outside the validated list it stays enabled with a warning; compare outputs against eager. If the startup warmup captures no graph (the model's denoising stage does not use BCG), the server warns that it runs eager. Warmup captures graphs only at the warmup request's `quality` level (the default `lossless`, or the level set with `--warmup-sampling-params '{"quality": ...}'`); requests at another level have no captured graph and run eager with their own fusion set. VAE-only request-gated paths are unaffected.
+- `--enable-breakable-cuda-graph {true|false}`: capture supported DiT forwards as breakable CUDA graph segments to reduce launch overhead. Each served shape is captured separately at warmup: pass every served resolution in `--warmup-resolutions` (and the frame count in `--warmup-num-frames` for video), otherwise only the model default shape is captured and other shapes run eager. Unset, it is on for `LTX2TwoStagePipeline` on LTX-2/LTX-2.3 when CUDA serving on GPUs with at least 130 GiB keeps the DiTs resident (server warmup; no torch.compile, Cache-DiT, batching, or `--lora-path`; LTX-2.3 in `resident` mode, its default on those GPUs). On a model outside the validated list it stays enabled with a warning; compare outputs against eager. If the startup warmup captures no graph (the model's denoising stage does not use BCG), the server warns that it runs eager. BCG stores independent graphs for each quality level. The primary warmup uses `lossless` by default or the quality chosen with `--warmup-sampling-params`; unmatched requests run eagerly.
+- `--bcg-extra-warmup-sampling-params JSON [JSON ...]` runs additional sampling configurations at each explicit `--warmup-resolutions` size before the server becomes ready. Each JSON object independently overrides model defaults. For example, a service using a primary lossless single output can also warm lossless two-output requests and high-quality single outputs with `--bcg-extra-warmup-sampling-params '{"quality":"lossless","num_outputs_per_prompt":2}' '{"quality":"high"}'`. Extra captures consume startup time and graph memory.
 - `--bcg-text-buckets {N...}`: prompt-length padding buckets for breakable CUDA graph capture/replay reuse.
 - `--attention-backend {BACKEND}`: attention backend for native SGLang and diffusers pipelines
 - `--enable-vae-conv3d-winograd {true,false}` controls approximate BF16 Winograd decoding for `quality="high"` on eligible Wan2.2 and Cosmos3 VAEs. When omitted, it is enabled only for single-GPU FastWan 5B on Hopper with at least 128 GiB, outside `memory` mode. It trades extra memory and a slower first decode for lower steady-state latency. `exact` and `lossless` never use Winograd, even when explicitly enabled.
@@ -737,6 +738,57 @@ Cancellation waits for active uploads to finish before request cleanup can remov
 their source files. Allow for the storage SDK's timeouts and retries in your
 shutdown grace period. Cancellation does not roll back objects already uploaded;
 use your bucket's lifecycle rules for object retention.
+
+## Light decoders
+
+A light decoder (the TAESD / TAEHV family) decodes latents with a small
+network trained to approximate the model's VAE. It is much cheaper than the
+VAE and loses fine detail, so it never runs unless asked for.
+
+Load one beside the VAE at startup, then choose per request:
+
+```bash
+sglang serve \
+  --model-path Wan-AI/Wan2.1-T2V-1.3B-Diffusers \
+  --light-decoder-path lightx2v/Autoencoders/lighttaew2_1.safetensors
+```
+
+```bash
+curl -s http://127.0.0.1:30000/v1/videos -H "Content-Type: application/json" \
+  -d '{"prompt": "A lighthouse beside a calm ocean", "vae_decoder": "light"}'
+```
+
+- `vae_decoder` is a request field: `"full"` runs the VAE, `"light"` the light
+  decoder. Requests that leave it unset get `--default-vae-decoder` (`full`
+  unless set). `sglang generate` takes `--vae-decoder`.
+- The choice is independent of `quality`. A quality level only governs how a
+  decoder's own math may be optimized; it never switches decoders.
+- A light request does not make the VAE resident or run it. The VAE stays
+  loaded for full requests and for conditioning encodes.
+- `--light-decoder-path` takes a local file or a Hugging Face file reference,
+  as `.safetensors`, `.pth`, `.pt` or `.bin`, full or decoder-only. Encoder
+  weights are ignored, and missing or unexpected decoder weights fail loading.
+- `--light-decoder-arch` names the architecture; most models default to the
+  one that matches their latent space. The decoder runs in fp16 on GPUs.
+
+| Model | Default `--light-decoder-arch` | Weights |
+| --- | --- | --- |
+| Wan2.1, Wan2.2 A14B | `taew2_1` | `lightx2v/Autoencoders/taew2_1.safetensors` |
+| Wan2.2 TI2V 5B | `taew2_2` | `lightx2v/Autoencoders/taew2_2.safetensors` |
+| MiniMax-H3 | `taeh3` | `taeh3.pth` from [madebyollin/taehv](https://github.com/madebyollin/taehv) |
+| HunyuanVideo | `taehv` | `taehv.pth` from madebyollin/taehv |
+| LTX-2 | `taeltx2` | `taeltx_2.pth` from madebyollin/taehv |
+| FLUX.1 | `taef1` | `taef1_decoder.pth` from [madebyollin/taesd](https://github.com/madebyollin/taesd) |
+| FLUX.2 | `taef2` | `taef2_decoder.pth` from madebyollin/taesd |
+
+For Wan2.1, LightX2V's `lightx2v/Autoencoders/lighttaew2_1_v2.safetensors`
+with `--light-decoder-arch lighttaew2_1` is closer to the VAE than `taew2_1`.
+Its checkpoints read the latents before the model's normalization, so they
+need their own architecture name; loading one under `taew2_1` decodes garbage.
+
+Other architectures need `--light-decoder-arch`: `taesd`, `taesdxl`, `taesd3`,
+`taeqi2_1` and `taehv1_5`. A pipeline whose decoding stage cannot use a light
+decoder refuses `--light-decoder-path` at startup.
 
 ## Component Path Overrides
 
