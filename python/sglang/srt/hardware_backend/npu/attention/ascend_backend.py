@@ -64,7 +64,11 @@ from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_MXFP8
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+)
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -452,11 +456,18 @@ class AscendAttnBackend(AttentionBackend):
             ):
                 self.use_native_sdpa = True
         # DSA quantized indexer (quant_lightning_indexer v2) constants, used
-        # to pre-plan the per-batch metadata in init_forward_metadata.
+        # to pre-plan the per-batch metadata in init_forward_metadata. The
+        # pre-plan only serves the v2 op (quant modes 1/3/5); the INT8 recipe
+        # (mode 0) runs the self-contained v1 npu_quant_lightning_indexer op,
+        # which reads none of this metadata, so keep it disabled there.
         self.quant_indexer_enabled = (
             self.use_mla
             and getattr(model_runner.token_to_kv_pool, "index_k_scale_buffer", None)
             is not None
+            and getattr(
+                model_runner.token_to_kv_pool, "indexer_quant_mode", None
+            )
+            in (QUANT_MODE_TOKEN_FP8, QUANT_MODE_MXFP8, QUANT_MODE_MXFP4)
         )
         if self.quant_indexer_enabled:
             from sglang.srt.configs.model_config import (
