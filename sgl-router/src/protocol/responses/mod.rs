@@ -166,6 +166,30 @@ pub(crate) fn reasoning_item(id: &str, text: &str, status: &str, echo: &EchoCont
 /// is interchangeable with the engine's own.
 const REASONING_STATE_PREFIX: &str = "sglang-reasoning-v1.";
 
+/// Maximum decoded UTF-8 byte length of a single `reasoning.encrypted_content`
+/// blob (4 MiB).
+pub(crate) const MAX_REASONING_STATE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum base64 payload length (after [`REASONING_STATE_PREFIX`]) accepted
+/// before base64 decoding (8 MiB). Leaves ample headroom above the ~5.33 MiB
+/// worst-case base64 length of an incompressible 4 MiB zlib stream while
+/// bounding pre-inflate allocations.
+pub(crate) const MAX_REASONING_STATE_B64_CHARS: usize = 8 * 1024 * 1024;
+
+/// Maximum cumulative bytes inflated across all `reasoning.encrypted_content`
+/// blobs in a single `/v1/responses` request (16 MiB). Prevents multi-item
+/// memory and CPU amplification across repeated reasoning items.
+pub(crate) const MAX_TOTAL_REASONING_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Limit failure returned when decoding a `sglang-reasoning-v1.` blob exceeds
+/// the encoded, per-item, or per-request byte ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningStateLimitError {
+    Encoded,
+    Item,
+    Total,
+}
+
 pub(crate) fn encode_reasoning_state(text: &str) -> String {
     use base64::Engine;
     use std::io::Write;
@@ -178,18 +202,84 @@ pub(crate) fn encode_reasoning_state(text: &str) -> String {
     )
 }
 
-/// `None` for a blob this engine family did not produce, or a damaged one.
-pub(crate) fn decode_reasoning_state(blob: &str) -> Option<String> {
+/// Decode a `sglang-reasoning-v1.` blob within both a per-item ceiling and a
+/// caller-tracked request-wide byte budget (`remaining_budget`).
+///
+/// Returns `Ok(None)` for blobs this engine family did not produce (missing
+/// prefix) or damaged payloads (invalid base64, corrupt/truncated zlib, or
+/// non-UTF-8). Returns `Err` when the encoded input or inflated output exceeds
+/// the configured limits.
+///
+/// Bytes inflated before a corrupt-stream error are still charged against
+/// `remaining_budget` so repeated corrupt-trailer payloads cannot amplify CPU
+/// work past the request ceiling.
+pub(crate) fn decode_reasoning_state_with_budget(
+    blob: &str,
+    max_item_bytes: usize,
+    remaining_budget: &mut usize,
+) -> Result<Option<String>, ReasoningStateLimitError> {
     use base64::Engine;
     use std::io::Read;
-    let packed = base64::engine::general_purpose::URL_SAFE
-        .decode(blob.strip_prefix(REASONING_STATE_PREFIX)?)
-        .ok()?;
-    let mut text = String::new();
-    flate2::read::ZlibDecoder::new(&packed[..])
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text)
+
+    let Some(encoded) = blob.strip_prefix(REASONING_STATE_PREFIX) else {
+        return Ok(None);
+    };
+    if encoded.len() > MAX_REASONING_STATE_B64_CHARS {
+        return Err(ReasoningStateLimitError::Encoded);
+    }
+
+    let item_limit = max_item_bytes.min(*remaining_budget);
+    let read_limit = u64::try_from(item_limit)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+
+    // Offload base64 + zlib inflate off the async worker even for small HTTP
+    // bodies (< `MIN_OFFLOAD_BODY_BYTES`), where a high-compression payload
+    // would otherwise inflate synchronously on the Tokio I/O thread.
+    let (result, inflated_bytes) = crate::off_worker::run(|| {
+        let Ok(packed) = base64::engine::general_purpose::URL_SAFE.decode(encoded) else {
+            return (Ok(None), 0usize);
+        };
+        let mut decoder = flate2::read::ZlibDecoder::new(&packed[..]);
+        // `read_to_end` grows by doubling, keeping peak transient capacity bounded
+        // to ~2x `item_limit` without over-allocating for typical small traces.
+        let mut buf = Vec::new();
+        let read_res = (&mut decoder).take(read_limit).read_to_end(&mut buf);
+        let inflated = buf.len();
+        // `decoder.total_out()` counts bytes inflated even if the final `read`
+        // returned an error (e.g., bad Adler-32 checksum) before `buf` grew.
+        let charged = usize::try_from(decoder.total_out())
+            .unwrap_or(usize::MAX)
+            .max(inflated);
+        if read_res.is_err() {
+            return (Ok(None), charged);
+        }
+        if inflated > item_limit {
+            let err = if item_limit < max_item_bytes {
+                ReasoningStateLimitError::Total
+            } else {
+                ReasoningStateLimitError::Item
+            };
+            return (Err(err), charged);
+        }
+        match String::from_utf8(buf) {
+            Ok(text) => (Ok(Some(text)), charged),
+            Err(_) => (Ok(None), charged),
+        }
+    });
+
+    *remaining_budget = remaining_budget.saturating_sub(inflated_bytes);
+    result
+}
+
+/// `None` for a blob this engine family did not produce, a damaged one, or one
+/// exceeding [`MAX_REASONING_STATE_BYTES`].
+#[cfg(test)]
+pub(crate) fn decode_reasoning_state(blob: &str) -> Option<String> {
+    let mut budget = MAX_REASONING_STATE_BYTES;
+    decode_reasoning_state_with_budget(blob, MAX_REASONING_STATE_BYTES, &mut budget)
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn output_text_part(text: &str) -> Value {
@@ -290,6 +380,122 @@ mod tests {
         assert_eq!(
             encode_reasoning_state("why: 42 ✓"),
             "sglang-reasoning-v1.eJwrz6i0UjAxUng0ZzIAF0wESg=="
+        );
+    }
+
+    fn zlib_blob(raw: &[u8], level: flate2::Compression) -> String {
+        use base64::Engine;
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), level);
+        z.write_all(raw).unwrap();
+        let packed = z.finish().unwrap();
+        format!(
+            "{REASONING_STATE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE.encode(packed)
+        )
+    }
+
+    #[test]
+    fn reasoning_state_accepts_exact_limit_and_rejects_oversized_blobs() {
+        let exact = "a".repeat(1024);
+        let blob = encode_reasoning_state(&exact);
+        let mut budget = 2048;
+        assert_eq!(
+            decode_reasoning_state_with_budget(&blob, 1024, &mut budget),
+            Ok(Some(exact))
+        );
+        assert_eq!(budget, 1024);
+
+        let over = encode_reasoning_state(&"a".repeat(1025));
+        let mut budget = 2048;
+        assert_eq!(
+            decode_reasoning_state_with_budget(&over, 1024, &mut budget),
+            Err(ReasoningStateLimitError::Item)
+        );
+        // Stopped at limit + 1 bytes rather than inflating further.
+        assert_eq!(budget, 2048 - 1025);
+
+        // Multi-byte UTF-8 cut at the byte limit must still report LimitExceeded
+        // rather than a UTF-8 error (`Ok(None)`).
+        let utf8_over = encode_reasoning_state(&"✓".repeat(342)); // 1026 bytes
+        let mut budget = 2048;
+        assert_eq!(
+            decode_reasoning_state_with_budget(&utf8_over, 1024, &mut budget),
+            Err(ReasoningStateLimitError::Item)
+        );
+    }
+
+    #[test]
+    fn reasoning_state_rejects_zlib_bomb_without_full_allocation() {
+        // 16 MiB of repeated ASCII compresses to ~22 KiB (< MIN_OFFLOAD_BODY_BYTES).
+        let bomb = zlib_blob(&vec![b'a'; 16 * 1024 * 1024], flate2::Compression::best());
+        assert!(
+            bomb.len() < 64 * 1024,
+            "expected high-ratio bomb, got {} bytes",
+            bomb.len()
+        );
+
+        let mut budget = MAX_TOTAL_REASONING_STATE_BYTES;
+        assert_eq!(
+            decode_reasoning_state_with_budget(&bomb, MAX_REASONING_STATE_BYTES, &mut budget),
+            Err(ReasoningStateLimitError::Item)
+        );
+        // Proves decompression stopped at `MAX_REASONING_STATE_BYTES + 1` bytes
+        // instead of allocating all 16 MiB.
+        assert_eq!(
+            budget,
+            MAX_TOTAL_REASONING_STATE_BYTES - (MAX_REASONING_STATE_BYTES + 1)
+        );
+        assert_eq!(decode_reasoning_state(&bomb), None);
+    }
+
+    #[test]
+    fn reasoning_state_rejects_oversized_base64_input_before_decoding() {
+        let huge = format!(
+            "{REASONING_STATE_PREFIX}{}",
+            "A".repeat(MAX_REASONING_STATE_B64_CHARS + 1)
+        );
+        let mut budget = MAX_TOTAL_REASONING_STATE_BYTES;
+        assert_eq!(
+            decode_reasoning_state_with_budget(&huge, MAX_REASONING_STATE_BYTES, &mut budget),
+            Err(ReasoningStateLimitError::Encoded)
+        );
+        assert_eq!(budget, MAX_TOTAL_REASONING_STATE_BYTES);
+    }
+
+    #[test]
+    fn reasoning_state_rejects_truncated_and_corrupt_streams() {
+        use base64::Engine;
+        use std::io::Write;
+
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(b"hello world").unwrap();
+        let valid_zlib = z.finish().unwrap();
+
+        // Truncated zlib stream (missing Adler-32 trailer).
+        let truncated = format!(
+            "{REASONING_STATE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE.encode(&valid_zlib[..valid_zlib.len() - 4])
+        );
+        assert_eq!(decode_reasoning_state(&truncated), None);
+
+        // Corrupt Adler-32 trailer still charges inflated bytes against the
+        // request budget so repeated corrupt blobs cannot amplify CPU work.
+        let mut bad_trailer = valid_zlib;
+        let last = bad_trailer.len() - 1;
+        bad_trailer[last] ^= 0xff;
+        let corrupt = format!(
+            "{REASONING_STATE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE.encode(&bad_trailer)
+        );
+        let mut budget = 100;
+        assert_eq!(
+            decode_reasoning_state_with_budget(&corrupt, 100, &mut budget),
+            Ok(None)
+        );
+        assert!(
+            budget < 100,
+            "corrupt-trailer inflation must charge the remaining budget"
         );
     }
 
