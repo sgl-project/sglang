@@ -232,6 +232,10 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # MoEGate.forward: the rows up to which the router GEMM runs on the tiny GEMM, in
     # place of the gate's own cutoff.
     router_tiny_gemm_max_rows: Optional[int] = None
+    # select_experts on the ungrouped sigmoid moe_fused_gate route: the gate takes the
+    # non-padded row count and routes the padded rows to no expert (id -1, weight 0)
+    # in its own launch, in place of the separate padded-row mask launch.
+    moe_router_masks_padded_rows: bool = False
     # DeepseekV2MLP.forward on its plain unquantized gate_up + SiLU-mul path, in place
     # of those two: (mlp, x) -> the SiLU-mul output [rows, intermediate], which SGLang
     # hands to down_proj.
