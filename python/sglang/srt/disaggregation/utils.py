@@ -611,15 +611,14 @@ def check_stage_state_wires(
 
 
 def align_window_tails(kv_args: KVArgs, prefill_state_indices, dst_state_indices):
-    """Cut each sub-pool window entry to its decode's newest pages: both end at
+    """Cut each window entry to its decode's newest pages: both end at
     the last token, so a longer prefill tail has its extra pages in front."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    sub_pools = getattr(kv_args, "state_sub_pools", None) or []
     state_types = getattr(kv_args, "state_types", None) or []
     aligned = list(prefill_state_indices)
-    for i, (state_type, sub_pool) in enumerate(zip(state_types, sub_pools)):
-        if sub_pool is None or state_type != StateType.SWA:
+    for i, state_type in enumerate(state_types):
+        if state_type not in (StateType.SWA, StateType.BLOCK_SCALE_SWA):
             continue
         if i >= len(aligned) or i >= len(dst_state_indices):
             continue

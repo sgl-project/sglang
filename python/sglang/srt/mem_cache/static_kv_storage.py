@@ -205,6 +205,7 @@ class StaticKVStorage:
         *,
         token_start: int,
         token_boundary: int,
+        keep_insert_boundary: bool = False,
     ) -> ResumeUnits:
         if not 0 <= token_start <= token_boundary:
             raise ValueError("invalid continuation token span")
@@ -226,7 +227,13 @@ class StaticKVStorage:
         request_window = pool.request_window if sub_pool == _WINDOW else None
         begin = token_start
         if sub_pool == _WINDOW:
-            begin = max(begin, token_boundary - self.retained_window_lengths()[_WINDOW])
+            tail = window_tail_len(
+                token_boundary,
+                self.retained_window_lengths()[_WINDOW],
+                page_size,
+                keep_insert_boundary=keep_insert_boundary and request_window is None,
+            )
+            begin = max(begin, token_boundary - tail)
         begin = begin // page_size * page_size
         if request_window is not None:
             units = torch.as_tensor(

@@ -135,7 +135,6 @@ from sglang.srt.mem_cache.common import (
     finish_restore_kv_cache,
     kv_to_page_indices,
     match_kv_cache,
-    page_align_floor,
     restore_kv_cache,
     retraction_needs_rebootstrap,
     start_restore_kv_cache,
@@ -150,6 +149,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     StateSlots,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.storage import window_tail_len
 from sglang.srt.mem_cache.kv_cache_builder import decode_retraction_max_tokens
 from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
@@ -2235,6 +2235,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req.req,
                 token_start=total_prefix_len,
                 token_boundary=seq_len,
+                keep_insert_boundary=self._keep_insert_boundary(),
             )
             return resume.unit_ids.cpu().numpy()
 
@@ -2614,10 +2615,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if self.host_pool.available_size() < required_tokens:
             return False
         window_entries = self.host_window_entries
+        keep_insert_boundary = get_disagg().disaggregation_decode_enable_radix_cache
         # Each window receives the tail its own length keeps, as its prefill
         # sends it: the transfer pairs pages by position.
         window_num_tokens = {
-            name: num_tokens - page_align_floor(max(0, seq_len - window), page_size)
+            name: ceil_align(
+                window_tail_len(
+                    seq_len,
+                    window,
+                    page_size,
+                    keep_insert_boundary=keep_insert_boundary,
+                ),
+                page_size,
+            )
             for name, _, _, window in window_entries
         }
         if window_entries:
