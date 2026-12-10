@@ -14,6 +14,7 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 from sglang.srt.layers.layer_boundary.layout import SumGroup
+from sglang.srt.models.kimi_k3_amd import row_int4
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
@@ -126,7 +127,7 @@ def reduce_scatter_rows_and_read_ffn_input(
     if padded != num_tokens:
         hidden_states = _padded_rows(hidden_states, padded)
     reduced = hidden_states.new_empty(rows, hidden_size)
-    group.reduce_scatter_tensor(reduced, hidden_states.contiguous())
+    row_int4.reduce_scatter("attn", reduced, hidden_states.contiguous(), group)
     start, valid = row_shard(num_tokens, world, rank)
     if valid == 0:
         # this rank's padded rows all lie past the last token

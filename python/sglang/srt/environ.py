@@ -1262,6 +1262,11 @@ class Envs:
     # (A8W4 unset), else MXFP8. TpAsmContext is built post-load, outside graph capture.
     # Tested with prefill graphs disabled or breakable.
     SGLANG_ROCM_K3_SDMA_MOE = EnvBool(False)
+    # Kimi-K3 gfx950 TP8 row-sharded prefill: comma list of the collectives that run on
+    # the INT4 QuickReduce codec in eager batches: shared (shared-expert reduce-scatter,
+    # with SGLANG_ROCM_K3_SDMA_MOE), attn (attention-output reduce-scatter), stream
+    # (stream all-gather; needs shared or attn). Empty: all stay BF16.
+    SGLANG_ROCM_K3_ROW_INT4 = EnvStr("")
     # GiB of gfx950 memory kept out of torch's allocator for HSA queue scratch (0: none)
     SGLANG_ROCM_RUNTIME_RESERVE_GB = EnvFloat(0.0)
     # Run the gfx950 TP4 quick all-reduce on the JIT build (quick_all_reduce_hip) instead of

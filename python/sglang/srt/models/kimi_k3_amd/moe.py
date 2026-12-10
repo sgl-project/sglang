@@ -30,6 +30,7 @@ from sglang.srt.layers.moe.topk import TopKOutputChecker
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.models.kimi_k3_amd import row_int4
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.utils import is_gfx95_supported, print_info_once
 from sglang.srt.utils.aiter import use_aiter
@@ -171,6 +172,8 @@ class KimiK3MoEHip:
         moe = self.moe
         self._select_prefill_up_proj_columns()
         self._build_row_sharded_front()
+        if _is_gfx95:
+            row_int4.prepare(moe.tp_size, get_parallel().attn_tp_size)
         # fp32 front with a SiTU shared expert: the routed input's bf16 cast can
         # ride the shared activation's launch instead of its own.
         shared = moe.shared_experts
@@ -433,7 +436,7 @@ class KimiK3MoEHip:
             # the next read takes this rank's rows (attn_bank._bank_rows)
             return stream_rows[: row_shard(num_tokens, moe.tp_size, tp_rank)[1]]
         stream = stream_rows.new_empty(padded_rows, hidden_size)
-        get_parallel().tp_group.all_gather_into_tensor(stream, stream_rows)
+        row_int4.all_gather(stream, stream_rows, get_parallel().tp_group)
         return stream[:num_tokens]
 
     def _build_row_sharded_front(self) -> None:
@@ -553,14 +556,19 @@ class KimiK3MoEHip:
             moe.shared_experts.down_proj.weight,
         )
         shared = shared_rows.new_empty(rows, shared_rows.shape[1])
-        _run_on_side_stream(
-            side_stream, lambda: tp_group.reduce_scatter_tensor(shared, shared_rows)
-        )
+        # fmoe_tp_sdma waits for the side stream anyway: reduce on the main stream
+        int4_shared = self._sdma and row_int4.takes("shared")
+        if not int4_shared:
+            _run_on_side_stream(
+                side_stream, lambda: tp_group.reduce_scatter_tensor(shared, shared_rows)
+            )
         latent_rows = normed.new_empty(rows * moe.tp_size, moe.moe_hidden_size)
         if self._sdma:
             # the op spins on its peers: no collective may still run on the side stream
             if side_stream is not None:
                 torch.cuda.current_stream().wait_stream(side_stream)
+            if int4_shared:
+                row_int4.reduce_scatter("shared", shared, shared_rows, tp_group)
             latent = self._sdma_latent_rows(
                 a_mx, topk_ids, topk_weights, latent_rows, rows
             )
