@@ -1322,6 +1322,24 @@ def tilelang_sparse_fwd(
                 block_I=32,
                 head_tile=16,
             )
+        elif (
+            _is_sm90
+            and tail_dim == 0
+            and d_v == 512
+            and num_heads == 8
+            and q.shape[0] >= 1024
+        ):
+            # At a full prefill batch, one KV stage and four warps reduce the
+            # per-CTA shared memory and register footprint for the 8-head tile.
+            kernel = sparse_attention_fwd_kernel_v1(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                num_stages=1,
+                threads=128,
+            )
         else:
             kernel = kernel_factory(num_heads, d_v, tail_dim, topk, sm_scale=sm_scale)
         out = kernel(q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0))  # type: ignore
