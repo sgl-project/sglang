@@ -533,7 +533,11 @@ class TestMambaHostEviction(CustomTestCase):
         cache = SimpleNamespace(
             token_to_kv_pool_allocator=allocator,
             enable_session_radix_cache=False,
-            tree_components=(ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA),
+            tree_components=(
+                ComponentType.FULL,
+                ComponentType.SWA,
+                ComponentType.MAMBA,
+            ),
         )
         with get_context().override_server_args(
             enable_hierarchical_cache=True,
@@ -552,19 +556,22 @@ class TestMambaHostEviction(CustomTestCase):
         core = self._make_core(use_state_cost=True, host_only=False)
         core.enable_hicache = False
         parent_key = list(range(4))
-        child_key = list(range(8))
+        child_key = list(range(12))
         self._insert_device_checkpoint(core, parent_key, slot_id=1)
         self._insert_device_checkpoint(core, child_key, slot_id=2)
 
-        # Evict the internal parent state (gain=4) on device.
+        # Evict the internal parent state (gain=4 < child gain=8) on device.
         core.evict_device_start(ComponentType.MAMBA, 1)
         tracker = {ComponentType.MAMBA: 0}
         while tracker[ComponentType.MAMBA] < 1:
-            victim, step = core.evict_device_next_node(ComponentType.MAMBA, tracker)
+            step = self._drain_eviction(
+                core.evict_device_next_node(ComponentType.MAMBA, tracker)
+            )
             tracker[ComponentType.MAMBA] += step.tracker.get(ComponentType.MAMBA, 0)
-            if victim is not None:
+            if not step.made_progress:
                 break
         core.evict_device_end(ComponentType.MAMBA)
+        self.assertEqual(tracker[ComponentType.MAMBA], 1)
 
         mamba = core.components_by_type[ComponentType.MAMBA]
         mamba._host_cost.forget_gains = Mock(wraps=mamba._host_cost.forget_gains)
