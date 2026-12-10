@@ -2,7 +2,7 @@
 title: Installation
 description: "Complete installation guide for SGLang on Ascend NPUs, including component version mapping, environment setup, and launching inference services."
 ---
-You can install SGLang using any of the methods below. Please go through [`System Settings`](#system-settings) section to ensure the clusters are operating at optimal performance. Feel free to leave an issue [here at sglang](https://github.com/sgl-project/sglang/issues) if you encounter any issues or have any problems.
+You can install SGLang using any of the methods below. Please go through [System Settings](#system-settings) section to ensure the clusters are operating at optimal performance. Feel free to leave an issue [here at SGLang](https://github.com/sgl-project/sglang/issues) if you encounter any issues or have any problems.
 
 ## Component Version Mapping For SGLang
 
@@ -41,7 +41,7 @@ The table describes the published B060 images. Each CANN version requires its ow
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://gitcode.com/Ascend/pytorch/releases">TorchNPU releases</a></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
     </tr>
@@ -91,7 +91,7 @@ The table describes the published B060 images. Each CANN version requires its ow
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://gitcode.com/Ascend/pytorch/releases">TorchNPU releases</a></td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>MemFabric-Hybrid</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>1.5.0.dev20261127</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install memfabric-hybrid==1.5.0.dev20261127 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/`</td>
     </tr>
@@ -204,7 +204,7 @@ These commands follow the component versions of the published B060 images in the
 #### Python Version
 
 **The CANN 9.2.0 set requires `python==3.12`.** If you don't want to break
-system pre-installed python, try installing with [conda](https://github.com/conda/conda).
+system pre-installed Python, try installing with [conda](https://github.com/conda/conda).
 
 ```bash Command
 conda create --name sglang_npu python=3.12
@@ -213,7 +213,7 @@ conda activate sglang_npu
 
 **Note on Anaconda repository restrictions**
 
-If you encounter an error like “Terms of Service have not been accepted” during the conda create step, the default Anaconda repository is blocking package downloads. To resolve this, configure a mirror (e.g., Tsinghua Open Source Mirror):
+If you encounter an error like "Terms of Service have not been accepted" during the conda create step, the default Anaconda repository is blocking package downloads. To resolve this, configure a mirror (e.g., Tsinghua Open Source Mirror):
 
 ```bash Command
 # Add Tsinghua mirrors
@@ -235,7 +235,7 @@ conda activate sglang_npu
 
 #### CANN
 
-Prior to starting work with SGLang on Ascend, you need to install CANN Toolkit, Kernels operator package and NNAL version 9.2.0, check the [installation guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/softwareinst/instg/instg_0008.html?OS=openEuler&InstallType=local)
+Prior to starting work with SGLang on Ascend, you need to install CANN Toolkit, Kernels operator package and NNAL version 9.2.0. Check the [installation guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/softwareinst/instg/instg_0008.html?OS=openEuler&InstallType=local).
 
 #### MemFabric-Hybrid
 
@@ -257,7 +257,7 @@ pip install torch==2.13.0 torchvision==0.28.0 torchaudio==2.11.0 --index-url htt
 pip install "https://gitcode.com/Ascend/pytorch/releases/download/v26.2.0-pytorch2.13.0/torch_npu-2.13.0-cp312-cp312-manylinux_2_28_$(uname -m).whl"
 ```
 
-If you are using other versions of `torch` and install `torch_npu`, check [installation guide](https://github.com/Ascend/pytorch/blob/master/README.md)
+If you are using other versions of `torch` and install `torch_npu`, check [installation guide](https://github.com/Ascend/pytorch/blob/master/README.md).
 
 After the installation, verify that PyTorch can compute on the NPUs — it should print `True`, then a small tensor
 computed on the device:
@@ -278,9 +278,9 @@ ARCH=$(uname -m)
 pip install "https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend/20261105160244/triton_ascend-3.6.0%2Bdev20261105160244-cp312-cp312-manylinux_2_27_${ARCH}.manylinux_2_34_${ARCH}.whl"
 ```
 
-For installation of Triton on Ascend nightly builds or from sources, follow [installation guide](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/installation_guide.md)
+For installation of Triton on Ascend nightly builds or from sources, follow [installation guide](https://github.com/triton-lang/triton-ascend/blob/main/docs/en/installation_guide.md).
 
-#### SGLang Kernels NPU
+#### SGLang NPU Kernel
 
 Download the [2026.11.0.post17 release](https://github.com/sgl-project/sgl-kernel-npu/releases/tag/2026.11.0.post17) for PyTorch 2.13.0, Python 3.12, CANN 9.2.0, your host architecture, and your device. Follow the [installation guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/python/sgl_kernel_npu/README.md).
 
@@ -298,7 +298,7 @@ and so does a package from a release that predates this module; check with
 
 #### DeepEP-compatible Library
 
-We provide a DeepEP-compatible Library as a drop-in replacement of deepseek-ai's DeepEP library, check
+We provide a DeepEP-compatible Library as a drop-in replacement of deepseek-ai's DeepEP library. Check
 the [installation guide](https://github.com/sgl-project/sgl-kernel-npu/blob/main/python/deep_ep/README.md).
 It is optional and needed only when serving MoE models with expert parallelism through
 `--moe-a2a-backend deepep`; plain TP deployments can skip it.
@@ -377,7 +377,7 @@ newer glibc than the host provides. See
 | Driver libraries (`/usr/local/Ascend/driver/lib64`, `/usr/local/Ascend/driver/include`) | The device ids in `ASCEND_VISIBLE_DEVICES`: `0-15` for a full A3 Series node (ids are DIE-level, see the [glossary](/docs/hardware-platforms/ascend-npus/reference/glossary#hardware)), `0-7` for a full 950PR/DT Series node |
 | `/usr/local/dcmi`, `/usr/local/bin/npu-smi`, `/var/queue_schedule` | Extra mounts such as `/usr/local/Ascend/driver`, `/usr/local/Ascend/firmware`, `/etc/ascend_install.info`, `/usr/local/sbin`, model weights, and the HF cache |
 
-`ASCEND_VISIBLE_DEVICES` accepts a single id (`0`), a comma-separated list (`0,1`), an inclusive range (`0-15`),
+`ASCEND_VISIBLE_DEVICES` accepts a single ID (`0`), a comma-separated list (`0,1`), an inclusive range (`0-15`),
 a mixed form (`0-3,7`), and `void` for a container without any NPU.
 
 If the runtime cannot be installed on the host (for example, no `root` access), containers can still be started
@@ -518,7 +518,7 @@ SGLang will serve on `http://127.0.0.1:30000` by default. You can change the hos
 
 ### CPU performance power scheme
 
-The default power scheme on Ascend hardware is `ondemand` which could affect performance, changing it to `performance` is recommended.
+The default power scheme on Ascend hardware is `ondemand` which could affect performance. Changing it to `performance` is recommended.
 
 ```bash Command
 echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor

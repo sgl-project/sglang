@@ -4,7 +4,7 @@ metatags:
   description: "Performance testing for SGLang on Ascend NPUs for text generation, multimodal, and embedding models in both online and offline serving modes."
 ---
 
-This page walks through performance testing your SGLang deployment on Ascend NPUs. We cover three model types — text generation (`Qwen/Qwen2.5-7B-Instruct`), multimodal vision (`Qwen/Qwen2.5-VL-7B-Instruct`), and embedding (`Qwen/Qwen3-Embedding-8B`) — in both online and offline serving modes. You can use [Evalscope](https://evalscope.readthedocs.io/en/latest/), [AISBench](https://ais-bench-benchmark.readthedocs.io/en/latest/), or SGLang's built-in benchmarking tools.
+This page walks through performance testing your SGLang deployment on Ascend NPUs. We cover three model types — text generation (`Qwen/Qwen2.5-7B-Instruct`), multimodal vision (`Qwen/Qwen2.5-VL-7B-Instruct`), and embedding (`Qwen/Qwen3-Embedding-8B`) — in both online and offline serving modes. You can use [EvalScope](https://evalscope.readthedocs.io/en/latest/), [AISBench Documentation](https://ais-bench-benchmark.readthedocs.io/en/latest/), or SGLang's built-in benchmarking tools.
 
 <Note>The benchmark output examples in this guide are for illustration only. Actual performance depends on your hardware, model version, SGLang version, and deployment configuration. Always run benchmarks on your own hardware to obtain accurate performance data.</Note>
 
@@ -435,7 +435,7 @@ The output format is **hardcoded in `bench_serving.py`**. All formatting decisio
   </tbody>
 </table>
 
-##### Time per Output Token (TPOT) – Excluding First Token
+##### Time per Output Token (TPOT): Excluding First Token
 
 Formula: <code>(E2E Latency - TTFT) / (Number of output tokens - 1)</code>
 
@@ -537,7 +537,7 @@ models = [
 
 <Tip>If the model has already been downloaded, point `path` to the local model path instead of the model id.</Tip>
 
-Next, download a multimodal dataset such as mmstar:
+Next, download a multimodal dataset such as MMStar:
 
 ```shell Command
 # Download the mmstar dataset (from within the benchmark/ directory)

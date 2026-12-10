@@ -76,7 +76,7 @@ export HF_ENDPOINT=https://hf-mirror.com
 sglang serve --model-path /home/weights/Qwen2.5-7B-Instruct --attention-backend ascend --host 0.0.0.0 --port 30000 &
 ```
 
-For more details of SGLang server, refer to the [Ascend NPU Quick Start](/docs/hardware-platforms/ascend-npus/getting-started/quick_start)
+For more details of SGLang server, refer to the [Ascend NPU Quick Start](/docs/hardware-platforms/ascend-npus/getting-started/quick_start).
 
 #### Execute Accuracy Evaluation
 
@@ -209,13 +209,13 @@ requests.exceptions.SSLError: HTTPSConnectionPool(host='www.modelscope.cn', port
 Navigate to `/usr/local/python3.11.14/lib/python3.11/site-packages/requests/sessions.py`, find the `class Session` definition, and set `self.verify = False`.
 
 <Warning>
-This **disables TLS certificate validation globally** for the Python `requests` library. Use it **only as a temporary diagnostic step** in isolated test environments — never in production.
+This **disables SSL certificate validation globally** for the Python `requests` library. Use it **only as a temporary diagnostic step** in isolated test environments — never in production.
 </Warning>
 
 **Stable solution:**
 The error is caused by a corporate TLS proxy injecting a self-signed certificate. Point `requests` to the proxy's CA bundle:
 
-```shell
+```shell Command
 # Obtain the CA certificate from your network administrator
 # Then set the environment variable:
 export REQUESTS_CA_BUNDLE=/path/to/your-proxy-ca-bundle.crt
@@ -249,20 +249,20 @@ unset HTTPS_PROXY
 
 ### Download Dataset Error
 
-For this error
+For this error:
 
 ```text
 root@localhost:/home/# wget https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv
 --2026-05-12 12:08:01--  https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv
 Connecting to <PROXY_IP>:<PROXY_PORT>... connected.
-ERROR: cannot verify www.modelscope.cn's certificate, issued by ‘<CERT_ISSUER>’:
+ERROR: cannot verify www.modelscope.cn's certificate, issued by '<CERT_ISSUER>':
   Self-signed certificate encountered.
 To connect to www.modelscope.cn insecurely, use `--no-check-certificate`.
 ```
 
-You can add `--no-check-certificate`
+You can add `--no-check-certificate`.
 
-```bash
+```shell Command
 wget https://www.modelscope.cn/datasets/evalscope/MMStar/resolve/master/MMStar.tsv --no-check-certificate
 ```
 

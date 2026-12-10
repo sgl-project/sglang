@@ -87,7 +87,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
@@ -124,7 +124,7 @@ docker exec -it "$NAME" bash
 ### Single-node online deployment
 
 Single-node deployment completes both prefill and decode within the same node (PD mixed mode). Hy3 with 295B
-parameters requires all 16 logical NPUs on an A3 Series server (8 physical NPUs × 2 logical cores each, 64 GB HBM
+parameters requires all 16 logical NPUs on an A3 Series server (8 physical NPUs × 2 logical cores each, 64GB HBM
 per logical NPU).
 
 Run the following script inside the container:
@@ -320,7 +320,7 @@ On an A3 Series node, each logical NPU has 64GB of HBM. With `--prefill-max-requ
 and decode graphs captured up to batch size 40, graph capture can exhaust the available memory at the largest batch
 size:
 
-```text
+```output
 Capture target verify NPU graph begin. backend=full, num_tokens_per_req=3, avail mem=6.14 GB
 Capturing batches (bs=40 avail_mem=5.73 GB):   0%| ...
 torch.OutOfMemoryError: ... current working operator name is HcclAllreduce.

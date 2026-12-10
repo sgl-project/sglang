@@ -13,7 +13,7 @@ logical reasoning, text comprehension, mathematics, science, coding, and tool us
 and thinking/reasoning-enhanced editions.
 
 This document demonstrates the deployment of Qwen3-235B-A22B on Ascend NPUs using SGLang, including single-node PD mixed
-mode, multi-node PD disaggregation mode, 256k long-sequence inference, Prefill Context Parallel, feature configuration,
+mode, multi-node PD disaggregation mode, 256K long-sequence inference, Prefill Context Parallel, feature configuration,
 and performance optimization.
 
 This document is validated and written based on **SGLang v0.5.18**. The current model (Qwen3-235B-A22B) is fully supported in
@@ -99,7 +99,8 @@ The command requires
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
 {/* NOTE(agent): The image version and scripts in this file are frozen (validated best practice). Skip this file in batch image-version updates and when deprecating or renaming parameters/flags. */}
-```bash Command
+
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name

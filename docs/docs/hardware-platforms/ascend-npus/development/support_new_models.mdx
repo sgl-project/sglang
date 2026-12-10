@@ -13,7 +13,7 @@ To support a new model in SGLang, you only need to add a single file under
 the [SGLang Models Directory](https://github.com/sgl-project/sglang/tree/main/python/sglang/srt/models). You can learn
 from existing model implementations and create a new file for your model. For most models, you should be able to find a
 similar model to start with (e.g., starting from Llama). Also refer to how
-to [port a Model from vLLM to SGLang](#port-a-model-from-vllm-to-sglang)
+to [port a Model from vLLM to SGLang](#port-a-model-from-vllm-to-sglang).
 
 NPU adaptations are embedded in existing model files (e.g., `llama.py`, `qwen3_vl.py`) through `_is_npu` conditional
 branches. The NPU hardware backend lives at `sglang/srt/hardware_backend/npu/`. Some ops may need to use `torch_npu`
@@ -34,7 +34,7 @@ standard LLM support:
 
 3. **Multimodal Data Processor**:
    Define a new `Processor` class that inherits from `BaseMultimodalProcessor` and register this processor as your
-   model’s dedicated processor.
+   model's dedicated processor.
    See [Multimodal Processors](https://github.com/sgl-project/sglang/tree/main/python/sglang/srt/multimodal/processors)
    for more details.
 
@@ -47,10 +47,10 @@ standard LLM support:
    Implement a `get_image_feature` function for your new model, which extracts image features from raw image data and converts them into the embeddings used by the language model.
 
 6. **Adapt to Vision Attention**:
-   Adapt the multi-headed `Attention` of ViT with SGLang’s `VisionAttention`.
+   Adapt the multi-headed `Attention` of ViT with SGLang's `VisionAttention`.
 
-You can refer to [Qwen2VL](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen2_vl.py) or
-other mllm implementations. These models demonstrate how to correctly handle both multimodal and textual inputs.
+You can refer to [Qwen2-VL](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/qwen2_vl.py) or
+other MLLM implementations. These models demonstrate how to correctly handle both multimodal and textual inputs.
 
 <Tip>
 On Ascend NPU, ensure vision processors and image feature extraction are compatible with the `torch_npu` backend.
@@ -79,7 +79,7 @@ GPU results as the primary baseline. Fall back to HF Transformer comparison when
 ## Port a Model from vLLM to SGLang
 
 The [vLLM Models Directory](https://github.com/vllm-project/vllm/tree/main/vllm/model_executor/models) is a valuable
-resource, as vLLM covers many models. SGLang reuses vLLM’s interface and some layers, making it easier to port models
+resource, as vLLM covers many models. SGLang reuses vLLM's interface and some layers, making it easier to port models
 from vLLM to SGLang.
 
 To port a model from vLLM to SGLang:
@@ -88,12 +88,12 @@ To port a model from vLLM to SGLang:
   - [SGLang Llama Implementation](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/llama.py)
   - [vLLM Llama Implementation](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/llama.py)
 - The major differences include:
-  - **Replace vLLM’s `Attention` with `RadixAttention`** (ensure you pass `layer_id` to `RadixAttention`).
-  - **Replace vLLM’s `LogitsProcessor` with SGLang’s `LogitsProcessor`.**
-  - **(For multimodal models) Replace the multi-headed `Attention` of ViT with SGLang’s `VisionAttention`.**
+  - **Replace vLLM's `Attention` with `RadixAttention`** (ensure you pass `layer_id` to `RadixAttention`).
+  - **Replace vLLM's `LogitsProcessor` with SGLang's `LogitsProcessor`.**
+  - **(For multimodal models) Replace the multi-headed `Attention` of ViT with SGLang's `VisionAttention`.**
   - **Replace other vLLM layers** (such as `RMSNorm`, `SiluAndMul`) with SGLang layers.
   - **Change the `forward()` functions** to accept a `forward_batch: ForwardBatch` argument carrying the full batch
-    state (positions, `input_ids`, KV cache indices, sampling info, etc.). SGLang’s top-level model `forward()` is the
+    state (positions, `input_ids`, KV cache indices, sampling info, etc.). SGLang's top-level model `forward()` is the
     entry point and returns the final `LogitsProcessorOutput` directly — it does both the backbone forward and the
     logits computation, unlike vLLM which splits these into `forward()` + `compute_logits()`.
   - **Add `EntryClass`** at the end.
@@ -232,7 +232,7 @@ The next step of this walkthrough involves hosting our new model offline, so tha
 
 First, create a new file called `run.py`.
 Now, we must ensure that SGLang's `ModelRegistry` can find our model.
-To do this, we first download the model's configuration and weights from Huggingface.
+To do this, we first download the model's configuration and weights from HuggingFace.
 
 ```python Example
 # In the file `run.py`
@@ -285,7 +285,7 @@ def main():
     sampling_params = {"temperature": 0.2, "top_k": 5}
     prompts = [
         "Write a short, neutral self-introduction for a fictional character. Hello, my name is",
-        "Provide a concise factual statement about France’s capital city. The capital of France is",
+        "Provide a concise factual statement about France's capital city. The capital of France is",
         "Explain possible future trends in artificial intelligence. The future of AI is"
     ]
 
@@ -319,7 +319,7 @@ On Ascend NPU, `--device` and `--attention-backend` are auto-detected and can be
 SGLang sets the device to `npu` and attention backend to `ascend` automatically when `torch.npu.is_available()`.
 </Tip>
 
-### The `EntryClass` Variable
+### The EntryClass Variable
 
 When SGLang scans a model package, it looks for the variable `EntryClass` at the module level of your Python file. The [model registry](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/registry.py) imports your file, checks for `EntryClass`, and registers the class assigned to it. If you are using a model based on HuggingFace, the name of this class needs to match the `"architectures"` field in your model's `config.json`.
 
@@ -517,7 +517,7 @@ python -m sglang.launch_server \
 
 ## Documentation
 
-Add to table of supported models in [generative_models.mdx](/docs/supported-models/generative_models) or [multimodal_language_models.mdx](/docs/supported-models/multimodal_language_models)
+Add to table of supported models in [generative_models.mdx](/docs/supported-models/generative_models) or [multimodal_language_models.mdx](/docs/supported-models/multimodal_language_models).
 
 <Tip>
 For NPU-adapted models, also add entries to the NPU support models table in

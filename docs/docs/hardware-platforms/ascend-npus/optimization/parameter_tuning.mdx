@@ -54,7 +54,7 @@ you started from a best-practice script, diff the list against it and add only w
 <Step title="Verify the batch in three checks, in order">
 
 1. The server starts.
-2. The [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) passes — mandatory
+2. The [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) passes — mandatory
    after speculative decoding.
 3. The benchmark improves or holds.
 
@@ -353,7 +353,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
     </tr>
     <tr>
       <td>`TASK_QUEUE_ENABLE`</td>
-      <td>torch_npu host-side task-submission pipelining.</td>
+      <td>TorchNPU host-side task-submission pipelining.</td>
       <td><strong>Discrete.</strong> `0` off · `1` submissions are queued to a dedicated thread (default) · `2`
       additionally spin-polls empty queues for lower launch latency. `ASCEND_LAUNCH_BLOCKING=1` silently forces the
       value to `0`. Level `2` always fails during NPU Graph capture
@@ -544,7 +544,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td><strong>Range.</strong> Up: a longer acceptance length and more verified tokens per target forward, at more
       draft latency and compute per step. Down: cheaper steps, at less acceptance. The payoff depends on the
       acceptance rate, so re-run the
-      [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) and the benchmark.</td>
+      [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) and the benchmark.</td>
       <td>Prefill `1` · Decode `3` (prefill stays shallow: draft steps add latency and prefill gains little
       acceptance length)</td>
     </tr>
@@ -583,7 +583,7 @@ model, hardware series, or build: the `ZBAL_*` / `ZBCCL_*` KV-transfer switches,
       <td>Loads ModelSlim W4A4/W8A8/W4A8 (and MXFP8/MXFP4) pre-quantized weights, auto-detecting the method from the
       model's `quant_model_description.json`. Weight memory drops by approximately 50% (W8) or 75% (W4) versus BF16.</td>
       <td><strong>Switch.</strong> On: you have a pre-quantized checkpoint and the accuracy budget allows a small loss
-      — re-run the [accuracy evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation). The flag
+      — re-run the [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation). The flag
       loads pre-quantized checkpoints only; to quantize your own with msModelSlim, see
       [Quantization on Ascend](/docs/hardware-platforms/ascend-npus/optimization/quantization). Community formats
       (AWQ, GPTQ, Auto-round, Compressed-tensors) depend on the availability of Ascend custom kernels.</td>
@@ -892,7 +892,7 @@ For per-flag support status, see [Supported Features](/docs/hardware-platforms/a
 ## See Also
 
 - [Performance Testing](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing) — Benchmark commands
-  (bench_serving, Evalscope, AISBench) and how to read TTFT/TPOT
+  (bench_serving, EvalScope, AISBench) and how to read TTFT/TPOT
 - [Accuracy Evaluation](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation) — Validate output quality
   after quantization or speculative decoding
 - [Profiling](/docs/hardware-platforms/ascend-npus/optimization/profiling) — Find kernel-level bottlenecks

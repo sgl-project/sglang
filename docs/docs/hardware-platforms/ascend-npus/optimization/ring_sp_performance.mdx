@@ -18,7 +18,7 @@ This page reports Ring-SP performance on Ascend NPU with `torch_npu==2.10.0`.
 
 ## Generate Commands
 
-### Baseline (`u1r1`)
+### Baseline (u1r1)
 
 ```bash
 sglang generate --model-path /nas/disk1/Wan2.1-T2V-1.3B-Diffusers \
@@ -26,7 +26,7 @@ sglang generate --model-path /nas/disk1/Wan2.1-T2V-1.3B-Diffusers \
     --save-output
 ```
 
-### Ring-SP (`u1r2`)
+### Ring-SP (u1r2)
 
 ```bash
 sglang generate --model-path /nas/disk1/Wan2.1-T2V-1.3B-Diffusers \
@@ -36,7 +36,7 @@ sglang generate --model-path /nas/disk1/Wan2.1-T2V-1.3B-Diffusers \
 
 ## Benchmarks
 
-Benchmark Disclaimer
+### Benchmark Disclaimer
 
 These numbers are from one fixed setup and one prompt case. Actual performance may vary by model settings, environment, and workload.
 
@@ -107,4 +107,4 @@ These numbers are from one fixed setup and one prompt case. Actual performance m
 
 - With `torch_npu==2.10.0`, Ring-SP (`u1r2`) runs successfully on NPU for this case.
 - End-to-end generation time improves from `266.50s` to `141.86s` (`1.88x`).
-- The main gain comes from `DenoisingStage` (`1.97x`), while decoding also improves (`1.19x`).
+- The main gain comes from `Denoising` (`1.97x`), while decoding also improves (`1.19x`).

@@ -23,7 +23,7 @@ cd ../mooncake-wheel/
 pip install .
 ```
 
-Before run servers ensure that *.so files of mooncake in LD_LIBRARY_PATH
+Before running the servers, ensure that the *.so files of Mooncake are added to LD_LIBRARY_PATH so that Mooncake can be loaded at runtime.
 
 ```bash
 export LD_LIBRARY_PATH=/usr/local/python3.11.14/lib/python3.11/site-packages/mooncake:$LD_LIBRARY_PATH

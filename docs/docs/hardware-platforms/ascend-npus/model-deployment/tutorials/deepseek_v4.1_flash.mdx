@@ -33,7 +33,6 @@ The following table summarizes the A3 and A5 script settings. For parameter deta
 | NPU graph decode batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
 | DSpark | Disabled by default. When enabled, also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default; optional arguments are included in the script. |
 
-
 ## Prerequisites
 
 ### Environment
@@ -62,7 +61,7 @@ The dependencies required for the NPU runtime environment are integrated into pl
 <Tabs>
   <Tab title="A3 Series">
 
-```bash
+```shell
 
 NAME=sglang-deepseek-v4.1-flash
 
@@ -87,7 +86,7 @@ docker exec -it "$NAME" bash
   </Tab>
   <Tab title="950PR/DT Series">
 
-```bash
+```shell
 
 NAME=sglang-deepseek-v4.1-flash
 
@@ -161,7 +160,7 @@ docker exec -it "$NAME" bash
 
 This script supports both single-node and multi-node deployments. Configure `NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` as described above. Replace the SGLang source and model checkpoint paths with paths available in your environment.
 
-```bash command
+```shell
 # Host settings
 if [[ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
   echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor >/dev/null
@@ -284,7 +283,7 @@ python3 -m sglang.launch_server \
 
 This script runs prefill and decode together in one SGLang service; it does not use PD disaggregation. Each node has 8 NPUs. Before launching, update the script's model path, node IP list, node rank, and HCCL and GLOO interfaces as described above. Set `NNODES` from the number of IP addresses in `NODE_IPS`; the script calculates `TP_SIZE` and `DP_SIZE` from the total number of NPUs. For a multi-node deployment, run the configured script on every node, using the same `NODE_IPS` list and the appropriate `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME` for each node.
 
-```bash
+```shell
 
 # Host settings
 if [[ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
@@ -447,9 +446,9 @@ in the FAQ. For multi-node deployment, use the service address reachable from th
 
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
-### Accuracy Tests
+### Accuracy tests
 
-DeepSeek-V4.1 accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
+DeepSeek-V4.1-Flash accuracy scores on Ascend A3 Series and 950PR/DT Series (A5):
 
 <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed" }}>
   <colgroup>
@@ -486,7 +485,6 @@ The A5 results were obtained with DSPark and decode graph enabled. The A3 scores
 corresponding launch settings were not provided; they do not establish that the A3 tutorial or Cookbook launch recipe
 was smoke-tested.
 
-
 ## Performance
 
 A quick performance benchmark with random input/output lengths:
@@ -518,6 +516,7 @@ For performance data and benchmark commands, see [Performance Testing on Ascend 
 
 Use the Ascend [optimization and parameter tuning guide](/docs/hardware-platforms/ascend-npus/optimization/parameter_tuning)
 to understand the launch parameters and tune them for your workload.
+
 ## FAQ
 
 For common Ascend environment, installation, and runtime issues, see the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).

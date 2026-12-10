@@ -39,7 +39,7 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_USE_MULTI_STREAM</code></td>
-      <td>Enable dual-stream computation of shared experts <br/> and routing experts in DeepSeek models.<br/> Enable dual-stream computation in DeepSeek DSA Indexer.</td>
+      <td>Enables dual-stream computation of shared experts <br/> and routing experts in DeepSeek models.<br/> Enables dual-stream computation in DeepSeek DSA Indexer.</td>
       <td><code>false</code></td>
     </tr>
     <tr>
@@ -108,7 +108,7 @@ attention-parameter updates in these speculative paths, enable both kernels and 
 `SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0`. Its default is `1`; the two kernel switches
 alone do not disable CPU mirrors. Setting either kernel switch to `0` keeps the existing
 attention path for that worker. The DeepSeek-V4 NPU attention backend also honors this switch
-for DFlash-family speculative decoding (dFlash/DSpark verify) without the kernel switches
+for DFlash-family speculative decoding (DFlash/DSpark verify) without the kernel switches
 above, deriving all attention metadata from the device-side `seq_lens` instead.
 
 ## Profiling
@@ -181,8 +181,8 @@ Used by the built-in PyTorch Profiler — see
         <br/>
         When set to <code>1</code>, quantizes intermediate activations to INT8 in
         <br/>the DeepEP dispatch operator during normal mode, reducing communication
-        <br/>volume for W8A8-quantized MoE models. This variable will become a no-op;
-        <br/>the quantization behavior will be inferred automatically.
+        <br/>volume for W8A8-quantized MoE models. This variable will become a no-op.
+        <br/>The quantization behavior will be inferred automatically.
       </td>
       <td><code>0</code></td>
     </tr>

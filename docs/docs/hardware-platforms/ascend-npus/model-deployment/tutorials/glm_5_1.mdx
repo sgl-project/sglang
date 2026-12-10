@@ -8,7 +8,7 @@ metatags:
 
 GLM-5.1 is a Mixture-of-Experts (MoE) large language model developed by Z.ai, featuring 744B total parameters with 40B
 active parameters. It uses 256 routed experts (top-8) plus one shared expert, with Multi-head Latent Attention (MLA)
-and DeepSeek Sparse Attention (DSA), and a built-in multi-token prediction (MTP) head for speculative decoding.
+and DeepSeek Sparse Attention (DSA), and a built-in Multi-Token Prediction (MTP) head for speculative decoding.
 The model features built-in bilingual (Chinese-English) capabilities with a unified pre-training framework, excelling at
 reasoning, math, code, and tool calling tasks. GLM-5.1 supports both Thinking mode (step-by-step reasoning) and Instruct
 mode (direct response), with a native context window of approximately 200k tokens.
@@ -101,7 +101,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name

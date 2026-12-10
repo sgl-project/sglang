@@ -18,7 +18,7 @@ profiling quickly.
 For more profiling scenarios (e.g., Nsight Systems, PD disaggregation, etc.),
 see [SGLang Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling).
 
-This page describes LLM serving. For image and video generation, see [Diffusion profiling](/docs/sglang-diffusion/profiling#ascend-npu-traces). Both paths use the same NPU trace handler. It chooses parsing from the current process's daemon flag: non-daemon workers use the native NPU callback, while daemon workers submit an independent background parser when capture stops, without waiting for it. This applies to both SRT profiler paths, including `SGLANG_PROFILE_V2`, and to Diffusion. Standard LLM workers use native parsing; Diffusion workers normally use background parsing. The endpoint examples below are for LLM serving.
+This page describes LLM serving. For image and video generation, see [Diffusion profiling](/docs/sglang-diffusion/profiling#ascend-npu-traces). Both paths use the same NPU trace handler. It chooses parsing from the current process's daemon flag: non-daemon workers use the native NPU callback, while daemon workers submit an independent background parser when capture stops, without waiting for it. Therefore, this applies to both SRT profiler paths, including `SGLANG_PROFILE_V2`, and to Diffusion: standard LLM workers use native parsing, whereas Diffusion workers normally use background parsing. Throughout this page, the endpoint examples target LLM serving.
 
 For background parsing, request completion does not imply that analysis has completed. Check each capture's `sglang_analysis.json` and `sglang_analysis.log`; parser failures are reported separately from the generation result. Native parsing does not create these SGLang background-status files.
 
@@ -43,7 +43,7 @@ key configured, the server answers HTTP 403. The examples below assume the key
 is exported as `SGLANG_ADMIN_API_KEY`.
 </Note>
 
-```shell Command
+```bash Command
 # Set the performance data output directory
 export SGLANG_TORCH_PROFILER_DIR=./sglang_profile
 export SGLANG_ADMIN_API_KEY=<key>
