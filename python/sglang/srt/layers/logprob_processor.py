@@ -270,8 +270,11 @@ def get_top_logprobs_chunk(
         log_normalizer: Per-row (max, logsumexp - max) of the logits
         precomputed_topk: (raw fp32 top values, indices) from the fused
             logsumexp+top-k kernel, sorted with lowest-index tie-breaking
-        copy_to_pinned_cpu: Copy gathered results to pinned CPU spans;
-            finalize_input_logprobs converts them to rows after the copy completes.
+        copy_to_pinned_cpu: Copy gathered results to pinned CPU spans
+            asynchronously; otherwise copy them to CPU spans now. Either way
+            each sequence gets one ``[rows, k]`` span per chunk, which
+            finalize_input_logprobs converts to rows for the requests that
+            take rows.
         candidates: Final (values, token ids) of every row, at least
             max(top_k_nums) wide, emitted in place of the top-k
 
@@ -285,14 +288,16 @@ def get_top_logprobs_chunk(
         values_tensor, indices_tensor = _top_logprobs(
             logprobs, max(top_k_nums), log_normalizer, precomputed_topk
         )
+    # Token ids fit int32, the flat arrays' dtype: narrowed here, on the
+    # device, they copy at half the size and need no host pass.
+    indices_tensor = indices_tensor.to(torch.int32)
     if copy_to_pinned_cpu:
         values = async_d2h(values_tensor)
         indices = async_d2h(indices_tensor)
-        rows_avail = values.shape[0]
     else:
-        values = values_tensor.tolist()
-        indices = indices_tensor.tolist()
-        rows_avail = len(values)
+        values = values_tensor.cpu()
+        indices = indices_tensor.cpu()
+    rows_avail = values.shape[0]
 
     next_split_pruned_len = 0
     chunk_rows = _chunk_rows(pruned_lens, split_pruned_len, rows_avail)
@@ -307,14 +312,10 @@ def get_top_logprobs_chunk(
         if hi - lo < pruned_len - done:
             next_split_pruned_len = done + hi - lo
 
-        # Get the top-k logprobs
-        if copy_to_pinned_cpu:
-            # Keep one span per sequence to avoid per-row tensor slicing.
-            val = [values[lo:hi, :k]] if hi > lo else []
-            idx = [indices[lo:hi, :k]] if hi > lo else []
-        else:
-            val = [row[:k] for row in values[lo:hi]]
-            idx = [row[:k] for row in indices[lo:hi]]
+        # One span per sequence: no per-row work here, and none at all for a
+        # request whose rows the scheduler assembles as arrays.
+        val = [values[lo:hi, :k]] if hi > lo else []
+        idx = [indices[lo:hi, :k]] if hi > lo else []
 
         # Append or extend based on whether the sequence was split across chunks
         # Split-sequence continuations extend; everyone else owns a fresh
@@ -474,40 +475,24 @@ def get_token_ids_logprobs_chunk(
 def compute_spec_logprobs(
     batch: ScheduleBatch,
     logits_output: LogitsProcessorOutput,
-    predict: torch.Tensor,
-    *,
-    accept_index: Optional[torch.Tensor] = None,
-    chain_stride: Optional[int] = None,
+    gathered_logits: torch.Tensor,
+    accept_tokens: torch.Tensor,
+    width: int,
 ):
-    assert (accept_index is None) != (chain_stride is None), (
-        "pass exactly one of accept_index / chain_stride"
-    )
-
+    """The logprobs of a verify's accepted tokens, into ``logits_output``:
+    ``gathered_logits`` [bs * width, vocab] holds the logits row of each
+    token in ``accept_tokens`` [bs * width]."""
     bs = len(batch.seq_lens)
-    next_token_logits = logits_output.next_token_logits
 
-    if accept_index is not None:
-        max_accept = accept_index.shape[1]
-        flat_accept_idx = accept_index.long().reshape(-1)
-        gathered_logits = next_token_logits[flat_accept_idx]
-        accepted_token_ids = predict[flat_accept_idx]
-    else:
-        max_accept = chain_stride
-        # Guards the layout contract the identity gather rests on: out token
-        # (b, j) must come from logits row b * stride + j.
-        assert next_token_logits.shape[0] == bs * max_accept, (
-            f"chain layout expects {bs * max_accept} logits rows, got "
-            f"{next_token_logits.shape[0]}"
-        )
-        gathered_logits = next_token_logits
-        accepted_token_ids = predict
-
-    if batch.sampling_info.is_all_greedy or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get():
+    if (
+        batch.sampling_info.facts.all_greedy
+        or envs.SGLANG_RETURN_ORIGINAL_LOGPROB.get()
+    ):
         gathered_logprobs = torch.nn.functional.log_softmax(gathered_logits, dim=-1)
     else:
         temperatures = torch.repeat_interleave(
             batch.sampling_info.temperatures,
-            max_accept,
+            width,
             dim=0,
         )
         gathered_logprobs = torch.nn.functional.log_softmax(
@@ -516,12 +501,12 @@ def compute_spec_logprobs(
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
     logits_output.next_token_logprobs = gathered_logprobs.gather(
-        1, accepted_token_ids.long().view(-1, 1)
-    ).view(bs, max_accept)
+        1, accept_tokens.long().view(-1, 1)
+    ).view(bs, width)
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0
     if top_k > 0 and all(x == top_k for x in batch.top_logprobs_nums):
-        # Every row asks for the same k: one [bs * max_accept, k] pair, so the
+        # Every row asks for the same k: one [bs * width, k] pair, so the
         # result is copied to the host and converted to lists once per step
         # instead of once per row.
         (
@@ -530,7 +515,7 @@ def compute_spec_logprobs(
         ) = gathered_logprobs.topk(top_k, dim=-1)
     elif batch.top_logprobs_nums and any(x > 0 for x in batch.top_logprobs_nums):
         top_logprobs_nums_expanded = [
-            num for num in batch.top_logprobs_nums for _ in range(max_accept)
+            num for num in batch.top_logprobs_nums for _ in range(width)
         ]
         (
             logits_output.next_token_top_logprobs_val,
@@ -543,7 +528,7 @@ def compute_spec_logprobs(
         x is not None for x in batch.token_ids_logprobs
     ):
         token_ids_logprobs_expanded = [
-            ids for ids in batch.token_ids_logprobs for _ in range(max_accept)
+            ids for ids in batch.token_ids_logprobs for _ in range(width)
         ]
         (
             logits_output.next_token_token_ids_logprobs_val,
@@ -608,7 +593,10 @@ class InputLogprobProcessor:
         get_logits_fn: Callable,
         logits_metadata: LogitsMetadata,
         skip_chunking_for_dp_attn: bool = False,
+        lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
     ) -> Tuple[LogprobResult, torch.Tensor]:
+        """``lm_head_scratch_bytes``: (per call, per row) bytes ``get_logits_fn``
+        allocates beside its logits, such as a cast copy of the LM-head weight."""
         # Non-chunked = one chunk covering every row. DP-attention must stay
         # single-chunk: the collective schedule cannot depend on per-rank rows.
         if (
@@ -625,6 +613,7 @@ class InputLogprobProcessor:
             borrow_logprob_memory = self._can_borrow_logprob_memory(
                 chunk_size=chunk_size,
                 borrow_logits=not skip_chunking_for_dp_attn,
+                lm_head_scratch_bytes=lm_head_scratch_bytes,
             )
 
         return self._forward_by_chunk(
@@ -646,6 +635,7 @@ class InputLogprobProcessor:
         self,
         chunk_size: int,
         borrow_logits: bool,
+        lm_head_scratch_bytes: Tuple[int, int] = (0, 0),
     ) -> bool:
         """Borrow only when the planned chunk fits on every TP rank.
 
@@ -658,7 +648,11 @@ class InputLogprobProcessor:
         matrices_per_chunk = (
             3 if borrow_logits else (1 if self.enable_fast_input_logprobs else 2)
         )
-        bytes_per_row = matrices_per_chunk * self.vocab_size * 4
+        # The LM head's own copies share the borrow scope with the logits.
+        scratch_bytes, scratch_bytes_per_row = (
+            lm_head_scratch_bytes if borrow_logits else (0, 0)
+        )
+        bytes_per_row = matrices_per_chunk * self.vocab_size * 4 + scratch_bytes_per_row
 
         # NCCL's symmetric allocator owns its collective buffers, so they
         # cannot be counted as borrowed storage.
@@ -667,7 +661,10 @@ class InputLogprobProcessor:
             if borrow_logits and is_symmetric_memory_enabled()
             else graph_pool_borrow_largest_run()
         )
-        fit_rows = max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES) // bytes_per_row
+        fit_rows = (
+            max(0, free_run - _GRAPH_POOL_BORROW_SLACK_BYTES - scratch_bytes)
+            // bytes_per_row
+        )
         if self.chunking_group is not None:
             capacity = torch.tensor(fit_rows, dtype=torch.int64, device="cpu")
             torch.distributed.all_reduce(

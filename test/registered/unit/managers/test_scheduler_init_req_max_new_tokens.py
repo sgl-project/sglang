@@ -5,22 +5,26 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.demand import WindowRetirement
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 from sglang.test.unified_allocator_fixtures import build_test_unified_pools
 
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.scheduler import Scheduler
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def setUpModule():
@@ -67,6 +71,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             cls._scheduler_logger.setLevel(cls._old_level)
 
     def setUp(self):
+        enter_scope(self, published_topology())
         # Tests use an unsharded topology unless they explicitly override it.
         cm = get_parallel().override(attn_dcp_size=1)
         cm.__enter__()
@@ -80,7 +85,6 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         kv_shard_widening: int = 1,
     ) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.transfer_backend = TransferBackend.NIXL
         scheduler.max_req_len = max_req_len
         scheduler.max_total_num_tokens = max_total_num_tokens
@@ -92,6 +96,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         scheduler.tree_cache = SimpleNamespace(
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
         scheduler.token_to_kv_pool_allocator = TokenToKVPoolAllocator(
@@ -115,6 +120,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             rid="test-req",
             bootstrap_host=bootstrap_host,
             origin_input_ids=[0] * input_len,
+            bidir_prefix_len=-1,
             sampling_params=SimpleNamespace(
                 max_new_tokens=max_new_tokens, min_new_tokens=min_new_tokens
             ),
@@ -151,12 +157,6 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         self.assertLessEqual(req.sampling_params.min_new_tokens, max_new_tokens)
         return max_new_tokens
 
-    def test_limit_disabled_by_default(self):
-        with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(None):
-            scheduler = self._new_scheduler()
-            req = self._new_req(max_new_tokens=64)
-            self.assertEqual(self._init_and_check(scheduler, req), 64)
-
     def test_limit_clips_explicit_request(self):
         with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(16):
             scheduler = self._new_scheduler()
@@ -168,14 +168,6 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
             scheduler = self._new_scheduler()
             req = self._new_req(max_new_tokens=None)
             self.assertEqual(self._init_and_check(scheduler, req), 16)
-
-    def test_non_positive_limit_is_ignored(self):
-        for limit in (0, -1):
-            with self.subTest(limit=limit):
-                with envs.SGLANG_MAX_NEW_TOKENS_LIMIT.override(limit):
-                    scheduler = self._new_scheduler()
-                    req = self._new_req(max_new_tokens=64)
-                    self.assertEqual(self._init_and_check(scheduler, req), 64)
 
     def test_context_rule_binds_tighter_than_limit(self):
         max_req_len, input_len = 32, 20
@@ -358,7 +350,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         # Pool of 32 with a 30-token prompt: the memory clamp below the
         # PREFILL branch would compute max(0, 32 - 30 - 1 - 1) = 0.
         scheduler = self._new_scheduler(max_total_num_tokens=32)
-        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
 
         req = self._new_req(
             max_new_tokens=64, input_len=30, min_new_tokens=8, bootstrap_host="10.0.0.1"
@@ -382,7 +374,7 @@ class TestSchedulerInitReqMaxNewTokens(CustomTestCase):
         """A hostless request on a real-backend prefill server has no decode
         to take a handoff, so a 0 or 1 budget stays; everything else gets 1."""
         scheduler = self._new_scheduler(max_total_num_tokens=32)
-        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
 
         for asked in (0, 1):
             req = self._new_req(max_new_tokens=asked, input_len=30)

@@ -881,4 +881,5 @@ class MHAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             page_unified_layout=page_layout,
             head_group_num=1 if page_layout is None else page_layout.head_group_num,
             token_origins=self.token_origins,
+            io_backend=options.io_backend,
         )

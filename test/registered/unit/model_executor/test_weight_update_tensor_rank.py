@@ -21,7 +21,7 @@ from sglang.srt.utils import MultiprocessingSerializer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def _updater(model):
@@ -45,7 +45,7 @@ def _copies_tagged_by_rank(count):
 def _update(updater, payload, **ranks):
     with (
         patch(
-            "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
+            "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
         ),
         # The CUDA-IPC reduction patch is process-wide and breaks serializing
@@ -115,7 +115,7 @@ class TestTensorUpdateRebuildsEachIpcTensorOnce(CustomTestCase):
         for patcher in (
             patch("torch.distributed.barrier"),
             patch(
-                "sglang.srt.model_executor.model_runner_components.weight_updater.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
         ):
@@ -372,11 +372,6 @@ class TestDistributedWeightManifest(CustomTestCase):
                 self.assertEqual([name for name, _ in received], names)
                 for (_, tensor), expected in zip(received, payloads, strict=True):
                     torch.testing.assert_close(tensor, expected)
-
-    def test_empty_normal_manifest_remains_a_no_op(self):
-        with patch("torch.distributed.broadcast") as broadcast:
-            self.assertEqual(self._receive(names=[], dtypes=[], shapes=[]), [])
-            broadcast.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -11,8 +11,16 @@ import torch
 from safetensors.torch import save_file
 from torch import nn
 
+from sglang.srt.arg_groups.model_overrides import (
+    handle_model_capability_adjustments,
+    resolution_result,
+)
 from sglang.srt.configs.beam import BeamConfig
-from sglang.srt.configs.embedding_model_spec import resolve_embedding_model_spec
+from sglang.srt.configs.embedding_model_spec import (
+    BCGEligibility,
+    EmbeddingTask,
+    resolve_embedding_model_spec,
+)
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import (
     get_hybrid_layer_ids,
@@ -22,12 +30,18 @@ from sglang.srt.configs.model_config import (
 from sglang.srt.entrypoints.openai.protocol import ClassifyRequest
 from sglang.srt.entrypoints.openai.serving_classify import OpenAIServingClassify
 from sglang.srt.layers.quantization.fp8 import Fp8Config
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_loader.loader import DefaultModelLoader, post_load_weights
 from sglang.srt.models.beam import BeamForTokenClassification, BeamModel
 from sglang.srt.models.registry import ModelRegistry
 from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.common import temp_set_env
 from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -566,6 +580,57 @@ class TestServingClassifyBeamTokenClassifier(CustomTestCase):
         )
         self.assertEqual(item.num_classes, num_labels)
         self.assertEqual(response.usage.prompt_tokens, len(token_ids))
+
+    def test_beam_token_classification_serves_whole_prompts_without_flags(self):
+        spec = resolve_embedding_model_spec(
+            ["BeamForTokenClassification"],
+            is_embedding_requested=False,
+            is_embedding_gemma=False,
+        )
+
+        self.assertEqual(spec.task, EmbeddingTask.TOKEN_CLASSIFY)
+        self.assertTrue(spec.auto_enable_embedding)
+        self.assertFalse(spec.requires_embedding_flag)
+        self.assertTrue(spec.safe_disable_radix_cache)
+        self.assertTrue(spec.safe_disable_chunked_prefill)
+        self.assertEqual(spec.bcg_eligibility, BCGEligibility.STANDARD)
+
+    def test_mixed_beam_declaration_stays_a_generation_model(self):
+        mixed = ["BeamForCausalLM", "BeamForTokenClassification"]
+        spec = resolve_embedding_model_spec(
+            mixed, is_embedding_requested=False, is_embedding_gemma=False
+        )
+
+        self.assertEqual(spec.task, EmbeddingTask.NONE)
+        self.assertTrue(is_generation_model(mixed))
+        self.assertFalse(is_generation_model(["BeamForTokenClassification"]))
+
+    def test_beam_preserves_prefill_graph_backend(self):
+        architecture = "BeamForTokenClassification"
+        for backend in (Backend.BREAKABLE, Backend.FULL, Backend.DISABLED):
+            with self.subTest(backend=backend):
+                args = ServerArgs(
+                    model_path="dummy",
+                    cuda_graph_config=CudaGraphConfig(
+                        prefill=PhaseConfig(backend=backend)
+                    ),
+                )
+                args._model_config = SimpleNamespace(
+                    embedding_model_spec=resolve_embedding_model_spec(
+                        [architecture],
+                        is_embedding_requested=False,
+                        is_embedding_gemma=False,
+                    ),
+                    joint_head_config=None,
+                    pointer_head=None,
+                    is_multimodal=False,
+                    hf_config=SimpleNamespace(architectures=[architecture]),
+                )
+                handle_model_capability_adjustments(args)
+                self.assertEqual(
+                    resolution_result(args, "cuda_graph_config").prefill.backend,
+                    backend,
+                )
 
 
 if __name__ == "__main__":

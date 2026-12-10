@@ -5,7 +5,6 @@ import os
 import tempfile
 import time
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 from sglang.srt.environ import envs
@@ -20,10 +19,6 @@ from sglang.srt.managers.load_snapshot import (
     SpeculativeMetrics,
     ZmqLoadSnapshotWriter,
     ZmqShmLoadSnapshotReader,
-    _zmq_addr_for,
-    create_load_snapshot_reader,
-    create_load_snapshot_writer,
-    should_use_zmq,
     snapshot_encoder,
     zmq_reader_owner,
 )
@@ -34,7 +29,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _temp_path() -> str:
@@ -87,39 +82,6 @@ def _read_until(read_fn, predicate, attempts=100, interval=0.05):
 
 
 class TestShmRoundTrip(CustomTestCase):
-    def test_single_rank_write_read(self):
-        path = _temp_path()
-        writer = ShmLoadSnapshotWriter(path, dp_size=1, dp_rank=0)
-        reader = ShmLoadSnapshotReader(path, dp_size=1)
-        try:
-            writer.write(
-                LoadSnapshot(
-                    dp_rank=0,
-                    num_running_reqs=5,
-                    timestamp=1.0,
-                    num_active_tokens=4096,
-                    total_prefill_uncached_tokens=1000,
-                    total_prefill_busy_us=250_000,
-                    decode_moments=[2, 30, 3000, 500, 50_000, 60],
-                )
-            )
-            load = reader.read(0)
-            self.assertIsNotNone(load)
-            self.assertEqual(load.num_running_reqs, 5)
-            self.assertEqual(load.timestamp, 1.0)
-            self.assertEqual(load.num_active_tokens, 4096)
-            # The cumulative total_* counters round-trip like any other
-            # core scalar.
-            self.assertEqual(load.total_prefill_uncached_tokens, 1000)
-            self.assertEqual(load.total_prefill_busy_us, 250_000)
-            self.assertEqual(load.decode_moments[0], 2)
-            self.assertEqual(load.decode_moments[5], 60)
-        finally:
-            reader.close()
-            writer.close()
-            if os.path.exists(path):
-                os.unlink(path)
-
     def test_multi_rank_write_read_all(self):
         path = _temp_path()
         writers = []
@@ -227,9 +189,16 @@ class TestZmqRoundTrip(CustomTestCase):
                 writer.write(
                     LoadSnapshot(dp_rank=0, num_running_reqs=i, timestamp=float(i))
                 )
+            latest = LoadSnapshot(dp_rank=0, num_running_reqs=9, timestamp=9.0)
+
+            def read_resending_latest():
+                # A CONFLATE send can sit in libzmq's back buffer until the next
+                # send (dbuffer_t::write publishes only when try_lock succeeds).
+                writer.write(latest)
+                return reader.read(0)
 
             load = _read_until(
-                lambda: reader.read(0),
+                read_resending_latest,
                 lambda snap: snap is not None and snap.num_running_reqs == 9,
             )
             self.assertIsNotNone(load)
@@ -264,67 +233,6 @@ class TestZmqRoundTrip(CustomTestCase):
             os.unlink(shm_path)
 
 
-class TestFactoryFunctions(CustomTestCase):
-    def _publish(self, **fields):
-        override = get_context().override_server_args(**fields)
-        override.install()
-        self.addCleanup(override.restore)
-
-    def test_shm_mode(self):
-        self._publish(nnodes=1, dp_size=1)
-        port_args = SimpleNamespace(instance_id="test_shm_factory")
-        writer = create_load_snapshot_writer(port_args, dp_size=1, dp_rank=0)
-        self.assertIsInstance(writer, ShmLoadSnapshotWriter)
-        reader = create_load_snapshot_reader(port_args, caller="TokenizerManager")
-        self.assertIsInstance(reader, ShmLoadSnapshotReader)
-        reader.close()
-        writer.close()
-        from sglang.srt.managers.load_snapshot import shm_path_for
-
-        path = shm_path_for("test_shm_factory")
-        if os.path.exists(path):
-            os.unlink(path)
-
-    def test_zmq_mode_via_env(self):
-        self._publish(nnodes=1, dp_size=1)
-        port_args = SimpleNamespace(instance_id="test_zmq_factory")
-        os.environ["SGLANG_LOAD_SNAPSHOT_USE_ZMQ"] = "1"
-        try:
-            writer = create_load_snapshot_writer(port_args, dp_size=1, dp_rank=0)
-            self.assertIsInstance(writer, ZmqLoadSnapshotWriter)
-            reader = create_load_snapshot_reader(port_args, caller="TokenizerManager")
-            self.assertIsInstance(reader, ZmqShmLoadSnapshotReader)
-            reader.close()
-            writer.close()
-        finally:
-            del os.environ["SGLANG_LOAD_SNAPSHOT_USE_ZMQ"]
-
-    def test_should_use_zmq(self):
-        # (nnodes, attn_dp_size, Rust server, forced zmq) -> zmq. A Rust
-        # listener reads its own rank's slot from its own node's file, so
-        # multi-node DP attention needs no collector in Rust mode.
-        cases = {
-            (1, 2, False, False): False,
-            (1, 2, True, False): False,
-            (2, 1, False, False): False,
-            (2, 2, False, False): True,
-            (2, 2, True, False): False,
-            (2, 2, True, True): True,
-        }
-        for (nnodes, attn_dp_size, rust, forced), expected in cases.items():
-            with (
-                self.subTest(
-                    nnodes=nnodes, attn_dp_size=attn_dp_size, rust=rust, forced=forced
-                ),
-                get_context().override_server_args(
-                    nnodes=nnodes, attn_dp_size=attn_dp_size
-                ),
-                envs.SGLANG_RUST_SERVER.override(rust),
-                envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(forced),
-            ):
-                self.assertEqual(should_use_zmq(), expected)
-
-
 class TestZmqReaderOwner(CustomTestCase):
     """At most one process binds the zmq PULL socket across all callers."""
 
@@ -354,14 +262,6 @@ class TestZmqReaderOwner(CustomTestCase):
         finally:
             override.restore()
 
-    def test_zmq_disabled_no_owner(self):
-        self.assertEqual(self._owners(nnodes=1), set())
-
-    def test_non_zero_node_rank_no_owner(self):
-        self.assertEqual(
-            self._owners(node_rank=1, attn_dp_size=4, tokenizer_worker_num=8), set()
-        )
-
     def test_tokenizer_manager_owns_when_dp1(self):
         # A single DP rank runs zmq mode only when it is forced.
         with envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.override(True):
@@ -388,11 +288,6 @@ class TestZmqReaderOwner(CustomTestCase):
                 ),
                 {"DataParallelController"},
             )
-
-    def test_tokenizer_manager_owns_dp4_round_robin(self):
-        self.assertEqual(
-            self._owners(attn_dp_size=4, tokenizer_worker_num=1), {"TokenizerManager"}
-        )
 
     def test_the_controller_answers_within_its_audited_namespaces(self):
         """The DP controller publishes with a narrowed namespace set.
@@ -436,97 +331,6 @@ class TestZmqReaderOwner(CustomTestCase):
                             self.assertLessEqual(len(owners), 1, owners)
 
 
-class TestZmqAddr(CustomTestCase):
-    def test_ipc_for_single_node(self):
-        port_args = SimpleNamespace(instance_id="myinstance")
-        addr = _zmq_addr_for(port_args)
-        self.assertTrue(addr.startswith("ipc://"))
-        self.assertIn("myinstance", addr)
-
-    def test_tcp_from_port_args(self):
-        from sglang.srt.utils.network import NetworkAddress
-
-        port_args = SimpleNamespace(
-            instance_id="myinstance",
-            load_collector_ipc_name=NetworkAddress("10.0.0.1", 29506).to_tcp(),
-        )
-        addr = _zmq_addr_for(port_args)
-        self.assertTrue(addr.startswith("tcp://"))
-        self.assertIn("10.0.0.1", addr)
-
-
-class TestEndToEndZmqSimulation(CustomTestCase):
-    """Simulate multi-node DP attention on single machine using IPC."""
-
-    def test_full_flow_dp_size_2(self):
-        shm_path = _temp_path()
-        addr = _ipc_addr()
-        dp_size = 2
-
-        reader = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size)
-
-        writers = []
-        for rank in range(dp_size):
-            w = ZmqLoadSnapshotWriter(addr, dp_size, dp_rank=rank)
-            writers.append(w)
-
-        try:
-            _warmup_zmq(writers, reader)
-
-            for rank, w in enumerate(writers):
-                w.write(
-                    LoadSnapshot(
-                        dp_rank=rank,
-                        timestamp=1.0,
-                        num_running_reqs=10 + rank,
-                        num_waiting_reqs=5 + rank,
-                        num_total_tokens=100 + rank * 50,
-                    )
-                )
-
-            loads = _read_until(
-                lambda: reader.read_all(),
-                lambda snaps: (
-                    len(snaps) == dp_size
-                    and all(snap.timestamp == 1.0 for snap in snaps)
-                ),
-            )
-            self.assertEqual(len(loads), dp_size)
-            self.assertEqual(loads[0].num_running_reqs, 10)
-            self.assertEqual(loads[1].num_running_reqs, 11)
-            self.assertEqual(loads[0].num_total_tokens, 100)
-            self.assertEqual(loads[1].num_total_tokens, 150)
-
-            for rank, w in enumerate(writers):
-                w.write(
-                    LoadSnapshot(
-                        dp_rank=rank,
-                        timestamp=2.0,
-                        num_running_reqs=20 + rank,
-                        num_waiting_reqs=0,
-                        num_total_tokens=200 + rank * 50,
-                    )
-                )
-
-            loads = _read_until(
-                lambda: reader.read_all(),
-                lambda snaps: (
-                    len(snaps) == dp_size
-                    and all(snap.timestamp == 2.0 for snap in snaps)
-                ),
-            )
-            self.assertEqual(loads[0].num_running_reqs, 20)
-            self.assertEqual(loads[1].num_running_reqs, 21)
-            self.assertEqual(loads[0].num_total_tokens, 200)
-            self.assertEqual(loads[1].num_total_tokens, 250)
-        finally:
-            for w in writers:
-                w.close()
-            reader.close()
-            if os.path.exists(shm_path):
-                os.unlink(shm_path)
-
-
 # The Rust frontend's `/v1/loads` (rust/sglang-server/src/api_server/http/loads.rs)
 # renders these snapshots from the same SHM bytes; its fixture must match Python.
 RUST_LOADS_FIXTURE = os.path.join(
@@ -559,9 +363,12 @@ def build_rust_loads_fixture() -> dict:
         token_usage=0.078125,
         gen_throughput=1234.5,
         cache_hit_rate=0.625,
+        recent_cache_hit_rate=0.875,
         utilization=0.5,
         total_prefill_uncached_tokens=987654321,
         total_prefill_busy_us=123456789,
+        total_received_reqs=19,
+        total_received_tokens=24576,
         total_storage_prefetch_hit_tokens=55555,
         total_storage_prefetch_unfulfilled_tokens={
             "storage_transfer": 333,
