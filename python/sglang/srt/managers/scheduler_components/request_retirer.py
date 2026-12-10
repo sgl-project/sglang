@@ -159,7 +159,7 @@ class RequestRetirer:
             resumable = req.resumable_by_rebootstrap
         if req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
-        if evict_for_req_count:
+        if not checkpoint:
             # Use the newly evictable memory for the next decode steps.
             num_tokens = evict_for_req_count * envs.SGLANG_RETRACT_DECODE_STEPS.get()
             evict_from_tree_cache(self.tree_cache, num_tokens)
