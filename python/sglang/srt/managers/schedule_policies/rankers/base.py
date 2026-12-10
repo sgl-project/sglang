@@ -5,7 +5,7 @@ work-ranking rankers and the planner's chunk limit share."""
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Set, Union
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -65,6 +65,14 @@ class BaseRanker:
     # `SchedulePlanner` polls storage prefetches before ranking and caps the
     # active prefill chunk to leave room for requests ranked ahead of it.
     ranks_by_prefill_work: bool = False
+
+    def match_leader_key(
+        self, processed_tokens: int = 0
+    ) -> Optional[Callable[[Req], Any]]:
+        """Key that picks a shared-prefix group's leader, for plans that dedup."""
+        if isinstance(self.match_plan, (QueueMatch, HeadWindowMatch)):
+            return self.match_plan.leader_key
+        return None
 
     def sort(
         self,
