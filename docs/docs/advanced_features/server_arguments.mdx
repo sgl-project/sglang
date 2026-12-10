@@ -2878,6 +2878,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--lm-head-vp-size`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Split the LM head's vocabulary across groups of this many consecutive GPUs, so each GPU holds and computes only its slice. Currently DeepSeek-V4 only. Must divide the TP size, and must divide or be a multiple of TP size / attention DP size, the GPUs of one attention replica. A multiple makes each group span several replicas, which then exchange hidden states. Default 1 (off).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`1`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kda-dwdp-size`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DWDP for Kimi-K3 KDA projection and shared-expert weights on PD prefill workers (--disaggregation-mode prefill) under attention DP: each group of this many attention-DP ranks holding the same attention-TP slice keeps 1/N of every KDA layer's [q,k,v,g] in-projection and o_proj (and of the shared experts when they would be replicated), and gathers a layer's full weights over NVLink just before it runs. Must divide the attention-DP size.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
