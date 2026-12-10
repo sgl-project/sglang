@@ -2,10 +2,32 @@
 
 from contextlib import contextmanager
 from copy import copy
+from inspect import signature
 from typing import TYPE_CHECKING, Any
 
 from msgspec.structs import asdict
+from sglang_simulator.hook import BaseHook
+from sglang_simulator.simulation.manager.env import Envs
 from sglang_simulator.utils import get_logger
+
+
+class C_CPUGroupCoordinatorHook(BaseHook):
+    HOOK_CLASS_NAME = "GroupCoordinator"
+    HOOK_MODULE_NAME = "sglang.srt.distributed.parallel_state"
+
+    @classmethod
+    def hook(cls, target):
+        original = target.__init__
+        parameters = signature(original)
+
+        def init(self, *args, **kwargs):
+            call = parameters.bind(self, *args, **kwargs)
+            if call.arguments["torch_distributed_backend"] == "gloo":
+                call.arguments.update(use_pynccl=False, use_custom_allreduce=False)
+            return original(*call.args, **call.kwargs)
+
+        target.__init__ = init
+
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -18,21 +40,19 @@ def _check_parallelism(fields: dict[str, Any]) -> None:
         f"--{name.replace('_', '-')}={fields[name]}"
         for name in (
             "pp_size",
-            "dp_size",
-            "attn_dp_size",
             "attn_cp_size",
             "dcp_size",
             "moe_dp_size",
             "dwdp_size",
-            "nnodes",
         )
         if fields[name] != 1
     ]
+    if fields["nnodes"] != 1 and fields["attn_dp_size"] <= 1:
+        unsupported.append(f"--nnodes={fields['nnodes']} requires Attention DP")
     if fields["enable_prefill_cp"]:
         unsupported.append("--enable-prefill-cp")
     if unsupported:
         raise NotImplementedError(
-            "SGLang Simulator supports single-node, single-replica TP/EP only. "
             f"Unsupported parallel options: {', '.join(unsupported)}"
         )
 
@@ -41,12 +61,23 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
     from sglang.srt.arg_groups.fields.parallel import Parallel
 
     override_kwargs: dict[str, Any] = asdict(server_args)
-    _check_parallelism(override_kwargs)
     server_args.resolve_once()
+    resolved_server_args: dict[str, Any] = server_args.resolved_dict()
+    _check_parallelism(resolved_server_args)
+    # DP replicas need native workers and IPC; only collapse a single replica.
+    if (
+        resolved_server_args["dp_size"] != 1
+        or resolved_server_args["attn_dp_size"] != 1
+    ):
+        if Envs.simulation_mode() != "BLOCKING":
+            raise ValueError(
+                "Multiple replicas (--dp-size or --attn-dp-size > 1) require BLOCKING mode"
+            )
+        server_args.check_server_args()
+        return server_args
     if server_args.tp_size == 1:
         return server_args
     server_args.check_server_args()
-    resolved_server_args: dict[str, Any] = server_args.resolved_dict()
     override_kwargs.update(tp_size=1, ep_size=1)
     # These defaults depend on the deployment width and device memory.
     for field_name in (
