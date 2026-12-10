@@ -144,6 +144,19 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
         logger.info("Disabled ROCm fp8 wo_a GEMM for checkpoint dtype %s", dtype)
 
 
+def _configure_hip_dsa_topk_v2(hf_config: Any) -> None:
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
+
+    if envs.SGLANG_OPT_USE_TOPK_V2.is_set():
+        return
+    # Prefer HIP top-k by default while honoring an explicit selection.
+    # gfx950 k-pool indexers take the top-k v2 kernel.
+    if is_deepseek_dsa(hf_config):
+        envs.SGLANG_OPT_USE_TOPK_V2.set(
+            get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
+        )
+
+
 def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
@@ -495,14 +508,7 @@ def handle_model_specific_adjustments(server_args: Any):
 
         run_post_process_pass(server_args, _deepseek_moe_quant_resolution)
         if get_platform().is_hip:
-            if is_deepseek_dsa(hf_config) and not envs.SGLANG_OPT_USE_TOPK_V2.is_set():
-                # Prefer HIP top-k by default while honoring an explicit selection;
-                # gfx950 k-pool indexers take the top-k v2 kernel.
-                from sglang.srt.configs.model_config import get_dsa_index_kpool
-
-                envs.SGLANG_OPT_USE_TOPK_V2.set(
-                    get_platform().is_gfx95 and get_dsa_index_kpool(hf_config) > 1
-                )
+            _configure_hip_dsa_topk_v2(hf_config)
             if not attn_dp_enabled_of(resolved_view(server_args)) and cfg.nnodes == 1:
                 # TODO (Hubert): Put this back later
                 # server_args.enable_aiter_allreduce_fusion = True
