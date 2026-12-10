@@ -436,6 +436,14 @@ def _install_audio_vae_arch35(
     if precompile:
         rt.precompile_audio()
 
+    if not hasattr(audio_vae, "_orig_arch35_had_gate"):
+        audio_vae._orig_arch35_had_gate = audio_vae in _VAE_FAST_PATH_GATES
+    gate = getattr(audio_vae, "_sgl_gate", None)
+    if gate is None:
+        gate = VaeFastPathGate()
+        audio_vae._sgl_gate = gate
+    register_vae_fast_path_gate(audio_vae, gate)
+
     bt = rt.up_bt
     patched_ups = 0
     for mod in audio_vae.modules():
@@ -455,7 +463,8 @@ def _install_audio_vae_arch35(
 
             def fused_up1d_forward(self, x: torch.Tensor) -> torch.Tensor:
                 if (
-                    is_layerwise_offloaded_module(audio_vae)
+                    not gate.enabled
+                    or is_layerwise_offloaded_module(audio_vae)
                     or is_layerwise_offloaded_module(self)
                     or x.ndim != 3
                     or x.dtype != torch.float32

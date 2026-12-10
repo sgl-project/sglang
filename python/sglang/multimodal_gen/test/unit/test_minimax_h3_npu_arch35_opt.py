@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import MINIMAX_H3_NORM_MODULATE
 from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
     AscendFAImpl,
 )
@@ -25,7 +26,10 @@ from sglang.multimodal_gen.runtime.models.vaes import (
     minimax_h3_vae_npu_arch35_opt as vae_opt,
 )
 from sglang.multimodal_gen.runtime.models.vaes.alias_free import UpSample1d
-from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    use_vae_fast_path,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 
@@ -454,6 +458,112 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
             self.assertEqual(n12_v2[1, 0].item(), 6.0)
             self.assertEqual(b_v2[0].item(), 7.0)
 
+    def test_p2_dit_blocks_and_final_layer_honor_exact_quality(self):
+        """Regression test for P2 #1: quality='exact' bypasses DiT block & final layer fusion."""
+        blk0 = _make_fake_dit_block(0, mxfp8=True)
+        MINIMAX_H3_NORM_MODULATE.mark(blk0)
+        final_called = []
+
+        class _FakeFinalLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.Module()
+                self.norm.weight = nn.Parameter(torch.ones(5376, dtype=torch.bfloat16))
+                self.norm.eps = 1e-6
+                self.adaln_proj = None
+
+            def forward(self, x, **kwargs):
+                final_called.append("orig")
+                return x, x
+
+        class _FakeTransformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([blk0])
+                self.final_layer = _FakeFinalLayer()
+
+            def forward(self, **kwargs):
+                return kwargs
+
+        model = _FakeTransformer()
+        fake_ops = MagicMock()
+        fake_ops.is_minimax_h3_tilelang_available.return_value = True
+
+        with (
+            patch.object(dit_opt, "_is_arch35_npu", return_value=True),
+            patch.object(dit_opt, "_load_minimax_h3_ops", return_value=fake_ops),
+        ):
+            rt = dit_opt.maybe_optimize_minimax_h3_dit_npu_arch35(
+                model, precompile=False
+            )
+            self.assertIsNotNone(rt)
+            self.assertTrue(
+                hasattr(model.final_layer, MINIMAX_H3_NORM_MODULATE.marker_attr)
+            )
+
+            # quality="exact" -> MINIMAX_H3_NORM_MODULATE unmounted -> both bypass
+            MINIMAX_H3_NORM_MODULATE.unmount(model)
+            self.assertFalse(MINIMAX_H3_NORM_MODULATE.is_enabled(blk0))
+            self.assertFalse(MINIMAX_H3_NORM_MODULATE.is_enabled(model.final_layer))
+            x = torch.zeros((64, 5376), dtype=torch.bfloat16)
+            rope = (torch.zeros((64, 96), dtype=torch.float32), torch.zeros(1))
+            self.assertFalse(
+                dit_opt._block_runtime_compatible(blk0, x, rope, False, False, None, rt)
+            )
+            model.final_layer(
+                x,
+                adaln_input=torch.zeros((2, 5376), dtype=torch.bfloat16),
+                inverse_indices=torch.zeros((64,), dtype=torch.int64),
+            )
+            self.assertEqual(final_called, ["orig"])
+            fake_ops.final_norm_adaln_f32.assert_not_called()
+
+            # quality="lossless" -> MINIMAX_H3_NORM_MODULATE mounted -> both enabled
+            MINIMAX_H3_NORM_MODULATE.mount(model)
+            self.assertTrue(MINIMAX_H3_NORM_MODULATE.is_enabled(blk0))
+            self.assertTrue(MINIMAX_H3_NORM_MODULATE.is_enabled(model.final_layer))
+
+            dit_opt.uninstall_minimax_h3_dit_npu_arch35(model)
+            self.assertFalse(
+                hasattr(model.final_layer, MINIMAX_H3_NORM_MODULATE.marker_attr)
+            )
+
+    def test_p2_audio_vae_fast_path_honors_exact_quality_gate(self):
+        """Regression test for P2 #2: AudioVAE UpSample1d honors VaeFastPathGate."""
+        up = UpSample1d(ratio=2, kernel_size=12)
+        orig_calls = []
+
+        def _orig_forward(self, x):
+            orig_calls.append("orig")
+            return x
+
+        up.forward = types.MethodType(_orig_forward, up)
+        wrapper = nn.Module()
+        wrapper.up = up
+
+        rt = vae_opt._install_audio_vae_arch35(wrapper, precompile=False)
+        self.assertEqual(rt.patched_audio_upsamples, 1)
+        self.assertIsNotNone(getattr(wrapper, "_sgl_gate", None))
+        self.assertFalse(wrapper._sgl_gate.enabled)
+
+        # quality="exact" -> gate stays disabled -> original forward runs
+        x = torch.randn(1, 4, 16, dtype=torch.float32)
+        with (
+            torch.no_grad(),
+            use_vae_fast_path(wrapper, False),
+            patch.object(vae_opt, "_load_minimax_h3_ops") as mock_ops,
+        ):
+            out = wrapper.up(x)
+            self.assertEqual(orig_calls, ["orig"])
+            self.assertIs(out, x)
+            mock_ops.assert_not_called()
+
+        # quality="lossless" -> use_vae_fast_path enables the gate and resets on exit
+        with use_vae_fast_path(wrapper, True):
+            self.assertTrue(wrapper._sgl_gate.enabled)
+        self.assertFalse(wrapper._sgl_gate.enabled)
+        vae_opt.uninstall_minimax_h3_vae_npu_arch35(wrapper)
+
     def test_step_scoped_caches_cleared_between_steps(self):
         rt = dit_opt.MiniMaxH3Arch35TileLangRuntime()
         idx1 = torch.tensor([0, 1, 2, 0], dtype=torch.int64)
@@ -647,7 +757,12 @@ class TestMiniMaxH3Arch35HardwareIntegration(unittest.TestCase):
         rt = vae_opt._install_audio_vae_arch35(wrapper, precompile=False)
         self.assertEqual(rt.patched_audio_upsamples, 1)
 
-        with torch.no_grad():
+        # quality="exact" (gate disabled) must bypass TileLang
+        with torch.no_grad(), use_vae_fast_path(wrapper, False):
+            _ = wrapper.up(torch.randn(1, 4, 16, device=self.dev, dtype=torch.float32))
+        self.assertIsNone(rt.up_sh_a)
+
+        with torch.no_grad(), use_vae_fast_path(wrapper, True):
             for length in (1, 7, 511, 513):
                 x_cpu = torch.randn(2, 16, length, dtype=torch.float32)
                 ref = up_cpu(x_cpu)

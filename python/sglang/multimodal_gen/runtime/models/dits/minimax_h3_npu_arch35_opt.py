@@ -24,6 +24,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.diffusion import MINIMAX_H3_NORM_MODULATE
 from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
 from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
 from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
@@ -457,7 +458,8 @@ def _block_runtime_compatible(
     rt: MiniMaxH3Arch35TileLangRuntime,
 ) -> bool:
     if (
-        blk.training
+        not MINIMAX_H3_NORM_MODULATE.is_enabled(blk)
+        or blk.training
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
         or rt._offloaded
@@ -1020,6 +1022,11 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
         final_layer, "_orig_arch35_final_forward"
     ):
         final_layer._orig_arch35_final_forward = final_layer.forward
+        if not hasattr(final_layer, MINIMAX_H3_NORM_MODULATE.marker_attr):
+            MINIMAX_H3_NORM_MODULATE.mark(final_layer)
+            if any(MINIMAX_H3_NORM_MODULATE.is_enabled(b) for b in candidate_blocks):
+                setattr(final_layer, MINIMAX_H3_NORM_MODULATE.enabled_attr, True)
+            final_layer._arch35_marked_norm_modulate = True
         fl_eps = _norm_eps(final_layer.norm)
 
         def fused_final_forward(
@@ -1039,7 +1046,8 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                 )
 
             if (
-                self.training
+                not MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+                or self.training
                 or torch.is_grad_enabled()
                 or torch.compiler.is_compiling()
                 or rt._offloaded
@@ -1166,6 +1174,16 @@ def uninstall_minimax_h3_dit_npu_arch35(transformer) -> None:
         delattr(final_layer, "_orig_arch35_final_forward")
     if final_layer is not None and hasattr(final_layer, "_arch35_fl_w_cache"):
         delattr(final_layer, "_arch35_fl_w_cache")
+    if final_layer is not None and getattr(
+        final_layer, "_arch35_marked_norm_modulate", False
+    ):
+        for attr in (
+            MINIMAX_H3_NORM_MODULATE.marker_attr,
+            MINIMAX_H3_NORM_MODULATE.enabled_attr,
+            "_arch35_marked_norm_modulate",
+        ):
+            if hasattr(final_layer, attr):
+                delattr(final_layer, attr)
     if hasattr(transformer, "_arch35_tilelang_rt"):
         delattr(transformer, "_arch35_tilelang_rt")
     if hasattr(transformer, "_arch35_dit_blocks"):
