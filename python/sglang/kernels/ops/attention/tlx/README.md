@@ -2,7 +2,10 @@
 
 This experimental backend uses the uTLX extension to Triton for explicit TDM
 loads and shared-memory synchronization. It requires an AMD gfx1250 GPU and a
-compatible `utlx_plugin` build with `tdm_async_load` and `workgroup_barrier`.
+compatible `utlx_plugin` build with `tdm_async_load`, `tdm_async_wait`,
+`workgroup_barrier`, and `local_reinterpret`. For ROCm 10.1 on gfx1250,
+build `docker/rocm.Dockerfile` with `GPU_ARCH=gfx1250-rocm1010` and
+`BUILD_UTLX=1`. This selects triton-ext `782a4ba77` by default.
 Importing the SGLang kernel registry does not import the optional plugin.
 
 ## Interface

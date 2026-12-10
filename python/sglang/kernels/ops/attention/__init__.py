@@ -86,7 +86,7 @@ del _mod, _fn
 register_kernel(
     KernelSpec(
         op="attention.tlx_paged_attention",
-        backend=KernelBackend.TRITON,
+        backend=KernelBackend.TLX,
         target="sglang.kernels.ops.attention.tlx.paged:unified_attention",
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
