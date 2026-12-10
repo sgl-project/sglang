@@ -14,18 +14,17 @@ from sglang.kernels.ops.kvcache.hicache import (
 )
 from sglang.kernels.ops.kvcache.hisparse import transfer_cache_dsv4_mla
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
-    MLA_KVCACHEIO_OPS,
+    MLA_PAGE_UNIFIED_KVCACHEIO_OPS,
     require_kvcacheio_ops,
     unavailable_stub,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_cuda, is_hip, is_mps, is_npu, is_xpu
+from sglang.srt.utils import is_cuda, is_hip, is_npu, is_xpu
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
-_is_mps = is_mps()
 _dsv4_mla_unavailable_reason: Optional[str] = None
 if _is_xpu:
     try:
@@ -63,7 +62,12 @@ elif _is_xpu:
     )
 
 if _is_npu:
-    from sgl_kernel_npu.kvcacheio import TransferDirection, transfer_kv_dim_exchange
+    from sgl_kernel_npu.operators.mem_cache import (
+        transfer_kv_all_layer_kv_split,
+        transfer_kv_all_layer_kv_split_lf_pf,
+        transfer_kv_per_layer_kv_split,
+        transfer_kv_per_layer_kv_split_pf_lf,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +117,8 @@ class LogicalHostPool:
         self.start_layer = 0
         self.end_layer = 0
         self.kv_buffer = None
+        # No backing tensor to pin, but storage backends read this like any host pool.
+        self.pin_memory = False
         self.size_per_token = 0
         self.allocator = None
         self.can_use_write_back_jit = True
@@ -325,7 +331,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 for _ in range(self.layer_num)
             ]
             self.data_refs = [self.kv_buffer[i] for i in range(self.layer_num)]
-        elif self.layout == "page_first":
+        elif self.layout in ("page_first", "page_unified"):
             self.kv_buffer = alloc_func(
                 (num_host_pages, self.layer_num, self.item_bytes),
                 dtype=self.dtype,
@@ -379,7 +385,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
         if (
-            self.layout != "page_first"
+            self.layout not in ("page_first", "page_unified")
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
@@ -395,27 +401,22 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         )
 
     def _host_page_view(self, l: int) -> torch.Tensor:
-        """View a host layer as ``[pages, 1, P, 1, dim]``."""
+        """View a host layer in the layout required by its Ascend copy op."""
+        device_buffer = self.device_buffers[l]
+        page_shape = (device_buffer.shape[1], 1, device_buffer.shape[-1])
         if self.layout == "layer_first":
             layer_buffer = self.kv_buffer[l]
+            shape = (1, self.num_host_pages, *page_shape)
         elif self.layout == "page_first":
             layer_buffer = self.kv_buffer[:, l, :]
-        elif self.layout == "page_first_direct":
-            layer_buffer = self.kv_buffer[:, l, 0, :]
+            shape = (self.num_host_pages, 1, *page_shape)
         else:
             raise ValueError(
                 f"{self.pool_name} _host_page_view: kernel_ascend requires "
-                "layer_first/page_first/page_first_direct layout, "
+                "page_first or layer_first layout, "
                 f"got {self.layout!r}"
             )
-        device_buffer = self.device_buffers[l]
-        return layer_buffer.view(device_buffer.dtype).view(
-            self.num_host_pages,
-            1,
-            device_buffer.shape[1],
-            1,
-            device_buffer.shape[-1],
-        )
+        return layer_buffer.view(device_buffer.dtype).view(shape)
 
     def get_contiguous_buf_infos(self):
         """Return per-layer page-row buffers for PD direct-to-host transfer."""
@@ -427,13 +428,13 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
     def _to_page_indices(self, indices: torch.Tensor) -> torch.Tensor:
         return indices.reshape(-1, self.slot_page_size)[:, 0] // self.slot_page_size
 
-    def _to_native_page_indices(
-        self, indices: torch.Tensor, native_page_size: int
+    def _to_page_slots(
+        self, indices: torch.Tensor, slots_per_page: int
     ) -> torch.Tensor:
-        """Expand logical page indices into a device buffer's native slots."""
+        """Expand logical page indices into one page's token slots."""
         rows = self._to_page_indices(indices)
-        offsets = torch.arange(native_page_size, dtype=rows.dtype, device=rows.device)
-        return (rows[:, None] * native_page_size + offsets).reshape(-1)
+        offsets = torch.arange(slots_per_page, dtype=rows.dtype, device=rows.device)
+        return (rows[:, None] * slots_per_page + offsets).reshape(-1)
 
     def _unaligned_transfer_error(
         self, host_indices: torch.Tensor, device_indices: torch.Tensor
@@ -504,7 +505,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
     if _is_xpu:
         # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
         # checked at construction; keep in step with their branches.
-        _kvcacheio_ops = MLA_KVCACHEIO_OPS
+        _kvcacheio_ops = MLA_PAGE_UNIFIED_KVCACHEIO_OPS
 
     def backup_tokens_from_device_all_layer(self, host_indices, device_indices):
         """Copy individual tokens; the page path below would copy whole pages."""
@@ -513,7 +514,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         # Token-granular DSV4 C4 copy needs this helper because a token is
         # not one contiguous byte range in the paged row:
         # [value0..value63][scale0..scale63].
-        if self.page_aligned_only:
+        if self.page_aligned_only or self.layout == "page_unified":
             raise self._unaligned_transfer_error(host_indices, device_indices)
         transfer_cache_dsv4_mla(
             src_ptrs=self.device_ptrs,
@@ -545,7 +546,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 item_size=self.item_bytes,
                 num_layers=self.layer_num,
             )
-        elif io_backend == "kernel" and self.layout == "page_first":
+        elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
             if self.can_use_write_back_jit:
                 jit_transfer_hicache_all_layer_mla_staged_lf_pf(
                     ptr_src=self.device_ptrs,
@@ -584,31 +585,39 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             )
         elif io_backend == "kernel_ascend":
             # HiCache keeps KV-derived pools in the FULL logical coordinate
-            # space. Ascend consumes the native slots of the shaped device
-            # buffer, so translate the already resolved page rows only at this
-            # backend boundary.
-            native_page_size = int(self.device_buffers[0].shape[1])
-            native_device_indices = self._to_native_page_indices(
-                device_indices, native_page_size
-            )
-            native_host_indices = self._to_native_page_indices(
-                host_indices, native_page_size
-            )
+            # space. Ascend consumes one full page's slots, so translate the
+            # already resolved page rows only at this backend boundary.
+            page_slots = int(self.device_buffers[0].shape[1])
+            page_device_indices = self._to_page_slots(device_indices, page_slots)
+            page_host_indices = self._to_page_slots(host_indices, page_slots)
             for l in range(self.layer_num):
                 dev_view = self.device_buffers[l].unsqueeze(0)
-                # dev_view: [1, dev_pages, native_page_size, 1, kv_dim]
+                # dev_view: [1, dev_pages, page_slots, 1, kv_dim]
                 host_view = self._host_page_view(l)
-                # host_view: [num_host_pages, 1, native_page_size, 1, kv_dim]
-                transfer_kv_dim_exchange(
-                    device_k=dev_view,
-                    host_k=host_view,
-                    device_v=torch.empty(0, device=dev_view.device),
-                    host_v=torch.empty(0, device="cpu"),
-                    device_indices=native_device_indices,
-                    host_indices=native_host_indices,
-                    page_size=native_page_size,
-                    direction=TransferDirection.D2H,
-                )
+                if self.layout == "layer_first":
+                    transfer_kv_all_layer_kv_split(
+                        device_indices=page_device_indices,
+                        host_indices=page_host_indices,
+                        device_k=dev_view,
+                        host_k=host_view,
+                        device_v=torch.empty(0, device=dev_view.device),
+                        host_v=torch.empty(0, device="cpu"),
+                        page_size=page_slots,
+                        impl="auto",
+                    )
+                else:
+                    transfer_kv_all_layer_kv_split_lf_pf(
+                        device_indices=page_device_indices,
+                        host_indices=page_host_indices,
+                        device_k=dev_view,
+                        host_k=host_view,
+                        device_v=torch.empty(0, device=dev_view.device),
+                        host_v=torch.empty(0, device="cpu"),
+                        page_size=page_slots,
+                        host_layer_start=0,
+                        impl="auto",
+                    )
+
         else:
             raise ValueError(
                 f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
@@ -632,7 +641,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         ):
             # Same DSV4 C4 layout issue as backup: this is token-granular
             # preload, so it cannot use the normal HiCache page-row copy.
-            if self.page_aligned_only:
+            if self.page_aligned_only or self.layout == "page_unified":
                 raise self._unaligned_transfer_error(host_indices, device_indices)
             transfer_cache_dsv4_mla(
                 src_ptrs=self.data_ptrs[layer_id : layer_id + 1],
@@ -652,7 +661,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 dst_indices=device_rows,
                 item_size=self.item_bytes,
             )
-        elif io_backend == "kernel" and self.layout == "page_first":
+        elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
             transfer_kv_per_layer_mla_pf_lf(
                 src=self.kv_buffer,
                 dst=self.device_buffers[layer_id],
@@ -681,27 +690,39 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             )
         elif io_backend == "kernel_ascend":
             # NPU whole-page H2D via Ascend dim-exchange op, for layer_id only.
-            native_page_size = int(self.device_buffers[layer_id].shape[1])
-            native_device_indices = self._to_native_page_indices(
-                device_indices, native_page_size
-            )
-            native_host_indices = self._to_native_page_indices(
-                host_indices, native_page_size
-            )
+            page_slots = int(self.device_buffers[layer_id].shape[1])
+            page_device_indices = self._to_page_slots(device_indices, page_slots)
+            page_host_indices = self._to_page_slots(host_indices, page_slots)
             dev_view = self.device_buffers[layer_id].unsqueeze(0)
-            # dev_view: [1, dev_pages, native_page_size, 1, kv_dim]
+            # dev_view: [1, dev_pages, page_slots, 1, kv_dim]
             host_view = self._host_page_view(layer_id)
-            # host_view: [num_host_pages, 1, native_page_size, 1, kv_dim]
-            transfer_kv_dim_exchange(
-                device_k=dev_view,
-                host_k=host_view,
-                device_v=torch.empty(0, device=dev_view.device),
-                host_v=torch.empty(0, device="cpu"),
-                device_indices=native_device_indices,
-                host_indices=native_host_indices,
-                page_size=native_page_size,
-                direction=TransferDirection.H2D,
-            )
+            if self.layout == "layer_first":
+                transfer_kv_per_layer_kv_split(
+                    device_indices=page_device_indices,
+                    host_indices=page_host_indices,
+                    device_k=dev_view,
+                    host_k=host_view,
+                    device_v=torch.empty(0, device=dev_view.device),
+                    host_v=torch.empty(0, device="cpu"),
+                    page_size=page_slots,
+                    device_layer_id=0,
+                    host_layer_id=0,
+                    impl="auto",
+                )
+            else:
+                transfer_kv_per_layer_kv_split_pf_lf(
+                    device_indices=page_device_indices,
+                    host_indices=page_host_indices,
+                    device_k=dev_view,
+                    host_k=host_view,
+                    device_v=torch.empty(0, device=dev_view.device),
+                    host_v=torch.empty(0, device="cpu"),
+                    page_size=page_slots,
+                    device_layer_id=0,
+                    host_layer_id=0,
+                    impl="auto",
+                )
+
         else:
             raise ValueError(
                 f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
@@ -713,7 +734,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             data_page = torch.stack(
                 [self.kv_buffer[i][index] for i in range(self.layer_num)]
             )
-        elif self.layout in ["page_first", "page_first_direct"]:
+        elif self.layout in ["page_first", "page_first_direct", "page_unified"]:
             data_page = self.kv_buffer[index]
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
@@ -733,7 +754,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             data = data_page.view(self.dtype).reshape(self.layer_num, self.item_bytes)
             for i in range(self.layer_num):
                 self.kv_buffer[i][index].copy_(data[i])
-        elif self.layout == "page_first":
+        elif self.layout in ("page_first", "page_unified"):
             self.kv_buffer[index].copy_(
                 data_page.view(self.dtype).reshape(self.layer_num, self.item_bytes)
             )
@@ -854,7 +875,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                 for _ in range(self.layer_num)
             ]
             self.data_refs = [self.kv_buffer[i] for i in range(self.layer_num)]
-        elif self.layout == "page_first":
+        elif self.layout in ("page_first", "page_unified"):
             self.kv_buffer = alloc_func(
                 (num_host_pages, self.layer_num, self.state_page_bytes),
                 dtype=self.dtype,
@@ -928,7 +949,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
         if (
-            self.layout != "page_first"
+            self.layout not in ("page_first", "page_unified")
             or not current_platform.capabilities.hicache_device_kernels
         ):
             return
@@ -959,26 +980,22 @@ class DeepSeekV4StateHostPool(HostKVCache):
         return (rows.reshape(-1, 1) * self.ring_size + ar).reshape(-1)
 
     def _state_host_page_view(self, l: int) -> torch.Tensor:
-        """View host state layer ``l`` as ``[pages, 1, R, 1, last_dim]``.
-
-        ``last_dim = state_page_bytes // R // state_dtype.itemsize``."""
-        state_dtype = self.state_infos[l].dtype
-        last_dim = self.state_page_bytes // self.ring_size // state_dtype.itemsize
+        """View one host state layer for the selected Ascend copy op."""
+        dtype = self.state_infos[l].dtype
+        last_dim = self.state_page_bytes // self.ring_size // dtype.itemsize
         if self.layout == "layer_first":
             layer_buffer = self.kv_buffer[l]
+            shape = (1, self.num_host_pages, self.ring_size, 1, last_dim)
         elif self.layout == "page_first":
             layer_buffer = self.kv_buffer[:, l, :]
-        elif self.layout == "page_first_direct":
-            layer_buffer = self.kv_buffer[:, l, 0, :]
+            shape = (self.num_host_pages, 1, self.ring_size, 1, last_dim)
         else:
             raise ValueError(
                 f"{self.pool_name} _state_host_page_view: kernel_ascend requires "
-                "layer_first/page_first/page_first_direct layout, "
+                "page_first or layer_first layout, "
                 f"got {self.layout!r}"
             )
-        return layer_buffer.view(state_dtype).view(
-            self.num_host_pages, 1, self.ring_size, 1, last_dim
-        )
+        return layer_buffer.view(dtype).view(shape)
 
     def get_size_per_token(self):
         return self.state_page_bytes
@@ -1015,7 +1032,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
     if _is_xpu:
         # {io_backend: {layout: kvcacheio ops}} the transfer methods below call,
         # checked at construction; keep in step with their branches.
-        _kvcacheio_ops = MLA_KVCACHEIO_OPS
+        _kvcacheio_ops = MLA_PAGE_UNIFIED_KVCACHEIO_OPS
 
     def backup_from_device_all_layer(
         self, device_pool, host_indices, device_indices, io_backend
@@ -1034,7 +1051,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                 item_size=self.state_page_bytes,
                 num_layers=self.layer_num,
             )
-        elif io_backend == "kernel" and self.layout == "page_first":
+        elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
             if self.can_use_write_back_jit:
                 jit_transfer_hicache_all_layer_mla_staged_lf_pf(
                     ptr_src=self.device_ptrs,
@@ -1077,30 +1094,41 @@ class DeepSeekV4StateHostPool(HostKVCache):
             dev_op_indices = self._ring_op_indices(device_rows)
             host_op_indices = self._ring_op_indices(host_rows)
             for l in range(self.layer_num):
+                num_dev_pages = self.device_page_views[l].shape[0]
+                host_view = self._state_host_page_view(l)
                 state_dtype = self.state_infos[l].dtype
                 last_dim = (
                     self.state_page_bytes // self.ring_size // state_dtype.itemsize
                 )
-                num_dev_pages = self.device_page_views[l].shape[0]
                 dev_view = (
                     self.device_page_views[l]
                     .view(state_dtype)
                     .view(num_dev_pages, self.ring_size, 1, last_dim)
                     .unsqueeze(0)
                 )
-                # dev_view: [1, num_dev_pages, R, 1, last_dim]
-                host_view = self._state_host_page_view(l)
-                # host_view: [num_host_pages, 1, R, 1, last_dim]
-                transfer_kv_dim_exchange(
-                    device_k=dev_view,
-                    host_k=host_view,
-                    device_v=torch.empty(0, device=dev_view.device),
-                    host_v=torch.empty(0, device="cpu"),
-                    device_indices=dev_op_indices,
-                    host_indices=host_op_indices,
-                    page_size=self.ring_size,
-                    direction=TransferDirection.D2H,
-                )
+                if self.layout == "layer_first":
+                    transfer_kv_all_layer_kv_split(
+                        device_indices=dev_op_indices,
+                        host_indices=host_op_indices,
+                        device_k=dev_view,
+                        host_k=host_view,
+                        device_v=torch.empty(0, device=dev_view.device),
+                        host_v=torch.empty(0, device="cpu"),
+                        page_size=self.ring_size,
+                        impl="auto",
+                    )
+                else:
+                    transfer_kv_all_layer_kv_split_lf_pf(
+                        device_indices=dev_op_indices,
+                        host_indices=host_op_indices,
+                        device_k=dev_view,
+                        host_k=host_view,
+                        device_v=torch.empty(0, device=dev_view.device),
+                        host_v=torch.empty(0, device="cpu"),
+                        page_size=self.ring_size,
+                        host_layer_start=0,
+                        impl="auto",
+                    )
         else:
             raise ValueError(
                 f"Unsupported V4 state host layout/backend: {self.layout}/{io_backend}"
@@ -1128,7 +1156,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
                 dst_indices=device_rows,
                 item_size=self.state_page_bytes,
             )
-        elif io_backend == "kernel" and self.layout == "page_first":
+        elif io_backend == "kernel" and self.layout in ("page_first", "page_unified"):
             transfer_kv_per_layer_mla_pf_lf(
                 src=self.kv_buffer,
                 dst=self.device_page_views[layer_id],
@@ -1162,28 +1190,43 @@ class DeepSeekV4StateHostPool(HostKVCache):
             R = self.ring_size
             dev_op_indices = self._ring_op_indices(device_rows)
             host_op_indices = self._ring_op_indices(host_rows)
+            num_dev_pages = self.device_page_views[layer_id].shape[0]
+            host_view = self._state_host_page_view(layer_id)
             state_dtype = self.state_infos[layer_id].dtype
             last_dim = self.state_page_bytes // R // state_dtype.itemsize
-            num_dev_pages = self.device_page_views[layer_id].shape[0]
             dev_view = (
                 self.device_page_views[layer_id]
                 .view(state_dtype)
                 .view(num_dev_pages, R, 1, last_dim)
                 .unsqueeze(0)
             )
-            # dev_view: [1, num_dev_pages, R, 1, last_dim]
-            host_view = self._state_host_page_view(layer_id)
-            # host_view: [num_host_pages, 1, R, 1, last_dim]
-            transfer_kv_dim_exchange(
-                device_k=dev_view,
-                host_k=host_view,
-                device_v=torch.empty(0, device=dev_view.device),
-                host_v=torch.empty(0, device="cpu"),
-                device_indices=dev_op_indices,
-                host_indices=host_op_indices,
-                page_size=R,
-                direction=TransferDirection.H2D,
-            )
+            if self.layout == "layer_first":
+                transfer_kv_per_layer_kv_split(
+                    device_indices=dev_op_indices,
+                    host_indices=host_op_indices,
+                    device_k=dev_view,
+                    host_k=host_view,
+                    device_v=torch.empty(0, device=dev_view.device),
+                    host_v=torch.empty(0, device="cpu"),
+                    page_size=R,
+                    device_layer_id=0,
+                    host_layer_id=0,
+                    impl="auto",
+                )
+            else:
+                transfer_kv_per_layer_kv_split_pf_lf(
+                    device_indices=dev_op_indices,
+                    host_indices=host_op_indices,
+                    device_k=dev_view,
+                    host_k=host_view,
+                    device_v=torch.empty(0, device=dev_view.device),
+                    host_v=torch.empty(0, device="cpu"),
+                    page_size=R,
+                    device_layer_id=0,
+                    host_layer_id=0,
+                    impl="auto",
+                )
+
         else:
             raise ValueError(
                 f"Unsupported V4 state host layout/backend: {self.layout}/{io_backend}"
@@ -1195,7 +1238,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
             data_page = torch.stack(
                 [self.kv_buffer[i][index] for i in range(self.layer_num)]
             )
-        elif self.layout in ["page_first", "page_first_direct"]:
+        elif self.layout in ["page_first", "page_first_direct", "page_unified"]:
             data_page = self.kv_buffer[index]
         else:
             raise ValueError(f"Unsupported layout: {self.layout}")
@@ -1217,7 +1260,7 @@ class DeepSeekV4StateHostPool(HostKVCache):
             )
             for i in range(self.layer_num):
                 self.kv_buffer[i][index].copy_(data[i])
-        elif self.layout == "page_first":
+        elif self.layout in ("page_first", "page_unified"):
             self.kv_buffer[index].copy_(
                 data_page.view(self.dtype).reshape(
                     self.layer_num, self.state_page_bytes

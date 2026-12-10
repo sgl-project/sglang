@@ -10,7 +10,7 @@ serves every chain shape.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, FrozenSet, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, FrozenSet, List, Optional, Tuple
 
 import msgspec
 
@@ -61,16 +61,6 @@ class BandSnapshot(msgspec.Struct, frozen=True, gc=False):
             and self.pending == 0
         )
 
-    @property
-    def index_room(self) -> int:
-        return self.num_pages - self.min_page - self.span
-
-    def pages_in_band(self, *, low_byte: int, high_byte: int) -> int:
-        """Pages of this band's grid inside ``[low_byte, high_byte)``."""
-        lo = max((low_byte + self.page_bytes - 1) // self.page_bytes, self.min_page)
-        hi = min(high_byte // self.page_bytes, self.num_pages)
-        return max(0, hi - lo)
-
 
 class ChainSnapshot(msgspec.Struct, frozen=True, gc=False):
     """Bands in chain order, low byte to high byte. ``held``: sorted, disjoint
@@ -89,31 +79,6 @@ class ChainSnapshot(msgspec.Struct, frozen=True, gc=False):
 
     def band(self, name: str) -> BandSnapshot:
         return self.bands[self.positions[name]]
-
-    def high_frontier_below(self, name: str) -> int:
-        """High byte frontier of the nearest opaque band below; 0 if none."""
-        bands = self.bands
-        for i in range(self.positions[name] - 1, -1, -1):
-            band = bands[i]
-            if not band.transparent:
-                return band.high_byte
-        return 0
-
-    def low_frontier_above(self, name: str) -> int:
-        """Low byte frontier of the nearest opaque band above; the top if none."""
-        bands = self.bands
-        for i in range(self.positions[name] + 1, len(bands)):
-            band = bands[i]
-            if not band.transparent:
-                return band.low_byte
-        return self.total_bytes
-
-    def gap_bytes(self, name: str) -> int:
-        """Free bytes between an end's frontier and the nearest opaque band."""
-        band = self.bands[self.positions[name]]
-        if band.grow == "up":
-            return max(0, self.low_frontier_above(name) - band.high_byte)
-        return max(0, band.low_byte - self.high_frontier_below(name))
 
 
 def snapshot_band(band: Band) -> BandSnapshot:
@@ -493,27 +458,16 @@ def _gap_weights(
     return tuple(weights)
 
 
-def plan(
+def _place_fixed_bands(
     snapshot: ChainSnapshot,
     demands: Dict[str, int],
     step: str,
-    *,
-    growth: Optional[Dict[str, int]] = None,
-    keep_ends: FrozenSet[str] = frozenset(),
-) -> Optional[TakePlan]:
-    """A layout of the chain serving ``demands`` (pages per band) with the
-    rearrangement ``step`` allows, or None; ends in ``keep_ends`` are never
-    compacted.
-
-    Counts and frontiers only: a band in place reuses holes anywhere and
-    extends one side, never relying on releasing boundary holes. Bands in place
-    are fixed points; the floats between two are packed leftmost in their
-    segment. A fit only gets easier as a segment's low frontier falls, so
-    keeping each fixed band's take with the lowest high byte makes the walk
-    exact and linear in the number of bands.
-    Bytes held for a network send (``held``) bound it too, so a plan never
-    waits for a send.
-    """
+    keep_ends: FrozenSet[str],
+) -> Optional[Tuple[Dict[str, PlanTake], List[tuple]]]:
+    """The walk that decides whether `plan` finds a layout: each band left in
+    place takes its lowest-ending fit, and the floats between two must fit
+    their segment. The takes of the bands in place and the segments, or None
+    when no layout serves ``demands``; `plan` lays the segments out."""
     if step not in PLAN_STEPS:
         raise ValueError(f"unknown plan step {step!r}")
     if any(name not in snapshot.positions or n < 0 for name, n in demands.items()):
@@ -521,7 +475,6 @@ def plan(
     total = snapshot.total_bytes
     held = snapshot.held
     takes: Dict[str, PlanTake] = {}
-    targets: Dict[str, Tuple[int, int]] = {}
     movers = []
     segments = []
     frontier = 0
@@ -560,6 +513,36 @@ def plan(
     if not _segment_fits(frontier, movers_here, total, held):
         return None
     segments.append((frontier, movers_here, total, None))
+    return takes, segments
+
+
+def plan(
+    snapshot: ChainSnapshot,
+    demands: Dict[str, int],
+    step: str,
+    *,
+    growth: Optional[Dict[str, int]] = None,
+    keep_ends: FrozenSet[str] = frozenset(),
+) -> Optional[TakePlan]:
+    """A layout of the chain serving ``demands`` (pages per band) with the
+    rearrangement ``step`` allows, or None; ends in ``keep_ends`` are never
+    compacted.
+
+    Counts and frontiers only: a band in place reuses holes anywhere and
+    extends one side, never relying on releasing boundary holes. Bands in place
+    are fixed points; the floats between two are packed leftmost in their
+    segment. A fit only gets easier as a segment's low frontier falls, so
+    keeping each fixed band's take with the lowest high byte makes the walk
+    exact and linear in the number of bands.
+    Bytes held for a network send (``held``) bound it too, so a plan never
+    waits for a send.
+    """
+    placed = _place_fixed_bands(snapshot, demands, step, keep_ends)
+    if placed is None:
+        return None
+    takes, segments = placed
+    held = snapshot.held
+    targets: Dict[str, Tuple[int, int]] = {}
     growth = growth or {}
     left = None
     for low_byte, segment, high_byte, right in segments:
@@ -600,7 +583,8 @@ def feasible(snapshot: ChainSnapshot, demands: Dict[str, int]) -> bool:
     held for a network send too: a layout that needs them waits for it."""
     if snapshot.held:
         snapshot = msgspec.structs.replace(snapshot, held=())
-    return plan(snapshot, demands, RELAYOUT) is not None
+    # `plan`'s own walk decides: laying the segments out never refuses.
+    return _place_fixed_bands(snapshot, demands, RELAYOUT, frozenset()) is not None
 
 
 def first_plan(

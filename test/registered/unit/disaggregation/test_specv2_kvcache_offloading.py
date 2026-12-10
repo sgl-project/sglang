@@ -8,6 +8,7 @@ Requires: torch, sglang (run in an environment with sglang installed)
 """
 
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from weakref import WeakKeyDictionary as WeakKeyDict
@@ -16,12 +17,16 @@ import torch
 
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
+    OffloadedState,
 )
-from sglang.srt.disaggregation.kv_events import OffloadedState
 from sglang.srt.managers.cache_controller import HiCacheAck
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
+)
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
@@ -32,7 +37,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=19, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 def _make_mock_req(
@@ -44,8 +49,7 @@ def _make_mock_req(
     origin_len: int = 0,
 ):
     """Create a mock Req with the KV cache state needed for testing."""
-    req = MagicMock()
-    req.rid = rid
+    req = MagicMock(rid=rid, owner_list=None, kv_rotation_base=None)
     req.extra_key = None  # base traffic: storage hashes chain from tokens alone
     req.cache_salt = None
     req.origin_input_ids = list(range(origin_len))
@@ -101,8 +105,8 @@ def _make_manager(pool_size: int, page_size: int = 1):
     tree_cache.req_to_token_pool = req_to_token_pool
     tree_cache.token_to_kv_pool_allocator = allocator
     tree_cache.logical_page_size = allocator.page_size
-    tree_cache.free_kv_row = lambda owner, ranges: BasePrefixCache.free_kv_row(
-        tree_cache, owner, ranges
+    tree_cache.free_kv_row = lambda owner, ranges, **kwargs: (
+        BasePrefixCache.free_kv_row(tree_cache, owner, ranges, **kwargs)
     )
     tree_cache.claim_kv_row.return_value = False
 
@@ -118,6 +122,7 @@ def _make_manager(pool_size: int, page_size: int = 1):
     manager.ongoing_offload = {}
     manager.ongoing_backup = {}
     manager.offload_inflight = WeakKeyDict()
+    manager.offloading_reqs = IndexedReqList(ListKind.PD_OFFLOADING)
     manager.request_retirer = release_only_retirer(tree_cache)
 
     return manager, freed_indices
@@ -181,6 +186,7 @@ class TestReleaseFinishedReq(unittest.TestCase):
 
         self.assertTrue(manager.offload_kv_cache(old_req))
         old_req.finished.return_value = True
+        manager.finalize_release_on_finish(old_req)
 
         # A completed request leaves the API before its asynchronous D2H copy
         # necessarily finishes, so a caller can reuse the same rid here.
@@ -224,12 +230,14 @@ class TestReleaseFinishedReq(unittest.TestCase):
             HiCacheAck(None, _FinishedEvent(), [8])
         ]
         manager._trigger_backup = MagicMock(return_value="last_hash")
+        manager.finalize_release_on_finish(req)
 
         manager._check_offload_progress(1)
 
         self.assertEqual(freed, [])
         manager.req_to_token_pool.free.assert_not_called()
         self.assertEqual(manager.offload_inflight[req], 1)
+        self.assertIn(req, manager.offloading_reqs)
 
     def test_finished_request_releases_all_committed_slots_after_last_offload_ack(
         self,
@@ -257,36 +265,19 @@ class TestReleaseFinishedReq(unittest.TestCase):
             HiCacheAck(None, _FinishedEvent(), [9])
         ]
         manager._trigger_backup = MagicMock(return_value="last_hash")
+        manager.finalize_release_on_finish(req)
 
         manager._check_offload_progress(1)
 
+        self.assertNotIn(req, manager.offloading_reqs)
         self.assertEqual(len(freed), 1)
         self.assertTrue(torch.equal(freed[0], torch.arange(0, 20, dtype=torch.int64)))
         manager.req_to_token_pool.free.assert_called_once_with(req)
         self.assertNotIn(req, manager.offloaded_state)
         self.assertNotIn(req, manager.offload_inflight)
 
-    def test_streaming_session_keeps_the_row_of_a_finished_turn(self):
-        """A finished offloaded turn is released through the session hook, so a
-        streaming session keeps its KV row for the next turn."""
-        manager, freed = _make_manager(pool_size=32)
-        req = _make_mock_req(req_pool_idx=0, kv_committed_len=20, kv_allocated_len=20)
-        req.finished.return_value = True
 
-        def keep_row(req):
-            req.kv = ReqKvInfo()  # `req.detach_kv()`: the session's slot keeps the row.
-            return True
-
-        manager.tree_cache.claim_kv_row.side_effect = keep_row
-
-        manager.finalize_release_on_finish(req)
-
-        manager.tree_cache.claim_kv_row.assert_called_once_with(req)
-        self.assertEqual(freed, [])
-        manager.req_to_token_pool.free.assert_not_called()
-
-
-class TestSamplingMaskAbortOffload(CustomTestCase):
+class TestUncommittedAbortOffload(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology())
@@ -303,6 +294,9 @@ class TestSamplingMaskAbortOffload(CustomTestCase):
                     req.kv, "req_pool_idx", None
                 )
                 processor = SimpleNamespace(decode_offload_manager=manager)
+                processor._release_finished_req = partial(
+                    SchedulerBatchResultProcessor._release_finished_req, processor
+                )
                 if inflight:
                     manager.offload_inflight[req] = 1
                     manager.ongoing_offload[1] = (req, torch.arange(4), [1], 0.0, [])
@@ -316,7 +310,7 @@ class TestSamplingMaskAbortOffload(CustomTestCase):
                     disaggregation_decode_enable_offload_kvcache=True,
                     enable_hisparse=False,
                 ):
-                    SchedulerBatchResultProcessor._handle_sampling_mask_abort(
+                    SchedulerBatchResultProcessor._release_uncommitted_abort(
                         processor, req
                     )
 
@@ -327,8 +321,6 @@ class TestSamplingMaskAbortOffload(CustomTestCase):
                 self.assertEqual(len(freed), 1)
                 self.assertTrue(torch.equal(freed[0], torch.arange(20)))
                 self.assertIsNone(req.kv.req_pool_idx)
-                manager.finalize_release_on_finish(req)
-                self.assertEqual(len(freed), 1)
 
 
 if __name__ == "__main__":

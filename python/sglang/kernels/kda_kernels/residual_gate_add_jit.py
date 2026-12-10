@@ -8,6 +8,10 @@ import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kda_kernels import _cuda_source
+from sglang.kernels.ops.diffusion.common.partial_sum import (
+    PartialSum,
+    split_partials,
+)
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -22,10 +26,10 @@ _TRANSPOSED = -1  # route: the Triton kernel for the transposed-dense layout
 
 
 @cache_once
-def _jit_residual_gate_add_module(dtype: torch.dtype) -> Module:
+def _jit_residual_gate_add_module(dtype: torch.dtype, has_peer: bool) -> Module:
     if dtype not in _SUPPORTED_DTYPES:
         raise RuntimeError(f"Unsupported residual_gate_add dtype: {dtype}")
-    args = make_cpp_args(dtype)
+    args = make_cpp_args(dtype, has_peer)
     return load_jit(
         "diffusion_residual_gate_add",
         *args,
@@ -40,7 +44,11 @@ def _jit_residual_gate_add_module(dtype: torch.dtype) -> Module:
 
 
 def _fake_impl(
-    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor, mode: int
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    mode: int,
+    peer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return torch.empty_strided(
         residual.shape,
@@ -51,10 +59,14 @@ def _fake_impl(
 
 
 def _residual_gate_add_cuda_impl(
-    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor, gate_mode: int
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    gate_mode: int,
+    peer: torch.Tensor | None,
 ) -> torch.Tensor:
     out = torch.empty_like(residual)  # residual is contiguous on this path
-    module = _jit_residual_gate_add_module(residual.dtype)
+    module = _jit_residual_gate_add_module(residual.dtype, peer is not None)
     if gate_mode == 3:
         # AdaLN unbind views have gaps between batch rows. Only copy the small
         # [B, 1, D] gate, never expand it across the token dimension.
@@ -63,6 +75,7 @@ def _residual_gate_add_cuda_impl(
         out.view(-1),
         residual.view(-1),
         update.view(-1),
+        (update if peer is None else peer).view(-1),
         gate.view(-1),
         residual.shape[-1],
         gate_mode,
@@ -175,24 +188,46 @@ def _residual_gate_add_transposed(residual, update, gate):
     fake_impl=_fake_impl,
 )
 def _residual_gate_add_custom_op(
-    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor, mode: int
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    mode: int,
+    peer: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if residual.get_device() == torch.cuda.current_device():
-        return _launch(residual, update, gate, mode)
+        return _launch(residual, update, gate, mode, peer)
     with torch.cuda.device(residual.device):
-        return _launch(residual, update, gate, mode)
+        return _launch(residual, update, gate, mode, peer)
 
 
 def _launch(
-    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor, mode: int
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    mode: int,
+    peer: torch.Tensor | None,
 ) -> torch.Tensor:
     if mode == _TRANSPOSED:
         return _residual_gate_add_transposed(residual, update, gate)
-    return _residual_gate_add_cuda_impl(residual, update, gate, mode)
+    return _residual_gate_add_cuda_impl(residual, update, gate, mode, peer)
 
 
-def _route(residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor):
+def _route(
+    residual: torch.Tensor,
+    update: torch.Tensor,
+    gate: torch.Tensor,
+    peer: torch.Tensor | None = None,
+):
     """The kernel for these operands: a gate mode, _TRANSPOSED, or None if unsupported."""
+    if peer is not None and not (
+        peer.shape == update.shape
+        and peer.dtype == update.dtype
+        and peer.device == update.device
+        and peer.is_contiguous()
+        # the CUDA kernels add the peer's partial; the transposed Triton one does not
+        and not _is_transposed_dense_residual(residual, update, gate)
+    ):
+        return None
     if not (
         torch.version.hip is None
         and residual.dtype in _SUPPORTED_DTYPES
@@ -285,13 +320,22 @@ def residual_gate_add_cuda(
 
 
 def residual_gate_add(
-    residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
+    residual: torch.Tensor,
+    update: torch.Tensor | PartialSum,
+    gate: torch.Tensor,
 ) -> torch.Tensor:
-    """Use the bit-exact fast path for supported layouts, otherwise eager."""
+    """Use the bit-exact fast path for supported layouts, otherwise eager.
+
+    ``update`` may be a two-rank row-parallel layer's ``PartialSum``, which the
+    CUDA kernels add as they read.
+    """
+    update, peer = split_partials(update)
     if residual.dtype in _BIT_EXACT_DTYPES:
-        mode = _route(residual, update, gate)
+        mode = _route(residual, update, gate, peer)
         if mode is not None:
-            return _residual_gate_add_custom_op(residual, update, gate, mode)
+            return _residual_gate_add_custom_op(residual, update, gate, mode, peer)
+    if peer is not None:
+        return residual_gate_add(residual, update + peer, gate)
     return residual + update * gate
 
 
