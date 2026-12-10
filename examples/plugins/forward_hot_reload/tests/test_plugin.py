@@ -189,22 +189,23 @@ class TestPublicHelpers(unittest.TestCase):
         value = plugin.restore_forward(engine)
         self.assertEqual(value["method"], "plugin_restore_forward")
 
-    def test_recapture_shapes_use_namespaced_method(self):
+    def test_every_helper_sends_a_method_the_hook_routes(self):
+        """A helper whose method the hook does not route would reach Core's
+        handle_rpc_request, which knows no such method."""
+        from sglang_forward_hot_reload import forward_hot_reload
+
         engine = FakeEngine()
-        plugin.set_recapture_shapes(engine, decode_bs=(8, 1))
-        plugin.set_recapture_shapes(engine, prefill_tokens=(256,))
-        plugin.set_recapture_shapes(engine)
-        self.assertEqual(
-            [
-                (method, kwargs["decode_bs"], kwargs["prefill_tokens"])
-                for method, kwargs in engine.calls
-            ],
-            [
-                ("plugin_set_recapture_shapes", [8, 1], None),
-                ("plugin_set_recapture_shapes", None, [256]),
-                ("plugin_set_recapture_shapes", None, None),
-            ],
-        )
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp) / "candidate.py"
+            p.write_bytes(b"def make_forward(original):\n    return original\n")
+            plugin.hot_reload_forward(engine, str(p))
+        plugin.restore_forward(engine)
+        plugin.set_recapture_shapes(engine, decode_bs=(8, 1), prefill_tokens=(256,))
+        sent = {method for method, _ in engine.calls}
+        self.assertEqual(sent, set(plugin.RPC_METHOD_TO_HANDLER))
+        for method in sent:
+            handler = plugin.RPC_METHOD_TO_HANDLER[method]
+            self.assertTrue(callable(getattr(forward_hot_reload, handler)), method)
 
 
 if __name__ == "__main__":

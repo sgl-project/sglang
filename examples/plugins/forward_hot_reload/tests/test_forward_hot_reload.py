@@ -96,6 +96,18 @@ CANDIDATES = {
         "        raise RuntimeError('teardown failed')\n"
         "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
     ),
+    "layer": (
+        "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
+        "def make_layer_forward(orig):\n    return lambda x: orig(x) + 10\n"
+    ),
+    "layer_teardown": (
+        "import torch\n"
+        "torch._forward_hot_reload_test_patch = True\n"
+        "def teardown():\n"
+        "    torch._forward_hot_reload_test_patch = False\n"
+        "def make_forward(orig):\n    return lambda x: orig(x) + 1\n"
+        "def make_layer_forward(orig):\n    return lambda x: orig(x) + 10\n"
+    ),
 }
 
 
@@ -128,8 +140,38 @@ class Runner:
         self.decode_cuda_graph_capture_bs = list(GRAPH_CONFIG.decode.bs)
 
 
-def engine():
-    runner = Runner()
+class PrefillRunner(Runner):
+    """A runner whose prefill graph captures its layer model's forward: the
+    "captured prefill graph" is the layer forward bound at its last recapture."""
+
+    def __init__(self):
+        self.layer = torch.nn.Linear(1, 1, bias=False)
+        self.layer.weight.data.fill_(5)
+        super().__init__()
+        self.is_draft_worker = False
+        self.prefill_cuda_graph_runner = types.SimpleNamespace(
+            prefill_backend_name="breakable",
+            layer_model=self.layer,
+            capture_num_tokens=list(GRAPH_CONFIG.prefill.bs),
+        )
+        self.prefill_replay = self.layer.forward
+
+    def recapture_prefill_and_decode(self):
+        if self.fail_once:
+            self.fail_once = False
+            raise ValueError("capture rejected")
+        with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+            self.layer.forward(torch.tensor([[1.0]]))
+        self.prefill_replay = self.layer.forward
+        self.recapture_decode_cuda_graph()
+
+
+def _recapture_prefill(runner, *, expected_backend):
+    runner.recapture_prefill_and_decode()
+
+
+def engine(runner_cls=Runner):
+    runner = runner_cls()
     scheduler = types.SimpleNamespace(
         tp_group=types.SimpleNamespace(cpu_group=dist.group.WORLD),
         tp_worker=types.SimpleNamespace(model_runner=runner),
@@ -137,6 +179,27 @@ def engine():
         is_fully_idle=lambda: True,
     )
     return runner, scheduler
+
+
+def _loader(root, rank):
+    """load(scheduler, name, **kwargs) reloads root/<name>.py on this rank and
+    checks the report it wrote to the status directory."""
+    status = root / "status"
+
+    def load(scheduler, name, **kwargs):
+        path = root / f"{name}.py"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        out = fhr.hot_reload_forward(
+            scheduler,
+            path=str(path),
+            sha256=digest,
+            status_dir=str(status),
+            **kwargs,
+        )
+        assert (status / f"rank-{rank}.json").read_text() == out
+        return json.loads(out)
+
+    return load
 
 
 def join(rank, root):
@@ -199,23 +262,10 @@ def rank_main(rank, root):
     join(rank, root)
     case = unittest.TestCase()
     x = torch.tensor([[2.0]])
-    status = root / "status"
     try:
         with contextlib.ExitStack() as stack:
             enter_patches(stack)
-
-            def load(scheduler, name, **kwargs):
-                path = root / f"{name}.py"
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                out = fhr.hot_reload_forward(
-                    scheduler,
-                    path=str(path),
-                    sha256=digest,
-                    status_dir=str(status),
-                    **kwargs,
-                )
-                assert (status / f"rank-{rank}.json").read_text() == out
-                return json.loads(out)
+            load = _loader(root, rank)
 
             # Out and back twice; nothing is left behind.
             runner, scheduler = engine()
@@ -299,37 +349,6 @@ def rank_main(rank, root):
             load(scheduler, "plain")
             assert runner.replay(x).item() == 7
             fhr.restore_forward(scheduler)
-
-            # Recapture shapes: the original forward is recaptured at them at
-            # once, and every later swap and restore at them too, until None.
-            runner, scheduler = engine()
-            out = json.loads(fhr.set_recapture_shapes(scheduler, decode_bs=[8, 1]))
-            assert out["decode_bs"] == [1, 8], out
-            assert GRAPH_CONFIG.decode.bs == [1, 2, 4, 8]
-            assert load(scheduler, "plain")["decode_bs"] == [1, 8]
-            assert runner.replay(x).item() == 7
-            back = json.loads(fhr.restore_forward(scheduler))
-            assert back["decode_bs"] == [1, 8] and runner.replay(x).item() == 6
-            with case.assertRaisesRegex(RuntimeError, "some of the launch sizes"):
-                fhr.set_recapture_shapes(scheduler, decode_bs=[16])
-            with case.assertRaisesRegex(RuntimeError, "captures no prefill graphs"):
-                fhr.set_recapture_shapes(scheduler, prefill_tokens=[64])
-            with case.assertRaisesRegex(RuntimeError, "ranks disagree"):
-                fhr.set_recapture_shapes(scheduler, decode_bs=[1] if rank else [8])
-            load(scheduler, "plain")
-            with case.assertRaisesRegex(RuntimeError, "restore the original forward"):
-                fhr.set_recapture_shapes(scheduler, decode_bs=[1])
-            fhr.restore_forward(scheduler)
-            # A capture rejected on one rank keeps the previous shapes.
-            runner.fail_once = rank == 1
-            with case.assertRaisesRegex(RuntimeError, "kept the previous forward"):
-                fhr.set_recapture_shapes(scheduler, decode_bs=[1])
-            assert runner.decode_cuda_graph_capture_bs == [1, 8]
-            out = json.loads(fhr.set_recapture_shapes(scheduler))
-            assert out["decode_bs"] == [1, 2, 4, 8], out
-            assert load(scheduler, "plain")["decode_bs"] == [1, 2, 4, 8]
-            fhr.restore_forward(scheduler)
-            assert GRAPH_CONFIG.decode.bs == [1, 2, 4, 8]
 
             # A candidate that turns TF32 on runs; the return to the original
             # forward stops the engine, and nothing more is accepted.
@@ -435,13 +454,166 @@ def rank_main(rank, root):
         dist.destroy_process_group()
 
 
+def shapes_rank_main(rank, root):
+    """Recapture shapes: the original forward is recaptured at them at once, and
+    every later swap and restore at them too, until None."""
+    root = Path(root)
+    join(rank, root)
+    case = unittest.TestCase()
+    x = torch.tensor([[2.0]])
+    try:
+        with contextlib.ExitStack() as stack:
+            enter_patches(stack)
+            load = _loader(root, rank)
+            runner, scheduler = engine()
+            out = json.loads(fhr.set_recapture_shapes(scheduler, decode_bs=[8, 1]))
+            assert out["decode_bs"] == [1, 8], out
+            assert GRAPH_CONFIG.decode.bs == [1, 2, 4, 8]
+            assert load(scheduler, "plain")["decode_bs"] == [1, 8]
+            assert runner.replay(x).item() == 7
+            back = json.loads(fhr.restore_forward(scheduler))
+            assert back["decode_bs"] == [1, 8] and runner.replay(x).item() == 6
+            with case.assertRaisesRegex(RuntimeError, "some of the launch sizes"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[16])
+            with case.assertRaisesRegex(RuntimeError, "captures no prefill graphs"):
+                fhr.set_recapture_shapes(scheduler, prefill_tokens=[64])
+            with case.assertRaisesRegex(RuntimeError, "ranks disagree"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[1] if rank else [8])
+            load(scheduler, "plain")
+            with case.assertRaisesRegex(RuntimeError, "restore the original forward"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[1])
+            fhr.restore_forward(scheduler)
+            # A capture rejected on one rank keeps the previous shapes.
+            runner.fail_once = rank == 1
+            with case.assertRaisesRegex(RuntimeError, "kept the previous forward"):
+                fhr.set_recapture_shapes(scheduler, decode_bs=[1])
+            assert runner.decode_cuda_graph_capture_bs == [1, 8]
+            out = json.loads(fhr.set_recapture_shapes(scheduler))
+            assert out["decode_bs"] == [1, 2, 4, 8], out
+            assert load(scheduler, "plain")["decode_bs"] == [1, 2, 4, 8]
+            fhr.restore_forward(scheduler)
+            assert GRAPH_CONFIG.decode.bs == [1, 2, 4, 8]
+    finally:
+        dist.destroy_process_group()
+
+
+def prefill_rank_main(rank, root):
+    """Swaps, rollbacks and restores that bind the prefill layer forward too:
+    the outer forward maps x to 3x (candidate 3x + 1), the layer to 5x (+ 10)."""
+    root = Path(root)
+    join(rank, root)
+    case = unittest.TestCase()
+    x = torch.tensor([[2.0]])
+    try:
+        with contextlib.ExitStack() as stack:
+            enter_patches(stack)
+            stack.enter_context(
+                patch.object(fhr, "recapture_prefill_and_decode", _recapture_prefill)
+            )
+            load = _loader(root, rank)
+            runner, scheduler = engine(PrefillRunner)
+            original_layer = runner.layer.forward
+
+            # A candidate without make_layer_forward binds neither forward, and a
+            # restore before any prefill swap succeeded does nothing.
+            with case.assertRaisesRegex(RuntimeError, "requires make_layer_forward"):
+                load(scheduler, "plain", prefill_graphs=True)
+            assert runner.layer.forward == original_layer
+            back = json.loads(fhr.restore_forward(scheduler))
+            assert back["active"] == fhr.ORIGINAL and back["capture_s"] is None, back
+
+            # Out and back: both forwards swap, and both come back.
+            out = load(scheduler, "layer", prefill_graphs=True)
+            assert out["prefill_backend"] == "breakable", out
+            assert out["calls"][rank]["layer_capture"] == 1, out
+            assert (
+                runner.replay(x).item() == 7 and runner.prefill_replay(x).item() == 20
+            )
+            back = json.loads(fhr.restore_forward(scheduler))
+            assert back["active"] == fhr.ORIGINAL, back
+            assert (
+                runner.replay(x).item() == 6 and runner.prefill_replay(x).item() == 10
+            )
+            assert runner.layer.forward == original_layer
+
+            # A capture rejected on one rank: every rank keeps both previous forwards.
+            runner.fail_once = rank == 1
+            with case.assertRaisesRegex(RuntimeError, "kept the previous forward"):
+                load(scheduler, "layer", prefill_graphs=True)
+            assert (
+                runner.replay(x).item() == 6 and runner.prefill_replay(x).item() == 10
+            )
+            assert runner.layer.forward == original_layer
+
+            # teardown() runs at the restore, which brings back both forwards.
+            load(scheduler, "layer_teardown", prefill_graphs=True)
+            assert torch._forward_hot_reload_test_patch is True
+            fhr.restore_forward(scheduler)
+            assert torch._forward_hot_reload_test_patch is False
+            assert runner.prefill_replay(x).item() == 10
+    finally:
+        dist.destroy_process_group()
+
+
+def prefill_refusals_rank_main(rank, root):
+    """Prefill swaps that every rank refuses before binding either forward."""
+    root = Path(root)
+    join(rank, root)
+    case = unittest.TestCase()
+    x = torch.tensor([[2.0]])
+    try:
+        with contextlib.ExitStack() as stack:
+            enter_patches(stack)
+            stack.enter_context(
+                patch.object(fhr, "recapture_prefill_and_decode", _recapture_prefill)
+            )
+            load = _loader(root, rank)
+            runner, scheduler = engine(PrefillRunner)
+            # Under custom all-reduce's registered capture a fresh pool would leak.
+            with patch.object(
+                fhr.custom_allreduce, "capture_mode", return_value="registered"
+            ):
+                with case.assertRaisesRegex(RuntimeError, "registered capture"):
+                    load(scheduler, "layer", prefill_graphs=True)
+            # The eager fallback would run the candidate layer forward again.
+            with case.assertRaisesRegex(ValueError, "eager_fallback"):
+                load(scheduler, "layer", prefill_graphs=True, eager_fallback=True)
+            # The swap binds the model's own forward as the outer one.
+            runner.prefill_cuda_graph_runner.layer_model = runner.model
+            with case.assertRaisesRegex(RuntimeError, "layer model is the model"):
+                load(scheduler, "layer", prefill_graphs=True)
+            assert (
+                runner.replay(x).item() == 6 and runner.prefill_replay(x).item() == 10
+            )
+
+            # Without prefill graphs make_layer_forward would be served nowhere.
+            runner, scheduler = engine()
+            with case.assertRaisesRegex(RuntimeError, "runs prefill eagerly"):
+                load(scheduler, "layer", prefill_graphs=True)
+            assert runner.replay(x).item() == 6
+    finally:
+        dist.destroy_process_group()
+
+
 class TestForwardHotReload(unittest.TestCase):
-    def test_every_rank_agrees_and_rolls_back_together(self):
+    def _on_two_ranks(self, main):
         with tempfile.TemporaryDirectory() as d:
             for name, text in CANDIDATES.items():
                 (Path(d) / f"{name}.py").write_text(text)
             (Path(d) / "status").mkdir()
-            mp.spawn(rank_main, args=(d,), nprocs=2)
+            mp.spawn(main, args=(d,), nprocs=2)
+
+    def test_every_rank_agrees_and_rolls_back_together(self):
+        self._on_two_ranks(rank_main)
+
+    def test_recapture_shapes_hold_for_every_later_swap(self):
+        self._on_two_ranks(shapes_rank_main)
+
+    def test_prefill_layer_forward_swaps_with_the_outer_one(self):
+        self._on_two_ranks(prefill_rank_main)
+
+    def test_prefill_swaps_refused_before_binding_either_forward(self):
+        self._on_two_ranks(prefill_refusals_rank_main)
 
     def test_a_rank_left_capturing_stops_the_engine(self):
         with tempfile.TemporaryDirectory() as d:

@@ -3,7 +3,7 @@
 A research adapter, not a production-safe serving API. The old graphs are
 released through the backends' own cleanup(), which also releases the shared
 graph pool once no backend holds graphs in it, so a recapture after every graph
-was released starts a fresh pool.
+was released starts a fresh pool. FULL prefill recapture has not run on a GPU.
 """
 
 from __future__ import annotations
@@ -50,16 +50,13 @@ def validate_prefill_backend(runner) -> str:
 
 
 def recapture_prefill_and_decode(runner, *, expected_backend: str) -> None:
-    """Recapture using upstream APIs; caller owns TP consensus and rollback.
+    """Recapture using upstream APIs; caller owns TP consensus, the checks of
+    validate_prefill_backend() and rollback.
 
-    On capture failure the caller must rebind the ORIGINAL forwards and
+    On capture failure the caller must rebind the previous forwards and
     recapture again, or fail-stop. This prototype does not guarantee that
     arbitrary Graph/Allocator state can be recovered in-process.
     """
-    if expected_backend not in SUPPORTED_BACKENDS:
-        raise RuntimeError(f"unsupported prefill backend: {expected_backend}")
-    _check_registered_capture()
-
     eager = runner.eager_runner
     old_prefill = runner.prefill_cuda_graph_runner
     old_backend = active_prefill_backend(runner)
