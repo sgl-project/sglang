@@ -14,6 +14,12 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
+def _unpack_scale(sf):
+    if sf.dtype == torch.int16:
+        return (sf.contiguous().view(torch.uint8).int() << 23).view(torch.float32)
+    return sf
+
+
 class TestDSV41DeepGemm(CustomTestCase):
     def setUp(self):
         from sglang.kernels.ops.gemm import npu_deep_gemm
@@ -27,18 +33,29 @@ class TestDSV41DeepGemm(CustomTestCase):
         def fp8(a, b, out, **kwargs):
             aq, sa = a
             bq, sb = b
-            if sa.dtype == torch.int16:
-                sa = (
-                    sa.contiguous().view(torch.uint8).reshape(aq.shape[0], -1).int()
-                    << 23
-                ).view(torch.float32)
+            sa, sb = _unpack_scale(sa), _unpack_scale(sb)
             av = aq.float() * sa.repeat_interleave(32, -1)
             bv = bq.float() * sb.repeat_interleave(32, -1)
             out.copy_(av @ bv.T)
 
+        def transform(sf, mn, k, *, recipe, is_sfa):
+            # External contract: DeepGEMM-Ascend csrc/apis/layout.hpp,
+            # check_sf_layout + transform_sf_into_required_layout. In particular,
+            # recipe[1] describes B's INPUT scale rows, not its packed K layout.
+            gran_mn = recipe[0 if is_sfa else 1]
+            gran_k = recipe[2]
+            self.assertEqual(gran_k, 32)
+            self.assertEqual(sf.shape[-2], (mn + gran_mn - 1) // gran_mn)
+            self.assertEqual(sf.shape[-1], (k + gran_k - 1) // gran_k)
+            self.assertEqual(sf.dtype, torch.float32)
+            self.assertTrue(torch.all((sf.view(torch.int32) & 0x7FFFFF) == 0))
+            exponents = (sf.view(torch.int32) >> 23).to(torch.uint8)
+            expanded = exponents.repeat_interleave(gran_mn, 0)[:mn]
+            return expanded.contiguous().view(torch.int16).T.contiguous().T
+
         vendor.bf16_gemm_nt = bf16
         vendor.fp8_gemm_nt = fp8
-        vendor.transform_sf_into_required_layout = lambda sf, *a, **kw: sf
+        vendor.transform_sf_into_required_layout = transform
         self.enterContext(patch.dict(sys.modules, {"deep_gemm": vendor}))
 
     def test_lm_head_preserves_fp32_accumulation_and_output_buffer(self):
@@ -94,7 +111,7 @@ class TestDSV41DeepGemm(CustomTestCase):
             prepared = prepare_wq_b(layer, input_size=64, output_size=128)
             self.assertIsNotNone(prepared)
             torch.testing.assert_close(prepared[0].float(), w.float())
-            torch.testing.assert_close(prepared[1], sf)
+            torch.testing.assert_close(_unpack_scale(prepared[1]), sf)
             x = torch.randn(3, 64).to(torch.float8_e4m3fn)
             xs = torch.rand(3, 2)
             y = self.ops.npu_fp8_gemm((x, xs), prepared)
@@ -152,11 +169,31 @@ class TestDSV41DeepGemm(CustomTestCase):
         )
         _, sf = prepare_wq_b(layer, input_size=256, output_size=128)
         torch.testing.assert_close(
-            sf, torch.tensor([0.25] * 4 + [2.0] * 4).expand(128, 8)
+            _unpack_scale(sf), torch.tensor([0.25] * 4 + [2.0] * 4).expand(128, 8)
         )
         layer.quant_method.quant_config.scale_fmt = "float32"
         layer.weight_scale_inv = scale.float()
         self.assertIsNone(prepare_wq_b(layer, input_size=256, output_size=128))
+
+    def test_wq_b_runtime_geometries_pack_per_row_scales(self):
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_wq_b
+
+        for n in (4096, 32768, 36864):
+            with self.subTest(n=n, k=1280):
+                exponents = (
+                    torch.arange(n)[:, None] % 7 + torch.arange(40)[None, :] % 5 + 123
+                ).to(torch.uint8)
+                layer = SimpleNamespace(
+                    weight=torch.empty(n, 1280, dtype=torch.float8_e4m3fn),
+                    weight_scale_inv=exponents,
+                )
+                _, packed = prepare_wq_b(layer, input_size=1280, output_size=n)
+                self.assertEqual(packed.dtype, torch.int16)
+                self.assertEqual(packed.shape, (n, 20))
+                self.assertEqual(packed.stride(), (1, n))
+                torch.testing.assert_close(
+                    _unpack_scale(packed), (exponents.int() << 23).view(torch.float32)
+                )
 
     def test_model_and_switch_selection(self):
         from sglang.srt.environ import envs

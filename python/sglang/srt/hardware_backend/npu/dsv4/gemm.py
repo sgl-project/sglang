@@ -80,8 +80,10 @@ def prepare_wq_b(layer, *, input_size: int, output_size: int):
         return None
     import deep_gemm
 
+    # Scale is already [N, K/32], including after block-scale expansion above.
+    # B's row granularity is 1; 32 would require only ceil(N/32) input rows.
     packed = deep_gemm.transform_sf_into_required_layout(
-        scale.contiguous(), output_size, input_size, recipe=(1, 32, 32), is_sfa=False
+        scale.contiguous(), output_size, input_size, recipe=(1, 1, 32), is_sfa=False
     )
     return weight.contiguous(), packed
 
