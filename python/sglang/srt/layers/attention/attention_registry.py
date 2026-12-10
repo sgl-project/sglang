@@ -682,10 +682,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     "from sglang.srt.configs.linear_attn_model_registry."
                 )
         full_attention_layer_ids = (
-            sorted(
-                runner.model_config.draft_full_attention_layer_ids
-                + runner.model_config.draft_swa_attention_layer_ids
-            )
+            runner.model_config.draft_full_attention_layer_ids
             if runner.is_draft_worker
             else cfg.full_attention_layer_ids
         )

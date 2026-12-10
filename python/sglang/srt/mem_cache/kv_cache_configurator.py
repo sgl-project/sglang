@@ -3011,10 +3011,7 @@ class KVCacheConfigurator:
         dsa_pool_class: type,
     ) -> KVCache:
         model_full_attention_layer_ids = (
-            sorted(
-                self.model_config.draft_full_attention_layer_ids
-                + self.model_config.draft_swa_attention_layer_ids
-            )
+            self.model_config.draft_full_attention_layer_ids
             if self.is_draft_worker
             else self.mambaish_config.full_attention_layer_ids
         )
