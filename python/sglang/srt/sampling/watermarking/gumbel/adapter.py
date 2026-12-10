@@ -164,7 +164,7 @@ def build_prefill(
     context_window = features.watermark_context_window
     histories = [
         (
-            _retracted_context_hashes(req, features)
+            _committed_context_hashes(req, features)
             if seed and req.retracted_stain
             else None
         )
@@ -188,12 +188,9 @@ def build_prefill(
     )
 
 
-def _retracted_context_hashes(
-    req: Req, features: ExecFeatures, *, skip_first: bool = False
+def _committed_context_hashes(
+    req: Req, features: ExecFeatures, *, first_token_watermarked: bool = True
 ) -> list[int]:
-    """The distinct contexts seen before committed tokens, in order, at most
-    ``MAX_WATERMARKED_CONTEXTS_PER_REQUEST``; ``init_from_prompt`` keeps as many
-    as the state holds."""
     request_config = req.sampling_params.watermark
     _, context_window, request_enabled = resolve_watermark_request(
         request_config,
@@ -210,7 +207,8 @@ def _retracted_context_hashes(
     token_ids = prompt_tail + list(req.output_ids)
     seen = set()
     history = []
-    for position in range(len(prompt_tail) + int(skip_first), len(token_ids)):
+    start = len(prompt_tail) + (0 if first_token_watermarked else 1)
+    for position in range(start, len(token_ids)):
         context = token_ids[max(0, position - context_window) : position]
         if not context:
             continue
@@ -286,9 +284,10 @@ class GumbelEngine:
             ]
             for req in reqs
         ]
-        # A synthetic prefill never marked its first context.
         histories = [
-            _retracted_context_hashes(req, features, skip_first=_is_fake_transfer(req))
+            _committed_context_hashes(
+                req, features, first_token_watermarked=not _is_fake_transfer(req)
+            )
             for req in reqs
         ]
         self.state.init_from_prompt(slots, tails, histories)

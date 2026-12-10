@@ -2193,10 +2193,10 @@ class CommonKVManager(BaseKVManager):
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
-        # Only a peer with state entries states them, so a payload without any
-        # is the one a peer that predates them sends.
         if self.kv_args.watermark_policy is not None:
             payload["watermark_policy"] = self.kv_args.watermark_policy
+        # Only a peer with state entries states them, so a payload without any
+        # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
         if wire:
             payload["state_wire"] = wire
@@ -4036,10 +4036,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             # Decode fills in the negotiated pair; prefill never sends one.
             payload.pop("header_ver")
             payload.pop("transport_ver")
-            # No state entries are stated as none, as a server that predates
-            # them answers, so an older decode reads a dense prefill's answer.
             if info.watermark_policy is None:
                 payload.pop("watermark_policy")
+            # No state entries are stated as none, as a server that predates
+            # them answers, so an older decode reads a dense prefill's answer.
             if not info.state_wire:
                 payload.pop("state_wire")
             if not info.state_wires:
