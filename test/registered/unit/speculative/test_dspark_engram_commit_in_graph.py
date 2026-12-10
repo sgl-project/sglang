@@ -68,15 +68,15 @@ def _epilogue_for_accept(*, fused, bs, stride, history):
     epi.verify_lens_buf = torch.full((bs,), stride, dtype=torch.int64)
     epi.verify_lens_buf[-1] = 0  # a padded capture row
     epi.inject_gate_buf = torch.ones(1, dtype=torch.int32)
-    epi.correct_len_buf = z(bs, dtype=torch.int64)
+    epi.num_correct_drafts_buf = z(bs, dtype=torch.int64)
     epi.bonus_buf = z(bs, dtype=torch.int64)
     epi.cap_trim_lens_buf = z(bs, dtype=torch.int32)
-    epi.commit_lens_buf = z(bs, dtype=torch.int32)
+    epi.accept_lens_buf = z(bs, dtype=torch.int32)
     epi.new_seq_lens_buf = z(bs, dtype=torch.int64)
     epi.out_tokens_buf = z(bs, stride, dtype=torch.int64)
     epi.gated_commit_lens_buf = z(bs, dtype=torch.int32)
     epi.block_accept_lens_buf = torch.full((bs,), -1, dtype=torch.int32)
-    epi.simulated_correct_len = None
+    epi.simulated_num_correct_drafts = None
     epi.simulate_fold = False
     epi._fused_accept_tail = fused
     epi._accept_tail_bs = (1, 0)

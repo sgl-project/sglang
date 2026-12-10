@@ -1,6 +1,7 @@
 ---
 title: Kimi-K3
 description: "Deploy Moonshot AI's Kimi-K3 with SGLang — a 2.8T-parameter hybrid Mixture-of-Experts vision-language model (Kimi Delta Attention + MLA, 16/896 active experts) with NVIDIA, AMD, and NPU recipes."
+modalities: [text]
 ---
 
 ## Deployment
@@ -149,9 +150,10 @@ repository (`moonshotai/Kimi-K3`) and a public `lmsysorg/sglang` image with K3 s
 available at launch.
 
 The B300 1×8 `Unified` Low-Latency and Balanced cells are **Verified** — a speed round on the final
-weights is published below. Every other cell is still marked **Final Verification In Progress**: the
-recipe runs, but its serving round on the final weights and current code is still open. Accuracy has
-not been re-measured on any cell — re-measure before you rely on one.
+weights is published below — and all four Ascend NPU cells (A3 `Unified`, `Prefill`, `Decode`, and
+950PR/DT `Unified`) are **Verified** as well. Every other cell is still marked **Final Verification
+In Progress**: the recipe runs, but its serving round on the final weights and current code is still
+open. Accuracy has not been re-measured on any cell — re-measure before you rely on one.
 </Note>
 
 **Recommended generation:** `temperature=1.0`, `top_p=0.95`, `presence_penalty=0`, `frequency_penalty=0` (fixed by the model; informational — do not hardcode in sample code).
@@ -281,7 +283,7 @@ Speculation: DSPARK holds block size + 1 (= 8) intermediate states per request �
 - Calculator ratios run well above 1 here (`r > 1` is legal): `bfloat16` state buys admission, `fp8` KV buys context.
 - Don't use EP with an a2a backend: a2a buffers reclaim the KV that DCP buys. Compose only to measure. a2a backend is set when `--moe-a2a-backend` is set.
 
-Outside the two verified B300 1×8 `Unified` cells, no cell has a serving round in this exact shape — treat those as starting points to verify.
+Outside the verified B300 1×8 `Unified` cells and the four Ascend NPU cells, no cell has completed verification in this exact shape — treat those as starting points to verify.
 
 <a id="amd-env" />
 

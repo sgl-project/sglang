@@ -188,16 +188,6 @@ def _moe_backend() -> str:
     return backend
 
 
-def _want_triton_moe() -> bool:
-    """ROCm defaults to the fused Triton expert path; CUDA stays on the PyTorch loop.
-
-    Explicit ``native``, ``triton``, and ``flydsl`` values select that backend.
-    Triton and FlyDSL are graph-capturable, so they are used for both eager and
-    captured forwards.
-    """
-    return _moe_backend() == "triton"
-
-
 def _want_fused_moe() -> bool:
     """Grouped GEMM expert path that keeps Triton weight layouts (Triton, FlyDSL or TLX)."""
     return _moe_backend() in {"triton", "flydsl", "tlx"}

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 import logging
 import time
@@ -37,6 +38,13 @@ from sglang.srt.configs.model_config import (
     ModelConfig,
     ModelImpl,
     is_kimi_k31,
+)
+from sglang.srt.configs.model_execution import (
+    ModelExecutionConfig,
+    ModelRole,
+    build_moe_backends,
+    entry_leaf_values,
+    model_execution_config,
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
 from sglang.srt.debug_utils.dumper import dumper
@@ -117,6 +125,7 @@ from sglang.srt.layers.cp.utils import (
     is_cp_active,
     is_mla_cp_enabled,
 )
+from sglang.srt.layers.dcp.prefill_route import init_dcp_prefill_crossover
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
@@ -128,7 +137,7 @@ from sglang.srt.layers.offloader import (
 from sglang.srt.layers.sampler import create_sampler
 from sglang.srt.lora.lora_manager import LoRAManager, init_lora_cuda_graph_moe_buffers
 from sglang.srt.lora.lora_registry import LoRARef
-from sglang.srt.managers.schedule_batch import sanity_check_mm_pad_shift_value
+from sglang.srt.managers.req_types import sanity_check_mm_pad_shift_value
 from sglang.srt.mem_cache import kv_cache_dtype
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -148,6 +157,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
+    resolve_moe_skips_dp_pad_rows,
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
@@ -346,10 +356,23 @@ def resolve_draft_attention_backend(
     return draft_attention_backend or get_spec().speculative_draft_attention_backend
 
 
+def _in_model_scope(method):
+    """Run a ModelRunner phase inside the runner's ``model_context()``."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.model_context():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class ModelRunner:
     """ModelRunner runs the forward passes of the models."""
 
     watermark: Optional[WatermarkEngine] = None
+    # Set by __init__; a runner is the target's unless built as a draft.
+    is_draft_worker: bool = False
     # Unlimited-OCR v2 only; see maybe_init_uocr_greedy_graph.
     uocr_greedy_graph: Optional[UocrGreedyGraph] = None
     canary_manager: Optional[CanaryManager] = None
@@ -447,6 +470,8 @@ class ModelRunner:
         self.capture_tail_hooks = []
         # Called as hook(graph_runner, forward_batch) first inside each decode graph capture.
         self.capture_head_hooks = []
+        # A DecodeCudaGraphRunner subclass a megakernel runtime installs for its graphs.
+        self.decode_graph_runner_cls = None
         self.page_size = get_schedule().page_size
         self.req_to_token_pool = req_to_token_pool
         # Set with req_to_token_pool by alloc_memory_pool; a draft runner's is the
@@ -697,6 +722,7 @@ class ModelRunner:
             update_model_fields=self.update_model_fields,
             recapture_cuda_graph=self.recapture_decode_cuda_graph,
             get_model_runner=lambda: self,
+            weight_scope=self.weight_update_scope,
         )
 
     def init_spec_aux_hidden_state(self):
@@ -825,6 +851,11 @@ class ModelRunner:
         self.init_token_oracle()
         self.sampler = create_sampler()
         self.load_model()
+        self._prepare_loaded_model()
+
+    @_in_model_scope
+    def _prepare_loaded_model(self):
+        """Everything ``initialize`` does to the model once it is loaded."""
         if self.model_config.is_layer_types_hybrid_swa:
             check_layer_types_hybrid_swa_split(
                 model=self.model, model_config=self.model_config
@@ -1123,6 +1154,7 @@ class ModelRunner:
         self.req_to_token_pool = result.req_to_token_pool
         self.sampling_params_pool = result.sampling_params_pool
         self.token_to_kv_pool = result.token_to_kv_pool
+        self.fused_sparse_kv_manager = None
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator
         self.memory_pool_config = result.memory_pool_config
         if self.is_hybrid_swa:
@@ -1237,6 +1269,25 @@ class ModelRunner:
 
         ElasticEPStateManager.instance().reset()
 
+    def get_or_create_fused_sparse_kv_manager(self, sparse_topk: int):
+        if not (
+            envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get()
+            and envs.SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA.get()
+        ):
+            return None
+
+        if self.fused_sparse_kv_manager is None:
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
+                FusedSparseKVCacheManager,
+            )
+
+            self.fused_sparse_kv_manager = FusedSparseKVCacheManager(
+                self.req_to_token_pool, sparse_topk, index_k_pool=self.token_to_kv_pool
+            )
+            self.token_to_kv_pool.pd_host_pool = self.fused_sparse_kv_manager.host_pool
+        return self.fused_sparse_kv_manager
+
+    @_in_model_scope
     def init_attention_backends(self):
         """Initialize attention backends only (no cuda graph capture)."""
         # Must be called BEFORE init_decode_cuda_graph() so CUDA graph capture
@@ -1260,13 +1311,19 @@ class ModelRunner:
 
         if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
             self._prepare_replicated_q_proj()
+        if get_parallel().dcp_enabled:
+            # The owned route reads the replicated buffers prepared above.
+            init_dcp_prefill_crossover(
+                model=self.model,
+                attn_backend=self.attn_backend,
+                partial_dtype=self.dtype,
+            )
 
     def _prepare_replicated_q_proj(self) -> None:
         # --dcp-replicate-q-proj: gather each rank's attn_tp head-shard of
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-        from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 
         dcp_group = get_parallel().dcp_group
         if dcp_group.world_size <= 1:
@@ -1286,7 +1343,10 @@ class ModelRunner:
 
         n_prepared = 0
         for m in self.model.modules():
-            if not isinstance(m, DeepseekV2AttentionMLA) or m.w_kc is None:
+            if (
+                not getattr(m, "supports_dcp_replicated_q_proj", False)
+                or m.w_kc is None
+            ):
                 continue
             qp = m.q_b_proj if m.has_q_b_proj else m.q_proj
             # q-replicate needs a 16-bit or per-tensor fp8 absorb weight;
@@ -1324,6 +1384,7 @@ class ModelRunner:
         self.sampling_prewarm_result = SamplingPrewarmResult()
         return self.sampling_prewarm_result
 
+    @_in_model_scope
     def init_cuda_graphs(self, capture_decode_cuda_graph: bool = True):
         # from sglang.srt.layers.moe.utils import get_moe_runner_backend
 
@@ -1378,6 +1439,7 @@ class ModelRunner:
 
         prebuild_deepep_v2_buffer(model=self.model)
 
+    @_in_model_scope
     def init_routed_experts_capturer(self):
         if self.is_draft_worker:
             # Capture is target-only. The draft worker runs in the same process
@@ -1387,7 +1449,6 @@ class ModelRunner:
 
         set_global_experts_capturer(
             RoutedExpertsCapturer.create(
-                model=self.model,
                 model_config=self.model_config,
                 num_tokens=self.runner_ids.capture_token_capacity(
                     self.max_token_pool_size
@@ -1433,7 +1494,14 @@ class ModelRunner:
         cover; a first load during a PP prefill can hang in cuLibraryLoadData."""
         max_m = envs.SGLANG_WARMUP_BF16_GEMM_MAX_M.get()
         if max_m is None:
-            max_m = 16384 if is_kimi_k31(self.model_config.hf_config) else 0
+            # ROCm also spells its torch device "cuda", but has no cuBLASLt
+            # libraries to preload. An explicit sweep remains available there.
+            max_m = (
+                16384
+                if not current_platform.is_rocm()
+                and is_kimi_k31(self.model_config.hf_config)
+                else 0
+            )
         if max_m <= 0 or self.device != "cuda":
             return
         from sglang.srt.layers.quantization.unquant import warmup_bf16_gemms
@@ -1484,8 +1552,21 @@ class ModelRunner:
             load_format=draft_load_format,
         )
 
+        if model_execution_config(self.model_role) is None:
+            from sglang.srt.model_loader.loader import resolve_model_shared_experts
+
+            moe_backends = build_moe_backends(self.model_role)
+            with get_model().override(moe_backends=moe_backends):
+                shared_experts = resolve_model_shared_experts(
+                    self.model_config, self.load_config
+                )
+            self._unresolved_role_config = ModelExecutionConfig(
+                moe_backends=moe_backends,
+                shared_experts=shared_experts,
+                quantization=self.model_config.quantization,
+            )
         try:
-            with self._load_format_scope(draft_load_format):
+            with self._load_format_scope(draft_load_format), self.model_context():
                 loaded = load_model_with_memory_saver(
                     model_config=self.model_config,
                     load_config=self.load_config,
@@ -1502,6 +1583,7 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (
@@ -1709,6 +1791,27 @@ class ModelRunner:
                 return size_full
         return self.effective_max_total_num_tokens
 
+    @property
+    def model_role(self) -> ModelRole:
+        """Which of the process's models this runner builds and executes."""
+        return ModelRole.DRAFT if self.is_draft_worker else ModelRole.TARGET
+
+    def model_context(self):
+        """Select this runner's resolved entry and restore prior values on exit, even on error."""
+        return get_model().override(**entry_leaf_values(self._execution_config()))
+
+    def weight_update_scope(self):
+        """Select this runner's model values for weight restore, loading, and post-processing."""
+        return self.model_context()
+
+    # Resolved here, once, only for a runner whose process installed no table
+    # (tools and tests that build a runner without a scheduler).
+    _unresolved_role_config: Optional[ModelExecutionConfig] = None
+
+    def _execution_config(self) -> Optional[ModelExecutionConfig]:
+        entry = model_execution_config(self.model_role)
+        return entry if entry is not None else self._unresolved_role_config
+
     def _load_format_scope(self, load_format: Optional[str]):
         """Make this runner's load format the published one while it loads.
 
@@ -1757,6 +1860,7 @@ class ModelRunner:
             )
         )
 
+    @_in_model_scope
     def _get_attention_backend(self, init_new_workspace: bool = False):
         return get_attention_backend(
             model_runner=self, init_new_workspace=init_new_workspace
@@ -1767,6 +1871,9 @@ class ModelRunner:
 
         Subclasses can override this to install specialized decode graph runners.
         """
+        if self.decode_graph_runner_cls is not None:
+            return self.decode_graph_runner_cls
+
         if self.spec_algorithm.is_uno():
             from sglang.srt.speculative.uno_cuda_graph_runner import (
                 UnoDecodeCudaGraphRunner,
@@ -1804,6 +1911,7 @@ class ModelRunner:
         if self.uocr_greedy_graph is not None:
             self.capture_tail_hooks.append(self.uocr_greedy_graph.capture_tail_hook)
 
+    @_in_model_scope
     def init_decode_cuda_graph(self):
         release_decode_cuda_graph(
             decode_runner=self.decode_cuda_graph_runner, eager_runner=self.eager_runner
@@ -1880,6 +1988,7 @@ class ModelRunner:
 
         self.init_decode_cuda_graph()
 
+    @_in_model_scope
     def init_prefill_cuda_graph(self, force_for_draft_worker: bool = False):
         self.prefill_cuda_graph_runner = None
         capture = capture_prefill_graph(
@@ -1971,7 +2080,7 @@ class ModelRunner:
         prefill cuda-graph path and the EagerRunner's eager extend path."""
         kwargs = self._pp_kwargs(pp_proxy_tensors)
         if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
+            kwargs["input_embeds"] = forward_batch.input_embeds.to(self.dtype)
         if (
             forward_batch.replace_embeds is not None
             and forward_batch.replace_positions is not None
@@ -2060,7 +2169,6 @@ class ModelRunner:
         ):
             placement.on_forward_end(forward_batch)
 
-        no_copy_to_cpu = not get_schedule().disable_overlap_schedule
         if (
             not self.is_draft_worker
             and (experts_capturer := get_global_experts_capturer()) is not None
@@ -2069,7 +2177,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         if (indexer_capturer := get_global_indexer_capturer()) is not None:
@@ -2077,7 +2184,6 @@ class ModelRunner:
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
-                no_copy_to_cpu=no_copy_to_cpu,
             )
 
         output.kv_weight_version_record = KvWeightVersionRecord.maybe_capture(
@@ -2173,11 +2279,13 @@ class ModelRunner:
         forward_batch.mamba_cow_src_indices = None
         forward_batch.mamba_cow_dst_indices = None
 
+    @_in_model_scope
     def _forward_raw(
         self,
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
+        # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
             prepare(forward_batch)
@@ -2190,10 +2298,7 @@ class ModelRunner:
                 ForwardContext(attn_backend=self.attn_backend),
                 forward_batch=forward_batch,
             )
-        with (
-            get_model().override(shared_experts=self.model.shared_experts_config),
-            ctx_mgr,
-        ):
+        with ctx_mgr:
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
                 if self.device == "cpu"
@@ -2287,12 +2392,15 @@ class ModelRunner:
         self,
         logits_output: LogitsProcessorOutput,
         forward_batch: ForwardBatch,
+        *,
+        uncommitted_output_ids: Optional[List[List[int]]] = None,
     ) -> torch.Tensor:
         """Sample and compute logprobs and update logits_output.
 
         Args:
             logits_output: The logits output from the model forward
             forward_batch: The forward batch that generates logits_output
+            uncommitted_output_ids: Per row, the output ids not yet in req.output_ids
 
         Returns:
             A list of next_token_ids
@@ -2304,6 +2412,7 @@ class ModelRunner:
         next_token_ids = self.sampling_pipeline.sample(
             logits_output,
             forward_batch,
+            uncommitted_output_ids=uncommitted_output_ids,
             observer=self.sampling_observer,
             graph_token_ids=(
                 self.uocr_greedy_graph.recorded_ids(logits_output, forward_batch)
@@ -2592,6 +2701,7 @@ class ModelRunner:
         self.decode_cuda_graph_runner = None
         capture = recapture_elastic_cuda_graph(model_runner=self)
         self.decode_cuda_graph_runner = capture.runner
+        self.decode_cuda_graph_capture_bs = list(capture.runner.capture_bs)
         self.graph_memory_usage = replace_graph_memory_usage(
             self.graph_memory_usage,
             capture.memory_usage,
@@ -2777,6 +2887,7 @@ class ModelRunner:
         load_config: LoadConfig,
     ) -> None:
         self.model = new_model
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(new_model)
         # The record says what model this PROCESS serves; a draft's weight
         # update is not that (its own state is on the runner).
         if not self.is_draft_worker:
