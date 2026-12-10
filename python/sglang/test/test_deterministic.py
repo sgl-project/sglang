@@ -45,6 +45,7 @@ class BenchArgs:
     profile: bool = False
     profile_steps: int = 3
     profile_by_stage: bool = False
+    admin_api_key: Optional[str] = None
     test_mode: str = "single"
     n_trials: int = 50
     n_start: int = 1
@@ -86,6 +87,12 @@ class BenchArgs:
             "--profile-steps", type=int, default=BenchArgs.profile_steps
         )
         parser.add_argument("--profile-by-stage", action="store_true")
+        parser.add_argument(
+            "--admin-api-key",
+            type=str,
+            default=BenchArgs.admin_api_key,
+            help="The server's --admin-api-key, which --profile requires (default: SGLANG_ADMIN_API_KEY).",
+        )
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace):
@@ -104,6 +111,7 @@ def send_single(
     max_new_tokens: int = None,
     extra_params: Optional[Dict[str, Any]] = None,
     pick_first_result: bool = True,
+    admin_api_key: Optional[str] = None,
 ):
     base_url = f"http://{args.host}:{args.port}"
 
@@ -155,6 +163,7 @@ def send_single(
             num_steps=profile_steps,
             activities=["CPU", "GPU"],
             profile_by_stage=profile_by_stage,
+            admin_api_key=admin_api_key,
         )
 
     response = requests.post(
@@ -463,7 +472,12 @@ def test_deterministic(args):
         texts = []
         for i in range(1, args.n_trials + 1):
             batch_size = i
-            text = send_single(args, args.profile, prompt=[PROMPT_1] * batch_size)
+            text = send_single(
+                args,
+                args.profile,
+                prompt=[PROMPT_1] * batch_size,
+                admin_api_key=args.admin_api_key,
+            )
             text = text.replace("\n", " ")
             print(f"Trial {i} with batch size {batch_size}: {text}")
             texts.append(text)
@@ -567,12 +581,12 @@ def test_deterministic(args):
         )
 
         # We noticed that we cannot call flush cache before any request, otherwise it will hang.
-        warmup_response = send_single(
+        send_single(
             args, input_ids=[1] * 64, max_new_tokens=65, return_full_response=True
         )
 
         # Flush cache first to make sure there is no cache hit from previous tests
-        flush_response = requests.post(f"http://{args.host}:{args.port}/flush_cache")
+        requests.post(f"http://{args.host}:{args.port}/flush_cache")
 
         prefix_len = 100
         print(f"Step 1: Generating random {prefix_len} token IDs...")
@@ -629,7 +643,7 @@ def test_deterministic(args):
         print(f"  Logprob:  {cached_logprob:.10f}")
 
         print(f"\nStep 4: Flushing cache...")
-        flush_response = requests.post(f"http://{args.host}:{args.port}/flush_cache")
+        requests.post(f"http://{args.host}:{args.port}/flush_cache")
 
         print(
             f"\nStep 5: Generating without cache (same 164 tokens prefill, no cache)..."

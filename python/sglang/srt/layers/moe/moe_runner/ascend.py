@@ -23,19 +23,26 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     NPUSwigluStepAndMul,
     NPUSwigluWithLimit,
 )
+from sglang.srt.hardware_backend.npu.moe.mega_moe import run_mega_moe
 from sglang.srt.hardware_backend.npu.moe.routing import (
     INT8_QUANT_MODE,
     npu_moe_finalize_routing,
     npu_moe_init_routing,
+    npu_moe_token_unpermute,
     quant_mode_dtype,
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
+    NPUW4A4MXFP4MoEMethod,
     NPUW4A8Int8MoEMethod,
     NPUW4A8MXFP4MoEMethod,
     NPUW8A8Int8MoEMethod,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.hardware_backend.npu.utils import (
+    get_grouped_matmul_swiglu_quant,
+    is_npu_arch35,
+)
+from sglang.srt.runtime_context import get_parallel, process_model_config
 
 
 def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
@@ -46,14 +53,32 @@ def _uses_fused_gmm1(kernel, config: MoeRunnerConfig) -> bool:
     # applied (NPUSwigluMxfp8Quant / NPUSwigluStepAndMul below).
     has_clamp = config.swiglu_limit is not None and config.swiglu_limit > 0
 
-    if config.activation == "situ":
-        return False
-    if not isinstance(kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod)):
+    if not isinstance(
+        kernel, (NPUMXFP8MoEMethod, NPUW4A8MXFP4MoEMethod, NPUW4A4MXFP4MoEMethod)
+    ):
         return False
     if has_clamp:
-        return False  # Keep the separate activation to preserve the clamp.
+        if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
+            raise NotImplementedError(
+                "NPUW4A4MXFP4MoEMethod does not support swiglu_limit."
+            )
+        return False  # Keep main's separate MXFP8/W4A8 clamped activation.
+    if config.activation == "situ":
+        return False
     if isinstance(kernel, NPUMXFP8MoEMethod):
         return True
+    if isinstance(kernel, NPUW4A4MXFP4MoEMethod):
+        # Only opt in to plain, bias-free SiLU on the no-A2A path. The fused
+        # operator cannot preserve expert bias or custom activation parameters.
+        return (
+            kernel.use_fused_gmm1
+            and config.activation == "silu"
+            and config.gemm1_alpha is None
+            and config.gemm1_clamp_limit is None
+            and get_moe_a2a_backend().is_none()
+            and getattr(config.layer, "w13_weight_bias", None) is None
+            and getattr(config.layer, "w13_scale_bias", None) is None
+        )
     return kernel.use_fused_gmm1
 
 
@@ -84,10 +109,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.ascend_ops import (
         AscendOpsCombineInput,
         AscendOpsDispatchOutput,
-    )
-    from sglang.srt.layers.moe.token_dispatcher.standard import (
-        StandardCombineInput,
-        StandardDispatchOutput,
+        _MegaMoEState,
     )
     from sglang.srt.layers.moe.token_dispatcher.deepep import (
         DeepEPLLCombineInput,
@@ -95,11 +117,12 @@ if TYPE_CHECKING:
         DeepEPNormalCombineInput,
         DeepEPNormalDispatchOutput,
     )
+    from sglang.srt.layers.moe.token_dispatcher.standard import (
+        StandardCombineInput,
+        StandardDispatchOutput,
+    )
 
-from sglang.srt.layers.moe.utils import (
-    MoeRunnerBackend,
-    get_moe_a2a_backend,
-)
+from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_a2a_backend
 
 
 # ---------------------------------------------------------------------------
@@ -111,8 +134,9 @@ class AscendRunnerInput(RunnerInput):
 
     hidden_states: torch.Tensor
     hidden_states_scale: Optional[torch.Tensor]  # None for unquant
-    expert_tokens: torch.Tensor
+    expert_tokens: Optional[torch.Tensor]
     group_list_type: int  # 0 or 1 (passed to NPU ops)
+    mega_moe: Optional[_MegaMoEState] = None
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -143,11 +167,69 @@ class AscendRunnerCore(MoeRunnerCore):
 
         super().__init__(config)
 
+        w13_kernel = config.layer.w13_kernel
         kernel = config.layer.w2_kernel
+        self._fused_int8_swiglu_op = None
+        swiglu_limit = config.swiglu_limit
+        int8_methods = (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
+        if envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.get() and isinstance(
+            w13_kernel, int8_methods
+        ):
+            if not (
+                isinstance(kernel, int8_methods)
+                and config.activation == "silu"
+                and config.is_gated
+                and config.gemm1_alpha is None
+                and config.gemm1_clamp_limit is None
+                and not config.use_tp_all_gather_activation
+            ):
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires an INT8 "
+                    "GMM2 and gated SiLU without custom GEMM1 parameters or TP "
+                    f"activation all-gather. Got w2={type(kernel).__name__}, "
+                    f"{config.activation=}, {config.is_gated=}, {config.gemm1_alpha=}, "
+                    f"{config.gemm1_clamp_limit=}, {config.use_tp_all_gather_activation=}"
+                )
+            w4a8 = isinstance(w13_kernel, NPUW4A8Int8MoEMethod)
+            if swiglu_limit is None and w4a8:
+                raise RuntimeError(
+                    "W4A8 grouped_matmul_swiglu_quant requires swiglu_limit"
+                )
+            if swiglu_limit is not None and not 0 < swiglu_limit < float("inf"):
+                raise RuntimeError(
+                    "grouped_matmul_swiglu_quant requires a finite positive "
+                    f"swiglu_limit when specified, got {swiglu_limit}"
+                )
+            self._fused_int8_swiglu_op = get_grouped_matmul_swiglu_quant(
+                require_w4a8=w4a8
+            )
+            if self._fused_int8_swiglu_op is None:
+                quantization = "W4A8" if w4a8 else "W8A8"
+                raise RuntimeError(
+                    "SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT=1 requires "
+                    f"grouped_matmul_swiglu_quant for {quantization}. Verify the worker "
+                    "is on Ascend A2/A3 and its sgl_kernel_npu wheel provides the "
+                    f"{quantization} operator."
+                )
+            self._fused_int8_swiglu_limit = swiglu_limit or 0.0
+            self.activation = None
+            return
+
+        # A3 W4A8/W8A8 checkpoints retain DSV4's clip-before-SiLU semantics.
+        # Leave the A5 MX and existing unclipped activation paths unchanged.
+        swiglu_limit = (
+            config.swiglu_limit
+            if not is_npu_arch35()
+            and isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod))
+            and config.activation == "silu"
+            and config.swiglu_limit is not None
+            and config.swiglu_limit > 0
+            else None
+        )
 
         # W13 decides fusion; W2 determines the separate activation's format.
-        if _uses_fused_gmm1(config.layer.w13_kernel, config):
-            # Fused methods (MXFP8; MXFP4 W4A8 via use_fused_gmm1) fold
+        if _uses_fused_gmm1(w13_kernel, config):
+            # Fused methods (MXFP8, W4A8, and no-A2A W4A4) fold
             # gate/up + swiglu + requant into gmm1, so there is no separate
             # activation step — run() skips it. Left None on purpose so that
             # reaching for it fails loudly instead of silently applying an
@@ -198,12 +280,16 @@ class AscendRunnerCore(MoeRunnerCore):
                     need_quant=is_quant_kernel,
                     alpha=config.gemm1_alpha,
                     limit=config.gemm1_clamp_limit,
+                    swiglu_limit=swiglu_limit,
+                    # DSV4 only: clamps as min(silu(g), limit), not clip-before-SiLU.
+                    fused_limit=swiglu_limit is not None
+                    and process_model_config().hf_config.model_type != "deepseek_v41",
                 )
         else:
             # Non-DeepEP, no-A2A routing path
             # 1. Choose the base activation according to the quant method
             if isinstance(kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)):
-                inner = NPUSwigluQuant()
+                inner = NPUSwigluQuant(swiglu_limit=swiglu_limit)
             elif config.activation == "situ":
                 # Grouped SiTU (Kimi-K3). need_quant=False: the MXFP4 / BF16
                 # gmm2 requantizes the activations itself, so no quant is
@@ -245,13 +331,31 @@ class AscendRunnerCore(MoeRunnerCore):
         Execute the MoE layer using NPU‑specific grouped matmul ops.
         """
         x = runner_input.hidden_states
+        if runner_input.mega_moe is not None:
+            return AscendRunnerOutput(
+                run_mega_moe(x, self.config, runner_input.mega_moe)
+            )
         original_dtype = torch.float16 if x.dtype == torch.float16 else torch.bfloat16
         expert_tokens = runner_input.expert_tokens
         group_list_type = runner_input.group_list_type
 
         w13_kernel = self.config.layer.w13_kernel
 
-        if _uses_fused_gmm1(w13_kernel, self.config):
+        if self._fused_int8_swiglu_op is not None:
+            fused_output = w13_kernel.apply_fused_int8_gmm1_swiglu(
+                quant_info,
+                x,
+                expert_tokens,
+                pertoken_scale=runner_input.hidden_states_scale,
+                group_list_type=group_list_type,
+                swiglu_limit=self._fused_int8_swiglu_limit,
+                fused_op=self._fused_int8_swiglu_op,
+            )
+            if fused_output is None:
+                # This rank received no tokens but must still participate in combine.
+                return AscendRunnerOutput(x.new_empty(x.shape, dtype=original_dtype))
+            hidden_states, pertoken_scale = fused_output
+        elif _uses_fused_gmm1(w13_kernel, self.config):
             # --- w13 projection + activation, fused into one kernel ---
             # The fused gmm1 returns activations already requantised for gmm2,
             # so there is no separate activation step to run.
@@ -412,6 +516,20 @@ def pre_permute_ascend_ops_to_ascend(
         return _pre_permute_alltoallv(dispatch_output, runner_config, running_state)
     if mode == "allgather":
         return _pre_permute_allgather(dispatch_output, runner_config, running_state)
+    if mode == "fused_op":
+        from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
+
+        state = dispatch_output.forward_state
+        if not isinstance(state, _MegaMoEState):
+            raise RuntimeError("MegaMoE dispatch output is missing forward state")
+        running_state["ascend_ops_forward_state"] = state
+        return AscendRunnerInput(
+            hidden_states=dispatch_output.hidden_states,
+            hidden_states_scale=None,
+            expert_tokens=None,
+            group_list_type=dispatch_output.group_list_type,
+            mega_moe=state,
+        )
     if mode == "mc2":
         # Decode MC2 dispatch already groups rows per expert.
         if dispatch_output.forward_state is None:
@@ -451,6 +569,8 @@ def _pre_permute_alltoallv(
         .reshape(-1)
     )
     local_ids = torch.repeat_interleave(local_ids, local_counts).view(-1, 1)
+    if received.shape[0] == 0 and local_ids.numel() != 0:
+        raise RuntimeError("Empty AllToAllV receive requires all-zero expert counts")
 
     if quant_mode not in (-1, INT8_QUANT_MODE) and received_scale is not None:
         received_scale = _reshape_received_scale(received_scale)
@@ -494,41 +614,28 @@ def _pre_permute_allgather(
     runner_config: MoeRunnerConfig,
     running_state: dict,
 ) -> AscendRunnerInput:
-    """Keep only the local-expert routes and group them by expert.
-
-    Non-local routes get weight 0 and the sentinel expert id
-    ``num_local_experts`` — never -1, which corrupts expert counts even at
-    weight zero.
-    """
+    """Group globally identified routes for the local expert range."""
     num_local_experts = runner_config.num_local_experts
     topk_ids = dispatch_output.topk_ids
-    local_ids = topk_ids - runner_config.moe_ep_rank * num_local_experts
-    is_local = (local_ids >= 0) & (local_ids < num_local_experts)
+    first_expert = runner_config.moe_ep_rank * num_local_experts
+    last_expert = first_expert + num_local_experts
+    is_local = (topk_ids >= first_expert) & (topk_ids < last_expert)
     topk_weights = dispatch_output.topk_weights.masked_fill(~is_local, 0)
-    local_ids = local_ids.masked_fill(~is_local, num_local_experts)
 
     routed = npu_moe_init_routing(
         dispatch_output.hidden_states,
-        local_ids,
-        num_local_experts,
+        topk_ids,
+        runner_config.num_experts,
         quant_mode=dispatch_output.quant_mode,
         scale=dispatch_output.hidden_states_scale,
-        active_num=local_ids.numel(),
-    )
-    # Dropped routes must not read garbage: point their reverse-mapping rows
-    # at the last capacity row, which the post-permute zeroes before finalize.
-    expanded_row_idx = routed.expanded_row_idx.masked_fill(
-        ~is_local.reshape(-1), local_ids.numel() - 1
+        active_expert_range=[first_expert, last_expert],
     )
 
     state = dispatch_output.forward_state
     if state is None:
         raise RuntimeError("allgather dispatch output is missing forward state")
     state.topk_weights = topk_weights
-    state.expanded_row_idx = expanded_row_idx
-    state.topk_ids = local_ids
-    state.expert_tokens = routed.expert_tokens
-    state.num_routes = local_ids.numel()
+    state.expanded_row_idx = routed.expanded_row_idx
     running_state["ascend_ops_forward_state"] = state
     return AscendRunnerInput(
         hidden_states=routed.hidden_states,
@@ -552,6 +659,8 @@ def pre_permute_deepep_normal_to_ascend(
         topk_weights,
         num_recv_tokens_per_expert,
     ) = dispatch_output
+    if hidden_states.shape[0] == 0 and any(num_recv_tokens_per_expert):
+        raise RuntimeError("Empty DeepEP receive requires all-zero expert counts")
     group_list = torch.tensor(
         num_recv_tokens_per_expert,
         dtype=torch.int64,
@@ -602,9 +711,7 @@ def post_permute_ascend_to_standard(
     running_state: dict,
 ) -> StandardCombineInput:
     """Weighted top-k sum of the grouped expert output back into ``[T, H]``."""
-    from sglang.srt.layers.moe.token_dispatcher.standard import (
-        StandardCombineInput,
-    )
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
     state = running_state.pop("ascend_routing")
     final_hidden_states = npu_moe_finalize_routing(
@@ -650,53 +757,19 @@ def post_permute_ascend_to_ascend_ops(
                 hidden_states, local_expanded_row_idx
             )
     elif isinstance(state, _AllGatherState):
-        hidden_states = _allgather_weighted_sum(runner_output, runner_config, state)
+        if state.expanded_row_idx is None or state.topk_weights is None:
+            raise RuntimeError("allgather forward state is incomplete")
+        hidden_states = npu_moe_token_unpermute(
+            runner_output.hidden_states,
+            state.expanded_row_idx,
+            topk_weights=state.topk_weights,
+        )
     else:
-        # MC2 / decode: the combine op applies the top-k weights itself.
+        # MC2 and MegaMoE apply the top-k weights inside their combine op.
         hidden_states = runner_output.hidden_states
     return AscendOpsCombineInput(
         hidden_states=hidden_states,
         forward_state=state,
-    )
-
-
-def _allgather_weighted_sum(
-    runner_output: AscendRunnerOutput,
-    runner_config: MoeRunnerConfig,
-    state,
-) -> torch.Tensor:
-    """Weighted top-k sum over the full gathered route capacity.
-
-    Finalize mode 2 requires the full ``[global_tokens * top_k, hidden]``
-    shape; unused capacity rows are zeroed so dropped routes never read NaN.
-    """
-    if (
-        state.num_routes is None
-        or state.expert_tokens is None
-        or state.expanded_row_idx is None
-        or state.topk_weights is None
-        or state.topk_ids is None
-    ):
-        raise RuntimeError("allgather forward state is incomplete")
-    hidden_states = runner_output.hidden_states
-    expert_output = torch.zeros(
-        (state.num_routes, runner_config.hidden_size),
-        dtype=torch.float32,
-        device=hidden_states.device,
-    )
-    expert_output[: hidden_states.shape[0]].copy_(hidden_states)
-    unused_rows = (
-        torch.arange(expert_output.shape[0], device=expert_output.device)
-        >= state.expert_tokens.sum()
-    )
-    expert_output.masked_fill_(unused_rows[:, None], 0)
-    # Keep weighted expert sums in FP32 across ranks: rounding each rank's
-    # partial output to BF16 before the ReduceScatter loses precision.
-    return npu_moe_finalize_routing(
-        expert_output,
-        state.expanded_row_idx,
-        topk_weights=state.topk_weights,
-        topk_ids=state.topk_ids,
     )
 
 

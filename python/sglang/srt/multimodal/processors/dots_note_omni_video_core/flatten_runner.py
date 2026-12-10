@@ -2,15 +2,14 @@
 
 import hashlib
 import random
+import re
 
 import numpy as np
 
-from .video_qa_flattener import (
-    _VIDEO_KEY_RE,
-    _VIDEO_MARKER_RE,
-    VideoQAFlattener,
-    _format_timestamp,
-)
+from .video_qa_flattener import VideoQAFlattener, _format_timestamp
+
+_VIDEO_KEY_RE = re.compile(r"video_(\d+)")
+_VIDEO_MARKER_RE = re.compile(r"<video_(\d+)>")
 
 
 def _derive_seed(record_key: str) -> int:

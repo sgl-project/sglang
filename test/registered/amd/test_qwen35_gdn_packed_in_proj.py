@@ -18,7 +18,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=60, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 HIDDEN = 4096
 # Qwen3.5-397B at TP4: 4 K heads x 128 + 16 V heads x 128.
@@ -98,7 +98,9 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
         def linear(rows):
             return types.SimpleNamespace(
                 weight=torch.nn.Parameter(
-                    torch.arange(rows * 4, dtype=torch.bfloat16).reshape(rows, 4),
+                    torch.arange(rows * 4, dtype=torch.bfloat16, device="cuda").reshape(
+                        rows, 4
+                    ),
                     requires_grad=False,
                 ),
                 bias=None,
@@ -143,11 +145,12 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
             gdn.in_proj_qkvz.weight.data_ptr(), gdn._fused_in_proj_weight.data_ptr()
         )
 
-    def test_rocm_prepare_hook_is_limited_to_qwen35(self):
+    def test_rocm_prepare_hook_model_types(self):
+        # qwen4_exp runs the hook for FP8 packing; finalize keeps its BF16 path off.
         for model_type, supported in (
             ("qwen3_5_text", True),
             ("qwen3_5_moe_text", True),
-            ("qwen4_exp_text", False),
+            ("qwen4_exp_text", True),
             ("other_text_model", False),
         ):
             with self.subTest(model_type=model_type):
@@ -163,6 +166,15 @@ class TestQwen35GDNPackedInProj(CustomTestCase):
                 )
                 self.assertEqual(model.modules.call_count, int(supported))
                 self.assertEqual(gdn.finalize_fused_in_proj.call_count, int(supported))
+
+    def test_qwen4_exp_forwards_prepare_hook(self):
+        from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+        model = types.SimpleNamespace(model=Mock())
+        Qwen4ExpForConditionalGeneration.prepare_before_cuda_graph_capture(
+            model, "runner"
+        )
+        model.model.prepare_before_cuda_graph_capture.assert_called_once_with("runner")
 
     def test_packed_views_alias_and_preserve_values(self):
         gdn = self.gdn
