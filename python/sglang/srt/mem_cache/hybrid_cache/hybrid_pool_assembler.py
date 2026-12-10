@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
 import torch
 
@@ -802,7 +802,13 @@ def build_dsv4_unified_pool_plans(
         index_pool = (
             kvcache.index_pools[index_ratios[name]] if name in index_ratios else None
         )
+        layer_ids = info.layer_ids
         if isinstance(region, DSV4PagedBufferInfo):
+            buffers = region.buffers
+            if name == PoolName.SWA:
+                layer_ids, buffers = _dsv4_host_swa_layers(
+                    swa=info, kept_layer_ids=kvcache.host_swa_layer_ids()
+                )
             layer_bytes = host.item_bytes
             fp8_indexer = region.layout == "index_fused" and not getattr(
                 index_pool, "use_fp4_indexer", False
@@ -843,7 +849,7 @@ def build_dsv4_unified_pool_plans(
                     region.page_bytes,
                     *encoding,
                 )
-                for buffer in region.buffers
+                for buffer in buffers
             ]
         elif isinstance(region, DSV4CheckpointBufferInfo):
             layer_bytes = host.state_page_bytes
@@ -854,9 +860,23 @@ def build_dsv4_unified_pool_plans(
         else:
             raise TypeError(f"Unsupported unified DSV4 region: {type(region).__name__}")
         plans[name.value] = _unified_layer_plan(
-            "udsv4v1", identity, info.layer_ids, geometries, layer_bytes, host.layer_num
+            "udsv4v1", identity, layer_ids, geometries, layer_bytes, host.layer_num
         )
     return plans
+
+
+def _dsv4_host_swa_layers(
+    *, swa: DevicePoolInfo, kept_layer_ids: Sequence[int]
+) -> tuple[tuple[int, ...], list[torch.Tensor]]:
+    """The SWA layers the host tier backs up, with their device buffers in buffer
+    order."""
+    kept = set(kept_layer_ids)
+    layers = [
+        (layer_id, buffer)
+        for layer_id, buffer in zip(swa.layer_ids, swa.buffer_info.buffers, strict=True)
+        if layer_id in kept
+    ]
+    return tuple(layer_id for layer_id, _ in layers), [b for _, b in layers]
 
 
 def _check_dsv4_indexer_page_size(key: DSV4PagedBufferInfo, page_size: int) -> None:
@@ -1127,12 +1147,9 @@ def build_deepseek_v4_hicache_stack(
     host_swa_layer_ids: tuple[int, ...] = ()
     host_swa_buffers = []
     if swa_info is not None:
-        host_swa_layer_ids = tuple(kvcache.host_swa_layer_ids())
-        host_swa_buffers = [
-            buffer
-            for layer_id, buffer in zip(swa.layer_ids, swa_info.buffers, strict=True)
-            if layer_id in host_swa_layer_ids
-        ]
+        host_swa_layer_ids, host_swa_buffers = _dsv4_host_swa_layers(
+            swa=swa, kept_layer_ids=kvcache.host_swa_layer_ids()
+        )
         _require_single_row_dsv4_swa_pages(
             logical_page_size=kvcache.swa_page_size,
             physical_page_size=swa_info.page_slots,
