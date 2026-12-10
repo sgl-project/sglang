@@ -1,5 +1,5 @@
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -491,7 +491,22 @@ def create_minicpm_flashinfer_backend(runner):
     return MiniCPMSparseBackend(runner, use_flashinfer=True)
 
 
-def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBackend"):
+def builds_own_full_attention_backend(runner: "ModelRunner") -> bool:
+    """Whether ``attn_backend_wrapper`` replaces the configured full-attention
+    backend with one of its own (QSA for Qwen compressed sparse attention).
+    Callers then need not build the configured backend: it would never run,
+    and its buffers (the FlashInfer workspace, 384-512 MiB) would stay
+    allocated for the life of the process."""
+    if hybrid_gdn_config(runner.model_config) is None:
+        return False
+    from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+    return is_qwen_qsa(runner.model_config.hf_config)
+
+
+def attn_backend_wrapper(
+    runner: "ModelRunner", full_attn_backend: Optional["AttentionBackend"]
+):
     """
     Wrapper for special models like hybrid GDN, so we don't
     need to change the code of the original attention backend.
@@ -593,9 +608,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             linear_attn_backend = _create_linear_attention_backend(
                 runner, GDNAttnBackend
             )
-            from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
-
-            if is_qwen_qsa(runner.model_config.hf_config):
+            if builds_own_full_attention_backend(runner):
                 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
                     QwenSparseAttnBackend,
                 )
