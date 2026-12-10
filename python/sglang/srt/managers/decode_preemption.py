@@ -78,6 +78,10 @@ def is_preemptible(req: Req, *, quantum_tokens: int, max_per_req: int) -> bool:
     # input_embeds request that has streamed output cannot re-prefill.
     if req.finished() or req.beam_group is not None or not req.resumable_by_reprefill:
         return False
+    # A streaming-session turn parks its KV row in the session slot on release,
+    # so releasing it frees nothing.
+    if req.session is not None and req.session.streaming:
+        return False
     if req.num_preemptions >= max_per_req:
         return False
     # The quantum doubles per release, so every request keeps progressing.
@@ -146,6 +150,7 @@ def plan_decode_preemption(
     max_per_req: int,
     preferred_rid: Optional[str] = None,
     chunked_req: Optional[Req] = None,
+    num_mixed_decode_tokens: int = 0,
 ) -> Optional[DecodePreemptionPlan]:
     """The fewest longest-attained decodes whose release lets the first
     starving waiter fit, or None when it already fits (its wait has another
@@ -174,7 +179,12 @@ def plan_decode_preemption(
             + min(chunked_req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
             + page_size
         )
-    deficit = need + chunked_charge - (have_tokens - sum(reserves))
+    # With mixed chunks, PrefillBudget also charges one token per running
+    # decode, so each released decode returns one more token.
+    mixed_credit = 1 if num_mixed_decode_tokens > 0 else 0
+    deficit = (
+        need + chunked_charge + num_mixed_decode_tokens - (have_tokens - sum(reserves))
+    )
     # PrefillBudget requires its charge to be strictly below the budget.
     if deficit < 0:
         return None
@@ -193,7 +203,10 @@ def plan_decode_preemption(
         ),
     )
     if (
-        sum(reserves[i] + running_reqs[i].kv.kv_allocated_len for i in candidates)
+        sum(
+            reserves[i] + running_reqs[i].kv.kv_allocated_len + mixed_credit
+            for i in candidates
+        )
         <= deficit
     ):
         return None
@@ -202,7 +215,7 @@ def plan_decode_preemption(
     freed = 0.0
     for i in candidates:
         chosen.append(i)
-        freed += reserves[i] + budget.release(running_reqs[i])
+        freed += reserves[i] + budget.release(running_reqs[i]) + mixed_credit
         if freed > deficit:
             return DecodePreemptionPlan(
                 target_rid=target.rid,
@@ -279,9 +292,13 @@ class DecodePreemptor:
         new_token_ratio: float,
         page_size: int,
         chunked_req: Optional[Req],
+        num_mixed_decode_tokens: int = 0,
     ) -> Optional[DecodePreemptionPlan]:
         if now_s - self._last_plan_s < PREEMPT_COOLDOWN_S:
             return None
+        # Attempts that form no plan are rate-limited too: the planner rescans
+        # the queue and running decodes, and this runs on every decode step.
+        self._last_plan_s = now_s
         return plan_decode_preemption(
             now_s=now_s,
             waiting_queue=waiting_queue,
@@ -295,6 +312,7 @@ class DecodePreemptor:
             max_per_req=self.max_per_req,
             preferred_rid=self._target_rid,
             chunked_req=chunked_req,
+            num_mixed_decode_tokens=num_mixed_decode_tokens,
         )
 
     def on_preempted(

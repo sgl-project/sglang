@@ -1286,6 +1286,20 @@ def test_path_order_namespaces_and_detached_snapshots(backend, is_eagle):
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+def test_full_lock_path_reports_split_edges_and_lock_counts(backend):
+    core = _tree_core(backend)
+    root = core.root_node_handle()
+    assert core.full_lock_path(root) == []
+    leaf = _insert(core, [1, 2, 3, 4, 5, 6], list(range(10, 16))).last_device_node
+    sibling = _insert(core, [1, 2, 3, 7, 8], list(range(20, 25))).last_device_node
+    parent = core.collect_path_info([leaf])[0][0].node_id
+    core.inc_lock_ref(leaf)
+    core.inc_lock_ref(sibling)
+    assert core.full_lock_path(leaf) == [(leaf, 3, 1), (parent, 3, 2)]
+    assert core.full_lock_path(sibling) == [(sibling, 2, 1), (parent, 3, 2)]
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("is_eagle", [False, True], ids=["unigram", "bigram"])
 def test_host_only_and_root_adjustments_are_noops(backend, is_eagle):
     """A root or a node with no device value is on neither ledger, so an

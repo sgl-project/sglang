@@ -19,7 +19,9 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import request_retirer
-from sglang.srt.managers.scheduler_components.prefill_admission import CLIP_MAX_NEW_TOKENS
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    CLIP_MAX_NEW_TOKENS,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -33,6 +35,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
@@ -111,6 +114,19 @@ class TestPlanDecodePreemption(CustomTestCase):
         self.assertIsNotNone(plan)
         self.assertEqual(plan.target_rid, "w")
         self.assertEqual(plan.deficit_tokens, 0)
+
+    def test_mixed_chunk_decode_tokens_are_charged(self):
+        # With --enable-mixed-chunk, PrefillBudget subtracts one token per
+        # running decode, so a waiter with less headroom than that still waits.
+        waiter = _req("w", input_len=100_000, queued_at=50.0)
+        need = 100_000 + CLIP_MAX_NEW_TOKENS + PAGE
+        running = [_running("r", input_len=90_000, output_len=4_000)]
+        reserve = min(MAX_NEW - 4_000, CLIP_MAX_NEW_TOKENS) * 0.5
+        have = int(need + reserve) + 10
+        self.assertIsNone(_plan([waiter], running, have=have))
+        plan = _plan([waiter], running, have=have, num_mixed_decode_tokens=64)
+        self.assertEqual(plan.victim_indices, (0,))
+        self.assertEqual(plan.deficit_tokens, 54)
 
     def test_ignore_eos_decodes_reserve_their_full_remainder(self):
         # PrefillAdder reserves ratio 1.0 for ignore_eos requests; a planner
@@ -295,6 +311,14 @@ class TestIsPreemptible(CustomTestCase):
         r.preempt_resume_output_len = 0
         self.assertFalse(is_preemptible(r, **kw))
 
+    def test_streaming_session_turn_is_not_preemptible(self):
+        kw = dict(quantum_tokens=512, max_per_req=2)
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                r = _running("r", input_len=1_000, output_len=3_000)
+                r.session = Session(capacity_of_str_len=1, streaming=streaming)
+                self.assertEqual(is_preemptible(r, **kw), not streaming)
+
 
 class TestDecodePreemptor(CustomTestCase):
     def test_reserved_waiter_heads_the_queue_until_admitted(self):
@@ -344,6 +368,27 @@ class TestDecodePreemptor(CustomTestCase):
         pre.on_admitted([waiter, victim])
         self.assertEqual(victim.preempt_resume_output_len, 6_000)
         self.assertEqual([r.rid for r in pre.promote_target([a, b])], ["a", "b"])
+
+    def test_attempt_without_a_plan_starts_the_cooldown(self):
+        pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
+        waiter = _req("w", input_len=100_000, queued_at=1.0)
+
+        def attempt(now_s, have_tokens):
+            with patch.object(Req, "init_next_round_input"):
+                return pre.maybe_plan(
+                    now_s=now_s,
+                    waiting_queue=[waiter],
+                    running_reqs=[_running("v", input_len=200_000, output_len=6_000)],
+                    have_tokens=have_tokens,
+                    new_token_ratio=0.5,
+                    page_size=PAGE,
+                    chunked_req=None,
+                    tree_cache=RadixCache.create_simulated(),
+                )
+
+        self.assertIsNone(attempt(100.0, have_tokens=10**9))
+        self.assertIsNone(attempt(100.0 + PREEMPT_COOLDOWN_S / 2, have_tokens=0))
+        self.assertIsNotNone(attempt(100.0 + PREEMPT_COOLDOWN_S, have_tokens=0))
 
     def test_off_and_unsupported_configs(self):
         common = dict(quantum_tokens=512, max_per_req=2, dp_rank=0)
