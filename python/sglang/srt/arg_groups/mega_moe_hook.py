@@ -151,7 +151,7 @@ def _has_state_cache(
 
 
 def _mamba_slots_per_request(cfg) -> int:
-    """Mirror KVCacheConfigurator._calculate_mamba_ratio on a resolving view."""
+    """Mirror unified StateSlotStrategy or static KVCacheConfigurator._calculate_mamba_ratio."""
     from sglang.srt.arg_groups.model_override_base import (
         decode_state_free_radix_of,
         launches_before_result_of,
@@ -159,24 +159,37 @@ def _mamba_slots_per_request(cfg) -> int:
     )
     from sglang.srt.arg_groups.overrides import mamba_extra_buffer_lazy_of
     from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
+
+    extra_buffer = mamba_extra_buffer_of(cfg)
+    overlap = launches_before_result_of(cfg)
+    lazy = mamba_extra_buffer_lazy_of(cfg)
+    skip_decode_lock = envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
+    if cfg.enable_unified_memory:
+        from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
+
+        return StateSlotStrategy(
+            radix_cache=not cfg.disable_radix_cache,
+            decode_only=cfg.disaggregation_mode == "decode",
+            extra_buffer=extra_buffer,
+            overlap=overlap,
+            lazy=lazy,
+            skip_decode_lock=skip_decode_lock,
+        ).slots_per_request()
+
     from sglang.srt.mem_cache.kv_cache_configurator import (
         MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP,
         MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO,
         MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER,
     )
 
-    if getattr(cfg, "disable_radix_cache", False) or decode_state_free_radix_of(cfg):
+    if cfg.disable_radix_cache or decode_state_free_radix_of(cfg):
         return 1
-    extra_buffer = mamba_extra_buffer_of(cfg)
-    overlap = launches_before_result_of(cfg)
-    lazy = mamba_extra_buffer_lazy_of(cfg)
     if envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.get():
         if not extra_buffer:
             return 1
         return 1 + get_mamba_tracking_slots(
             extra_buffer=True, overlap=overlap, lazy=lazy
         )
-    skip_decode_lock = envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.get()
     base = MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO - (
         MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP if skip_decode_lock else 0
     )
@@ -198,14 +211,14 @@ def _effective_request_cap(
     has_state_cache: bool = False,
 ) -> int | None:
     """Clamp a request cap by explicit --max-total-tokens and state-cache limits,
-    matching KVCacheConfigurator.resolve_max_num_reqs."""
-    attn_dp_size = getattr(cfg, "attn_dp_size", 1)
-    max_total_tokens = getattr(cfg, "max_total_tokens", None)
+    matching KVCacheConfigurator."""
+    attn_dp_size = cfg.attn_dp_size
+    max_total_tokens = cfg.max_total_tokens
     if max_total_tokens is not None and max_total_tokens > 0:
         kv_cap = max(1, max_total_tokens // 2) * attn_dp_size
         request_cap = min(request_cap, kv_cap) if request_cap is not None else kv_cap
     if has_state_cache:
-        max_mamba_cache_size = getattr(cfg, "max_mamba_cache_size", None)
+        max_mamba_cache_size = cfg.max_mamba_cache_size
         if max_mamba_cache_size is not None and max_mamba_cache_size > 0:
             per_worker_slots = max_mamba_cache_size // attn_dp_size
             ratio = _mamba_slots_per_request(cfg)
@@ -237,7 +250,7 @@ def mega_moe_decode_tokens_per_rank(
     cg_config = cfg.cuda_graph_config
     decode_max_bs = (cg_config.decode.max_bs if cg_config is not None else 0) or 0
     if effective_request_cap is None:
-        effective_request_cap = _effective_request_cap(cfg, cfg.max_running_requests)
+        effective_request_cap = cfg.max_running_requests
     if effective_request_cap is not None:
         per_rank_requests = _requests_per_rank(cfg, effective_request_cap)
         decode_max_bs = min(decode_max_bs, per_rank_requests)
@@ -383,11 +396,7 @@ def _ernie_moe_decode_rows_per_rank(
 
 def _prefill_graph_max_tokens(cfg) -> int:
     """Largest token bucket the prefill CUDA graph runner will capture."""
-    graph = (
-        getattr(cfg.cuda_graph_config, "prefill", None)
-        if cfg.cuda_graph_config
-        else None
-    )
+    graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config is not None else None
     if graph is None or graph.backend == "disabled":
         return 0
     return max(graph.bs) if graph.bs else (graph.max_bs or 0)
@@ -400,11 +409,11 @@ def _sparse_ffn_shards_over_attn_tp(cfg) -> bool:
     pads and slices over attention TP (even with --disable-attn-tp-gather),
     while attn_dp_size == 1 leaves rows whole when --disable-attn-tp-gather.
     """
-    attn_cp_size = getattr(cfg, "attn_cp_size", 1)
+    attn_cp_size = cfg.attn_cp_size
     attn_tp_size = max(cfg.tp_size // cfg.attn_dp_size // attn_cp_size, 1)
     if attn_cp_size != 1 or attn_tp_size <= 1:
         return False
-    return cfg.attn_dp_size > 1 or not getattr(cfg, "disable_attn_tp_gather", False)
+    return cfg.attn_dp_size > 1 or not cfg.disable_attn_tp_gather
 
 
 _MINIMAX_M3_ARCHS = frozenset(
@@ -420,7 +429,7 @@ def _decode_bypasses_mega_moe(cfg, model_label: str) -> bool:
     instead of calling MegaMoE (MiniMaxM3MoE.trtllm_decode_with_mega_moe)."""
     return (
         model_label in _MINIMAX_M3_ARCHS
-        and getattr(cfg, "moe_runner_backend", None) == "flashinfer_trtllm_routed"
+        and cfg.moe_runner_backend == "flashinfer_trtllm_routed"
         and not cfg.speculative_algorithm
     )
 
@@ -486,9 +495,8 @@ def validate_mega_moe_token_budget(
         # prefill CUDA graph still captures EXTEND buckets through MegaMoE.
         prefill_graph_tokens = _prefill_graph_max_tokens(cfg)
         if prefill_graph_tokens > 0:
-            if getattr(cfg, "enable_prefill_cp", False):
-                attn_cp_size = getattr(cfg, "attn_cp_size", 1)
-                prefill_graph_rows = ceil_div(prefill_graph_tokens, attn_cp_size)
+            if cfg.enable_prefill_cp:
+                prefill_graph_rows = ceil_div(prefill_graph_tokens, cfg.attn_cp_size)
             elif model_label == ERNIE5_5_MOE_ARCH:
                 prefill_graph_rows = _ernie_moe_rows_per_rank(
                     cfg,
@@ -533,7 +541,7 @@ def validate_mega_moe_token_budget(
     if kimi:
         prefill_tokens = max(
             prefill_tokens,
-            getattr(cfg, "max_prefill_tokens", 0) or 0,
+            cfg.max_prefill_tokens or 0,
             _prefill_graph_max_tokens(cfg),
         )
         # Kimi repacks its experts at load and has no non-mega fallback, so the
@@ -565,7 +573,6 @@ def validate_mega_moe_token_budget(
             1,
         )
         local_chunked_prefill_size = cfg.chunked_prefill_size
-        # CP has its own padding and layout; keep its existing budget.
         if cfg.attn_cp_size == 1 and token_alignment > 1:
             local_chunked_prefill_size = max(
                 local_chunked_prefill_size,
