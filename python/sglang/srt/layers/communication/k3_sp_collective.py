@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _HIDDEN_SIZE = 7168
-_SUPPORTED_WORLD_SIZES = (4, 8, 16)
+_SUPPORTED_WORLD_SIZES = (2, 4, 8, 16)
 
 # Named persistent symmetric buffers, one per NVLS-aliased tensor. Every rank
 # must resolve the same (buffer, offset) for these, which a per-forward
@@ -90,7 +90,7 @@ def _init_state() -> Optional[_State]:
     has_multicast = lease is not None and lease.has_multicast
     if not has_multicast:
         message = (
-            "K3 SP collective requires SM100/SM103, TP4/TP8/TP16, "
+            "K3 SP collective requires SM100/SM103, TP2/TP4/TP8/TP16, "
             "MegaMoE/DeepEP, and a multicast symmetric workspace; using NCCL "
             "(sm=%s, world_size=%s, a2a=%s, workspace=%s, has_multicast=%s)."
             % (
@@ -162,6 +162,31 @@ def _symm_buffer(
     return k3_ar_fusion.symm_buffer(
         name, rows, width, dtype, group_name=state.group.cpu_group.group_name
     )
+
+
+def push_covers(num_tokens: int, device: torch.device, group=None) -> bool:
+    """Whether both K3 SP collectives over ``num_tokens`` rows on ``group`` push:
+    push output is stream-ordered and never aliases the SP stage boundary's buffers."""
+    state = _init_state()
+    if state is None or (group is not None and group is not state.group):
+        return False
+    if num_tokens <= 0 or num_tokens % state.group.world_size != 0:
+        return False
+    from sglang.kernels.ops.communication import sp_collective
+
+    for kind in ("all_gather", "reduce_scatter"):
+        dispatch = sp_collective.get_dispatch(
+            kind,
+            state.group.world_size,
+            _HIDDEN_SIZE,
+            num_tokens,
+            device,
+            element_size=2,
+            max_push_size=state.push_slot_bytes,
+        )
+        if dispatch is None or dispatch.strategy != "push":
+            return False
+    return True
 
 
 def requires_symmetric_rs(
@@ -487,8 +512,10 @@ def attn_res_all_gather(
 
 # Measured on GB300 TP8 at 16K rows; re-tune when the kernels change.
 _SP_RS_BLOCKS = 96
-# A low-SM launch for a reduce-scatter that overlaps GEMMs on another stream.
-SP_RS_OVERLAP_BLOCKS = 16
+# A low-SM launch for a reduce-scatter that overlaps GEMMs on another stream. At
+# most 8 blocks: the routed experts' cooperative routing kernel takes all but 8
+# SMs and cannot start beside a kernel that holds more.
+SP_RS_OVERLAP_BLOCKS = 8
 _SP_AG_BLOCKS = 32
 _SP_BLOCK_SIZE = 1024
 
