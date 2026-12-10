@@ -256,8 +256,9 @@ def test_workspace_bytes_per_row_is_what_a_call_allocates(monkeypatch):
 
 def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
     """The gate takes a batch whose rows see >= 16K keys on average, even with a
-    short request in it, and the filter's chunks are sized by its own workspace, not
-    by a [rows, keys] logits row it never allocates."""
+    short request in it, if the rank's rows score >= 20M (row, key) pairs; the
+    filter's chunks are sized by its own workspace, not by a [rows, keys] logits row
+    it never allocates."""
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -274,13 +275,16 @@ def test_mixed_batch_gate_and_chunk_rows(monkeypatch):
         batch = SimpleNamespace(
             seq_lens_cpu=torch.tensor(seq_lens), extend_seq_lens_cpu=extend_lens
         )
-        n_kv = sum(seq_lens)
-        return dsa_indexer_hip.filter_topk_usable(indexer, metadata, batch, n_kv)
+        rows, n_kv = sum(extend_lens), sum(seq_lens)
+        return dsa_indexer_hip.filter_topk_usable(indexer, metadata, batch, rows, n_kv)
 
     # a new 300-token request next to a 32K extend onto a 1.1M-token prefix
     assert usable([300, 1_100_000], [300, 32_768])
     assert not usable([300, 9_000], [300, 4_096])
     assert not usable([0], [0])
+    # an extend onto 16K cached keys: dense for 1088 new rows, the filter for 4096
+    assert not usable([16_384 + 1_088], [1_088])
+    assert usable([16_384 + 4_096], [4_096])
     # the gathered index K repeats a shared prefix per request: 32 x 512K is past MAX_KEYS
     assert usable([1 << 19] * 31, [1024] * 31)
     assert not usable([1 << 19] * 32, [1024] * 32)

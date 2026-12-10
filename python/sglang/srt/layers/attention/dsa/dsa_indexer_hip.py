@@ -597,9 +597,11 @@ def ragged_mqa_logits(
     return _prefill_mqa_logits_fn()(q, kv, scale, weights, ks, ke, clean_logits=False)
 
 
-# Prefill extends whose rows see this many keys on average take the filter top-k:
-# the MI355X break-even with FlyDSL logits + v2 top-k is ~16K keys at 1088 rows a chunk
+# Prefill extends whose rows see this many keys on average take the filter top-k,
 _FILTER_TOPK_MIN_KEYS = 16384
+# when a rank's rows also score this many (row, key) pairs: the filter's fixed launches
+# lose to FlyDSL logits + v2 top-k below it (gfx950: 1088 rows break even at ~20K keys)
+_FILTER_TOPK_MIN_SCORES = 20 << 20
 
 
 def _filter_topk_supported(indexer) -> bool:
@@ -619,10 +621,10 @@ def _filter_topk_supported(indexer) -> bool:
     )
 
 
-def filter_topk_usable(indexer, metadata, forward_batch, n_kv: int) -> bool:
-    """Whether this extend's ragged top-k over ``n_kv`` gathered index K rows can come
-    from prefill_filter_topk_hip: the top-k of the FlyDSL fp8_mqa_logits scores the
-    dense path ranks, without the logits matrix."""
+def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -> bool:
+    """Whether the ragged top-k of this rank's ``rows`` extend rows over ``n_kv``
+    gathered index K rows can come from prefill_filter_topk_hip: the top-k of the
+    FlyDSL fp8_mqa_logits scores the dense path ranks, without the logits matrix."""
     from sglang.kernels.ops.attention.dsa import prefill_filter_topk_hip as filter_hip
     from sglang.srt.environ import envs
     from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
@@ -639,13 +641,17 @@ def filter_topk_usable(indexer, metadata, forward_batch, n_kv: int) -> bool:
         return False
     # an extend of e tokens onto s total scores about e * (s - e / 2) keys; gate on the
     # batch's average, not its shortest row, which costs the filter little
-    rows = keys = 0
+    batch_rows = batch_keys = 0
     for seq_len, extend_len in zip(
         forward_batch.seq_lens_cpu.tolist(), forward_batch.extend_seq_lens_cpu
     ):
-        rows += extend_len
-        keys += extend_len * (seq_len - extend_len // 2)
-    return rows > 0 and keys >= rows * _FILTER_TOPK_MIN_KEYS
+        batch_rows += extend_len
+        batch_keys += extend_len * (seq_len - extend_len // 2)
+    return (
+        batch_rows > 0
+        and batch_keys >= batch_rows * _FILTER_TOPK_MIN_KEYS
+        and rows * batch_keys >= batch_rows * _FILTER_TOPK_MIN_SCORES
+    )
 
 
 def filter_topk_max_rows(budget_bytes: int, n_kv: int, rows: int) -> int:

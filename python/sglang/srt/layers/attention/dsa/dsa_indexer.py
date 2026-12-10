@@ -2175,7 +2175,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and global_topk_offset is not None
             and dst.is_contiguous()
             and dsa_indexer_hip.filter_topk_usable(
-                self, metadata, forward_batch, k_offset
+                self, metadata, forward_batch, row_hi - row_lo, k_offset
             )
         )
         if filter_topk and need_chunk:
