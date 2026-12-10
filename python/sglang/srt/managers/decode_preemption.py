@@ -282,6 +282,9 @@ class DecodePreemptor:
     ) -> Optional[DecodePreemptionPlan]:
         if now_s - self._last_plan_s < PREEMPT_COOLDOWN_S:
             return None
+        # Attempts that form no plan are rate-limited too: the planner rescans
+        # the queue and running decodes, and this runs on every decode step.
+        self._last_plan_s = now_s
         return plan_decode_preemption(
             now_s=now_s,
             waiting_queue=waiting_queue,

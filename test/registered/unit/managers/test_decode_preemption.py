@@ -16,8 +16,10 @@ from sglang.srt.managers.decode_preemption import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.scheduler_components.prefill_admission import CLIP_MAX_NEW_TOKENS
 from sglang.srt.managers.scheduler_components import request_retirer
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    CLIP_MAX_NEW_TOKENS,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -342,6 +344,27 @@ class TestDecodePreemptor(CustomTestCase):
         pre.on_admitted([waiter, victim])
         self.assertEqual(victim.preempt_resume_output_len, 6_000)
         self.assertEqual([r.rid for r in pre.promote_target([a, b])], ["a", "b"])
+
+    def test_attempt_without_a_plan_starts_the_cooldown(self):
+        pre = DecodePreemptor(wait_s=30.0, quantum_tokens=512, max_per_req=2, dp_rank=0)
+        waiter = _req("w", input_len=100_000, queued_at=1.0)
+
+        def attempt(now_s, have_tokens):
+            with patch.object(Req, "init_next_round_input"):
+                return pre.maybe_plan(
+                    now_s=now_s,
+                    waiting_queue=[waiter],
+                    running_reqs=[_running("v", input_len=200_000, output_len=6_000)],
+                    have_tokens=have_tokens,
+                    new_token_ratio=0.5,
+                    page_size=PAGE,
+                    chunked_req=None,
+                    tree_cache=RadixCache.create_simulated(),
+                )
+
+        self.assertIsNone(attempt(100.0, have_tokens=10**9))
+        self.assertIsNone(attempt(100.0 + PREEMPT_COOLDOWN_S / 2, have_tokens=0))
+        self.assertIsNotNone(attempt(100.0 + PREEMPT_COOLDOWN_S, have_tokens=0))
 
     def test_off_and_unsupported_configs(self):
         common = dict(quantum_tokens=512, max_per_req=2, dp_rank=0)
