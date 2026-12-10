@@ -1,8 +1,6 @@
 import pytest
 import torch
-import torch.nn.functional as F
 
-from sglang.kernels.kda_kernels import silu_temporal_pad
 from sglang.kernels.ops.activation import activation as activation_ops
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -79,13 +77,3 @@ def test_musa_unary_activation_fallback(monkeypatch):
         atol=DTYPE_TOLERANCE[torch.float16],
         rtol=DTYPE_TOLERANCE[torch.float16],
     )
-
-
-def test_musa_silu_temporal_pad_fallback(monkeypatch):
-    monkeypatch.setattr(silu_temporal_pad, "is_musa", lambda: True)
-    input = torch.randn(2, 3, 32, 7, 11) * 6
-    expected = F.silu(input.permute(0, 2, 1, 3, 4).contiguous())
-    expected = F.pad(expected, (1, 1, 1, 1, 0, 0), mode="reflect")
-    expected = F.pad(expected, (0, 0, 0, 0, 2, 0))
-
-    assert torch.equal(silu_temporal_pad.fused_silu_temporal_pad(input), expected)

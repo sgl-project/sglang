@@ -27,6 +27,11 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import
     AutoencoderKLLegacy,
     DiagonalGaussianDistribution,
 )
+from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.vae_cnn import (
+    ResnetBlock3D,
+    norm_silu_conv,
+)
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.unit.test_minimax_h3_image_pipeline_config import (
     normalized_args,
 )
@@ -123,6 +128,19 @@ def test_layerwise_image_vae_preserves_fused_decode(tiny_image, monkeypatch):
             assert scale_add.call_count == 12
     for manager in model.layerwise_offload_managers:
         manager.release_all()
+
+
+@pytest.mark.skipif(not current_platform.is_musa(), reason="requires MUSA")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_image_encoder_norm_silu_conv_on_musa(dtype):
+    x = torch.randn(2, 32, 3, 7, 11, device="musa", dtype=dtype)
+    block = ResnetBlock3D(32, padding_mode="reflect", use_t_isolated_gn=True).to(x)
+    expected = block.conv1(torch.nn.functional.silu(block.norm1(x)))
+    with patch.object(block.norm1, "forward", wraps=block.norm1.forward) as norm:
+        actual = norm_silu_conv(x, block.norm1, block.conv1)
+        norm.assert_called_once_with(x)
+    assert torch.equal(actual, expected)
 
 
 def test_local_tiling_decode_matches_untiled(tiny_image):
