@@ -114,16 +114,7 @@ class TileUnionScratch(msgspec.Struct, frozen=True):
     num_sms: int
 
     def nbytes(self) -> int:
-        bufs = (
-            self.bitmap,
-            self.uid,
-            self.umask,
-            self.ucnt,
-            self.tinfo,
-            self.order,
-            self.part,
-            self.counter,
-        )
+        bufs = (self.bitmap, self.uid, self.umask, self.ucnt, self.tinfo, self.order, self.part, self.counter)  # fmt: skip
         return sum(b.numel() * b.element_size() for b in bufs)
 
 
@@ -202,65 +193,32 @@ def _aligned(*tensors: torch.Tensor) -> bool:
 
 
 def _kv_ok(t: torch.Tensor) -> bool:
-    return (
-        t.dtype == torch.bfloat16
-        and t.dim() == 3
-        and tuple(t.shape[1:]) == (HKV, D)
-        and t.is_contiguous()
-    )
+    return t.dtype == torch.bfloat16 and t.dim() == 3 and tuple(t.shape[1:]) == (HKV, D) and t.is_contiguous()  # fmt: skip
 
 
-def _check_tensors(
-    q,
-    k,
-    v,
-    indices,
-    cu_seqlens_q,
-    cu_seqlens_k,
-    kv_lens,
-    req_to_token,
-    req_pool_indices,
+# fmt: off
+def tile_union_check_tensors(
+    *, q, k, v, indices, cu_seqlens_q, cu_seqlens_k, kv_lens, req_to_token, req_pool_indices
 ) -> str:
+    # fmt: on
+    """Name of the first violated tensor condition of the contract, "" when it holds."""
     slots = req_to_token is not None
     conditions = [
-        (
-            "q_bf16_16x256",
-            q.dtype == torch.bfloat16
-            and q.dim() == 3
-            and tuple(q.shape[1:]) == (HQ, D),
-        ),
+        ("q_bf16_16x256", q.dtype == torch.bfloat16 and q.dim() == 3 and tuple(q.shape[1:]) == (HQ, D)),
         ("q_contiguous", q.is_contiguous()),
-        (
-            "kv_bf16_2x256_contiguous",
-            _kv_ok(k) and _kv_ok(v) and k.shape[0] == v.shape[0],
-        ),
-        (
-            "indices_int32_2051",
-            indices.dtype == torch.int32
-            and indices.dim() == 2
-            and indices.shape[1] == TOPK,
-        ),
+        ("kv_bf16_2x256_contiguous", _kv_ok(k) and _kv_ok(v) and k.shape[0] == v.shape[0]),
+        ("indices_int32_2051", indices.dtype == torch.int32 and indices.dim() == 2 and indices.shape[1] == TOPK),
         ("indices_rows", indices.shape[0] == q.shape[0] and indices.is_contiguous()),
-        (
-            "cu_seqlens_int64",
-            cu_seqlens_q.dtype == torch.int64 and cu_seqlens_k.dtype == torch.int64,
-        ),
+        ("cu_seqlens_int64", cu_seqlens_q.dtype == torch.int64 and cu_seqlens_k.dtype == torch.int64),
         ("kv_lens_int32", kv_lens.dtype == torch.int32),
-    ]
-    if slots:
-        conditions += [
-            (
-                "req_to_token_int32",
-                req_to_token.dtype == torch.int32 and req_to_token.dim() == 2,
-            ),
-            ("req_to_token_contiguous", req_to_token.is_contiguous()),
-            (
-                "req_pool_indices_int64",
-                req_pool_indices is not None and req_pool_indices.dtype == torch.int64,
-            ),
-        ]
+    ]  # fmt: skip
     tensors = [q, k, v, indices, cu_seqlens_q, cu_seqlens_k, kv_lens]
     if slots:
+        conditions += [
+            ("req_to_token_int32", req_to_token.dtype == torch.int32 and req_to_token.dim() == 2),
+            ("req_to_token_contiguous", req_to_token.is_contiguous()),
+            ("req_pool_indices_int64", req_pool_indices is not None and req_pool_indices.dtype == torch.int64),
+        ]  # fmt: skip
         tensors += [req_to_token, req_pool_indices]
     conditions.append(("aligned_16B", _aligned(*tensors)))
     return next((name for name, ok in conditions if not ok), "")
@@ -296,32 +254,6 @@ def tile_union_plan(
         r2t_width=None if req_to_token is None else req_to_token.shape[1], scratch=scratch,
         cute_ready=cute_ready,
     )  # fmt: skip
-
-
-def tile_union_check_tensors(
-    *,
-    q,
-    k,
-    v,
-    indices,
-    cu_seqlens_q,
-    cu_seqlens_k,
-    kv_lens,
-    req_to_token,
-    req_pool_indices,
-) -> str:
-    """Name of the first violated tensor condition of the contract, "" when it holds."""
-    return _check_tensors(
-        q,
-        k,
-        v,
-        indices,
-        cu_seqlens_q,
-        cu_seqlens_k,
-        kv_lens,
-        req_to_token,
-        req_pool_indices,
-    )
 
 
 def tile_union_batch_plan(
@@ -591,10 +523,8 @@ def _union_call(
     )  # fmt: skip
     if use_side:
         # after the scatter: its no-op programs (union call) overlap the scatter, not the compaction
-        side_ctx = (
-            None
-            if ctx is None
-            else msgspec.structs.replace(ctx, stream=s.side_stream.cuda_stream)
+        side_ctx = ctx and msgspec.structs.replace(
+            ctx, stream=s.side_stream.cuda_stream
         )
         with torch.cuda.stream(s.side_stream):
             _launch(tk._row_kernel, (T, HKV), side_ctx, *row_args, **row_kw, MODE=1)
@@ -663,39 +593,17 @@ def _triton_attention(
 
 
 def _precompile_plans(*, slots: bool, num_sms: int) -> list:
-    base = dict(
-        fallback="",
-        slots=slots,
-        num_tokens=1,
-        num_requests=1,
-        n_tiles=1,
-        nb=1,
-        ucap=1,
-        max_seqlen_k=1,
-    )
-    plans = [
-        TileUnionPlan(**{**base, "direct": True, "num_tokens": limit})
-        for limit, _ in _DIRECT_CFGS
-    ]
+    base = dict(fallback="", slots=slots, num_tokens=1, num_requests=1, n_tiles=1, nb=1, ucap=1, max_seqlen_k=1)  # fmt: skip
+    plans = [TileUnionPlan(**{**base, "direct": True, "num_tokens": n}) for n, _ in _DIRECT_CFGS]  # fmt: skip
     for tokens in (1, SIDE_STREAM_MIN_ROWS):  # scatter NCH / side stream variants
         for n_tiles in (1, num_sms):  # compaction configs
             for clamp in (False, True):
-                nsplit = 1
-                while nsplit <= MAX_SPLIT:
+                for nsplit in (2**i for i in range(MAX_SPLIT.bit_length())):
                     attn = "triton_split" if nsplit > 1 else "triton"
-                    plans.append(
-                        TileUnionPlan(
-                            **{
-                                **base,
-                                "num_tokens": tokens,
-                                "n_tiles": n_tiles,
-                                "attn": attn,
-                                "nsplit": nsplit,
-                                "clamp": clamp,
-                            }
-                        )
-                    )
-                    nsplit *= 2
+                    plans.append(TileUnionPlan(**{
+                        **base, "num_tokens": tokens, "n_tiles": n_tiles, "attn": attn, "nsplit": nsplit,
+                        "clamp": clamp,
+                    }))  # fmt: skip
     plans.append(TileUnionPlan(**{**base, "attn": "cute"}))
     return plans
 
