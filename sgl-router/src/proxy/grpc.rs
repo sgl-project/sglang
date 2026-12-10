@@ -24,6 +24,8 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub type Replies = BoxStream<'static, Result<proto::GenerateStreamItem, Status>>;
 
@@ -297,12 +299,29 @@ fn into_status(error: std::io::Error) -> Status {
 
 /// Aborts the engine request by the router's rid unless disarmed, as
 /// `/abort_request` does over HTTP.
-struct AbortOnDrop(Option<(SglangServiceClient<Channel>, String)>);
+struct AbortOnDrop(Option<Pending>);
+
+struct Pending {
+    client: SglangServiceClient<Channel>,
+    rid: String,
+    /// The dispatch the cancelled request was sent under.
+    parent: tracing::Span,
+    attributes: Vec<opentelemetry::KeyValue>,
+}
 
 impl AbortOnDrop {
-    fn new(client: &SglangServiceClient<Channel>, rid: Option<&str>) -> Self {
-        let rid = rid.filter(|rid| !rid.is_empty());
-        Self(rid.map(|rid| (client.clone(), rid.to_owned())))
+    fn new(client: &SglangServiceClient<Channel>, worker_url: &str, rid: Option<&str>) -> Self {
+        Self(rid.filter(|rid| !rid.is_empty()).map(|rid| Pending {
+            client: client.clone(),
+            rid: rid.to_owned(),
+            parent: tracing::Span::current(),
+            attributes: vec![
+                opentelemetry::KeyValue::new("sgl_router.worker.url", worker_url.to_owned()),
+                opentelemetry::KeyValue::new("sgl_router.request.rid", rid.to_owned()),
+                opentelemetry::KeyValue::new("rpc.service", "sglang.api.v1.SglangService"),
+                opentelemetry::KeyValue::new("rpc.method", "Abort"),
+            ],
+        }))
     }
 
     fn disarm(&mut self) {
@@ -312,21 +331,36 @@ impl AbortOnDrop {
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        let Some((mut client, rid)) = self.0.take() else {
+        let Some(mut pending) = self.0.take() else {
             return;
         };
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                let abort = client.abort(proto::AbortRequest {
-                    rid,
-                    abort_all: false,
-                });
-                match tokio::time::timeout(Duration::from_secs(5), abort).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => tracing::warn!(%error, "engine abort failed"),
-                    Err(_) => tracing::warn!("engine abort timed out"),
+            // Created here: only a request that is sent is a span.
+            let span = crate::server::spans::abort_span(&pending.parent, pending.attributes);
+            let failed = span.clone();
+            runtime.spawn(
+                async move {
+                    let abort = pending.client.abort(proto::AbortRequest {
+                        rid: pending.rid,
+                        abort_all: false,
+                    });
+                    let failure = match tokio::time::timeout(Duration::from_secs(5), abort).await {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "engine abort failed");
+                            Some("engine abort failed")
+                        }
+                        Err(_) => {
+                            tracing::warn!("engine abort timed out");
+                            Some("engine abort timed out")
+                        }
+                    };
+                    if let Some(message) = failure {
+                        failed.set_status(opentelemetry::trace::Status::error(message));
+                    }
                 }
-            });
+                .instrument(span),
+            );
         }
     }
 }
@@ -358,7 +392,7 @@ impl Proxy {
         let permit = breaker.acquire().ok_or_else(|| ApiError::BreakerOpen {
             worker: worker.url.clone(),
         })?;
-        let mut abort = AbortOnDrop::new(&client, abort_rid);
+        let mut abort = AbortOnDrop::new(&client, &worker.url, abort_rid);
         let mut request = request.clone();
         apply_generation(&mut request, additions);
         let mut request = tonic::Request::new(request);

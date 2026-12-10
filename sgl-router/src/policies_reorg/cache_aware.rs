@@ -12,6 +12,7 @@ use std::time::Instant;
 use futures::future::BoxFuture;
 use sgl_kv_indexer::{PrefixIndex, PrefixIndexError, PrefixOutcome};
 use tokio::sync::OnceCell;
+use tracing::Instrument;
 
 use crate::config::{AffinityConfig, AffinityMode};
 use crate::state::kv_events::{
@@ -63,9 +64,16 @@ impl CacheSource {
         };
         let (index, oracle) = match self {
             Self::Local(provider) => {
-                return Ok(provider
-                    .match_request_tokens(tokens, namespace)
-                    .map(Arc::new))
+                let span = crate::server::spans::prefix_lookup_span("internal");
+                let lookup = provider.match_request_tokens(tokens, namespace);
+                if let Some(lookup) = &lookup {
+                    crate::server::spans::set_prefix_lookup(
+                        &span,
+                        lookup.query_blocks,
+                        Ok(&lookup.outcome),
+                    );
+                }
+                return Ok(lookup.map(Arc::new));
             }
             Self::Remote { index, block_size } => (index, block_size),
         };
@@ -76,7 +84,10 @@ impl CacheSource {
         if query_blocks == 0 {
             return Ok(None);
         }
-        match index.match_prefix(hashes).await {
+        let span = crate::server::spans::prefix_lookup_span("client");
+        let matched = index.match_prefix(hashes).instrument(span.clone()).await;
+        crate::server::spans::set_prefix_lookup(&span, query_blocks, matched.as_ref());
+        match matched {
             Ok(outcome) => Ok(Some(Arc::new(PrefixLookupResult {
                 outcome,
                 query_blocks,
