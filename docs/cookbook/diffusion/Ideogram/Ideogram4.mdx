@@ -3,6 +3,7 @@ title: Ideogram 4
 description: "Deploy Ideogram 4 with SGLang Diffusion for high-aesthetic text-to-image generation."
 metatags:
     description: "Deploy Ideogram 4 with SGLang Diffusion for high-aesthetic text-to-image generation."
+modalities: [image]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
