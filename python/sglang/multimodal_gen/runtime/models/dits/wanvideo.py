@@ -1614,11 +1614,10 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         else:
             sequence_shard_enabled = False
-        enable_teacache = forward_batch is not None and forward_batch.enable_teacache
+        self.enable_teacache = (
+            forward_batch is not None and forward_batch.enable_teacache
+        )
         enable_spectrum = forward_batch is not None and forward_batch.enable_spectrum
-
-        if not torch.compiler.is_compiling():
-            self.enable_teacache = enable_teacache
 
         orig_dtype = hidden_states.dtype
         if not isinstance(encoder_hidden_states, torch.Tensor):
@@ -1751,8 +1750,11 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 [encoder_hidden_states_image, encoder_hidden_states], dim=1
             )
 
-        if encoder_hidden_states.dtype != orig_dtype:
-            encoder_hidden_states = encoder_hidden_states.to(orig_dtype)
+        encoder_hidden_states = (
+            encoder_hidden_states.to(orig_dtype)
+            if not current_platform.is_amp_supported()
+            else encoder_hidden_states
+        )
         assert encoder_hidden_states.dtype == orig_dtype
 
         # 4. Transformer blocks
@@ -1767,7 +1769,7 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             hidden_states = self.retrieve_cached_states(hidden_states)
         else:
             # if teacache is enabled, we need to cache the original hidden states
-            if enable_teacache:
+            if self.enable_teacache:
                 original_hidden_states = hidden_states.clone()
 
             # cast once for every block's fp32 add (the TI2V table stays bf16)
@@ -1829,12 +1831,11 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     ),
                 )
             # if teacache is enabled, we need to cache the original hidden states
-            if enable_teacache:
+            if self.enable_teacache:
                 self.maybe_cache_states(hidden_states, original_hidden_states)
             if enable_spectrum:
                 self.spectrum_record_features(hidden_states)
-        if not torch.compiler.is_compiling():
-            self.cnt += 1
+        self.cnt += 1
 
         if sequence_shard_enabled:
             hidden_states = hidden_states.contiguous()

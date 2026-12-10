@@ -2683,26 +2683,7 @@ class DenoisingStage(PipelineStage):
         cpu_runner = self._maybe_get_cpu_compile_runner(current_model)
         if cpu_runner is not None:
             model_output = cpu_runner.run_verified(**call_kwargs)
-            if (
-                in_warmup_forward()
-                and self.transformer_2 is not None
-                and self._dual_transformer_execution_mode()
-                == DualTransformerExecutionMode.BOUNDARY_EXPERTS
-            ):
-                other_model = (
-                    self.transformer_2
-                    if current_model is self.transformer
-                    else self.transformer
-                )
-                if other_model is not None:
-                    param = next(other_model.parameters(), None)
-                    if param is not None and param.device.type == "cpu":
-                        other_runner = self._maybe_get_cpu_compile_runner(other_model)
-                        if (
-                            other_runner is not None
-                            and not other_runner.has_compiled_signature(call_kwargs)
-                        ):
-                            other_runner.run_verified(**call_kwargs)
+            self._maybe_warmup_other_cpu_expert(current_model, call_kwargs)
         else:
             runner = self._maybe_get_bcg_runner(current_model)
             if runner is not None:
@@ -2710,6 +2691,35 @@ class DenoisingStage(PipelineStage):
             else:
                 model_output = current_model(**call_kwargs)
         return _ensure_tensor_model_output(model_output)
+
+    def _maybe_warmup_other_cpu_expert(
+        self, current_model, call_kwargs: dict[str, Any]
+    ) -> None:
+        if (
+            not in_warmup_forward()
+            or self.transformer_2 is None
+            or self._dual_transformer_execution_mode()
+            != DualTransformerExecutionMode.BOUNDARY_EXPERTS
+        ):
+            return
+
+        other_model = (
+            self.transformer_2
+            if current_model is self.transformer
+            else self.transformer
+        )
+        if other_model is None:
+            return
+
+        param = next(other_model.parameters(), None)
+        if param is None or param.device.type != "cpu":
+            return
+
+        other_runner = self._maybe_get_cpu_compile_runner(other_model)
+        if other_runner is not None and not other_runner.has_compiled_signature(
+            call_kwargs
+        ):
+            other_runner.run_verified(**call_kwargs)
 
     def _maybe_get_cpu_compile_runner(self, current_model):
         """Return the CPU compiled runner for the active DiT expert."""
