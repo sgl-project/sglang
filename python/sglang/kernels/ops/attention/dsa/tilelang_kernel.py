@@ -650,10 +650,12 @@ def sparse_mla_fwd_decode_partial(
     inner_iter=1,
     num_stages=1,
     threads=256,
+    smem_budget,
 ):
     """
     grid: (seq_len * REPLICATE_H, top_k / block_I / inner_iter)
     Each GPU block processes `inner_iter` consecutive KV tiles and writes one (partial_o, partial_lse) entry.
+    `smem_budget` is the per-block shared memory limit in bytes.
     """
 
     assert is_causal == True, "non-causal is not supported"
@@ -693,7 +695,13 @@ def sparse_mla_fwd_decode_partial(
     dtype = T.bfloat16
     accum_dtype = T.float32
 
-    _q_in_shared = inner_iter == 1
+    # Q stays in registers unless it fits in shared memory next to the KV, tail and score
+    # tiles plus a float of reduction scratch per thread.
+    bf16_bytes = 2
+    shared_bytes_with_q = (
+        (H_per_block + BI) * (D + D_tail) + H_per_block * BI
+    ) * bf16_bytes + threads * 4
+    _q_in_shared = inner_iter == 1 and shared_bytes_with_q <= smem_budget
 
     @T.prim_func
     def main(
@@ -1232,6 +1240,7 @@ def tilelang_sparse_fwd(
                 block_I=block_I,
                 inner_iter=inner_iter,
                 threads=threads,
+                smem_budget=current_arch().smem_per_block_optin,
             )
         partial_o_batched, partial_lse_batched = kernel_partial(
             q.unsqueeze(0), kv.unsqueeze(0), indices.unsqueeze(0)
