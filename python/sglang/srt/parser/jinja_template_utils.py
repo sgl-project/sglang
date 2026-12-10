@@ -7,6 +7,7 @@ including content format detection and message processing.
 import logging
 
 import jinja2
+import jinja2.meta
 import transformers.utils.chat_template_utils as hf_chat_utils
 
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS, ImageData, VideoData
@@ -178,6 +179,16 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
             return True
 
     return False
+
+
+def jinja_template_reads_variable(chat_template: str, name: str) -> bool:
+    """Whether the template reads the top-level render variable ``name``."""
+    if not isinstance(chat_template, str):
+        return False
+    jinja_ast = _try_extract_ast(chat_template)
+    return jinja_ast is not None and name in jinja2.meta.find_undeclared_variables(
+        jinja_ast
+    )
 
 
 def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
