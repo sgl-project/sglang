@@ -112,7 +112,10 @@ def _reference(
 def _assert_close_16(out: torch.Tensor, ref: torch.Tensor, max_ulp: int = 1) -> None:
     # accumulation order and the fused product-then-scale epilogue move at most one 16-bit ulp;
     # the HF form rounds twice, so a 1-ulp flip of x * r can become 2 ulp after the weight
-    torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+    # Match the ULP budget below: two BF16 ULPs can exceed a 1% relative bound.
+    torch.testing.assert_close(
+        out, ref, atol=1e-2, rtol=max_ulp * torch.finfo(out.dtype).eps
+    )
     diff = (out.view(torch.int16).int() - ref.view(torch.int16).int()).abs()
     diff = torch.where((out == 0) & (ref == 0), torch.zeros_like(diff), diff)  # +-0
     assert diff.max().item() <= max_ulp, f"max ulp distance {diff.max().item()}"

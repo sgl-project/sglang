@@ -1,3 +1,5 @@
+import functools
+
 import torch
 import torch.nn.functional as F
 import triton
@@ -154,9 +156,83 @@ def _k_group_blocks(m, n):
     )
 
 
-def _launch_k_group_partials(
-    x, weight, partials, grid_groups, x2=None, weight2=None, block_k=256, num_stages=3
+@functools.cache
+def lds_layout(device: int) -> tuple[int, bool]:
+    """(LDS bytes, whether Triton's stream pipeliner stages global loads through
+    registers rather than async copies straight into LDS)."""
+    props = triton.runtime.driver.active.utils.get_device_properties(device)
+    return props["max_shared_mem"], props["arch"].startswith("gfx94")
+
+
+def fit_num_stages(num_stages: int, stage_bytes: int, device: torch.device) -> int:
+    """num_stages, lowered on ROCm until the pipelined operand tiles (stage_bytes per
+    stage) fit in device's LDS. gfx942 keeps num_stages - 1 copies in its 64 KB (at
+    least one: a single stage still holds a tile); gfx950 keeps num_stages copies in
+    its 160 KB. The stage count does not change the accumulation order, so results
+    stay bitwise identical. Raises if even one stage does not fit."""
+    if not _is_hip:
+        return num_stages
+    limit, via_registers = lds_layout(device.index)
+
+    def lds_bytes(stages):
+        return max(1, stages - via_registers) * stage_bytes
+
+    while num_stages > 1 and lds_bytes(num_stages) > limit:
+        num_stages -= 1
+    if lds_bytes(num_stages) > limit:
+        raise ValueError(
+            f"A {stage_bytes}-byte operand stage does not fit the {limit}-byte LDS "
+            f"of {device}; use a smaller tile"
+        )
+    return num_stages
+
+
+@functools.cache
+def _k_group_partials_stages(
+    block_m, block_n, block_k, element_size, device, num_stages=3
 ):
+    return fit_num_stages(
+        min(num_stages, 2) if block_n == 128 else num_stages,
+        (block_m + block_n) * block_k * element_size,
+        device,
+    )
+
+
+@functools.cache
+def _hip_uses_native_k_group_stages(device: int) -> bool:
+    from sglang.kernels.jit.utils.compile.toolchain import _hip_gpu_arch_name
+
+    return _hip_gpu_arch_name(device).split(":", 1)[0].startswith("gfx95")
+
+
+def use_native_k_group_stages(device: torch.device) -> bool:
+    """Bind the stage shortcut to the device owning the weights, not GPU 0.
+
+    Gates resolve this at construction (and again when their weights move), so
+    CUDA/gfx950 forwards need no tensor metadata reads for stage selection.
+    Direct kernel callers resolve the actual device through the device-keyed cache.
+    """
+    if not _is_hip:
+        return True
+    if device.type != "cuda":
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return _hip_uses_native_k_group_stages(index)
+
+
+def _launch_k_group_partials(
+    x,
+    weight,
+    partials,
+    grid_groups,
+    x2=None,
+    weight2=None,
+    block_k=256,
+    num_stages=3,
+    native_stages=None,
+):
+    if native_stages is None:
+        native_stages = not _is_hip or use_native_k_group_stages(weight.device)
     m, n, k = x.shape[0], weight.shape[0], weight.shape[1]
     block_m, block_n = _k_group_blocks(m, n)
     wide = block_n == 128
@@ -177,14 +253,24 @@ def _launch_k_group_partials(
         x2,
         weight2,
         num_warps=8 if wide else 4,
-        num_stages=min(num_stages, 2) if wide else num_stages,
+        num_stages=(
+            _k_group_partials_stages(
+                block_m, block_n, block_k, x.element_size(), x.device, num_stages
+            )
+            if _is_hip and not native_stages
+            else min(num_stages, 2)
+            if wide
+            else num_stages
+        ),
         enable_fp_fusion=False,
         **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
     )
     return partials
 
 
-def linear_k_group_partials(flat, weight, block_k=256, num_stages=3):
+def linear_k_group_partials(
+    flat, weight, block_k=256, num_stages=3, *, native_stages=None
+):
     """Per-1024-wide-K-group partial products of _linear_k_groups, shape (groups, m, n)."""
     groups = triton.cdiv(weight.shape[1], 1024)
     partials = torch.empty(
@@ -193,7 +279,13 @@ def linear_k_group_partials(flat, weight, block_k=256, num_stages=3):
         dtype=torch.float32,
     )
     return _launch_k_group_partials(
-        flat, weight, partials, groups, block_k=block_k, num_stages=num_stages
+        flat,
+        weight,
+        partials,
+        groups,
+        block_k=block_k,
+        num_stages=num_stages,
+        native_stages=native_stages,
     )
 
 
