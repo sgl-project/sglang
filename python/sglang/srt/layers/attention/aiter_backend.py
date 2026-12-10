@@ -126,8 +126,13 @@ try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
     muse_verify_fly_gfx1250 = None
+try:
+    from sglang.kernels.ops.attention import muse_extend_tlx
+except ImportError:  # no TLX (neither the uTLX plugin nor fbtriton)
+    muse_extend_tlx = None
 
-from sglang.kernels.ops.attention import muse_extend_tlx, muse_verify_tlx
+# Imports TLX only on first use, inside muse_verify_tlx.available().
+from sglang.kernels.ops.attention import muse_verify_tlx
 from sglang.kernels.ops.attention.dcp_kernels import (
     compact_dcp_verify_token_table_to_ragged,
     create_mla_kv_page_table_for_dcp,
@@ -139,7 +144,6 @@ from sglang.kernels.ops.attention.gqa_verify_splitkv_2kv import (
 )
 from sglang.kernels.ops.attention.merge_state import merge_state_triton
 from sglang.kernels.ops.attention.mla_qk_prep import concat_and_cast_mha_k_triton
-from sglang.kernels.ops.attention.muse_extend_tlx import muse_extend_attention_tlx
 from sglang.kernels.ops.attention.swa_verify_splitkv import (
     muse_decode_splitkv,
     swa_verify_splitkv,
@@ -1212,7 +1216,9 @@ class AiterAttnBackend(AttentionBackend):
         )
         # full layers on the TLX extend kernel (ahead of FlyDSL)
         self.muse_extend_tlx = (
-            bool(self.muse_extend_gluon) and envs.SGLANG_ROCM_MUSE_EXTEND_TLX.get()
+            bool(self.muse_extend_gluon)
+            and muse_extend_tlx is not None
+            and envs.SGLANG_ROCM_MUSE_EXTEND_TLX.get()
         )
         # gfx950-only kernels: on gfx1250 the FlyDSL compiles stall decode graph capture,
         # and the vendored TLX decode targets gfx950
@@ -2201,14 +2207,15 @@ class AiterAttnBackend(AttentionBackend):
             and self.muse_extend_gluon
             and muse_extend_applies(q_u, k_paged)
         ):
+            use_tlx = self.muse_extend_tlx and not swa_gluon
             extend = (
-                muse_extend_attention_tlx
-                if self.muse_extend_tlx and not swa_gluon
+                muse_extend_tlx.muse_extend_attention_tlx
+                if use_tlx
                 else muse_extend_attention_fly
                 if self.muse_extend_fly and not swa_gluon
                 else muse_extend_attention
             )
-            if extend is muse_extend_attention_tlx and not self._muse_extend_tlx_logged:
+            if use_tlx and not self._muse_extend_tlx_logged:
                 self._muse_extend_tlx_logged = True
                 logger.info(
                     "Muse extend TLX full layers (lazy rescale: %s)",
