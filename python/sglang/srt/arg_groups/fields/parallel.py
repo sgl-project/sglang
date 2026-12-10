@@ -74,6 +74,18 @@ class Parallel(msgspec.Struct):
         int,
         "The async batch depth of pipeline parallelism.",
     ] = 0
+    enable_pp_rma_proxy: A[
+        bool,
+        "Send the pipeline-parallel proxy tensors (hidden states and residual) between stages with NCCL one-sided RMA (ncclPutSignal into a symmetric window, NCCL >= 2.29) instead of NCCL send/recv kernels, so the transfer occupies no GPU SMs. Works within a node over NVLink copy engines and across nodes over GPUDirect RDMA. Needs cuMem allocations: NCCL_CUMEM_ENABLE defaults to 1 with this flag. A proxy larger than a slot falls back to NCCL send/recv.",
+    ] = False
+    pp_rma_proxy_num_slots: A[
+        int,
+        "The number of proxy slots per pipeline stage for --enable-pp-rma-proxy. With 2 or more, a stage writes the next proxy while the next stage still reads the previous one.",
+    ] = 2
+    pp_rma_proxy_slot_mb: A[
+        Optional[int],
+        "The size of one proxy slot in MiB for --enable-pp-rma-proxy. Defaults to the hidden states and residual of the largest prefill chunk.",
+    ] = None
     dp_size: A[
         int,
         Arg(

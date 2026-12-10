@@ -389,6 +389,8 @@ def handle_gpu_memory_settings(server_args: Any):
             # headroom so non-aligned prefill lengths don't hit OOM.
             if get_platform().is_xpu:
                 reserved_mem += 2 * 1024
+        # Allocated after the KV cache, so post-capture sizing cannot see it.
+        reserved_mem += reserve_for_pp_rma_proxy_mb(server_args)
 
         mem_fraction_static = (
             round((gpu_mem - reserved_mem) / gpu_mem, 3)
@@ -466,6 +468,34 @@ def reserve_for_graph_mb(server_args: Any) -> float:
             reserved_mem += 1 * 1024
 
     return reserved_mem
+
+
+def reserve_for_pp_rma_proxy_mb(server_args: Any) -> float:
+    cfg = resolving_view(server_args)
+    if not cfg.enable_pp_rma_proxy or cfg.pp_size == 1:
+        return 0.0
+    from sglang.srt.distributed.pp_proxy_rma import (
+        pp_rma_proxy_slot_bytes,
+        pp_rma_proxy_window_bytes,
+    )
+
+    model_config = model_config_of(server_args)
+    slot_bytes = pp_rma_proxy_slot_bytes(
+        hidden_size=model_config.hidden_size,
+        dtype=model_config.dtype,
+        max_num_tokens=(
+            cfg.chunked_prefill_size
+            if cfg.chunked_prefill_size > 0
+            else cfg.max_prefill_tokens
+        ),
+        slot_mb=cfg.pp_rma_proxy_slot_mb,
+    )
+    window_bytes = pp_rma_proxy_window_bytes(
+        slot_bytes=slot_bytes,
+        num_slots=cfg.pp_rma_proxy_num_slots,
+        pp_size=cfg.pp_size,
+    )
+    return window_bytes / (1 << 20)
 
 
 def reserve_for_deepep_a2a_mb(server_args: Any) -> float:

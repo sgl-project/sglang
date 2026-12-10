@@ -315,6 +315,24 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
+def check_pp_rma_proxy_compat(cfg: Any) -> None:
+    assert cfg.device == "cuda", "--enable-pp-rma-proxy requires CUDA devices"
+    assert not cfg.enable_memory_saver, (
+        "--enable-pp-rma-proxy is not compatible with --enable-memory-saver: "
+        "the NCCL symmetric window holding the proxy slots is never released"
+    )
+    assert os.environ.get("NCCL_CUMEM_ENABLE") != "0", (
+        "--enable-pp-rma-proxy needs NCCL symmetric windows, which "
+        "NCCL_CUMEM_ENABLE=0 disables"
+    )
+    assert cfg.pp_rma_proxy_num_slots >= 1, (
+        f"--pp-rma-proxy-num-slots must be >= 1, got {cfg.pp_rma_proxy_num_slots}"
+    )
+    assert cfg.pp_rma_proxy_slot_mb is None or cfg.pp_rma_proxy_slot_mb > 0, (
+        f"--pp-rma-proxy-slot-mb must be positive, got {cfg.pp_rma_proxy_slot_mb}"
+    )
+
+
 def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
@@ -365,6 +383,8 @@ def check_server_args(server_args: Any):
 
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
+        if cfg.enable_pp_rma_proxy:
+            check_pp_rma_proxy_compat(cfg)
 
     if cfg.checkpoint_prepare_on_startup:
         assert cfg.enable_memory_saver, (

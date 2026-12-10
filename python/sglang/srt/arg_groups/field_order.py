@@ -605,5 +605,8 @@ POSITIONAL_FIELD_ORDER = (
     "allowed_local_media_paths",
     "disaggregation_decode_radix_cache_prompt_only",
     "checkpoint_prepare_on_startup",
+    "enable_pp_rma_proxy",
+    "pp_rma_proxy_num_slots",
+    "pp_rma_proxy_slot_mb",
 )
 # fmt: on
