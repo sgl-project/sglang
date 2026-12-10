@@ -1,6 +1,6 @@
 export const config = (() => {
   const modelOf = (s) =>
-    "black-forest-labs/" + (s.version === "flux2-dev" || s.hw === "arc_b" ? "FLUX.2-dev" : "FLUX.1-dev");
+    "black-forest-labs/" + (s.version === "flux2-dev" ? "FLUX.2-dev" : "FLUX.1-dev");
   const plan = (s) => {
     const flags = ["--model-path " + modelOf(s)];
     let gpus = 1;
@@ -10,7 +10,7 @@ export const config = (() => {
       tp = 2;
       flags.push("--tp-size 2", "--num-gpus 2");
     } else if (s.hw === "a2") flags.push("--num-gpus 1");
-    else if (s.hw === "arc_b") {
+    else if (s.hw === "arc_b" && s.version === "flux2-dev") {
       gpus = 4;
       tp = 4;
       flags.push(
@@ -19,8 +19,22 @@ export const config = (() => {
         "--component-residency dit=resident,text_encoder=layerwise-offload",
         "--dit-cpu-offload False",
       );
+    } else if (s.hw === "arc_b") {
+      gpus = 2;
+      tp = 2;
+      flags.push(
+        "--num-gpus 2",
+        "--tp-size 2",
+        "--dit-layerwise-offload true",
+        "--attention-backend fa",
+      );
     } else flags.push("--ulysses-degree=1", "--ring-degree=1");
-    return { flags, gpus, topology: { tp_size: tp, ulysses_degree: 1, ring_degree: 1 } };
+    return {
+      flags,
+      gpus,
+      topology: { tp_size: tp, ulysses_degree: 1, ring_degree: 1 },
+      env: s.hw === "arc_b" ? ["SGLANG_DIFFUSION_PLATFORM_OVERRIDE=xpu"] : [],
+    };
   };
   const defaults = {
     hw: "b200",
@@ -50,7 +64,7 @@ export const config = (() => {
         scope: "base",
         default: "flux1-dev",
         options: [
-          { id: "flux1-dev", label: "FLUX.1-dev", showWhen: (s) => s.hw !== "arc_b" },
+          { id: "flux1-dev", label: "FLUX.1-dev" },
           { id: "flux2-dev", label: "FLUX.2-dev" },
         ],
       },
