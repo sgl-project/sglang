@@ -990,8 +990,13 @@ class MambaComponent(TreeComponent):
         """Below checkpoint level 3 a running request publishes a state only at
         its branching point or, on a PD prefill worker, once its prompt is complete.
         A sliding-window tree keeps every chunk: prefill frees window rows only
-        behind a checkpoint the tree takes."""
-        if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
+        behind a checkpoint the tree takes. A streaming turn that publishes its
+        KV keeps every checkpoint: its finish inserts nothing."""
+        if (
+            self.checkpoints_level >= 3
+            or self.cache.is_swa_enabled
+            or req.shares_history
+        ):
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
         # checkpoints are supported. Session handoff bypasses final insertion,
@@ -1106,9 +1111,12 @@ class MambaComponent(TreeComponent):
                         self.cache.req_to_token_pool.get_mamba_ping_pong_keep_idx(req)
                     )
                     src_slot = req.kv.mamba_ping_pong_track_buffer[keep_idx]
+                    # The host flag, not .item() behind the in-flight forward.
+                    empty = req.kv.mamba_ping_pong_empty[keep_idx]
                 else:
                     src_slot = req.kv.mamba_pool_idx
-                if int(src_slot.reshape(-1)[0].item()) < 0:
+                    empty = int(src_slot.reshape(-1)[0].item()) < 0
+                if empty:
                     return 0
                 self._stash_host_checkpoint_source(insert_params, src_slot)
                 return cache_len
@@ -1307,11 +1315,28 @@ class MambaComponent(TreeComponent):
     def finalize_load_back(
         self, req: Optional[Req], prep: PrepareLoadBackResult, success: bool
     ) -> None:
-        # A called-off load-back returns the slot prepare allocated and clears req (the H->D copy never ran).
-        if not success and prep.allocated_mamba_slot is not None:
+        if success or req is None:
+            return
+        # A refused load-back leaves req at its device anchor (req.last_node), which
+        # holds a device state unless it is the root (init_load_back retries a
+        # non-root anchor without one): extend from that state.
+        anchor_state = self.tree_core.get_component_device_value(
+            req.last_node, self.component_type
+        )
+        if anchor_state is not None:
+            # The deferred CoW fills prepare's slot, or the one allocated at admission.
+            req.kv.mamba_cow_src_index = anchor_state
+            req.kv.mamba_needs_clear = False
+            return
+        req.kv.mamba_cow_src_index = None
+        # The H->D copy never ran: return the slot prepare allocated; a slot the
+        # request already held starts cleared, as a prefix at the root does.
+        if prep.allocated_mamba_slot is not None:
             storage, sub_pool = self._state()
             storage.free_state_slots(sub_pool, prep.allocated_mamba_slot)
             req.kv.mamba_pool_idx = None
+        elif req.kv.holds_mamba:
+            req.kv.mamba_needs_clear = True
 
     def prepare_buffer_load_back(
         self, req: Req, staged: list[PoolTransfer]
