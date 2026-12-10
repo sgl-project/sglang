@@ -365,6 +365,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         quant_config: Optional[QuantizationConfig] = None,
         alt_stream: Optional[torch.cuda.Stream] = None,
         config=None,
+        enable_flashindexer: bool = False,
     ):
         super().__init__()
         index_rope_dim = getattr(config, "index_rope_dim", None)
@@ -519,7 +520,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.ssmax_scaling_b = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )
-        # FlashIndexer's head-selection gate; enable_flashindexer() builds both.
+        # FlashIndexer's head-selection gate; _init_flashindexer_gate() builds both.
         self.linear_gate: Optional[nn.Linear] = None
         self.flashindexer_bias: Optional[nn.Parameter] = None
         # [wk | weights_proj] rows for the merged GEMM
@@ -531,6 +532,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
+        if enable_flashindexer:
+            self._init_flashindexer_gate()
         self.sampled_prefill_topk = self._choose_sampled_prefill_topk()
         if dsa_shards_index_k() and (self.num_init_tokens or self.num_local_tokens):
             raise ValueError(
@@ -699,7 +702,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return SampledPrefillTopk.HALOPS
         return None
 
-    def enable_flashindexer(self) -> None:
+    def _init_flashindexer_gate(self) -> None:
         """The checkpoint supplies linear_gate.weight and flashindexer_bias."""
         reason = flashindexer_select_heads_unsupported_reason(
             self.n_heads, self.hidden_size, FLASHINDEXER_TOPK_HEADS
@@ -712,7 +715,6 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self.flashindexer_bias = nn.Parameter(
             torch.zeros(self.n_heads, dtype=torch.float32), requires_grad=False
         )
-        self.sampled_prefill_topk = self._choose_sampled_prefill_topk()
 
     def _can_use_dsa_indexer_fusion(self, config, is_neox_style: bool) -> bool:
         return (
