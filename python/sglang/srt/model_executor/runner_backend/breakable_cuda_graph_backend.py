@@ -222,7 +222,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 # The warmup ran the same forward, so its output gives the
                 # captured rows.
                 buffer = self._shared_output_buffer
-                out_rows = self._output_rows(warmup_out, size)
+                out = warmup_out
+                out_rows = self._output_rows(out, size)
 
                 @eager_on_graph
                 def forward_into_buffer(output_buffer: Any) -> None:
@@ -240,7 +241,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 buffer = self._shared_output_buffer
                 self._copy_output_to_buffer(out, buffer, out_rows)
 
-        return graph, self._slice_output(buffer, out_rows)
+        return graph, self._slice_output(buffer, out, out_rows)
 
     def _capacity_rows(self, output: Any, size: int) -> int:
         rows = self._cuda_graph_runner.cuda_graph_output_capacity_rows(output)
@@ -270,8 +271,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 {
                     key: t.new_empty((size, *t.shape[1:]))
                     for key, t in output.tensors.items()
-                },
-                output.no_all_gather_keys,
+                }
             )
         if isinstance(output, tuple):
             return tuple(self._alloc_full_buffer(o, size) for o in output)
@@ -279,24 +279,27 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return [self._alloc_full_buffer(o, size) for o in output]
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
-    def _slice_output(self, output: Any, num_tokens: Any) -> Any:
-        if output is None:
+    def _slice_output(self, buffer: Any, output: Any, num_tokens: Any) -> Any:
+        if buffer is None:
             return None
-        if torch.is_tensor(output):
-            return output[:num_tokens]
-        if isinstance(output, PPProxyTensors):
+        if torch.is_tensor(buffer):
+            return buffer[:num_tokens]
+        if isinstance(buffer, PPProxyTensors):
             if isinstance(num_tokens, int):
-                num_tokens = dict.fromkeys(output.tensors, num_tokens)
+                num_tokens = dict.fromkeys(buffer.tensors, num_tokens)
+            # Each shape owns its send policy even when captures share storage.
             return PPProxyTensors(
-                {key: t[: num_tokens[key]] for key, t in output.tensors.items()}
+                {key: t[: num_tokens[key]] for key, t in buffer.tensors.items()},
+                output.no_all_gather_keys,
             )
-        if isinstance(output, (list, tuple)):
+        if isinstance(buffer, (list, tuple)):
             if isinstance(num_tokens, int):
-                num_tokens = [num_tokens] * len(output)
-            return type(output)(
-                self._slice_output(item, rows) for item, rows in zip(output, num_tokens)
+                num_tokens = [num_tokens] * len(buffer)
+            return type(buffer)(
+                self._slice_output(buf, item, rows)
+                for buf, item, rows in zip(buffer, output, num_tokens)
             )
-        raise TypeError(f"Unsupported BCG output type: {type(output)}")
+        raise TypeError(f"Unsupported BCG output type: {type(buffer)}")
 
     def _copy_output_to_buffer(
         self, output: Any, output_buffer: Any, num_tokens: Any

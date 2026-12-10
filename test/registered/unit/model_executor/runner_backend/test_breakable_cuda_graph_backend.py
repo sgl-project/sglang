@@ -8,6 +8,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import (
     breakable_cuda_graph_backend as backend_module,
@@ -135,6 +136,62 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         self.assertIsNotNone(abandoned[0])
         self.assertIsNot(backend._shared_output_buffer, abandoned[0])
         self.assertEqual(backend._outputs[ShapeKey(size=4)].shape, (4, 2))
+
+    def test_proxy_send_policy_is_per_shape_with_shared_storage(self):
+        for mode in ("native", "debug_eager", "save"):
+            with self.subTest(mode=mode):
+                self._capture_proxy_shapes(mode)
+
+    def _capture_proxy_shapes(self, mode):
+        backend = _make_backend()
+        backend._debug_eager = mode == "debug_eager"
+        foundry = SimpleNamespace(
+            enabled=mode == "save",
+            capture_one_breakable=lambda **kwargs: kwargs["capture"](
+                segment_graph_factory=mock.Mock()
+            ),
+        )
+
+        def forward(rows, keys):
+            topk = torch.arange(rows * 2).reshape(rows, 2)
+            tensors = {"topk_indices": topk, "hidden_states": topk[: rows // 2]}
+            return PPProxyTensors(tensors, keys), [
+                PPProxyTensors({"topk_indices": topk + 1}, keys),
+                None,
+            ]
+
+        large, small = ShapeKey(size=4), ShapeKey(size=2)
+        keys = ("topk_indices",)
+        # Debug-eager takes metadata from warmup. SAVE skips warmup entirely.
+        policies = iter(
+            {
+                "native": ((), (), keys),
+                "debug_eager": (keys, keys, ()),
+                "save": (keys,),
+            }[mode]
+        )
+        with mock.patch.object(backend_module, "eager_on_graph", lambda fn: fn):
+            self._capture(backend, foundry, large, lambda: forward(4, ()))
+            buffer = backend._shared_output_buffer
+            self._capture(backend, foundry, small, lambda: forward(2, next(policies)))
+
+        self.assertIs(backend._shared_output_buffer, buffer)
+        for shape, expected_keys in ((large, ()), (small, keys)):
+            proxy, nested = backend._outputs[shape]
+            self.assertEqual(proxy.no_all_gather_keys, expected_keys)
+            self.assertEqual(nested[0].no_all_gather_keys, expected_keys)
+            self.assertIsNone(nested[1])
+            self.assertEqual(proxy["hidden_states"].shape, (shape.size // 2, 2))
+            self.assertEqual(
+                proxy["topk_indices"].data_ptr(), buffer[0]["topk_indices"].data_ptr()
+            )
+            self.assertEqual(
+                nested[0]["topk_indices"].data_ptr(),
+                buffer[1][0]["topk_indices"].data_ptr(),
+            )
+            expected = torch.arange(shape.size * 2).reshape(shape.size, 2)
+            torch.testing.assert_close(proxy["topk_indices"], expected)
+            torch.testing.assert_close(nested[0]["topk_indices"], expected + 1)
 
 
 if __name__ == "__main__":
