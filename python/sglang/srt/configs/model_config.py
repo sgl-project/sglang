@@ -1610,6 +1610,7 @@ class ModelConfig:
         self.has_attention_sinks = self._detect_attention_sinks()
 
         self.is_hybrid_swa_compress = self.hf_config.architectures[0] in [
+            "InfixV1ForCausalLM",
             *MIMO_V2_MODEL_ARCHS,
             "MiMoV2MTP",
             "Gemma4ForCausalLM",
@@ -1645,6 +1646,10 @@ class ModelConfig:
         attention.  Not every hybrid-SWA model uses them.
         """
         archs = self.hf_config.architectures or []
+        if "InfixV1ForCausalLM" in archs:
+            return (
+                getattr(self.hf_text_config, "softmax_type", "vanilla") == "learnable"
+            )
         if any(a in SWA_SINK_ARCHS for a in archs):
             return True
 
@@ -3267,6 +3272,7 @@ def _is_listed_hybrid_swa_model(
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForCausalLMNextN",
         "DeepseekV4ForCausalLMDSpark",
+        "InfixV1ForCausalLM",
         *SWA_SINK_ARCHS,
         *MIMO_V2_MODEL_ARCHS,
         "MiMoV2MTP",
@@ -3341,7 +3347,8 @@ def get_hybrid_layer_ids(
         swa_attention_layer_ids = [0]
         full_attention_layer_ids = []
     elif (
-        "Step3p5ForCausalLM" in model_architectures
+        "InfixV1ForCausalLM" in model_architectures
+        or "Step3p5ForCausalLM" in model_architectures
         or "Step3p7ForConditionalGeneration" in model_architectures
     ):
         layer_types = hf_text_config.layer_types

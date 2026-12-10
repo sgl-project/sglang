@@ -50,6 +50,7 @@ from sglang.srt.configs.all_configs import (
     HYV4Config,
     HYV4FlashConfig,
     HYV4FlashTextConfig,
+    InfixV1Config,
     InklingAudioConfig,
     InklingMMConfig,
     InklingModelConfig,
@@ -132,6 +133,7 @@ from transformers import PretrainedConfig
 _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
     cls.model_type: cls
     for cls in [
+        InfixV1Config,
         AfmoeConfig,
         BailingHybridConfig,
         BailingMM2Config,
@@ -205,6 +207,7 @@ _CONFIG_REGISTRY: Dict[str, Type[PretrainedConfig]] = {
         MiniCPMV4_6Config,
         MiniCPMV4_6VisionConfig,
         MiniCPMV4_7Config,
+        InfixV1Config,
         InklingModelConfig,
         Inkling2MMConfig,
         Inkling2LoopMMConfig,

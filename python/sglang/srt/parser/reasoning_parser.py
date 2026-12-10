@@ -1997,6 +1997,33 @@ class DeepSeekV4Detector(BaseReasoningFormatDetector):
         )
 
 
+class InfixV1ReasoningDetector(BaseReasoningFormatDetector):
+    def __init__(
+        self,
+        stream_reasoning: bool = True,
+        force_reasoning: bool = False,
+        continue_final_message: bool = False,
+        previous_content: str = "",
+        force_nonempty_content: bool = False,
+        tool_call_parser_active: bool = False,
+    ):
+        super().__init__(
+            "<think>",
+            "</think>",
+            think_excluded_tokens=["<｜end▁of▁sentence｜>", "｜DSML｜"],
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            tool_start_token=(
+                "<｜DSML｜tool_calls>" if tool_call_parser_active else None
+            ),
+            continue_final_message=continue_final_message,
+            previous_content=previous_content,
+            thinks_internally=True,
+            reasoning_default="explicit_thinking",
+            force_nonempty_content=force_nonempty_content,
+        )
+
+
 class _MimoDetector(Qwen3Detector):
     """MIMO reuses Qwen3 tokens but requires explicit enable_thinking=True to enable."""
 
@@ -2750,6 +2777,7 @@ class ReasoningParser:
         "ling3": Ling3Detector,
         "hunyuan": HunyuanDetector,
         "gpt-oss": GptOssDetector,
+        "infix_v1": InfixV1ReasoningDetector,
         "k2_horizon": K2V3Detector,
         "kimi": KimiDetector,
         "kimi_k2": KimiK2Detector,

@@ -23,6 +23,7 @@ TOOL_CALL_PARSER_NAMES = [
     "flint",
     "gpt-oss",
     "granite_toolcall_parser",
+    "infix_v1",
     "k2_horizon",
     "kimi_k2",
     "kimi_k3",

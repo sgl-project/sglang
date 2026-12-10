@@ -26,6 +26,7 @@ from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
 from sglang.srt.configs.hy_v4 import HYV4Config
 from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
+from sglang.srt.configs.infix_v1 import InfixV1Config
 from sglang.srt.configs.inkling import (
     InklingAudioConfig,
     InklingMMConfig,
@@ -193,6 +194,7 @@ __all__ = [
     "Step5Config",
     "Step5VLConfig",
     "Qwen3ASRConfig",
+    "InfixV1Config",
     "InklingAudioConfig",
     "InklingMMConfig",
     "InklingModelConfig",

@@ -56,6 +56,7 @@ MEGA_MOE_NO_FALLBACK_ARCHS = frozenset(
     {
         "DeepseekV4ForCausalLM",
         ERNIE5_5_MOE_ARCH,
+        "InfixV1ForCausalLM",
         "KimiK31ForConditionalGeneration",
         "InternS2PreviewForConditionalGeneration",
         "MellumForCausalLM",

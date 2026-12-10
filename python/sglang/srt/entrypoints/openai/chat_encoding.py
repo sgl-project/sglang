@@ -28,6 +28,8 @@ def resolve_chat_encoding_spec(
     None means the default path (HF chat template); any non-None spec also owns
     reasoning-history rendering (:func:`spec_owns_reasoning_history`).
     """
+    if tool_call_parser == "infix_v1":
+        return "infix_v1"
     if tool_call_parser == "deepseekv41":
         return "dsv41"
     if tool_call_parser == "deepseekv4":
@@ -122,6 +124,16 @@ def encode_simple_chat(
         if tokenizer is not None:
             check_served_tokenizer(tokenizer, spec=spec)
         return render_inkling_messages(messages, spec=spec)
+
+    if spec == "infix_v1":
+        from sglang.srt.entrypoints.openai import encoding_infix_v1
+
+        wire = [dict(message) for message in messages]
+        if wire and wire[0]["role"] != "system":
+            wire.insert(0, {"role": "system", "content": ""})
+        return tokenizer.encode(
+            encoding_infix_v1.encode_messages(wire, thinking_mode=thinking_mode)
+        )
 
     if spec in ("dsv4", "dsv41"):
         from sglang.srt.parser.deepseek_recipe_renderer import DeepSeekRecipe

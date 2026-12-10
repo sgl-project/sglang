@@ -525,6 +525,23 @@ def _build_ernie55(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdap
     )
 
 
+def _build_infix_v1(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdapter]:
+    if ctx.tokenizer is None:
+        return None  # --skip-tokenizer-init: the server encodes no chat prompts.
+    from sglang.srt.entrypoints.openai.serving_infix_v1 import (
+        InfiXChatEncodingAdapter,
+    )
+
+    return InfiXChatEncodingAdapter(
+        tokenizer=ctx.tokenizer,
+        reasoning_parser=ctx.reasoning_parser,
+        tool_call_parser=ctx.tool_call_parser,
+        chat_hooks=ctx.chat_hooks,
+        default_chat_template_kwargs=ctx.default_chat_template_kwargs,
+        hf_config=ctx.hf_config,
+    )
+
+
 _BUILDERS: dict[
     str,
     dict[
@@ -536,6 +553,7 @@ _BUILDERS: dict[
     "kimi_k3": {"builtin": _build_kimi_k3},
     "inkling2": {"builtin": _build_inkling2},
     "ernie5_5": {"builtin": _build_ernie55},
+    "infix_v1": {"builtin": _build_infix_v1},
     "dsv4": {"builtin": _build_deepseek_recipe},
     "dsv41": {"builtin": _build_deepseek_recipe},
 }
