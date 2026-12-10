@@ -112,7 +112,7 @@ docker pull lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261109
 
 For the full Docker setup and other installation methods, please refer to the [official SGLang installation guide](../../../docs/get-started/install).
 
-For the Atlas A3 setup and the quantized checkpoint, see [Ascend NPU deployment](#3-4-ascend-npu-deployment).
+For the Atlas A3 setup and checkpoints, see [Ascend NPU deployment](#3-4-ascend-npu-deployment).
 
 ## 3. Model Deployment
 
@@ -384,26 +384,20 @@ A few notes on the command:
 
 ### 3.4 Ascend NPU deployment
 
-This recipe serves Qwen3.5-397B-A17B in PD mixed mode, with prefill and decode on one Atlas A3 node. Use **8 physical cards** with **16 visible NPU devices** (two dies per card) and tensor parallelism of 16.
+The Atlas A3 recipes use `swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060` and run prefill and decode in the same instance; each card exposes two dies:
 
-1. Use an Ascend A3 SGLang image with CANN 9.2.0. Set up the host driver and device mounts using the [Ascend NPU quickstart](/docs/hardware-platforms/ascend-npus/getting-started/quick_start) and [installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation).
-2. Download the [Eco-Tech W4A8 checkpoint with MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp) and make the weight directory available inside the serving environment. Reserve about 236 GB for the weights.
-3. Select **397B** and **Atlas A3** in the [command generator](#3-1-basic-configuration). Set `MODEL_PATH` to the weight directory and run the generated command inside the Ascend environment. Update the two setup script paths if CANN or ATB is installed in a custom location.
-4. When the server is ready, send a [test request](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b#functional-verification) to `127.0.0.1:6688`.
+- **397B-A17B**: 8 cards / 16 dies, W4A8, TP16. Weights: [Eco-Tech W4A8 MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp).
+- **122B-A10B**: 4 cards / 8 dies, BF16, TP8. Weights: [Qwen/Qwen3.5-122B-A10B](https://www.modelscope.cn/models/Qwen/Qwen3.5-122B-A10B).
+- **35B-A3B**: 4 cards / 8 dies, BF16, TP8 (tutorial also validates a 1-card / 2-die startup). Weights: [Qwen/Qwen3.5-35B-A3B](https://www.modelscope.cn/models/Qwen/Qwen3.5-35B-A3B).
+- **27B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-27B](https://www.modelscope.cn/models/Qwen/Qwen3.5-27B).
+- **9B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-9B](https://www.modelscope.cn/models/Qwen/Qwen3.5-9B).
+- **4B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-4B](https://www.modelscope.cn/models/Qwen/Qwen3.5-4B).
+- **2B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-2B](https://www.modelscope.cn/models/Qwen/Qwen3.5-2B).
+- **0.8B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-0.8B](https://www.modelscope.cn/models/Qwen/Qwen3.5-0.8B).
 
-The generator follows the [upstream A3 performance test](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/performance/qwen3_5_397b/test_npu_qwen3_5_397b_w4a8_8p_in3k5_out1k5_50ms.py) for the 3,500-input, 1,500-output token workload. To reproduce the workload, set `MODEL_PATH` to the same weight directory in a second shell and run the following command. The benchmark samples prompts from [ShareGPT](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/192ab2185289094fc556ec8ce5ce1e8e587154ca/ShareGPT_V3_unfiltered_cleaned_split.json). If the host cannot download the dataset, add `--dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json` with a local copy.
+The five dense recipes keep multimodal input enabled, matching the validated NPU test configurations. The **Speculative Decoding (MTP)** selector also applies to Atlas A3, and every A3 recipe defaults to NEXTN on.
 
-```bash
-python3 -m sglang.benchmark.serving \
-    --model "$MODEL_PATH" \
-    --host 127.0.0.1 --port 6688 \
-    --backend sglang --dataset-name random \
-    --random-input-len 3500 --random-output-len 1500 --random-range-ratio 1 \
-    --max-concurrency 432 --num-prompts 432 --warmup-requests 16 \
-    --seed 1 --request-rate inf --temperature 0.6 --top-p 0.95
-```
-
-The upstream baselines are 50 ms mean time per output token and 5,415 output tokens per second. See the [Ascend best-practice guide](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b) for host tuning and other workloads.
+Select the size and **Atlas A3** in the [command generator](#3-1-basic-configuration), set `MODEL_PATH`, and run the generated command inside that image. Host setup and verification are in the [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b) tutorials; the dense recipes use the same image and host setup. See the matching [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) best-practice pages for tuning and benchmarks.
 
 ## 4. Model Invocation
 

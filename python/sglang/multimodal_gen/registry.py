@@ -44,6 +44,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+    VIDU_S3_HF_ID,
+    is_vidu_s3_model,
+)
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_MODEL_IDS,
     is_sensenova_u1_adapter_only_model,
@@ -395,6 +399,9 @@ def _in_hf_cache_repo(normalized_path: str, repo_id: str) -> bool:
     return cache_repo_dir in normalized_path.split("/")
 
 
+_EXACT_HF_MODEL_IDS = SENSENOVA_U1_MODEL_IDS | {VIDU_S3_HF_ID.lower()}
+
+
 def _match_registered_hf_path(model_path: str) -> Optional[str]:
     """The registered HF id ``model_path`` names: exactly, by short name, or as
     a local HuggingFace cache path."""
@@ -404,11 +411,13 @@ def _match_registered_hf_path(model_path: str) -> Optional[str]:
     if model_path in _MODEL_HF_PATH_TO_NAME:
         logger.debug(f"Resolved model path '{model_path}' from exact path match.")
         return model_path
+    if is_vidu_s3_model(model_path):
+        return VIDU_S3_HF_ID
 
     # 2. Partial match: find the best (longest) match against all registered model hf paths.
     model_short_name = get_model_short_name(model_path.lower())
     for registered_model_hf_id in all_model_hf_paths:
-        if registered_model_hf_id.lower() in SENSENOVA_U1_MODEL_IDS:
+        if registered_model_hf_id.lower() in _EXACT_HF_MODEL_IDS:
             continue
         registered_model_name = get_model_short_name(registered_model_hf_id.lower())
 
@@ -427,7 +436,7 @@ def _match_registered_hf_path(model_path: str) -> Optional[str]:
     # -> models--black-forest-labs--flux.2-dev-nvfp4 (a whole path component)
     normalized_model_path = _normalize_hf_cache_path(model_path)
     for registered_model_hf_id in all_model_hf_paths:
-        if registered_model_hf_id.lower() in SENSENOVA_U1_MODEL_IDS:
+        if registered_model_hf_id.lower() in _EXACT_HF_MODEL_IDS:
             continue
         if _in_hf_cache_repo(normalized_model_path, registered_model_hf_id):
             logger.debug(
@@ -749,6 +758,8 @@ _discover_and_register_configs()
 
 def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
     """Get the pipeline name for a known non-diffusers model."""
+    if is_vidu_s3_model(model_path):
+        return "ViduS3Pipeline"
     if is_sensenova_u1_model(model_path):
         return "SenseNovaU1Pipeline"
     if is_flux3_action_package(model_path):

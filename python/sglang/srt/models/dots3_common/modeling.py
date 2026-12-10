@@ -41,7 +41,6 @@ from transformers import PretrainedConfig
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.gemm.tiny_gemm import tiny_router_gemm_max_tokens
-from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
@@ -128,7 +127,6 @@ from sglang.srt.utils import (
 )
 
 _is_cuda = is_cuda()
-_is_fp8_fnuz = is_fp8_fnuz()
 
 # Import-time CUDA kernels would block processor imports on CPU CI.
 if _is_cuda:
