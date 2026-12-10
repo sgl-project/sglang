@@ -679,6 +679,26 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(req.extend_end, 64 + 128)
         self.assertEqual(adder.rem_chunk_tokens, 0)
 
+    def test_ignore_eos_refuses_a_second_unfinished_chunk(self):
+        """As on the selection path, a request that needs a chunk while another
+        chunked request is unfinished is refused: only one is tracked."""
+        self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=128)
+
+        req = self.create_mock_req("second-chunk", priority=0, max_new_tokens=8)
+        req.sampling_params.ignore_eos = True
+        req.origin_input_ids = list(range(512))
+        req.full_untruncated_fill_ids = list(range(512))
+
+        self.assertEqual(
+            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
+            AddReqResult.OTHER,
+        )
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(adder.new_chunked_req)
+
     def create_sharded_adder(
         self,
         *,
