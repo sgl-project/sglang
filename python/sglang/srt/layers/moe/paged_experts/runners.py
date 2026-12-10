@@ -280,7 +280,7 @@ class SglKernelXpuContract(RunnerContract):
         if layer.moe_runner_config.apply_router_weight_on_input:
             raise RuntimeError(
                 "Paged experts: this model applies the router weight to the MoE input, and "
-                "on XPU the sgl-kernel path weights each expert's output instead; use "
+                "on XPU the paged sgl-kernel path weights each expert's output instead; use "
                 "--moe-runner-backend triton"
             )
 
