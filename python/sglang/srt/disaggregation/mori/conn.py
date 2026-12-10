@@ -1140,16 +1140,14 @@ class MoriKVManager(CommonKVManager):
                 "Destination KV descriptors do not match prefill pp configuration"
             )
         dst_k_keys = dst_keys[start_layer:end_layer]
-        if (
-            num_local_layers < dst_total_layers
-            and dst_total_layers % num_local_layers != 0
-        ):
-            # Decode has draft-model KV while Prefill has target-model KV only:
-            # [K_main..., V_main..., draft_K..., draft_V...].
-            multiplier_ratio = dst_total_layers // num_local_layers
-            dst_v_offset = num_local_layers * multiplier_ratio
-        else:
-            dst_v_offset = dst_total_layers
+        # Decode layout: [K_main..., V_main..., draft_K..., draft_V...]. V_main starts
+        # after the model's layers, which a PP stage cannot count from its own keys.
+        num_main_layers = (
+            num_local_layers if self.pp_size == 1 else self.kv_args.hidden_kv_layers
+        )
+        # An SWA-hybrid pool lists full-attention layers only, fewer than the model
+        # has: with no decode draft, V_main starts at the list's midpoint.
+        dst_v_offset = min(num_main_layers, dst_total_layers)
         dst_v_keys = dst_keys[dst_v_offset + start_layer : dst_v_offset + end_layer]
         return src_k_keys, src_v_keys, dst_k_keys, dst_v_keys, num_local_layers
 
@@ -1899,6 +1897,24 @@ class MoriKVManager(CommonKVManager):
                 n_dst,
                 allow_positional_fallback=self.pp_size == 1,
             )
+        if state_type == StateType.QSA_PENDING:
+            # Each peer sizes its ring from its own speculative width, and both
+            # offsets use the source item length: reject a mismatch before any
+            # entry can overwrite another request's rows.
+            if len(src_state_item_lens) != n_src or len(dst_state_item_lens) != n_dst:
+                raise RuntimeError(
+                    f"{state_type.upper()} item-length metadata is inconsistent"
+                )
+            mismatches = [
+                (i, j, src_state_item_lens[i], dst_state_item_lens[j])
+                for i, j in pairs
+                if src_state_item_lens[i] != dst_state_item_lens[j]
+            ]
+            if mismatches:
+                raise RuntimeError(
+                    f"{state_type.upper()} layout differs between mapped "
+                    f"prefill and decode entries: {mismatches}"
+                )
         for i, j in pairs:
             state_item_len = src_state_item_lens[i]
             if is_elided_entry(state_item_len, dst_state_item_lens, j):

@@ -181,6 +181,9 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
+from sglang.srt.multimodal.transport.feature_transport import (
+    move_cuda_ipc_features_to_host,
+)
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.metrics_collector import (
@@ -3181,6 +3184,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_objs = await asyncio.gather(
                 *(self._tokenize_one_request(obj) for obj in objs)
             )
+            if self.mm_processor is not None:
+                # A CUDA IPC slice is freed once one dispatch consumes it,
+                # but the warmup and each sample below dispatch these features.
+                await move_cuda_ipc_features_to_host(
+                    mm_inputs_batch=[t.mm_inputs for t in tokenized_objs],
+                    pool=self.mm_processor.cudaipc_mmfeature_pool,
+                )
 
             # Cache the common prefix for parallel sampling
             for i in range(batch_size):
