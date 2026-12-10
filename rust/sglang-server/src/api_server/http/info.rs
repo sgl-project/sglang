@@ -179,14 +179,23 @@ async fn stop_profile(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// Python's responses for both profile routes: 200 with `ok_body` and no
-/// content type. A scheduler refusal (e.g. already profiling) returns 409 Conflict
-/// with the scheduler error message, matching Python's handled RuntimeError.
+/// content type. A scheduler state refusal (`conflict: true`) returns 409
+/// Conflict with the scheduler error message; backend startup/capture failures
+/// (`conflict: false`) stay on the 500 path.
 fn profile_response(outcome: Result<ProfileOutcome, CoreError>, ok_body: &'static str) -> Response {
     match outcome {
         Ok(ProfileOutcome { success: true, .. }) => Response::new(Body::from(ok_body)),
+        Ok(ProfileOutcome {
+            message,
+            conflict: true,
+            ..
+        }) => {
+            tracing::error!(%message, "profile request conflicted");
+            (StatusCode::CONFLICT, format!("{message}\n")).into_response()
+        }
         Ok(ProfileOutcome { message, .. }) => {
             tracing::error!(%message, "profile request failed");
-            (StatusCode::CONFLICT, format!("{message}\n")).into_response()
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response()
         }
         Err(CoreError::Unavailable) => native_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2007,7 +2016,7 @@ mod tests {
         method: &str,
         uri: &str,
         body: &'static str,
-        outcome: (bool, &str),
+        outcome: (bool, &str, bool),
     ) -> (Vec<rmpv::Value>, Response) {
         let (state, intake_rx, _abort_rx) = test_state(ServerArgs::default());
         let response = tokio::spawn(
@@ -2044,6 +2053,7 @@ mod tests {
                 (rmpv::Value::from("http_worker_ipc"), rmpv::Value::Nil),
                 (rmpv::Value::from("success"), rmpv::Value::from(outcome.0)),
                 (rmpv::Value::from("message"), rmpv::Value::from(outcome.1)),
+                (rmpv::Value::from("conflict"), rmpv::Value::from(outcome.2)),
             ]),
         )
         .unwrap();
@@ -2089,7 +2099,7 @@ mod tests {
                 "profile_prefix": "pre", "profile_stages": ["decode"],
                 "detailed_annotations": true, "req_type": 2, "rid": "ignored",
                 "unknown": 1}"#,
-            (true, "Succeeded"),
+            (true, "Succeeded", false),
         )
         .await;
         let expected: Vec<rmpv::Value> = vec![
@@ -2119,7 +2129,7 @@ mod tests {
 
         for (method, body) in [("GET", ""), ("POST", "null"), ("POST", "{}")] {
             let (header, response) =
-                profile_round_trip(method, "/start_profile", body, (true, "Succeeded")).await;
+                profile_round_trip(method, "/start_profile", body, (true, "Succeeded", false)).await;
             assert_eq!(header.len(), 16, "{body:?}");
             assert_eq!(header[3].as_u64(), Some(1), "{body:?}");
             for i in [4, 5, 6, 7, 13, 14] {
@@ -2152,6 +2162,7 @@ mod tests {
             (
                 false,
                 "Profiling is already in progress. Call /stop_profile first.",
+                true,
             ),
         )
         .await;
@@ -2161,6 +2172,22 @@ mod tests {
                 StatusCode::CONFLICT,
                 Some("text/plain; charset=utf-8".to_owned()),
                 "Profiling is already in progress. Call /stop_profile first.\n".to_owned()
+            )
+        );
+
+        let (_, response) = profile_round_trip(
+            "POST",
+            "/start_profile",
+            "",
+            (false, "Metal capture is not enabled", false),
+        )
+        .await;
+        assert_eq!(
+            plain_text(response).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some("text/plain; charset=utf-8".to_owned()),
+                "Internal Server Error".to_owned()
             )
         );
 
@@ -2198,7 +2225,7 @@ mod tests {
     async fn stop_profile_relays_the_scheduler_outcome() {
         for (method, body) in [("POST", "{}"), ("GET", ""), ("POST", r#"{"num_steps": 5}"#)] {
             let (header, response) =
-                profile_round_trip(method, "/stop_profile", body, (true, "Succeeded.")).await;
+                profile_round_trip(method, "/stop_profile", body, (true, "Succeeded.", false)).await;
             assert_eq!(header.len(), 16, "{body:?}");
             assert_eq!(header[0].as_str(), Some("ProfileReq"));
             assert_eq!(header[3].as_u64(), Some(2), "{body:?}: STOP_PROFILE");
@@ -2222,6 +2249,7 @@ mod tests {
             (
                 false,
                 "Profiling is not in progress. Call /start_profile first.",
+                true,
             ),
         )
         .await;
@@ -2669,7 +2697,7 @@ mod tests {
                 "/start_profile",
                 "GET",
                 "",
-                (true, ""),
+                (true, "", false),
                 StatusCode::OK,
                 "Start profiling.\n",
             ),
@@ -2677,7 +2705,7 @@ mod tests {
                 "/start_profile",
                 "POST",
                 "null",
-                (true, ""),
+                (true, "", false),
                 StatusCode::OK,
                 "Start profiling.\n",
             ),
@@ -2685,7 +2713,7 @@ mod tests {
                 "/start_profile",
                 "POST",
                 r#"{"num_steps": 3, "activities": ["CPU"]}"#,
-                (true, ""),
+                (true, "", false),
                 StatusCode::OK,
                 "Start profiling.\n",
             ),
@@ -2693,7 +2721,7 @@ mod tests {
                 "/stop_profile",
                 "POST",
                 "",
-                (true, ""),
+                (true, "", false),
                 StatusCode::OK,
                 "Stop profiling. This will take some time.\n",
             ),
@@ -2701,9 +2729,13 @@ mod tests {
                 "/stop_profile",
                 "GET",
                 "",
-                (false, "Profiler is not running"),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal Server Error",
+                (
+                    false,
+                    "Profiling is not in progress. Call /start_profile first.",
+                    true,
+                ),
+                StatusCode::CONFLICT,
+                "Profiling is not in progress. Call /start_profile first.",
             ),
         ] {
             let (state, intake_rx, _abort_rx) = test_state(ServerArgs::default());
@@ -2725,7 +2757,7 @@ mod tests {
                 .sink
                 .try_send(ResponseItem::Control(Bytes::from(
                     rmp_serde::to_vec_named(
-                        &serde_json::json!({"success": reply.0, "message": reply.1}),
+                        &serde_json::json!({"success": reply.0, "message": reply.1, "conflict": reply.2}),
                     )
                     .unwrap(),
                 )))

@@ -132,7 +132,15 @@ impl CoreHandle {
                 .iter()
                 .map(|outcome| (outcome.success, outcome.message.as_str())),
         );
-        Ok(ProfileOutcome { success, message })
+        let conflict = !success
+            && outcomes
+                .iter()
+                .any(|outcome| !outcome.success && outcome.conflict);
+        Ok(ProfileOutcome {
+            success,
+            message,
+            conflict,
+        })
     }
 
     /// `/freeze_gc`: freeze the Python garbage collector on every DP rank's
@@ -739,6 +747,8 @@ pub(crate) struct ProfileOutcome {
     pub(crate) success: bool,
     #[serde(default)]
     pub(crate) message: String,
+    #[serde(default)]
+    pub(crate) conflict: bool,
 }
 
 /// Python's `logging` level names, which `logging.setLevel` accepts after

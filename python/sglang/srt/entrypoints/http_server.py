@@ -207,6 +207,7 @@ from sglang.srt.managers.multi_tokenizer_mixin import (
     write_data_for_multi_tokenizer,
 )
 from sglang.srt.managers.scheduler import run_scheduler_process
+from sglang.srt.managers.tokenizer_control_mixin import ProfileConflictError
 from sglang.srt.managers.tokenizer_manager import (
     ServerStatus,
     TokenizerManager,
@@ -1293,7 +1294,7 @@ async def start_profile_async(obj: Annotated[Optional[ProfileReq], Body()] = Non
             content="Start profiling.\n",
             status_code=200,
         )
-    except RuntimeError as e:
+    except ProfileConflictError as e:
         return Response(
             content=f"{e}\n",
             status_code=HTTPStatus.CONFLICT,
@@ -1309,7 +1310,7 @@ async def stop_profile_async():
             content="Stop profiling. This will take some time.\n",
             status_code=200,
         )
-    except RuntimeError as e:
+    except ProfileConflictError as e:
         return Response(
             content=f"{e}\n",
             status_code=HTTPStatus.CONFLICT,

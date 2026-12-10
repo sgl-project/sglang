@@ -209,6 +209,10 @@ def check_one_payload_per_engine_rank(payloads: List[bytes]) -> None:
         )
 
 
+class ProfileConflictError(RuntimeError):
+    """Raised when a profile start/stop request conflicts with current profiler state."""
+
+
 class TokenizerControlMixin:
     """Mixin for TokenizerManager's control-plane operations (weights, cache, lora,
     profile, internal state, etc.) -- everything that talks to the scheduler via
@@ -490,6 +494,8 @@ class TokenizerControlMixin:
     async def _execute_profile(self: TokenizerManager, req: ProfileReq):
         result = (await self.profile_communicator(req))[0]
         if not result.success:
+            if getattr(result, "conflict", False):
+                raise ProfileConflictError(result.message)
             raise RuntimeError(result.message)
         return result
 
