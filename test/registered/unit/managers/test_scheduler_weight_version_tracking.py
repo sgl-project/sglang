@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import DEFAULT, MagicMock, Mock, patch
 
 import torch
+from torch import nn
 
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
@@ -36,6 +37,9 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    WeightUpdater,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -242,7 +246,7 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
 
 def _runner(result=(True, "ok")):
     runner = Mock()
-    runner.weight_updater.get_model.return_value = torch.nn.Module()
+    runner.weight_updater.get_model.return_value = nn.Module()
     for method in (
         "update_weights_from_disk",
         "update_weights_from_tensor",
@@ -253,7 +257,9 @@ def _runner(result=(True, "ok")):
     runner.weight_updater.receive_weights_from_distributed.return_value = [
         ("weight", torch.tensor([1.0]))
     ]
-    runner.weight_updater.load_rejection.return_value = None
+    runner.weight_updater.load_rejection = Mock(
+        wraps=lambda op: WeightUpdater.load_rejection(runner.weight_updater, op)
+    )
     runner.weight_updater.end_weight_update.return_value = None
     return runner
 
@@ -301,6 +307,18 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         override = get_parallel().override(tp_rank=0, tp_size=1)
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
+        cache_patcher = patch(
+            "sglang.kernels.ops.gemm.bf16_fp32.hpc_bf16xfp32_gemm_enabled",
+            return_value=False,
+        )
+        cache_patcher.start()
+        self.addCleanup(cache_patcher.stop)
+        mode_patcher = patch(
+            "sglang.srt.weight_cache.utils.get_model",
+            return_value=SimpleNamespace(weight_cache_mode="off"),
+        )
+        mode_patcher.start()
+        self.addCleanup(mode_patcher.stop)
         self.recorded = []
 
     def _build_manager(self, target, draft):
@@ -333,6 +351,69 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             # update_weights_from_* require an open session
             manager._session = _WeightUpdateSession(selector="all")
         return manager
+
+
+class TestPipelineDraftWeightRestriction(_WeightUpdaterManagerTestBase):
+    def test_first_stage_rejects_disk_update_before_loading_or_version_change(self):
+        from sglang.srt.speculative.dspark_components import (
+            dspark_worker_v2 as worker_module,
+        )
+
+        reason = "Draft derived weights require restart"
+        draft = nn.Module()
+        draft.cache = nn.Module()
+        draft.cache._derived_weight_cache_error = reason
+        last = worker_module.DSparkWorkerV2.__new__(worker_module.DSparkWorkerV2)
+        last._hosts_draft = True
+        last.draft_model = draft
+        last.model_runner = SimpleNamespace(model=nn.Module())
+        broadcast = Mock(side_effect=lambda error, src: error)
+        with get_parallel().override(
+            pp_group=SimpleNamespace(world_size=2, broadcast_object=broadcast)
+        ):
+            last._publish_draft_weight_update_restriction()
+        broadcast.assert_called_once_with(reason, src=1)
+
+        target = _runner()
+        target.model = target.weight_updater.get_model()
+        target.spec_aux_config = SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["DSparkDraftModel"])
+            )
+        )
+        receiver = Mock(return_value=reason)
+        pp = SimpleNamespace(
+            world_size=2, is_last_rank=False, broadcast_object=receiver
+        )
+        with (
+            get_parallel().override(pp_group=pp),
+            patch.object(
+                worker_module, "get_schedule", return_value=SimpleNamespace(page_size=1)
+            ),
+        ):
+            first = worker_module.DSparkWorkerV2(
+                SimpleNamespace(),
+                0,
+                0,
+                SimpleNamespace(model_runner=target, device="cpu"),
+            )
+        receiver.assert_called_once_with(None, src=1)
+        self.assertEqual(first.weight_update_runners(), [])
+        manager = self._manager(target, session=False)
+        manager.draft_worker = first
+        for selector in ("draft", "all"):
+            result = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector=selector)
+            )
+            self.assertFalse(result.success)
+            self.assertEqual(result.message, reason)
+            self.assertIsNone(manager._session)
+        target.weight_updater.begin_weight_update.assert_not_called()
+        result = manager.update_weights_from_disk(_request())
+        self.assertFalse(result.success)
+        self.assertEqual(result.message, reason)
+        target.weight_updater.update_weights_from_disk.assert_not_called()
+        self.assertEqual(self.recorded, [])
 
 
 class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
@@ -368,6 +449,43 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
+    def test_active_weight_cache_rejects_before_any_runner_mutates(self):
+        operations = (
+            "begin_weight_update",
+            "update_weights_from_disk",
+            "update_weights_from_ipc",
+            "update_weights_from_distributed",
+            "update_weights_from_tensor",
+        )
+        for mode in ("client", "daemon"):
+            for operation in operations:
+                with (
+                    self.subTest(mode=mode, operation=operation),
+                    patch(
+                        "sglang.srt.weight_cache.utils.get_model",
+                        return_value=SimpleNamespace(weight_cache_mode=mode),
+                    ),
+                ):
+                    target, draft = _runner(), _runner()
+                    manager = self._manager(
+                        target, draft, session=operation != "begin_weight_update"
+                    )
+                    session = manager._session
+                    output = getattr(manager, operation)(_request())
+                    self.assertFalse(output.success)
+                    self.assertIn("weight cache is active", output.message)
+                    self.assertIs(manager._session, session)
+                    self.assertEqual(self.recorded, [])
+                    target.weight_updater.load_rejection.assert_called_once_with(
+                        operation
+                    )
+                    for runner in (target, draft):
+                        for mutation in operations + (
+                            "receive_weights_from_distributed",
+                            "load_weights_from_distributed",
+                        ):
+                            getattr(runner.weight_updater, mutation).assert_not_called()
+
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
         """A rejection (the weight cache, a derived-weight cache) is an answer,
         not an exception, and no runner restores its weights."""
@@ -385,6 +503,71 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         )
         target.weight_updater.begin_weight_update.assert_not_called()
         draft.weight_updater.begin_weight_update.assert_not_called()
+
+    def test_native_draft_constraint_rejects_every_update_before_target_mutation(self):
+        operations = (
+            "update_weights_from_disk",
+            "update_weights_from_ipc",
+            "begin_weight_update",
+            "update_weights_from_distributed",
+            "update_weights_from_tensor",
+        )
+        mutations = operations + ("load_weights_from_distributed",)
+        for selector in ("all", "target", "draft"):
+            for operation in operations:
+                with self.subTest(selector=selector, operation=operation):
+                    target, draft = _runner(), _runner()
+                    draft.weight_updater.get_model.return_value._derived_weight_cache_error = "Native draft shared weights require restart"
+                    shared = nn.Embedding(3, 2)
+                    shared._derived_weight_cache_error = (
+                        "Native draft shared weights require restart"
+                    )
+                    target.weight_updater.get_model.return_value.embed_tokens = shared
+                    draft.weight_updater.get_model.return_value.embed_tokens = shared
+                    manager = self._manager(
+                        target, draft, session=operation != "begin_weight_update"
+                    )
+                    manager.tp_worker.deserialize_own_rank = Mock(return_value=[])
+                    session = manager._session
+                    request = (
+                        BeginWeightUpdateReqInput(selector=selector)
+                        if operation == "begin_weight_update"
+                        else _request(selector=selector)
+                    )
+                    output = getattr(manager, operation)(request)
+                    self.assertFalse(output.success)
+                    self.assertIn("require restart", output.message)
+                    self.assertIs(manager._session, session)
+                    self.assertEqual(self.recorded, [])
+                    manager.tp_worker.deserialize_own_rank.assert_not_called()
+                    target.weight_updater.receive_weights_from_distributed.assert_not_called()
+                    for runner in (target, draft):
+                        for mutation in mutations:
+                            getattr(runner.weight_updater, mutation).assert_not_called()
+
+    def test_unselected_draft_cache_does_not_block_target_updates(self):
+        for operation in (
+            "begin_weight_update",
+            "update_weights_from_distributed",
+            "update_weights_from_tensor",
+        ):
+            with self.subTest(operation=operation):
+                target, draft = _runner(), _runner()
+                draft.weight_updater.get_model.return_value._derived_weight_cache_error = "Independent draft cache requires restart"
+                manager = self._manager(
+                    target, draft, session=operation != "begin_weight_update"
+                )
+                request = (
+                    BeginWeightUpdateReqInput(selector="target")
+                    if operation == "begin_weight_update"
+                    else _request(selector="target")
+                )
+                output = getattr(manager, operation)(request)
+                self.assertTrue(output.success)
+                draft.weight_updater.get_model.assert_not_called()
+                draft.weight_updater.begin_weight_update.assert_not_called()
+                draft.weight_updater.load_weights_from_distributed.assert_not_called()
+                draft.weight_updater.update_weights_from_tensor.assert_not_called()
 
     def test_distributed_update_receives_once_on_target_loads_into_each(self):
         """A draft runner that received its own broadcast would deadlock the update group."""
