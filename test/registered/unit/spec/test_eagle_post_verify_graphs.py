@@ -202,7 +202,9 @@ class TestPostVerifyGraphs(CustomTestCase):
         that much plus the spare free: otherwise 0 and the pool grows per key as on main."""
         graphs = _worker(switch=True)._post_verify_graphs._graphs
         self.assertIsNotNone(graphs.presize)
-        shape = dict(max_requests=128, tokens_per_request=4, vocab=248320)
+        shape = dict(
+            max_requests=128, tokens_per_request=4, vocab=248320, num_buffers=2
+        )
         nbytes = eagle_post_verify_graphs.pool_presize_bytes(
             **shape, free_bytes=1 << 40
         )
@@ -242,8 +244,9 @@ class TestPostVerifyGraphs(CustomTestCase):
                 graphs._pool_presize_bytes(SimpleNamespace())
 
     def test_a_sharded_key_presizes_for_the_vocabulary_its_body_samples(self):
-        """A sharded body that gathers samples over the full vocabulary, and the presize
-        is sized for it, not for the shard; one that samples on the shards reports 0."""
+        """A sharded body that gathers samples over the full vocabulary and keeps the
+        gathered fp32 logits in the pool: three full-vocabulary buffers, not shard ones.
+        A dense body reads its logits outside the pool (two); a shard-local one reports 0."""
         from sglang.srt.speculative.sharded_verify import VocabShard
 
         vocab = 4 * VOCAB  # four ranks of VOCAB columns each
@@ -302,7 +305,7 @@ class TestPostVerifyGraphs(CustomTestCase):
 
         graphs = _worker(switch=True)._post_verify_graphs
         graphs._target_worker.model_runner.decode_cuda_graph_capture_bs = [1, 8]
-        slot.sampled_vocab = sampled_vocab  # the gathering sharded body's
+        buffer = 8 * TOKENS * vocab * 4  # one fp32 buffer of the largest batch
         with (
             patch.dict(
                 os.environ, {"PYTORCH_CUDA_ALLOC_CONF": "", "PYTORCH_ALLOC_CONF": ""}
@@ -310,15 +313,12 @@ class TestPostVerifyGraphs(CustomTestCase):
             patch.object(torch.cuda, "empty_cache"),
             patch.object(torch.cuda, "mem_get_info", return_value=(1 << 40, 1 << 40)),
         ):
-            self.assertEqual(
-                graphs._pool_presize_bytes(slot),
-                eagle_post_verify_graphs.pool_presize_bytes(
-                    max_requests=8,
-                    tokens_per_request=TOKENS,
-                    vocab=vocab,
-                    free_bytes=1 << 40,
-                ),
-            )
+            for vocab_shard, num_buffers in ((shard, 3), (None, 2)):
+                slot.vocab_shard, slot.sampled_vocab = vocab_shard, sampled_vocab
+                self.assertEqual(
+                    graphs._pool_presize_bytes(slot),
+                    num_buffers * buffer + eagle_post_verify_graphs._PRESIZE_MARGIN,
+                )
 
     def test_pool_presize_runs_once_inside_the_first_dense_sampled_capture(self):
         """Greedy, compact top-k and shard-local keys need no vocab-wide scratch: the

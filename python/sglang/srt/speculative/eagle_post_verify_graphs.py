@@ -52,18 +52,24 @@ _MAX_POST_VERIFY_STATES = 64
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
 
 
-# Headroom for the body's other large temporaries besides its two sampling buffers.
+# Headroom for the body's other large temporaries besides its fp32 vocab-wide buffers.
 _PRESIZE_MARGIN = 64 << 20
 # Device memory left outside the pool after presizing, for the rest of the process.
 _PRESIZE_SPARE = 1 << 30
 
 
 def pool_presize_bytes(
-    *, max_requests: int, tokens_per_request: int, vocab: int, free_bytes: int
+    *,
+    max_requests: int,
+    tokens_per_request: int,
+    vocab: int,
+    num_buffers: int,
+    free_bytes: int,
 ) -> int:
-    """Two fp32 [requests * tokens, vocab] sampling buffers plus a margin; 0 (the pool
+    """num_buffers fp32 [requests * tokens, vocab] buffers plus a margin; 0 (the pool
     grows per key) without _PRESIZE_SPARE to spare."""
-    nbytes = 2 * max_requests * tokens_per_request * vocab * 4 + _PRESIZE_MARGIN
+    nbytes = num_buffers * max_requests * tokens_per_request * vocab * 4
+    nbytes += _PRESIZE_MARGIN
     if free_bytes < nbytes + _PRESIZE_SPARE:
         logger.warning(
             "The post-verify graph pool is not presized: %.2f GiB free for %.2f GiB",
@@ -72,9 +78,10 @@ def pool_presize_bytes(
         )
         return 0
     logger.info(
-        "The post-verify graph pool is presized to %.2f GiB (%d requests x %d tokens, "
-        "vocab %d)",
+        "The post-verify graph pool is presized to %.2f GiB (%d buffers of %d requests "
+        "x %d tokens, vocab %d)",
         nbytes / 2**30,
+        num_buffers,
         max_requests,
         tokens_per_request,
         vocab,
@@ -184,6 +191,9 @@ class EaglePostVerifyGraphs:
             max_requests=max([slot.num_requests, *graph_sizes]),
             tokens_per_request=slot.tokens_per_request,
             vocab=slot.sampled_vocab,
+            # target_probs and draft_probs; a sharded body that sampled the vocabulary
+            # also keeps the fp32 logits it gathered into the pool
+            num_buffers=3 if slot.vocab_shard is not None else 2,
             free_bytes=torch.cuda.mem_get_info()[0],
         )
 
