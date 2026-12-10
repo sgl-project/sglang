@@ -1721,7 +1721,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         k = k_by_head.view(k.shape)
         return q, k
 
-    def forward_prepare_cuda_fused(self, positions, hidden_states):
+    def forward_prepare_cuda_fused(self, positions, hidden_states, kv_fold=None):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
         qkv, _ = self.qkv_proj(hidden_states)
         if self.attn_output_gate:
@@ -1744,6 +1744,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             self.rotary_emb.rotary_dim,
             has_gate=self.attn_output_gate,
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
+            kv_write=None if kv_fold is None else (kv_fold[0], kv_fold[1], v, kv_fold[2]),
         )
         seq_len = hidden_states.shape[0]
         q = q_out.view(seq_len, -1)
@@ -1854,11 +1855,13 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        kv_fold=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if _is_cuda and self.attn_output_gate:
             return self.forward_prepare_cuda_fused(
                 positions=positions,
                 hidden_states=hidden_states,
+                kv_fold=kv_fold,
             )
         if (_is_hip or _is_xpu or _is_cpu) and self.attn_output_gate:
             return self.forward_prepare_fused_gate(

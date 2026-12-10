@@ -1872,6 +1872,26 @@ class QwenSparseAttnBackend(AttentionBackend):
             capturing=torch.cuda.is_current_stream_capturing(),
         )
 
+    def rope_kv_write_target(self, layer, forward_batch, rows):
+        """(k_cache, v_cache, loc) when the q/k norm-rope launch should also write the new K/V into
+        the E4M3 pool (GB300 TEP target verify); None keeps the normal write."""
+        if not (
+            is_sm103_tep()
+            and forward_batch.forward_mode.is_target_verify()
+            and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
+            and rows <= _QSA_POOL_E4M3_MAX_ROWS
+        ):
+            return None
+        loc = forward_batch.out_cache_loc
+        if not isinstance(loc, torch.Tensor) or loc.ndim != 1 or loc.numel() != rows or not loc.is_contiguous():
+            return None
+        kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+        kc, vc = kv.key(), kv.value()
+        if not (kc.dtype == vc.dtype == torch.float8_e4m3fn and kc.ndim == 3 and kc.shape[-1] == 256
+                and vc.shape == kc.shape and kc.is_contiguous() and vc.is_contiguous()):
+            return None
+        return kc, vc, loc
+
     def q38_prestore_new_kv(self, q, k, v, layer, forward_batch, indices, output_gate=None):
         """Consumer gate for pre-storing the new KV, adapted to FN's TP4 core.
 

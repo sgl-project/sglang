@@ -39,6 +39,7 @@ from sglang.srt.layers.dp_attention import (
     dp_scatter,
     is_allocation_symmetric,
     is_dp_attention_enabled,
+    is_sm103_tep,
 )
 from sglang.srt.layers.hyperconnection import (
     _HC_AR_COMBINE_NORM,
@@ -2588,10 +2589,21 @@ class Qwen4ExpAttentionDecoderLayer(
                         projected_qk=projected_qk,
                     )
 
+        kv_fold = None
+        if self.is_qsa and self.attn_output_gate and is_sm103_tep():
+            # GB300 TEP verify: the q/k norm-rope launch also writes the new K/V into the E4M3 pool.
+            from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+            kv_fold = resolve_qsa_sparse_backend(get_attn_backend()).rope_kv_write_target(
+                self.attn, forward_batch, hidden_states.shape[0]
+            )
+            if kv_fold is not None:
+                attention_kwargs["q38_kv_prestored"] = True
         q, k, v, gate = self._prepare_qkv_gate(
             positions=positions,
             hidden_states=hidden_states,
             forward_batch=forward_batch,
+            kv_fold=kv_fold,
         )
 
         if _Q38_QSA_KV_PRESTORE and self.is_qsa:

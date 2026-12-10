@@ -69,9 +69,34 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     WEIGHT_SHIFT: tl.constexpr = 1.0,
     EXPLICIT_ROPE_FMA: tl.constexpr = False,
     WAIT_PRIMARY: tl.constexpr = False,
+    KV_WRITE: tl.constexpr = False,
+    kc_ptr=None,
+    vc_ptr=None,
+    v_ptr=None,
+    loc_ptr=None,
+    stride_v_t=0,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
+    if KV_WRITE:
+        # Extra programs (one per token and KV head) store v into the E4M3 pool; the k
+        # programs below store their rotated, out_dtype-rounded row. Same cast as
+        # pool_decode._qsa_write_new_kv_e4m3 (bf16 -> fp32 -> e4m3).
+        if head >= NUM_Q_HEADS + NUM_KV_HEADS:
+            vh = head - NUM_Q_HEADS - NUM_KV_HEADS
+            offs = tl.arange(0, HEAD_BLOCK)
+            if WAIT_PRIMARY:
+                tl.extra.cuda.gdc_wait()
+            slot = tl.load(loc_ptr + token).to(tl.int64)
+            vv = tl.load(v_ptr + token * stride_v_t + vh * HEAD_DIM + offs, mask=offs < HEAD_DIM, other=0.0)
+            tl.store(
+                vc_ptr + (slot * NUM_KV_HEADS + vh) * HEAD_DIM + offs,
+                vv.to(tl.float32).to(vc_ptr.dtype.element_ty),
+                mask=(offs < HEAD_DIM) & (slot != 0),
+            )
+            if ENABLE_PDL:
+                tl.extra.cuda.gdc_launch_dependents()
+            return
     is_k = head >= NUM_Q_HEADS
     local_head = tl.where(is_k, head - NUM_Q_HEADS, head)
     out_dtype = tl.float16 if FP16 else tl.bfloat16
@@ -104,6 +129,13 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
     if HAS_PASS:
         pass_mask = head_mask & (head_offs >= ROTARY_DIM)
         tl.store(out_base + head_offs, x_norm, mask=pass_mask)
+    if KV_WRITE:
+        slot_k = tl.load(loc_ptr + token).to(tl.int64)
+        kc_base = kc_ptr + (slot_k * NUM_KV_HEADS + local_head) * HEAD_DIM
+        k_ok = is_k & (slot_k != 0)
+        if HAS_PASS:
+            tl.store(kc_base + head_offs, x_norm.to(kc_ptr.dtype.element_ty),
+                     mask=pass_mask & k_ok)
 
     # Reload rotary portion from L1 -> re-norm -> RoPE
     rot_offs = tl.arange(0, ROT_HALF_BLOCK)
@@ -141,6 +173,12 @@ def _fused_qk_rmsnorm_rope_gate_kernel(
         second = xr2 * cos + xr1 * sin
     tl.store(out_base + rot_offs, first, mask=rot_mask)
     tl.store(out_base + HALF_ROTARY + rot_offs, second, mask=rot_mask)
+    if KV_WRITE:
+        kq_mask = rot_mask & k_ok
+        tl.store(kc_base + rot_offs,
+                 first.to(out_dtype).to(tl.float32).to(kc_ptr.dtype.element_ty), mask=kq_mask)
+        tl.store(kc_base + HALF_ROTARY + rot_offs,
+                 second.to(out_dtype).to(tl.float32).to(kc_ptr.dtype.element_ty), mask=kq_mask)
 
     # Gate copy (Q heads only)
     if HAS_GATE and not is_k:
@@ -169,6 +207,7 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     rotary_dim: int,
     has_gate: bool = True,
     mrope_axis_map: Optional[torch.Tensor] = None,
+    kv_write: Optional[tuple] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave.
 
@@ -180,6 +219,8 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         positions: [T] token positions, or [3, T] mrope rows (temporal, height, width)
         mrope_axis_map: [rotary_dim // 2] — the axis owning each rotary lane, from
             MRotaryEmbedding
+        kv_write: (k_cache, v_cache, v, loc): also store the rotated k and v into an
+            E4M3 [slots, num_kv_heads, head_dim] pool at loc (loc 0 = skip)
     """
     assert positions.dim() in (1, 2), f"want [T] or [3, T], got {positions.shape}"
     mrope = positions.dim() == 2
@@ -203,7 +244,7 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         else q_out
     )
 
-    if _qk_rows.ENABLED and _qk_rows.applies(
+    if kv_write is None and _qk_rows.ENABLED and _qk_rows.applies(
         q_gate, k, positions, T, head_dim, rotary_dim, has_gate
     ):
         # Prefill-sized calls: the same outputs from row-tiled programs.
@@ -238,7 +279,12 @@ def fused_qk_gemma_rmsnorm_rope_gate(
     head_block = triton.next_power_of_2(head_dim)
     rot_half_block = triton.next_power_of_2(half_rotary)
 
-    grid = (T, num_q_heads + num_kv_heads)
+    grid = (T, num_q_heads + num_kv_heads * (2 if kv_write is not None else 1))
+    kv_kw = {}
+    if kv_write is not None:
+        kc, vc, v_in, loc = kv_write
+        kv_kw = dict(KV_WRITE=True, kc_ptr=kc, vc_ptr=vc, v_ptr=v_in, loc_ptr=loc,
+                     stride_v_t=v_in.stride(0))
     pdl_fix = (
         _ENABLE_PDL
         and (
@@ -283,6 +329,7 @@ def fused_qk_gemma_rmsnorm_rope_gate(
         ENABLE_PDL=_ENABLE_PDL,
         WAIT_PRIMARY=pdl_fix,
         launch_pdl=pdl_fix,
+        **kv_kw,
     )
 
     return q_out, k_out, gate_out if has_gate else None
