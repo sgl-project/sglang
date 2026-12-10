@@ -286,6 +286,23 @@ def _extract_max_dynamic_patch(request: ChatCompletionRequest):
     return img_max_dynamic_patch, vid_max_dynamic_patch
 
 
+def _unimplemented_openai_field_error(request: ChatCompletionRequest) -> str | None:
+    if request.functions is not None:
+        return "functions is deprecated and not supported; use tools instead."
+    if request.function_call is not None:
+        return "function_call is deprecated and not supported; use tool_choice instead."
+    if request.audio is not None:
+        return "audio is not supported: the server does not generate audio output."
+    if request.modalities is not None and "audio" in request.modalities:
+        return (
+            "modalities containing 'audio' is not supported: "
+            "the server does not generate audio output."
+        )
+    if request.web_search_options is not None:
+        return "web_search_options is not supported: the server has no web search."
+    return None
+
+
 _M3_THINKING_TYPES = ("adaptive", "enabled", "disabled")
 _M3_REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
@@ -1116,6 +1133,10 @@ class OpenAIServingChat(OpenAIServingBase):
         """Validate that the input is valid."""
         if not request.messages:
             return "Messages cannot be empty."
+
+        unimplemented_field_error = _unimplemented_openai_field_error(request)
+        if unimplemented_field_error:
+            return unimplemented_field_error
 
         if (
             request.chat_template_kwargs
