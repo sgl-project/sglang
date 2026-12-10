@@ -430,7 +430,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
 
-    def _backend(self, mapping, caches):
+    def _backend(self, mapping, caches, by_request_unit):
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
             HybridLinearAttnBackend,
             MambaAttnBackendBase,
@@ -444,6 +444,8 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         linear._state_ids = IdSpace(key=("mamba", None))
         linear.state_pool = SimpleNamespace(
             replayssm_is_kda=False,
+            replayssm_is_mamba2=False,
+            verify_scratch_by_request_unit=by_request_unit,
             get_speculative_mamba2_params_all_layers=lambda: caches,
         )
         linear.accept_lens_pool = None
@@ -455,25 +457,42 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         return hybrid, linear
 
     def test_held_back_commit_after_row_reuse(self):
+        self._check_held_back_commit(by_request_unit=False)
+
+    def test_held_back_commit_reads_the_staged_request_units(self):
+        """With verify scratch indexed by request unit, the commit reads each
+        request's scratch at the unit its verify resolved (neither its row nor its
+        batch position), after the next forward refilled the units and with the
+        sink row poisoned, in the SSM and conv-window scatters alike."""
+        self._check_held_back_commit(by_request_unit=True)
+
+    def _check_held_back_commit(self, *, by_request_unit):
         from sglang.srt.speculative.eagle_post_verify_graphs import _PostVerifyGraphs
 
         rows, slots, steps, width = self.ROWS, self.SLOTS, self.STEPS, self.WIDTH
         device = "cuda"
+        if by_request_unit:
+            conv = [torch.zeros((1, slots, width, 3), device=device)]
+            window = [torch.zeros((1, slots, steps, width, 3), device=device)]
+        else:
+            conv = [torch.empty(0, device=device)]
+            window = [torch.empty(0, device=device)]
         caches = SimpleNamespace(
             temporal=torch.zeros((1, slots, width), device=device),
             intermediate_ssm=torch.zeros((1, slots, steps, width), device=device),
             intermediate_ssm_u=None,
-            conv=[torch.empty(0, device=device)],
-            intermediate_conv_window=[torch.empty(0, device=device)],
+            conv=conv,
+            intermediate_conv_window=window,
         )
         mapping = torch.zeros(slots, dtype=torch.int32, device=device)
-        hybrid, linear = self._backend(mapping, caches)
-        # The verify forward's metadata: a per-forward buffer it refills.
+        hybrid, linear = self._backend(mapping, caches, by_request_unit)
+        # The verify forward's metadata: per-forward buffers it refills.
         forward_slots = torch.zeros(rows, dtype=torch.int32, device=device)
+        forward_units = torch.full((rows,), -1, dtype=torch.int32, device=device)
         linear.forward_metadata = SimpleNamespace(
             mamba_cache_indices=forward_slots,
             mamba_track_indices=None,
-            replayssm_ring_indices=None,
+            request_units=forward_units if by_request_unit else None,
         )
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
@@ -484,7 +503,10 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
-                                replayssm_spec_fold=False, replayssm_cache_base=None
+                                replayssm_spec_fold=False,
+                                replayssm_is_mamba2=False,
+                                verify_scratch_by_request_unit=by_request_unit,
+                                replayssm_cache_base=None,
                             )
                         )
                     ),
@@ -509,13 +531,12 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             torch.cuda.stream(stream),
             patch.object(eagle_post_verify_graphs, "mambaish_config", return_value=1),
             patch.object(spec_utils, "mambaish_config", return_value=1),
-            # The request rows index the verify scratch, as pipeline stages do.
+            # The request rows index fixed verify scratch, as pipeline stages do;
+            # request-unit scratch reads the units instead.
             patch(
-                "sglang.srt.layers.attention.hybrid_linear_attn_backend."
-                "pp_spec_stable_rows_enabled",
+                "sglang.srt.layers.attention.linear.utils.pp_spec_stable_rows_enabled",
                 return_value=True,
             ),
-            patch.object(spec_utils, "pp_spec_stable_rows_enabled", return_value=True),
             patch(
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
@@ -524,12 +545,24 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                 with self.subTest(round=i):
                     owner = torch.tensor([1 + i % 5, 6 + i % 5], device=device)
                     successor = owner + 1
+                    # Neither a row (3, 7) nor a batch position (0, 1).
+                    units = torch.tensor(
+                        [10 - i % 2, 5 + i % 2], dtype=torch.int32, device=device
+                    )
                     # The verify forward: its rows name `owner`, its metadata
                     # resolves them, and its scratch holds this round's states.
                     mapping[request_rows] = owner.int()
                     forward_slots.copy_(owner)
+                    forward_units.copy_(units)
                     caches.temporal.zero_()
                     caches.intermediate_ssm.normal_()
+                    windows = zip(caches.conv, caches.intermediate_conv_window)
+                    windows = list(windows) if by_request_unit else []
+                    for c, w in windows:
+                        c.zero_()
+                        w.normal_()
+                        w[:, 0] = float("nan")
+                    caches.intermediate_ssm[:, 0] = float("nan")
                     read_done = torch.cuda.Event()
                     read_done.record()
                     batch = SimpleNamespace(
@@ -562,6 +595,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                         ),
                         sim_max_len=steps,
                     )
+                    # The next forward's preparation refills the metadata.
+                    forward_slots.copy_(successor)
+                    forward_units.fill_(2)
                     # The scheduler, released at the forward's read end: the
                     # requests finish and their rows go to new requests.
                     schedule.wait_event(read_done)
@@ -569,13 +605,16 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                         mapping[request_rows] = successor.int()
                     post.join()
                     torch.cuda.synchronize()
+                    source = units.long() if by_request_unit else request_rows
                     expected = torch.zeros_like(caches.temporal)
-                    expected[:, owner] = caches.intermediate_ssm[
-                        :, request_rows, steps - 1
-                    ]
+                    expected[:, owner] = caches.intermediate_ssm[:, source, steps - 1]
                     torch.testing.assert_close(
                         caches.temporal, expected, rtol=0, atol=0
                     )
+                    for c, w in windows:
+                        expected = torch.zeros_like(c)
+                        expected[:, owner] = w[:, source, steps - 1]
+                        torch.testing.assert_close(c, expected, rtol=0, atol=0)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
