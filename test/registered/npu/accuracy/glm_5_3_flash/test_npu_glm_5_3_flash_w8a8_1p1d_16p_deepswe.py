@@ -245,14 +245,12 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_DeepSWE(
     model_config = None
     datasets = ["deep_swe"]
     dataset_args = DEEPSWE_DATASET_ARGS
-    # Serial evaluation: agents share one deployment and the wall-clock budget
-    # is fixed (6h), so parallelism would change the throughput each agent
-    # sees. Measure accuracy one task at a time.
+    # Serial evaluation: agents share one deployment; keep one task at a time
+    # so the measured score does not depend on concurrent serving load.
     eval_batch_size = 1
-    # One 6h task per run (deployment + build + verifier lands around 7h),
-    # which fits the multi-node "Run test" step (540 min). Four tasks in
-    # series would take ~24h, so raise this only together with the step/job
-    # timeout (and split across runs if needed).
+    # One DeepSWE task per smoke run (agent budget 5400s plus build and
+    # verifier), which fits the multi-node "Run test" step (300 min). Raise
+    # together with the step timeout only when measuring more tasks.
     limit = 1
     # Per-request generation timeout forwarded to evalscope; 
     timeout = 7200

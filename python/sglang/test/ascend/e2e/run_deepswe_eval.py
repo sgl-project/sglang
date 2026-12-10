@@ -14,7 +14,6 @@ Config is passed in through environment variables by
 * ``DEEPSWE_DATASET_ARGS``  JSON blob forwarded as evalscope ``dataset_args``
 * ``DEEPSWE_LIMIT``     number of tasks to evaluate
 * ``DEEPSWE_EVAL_BATCH_SIZE``  number of DeepSWE tasks evaluated concurrently
-* ``DEEPSWE_AGENT_TIMEOUT_SEC``  per-trial agent budget (default 6h)
 * ``DEEPSWE_TIMEOUT``   dataset-level timeout forwarded to evalscope
 * ``DEEPSWE_API_KEY``   API key sent to the router (``EMPTY``)
 * ``METRICS_DATA_FILE`` shared-PVC directory for the evalscope report
@@ -221,36 +220,6 @@ _NETWORK_PATCH = (
     "    raise RuntimeError(f'failed to patch pier network policy: {exc}')\n"
 )
 
-# DeepSWE's official agent budget is 6 hours, but the dataset snapshot's
-# task.toml carries a shorter 5400s. pier resolves the per-trial timeout from
-# AgentConfig.override_timeout_sec first (times agent_timeout_multiplier), so
-# override it in the evalscope adapter to keep the official budget.
-AGENT_TIMEOUT_SEC = int(os.environ.get("DEEPSWE_AGENT_TIMEOUT_SEC", "21600"))
-
-
-def _agent_timeout_patch(timeout_sec):
-    # evalscope 1.15 imports AgentConfig inside `_run_pier_job`, so patching the
-    # pier module is what takes effect; newer evalscope versions bind the name
-    # at module import, so patch that alias too when it exists.
-    return (
-        "try:\n"
-        "    import pier.models.trial.config as _ptc\n"
-        "    _orig_agent_config = _ptc.AgentConfig\n"
-        "    def _agent_config(*args, **kwargs):\n"
-        f"        kwargs.setdefault('override_timeout_sec', {float(timeout_sec)})\n"
-        "        return _orig_agent_config(*args, **kwargs)\n"
-        "    _ptc.AgentConfig = _agent_config\n"
-        "    try:\n"
-        "        from evalscope.benchmarks.deep_swe import deep_swe_adapter as _dsa\n"
-        "        if hasattr(_dsa, 'AgentConfig'):\n"
-        "            _dsa.AgentConfig = _agent_config\n"
-        "    except Exception:\n"
-        "        pass\n"
-        f"    print('[env] pier agent timeout override: {timeout_sec}s')\n"
-        "except Exception as exc:\n"
-        "    raise RuntimeError(f'failed to patch pier agent timeout: {exc}')\n"
-    )
-
 
 def write_runner(config):
     config_json = json.dumps(config, ensure_ascii=False, indent=2)
@@ -259,7 +228,6 @@ def write_runner(config):
         "import json\n"
         "from evalscope import TaskConfig, run_task\n\n"
         f"{_NETWORK_PATCH}\n"
-        f"{_agent_timeout_patch(AGENT_TIMEOUT_SEC)}\n"
         f"config = json.loads('''{escaped}''')\n"
         "run_task(task_cfg=TaskConfig(**config))\n"
     )

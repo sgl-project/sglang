@@ -92,9 +92,7 @@ DEEPSWE_EVAL_NODE_ARCH = os.environ.get("DEEPSWE_EVAL_NODE_ARCH") or "amd64"
 DEEPSWE_EVAL_SCHEDULE_TIMEOUT = int(
     os.environ.get("DEEPSWE_EVAL_SCHEDULE_TIMEOUT") or "1200"
 )
-# The DeepSWE agent budget is 6h (official), so the pod must be allowed to run
-# well past that for the task image build, verifier and report collection.
-DEEPSWE_EVAL_RUN_TIMEOUT = int(os.environ.get("DEEPSWE_EVAL_RUN_TIMEOUT") or "28800")
+DEEPSWE_EVAL_RUN_TIMEOUT = int(os.environ.get("DEEPSWE_EVAL_RUN_TIMEOUT") or "14400")
 # Kubernetes-side safety net: if the router pod (or the whole runner) dies
 # before its finally-block deletion runs, kubelet still terminates the eval
 # pod once this many seconds pass, instead of leaving a dind pod holding an
