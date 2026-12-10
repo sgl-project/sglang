@@ -228,6 +228,12 @@ class PrefillServerInfo:
             int(self.prefill_http_port) if self.prefill_http_port is not None else None
         )
 
+    def negotiated_wire_version(self) -> WireVersion:
+        """The version negotiated with this prefill on /route."""
+        if self.header_ver is None:
+            return LEGACY_WIRE
+        return WireVersion(header_ver=self.header_ver, transport_ver=self.transport_ver)
+
 
 @dataclasses.dataclass
 class PrefillRankInfo:
@@ -1185,6 +1191,12 @@ class CommonKVManager(BaseKVManager):
         if isinstance(body, AbortNotification):
             self._fail_bootstrap_room(body.room)
         return False
+
+    def can_rebind_with(self, info: Optional[PrefillServerInfo]) -> bool:
+        """Whether the version negotiated with this prefill has the message a
+        decode rank sends to take a room over (late decode-rank binding)."""
+        version = LEGACY_WIRE if info is None else info.negotiated_wire_version()
+        return self.wire_codec.speaks(BootstrapRebind, version)
 
     def _rebind_bootstrap_room(self, room: int, endpoint: Tuple[str, int]) -> None:
         # Late decode-rank binding: another decode rank takes the room over
@@ -3520,9 +3532,7 @@ class CommonKVReceiver(BaseKVReceiver):
     def wire_version(self) -> WireVersion:
         """The version negotiated with this receiver's prefill on /route."""
         info = self.prefill_info
-        if info is None or info.header_ver is None:
-            return LEGACY_WIRE
-        return WireVersion(header_ver=info.header_ver, transport_ver=info.transport_ver)
+        return LEGACY_WIRE if info is None else info.negotiated_wire_version()
 
     def encode_to_prefill(self, body) -> List[bytes]:
         return self.kv_mgr.encode_shared(body, version=self.wire_version)
@@ -3530,7 +3540,7 @@ class CommonKVReceiver(BaseKVReceiver):
     def can_rebind(self) -> bool:
         """Whether the version negotiated with this receiver's prefill has the
         message another decode rank needs to take the room over."""
-        return self.kv_mgr.wire_codec.speaks(BootstrapRebind, self.wire_version)
+        return self.kv_mgr.can_rebind_with(self.prefill_info)
 
     @classmethod
     def _connect_to_bootstrap_server(cls, bootstrap_info: dict):

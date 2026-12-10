@@ -180,6 +180,14 @@ class DecodeRankBinder:
         for rid in [r for r, p in self.parked.items() if p.parked_at < cutoff]:
             del self.parked[rid]
 
+    def release(self, rid: str, *, room: Optional[int]) -> None:
+        """The home rank keeps a request it cannot move (its prefill's version
+        has no hand-over message): drop that attempt's copy now, not at its
+        TTL. No bind is counted: nothing was decided here."""
+        parked = self.parked.get(rid)
+        if parked is not None and parked.room == room:
+            del self.parked[rid]
+
     def drop(self, rid: Optional[str], *, abort_all: bool = False) -> None:
         """An abort passed through the controller. Like the schedulers' abort,
         the rid matches every parked rid it is a prefix of."""

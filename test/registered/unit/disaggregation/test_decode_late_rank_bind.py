@@ -53,7 +53,7 @@ from sglang.srt.managers.io_struct import (
     DecodeRankBindReq,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot, ZmqShmLoadSnapshotReader
-from sglang.srt.managers.scheduler_components.request_list import ListKind
+from sglang.srt.managers.scheduler_components.request_list import ListKind, move
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
@@ -226,6 +226,18 @@ class TestInFlightAccounting(CustomTestCase):
             binder.park(self.req(rid), 0, now=0.0)
         binder.drop("job")
         self.assertEqual(list(binder.parked), ["other"])
+
+    def test_release_drops_only_the_copy_of_its_own_attempt(self):
+        binder = _binder([0, 0])
+        binder.park(SimpleNamespace(rid="a", bootstrap_room=5), 0)
+        binder.release("a", room=6)
+        self.assertIn("a", binder.parked)
+        binder.release("a", room=5)
+        binder.release("gone", room=5)
+        self.assertEqual(binder.parked, {})
+        # Nothing was decided: no bind in flight, no counter moves.
+        self.assertEqual(binder.sent, [0, 0])
+        self.assertEqual(binder.num_unknown + binder.num_stay, 0)
 
     def test_a_question_takes_only_the_copy_of_its_own_attempt(self):
         binder = _binder([9, 0])
@@ -679,6 +691,30 @@ class TestController(CustomTestCase):
         ctl.round_robin_scheduler(_tokenized("a"))
         self.assertEqual(len(self.sent(ctl, 0)), 1)
 
+    def test_a_launcher_without_question_sockets_parks_nothing(self):
+        ctl = _controller(2)
+        ctl.parks_for_late_rank_bind = False
+        ctl.round_robin_scheduler(_tokenized("a"))
+        self.assertEqual(ctl.rank_binder.parked, {})
+        self.assertEqual(len(self.sent(ctl, 0)), 1)
+
+    def test_release_drops_the_copy_and_sends_no_answer(self):
+        ctl = _controller(2)
+        ctl._send_to_rank(0, _tokenized("a"))
+        ctl._send_to_rank(1, _tokenized("b", room=7))
+        ctl.handle_rank_bind(
+            DecodeRankBindReq(rid="a", home_rank=0, bootstrap_room=5, release=True)
+        )
+        # Another attempt's release leaves that copy alone.
+        ctl.handle_rank_bind(
+            DecodeRankBindReq(rid="b", home_rank=1, bootstrap_room=8, release=True)
+        )
+        self.assertEqual(list(ctl.rank_binder.parked), ["b"])
+        self.assertEqual(len(self.sent(ctl, 0)), 1)
+        self.assertEqual(len(self.sent(ctl, 1)), 1)
+        # No bind counted in flight on either rank.
+        self.assertEqual(ctl.rank_binder.sent, [0, 0])
+
     def test_home_is_told_to_keep_a_request_on_the_least_loaded_rank(self):
         ctl = _controller(3)
         ctl.loads = [_load(0, bound=1), _load(1, bound=5), _load(2, bound=5)]
@@ -758,6 +794,83 @@ class TestController(CustomTestCase):
         self.assertEqual(self.sent(ctl, 1), [abort])
 
 
+def _ray_stubs():
+    """Enough of ray to import the Ray launcher on a machine without it."""
+    import importlib.util
+    import types
+
+    if importlib.util.find_spec("ray") is not None:
+        return {}
+    fake_ray = types.ModuleType("ray")
+    fake_ray.remote = lambda obj: obj
+    fake_pg = types.ModuleType("ray.util.placement_group")
+    fake_pg.PlacementGroup = object
+    fake_sched = types.ModuleType("ray.util.scheduling_strategies")
+    fake_sched.PlacementGroupSchedulingStrategy = object
+    return {
+        "ray": fake_ray,
+        "ray.util": types.ModuleType("ray.util"),
+        "ray.util.placement_group": fake_pg,
+        "ray.util.scheduling_strategies": fake_sched,
+    }
+
+
+class TestRayLauncher(CustomTestCase):
+    """Ray actors get no question socket: they never ask, and the controller
+    parks nothing for them."""
+
+    def setUp(self):
+        super().setUp()
+        import sys
+
+        stubs = _ray_stubs()
+        modules = patch.dict(sys.modules, stubs)
+        modules.start()
+
+        def restore():
+            for name in list(sys.modules):
+                if stubs and (
+                    name == "sglang.srt.ray" or name.startswith("sglang.srt.ray.")
+                ):
+                    sys.modules.pop(name, None)
+            modules.stop()
+
+        self.addCleanup(restore)
+        from sglang.srt.ray.data_parallel_controller import RayDataParallelController
+
+        self.cls = RayDataParallelController
+
+    def test_plain_dp_ranks_get_no_question_socket_and_nothing_is_parked(self):
+        ctl = self.cls.__new__(self.cls)
+        ctl.workers = [None, None]
+        ctl.context = None
+        ctl._launch_ray_tp_group = Mock()
+        module = "sglang.srt.ray.data_parallel_controller"
+        port_args = SimpleNamespace(
+            tokenizer_ipc_name="t", detokenizer_ipc_name="d", instance_id="i"
+        )
+        fresh = lambda server_args: SimpleNamespace(
+            dp_rank_bind_ipc_name="ipc:///tmp/nobody-binds-this",
+            nccl_port=1,
+            scheduler_input_ipc_name="s",
+        )
+        with (
+            patch(
+                f"{module}.get_parallel",
+                return_value=SimpleNamespace(num_dp_ranks=2, node_rank=0),
+            ),
+            patch(f"{module}.PortArgs.init_new", side_effect=fresh),
+            patch(f"{module}.bind_port"),
+            patch(f"{module}.get_zmq_socket"),
+        ):
+            ctl.launch_dp_schedulers(SimpleNamespace(), port_args)
+        launched = [c.args[1] for c in ctl._launch_ray_tp_group.call_args_list]
+        self.assertEqual(len(launched), 2)
+        self.assertEqual({a.dp_rank_bind_ipc_name for a in launched}, {""})
+        self.assertFalse(self.cls.parks_for_late_rank_bind)
+        self.assertTrue(DataParallelController.parks_for_late_rank_bind)
+
+
 class TestQuerySocket(CustomTestCase):
     """The controller's socket sits on a port the OS picks; the port reaches the
     other nodes in the worker-port handshake."""
@@ -834,6 +947,7 @@ class TestWire(CustomTestCase):
     def test_messages_survive_the_msgpack_codec(self):
         for msg in (
             DecodeRankBindReq(rid="a", home_rank=3, prefill_dp_rank=2),
+            DecodeRankBindReq(rid="a", home_rank=3, bootstrap_room=4, release=True),
             DecodeRankBindOutput(rid="a", target_rank=5, moved_in=True),
         ):
             self.assertEqual(
@@ -907,6 +1021,42 @@ class TestEventLoop(CustomTestCase):
         # One bounded turn of the tokenizer, then the questions.
         self.assertEqual(order.index("bind"), 64)
         self.assertGreaterEqual(ctl.soft_watchdog.feed.call_count, 203)
+
+    def test_expiry_and_load_reports_get_a_turn_during_a_backlog(self):
+        ctl, tokenizer, _ = self.controller()
+        order = []
+        ctl._dispatch_from_tokenizer = lambda req: order.append("msg")
+        ctl.rank_binder = Mock(expire=lambda: order.append("expire"))
+        reader = Mock(spec=ZmqShmLoadSnapshotReader)
+        reader.poll.side_effect = lambda: order.append("poll")
+        ctl.load_snapshot_reader = reader
+        # A tokenizer that keeps 64 more requests queued for every turn.
+        sock = ctl.recv_from_tokenizer
+        turns = []
+
+        def recv(_sock, flags=0):
+            if not turns or turns[-1] == 64:
+                if len(turns) == 4:
+                    raise self.zmq.ZMQError()
+                turns.append(0)
+            turns[-1] += 1
+            return AbortReq(rid="x")
+
+        with patch(
+            "sglang.srt.managers.data_parallel_controller.sock_recv",
+            side_effect=lambda s, flags=0: (
+                recv(s, flags)
+                if s is sock
+                else (_ for _ in ()).throw(self.zmq.ZMQError())
+            ),
+        ):
+            ctl._serve_ready_sockets()
+        self.assertEqual(order.count("msg"), 4 * 64)
+        # Before every turn of 64, and once more for the turn that finds none.
+        for turn in range(5):
+            start = turn * 66
+            self.assertEqual(order[start : start + 2], ["expire", "poll"])
+        self.assertEqual(order.count("expire"), 5)
 
     def test_owned_load_reports_are_drained_as_they_arrive(self):
         ctl, _, _ = self.controller()
@@ -983,8 +1133,22 @@ class TestDecodeRank(CustomTestCase):
         ):
             queue._update_handshake_waiters()
 
-    def test_a_prefill_that_cannot_move_the_room_is_not_asked_about(self):
+    def test_a_prefill_that_cannot_move_the_room_releases_the_copy_once(self):
         entry = self.entry()
+        entry.kv_receiver.can_rebind.return_value = False
+        queue = self.queue_with(entry, rank=4)
+        self.poll(queue)
+        self.poll(queue)
+        self.assertEqual(
+            self.questions,
+            [DecodeRankBindReq(rid="a", home_rank=4, bootstrap_room=1, release=True)],
+        )
+        self.assertTrue(entry.waiting_for_input)
+        self.assertFalse(entry.rank_bind_pending)
+        self.assertEqual(queue._rank_bind_pending, {})
+
+    def test_a_late_bound_request_neither_asks_nor_releases(self):
+        entry = self.entry(late_bound=True)
         entry.kv_receiver.can_rebind.return_value = False
         queue = self.queue_with(entry)
         self.poll(queue)
@@ -1067,7 +1231,8 @@ class TestDecodeRank(CustomTestCase):
         queue._create_receiver_and_enqueue = Mock(return_value=entry)
         queue._init_receiver = Mock()
         queue.kv_manager = SimpleNamespace(
-            prefill_info_table={"prefill:8998": SimpleNamespace(dp_size=4)}
+            prefill_info_table={"prefill:8998": SimpleNamespace(dp_size=4)},
+            can_rebind_with=lambda info: True,
         )
         queue.on_rank_bind(
             DecodeRankBindOutput(
@@ -1097,6 +1262,67 @@ class TestDecodeRank(CustomTestCase):
         self.assertEqual(self.questions, [])
         self.assertTrue(entry.waiting_for_input)
 
+    def add_moved_in(self, queue, entry):
+        queue.on_rank_bind(
+            DecodeRankBindOutput(
+                rid="a", bootstrap_room=1, target_rank=7, moved_in=True
+            )
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.decode.is_unadmitted_reject",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.disaggregation.decode._is_fake_transfer",
+                return_value=False,
+            ),
+        ):
+            queue.add(entry.req)
+
+    def test_moved_in_request_renegotiates_a_version_that_cannot_rebind(self):
+        # The target cached tv1 for this prefill before it was upgraded; home
+        # negotiated tv2 afterwards and moved the request here.
+        queue = self.queue_with(rank=7)
+        queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
+        entry = self.entry()
+        table = {
+            "prefill:8998": SimpleNamespace(dp_size=4, transport_ver=1),
+            "other:8998": SimpleNamespace(dp_size=4, transport_ver=1),
+        }
+        read_at_construction = []
+
+        def create_receiver(req, **kwargs):
+            read_at_construction.append(dict(table))
+            move([entry], queue.queue)
+            return entry
+
+        queue._create_receiver_and_enqueue = create_receiver
+        queue._init_receiver = Mock()
+        fresh = SimpleNamespace(dp_size=4, transport_ver=2)
+        queue.kv_manager = SimpleNamespace(
+            prefill_info_table=table,
+            can_rebind_with=lambda info: info.transport_ver == 2,
+            try_ensure_parallel_info=lambda addr: (
+                table.setdefault(addr, fresh) is not None
+            ),
+        )
+        self.add_moved_in(queue, entry)
+        # Dropped before the receiver exists; other prefills keep theirs.
+        self.assertNotIn("prefill:8998", read_at_construction[0])
+        self.assertIn("other:8998", table)
+        self.assertTrue(entry.kv_receiver.rebind)
+        self.assertTrue(entry.awaiting_prefill_dp_rank)
+        queue._init_receiver.assert_not_called()
+        # The slow path asks /route again and inits with the new version.
+        queue._ensure_last_attempt_time = {}
+        queue._ensure_retry_count = {}
+        queue._ensure_retry_interval = 0
+        queue._prefill_dp_rank_queries = {}
+        queue._resolve_pending_reqs()
+        self.assertIs(table["prefill:8998"], fresh)
+        queue._init_receiver.assert_called_once_with(entry, 2)
+
     def test_request_that_arrives_normally_is_not_marked(self):
         queue = self.queue_with(rank=7)
         queue._check_if_req_exceed_kv_capacity = Mock(return_value=False)
@@ -1105,7 +1331,8 @@ class TestDecodeRank(CustomTestCase):
         queue._create_receiver_and_enqueue = Mock(return_value=entry)
         queue._init_receiver = Mock()
         queue.kv_manager = SimpleNamespace(
-            prefill_info_table={"prefill:8998": SimpleNamespace(dp_size=4)}
+            prefill_info_table={"prefill:8998": SimpleNamespace(dp_size=4)},
+            can_rebind_with=lambda info: True,
         )
         with (
             patch(

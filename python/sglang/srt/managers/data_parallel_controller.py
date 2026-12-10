@@ -180,6 +180,9 @@ class DataParallelController:
 
     # Late decode-rank binding; set in __init__ when enabled.
     rank_binder: DecodeRankBinder | None = None
+    # Off for a launcher whose schedulers get no question socket: nobody would
+    # ask for the copies, which would then sit here until their TTL.
+    parks_for_late_rank_bind: bool = True
     recv_rank_bind: zmq.Socket | None = None
     _rank_bind_port: int = 0
     _rank_bind_host: str = "127.0.0.1"
@@ -530,6 +533,7 @@ class DataParallelController:
         """Send a work request to one rank, parking a copy for a late bind."""
         if (
             self.rank_binder is not None
+            and self.parks_for_late_rank_bind
             and getattr(req, "bootstrap_room", None) is not None
             and getattr(req, "rid", None)
             and not is_health_check_generate_req(req)
@@ -549,6 +553,10 @@ class DataParallelController:
 
     def handle_rank_bind(self, query: DecodeRankBindReq) -> None:
         binder = self.rank_binder
+        if query.release:
+            # Home keeps a request it cannot move: drop the copy, no answer.
+            binder.release(query.rid, room=query.bootstrap_room)
+            return
         home = query.home_rank
         self._refresh_rank_binder()
         # Not a retiring slot: it takes no new requests.
@@ -1195,11 +1203,15 @@ class DataParallelController:
         return True
 
     def _serve_ready_sockets(self) -> None:
-        """Drain the sockets in bounded turns, so neither starves the other."""
-        if self._drains_load_reports():
-            self.load_snapshot_reader.poll()
+        """Drain the sockets in bounded turns, so neither starves the other.
+        Each turn also expires parked copies (rate-limited inside) and drains
+        the load reports (non-blocking), so a busy ingress delays neither."""
         more = True
         while more:
+            if self.rank_binder is not None:
+                self.rank_binder.expire()
+            if self._drains_load_reports():
+                self.load_snapshot_reader.poll()
             more = self._drain(self.recv_from_tokenizer, self._dispatch_from_tokenizer)
             if self.recv_rank_bind is not None:
                 more = self._drain(self.recv_rank_bind, self.handle_rank_bind) or more
@@ -1215,6 +1227,7 @@ class DataParallelController:
         while True:
             self.soft_watchdog.feed()
             if self.rank_binder is not None:
+                # Also when idle: copies expire with no traffic at all.
                 self.rank_binder.expire()
             if not poller.poll(poll_timeout_ms):
                 continue

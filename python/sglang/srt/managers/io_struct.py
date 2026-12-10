@@ -2740,6 +2740,9 @@ class DecodeRankBindReq(BaseReq, kw_only=True):
     # Tells this attempt from an earlier one that used the same rid.
     bootstrap_room: Optional[int] = None
     prefill_dp_rank: Optional[int] = None
+    # Not a question: the rank keeps the request (its prefill cannot hand the
+    # room over), so the controller drops its parked copy and sends no answer.
+    release: bool = False
 
 
 class DecodeRankBindOutput(BaseReq, kw_only=True):

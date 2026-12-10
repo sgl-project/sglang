@@ -1245,6 +1245,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req.retraction_mb_id = None
             move([req], self.retracted_queue)
         else:
+            if moved_in:
+                self._drop_prefill_info_that_cannot_rebind(req)
             decode_req = self._create_receiver_and_enqueue(
                 req, is_rebootstrap=is_rebootstrap
             )
@@ -1296,6 +1298,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return self._build_decode_prefix_match(
             req, result, max_prefix_len=max_prefix_len
         )
+
+    def _drop_prefill_info_that_cannot_rebind(self, req: Req) -> None:
+        """A moved-in request takes the room over with BOOTSTRAP_REBIND. This
+        rank may hold a version negotiated before the prefill was upgraded,
+        one without the message, while the home rank negotiated a newer one.
+        Drop that entry: the request then takes the slow path, which asks the
+        prefill's /route again before the receiver's init() reads the table."""
+        addr = _bootstrap_addr(req)
+        table = self.kv_manager.prefill_info_table
+        info = table.get(addr)
+        if info is not None and not self.kv_manager.can_rebind_with(info):
+            table.pop(addr, None)
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
         prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
@@ -1582,9 +1596,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if poll == KVPoll.Bootstrapping:
                 pass
             elif poll == KVPoll.WaitingForInput:
-                if late_rank_bind and self._needs_rank_bind(decode_req):
-                    self._ask_rank_bind(decode_req)
-                elif not (late_rank_bind and decode_req.rank_bind_pending):
+                if late_rank_bind and self._may_rank_bind(decode_req):
+                    if decode_req.kv_receiver.can_rebind():
+                        self._ask_rank_bind(decode_req)
+                    else:
+                        # The prefill cannot move the room: stay here, and let
+                        # the controller drop its copy now.
+                        self._release_rank_bind(decode_req)
+                if not (late_rank_bind and decode_req.rank_bind_pending):
                     decode_req.waiting_for_input = True
                     decode_req.req.time_stats.set_bootstrap_done_time()
             elif poll == KVPoll.Failed:
@@ -1764,7 +1783,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, prefill_dp_rank in resolved:
             self._init_receiver(decode_req, prefill_dp_rank)
 
-    def _needs_rank_bind(self, decode_req: DecodeRequest) -> bool:
+    def _may_rank_bind(self, decode_req: DecodeRequest) -> bool:
+        """A request the controller parked a copy of, at its first readiness."""
         return (
             not decode_req.late_bound
             and not decode_req.rank_bind_pending
@@ -1774,8 +1794,18 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not keeps_home_rank(decode_req.req)
             # No socket to the controller (e.g. not launched by it).
             and self.scheduler._rank_bind_socket is not None
-            # The prefill must know the message that moves the room.
-            and decode_req.kv_receiver.can_rebind()
+        )
+
+    def _release_rank_bind(self, decode_req: DecodeRequest) -> None:
+        """Tell the DP controller this rank keeps the request; no answer."""
+        req = decode_req.req
+        self.scheduler.send_rank_bind_query(
+            DecodeRankBindReq(
+                rid=req.rid,
+                home_rank=self.scheduler.dp_rank_for_bind,
+                bootstrap_room=req.bootstrap_room,
+                release=True,
+            )
         )
 
     def _ask_rank_bind(self, decode_req: DecodeRequest) -> None:
