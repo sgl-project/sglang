@@ -10,12 +10,18 @@ import torch
 
 from sglang.srt.configs.nemotron_decision import nemotron_decision_state_end_token_id
 from sglang.srt.environ import envs
+from sglang.srt.layers.linear import LinearBase
+from sglang.srt.layers.quantization.fp8_utils import apply_fp8_linear_bmm_flashinfer
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp8LinearMethod,
+    ModelOptMixedPrecisionConfig,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.ministral3 import Ministral3ForCausalLM, Ministral3Model
 from sglang.srt.runtime_context import get_buffer, get_exec
-from sglang.srt.utils.device import is_sm100_supported
+from sglang.srt.utils.device import get_device_sm, is_sm100_supported
 
 
 class _PackedFA4Call(msgspec.Struct):
@@ -44,12 +50,13 @@ def _expand_ranges(ranges, size, *, dtype, device):
 
 
 class PackedDecisionAttention:
-    def __init__(self, *, use_fa4=False, deterministic=False):
+    def __init__(self, *, use_fa4=False, deterministic=False, disable_split_kv=False):
         self.active = False
         self.wrapper = None
         self.needs_plan = False
         self.use_fa4 = use_fa4
         self.deterministic = deterministic
+        self.disable_split_kv = deterministic or disable_split_kv
         self.fa4_kernel = None
         self.fa4_keys = None
         self.fa4_values = None
@@ -134,7 +141,7 @@ class PackedDecisionAttention:
                 q_data_type=q.dtype,
                 kv_data_type=k.dtype,
                 # KV splits can exhaust the workspace for long shared states.
-                disable_split_kv=self.deterministic,
+                disable_split_kv=self.disable_split_kv,
             )
             self.needs_plan = False
         total_tokens = q.shape[0]
@@ -292,10 +299,20 @@ class NemotronForDecision(Ministral3ForCausalLM):
 class NemotronDecisionModel(Ministral3Model):
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__(config=config, quant_config=quant_config, prefix=prefix)
+        use_sm120_packed_fp8 = (
+            isinstance(quant_config, ModelOptMixedPrecisionConfig)
+            and get_device_sm() == 120
+            and {"NVFP4", "FP8"}.issubset(
+                layer_config.get("quant_algo", "").upper()
+                for layer_config in quant_config.quantized_layers.values()
+            )
+        )
         deterministic = get_exec().deterministic.enable_deterministic_inference
         # The loader sets the model dtype during construction.
         self.packed_attention = PackedDecisionAttention(
             deterministic=deterministic,
+            # Changing the number of questions can change FlashInfer's KV splits.
+            disable_split_kv=use_sm120_packed_fp8,
             use_fa4=(
                 (
                     quant_config is None
@@ -321,6 +338,20 @@ class NemotronDecisionModel(Ministral3Model):
                 quant_config=quant_config,
                 prefix=add_prefix(f"layers.{old.layer_id}.self_attn.attn", prefix),
             )
+            if use_sm120_packed_fp8:
+                for module in layer.modules():
+                    if isinstance(module, LinearBase) and isinstance(
+                        module.quant_method, ModelOptFp8LinearMethod
+                    ):
+                        module.quant_method.apply_static_fp8_bmm = (
+                            self._apply_packed_fp8_bmm
+                        )
+
+    def _apply_packed_fp8_bmm(self, **kwargs):
+        # FlashInfer can choose a different FP8 reduction as packed rows grow.
+        return apply_fp8_linear_bmm_flashinfer(
+            **kwargs, use_torch_scaled_mm=self.packed_attention.active
+        )
 
     def forward(
         self,

@@ -1,12 +1,13 @@
 import math
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.models.ministral3 import Ministral3Model
 from sglang.srt.models.nemotron_decision import (
@@ -25,6 +26,83 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b
 
 
 class TestPackedDecisionAttention(CustomTestCase):
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "requires SM120",
+    )
+    def test_sm120_mixed_precision_attention_keeps_existing_questions_exact(self):
+        def init_without_weights(model, **kwargs):
+            torch.nn.Module.__init__(model)
+            model.layers = []
+            model.start_layer = model.end_layer = 0
+
+        def mixed_config(*algorithms):
+            return Mock(
+                spec=ModelOptMixedPrecisionConfig,
+                quantized_layers={
+                    f"layers.{index}.mlp.down_proj": {"quant_algo": algorithm}
+                    for index, algorithm in enumerate(algorithms)
+                },
+            )
+
+        with (
+            patch.object(Ministral3Model, "__init__", init_without_weights),
+            patch(
+                "sglang.srt.models.nemotron_decision.get_exec",
+                return_value=SimpleNamespace(
+                    deterministic=SimpleNamespace(enable_deterministic_inference=False)
+                ),
+            ),
+        ):
+            for algorithms in (("NVFP4", "MXFP8"), ("FP8", "MXFP8")):
+                with self.subTest(algorithms=algorithms):
+                    model = NemotronDecisionModel(
+                        config=None, quant_config=mixed_config(*algorithms)
+                    )
+                    self.assertFalse(model.packed_attention.disable_split_kv)
+            model = NemotronDecisionModel(
+                config=None, quant_config=mixed_config("NVFP4", "FP8")
+            )
+        packed = model.packed_attention
+        layout = [80, 194, 73, 77, 84, 74]
+        positions = torch.arange(sum(layout), device="cuda")
+        generator = torch.Generator(device="cuda").manual_seed(17)
+        q, k, v = (
+            torch.randn(
+                len(positions),
+                heads,
+                128,
+                dtype=torch.bfloat16,
+                device="cuda",
+                generator=generator,
+            )
+            for heads in (32, 8, 8)
+        )
+        layer = SimpleNamespace(
+            tp_q_head_num=32,
+            tp_k_head_num=8,
+            tp_v_head_num=8,
+            head_dim=128,
+            v_head_dim=128,
+            scaling=1 / math.sqrt(128),
+        )
+
+        def read(question_lengths):
+            count = sum(question_lengths)
+            packed.prepare(
+                SimpleNamespace(
+                    decision_layouts=[question_lengths], extend_seq_lens_cpu=[count]
+                ),
+                positions[:count].clone(),
+            )
+            return packed.run(q[:count], k[:count], v[:count], layer)
+
+        four_questions = read(layout[:-1])
+        five_questions = read(layout)
+        torch.testing.assert_close(
+            four_questions, five_questions[: len(four_questions)], atol=0, rtol=0
+        )
+
     def test_both_layouts_keep_bidirectional_attention_and_training_window(self):
         for layout in ("state_sees_own_question", "state_sees_no_questions"):
             with self.subTest(layout=layout):

@@ -538,6 +538,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         self.quant_config = quant_config
         self.cutlass_fp8_supported = cutlass_fp8_supported()
         self.enable_flashinfer_bmm = flashinfer_per_tensor_fp8_supported()
+        self.apply_static_fp8_bmm = apply_fp8_linear_bmm_flashinfer
         self.use_marlin = False
         if is_cuda():
             self.use_marlin = (
@@ -672,7 +673,7 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             if output is not None:
                 return output
         if layer.use_flashinfer_bmm:
-            return apply_fp8_linear_bmm_flashinfer(
+            return self.apply_static_fp8_bmm(
                 input=x,
                 weight=layer.weight,
                 weight_scale=layer.weight_scale,
