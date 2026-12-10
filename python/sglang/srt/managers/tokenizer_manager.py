@@ -1646,11 +1646,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                                 "Encoder embedding not available, "
                                 "falling back to local mm processing"
                             )
-                        mm_inputs = await self.mm_processor.process_mm_data_async(
-                            image_data=obj.image_data,
-                            audio_data=obj.audio_data,
-                            input_text=mm_processor_input,
-                            request_obj=obj,
+                        mm_inputs = await self._process_mm_data_locally(
+                            obj, mm_processor_input
                         )
                 elif (
                     get_disagg().language_only
@@ -1663,11 +1660,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     _reject_local_mm_without_encoder(
                         mm_needs_remote_encoder=self.mm_needs_remote_encoder
                     )
-                    mm_inputs = await self.mm_processor.process_mm_data_async(
-                        image_data=obj.image_data,
-                        audio_data=obj.audio_data,
-                        input_text=mm_processor_input,
-                        request_obj=obj,
+                    mm_inputs = await self._process_mm_data_locally(
+                        obj, mm_processor_input
                     )
 
                 if mm_inputs and mm_inputs.input_ids is not None:
@@ -1710,6 +1704,21 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
+
+    async def _process_mm_data_locally(self, obj, prompt):
+        mm_inputs = await self.mm_processor.process_mm_data_async(
+            image_data=obj.image_data,
+            audio_data=obj.audio_data,
+            input_text=prompt,
+            request_obj=obj,
+        )
+        if has_valid_data(obj.audio_data) and (
+            mm_inputs is None or not any(item.is_audio() for item in mm_inputs.mm_items)
+        ):
+            raise ValueError(
+                f"Audio inputs are not supported by {self.served_model_name}"
+            )
+        return mm_inputs
 
     @staticmethod
     def _normalize_mm_content_hashes(obj: GenerateReqInput) -> None:
