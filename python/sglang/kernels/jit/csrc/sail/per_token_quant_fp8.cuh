@@ -671,13 +671,18 @@ void per_token_quant_fp8(tvm::ffi::TensorView input, tvm::ffi::TensorView output
   TensorMatcher({MOutput, K}).with_dtype<fp8_e4m3_t>().with_device(device).verify(output_q);
   TensorMatcher({MOutput, 1}).with_dtype<float>().with_device(device).verify(output_s);
 
-  CHECK_HOST(M.unwrap() > 0) << "per_token_quant_fp8: num_tokens must be positive";
+  CHECK_HOST(M.unwrap() >= 0) << "per_token_quant_fp8: num_tokens must be nonnegative";
   CHECK_HOST(MOutput.unwrap() >= M.unwrap())
       << "per_token_quant_fp8: output buffers must have at least " << M.unwrap() << " rows, got " << MOutput.unwrap();
   CHECK_HOST(K.unwrap() > 0 && K.unwrap() % 4 == 0)
       << "per_token_quant_fp8: hidden_dim must be positive and divisible by 4, got " << K.unwrap();
   CHECK_HOST(M.unwrap() <= UINT32_MAX && K.unwrap() <= UINT32_MAX)
       << "per_token_quant_fp8: dimensions exceed uint32 indexing";
+
+  // Empty DP ranks still participate in DeepEP collectives; quantization must not launch a zero-sized grid.
+  if (M.unwrap() == 0) {
+    return;
+  }
 
   const uint32_t num_tokens = static_cast<uint32_t>(M.unwrap());
   const uint32_t hidden_dim = static_cast<uint32_t>(K.unwrap());

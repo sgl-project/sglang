@@ -505,9 +505,18 @@ class SailIndexer(Indexer):
     @staticmethod
     def _paged_query_owners(forward_batch, metadata, rows, device):
         owners = metadata.get_token_to_batch_idx()
-        if owners is None and forward_batch.forward_mode.is_decode_or_idle():
-            # Decode has one query per request, including graph-padding rows.
-            # Construct owners on-device so capture never copies a CPU lengths list.
+        speculative = (
+            forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_draft_extend_v2()
+        )
+        # Captured metadata has one entry per query; eager metadata has one per request.
+        query_rows = speculative and (
+            len(metadata.get_dsa_extend_len_cpu()) != forward_batch.batch_size
+        )
+        if owners is None and (
+            forward_batch.forward_mode.is_decode_or_idle() or query_rows
+        ):
+            # Construct row indices on-device to avoid pageable H2D copies during capture.
             owners = torch.arange(rows, dtype=torch.int32, device=device)
         elif owners is None:
             extends = torch.tensor(
@@ -520,12 +529,12 @@ class SailIndexer(Indexer):
             )
         else:
             owners = owners[:rows].to(torch.int32)
-        # Shared speculative tables expand to fixed draft capacity; Q may contain variable-length requests.
-        speculative = (
-            forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
+        # Only request-level owners need the fixed draft stride; query rows are already expanded.
+        stride = (
+            get_spec().speculative_num_draft_tokens
+            if speculative and not query_rows
+            else 1
         )
-        stride = get_spec().speculative_num_draft_tokens if speculative else 1
         return owners, owners * stride
 
     def _get_topk_paged(self, forward_batch, layer_id, q_fp8, weights, metadata):

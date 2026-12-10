@@ -9,10 +9,10 @@ import torch
 
 from sglang.kernels.ops.attention.dsa.sail.topk import topk_prefill_bf16
 from sglang.srt.environ import envs
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_ppu_ci(est_time=60, suite="extra-test-1-gpu-ppu")
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -140,7 +140,8 @@ def test_paged_query_owners_preserve_variable_request_lengths(
         get_dsa_extend_len_cpu=lambda: [0, 2, 1],
     )
     batch = SimpleNamespace(
-        forward_mode=ForwardMode.TARGET_VERIFY if speculative else ForwardMode.EXTEND
+        forward_mode=ForwardMode.TARGET_VERIFY if speculative else ForwardMode.EXTEND,
+        batch_size=3,
     )
     with patch(
         "sglang.srt.hardware_backend.sail.attention.dsa_indexer.get_spec",
@@ -151,6 +152,173 @@ def test_paged_query_owners_preserve_variable_request_lengths(
     torch.testing.assert_close(
         table_rows, expected * (4 if speculative else 1), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("batch_size", [0, 1, 10])
+@pytest.mark.parametrize("mode", ["TARGET_VERIFY", "DRAFT_EXTEND_V2"])
+@pytest.mark.parametrize("explicit_owners", [False, True])
+def test_paged_speculative_capture_query_rows_graph_replay(
+    batch_size, mode, explicit_owners
+):
+    from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+        SailDSAIndexerMetadata,
+    )
+    from sglang.srt.hardware_backend.sail.attention.dsa_indexer import SailIndexer
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    draft_tokens = 6
+    rows = batch_size * draft_tokens
+    supplied = torch.arange(rows, dtype=torch.int32, device="cuda")
+    table = torch.arange(rows * 2, dtype=torch.int32, device="cuda").view(rows, 2)
+    metadata = SailDSAIndexerMetadata(
+        attn_metadata=SimpleNamespace(
+            real_page_table=table,
+            dsa_extend_seq_lens_list=[1] * rows,
+            token_to_batch_idx=supplied if explicit_owners else None,
+        ),
+        topk_transform_method=TopkTransformMethod.PAGED,
+    )
+    batch = SimpleNamespace(
+        forward_mode=getattr(ForwardMode, mode), batch_size=batch_size
+    )
+    output = torch.empty_like(table)
+
+    def run():
+        _, table_rows = SailIndexer._paged_query_owners(
+            batch, metadata, rows, table.device
+        )
+        output.copy_(metadata.get_page_table_64().index_select(0, table_rows.long()))
+
+    with patch(
+        "sglang.srt.hardware_backend.sail.attention.dsa_indexer.get_spec",
+        return_value=SimpleNamespace(speculative_num_draft_tokens=draft_tokens),
+    ):
+        _, table_rows = SailIndexer._paged_query_owners(
+            batch, metadata, rows, table.device
+        )
+        # Check indices on the host first so a failing regression cannot poison later GPU tests.
+        torch.testing.assert_close(table_rows.cpu(), supplied.cpu(), rtol=0, atol=0)
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        table.add_(100)
+        if explicit_owners:
+            supplied.copy_(supplied.flip(0))
+        for _ in range(2):
+            graph.replay()
+            expected = (
+                table.index_select(0, supplied.long()) if explicit_owners else table
+            )
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["TARGET_VERIFY", "DRAFT_EXTEND_V2"])
+@pytest.mark.parametrize("chunk_rows", [2, 12])
+def test_sail_kpool_speculative_capture_paged_graph_replay(mode, chunk_rows):
+    from sglang.srt.hardware_backend.sail.attention.dsa_backend import (
+        SailDSAIndexerMetadata,
+    )
+    from sglang.srt.hardware_backend.sail.attention.dsa_indexer import SailIndexerKPool
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    batch_size, draft_tokens, rows, kpool = 2, 6, 12, 4
+    table_64 = torch.arange(8, dtype=torch.int32, device="cuda").view(2, 4)
+    table_64 = table_64.repeat_interleave(draft_tokens, dim=0)
+    table_1 = (
+        (table_64[:, :, None] * 64 + torch.arange(64, device="cuda")).flatten(1).int()
+    )
+    lengths = torch.arange(63, 75, dtype=torch.int32, device="cuda")
+    lengths[:draft_tokens] = 0
+    attn = SimpleNamespace(
+        real_page_table=table_64,
+        page_table_1=table_1,
+        dsa_seqlens_expanded=lengths,
+        dsa_extend_seq_lens_list=[1] * rows,
+        token_to_batch_idx=None,
+        kpool_write_plan=None,
+        pooled_index_kpool=1,
+        pooled_cache_seqlens_int32=None,
+        pooled_real_page_table=None,
+        pooled_paged_mqa_schedule_metadata=None,
+        pooled_topk_v2_plan=None,
+    )
+    metadata = SailDSAIndexerMetadata(attn, TopkTransformMethod.PAGED)
+    indexer = SailIndexerKPool.__new__(SailIndexerKPool)
+    torch.nn.Module.__init__(indexer)
+    indexer.index_kpool, indexer.index_topk, indexer.head_dim = kpool, 2048, 128
+    indexer.logits_with_pp_recv = False
+    cache = torch.zeros(2, 64 * 132, dtype=torch.uint8, device="cuda")
+    pool = SimpleNamespace(
+        index_page_size=64,
+        get_broadcastable_index_k_with_scale_buffer=lambda layer_id: cache,
+    )
+    q = torch.zeros(rows + 2, 32, 128, dtype=torch.float8_e4m3fn, device="cuda")
+    q[:, 0, 0] = torch.arange(rows + 2, device="cuda")
+    weights = torch.ones(rows + 2, 32, 1, device="cuda")
+    batch = SimpleNamespace(
+        forward_mode=getattr(ForwardMode, mode), batch_size=batch_size
+    )
+    seen_tables = torch.empty(rows, 1, dtype=torch.int32, device="cuda")
+    seen_contexts = torch.empty(rows, 1, dtype=torch.int32, device="cuda")
+    output = torch.empty(
+        rows + 2, indexer.topk_output_width, dtype=torch.int32, device="cuda"
+    )
+
+    def logits(q, cache, gate, contexts, tables, schedule, width):
+        row_ids = q[:, 0, 0, 0].long()
+        seen_tables.index_copy_(0, row_ids, tables)
+        seen_contexts.index_copy_(0, row_ids, contexts)
+        return (
+            torch.arange(width, dtype=torch.float32, device=q.device)
+            .expand(q.shape[0], -1)
+            .contiguous()
+        )
+
+    def run():
+        output.copy_(indexer._get_topk_paged(batch, 3, q, weights, metadata))
+
+    with (
+        envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        patch(
+            "sglang.srt.hardware_backend.sail.attention.dsa_indexer.get_spec",
+            return_value=SimpleNamespace(speculative_num_draft_tokens=draft_tokens),
+        ),
+        patch(
+            "sglang.srt.hardware_backend.sail.attention.dsa_indexer.get_token_to_kv_pool",
+            return_value=pool,
+        ),
+        patch.object(SailIndexerKPool, "_logits_chunk_rows", return_value=chunk_rows),
+        patch(
+            "sglang.srt.hardware_backend.sail.attention.dsa_indexer.paged_mqa_logits",
+            logits,
+        ),
+    ):
+        # Replace only MQA scoring; keep real page-table compression, owners, fused TopK and graphs.
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run()
+        table_64.add_(8)
+        table_1.add_(8 * 64)
+        lengths.copy_(torch.arange(60, 72, dtype=torch.int32, device="cuda"))
+        lengths[:draft_tokens] = 0
+        for _ in range(2):
+            graph.replay()
+            torch.testing.assert_close(
+                seen_tables, table_64[:, :1] // kpool, rtol=0, atol=0
+            )
+            torch.testing.assert_close(
+                seen_contexts[:, 0], lengths // kpool, rtol=0, atol=0
+            )
+            for row, length in enumerate(lengths.cpu().tolist()):
+                selected = output[row][output[row] >= 0].sort().values
+                torch.testing.assert_close(
+                    selected, table_1[row, :length].sort().values, rtol=0, atol=0
+                )
+            assert (output[rows:] == -1).all()
 
 
 @pytest.mark.parametrize("explicit_owners", [False, True])
