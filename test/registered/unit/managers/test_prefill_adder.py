@@ -4,17 +4,17 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-import sglang.srt.managers.schedule_policy as schedule_policy
+import sglang.srt.managers.scheduler_components.prefill_admission as prefill_admission
 from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
-    SchedulePolicy,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -292,7 +292,7 @@ class TestPrefillAdder(CustomTestCase):
         """The continuation's chunk limit leaves room for the shorter waiting
         requests, encoder replay rows of a hit included, so each is admitted
         whole beside it."""
-        policy = SchedulePolicy(
+        planner = SchedulePlanner(
             policy="shortest-prefill-first",
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
@@ -321,7 +321,7 @@ class TestPrefillAdder(CustomTestCase):
                         req.origin_input_ids = list(range(length))
                         req.full_untruncated_fill_ids = list(range(length))
                         req.num_matched_prefix_tokens = 0
-                adder.chunked_req_limit = policy.shortest_prefill_chunk_limit(
+                adder.chunked_req_limit = planner.chunked_req_limit(
                     continuation,
                     waiting,
                     adder.rem_chunk_tokens,
@@ -455,7 +455,7 @@ class TestPrefillAdder(CustomTestCase):
                     supports_prefix_sharing=supports_prefix_sharing,
                 ),
                 patch.object(
-                    schedule_policy, "_use_exact_chunk_fill", return_value=True
+                    prefill_admission, "_use_exact_chunk_fill", return_value=True
                 ),
             ):
                 self.mock_tree_cache.supports_mamba.return_value = supports_mamba
@@ -508,7 +508,7 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(result, AddReqResult.OTHER)
                     self.assertEqual(adder.can_run_list, [])
                     continue
-                replay = schedule_policy.encoder_swa_replay.replay_len(prefix_len)
+                replay = prefill_admission.encoder_swa_replay.replay_len(prefix_len)
                 self.assertGreater(req.extend_len, 0)
                 self.assertLessEqual(req.extend_len + replay, rem_chunk)
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
@@ -1126,7 +1126,7 @@ class TestPrefillAdder(CustomTestCase):
     def _build_mamba_restore_admission(self, *, holds_state, available_slots):
         self.mock_token_allocator = self.create_token_allocator(available_size=100_000)
         self.mock_tree_cache = self.create_tree_cache()
-        self.mock_tree_cache.mock_add_spec(schedule_policy.UnifiedRadixCache)
+        self.mock_tree_cache.mock_add_spec(prefill_admission.UnifiedRadixCache)
         self.mock_tree_cache.linker = None
         self.mock_tree_cache.buffer_pipeline = MagicMock()
         allocator = self.mock_token_allocator

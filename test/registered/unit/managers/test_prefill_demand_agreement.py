@@ -11,7 +11,7 @@ import torch
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
 from sglang.srt.mem_cache.base_prefix_cache import (
