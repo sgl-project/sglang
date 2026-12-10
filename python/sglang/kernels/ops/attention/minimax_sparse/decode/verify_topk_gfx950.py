@@ -1082,7 +1082,6 @@ def cp_verify_exchange(
     IPC and merge this rank's head: [1, rows, topk] int32, as verify_topk_idx."""
     heads, rows, head_dim = q_heads.shape
     assert rows <= CP_MAX_ROWS and heads == exchange.world
-    num_reqs = rows // num_draft
     max_blocks = triton.cdiv(min(max_seqlen, req_to_token.shape[1]), block_size)
     part_k, part_n, nc = _cp_partial(
         q_heads,

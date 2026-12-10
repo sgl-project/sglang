@@ -60,9 +60,15 @@ static_assert(SGL_TOPK_MODE >= 0 && SGL_TOPK_MODE <= 2, "SGL_TOPK_MODE must be 0
 #define SGL_TOPK_CONCAT_IMPL(a, b) a##b
 #define SGL_TOPK_CONCAT(a, b) SGL_TOPK_CONCAT_IMPL(a, b)
 #ifdef SGL_TOPK_SCORE_BF16
-#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE), _bf16)
+#define SGL_TOPK_MODE_NAMESPACE_BASE SGL_TOPK_CONCAT(SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE), _bf16)
 #else
-#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE)
+#define SGL_TOPK_MODE_NAMESPACE_BASE SGL_TOPK_CONCAT(topk_mode_, SGL_TOPK_MODE)
+#endif
+// Own namespace for the entry module, else it shares the default module's init_per_device flags.
+#ifdef SGL_TOPK_TRIGGER_AT_ENTRY
+#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_CONCAT(SGL_TOPK_MODE_NAMESPACE_BASE, _entry)
+#else
+#define SGL_TOPK_MODE_NAMESPACE SGL_TOPK_MODE_NAMESPACE_BASE
 #endif
 
 namespace sglang {
@@ -1228,6 +1234,8 @@ struct TopKStreaming : TopKRadixBase<12> {
 /// Single-instruction PTX wrappers of the cluster path, on top of sgl_kernel/ptx/barrier.cuh.
 namespace ptx {
 
+using device::ptx::bar_sync;
+using device::ptx::fence_barrier_init;
 using device::ptx::mbar_init;
 using device::ptx::to_shared;
 
@@ -1259,9 +1267,6 @@ SGL_DEVICE void st_async_v2(uint32_t dst, uint32_t a, uint32_t b, uint32_t mbar)
                "r"(b),
                "r"(mbar)
                : "memory");
-}
-SGL_DEVICE void fence_mbar_init() {
-  asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 }
 // The waits below differ from ptx/barrier.cuh: a "memory" clobber, and a cluster-scope acquire
 // that pairs with the remote st.async complete_tx. They wait on phase 0 only: after every
@@ -1314,10 +1319,6 @@ SGL_DEVICE void barrier_cluster_arrive_release() {
 }
 SGL_DEVICE void barrier_cluster_wait() {
   asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
-}
-/// Named barrier `id` over `num_threads` threads (a multiple of the warp size).
-SGL_DEVICE void bar_sync(uint32_t id, uint32_t num_threads) {
-  asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(num_threads) : "memory");
 }
 SGL_DEVICE void cluster_sync() {
   barrier_cluster_arrive_release();
@@ -1497,7 +1498,7 @@ struct TopKCluster : TopKRadixBase<11> {
     const auto smem = static_cast<Smem*>(_smem);
     if (threadIdx.x >= kNumMbars) return;
     ptx::mbar_init(&smem->mbars[threadIdx.x], 1);
-    ptx::fence_mbar_init();
+    ptx::fence_barrier_init();
   }
 
   /// Phase 2: the threshold bin across the cluster, from every rank's coarse histogram. Two
