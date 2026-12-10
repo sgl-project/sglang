@@ -7,7 +7,11 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.linear import ReplicatedLinear
+from sglang.srt.layers.quantization.modelopt_quant import (
+    ModelOptFp8Config,
+    ModelOptMixedPrecisionConfig,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.models.ministral3 import Ministral3Model
 from sglang.srt.models.nemotron_decision import (
@@ -27,43 +31,12 @@ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="4-gpu-b
 
 class TestPackedDecisionAttention(CustomTestCase):
     @unittest.skipUnless(
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
-        "requires SM120",
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10,
+        "exercises FlashInfer FA2 on Blackwell",
     )
-    def test_sm120_mixed_precision_attention_keeps_existing_questions_exact(self):
-        def init_without_weights(model, **kwargs):
-            torch.nn.Module.__init__(model)
-            model.layers = []
-            model.start_layer = model.end_layer = 0
-
-        def mixed_config(*algorithms):
-            return Mock(
-                spec=ModelOptMixedPrecisionConfig,
-                quantized_layers={
-                    f"layers.{index}.mlp.down_proj": {"quant_algo": algorithm}
-                    for index, algorithm in enumerate(algorithms)
-                },
-            )
-
-        with (
-            patch.object(Ministral3Model, "__init__", init_without_weights),
-            patch(
-                "sglang.srt.models.nemotron_decision.get_exec",
-                return_value=SimpleNamespace(
-                    deterministic=SimpleNamespace(enable_deterministic_inference=False)
-                ),
-            ),
-        ):
-            for algorithms in (("NVFP4", "MXFP8"), ("FP8", "MXFP8")):
-                with self.subTest(algorithms=algorithms):
-                    model = NemotronDecisionModel(
-                        config=None, quant_config=mixed_config(*algorithms)
-                    )
-                    self.assertFalse(model.packed_attention.disable_split_kv)
-            model = NemotronDecisionModel(
-                config=None, quant_config=mixed_config("NVFP4", "FP8")
-            )
-        packed = model.packed_attention
+    def test_packed_attention_keeps_existing_questions_exact(self):
+        """Adding a question can change KV splits for earlier questions."""
+        packed = PackedDecisionAttention()
         layout = [80, 194, 73, 77, 84, 74]
         positions = torch.arange(sum(layout), device="cuda")
         generator = torch.Generator(device="cuda").manual_seed(17)
@@ -102,6 +75,86 @@ class TestPackedDecisionAttention(CustomTestCase):
         torch.testing.assert_close(
             four_questions, five_questions[: len(four_questions)], atol=0, rtol=0
         )
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0),
+        "requires SM120",
+    )
+    @torch.no_grad()
+    def test_sm120_packed_fp8_projection_bypasses_token_count_dispatch(self):
+        """The SM120 fast path could bypass the packed FP8 kernel choice."""
+        with torch.device("cuda"):
+            projection = ReplicatedLinear(
+                128,
+                128,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=ModelOptFp8Config(
+                    is_checkpoint_fp8_serialized=True, packed_modules_mapping={}
+                ),
+                prefix="layers.0.projection",
+            )
+        projection.weight.fill_(0.5)
+        projection.weight_scale.fill_(0.25)
+        projection.input_scale.fill_(0.5)
+        projection.quant_method.process_weights_after_loading(projection)
+        self.assertTrue(projection.use_flashinfer_bmm)
+
+        def init_one_layer(model, **kwargs):
+            torch.nn.Module.__init__(model)
+            attention = torch.nn.Module()
+            attention.attn = RadixAttention(4, 64, 0.125, 2, 0)
+            layer = torch.nn.Module()
+            layer.self_attn = attention
+            layer.projection = projection
+            model.layers = torch.nn.ModuleList([layer])
+            model.start_layer, model.end_layer = 0, 1
+
+        def forward_one_layer(model, input_ids, positions, forward_batch, *args):
+            return model.layers[0].projection(input_ids)[0]
+
+        quant_config = Mock(
+            spec=ModelOptMixedPrecisionConfig,
+            quantized_layers={
+                "layers.0.projection": {"quant_algo": "FP8"},
+                "layers.0.other_projection": {"quant_algo": "NVFP4"},
+            },
+        )
+        inputs = torch.full((4, 128), 0.5, dtype=torch.bfloat16, device="cuda")
+        positions = torch.arange(4, device="cuda")
+        packed = SimpleNamespace(decision_layouts=[[2, 2]], extend_seq_lens_cpu=[4])
+        unpacked = SimpleNamespace(decision_layouts=None)
+        execution = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        )
+
+        with (
+            patch.object(Ministral3Model, "__init__", init_one_layer),
+            patch.object(Ministral3Model, "forward", forward_one_layer),
+            patch(
+                "sglang.srt.models.nemotron_decision.get_exec", return_value=execution
+            ),
+            patch(
+                "sglang.srt.layers.quantization.modelopt_quant.get_exec",
+                return_value=execution,
+            ),
+            patch(
+                "sglang.kernels.ops.gemm.try_sm120_fp8_linear",
+                return_value=torch.zeros_like(inputs),
+            ) as fast_path,
+            patch.object(torch, "_scaled_mm", wraps=torch._scaled_mm) as scaled_mm,
+        ):
+            model = NemotronDecisionModel(config=None, quant_config=quant_config)
+            packed_result = model(inputs, positions, packed)
+            scaled_mm.assert_called_once()
+            fast_path.assert_not_called()
+
+            model(inputs, positions, unpacked)
+            fast_path.assert_called_once()
+            scaled_mm.assert_called_once()
+
+        # Each FP8 weight is 0.5 * 0.25 and every activation is 0.5.
+        torch.testing.assert_close(packed_result, torch.full_like(inputs, 8))
 
     def test_both_layouts_keep_bidirectional_attention_and_training_window(self):
         for layout in ("state_sees_own_question", "state_sees_no_questions"):
