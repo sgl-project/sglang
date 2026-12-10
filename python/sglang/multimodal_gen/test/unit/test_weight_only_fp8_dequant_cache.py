@@ -90,7 +90,6 @@ class TestWeightOnlyFP8DequantCache(CustomTestCase):
         self.assertEqual(linear.weight.dtype, FP8_WEIGHT_DTYPE)
 
 
-
 def _gfx950() -> bool:
     return (
         torch.cuda.is_available()
@@ -107,7 +106,10 @@ class TestRocmRowwiseW8A8(CustomTestCase):
         )
 
         linear = WeightOnlyFP8Linear(
-            256, out_features, bias=bias, compute_dtype=torch.bfloat16,
+            256,
+            out_features,
+            bias=bias,
+            compute_dtype=torch.bfloat16,
             enable_fused_w8a8=True,
         ).cuda()
         with torch.no_grad():

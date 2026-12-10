@@ -13,10 +13,10 @@ from sglang.kernels.ops.diffusion import (
     BitExactFusionGate,
     aten_rms_norm_rocm,
     can_use_aten_rms_norm_rocm,
+    fused_packed_silu_mul_bitexact,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
-    fused_packed_silu_mul_bitexact,
     fused_silu_mul_bitexact,
     modulate_scale_shift,
     residual_gate_add,
@@ -112,9 +112,9 @@ def _ideogram_qk_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """q/k RMSNorm, on ROCm read straight from the strided QKV views.
 
-    aten's ROCm kernel runs one block per 256-wide head row behind a
-    ``.contiguous()`` copy (80 us per call at 1024x1024 on MI350X); the Triton
-    replica keeps its reduction order (16 us) and is checked on first sight.
+    aten's ROCm kernel runs one block per head row behind a ``.contiguous()``
+    copy; the Triton replica keeps its reduction order and is checked on first
+    sight.
     """
     if (
         can_use_aten_rms_norm_rocm(q)
@@ -545,7 +545,9 @@ class Ideogram4TransformerBlock(nn.Module):
         )
         return _gate_residual(ffn_out, gate_mlp, x, self.ffn_norm2, enable_fused)
 
-    def _forward_fp32_fused(self, x, *, cos, sin, modulation, attn_mask, attn_mask_meta):
+    def _forward_fp32_fused(
+        self, x, *, cos, sin, modulation, attn_mask, attn_mask_meta
+    ):
         """The block with FP32-math norm fusions: three passes around the GEMMs.
 
         The attention gate-residual and the FFN norm-scale share one pass. A
@@ -562,7 +564,11 @@ class Ideogram4TransformerBlock(nn.Module):
         if attn_in is None:
             attn_in = _norm_scale(x, scale_msa, self.attention_norm1, False)
         attn_out = self.attention(
-            attn_in, cos=cos, sin=sin, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta
+            attn_in,
+            cos=cos,
+            sin=sin,
+            attn_mask=attn_mask,
+            attn_mask_meta=attn_mask_meta,
         )
         fused = None
         if self.attention_norm2.eps == self.ffn_norm1.eps:

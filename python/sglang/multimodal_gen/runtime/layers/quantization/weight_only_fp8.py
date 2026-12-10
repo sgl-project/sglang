@@ -88,11 +88,7 @@ def _apply_rocm_rowwise_w8a8_linear(
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Dynamic per-token FP8 activations times per-channel FP8 weights.
-
-    At Ideogram 4.6's DiT shapes on MI350X this runs 1.5-2.0 PFLOP/s against
-    1.0-1.2 for the BF16 GEMM of the dequantized weight.
-    """
+    """Dynamic per-token FP8 activations times per-channel FP8 weights."""
     import aiter
 
     rows = x.reshape(-1, x.shape[-1]).contiguous()
@@ -165,8 +161,7 @@ def w8a8_shared_input_rows(
     cannot take that path.
 
     Their weights and scales are packed into consecutive rows of one buffer on
-    first use (no extra copy). At Ideogram's w1|w3 shape on MI350X one
-    N=24576 GEMM takes 531 us against 2 x 323 us.
+    first use, so the combined weight is a view, not a copy.
     """
     from sglang.multimodal_gen.runtime.layers.linear import (
         pack_rows_into_one_buffer,
@@ -191,13 +186,13 @@ def w8a8_shared_input_rows(
             or (linear.compute_dtype or x.dtype) != x.dtype
         ):
             return None
-    weights = [linear.weight.data for linear in linears]
+    first = linears[0]
     if not (
-        _can_apply_fused_w8a8_fp8_linear(x, weights[0], weights[0], x.dtype)
-        and _can_apply_rocm_rowwise_w8a8(x, weights[0])
+        _can_apply_fused_w8a8_fp8_linear(x, first.weight, first.weight_scale, x.dtype)
+        and _can_apply_rocm_rowwise_w8a8(x, first.weight)
     ):
         return None
-    weight = rows_of_one_buffer(weights)
+    weight = rows_of_one_buffer([linear.weight.data for linear in linears])
     scale = rows_of_one_buffer([linear.weight_scale.data for linear in linears])
     if weight is None or scale is None:
         pack_rows_into_one_buffer([linear.weight for linear in linears])

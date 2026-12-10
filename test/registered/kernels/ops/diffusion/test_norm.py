@@ -342,9 +342,7 @@ def test_aten_rms_norm_rocm_weight_matches_aten(tokens):
     assert can_use_aten_rms_norm_rocm(q)
     expected = F.rms_norm(q, (256,), weight, 1e-5)
     assert torch.equal(aten_rms_norm_rocm(q, 1e-5, weight), expected)
-    assert torch.equal(
-        aten_rms_norm_rocm(q, 1e-5), F.rms_norm(q, (256,), None, 1e-5)
-    )
+    assert torch.equal(aten_rms_norm_rocm(q, 1e-5), F.rms_norm(q, (256,), None, 1e-5))
 
 
 # ---------------------------------------------------------------------------

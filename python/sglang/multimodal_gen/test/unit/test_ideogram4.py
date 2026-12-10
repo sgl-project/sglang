@@ -1987,7 +1987,6 @@ def test_decode_reuses_uploaded_latent_constants():
     assert stats[0] is stats[1]
 
 
-
 def test_snapback_dilation_matches_cv2_ellipse():
     cv2 = __import__("pytest").importorskip("cv2")
     import numpy as np
@@ -2008,7 +2007,9 @@ def test_snapback_dilation_matches_cv2_ellipse():
         for h, w, p in ((640, 512, 1e-4), (300, 700, 0.01), (1024, 1024, 0.3))
     ]
     for mask in masks:
-        np.testing.assert_array_equal(_dilate_ellipse(mask, 121), cv2.dilate(mask, kernel))
+        np.testing.assert_array_equal(
+            _dilate_ellipse(mask, 121), cv2.dilate(mask, kernel)
+        )
 
 
 if __name__ == "__main__":

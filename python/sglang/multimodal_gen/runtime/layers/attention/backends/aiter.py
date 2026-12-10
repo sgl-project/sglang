@@ -282,6 +282,7 @@ def _mha_v4_takes(q: torch.Tensor, return_lse: bool) -> bool:
     head_dim = q.shape[-1]
     return head_dim == 128 or (head_dim == _MHA_V4_HD256 and not return_lse)
 
+
 # fmha v3 and MHA v4 run one 256-row query tile per CU per wave. When the last
 # wave holds only a few tiles (Pika H3 Flex 5 s on 8 GPUs: 7 heads x 148 tiles
 # = 4 waves + 12 tiles on 256 CUs), the tail rows finish sooner with their keys

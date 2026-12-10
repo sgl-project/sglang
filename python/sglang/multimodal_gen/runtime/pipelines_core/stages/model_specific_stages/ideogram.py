@@ -769,8 +769,8 @@ def _dilate_ellipse(mask: np.ndarray, size: int) -> np.ndarray:
     """``cv2.dilate`` by a ``size`` x ``size`` ``MORPH_ELLIPSE``, bit for bit.
 
     Each row of OpenCV's ellipse is one centered run, so the dilation is the OR
-    of one horizontal dilation per run width, shifted by the row's offset. At
-    121 on a 1024x1024 mask: 27 ms against 99 ms for the 2-D element.
+    of one horizontal dilation per run width, shifted by the row's offset,
+    which avoids the 2-D element's per-pixel cost at large sizes.
     """
     import cv2
 
