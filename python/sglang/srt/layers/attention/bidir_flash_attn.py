@@ -417,14 +417,10 @@ def forward_bidir_flash_extend(
     def _finish_fast_path(active_out: torch.Tensor) -> torch.Tensor:
         res = active_out.to(out_dtype).view(-1, layer.tp_q_head_num * v_dim)
         if out is not None:
-            if is_padded:
-                out[:n].copy_(res)
-                out[n:].zero_()
-            else:
-                out.copy_(res)
+            (out[:n] if is_padded else out).copy_(res)
             return out
         if is_padded:
-            full = torch.zeros(
+            full = torch.empty(
                 (total_rows, layer.tp_q_head_num * v_dim),
                 dtype=out_dtype,
                 device=q3.device,
@@ -510,8 +506,6 @@ def forward_bidir_flash_extend(
             device=q3.device,
         )
     )
-    if is_padded:
-        o3[n:].zero_()
 
     # Bucket 1: fresh state / empty-state self-attention.
     if plan.fresh_cu is not None:

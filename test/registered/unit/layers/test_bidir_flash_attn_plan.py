@@ -511,7 +511,26 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         self.assertEqual(seen_q_rows, [3])
         self.assertEqual(tuple(res_no_out.shape), (8, 8))
         self.assertTrue(torch.all(res_no_out[:3] == 1))
-        self.assertTrue(torch.all(res_no_out[3:] == 0))
+
+        # Caller-supplied out: padded tail stays untouched (no extra zero-fill launch).
+        seen_q_rows.clear()
+        caller_out = torch.full((8, 8), 7, dtype=torch.bfloat16)
+        res_with_out = forward_bidir_flash_extend(
+            plan=plan_fresh,
+            q=q_pad,
+            k=k_pad,
+            v=v_pad,
+            key_cache=kv,
+            value_cache=kv,
+            layer=layer,
+            flash_attn_varlen_func=fake_fa,
+            ver=4,
+            out=caller_out,
+        )
+        self.assertIs(res_with_out, caller_out)
+        self.assertEqual(seen_q_rows, [3])
+        self.assertTrue(torch.all(caller_out[:3] == 1))
+        self.assertTrue(torch.all(caller_out[3:] == 7))
 
         # General path (mixed fresh + causal) with out=None preserves padded shape.
         seen_q_rows.clear()
@@ -538,7 +557,6 @@ class TestBidirFlashAttnPlan(CustomTestCase):
         self.assertEqual(seen_q_rows, [2, 2])
         self.assertEqual(tuple(res_mixed.shape), (8, 8))
         self.assertTrue(torch.all(res_mixed[:4] == 1))
-        self.assertTrue(torch.all(res_mixed[4:] == 0))
 
 
 if __name__ == "__main__":
