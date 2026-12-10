@@ -821,7 +821,7 @@ class Scheduler(
 
         self.init_weight_updater()
         self.init_checkpoint_manager()
-        self.init_kv_release_gate()
+        self.maybe_init_kv_release_gate()
 
         # Init request dispatcher
         self.init_request_dispatcher()
@@ -2700,10 +2700,15 @@ class Scheduler(
         self._linker_ingress_pending = (
             [] if linker is not None and linker.supports_ingress_batching else None
         )
+        # Every rank and pipeline stage releases and resumes the KV cache in
+        # the same iteration, so each holds and dispatches the same inputs.
+        inputs = (
+            recv_reqs
+            if self.kv_release_gate is None
+            else self.kv_release_gate.admit(recv_reqs)
+        )
         try:
-            # Every rank and pipeline stage releases and resumes the KV cache in
-            # the same iteration, so each holds and dispatches the same inputs.
-            for recv_req in self.kv_release_gate.admit(recv_reqs):
+            for recv_req in inputs:
                 self._process_input_request(recv_req)
             self._flush_linker_ingress_batch()
         finally:
@@ -2915,8 +2920,13 @@ class Scheduler(
             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
         )
 
-    def init_kv_release_gate(self) -> None:
+    def maybe_init_kv_release_gate(self) -> None:
         """Hold generation and embedding inputs while the KV cache is released."""
+        self.kv_release_gate: Optional[KVReleaseGate] = None
+        # Only the memory saver unmaps a released KV cache; without it the
+        # inputs may run.
+        if not get_exec().features.enable_memory_saver:
+            return
         self.kv_release_gate = KVReleaseGate(
             offload_tags=self.weight_updater.offload_tags
         )
