@@ -178,6 +178,7 @@ def _tree_cache(window=8):
     tree.supports_mamba.return_value = False
     tree.supports_prefix_sharing.return_value = False
     tree.window_checkpoint_interval.return_value = 0
+    tree.window_reprefill_tail_tokens.return_value = 0
     tree.sliding_window_size = window
     tree.window_retain_size.side_effect = lambda component: window
     tree.disable = False
@@ -343,7 +344,7 @@ class TestWindowRetirement(CustomTestCase):
             ):
                 self.assertEqual(
                     window_retirement(shares_prefixes=shares),
-                    (lag, 1, 32),
+                    (lag, 1, 32, shares),
                 )
 
     def test_a_decode_step_allocates_ahead_of_its_processed_length(self):
@@ -610,6 +611,7 @@ class TestHostHitChargedAlike(CustomTestCase):
             supports_mamba=lambda: False,
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
         page, extend, host_hit, max_new = 16, 15, 2, 4
