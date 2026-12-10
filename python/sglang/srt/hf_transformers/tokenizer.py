@@ -264,7 +264,61 @@ def _resolve_tokenizers_backend(tokenizer_name, *args, **common_kwargs):
 # ---------------------------------------------------------------------------
 
 
-def _fix_v5_tokenizer_components(tokenizer, model_name_or_path, revision=None):
+def _apply_explicit_normalizer_options(normalizer, overrides):
+    """Re-apply caller-specified normalizer flags on top of a restored normalizer.
+
+    `_fix_v5_tokenizer_components` restores the normalizer declared in
+    tokenizer.json, which silently discards caller-specified options such as
+    `do_lower_case=True` that the class rebuild had already applied. This
+    re-applies only the explicitly passed flags (`do_lower_case`,
+    `strip_accents`) onto the restored structure: BertNormalizer steps are
+    rebuilt with the requested flags (other attributes preserved), and if the
+    restored normalizer has no BertNormalizer step, one carrying the explicit
+    flags is prepended so the flags are honored rather than dropped.
+    """
+    from tokenizers import normalizers as _normalizers
+
+    if not overrides:
+        return normalizer
+
+    def _rebuild(step):
+        return _normalizers.BertNormalizer(
+            lowercase=overrides.get("do_lower_case", step.lowercase),
+            strip_accents=overrides.get("strip_accents", step.strip_accents),
+            clean_text=step.clean_text,
+            handle_chinese_chars=step.handle_chinese_chars,
+        )
+
+    def _fresh():
+        return _normalizers.BertNormalizer(
+            lowercase=overrides.get("do_lower_case", False),
+            strip_accents=overrides.get("strip_accents"),
+            clean_text=True,
+            handle_chinese_chars=True,
+        )
+
+    if normalizer is None:
+        return _fresh()
+    if isinstance(normalizer, _normalizers.BertNormalizer):
+        return _rebuild(normalizer)
+    if isinstance(normalizer, _normalizers.Sequence):
+        steps = list(normalizer)
+        if any(isinstance(s, _normalizers.BertNormalizer) for s in steps):
+            return _normalizers.Sequence(
+                [
+                    _rebuild(s) if isinstance(s, _normalizers.BertNormalizer) else s
+                    for s in steps
+                ]
+            )
+        return _normalizers.Sequence([_fresh(), *steps])
+    # Any other single normalizer: run the explicit Bert flags first, then
+    # the declared pipeline.
+    return _normalizers.Sequence([_fresh(), normalizer])
+
+
+def _fix_v5_tokenizer_components(
+    tokenizer, model_name_or_path, revision=None, normalizer_overrides=None
+):
     """Fix pre_tokenizer/decoder when a v5 tokenizer class overwrites them.
 
     In transformers v5, some tokenizer classes (e.g. LlamaTokenizer) have a
@@ -275,6 +329,12 @@ def _fix_v5_tokenizer_components(tokenizer, model_name_or_path, revision=None):
 
     Detects the mismatch by comparing against the raw tokenizer.json and
     restores the original components when they differ.
+
+    `normalizer_overrides` carries the caller's explicitly passed
+    normalizer options (e.g. `do_lower_case`, `strip_accents`): the
+    restored normalizer would otherwise silently discard them, so they are
+    re-applied on top of the restored structure (see
+    `_apply_explicit_normalizer_options`).
     """
     backend = getattr(tokenizer, "_tokenizer", None)
     if backend is None:
@@ -316,7 +376,16 @@ def _fix_v5_tokenizer_components(tokenizer, model_name_or_path, revision=None):
         backend.pre_tokenizer = raw.pre_tokenizer
         backend.decoder = raw.decoder
         # The class rebuild also drops normalizer steps (XLM-R collapses runs of spaces).
-        backend.normalizer = raw.normalizer
+        if raw.normalizer is None and normalizer_overrides:
+            # Nothing declared to restore: keep the normalizer the class
+            # built from the caller's explicit flags instead of clearing it.
+            pass
+        else:
+            backend.normalizer = raw.normalizer
+            if normalizer_overrides:
+                backend.normalizer = _apply_explicit_normalizer_options(
+                    backend.normalizer, normalizer_overrides
+                )
 
 
 def _fix_v5_add_bos_eos_token(tokenizer, model_name_or_path, revision=None):
@@ -428,10 +497,14 @@ def _fix_special_tokens_pattern(tokenizer):
         tokenizer.special_tokens_pattern = "none"
 
 
-def _apply_post_load_fixes(tokenizer, tokenizer_name, revision):
+def _apply_post_load_fixes(
+    tokenizer, tokenizer_name, revision, normalizer_overrides=None
+):
     """Apply all post-load patches and return the final tokenizer."""
     _install_tokenizer_warnings_filter(tokenizer)
-    _fix_v5_tokenizer_components(tokenizer, tokenizer_name, revision)
+    _fix_v5_tokenizer_components(
+        tokenizer, tokenizer_name, revision, normalizer_overrides
+    )
     _fix_v5_add_bos_eos_token(tokenizer, tokenizer_name, revision)
 
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
@@ -612,7 +685,18 @@ def get_tokenizer(
                     tokenizer_name, *args, **common_kwargs
                 )
 
-        return _apply_post_load_fixes(tokenizer, tokenizer_name, revision)
+        # Only the caller's explicitly passed normalizer options are
+        # threaded through: the v5 component fix restores the declared
+        # normalizer, which would otherwise silently discard them (#56363).
+        normalizer_overrides = {
+            key: kwargs[key]
+            for key in ("do_lower_case", "strip_accents")
+            if key in kwargs
+        }
+
+        return _apply_post_load_fixes(
+            tokenizer, tokenizer_name, revision, normalizer_overrides
+        )
     except Exception as e:
         if tokenizer_backend == "fastokens":
             tokenizer = _load_fastokens_over_repaired_backend(

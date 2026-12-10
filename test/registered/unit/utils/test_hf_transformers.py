@@ -934,6 +934,22 @@ def _write_tokenizer_dir(model_path, tokenizer_json, tokenizer_class):
     )
 
 
+def _bert_normalizer_step(tokenizer):
+    """The BertNormalizer step of the loaded backend normalizer, if any."""
+    from tokenizers import normalizers as _normalizers
+
+    normalizer = tokenizer._tokenizer.normalizer
+    steps = (
+        list(normalizer)
+        if isinstance(normalizer, _normalizers.Sequence)
+        else [normalizer]
+    )
+    for step in steps:
+        if isinstance(step, _normalizers.BertNormalizer):
+            return step
+    return None
+
+
 class TestFixV5TokenizerComponents(CustomTestCase):
     def test_restores_normalizer_the_class_dropped(self):
         """The declared whitespace-collapsing normalizer survives the v5 class rebuild."""
@@ -966,6 +982,74 @@ class TestFixV5TokenizerComponents(CustomTestCase):
             self.assertEqual(
                 type(tokenizer._tokenizer.pre_tokenizer).__name__, "Metaspace"
             )
+
+    def test_explicit_do_lower_case_survives_component_fix(self):
+        """#56363: get_tokenizer(..., do_lower_case=True) lowercases even
+        though the v5 component fix restores the declared normalizer."""
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
+        with tempfile.TemporaryDirectory() as model_path:
+            _write_tokenizer_dir(
+                model_path, _WHITESPACE_COLLAPSING_TOKENIZER_JSON, "BertTokenizer"
+            )
+            tokenizer = get_tokenizer(model_path, do_lower_case=True)
+            self.assertEqual(tokenizer.encode("a b", add_special_tokens=False), [6, 7])
+            self.assertEqual(tokenizer.encode("A B", add_special_tokens=False), [6, 7])
+            # The declared Replace step still survives alongside the override.
+            self.assertEqual(tokenizer.encode("a  b", add_special_tokens=False), [6, 7])
+            step = _bert_normalizer_step(tokenizer)
+            self.assertIsNotNone(step)
+            self.assertTrue(step.lowercase)
+
+    def test_no_override_keeps_declared_normalizer(self):
+        """Without an explicit override the declared normalizer is restored
+        as-is (lowercase stays False): the original #53496 repair is intact."""
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
+        with tempfile.TemporaryDirectory() as model_path:
+            _write_tokenizer_dir(
+                model_path, _WHITESPACE_COLLAPSING_TOKENIZER_JSON, "BertTokenizer"
+            )
+            tokenizer = get_tokenizer(model_path)
+            self.assertEqual(tokenizer.encode("A B", add_special_tokens=False), [1, 1])
+            step = _bert_normalizer_step(tokenizer)
+            self.assertIsNotNone(step)
+            self.assertFalse(step.lowercase)
+
+    def test_explicit_strip_accents_only_changes_that_flag(self):
+        """Only the explicitly passed flag changes; the other attributes of
+        the restored BertNormalizer step are preserved."""
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
+        with tempfile.TemporaryDirectory() as model_path:
+            _write_tokenizer_dir(
+                model_path, _WHITESPACE_COLLAPSING_TOKENIZER_JSON, "BertTokenizer"
+            )
+            tokenizer = get_tokenizer(model_path, strip_accents=True)
+            step = _bert_normalizer_step(tokenizer)
+            self.assertIsNotNone(step)
+            self.assertTrue(step.strip_accents)
+            self.assertFalse(step.lowercase)
+
+    def test_explicit_do_lower_case_prepends_when_no_bert_step(self):
+        """When the declared normalizer has no BertNormalizer step, the
+        explicit flag is honored by prepending one instead of being dropped."""
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+
+        fixture = copy.deepcopy(_WHITESPACE_COLLAPSING_TOKENIZER_JSON)
+        fixture["normalizer"] = {
+            "type": "Sequence",
+            "normalizers": [
+                {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as model_path:
+            _write_tokenizer_dir(model_path, fixture, "BertTokenizer")
+            tokenizer = get_tokenizer(model_path, do_lower_case=True)
+            self.assertEqual(tokenizer.encode("A B", add_special_tokens=False), [6, 7])
+            step = _bert_normalizer_step(tokenizer)
+            self.assertIsNotNone(step)
+            self.assertTrue(step.lowercase)
 
 
 # ---------------------------------------------------------------------------
