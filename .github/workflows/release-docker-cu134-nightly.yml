@@ -53,8 +53,7 @@ jobs:
           commit_hash="$(git rev-parse --short=7 HEAD)"
           image_repo="${{ inputs.image_repo || 'lmsysorg/sglang' }}"
           echo "image_repo=${image_repo}"                                  >> "$GITHUB_OUTPUT"
-          echo "tag=nightly-cu134-${date_tag}-${commit_hash}"              >> "$GITHUB_OUTPUT"
-          echo "tag_rolling=nightly-cu134"                                 >> "$GITHUB_OUTPUT"
+          echo "tag=glm53-fp8kv-rubin-c569263"                             >> "$GITHUB_OUTPUT"
 
       - name: Login to Docker Hub
         if: github.event_name == 'schedule' || !inputs.build_only
@@ -76,7 +75,6 @@ jobs:
             --build-arg BUILD_JOBS="$(nproc)" \
             -f docker/Dockerfile.cu134 \
             -t "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" \
-            -t "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag_rolling }}" \
             .
 
       - name: Push image
@@ -92,10 +90,8 @@ jobs:
             return 1
           }
           push_with_retry "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}"
-          push_with_retry "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag_rolling }}"
 
       - name: Cleanup local images
         if: always()
         run: |
           docker rmi -f "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag }}" || true
-          docker rmi -f "${{ steps.meta.outputs.image_repo }}:${{ steps.meta.outputs.tag_rolling }}" || true
