@@ -7546,15 +7546,6 @@ class Scheduler(
         self.kv_events_publisher.publish_kv_events()
 
     def continue_generation(self, recv_req: ContinueGenerationReqInput):
-        if self.kv_release_gate.closed:
-            # Resuming would schedule the waiting requests over unmapped memory.
-            # The tokenizer refuses this with a 400 only in the process that
-            # ran the prepare; another tokenizer worker's continue lands here.
-            logger.warning(
-                "Ignoring continue_generation while the KV cache is released: "
-                "resume it first (/resume_memory_occupation or /checkpoint/restore)"
-            )
-            return
         if recv_req.torch_empty_cache:
             before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
             current_platform.empty_cache()

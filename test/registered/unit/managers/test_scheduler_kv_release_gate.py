@@ -2,7 +2,7 @@
 
 With --tokenizer-worker-num > 1 the pause reaches the other workers late and
 the continue refusal is per worker, so a request or a continue still reaches
-a scheduler that, in abort mode, is not paused (#45773).
+a scheduler whose KV cache is released (#45773).
 """
 
 import unittest
@@ -27,6 +27,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenizedGenerateReqInput,
     ContinueGenerationReqInput,
     FlushCacheReqInput,
+    PauseGenerationReqInput,
     ReleaseMemoryOccupationReqInput,
     ResumeMemoryOccupationReqInput,
     TokenizedGenerateReqInput,
@@ -144,19 +145,26 @@ class TestKVReleaseGate(CustomTestCase):
         self.assertEqual(list(gate.admit([canary])), [])
         self.assertFalse(gate.holds_inputs())
 
-    def test_continue_generation_is_ignored_while_the_kv_cache_is_released(self):
+    def test_a_pause_or_continue_received_while_released_waits_for_the_resume(self):
         """A continue from a tokenizer worker that did not run the prepare is not
-        refused there; resuming would schedule the waiting requests without KV."""
+        refused there. Applied now it would schedule the requests a retract pause
+        left waiting, without KV; dropped, it would leave the scheduler paused
+        after the resume. So it waits, in order with a pause after it."""
         offload_tags = {GPU_MEMORY_TYPE_KV_CACHE}
         scheduler = _scheduler(offload_tags)
         scheduler.pause_state.pause()
+        cont = ContinueGenerationReqInput()
+        pause = PauseGenerationReqInput(mode="in_place")
+        held = _generate("held")
 
-        scheduler.continue_generation(ContinueGenerationReqInput())
-        self.assertTrue(scheduler.pause_state.paused)
+        scheduler.request_receiver.recv_requests.return_value = [cont, held, pause]
+        scheduler.ingest_requests()
+        self.assertEqual(_dispatched(scheduler), [])
 
         offload_tags.clear()
-        scheduler.continue_generation(ContinueGenerationReqInput())
-        self.assertFalse(scheduler.pause_state.paused)
+        scheduler.request_receiver.recv_requests.return_value = []
+        scheduler.ingest_requests()
+        self.assertEqual(_dispatched(scheduler), [cont, held, pause])
 
 
 if __name__ == "__main__":
