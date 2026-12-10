@@ -1203,11 +1203,9 @@ def test_fused_silu_tiny_group():
 
 
 @pytest.mark.parametrize("scale_ue8m0", [False, True])
-@pytest.mark.parametrize("group_size", [64, 128])
 @pytest.mark.parametrize("num_tokens,half_n_mult", [(1, 2), (17, 5)])
-def test_deepgemm_contig_fused_silu_quant_parity(
-    scale_ue8m0, group_size, num_tokens, half_n_mult
-):
+def test_deepgemm_contig_fused_silu_quant_parity(scale_ue8m0, num_tokens, half_n_mult):
+    group_size = 128
     torch.manual_seed(group_size + num_tokens)
     half_n = group_size * half_n_mult
     n = 2 * half_n
@@ -1218,7 +1216,7 @@ def test_deepgemm_contig_fused_silu_quant_parity(
         scale_ue8m0=scale_ue8m0,
         fuse_silu_and_mul=True,
         column_major_scales=scale_ue8m0,
-        silu_and_mul_mode="dense" if group_size == 128 else "legacy",
+        silu_and_mul_mode="dense",
     )
     act = torch.empty(num_tokens, half_n, device="cuda", dtype=torch.bfloat16)
     moe_deep_gemm._legacy_silu_and_mul(x, act)
@@ -1234,27 +1232,19 @@ def test_deepgemm_contig_fused_silu_quant_parity(
     assert q_fused.stride() == q_ref.stride()
     assert s_fused.shape == s_ref.shape and s_fused.dtype == s_ref.dtype
     assert s_fused.stride() == s_ref.stride()
-    if group_size == 128:
-        assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
-        assert torch.equal(s_fused.view(torch.int32), s_ref.view(torch.int32))
-    else:
-        scale = (
-            _packed_exp_to_dequant_scale(s_fused, half_n // group_size)
-            if scale_ue8m0
-            else s_fused
-        )
-        assert _dequant_rel_err(q_fused, scale, act, group_size) < 0.05
+    assert torch.equal(q_fused.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s_fused.view(torch.int32), s_ref.view(torch.int32))
 
 
 def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
-    n, dtype = 1024, torch.bfloat16
-    half_n = n // 2
+    dtype = torch.bfloat16
     captured = {}
+    current = {"n": 1024, "scale": 1.0}
 
     def fake_gemm(a, b, out, m_indices, recipe_a=None, recipe_b=None):
-        if out.shape == (1, n):
+        if out.shape == (1, current["n"]):
             torch.manual_seed(0)
-            out.copy_(torch.randn_like(out))
+            out.copy_(torch.randn_like(out) * current["scale"])
         else:
             captured["q"], captured["s"] = a[0], a[1]
 
@@ -1283,7 +1273,11 @@ def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
     monkeypatch.setattr(moe_deep_gemm, "_legacy_silu_and_mul", spy_legacy)
     monkeypatch.setattr(moe_deep_gemm, "silu_and_mul_clamp", spy_clamp)
 
-    def run(limit, w2_block_shape):
+    def run(limit, w2_block_shape, n=1024, ue8m0=False, input_scale=1.0):
+        current["n"] = n
+        current["scale"] = input_scale
+        half_n = n // 2
+        monkeypatch.setattr(deep_gemm_wrapper, "DEEPGEMM_SCALE_UE8M0", ue8m0)
         quant = SimpleNamespace(
             w13_weight=torch.empty(1, n, device="cuda", dtype=torch.float8_e4m3fn),
             w13_scale=None,
@@ -1321,20 +1315,28 @@ def test_deepgemm_runner_core_contiguous_fused_dispatch(monkeypatch):
     calls.update(legacy=0, clamp=0)
     run(None, None)
     assert calls == {"legacy": 0, "clamp": 0}
-    gate = torch.empty(1, n, device="cuda", dtype=dtype)
+    gate = torch.empty(1, 1024, device="cuda", dtype=dtype)
     torch.manual_seed(0)
     gate.copy_(torch.randn_like(gate))
-    act = torch.empty(1, half_n, device="cuda", dtype=dtype)
+    act = torch.empty(1, 512, device="cuda", dtype=dtype)
     legacy(gate, act)
     q_ref, s_ref = sglang_per_token_group_quant_fp8(act, 128)
     torch.cuda.synchronize()
     assert torch.equal(captured["q"].view(torch.uint8), q_ref.view(torch.uint8))
     assert torch.equal(captured["s"].view(torch.int32), s_ref.view(torch.int32))
 
+    # SwiGLU clamp, group_size=32, and Hopper 128-wide whole-row shards stay unfused.
     run(7.0, None)
     assert calls == {"legacy": 0, "clamp": 1}
-    run(None, [1, 512])
+    run(None, [1, 32])
     assert calls == {"legacy": 1, "clamp": 1}
+    run(None, None, n=256, ue8m0=False, input_scale=1e-6)
+    assert calls == {"legacy": 2, "clamp": 1}
+    # Tiny Hopper 128-wide row preserves whole-row amax / 448 (no 1e-10 floor).
+    assert float(captured["s"].item()) < 1e-10 / 448.0
+    # Blackwell (UE8M0) 128-wide shard still uses the fused group kernel.
+    run(None, None, n=256, ue8m0=True)
+    assert calls == {"legacy": 2, "clamp": 1}
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

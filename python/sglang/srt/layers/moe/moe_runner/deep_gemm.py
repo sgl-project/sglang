@@ -626,7 +626,10 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                 and all_tokens > 0
                 and gateup_output.dtype in (torch.bfloat16, torch.float16)
                 and self.swiglu_limit is None
-                and scale_block_size in (16, 32, 64, 128, 256)
+                and scale_block_size == 128
+                and (
+                    deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0 or N // 2 > scale_block_size
+                )
             ):
                 down_input_fp8, down_input_scale = per_token_group_quant(
                     gateup_output.view(-1, N),
@@ -634,9 +637,7 @@ class DeepGemmRunnerCore(MoeRunnerCore):
                     scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
                     fuse_silu_and_mul=True,
                     column_major_scales=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
-                    silu_and_mul_mode=(
-                        "dense" if scale_block_size == 128 else "legacy"
-                    ),
+                    silu_and_mul_mode="dense",
                 )
                 del gateup_output
             else:
