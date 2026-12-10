@@ -1,8 +1,9 @@
 export const config = {
   modelName: "Kandinsky 6.0",
-  supportedHardware: ["b200", "gb300", "rtxpro6000"],
+  supportedHardware: ["b200", "gb300", "rtxpro6000", "arc_b"],
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   groupHardware: false,
   matchDims: [],
@@ -158,16 +159,23 @@ export const config = {
         ulysses_degree: gpus / tp,
         ring_degree: 1,
         default: tp === 1 && (hw === "gb300" ? gpus === 4 : gpus === 1),
-      })).concat([{
-        id: "gb300-distill-fsdp",
-        hw: "gb300", weights: "distill", placement: "fsdp",
-        nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1,
-      }]),
-      autoTopology: (s) => ({
-        tp_size: 1,
-        ulysses_degree: Number(s.gpus_per_node),
-        ring_degree: 1,
-      }),
+      })).concat([
+        {
+          id: "gb300-distill-fsdp",
+          hw: "gb300", weights: "distill", placement: "fsdp",
+          nodes: 1, gpus_per_node: 4, tp_size: 1, ulysses_degree: 4, ring_degree: 1,
+        },
+        {
+          id: "arc_b-pro-4-tp4",
+          hw: "arc_b", weights: "pro", placement: "offload", offload_components: "all",
+          nodes: 1, gpus_per_node: 4, tp_size: 4, ulysses_degree: 1, ring_degree: 1,
+          default: true,
+        },
+      ]),
+      autoTopology: (s) =>
+        s.hw === "arc_b"
+          ? { tp_size: Number(s.gpus_per_node), ulysses_degree: 1, ring_degree: 1 }
+          : { tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 },
       validateTopology: (s, t) => {
         const errors = [];
         const degrees = [t.tp_size, t.ulysses_degree, t.ring_degree];
@@ -208,6 +216,7 @@ export const config = {
           r.hw === s.hw &&
           r.weights === s.weights &&
           r.placement === s.placement &&
+          (!r.offload_components || r.offload_components === s.offload_components) &&
           r.nodes === Number(s.nodes) &&
           r.gpus_per_node === Number(s.gpus_per_node) &&
           r.tp_size === topology.tp_size &&
