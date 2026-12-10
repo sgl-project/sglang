@@ -909,7 +909,7 @@ def _build_streaming_module_index(
     pending_params: dict[int, tuple[torch.nn.Module, set[str]]] = {}
     param_to_modules: dict[str, list[int]] = defaultdict(list)
 
-    for mod_prefix, owner in model.named_modules():
+    for mod_prefix, owner in model.named_modules(remove_duplicate=False):
         prefix = f"{mod_prefix}." if mod_prefix else ""
         for name, param in owner._parameters.items():
             if param is not None:
@@ -928,11 +928,25 @@ def _build_streaming_module_index(
         }
         if expected_params:
             mod_id = id(owner)
-            pending_params[mod_id] = (owner, expected_params)
+            if mod_id in pending_params:
+                pending_params[mod_id][1].update(expected_params)
+            else:
+                pending_params[mod_id] = (owner, expected_params)
             for full_name in expected_params:
-                param_to_modules[full_name].append(mod_id)
+                if mod_id not in param_to_modules[full_name]:
+                    param_to_modules[full_name].append(mod_id)
 
     return slot_targets, pending_params, param_to_modules
+
+
+def _all_slots_loaded(
+    slots: list[tuple[torch.nn.Module, str, str]],
+    loaded_slots: set[tuple[int, str, str]],
+) -> bool:
+    return bool(slots) and all(
+        (id(owner), registry_name, name) in loaded_slots
+        for owner, registry_name, name in slots
+    )
 
 
 def _assign_target_slots(
@@ -986,6 +1000,7 @@ def _load_streaming_online_quantized_state_dict(
         else None
     )
     loaded_keys: set[str] = set()
+    loaded_slots: set[tuple[int, str, str]] = set()
     reverse_param_names_mapping: dict[str, tuple[str, Any, Any]] = {}
     skipped_checkpoint_keys: list[str] = []
     non_quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]] = (
@@ -1045,11 +1060,14 @@ def _load_streaming_online_quantized_state_dict(
         )
         del full_tensor
 
+        slots = slot_targets.get(target_param_name, [])
         _assign_target_slots(
-            slot_targets[target_param_name],
+            slots,
             param_dict.get(target_param_name),
             sharded_tensor,
         )
+        for owner, registry_name, name in slots:
+            loaded_slots.add((id(owner), registry_name, name))
         del sharded_tensor
         loaded_keys.add(target_param_name)
 
@@ -1069,10 +1087,17 @@ def _load_streaming_online_quantized_state_dict(
         skipped_checkpoint_keys=skipped_checkpoint_keys,
     )
 
-    unused_keys = set(meta_sd.keys()) - loaded_keys
+    unused_keys = [
+        key
+        for key in sorted(set(meta_sd.keys()) - loaded_keys)
+        if not _all_slots_loaded(slot_targets.get(key, []), loaded_slots)
+    ]
     if unused_keys:
         logger.warning("Found unloaded parameters in meta state dict: %s", unused_keys)
     for new_param_name in unused_keys:
+        slots = slot_targets.get(new_param_name, [])
+        if _all_slots_loaded(slots, loaded_slots):
+            continue
         meta_sharded_param = meta_sd[new_param_name]
         actual_param = param_dict.get(new_param_name)
         sharded_tensor = _synthesize_missing_param(
@@ -1084,10 +1109,12 @@ def _load_streaming_online_quantized_state_dict(
             is_fsdp_model=False,
         )
         _assign_target_slots(
-            slot_targets[new_param_name],
+            slots,
             actual_param,
             sharded_tensor,
         )
+        for owner, registry_name, name in slots:
+            loaded_slots.add((id(owner), registry_name, name))
 
     return _IncompatibleKeys([], [])
 
@@ -1153,7 +1180,7 @@ def load_model_from_full_model_state_dict(
 
     """
     meta_sd = model.state_dict()
-    param_dict = dict(model.named_parameters())
+    param_dict = dict(model.named_parameters(remove_duplicate=False))
     is_fsdp_model = isinstance(model, FSDPModule) or any(
         isinstance(param, dist_tensor.DTensor) for param in meta_sd.values()
     )

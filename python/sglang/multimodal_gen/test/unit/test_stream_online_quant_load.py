@@ -512,6 +512,152 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
         for tensor in (*model.parameters(), *model.buffers()):
             self.assertEqual(tensor.device.type, "cpu")
 
+    def test_streaming_handles_shared_module_aliases_both_paths(self):
+        class _SharedAliasModel(nn.Module):
+            param_names_mapping: dict[str, tuple[str, int, int]] = {}
+            _fsdp_forward_methods: tuple[str, ...] = ()
+
+            def __init__(self, quant_config: QuantizationConfig) -> None:
+                super().__init__()
+                self.shared_proj = ReplicatedLinear(
+                    16,
+                    16,
+                    bias=True,
+                    quant_config=quant_config,
+                    prefix="shared_proj",
+                )
+                self.shared_proj_alias = self.shared_proj
+                self.norm = nn.LayerNorm(16)
+                self.norm_alias = self.norm
+
+            def post_load_weights(self) -> None:
+                pass
+
+        gen = torch.Generator().manual_seed(23)
+        proj_w = torch.randn(16, 16, dtype=torch.bfloat16, generator=gen)
+        proj_b = torch.randn(16, dtype=torch.bfloat16, generator=gen)
+        norm_w = torch.randn(16, dtype=torch.bfloat16, generator=gen)
+        norm_b = torch.randn(16, dtype=torch.bfloat16, generator=gen)
+        # Deliver alias keys before canonical keys so premature quantization
+        # after the first path would be overwritten by the second path.
+        checkpoint = [
+            ("shared_proj_alias.weight", proj_w.clone()),
+            ("shared_proj_alias.bias", proj_b.clone()),
+            ("norm_alias.weight", norm_w.clone()),
+            ("norm_alias.bias", norm_b.clone()),
+            ("shared_proj.weight", proj_w.clone()),
+            ("shared_proj.bias", proj_b.clone()),
+            ("norm.weight", norm_w.clone()),
+            ("norm.bias", norm_b.clone()),
+        ]
+        events: list[tuple[str, dict]] = []
+        plan = WeightLoadPlan.for_component(
+            checkpoint_load_device=torch.device("cpu"),
+            needs_device_weight_postprocess=False,
+            component_starts_on_cpu=False,
+            stream_online_quant_device=torch.device("cpu"),
+        )
+        with patch.object(fsdp_load.current_platform, "is_mps", return_value=False):
+            model = fsdp_load.maybe_load_fsdp_model(
+                model_cls=_SharedAliasModel,
+                init_params={"quant_config": _DummyOnlineQuantConfig(events)},
+                weight_dir_list=[],
+                device=torch.device("cpu"),
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                weight_load_plan=plan,
+                weights_iterator=iter(checkpoint),
+            )
+            reference = fsdp_load.maybe_load_fsdp_model(
+                model_cls=_SharedAliasModel,
+                init_params={"quant_config": _DummyOnlineQuantConfig()},
+                weight_dir_list=[],
+                device=torch.device("cpu"),
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                weight_load_plan=WeightLoadPlan(
+                    checkpoint_load_device=torch.device("cpu")
+                ),
+                weights_iterator=iter(checkpoint),
+            )
+
+        self.assertEqual([prefix for prefix, _ in events], ["shared_proj"])
+        self.assertIs(model.shared_proj, model.shared_proj_alias)
+        self.assertEqual(model.shared_proj.weight.dtype, torch.int8)
+        self.assertEqual(model.shared_proj.bias.dtype, torch.float32)
+        ref_sd = reference.state_dict()
+        got_sd = model.state_dict()
+        self.assertEqual(set(got_sd.keys()), set(ref_sd.keys()))
+        for name, expected in ref_sd.items():
+            self.assertEqual(got_sd[name].dtype, expected.dtype)
+            torch.testing.assert_close(got_sd[name], expected, rtol=0, atol=0)
+
+    def test_streaming_handles_shared_module_single_alias_checkpoint(self):
+        class _SharedAliasModel(nn.Module):
+            param_names_mapping: dict[str, tuple[str, int, int]] = {}
+            _fsdp_forward_methods: tuple[str, ...] = ()
+
+            def __init__(self, quant_config: QuantizationConfig) -> None:
+                super().__init__()
+                self.shared_proj = ReplicatedLinear(
+                    16,
+                    16,
+                    bias=True,
+                    quant_config=quant_config,
+                    prefix="shared_proj",
+                )
+                self.shared_proj_alias = self.shared_proj
+                self.norm = nn.LayerNorm(16)
+                self.norm_alias = self.norm
+
+            def post_load_weights(self) -> None:
+                pass
+
+        gen = torch.Generator().manual_seed(29)
+        proj_w = torch.randn(16, 16, dtype=torch.bfloat16, generator=gen)
+        norm_w = torch.randn(16, dtype=torch.bfloat16, generator=gen)
+        norm_b = torch.randn(16, dtype=torch.bfloat16, generator=gen)
+        # Provide only the alias paths (and omit optional bias on both paths).
+        checkpoint = [
+            ("shared_proj_alias.weight", proj_w.clone()),
+            ("norm_alias.weight", norm_w.clone()),
+            ("norm_alias.bias", norm_b.clone()),
+        ]
+        events: list[tuple[str, dict]] = []
+        plan = WeightLoadPlan.for_component(
+            checkpoint_load_device=torch.device("cpu"),
+            needs_device_weight_postprocess=False,
+            component_starts_on_cpu=False,
+            stream_online_quant_device=torch.device("cpu"),
+        )
+        with patch.object(fsdp_load.current_platform, "is_mps", return_value=False):
+            model = fsdp_load.maybe_load_fsdp_model(
+                model_cls=_SharedAliasModel,
+                init_params={"quant_config": _DummyOnlineQuantConfig(events)},
+                weight_dir_list=[],
+                device=torch.device("cpu"),
+                hsdp_replicate_dim=1,
+                hsdp_shard_dim=1,
+                param_dtype=torch.bfloat16,
+                reduce_dtype=torch.float32,
+                weight_load_plan=plan,
+                weights_iterator=iter(checkpoint),
+            )
+
+        self.assertEqual([prefix for prefix, _ in events], ["shared_proj"])
+        self.assertFalse(model.shared_proj.weight.is_meta)
+        self.assertEqual(model.shared_proj.weight.dtype, torch.int8)
+        self.assertEqual(model.shared_proj.bias.dtype, torch.float32)
+        torch.testing.assert_close(
+            model.shared_proj.bias, torch.zeros(16, dtype=torch.float32), rtol=0, atol=0
+        )
+        torch.testing.assert_close(model.norm.weight, norm_w, rtol=0, atol=0)
+        torch.testing.assert_close(model.norm.bias, norm_b, rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()
