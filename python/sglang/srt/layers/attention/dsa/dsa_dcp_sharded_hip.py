@@ -79,7 +79,7 @@ class DcpTopKHip:
             and out_len.dtype == torch.int32
         ):
             # only the scores travel: every rank selects the same winners from them and
-            # compacts its own in the same launch
+            # compacts its own into slots in the same launch
             scores, positions = dcp_local_candidates_hip(
                 logits, local_lens, world=world, rank=parallel.attn_dcp_rank
             )

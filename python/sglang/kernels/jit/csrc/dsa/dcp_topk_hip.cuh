@@ -491,7 +491,6 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     int64_t page_table_stride,
     int span,
     int32_t* __restrict__ out,
-    int32_t* __restrict__ local_out,
     int32_t* __restrict__ local_lens) {
   using Keys = CandidateKeys<kWorld>;
   __shared__ Smem sm;
@@ -531,16 +530,23 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
           const int p = pos[c % kTopK];
           slot = pt[p / span] * span + p % span;
         }
-        o[e] = slot;
-        if constexpr (kLocalize) slots[e] = slot;
+        if constexpr (kLocalize) {
+          slots[e] = slot;
+        } else {
+          o[e] = slot;
+        }
       },
       [&](int e) {
-        o[e] = -1;
-        if constexpr (kLocalize) slots[e] = -1;
+        if constexpr (kLocalize) {
+          slots[e] = -1;
+        } else {
+          o[e] = -1;
+        }
       });
   if constexpr (kLocalize) {
+    // the uncompacted slots never leave LDS; out gets only this rank's compacted rows
     lds_barrier();
-    localize_compact<kWorld>(slots, rank, sm, local_out + static_cast<int64_t>(row) * kTopK, local_lens, row);
+    localize_compact<kWorld>(slots, rank, sm, o, local_lens, row);
   }
 }
 
@@ -675,21 +681,20 @@ struct DcpGlobalSlotsHip {
         page_table.stride(0),
         static_cast<int>(span),
         static_cast<int32_t*>(out.data_ptr()),
-        static_cast<int32_t*>(nullptr),
         static_cast<int32_t*>(nullptr));
   }
 };
 
 template <int kWorld>
 struct DcpGlobalSlotsLocalizedHip {
-  // DcpGlobalSlotsHip, then dsa_dcp_sharded.dcp_localize_compact of its slots, in one launch.
+  // DcpGlobalSlotsHip's slots, compacted as dsa_dcp_sharded.dcp_localize_compact does, in one
+  // launch: out gets this rank's local rows (slot // world), -1 after.
   static void
   run(const tvm::ffi::TensorView gathered,
       const tvm::ffi::TensorView positions,
       const tvm::ffi::TensorView global_lens,
       const tvm::ffi::TensorView page_table,
       const tvm::ffi::TensorView out,
-      const tvm::ffi::TensorView local_out,
       const tvm::ffi::TensorView local_lens,
       const int64_t span,
       const int64_t rank) {
@@ -706,9 +711,6 @@ struct DcpGlobalSlotsLocalizedHip {
     RuntimeCheck(global_lens.size(0) >= rows, "one length per row");
     RuntimeCheck(page_table.stride(1) == 1 && page_table.size(0) >= rows, "page table rows must be contiguous");
     RuntimeCheck(out.size(1) == kTopK && out.is_contiguous(), "out must be a dense [rows, 2048]");
-    RuntimeCheck(
-        local_out.size(0) == rows && local_out.size(1) == kTopK && local_out.is_contiguous(),
-        "local_out must be a dense [rows, 2048]");
     RuntimeCheck(local_lens.size(0) >= rows && local_lens.is_contiguous(), "one local length per row");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), kThreads, out.device())(
@@ -722,7 +724,6 @@ struct DcpGlobalSlotsLocalizedHip {
         page_table.stride(0),
         static_cast<int>(span),
         static_cast<int32_t*>(out.data_ptr()),
-        static_cast<int32_t*>(local_out.data_ptr()),
         static_cast<int32_t*>(local_lens.data_ptr()));
   }
 };

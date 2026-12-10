@@ -137,7 +137,7 @@ def test_selects_the_global_topk_slots(single_block):
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
 @pytest.mark.parametrize("world", [2, 8])
 def test_localized_slots_match_localize_compact(world):
-    """The compaction fused into the global select returns bit for bit what
+    """The compaction fused into the global select writes bit for bit what
     dcp_global_slots_hip and then dcp_localize_compact return, ties included."""
     span = PAGE * world
     gen = torch.Generator().manual_seed(world * 11)
@@ -168,20 +168,11 @@ def test_localized_slots_match_localize_compact(world):
             rank,
             TOPK=TOPK,
         )
-        got_slots = torch.full_like(slots, -7)
+        got = torch.full_like(slots, -7)
         got_lens = torch.full_like(want_lens, -7)
-        got = dcp_global_slots_localized_hip(
-            gathered,
-            positions[rank],
-            lens,
-            table,
-            got_slots,
-            got_lens,
-            span,
-            world,
-            rank,
+        dcp_global_slots_localized_hip(
+            gathered, positions[rank], lens, table, got, got_lens, span, world, rank
         )
-        assert torch.equal(got_slots, slots), f"rank {rank}"
         assert torch.equal(got, want), f"rank {rank}"
         assert torch.equal(got_lens, want_lens), f"rank {rank}"
 

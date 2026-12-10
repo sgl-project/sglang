@@ -149,22 +149,13 @@ def dcp_global_slots_localized_hip(
     world: int,
     rank: int,
 ) -> torch.Tensor:
-    """``dcp_global_slots_hip`` into ``out``, then ``dcp_localize_compact`` of those
-    slots in the same launch: returns this rank's rows (slot // world) compacted to
-    the front, -1 after, with their int32 counts in ``local_lens``."""
-    local_out = torch.empty_like(out)
+    """``dcp_global_slots_hip``, then ``dcp_localize_compact`` of those slots, in one
+    launch: writes this rank's rows (slot // world) compacted to the front of ``out``,
+    -1 after, and their int32 counts to ``local_lens``; returns ``out``."""
     _global_localized_module(world).run(
-        gathered,
-        positions,
-        global_lens,
-        page_table,
-        out,
-        local_out,
-        local_lens,
-        span,
-        rank,
+        gathered, positions, global_lens, page_table, out, local_lens, span, rank
     )
-    return local_out
+    return out
 
 
 @triton.jit
