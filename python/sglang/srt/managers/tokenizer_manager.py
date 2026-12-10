@@ -1706,7 +1706,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         is_multimodal = mm_inputs is not None or (
             isinstance(obj, GenerateReqInput) and bool(obj.need_wait_for_mm_inputs)
         )
-        self._validate_one_request(obj, input_ids, is_multimodal=is_multimodal)
+        self._validate_one_request(
+            obj, input_ids, is_multimodal=is_multimodal, mm_inputs=mm_inputs
+        )
         return self._create_tokenized_object(
             obj, input_text, input_ids, input_embeds, mm_inputs, token_type_ids
         )
@@ -1828,8 +1830,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         input_ids: List[int],
         *,
         is_multimodal: bool = False,
+        mm_inputs=None,
     ) -> None:
         """Validates the input and requested token counts against the request length limits."""
+        self._validate_input_ids(
+            input_ids,
+            check_element_types=obj.input_ids is not None,
+            is_multimodal=is_multimodal,
+            mm_inputs=mm_inputs,
+        )
         if get_exec().features.enable_encoder_swa_bounded_replay:
             if obj.image_data is not None and not get_platform().is_cuda:
                 raise ValueError(
@@ -2206,6 +2215,78 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"token_ids_logprob_rows must be {scored} lists (len(input_ids) - "
                 f"logprob_start_len - 1) of token ids in [0, {vocab_size})."
             )
+
+    def _allowed_mm_token_ids(self, mm_inputs) -> set[int]:
+        ids: set[int] = set()
+        if mm_inputs is not None:
+            # Models only clamp/replace placeholder positions when actual media
+            # items are present; empty mm_items (e.g. text-only MossVL) must not
+            # whitelist out-of-vocabulary IDs.
+            if not mm_inputs.mm_items:
+                return ids
+            for attr in ("im_token_id", "video_token_id", "audio_token_id"):
+                value = getattr(mm_inputs, attr, None)
+                if type(value) is int:
+                    ids.add(value)
+            for item in mm_inputs.mm_items:
+                for value in item.padding_values():
+                    if type(value) is int:
+                        ids.add(value)
+
+        mm_tokens = getattr(getattr(self, "mm_processor", None), "mm_tokens", None)
+        if mm_tokens is not None:
+            for attr in ("image_token_id", "video_token_id", "audio_token_id"):
+                value = getattr(mm_tokens, attr, None)
+                if type(value) is int:
+                    ids.add(value)
+        return ids
+
+    def _input_vocab_size(self) -> Optional[int]:
+        # Bound input_ids against the input embedding table rather than the
+        # output head: models like GLM-Image override vocab_size and
+        # token_id_vocab_size to vision_vocab_size for lm_head while keeping
+        # the full hf_text_config.vocab_size text embedding table. Fall back
+        # to model_config fields for synthetic unit-test stubs.
+        hf_text_config = getattr(self.model_config, "hf_text_config", None)
+        for value in (
+            getattr(hf_text_config, "vocab_size", None),
+            getattr(self.model_config, "token_id_vocab_size", None),
+            getattr(self.model_config, "vocab_size", None),
+        ):
+            if type(value) is int and value > 0:
+                return value
+        return None
+
+    def _validate_input_ids(
+        self,
+        input_ids: Optional[List[int]],
+        *,
+        check_element_types: bool = True,
+        is_multimodal: bool = False,
+        mm_inputs=None,
+    ) -> None:
+        if input_ids is None:
+            return
+        if not isinstance(input_ids, (list, tuple, array)):
+            raise ValueError("input_ids must be a flat list of integers.")
+        if not input_ids:
+            return
+        vocab_size = self._input_vocab_size()
+        if vocab_size is None:
+            return
+        if check_element_types and set(map(type, input_ids)) != {int}:
+            raise ValueError("input_ids must be a flat list of integers.")
+        if 0 <= min(input_ids) and max(input_ids) < vocab_size:
+            return
+        allowed_mm_ids = self._allowed_mm_token_ids(mm_inputs) if is_multimodal else ()
+        for token_id in input_ids:
+            if token_id < 0 or token_id >= vocab_size:
+                if token_id in allowed_mm_ids:
+                    continue
+                raise ValueError(
+                    f"input_ids contains out-of-vocabulary token id "
+                    f"{token_id}; valid range is [0, {vocab_size})."
+                )
 
     def _validate_token_ids_logprob(self, obj: GenerateReqInput) -> None:
         # Batch requests are split into per-request sub-objects before this
