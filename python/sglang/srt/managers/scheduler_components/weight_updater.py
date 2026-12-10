@@ -380,7 +380,7 @@ class SchedulerWeightUpdaterManager:
                 "call end_weight_update() first",
             )
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            _unsupported_derived_weight_cache_error,
+            _derived_cache_rejection,
         )
 
         runners = self._select_runners(recv_req.selector)
@@ -388,9 +388,7 @@ class SchedulerWeightUpdaterManager:
         # before touching any of them, including sessions used by P2P/RDMA
         # writers which bypass update_weights_from_tensor/distributed.
         for _, runner in runners:
-            error = _unsupported_derived_weight_cache_error(
-                runner.weight_updater.get_model()
-            )
+            error = _derived_cache_rejection(runner.weight_updater)
             if error is not None:
                 return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()

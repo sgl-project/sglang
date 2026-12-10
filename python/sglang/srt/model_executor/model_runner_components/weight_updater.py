@@ -3,6 +3,7 @@ from __future__ import annotations
 import gc
 import logging
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union
 
 import torch
@@ -66,10 +67,6 @@ def _unsupported_derived_weight_cache_error(
             "online weight updates."
         )
 
-    error = _dflash_token_map_update_error()
-    if error is not None:
-        return error
-
     if model is not None:
         # Model-owned caches can publish the same rank-uniform constraint
         # without importing individual model implementations in the updater.
@@ -89,21 +86,74 @@ def _unsupported_derived_weight_cache_error(
 
 
 def _dflash_token_map_update_error() -> Optional[str]:
-    """DFLASH with --speculative-token-map keeps a copy of the target lm_head rows
-    in the draft. Decided from the server arguments, so every pipeline stage rejects
-    the update before any of them writes weights, not only the stage that hosts
-    the draft."""
+    """DFLASH with --speculative-token-map: a DFlash2 draft keeps a copy of the
+    target lm_head rows that a target update would leave stale.
+
+    Decided from the server arguments and the draft config, both identical on
+    every pipeline stage, so all target runners reject before any of them writes
+    weights, not only the stage that hosts the draft.
+    """
     if not get_context().is_config_namespace_published("spec"):
         return None
     spec = get_spec()
-    if spec.speculative_algorithm == "DFLASH" and spec.speculative_token_map:
-        return (
-            "Online weight updates are not supported while DFLASH restricts draft "
-            "candidates with --speculative-token-map: the draft keeps a copy of the "
-            "target lm_head rows. Restart without --speculative-token-map to use "
-            "online weight updates."
+    if not (spec.speculative_algorithm == "DFLASH" and spec.speculative_token_map):
+        return None
+    if not _dflash_draft_copies_target_head(
+        spec.speculative_draft_model_path, spec.speculative_draft_model_revision
+    ):
+        return None
+    return (
+        "Online weight updates are not supported while DFLASH restricts draft "
+        "candidates with --speculative-token-map: the draft keeps a copy of the "
+        "target lm_head rows. Restart without --speculative-token-map to use "
+        "online weight updates."
+    )
+
+
+@lru_cache(maxsize=None)
+def _dflash_draft_copies_target_head(
+    draft_path: Optional[str], revision: Optional[str]
+) -> bool:
+    """Whether the DFLASH draft binds --speculative-token-map (DFlash2 drafts do;
+    a plain DFlashDraftModel ignores it). Unreadable configs count as binding."""
+    from sglang.srt.hf_transformers import get_config
+    from sglang.srt.models.dflash import DFlash2DraftModel, EntryClass
+
+    copying = {cls.__name__ for cls in EntryClass if issubclass(cls, DFlash2DraftModel)}
+    try:
+        config = get_config(
+            draft_path,
+            trust_remote_code=get_model().trust_remote_code,
+            revision=revision,
         )
-    return None
+    except Exception:
+        logger.warning(
+            "Could not read the DFLASH draft config %s; online weight updates stay "
+            "rejected while --speculative-token-map is set.",
+            draft_path,
+            exc_info=True,
+        )
+        return True
+    return bool(copying & set(getattr(config, "architectures", None) or ()))
+
+
+def _is_draft_runner(updater) -> bool:
+    get_runner = getattr(updater, "get_model_runner", None)
+    runner = get_runner() if get_runner is not None else None
+    return bool(getattr(runner, "is_draft_worker", False))
+
+
+def _derived_cache_rejection(updater) -> Optional[str]:
+    """Why an online update may not write this runner's weights, or None.
+
+    The token-map copy only goes stale when target weights change, so draft
+    runners skip that check; every stage has a target runner, so a target
+    update is rejected on all of them alike.
+    """
+    error = _unsupported_derived_weight_cache_error(updater.get_model())
+    if error is None and not _is_draft_runner(updater):
+        error = _dflash_token_map_update_error()
+    return error
 
 
 def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
@@ -213,7 +263,7 @@ class WeightUpdater:
             self._assert_weight_cache_inactive(op)
         except RuntimeError as e:
             return str(e)
-        return _unsupported_derived_weight_cache_error(self.get_model())
+        return _derived_cache_rejection(self)
 
     def update_weights_from_disk(
         self: WeightUpdater,
@@ -224,7 +274,7 @@ class WeightUpdater:
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         self._assert_weight_cache_inactive("update_weights_from_disk")
-        error = _unsupported_derived_weight_cache_error(self.get_model())
+        error = _derived_cache_rejection(self)
         if error is not None:
             return False, error
 
@@ -386,7 +436,7 @@ class WeightUpdater:
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
     ) -> Tuple[bool, str]:
         self._assert_weight_cache_inactive("update_weights_from_distributed")
-        error = _unsupported_derived_weight_cache_error(self.get_model())
+        error = _derived_cache_rejection(self)
         if error is not None:
             return False, error
         try:
@@ -406,7 +456,7 @@ class WeightUpdater:
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
         load_format: Optional[str] = None,
     ):
-        error = _unsupported_derived_weight_cache_error(self.get_model())
+        error = _derived_cache_rejection(self)
         if error is None and load_format == "direct":
             error = _direct_weight_update_error(self.get_model())
         if error is not None:
@@ -478,7 +528,7 @@ class WeightUpdater:
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
         self._assert_weight_cache_inactive("update_weights_from_ipc")
-        error = _unsupported_derived_weight_cache_error(self.get_model())
+        error = _derived_cache_rejection(self)
         if error is not None:
             return False, error
 

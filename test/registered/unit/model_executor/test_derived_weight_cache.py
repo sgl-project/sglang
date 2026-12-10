@@ -46,38 +46,58 @@ class TestDerivedWeightCache(unittest.TestCase):
             )
         self.assertTrue(torch.equal(model[0].weight, original))
 
-    def test_dflash_token_map_rejects_updates_on_every_stage(self):
-        """A stage without the draft (earlier pipeline stages) must reject too."""
+    def test_dflash_token_map_rejects_target_updates_on_every_stage(self):
+        """Target runners reject on every stage (earlier pipeline stages host no
+        draft); draft runners and drafts that ignore the map do not."""
         from sglang.srt.model_executor.model_runner_components import weight_updater
 
         model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False, device="cpu"))
         original = model[0].weight.detach().clone()
-        updater = WeightUpdater(
-            tp_rank=0,
-            device="cpu",
-            gpu_id=0,
-            model_config=None,
-            custom_weight_loaders={},
-            get_model=lambda: model,
-            update_model_fields=lambda *args, **kwargs: None,
-            recapture_cuda_graph=lambda: None,
-            get_model_runner=lambda: None,
-        )
+
+        def make_updater(is_draft):
+            return WeightUpdater(
+                tp_rank=0,
+                device="cpu",
+                gpu_id=0,
+                model_config=None,
+                custom_weight_loaders={},
+                get_model=lambda: model,
+                update_model_fields=lambda *args, **kwargs: None,
+                recapture_cuda_graph=lambda: None,
+                get_model_runner=lambda: SimpleNamespace(is_draft_worker=is_draft),
+            )
+
         context = SimpleNamespace(is_config_namespace_published=lambda name: True)
-        for algorithm, token_map, rejected in (
-            ("DFLASH", "map.pt", True),
-            ("DFLASH", None, False),
-            ("EAGLE", "map.pt", False),
+        for algorithm, token_map, copies_head, is_draft, rejected in (
+            ("DFLASH", "map.pt", True, False, True),
+            ("DFLASH", "map.pt", True, True, False),
+            ("DFLASH", "map.pt", False, False, False),
+            ("DFLASH", None, True, False, False),
+            ("EAGLE", "map.pt", True, False, False),
         ):
             spec = SimpleNamespace(
-                speculative_algorithm=algorithm, speculative_token_map=token_map
+                speculative_algorithm=algorithm,
+                speculative_token_map=token_map,
+                speculative_draft_model_path="draft",
+                speculative_draft_model_revision=None,
             )
+            updater = make_updater(is_draft)
             with (
-                self.subTest(algorithm=algorithm, token_map=token_map),
+                self.subTest(
+                    algorithm=algorithm,
+                    token_map=token_map,
+                    copies_head=copies_head,
+                    is_draft=is_draft,
+                ),
                 patch.object(weight_updater, "get_context", return_value=context),
                 patch.object(weight_updater, "get_spec", return_value=spec),
+                patch.object(
+                    weight_updater,
+                    "_dflash_draft_copies_target_head",
+                    return_value=copies_head,
+                ),
             ):
-                error = weight_updater._dflash_token_map_update_error()
+                error = weight_updater._derived_cache_rejection(updater)
                 self.assertEqual(error is not None, rejected)
                 if rejected:
                     with patch.object(
@@ -92,6 +112,34 @@ class TestDerivedWeightCache(unittest.TestCase):
                     self.assertFalse(ok)
                     self.assertIn("--speculative-token-map", message)
         self.assertTrue(torch.equal(model[0].weight, original))
+
+    def test_only_dflash2_drafts_copy_the_target_head(self):
+        from sglang.srt.model_executor.model_runner_components import weight_updater
+
+        for architectures, copies in (
+            (["DFlash2DraftModel"], True),
+            (["DFlash2BeamDraftModel"], True),
+            (["DFlashDraftModel"], False),
+            (None, False),
+        ):
+            weight_updater._dflash_draft_copies_target_head.cache_clear()
+            with (
+                self.subTest(architectures=architectures),
+                patch(
+                    "sglang.srt.hf_transformers.get_config",
+                    return_value=SimpleNamespace(architectures=architectures),
+                ),
+                patch.object(
+                    weight_updater,
+                    "get_model",
+                    return_value=SimpleNamespace(trust_remote_code=False),
+                ),
+            ):
+                self.assertEqual(
+                    weight_updater._dflash_draft_copies_target_head("draft", None),
+                    copies,
+                )
+        weight_updater._dflash_draft_copies_target_head.cache_clear()
 
     def test_direct_update_error_only_blocks_the_direct_format(self):
         model = torch.nn.Sequential(torch.nn.Module())

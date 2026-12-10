@@ -995,19 +995,33 @@ def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
     """Token ids of a loaded --speculative-token-map, checked before the int64 cast.
 
     A cast alone would truncate fractional values (0.9 -> 0) into valid-looking ids.
-    Float maps are accepted only when every value is a whole number.
+    Lists are checked element by element in their own Python types, so a float
+    such as 65535.999 cannot round to a whole number first and a bool cannot pass
+    as 0/1; tensors are checked in their stored dtype. Whole-number floats load.
     """
-    ids = torch.as_tensor(value)
-    integral = not (ids.dtype == torch.bool or ids.is_complex()) and (
-        not ids.is_floating_point()
-        or bool((torch.isfinite(ids) & (ids == ids.trunc())).all())
-    )
-    if not integral:
+
+    def reject(detail: str):
         raise ValueError(
-            f"--speculative-token-map {source}: token ids must be integers, "
-            f"got {ids.dtype} values that are not whole numbers"
+            f"--speculative-token-map {source}: token ids must be integers; {detail}"
         )
-    return ids.to(torch.int64)
+
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            reject(f"got a {value.dtype} tensor")
+        if value.is_floating_point() and not bool(
+            (torch.isfinite(value) & (value == value.trunc())).all()
+        ):
+            reject(f"the {value.dtype} tensor holds values that are not whole numbers")
+        return value.to(torch.int64)
+    if not isinstance(value, (list, tuple)):
+        reject(f"expected a list or tensor of ids, got {type(value).__name__}")
+    for item in value:
+        whole = (isinstance(item, int) and not isinstance(item, bool)) or (
+            isinstance(item, float) and item.is_integer()
+        )
+        if not whole:
+            reject(f"got {item!r}")
+    return torch.tensor([int(item) for item in value], dtype=torch.int64)
 
 
 @contextmanager

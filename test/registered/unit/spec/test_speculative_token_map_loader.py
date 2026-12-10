@@ -28,13 +28,20 @@ class TestSpeculativeTokenMapLoader(unittest.TestCase):
 
     def test_whole_number_float_maps_still_load(self):
         self.assertEqual(self._load(torch.tensor([0.0, 1.0, 2.0])).tolist(), [0, 1, 2])
+        self.assertEqual(self._load([0.0, 65535.0]).tolist(), [0, 65535])
 
     def test_non_integer_values_are_rejected_not_truncated(self):
         for value in (
             [0.9, 1.9, 2.9],
+            # Would round to the whole number 65536.0 in a float32 tensor.
+            [65535.999, 1],
+            # A bool among integer ids would become 1.
+            [3, True],
+            [float("nan")],
             torch.tensor([0.0, 1.5]),
             torch.tensor([0.0, float("nan")]),
             torch.tensor([True, False]),
+            {"ids": [1, 2]},
         ):
             with (
                 self.subTest(value=value),
