@@ -809,6 +809,26 @@ class TestPythonicDetector(unittest.TestCase):
         self.assertEqual([c.name for c in result.calls], ["get_weather"])
         self.assertEqual(json.loads(result.calls[0].parameters), {"location": "Tokyo"})
 
+    def test_signed_number_arguments(self):
+        text = (
+            "[get_weather(location='Tokyo', unit=-5), search(query=[+1.5, {'k': -2}])]"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+
+        self.assertEqual([c.name for c in result.calls], ["get_weather", "search"])
+        self.assertEqual(
+            json.loads(result.calls[0].parameters), {"location": "Tokyo", "unit": -5}
+        )
+        self.assertEqual(
+            json.loads(result.calls[1].parameters), {"query": [1.5, {"k": -2}]}
+        )
+
+    def test_signed_non_number_argument_skips_only_that_call(self):
+        text = "[get_weather(location='Tokyo'), search(query=-True)]"
+        result = self.detector.detect_and_parse(text, self.tools)
+
+        self.assertEqual([c.name for c in result.calls], ["get_weather"])
+
 
 class TestMistralDetector(unittest.TestCase):
     def setUp(self):
