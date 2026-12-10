@@ -45,6 +45,8 @@ class GraphEntry:
     # under the shadow until the graph is reset, so the kernels it launches stay referenced. Set when the receipt
     # that displaced it is retired (CudaGraphUpdater.retire); until then that receipt records it.
     dormant: object = None
+    # Why the template copy no longer stands for the executable (an undo could not update it); forces RECAPTURE.
+    stale: str = ""
 
     def exec(self) -> int:
         """The executable a replay of this graph launches."""
@@ -136,6 +138,7 @@ class GraphRegistry:
                 reasons.append("graphs restored from an archive have no template copy")
         except ImportError:
             pass
+        reasons += [f"{e.tag} graph: {e.stale}" for e in self.entries() if e.stale]
         return tuple(reasons)
 
     def inventory(self, names: Iterable[str] = ()) -> GraphInventory:

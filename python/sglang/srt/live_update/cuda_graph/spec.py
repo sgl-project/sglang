@@ -66,6 +66,9 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     launcher_unchanged: bool = False
     # ``new`` waits for its producer (griddepcontrol.wait), so programmatic (PDL) in-edges stay valid.
     pdl_safe: bool = False
+    # Canary (probe.canary): shapes at which an old launch repointed at ``new`` computes something else than
+    # ``new``'s own launch on the same inputs. Any entry means the arguments do not mean the same to ``new``.
+    mismatches: tuple[str, ...] = ()
 
 
 class EditKind(str, enum.Enum):

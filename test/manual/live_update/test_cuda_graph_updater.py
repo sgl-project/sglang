@@ -16,6 +16,7 @@ from sglang.kernels.ops.activation.activation import (  # noqa: E402
 )
 from sglang.srt.live_update.cuda_graph import driver  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
+    canary,
     probe,
     swap_from_probes,
 )
@@ -45,6 +46,16 @@ def _calls(fn, shapes=((8, 2 * H), (256, 2 * H))):
         o = torch.empty(rows, cols // 2, device="cuda", dtype=torch.bfloat16)
         out.append(lambda x=x, o=o: fn(x, o))
     return out
+
+
+def _paired(old, new, rows=(1, 7, 8, 64, 256, 333)):
+    olds, news = [], []
+    for r in rows:
+        x = torch.randn(r, 2 * H, device="cuda", dtype=torch.bfloat16)
+        a, b = (torch.empty(r, H, device="cuda", dtype=torch.bfloat16) for _ in "ab")
+        olds.append(lambda x=x, a=a: (old(x, a), a)[1])
+        news.append(lambda x=x, b=b: (new(x, b), b)[1])
+    return olds, news
 
 
 def _replay_us(g, iters=200):
@@ -188,6 +199,55 @@ class TestCudaGraphUpdater(unittest.TestCase):
         with self.assertRaises(GraphUpdateRefused):
             self.upd.apply(self.upd.plan(plan=PLAN, swaps=[swap]))
         self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_canary_passes_a_swap_that_keeps_argument_meaning(self):
+        self.assertEqual(canary(*_paired(silu_and_mul, gelu_tanh_and_mul)), ())
+        self.assertEqual(canary(*_paired(silu_and_mul, silu_and_mul)), ())
+
+    def test_failed_verify_undoes_the_apply(self):
+        def fail(gp):
+            raise RuntimeError("forced verify failure")
+
+        self.upd.verify = fail
+        try:
+            with self.assertRaises(RuntimeError):
+                self.upd.apply(self.upd.plan(plan=PLAN, swaps=[self.gelu]))
+        finally:
+            del self.upd.verify
+        names = {k.name for k in driver.kernel_nodes(self._entry().template)}
+        self.assertIn(self.gelu.old.name, names)
+        self.assertNotIn(self.gelu.new.name, names)
+        self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_failed_undo_marks_the_graph_stale(self):
+        a = torch.randn(4, 2 * H, device="cuda", dtype=torch.bfloat16)
+        b = torch.empty(4, H, device="cuda", dtype=torch.bfloat16)
+        g = torch.cuda.CUDAGraph()
+        silu_and_mul(a, b)
+        with self.reg.scope("stale"), torch.cuda.graph(g):
+            silu_and_mul(a, b)
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        receipt = self.upd.apply(self.upd.plan(plan=PLAN, swaps=[self.gelu]))
+        real = driver.exec_update
+        driver.exec_update = lambda ex, t: (
+            (False, "forced") if ex == entry.exec() else real(ex, t)
+        )
+        try:
+            with self.assertRaises(RuntimeError):
+                self.upd.undo(receipt)
+        finally:
+            driver.exec_update = real
+        try:
+            self.assertTrue(entry.stale)
+            self.assertTrue(any("stale" in r for r in self.reg.unpatchable()))
+            gp = self.upd.plan(plan=PLAN, swaps=[self.gelu])
+            self.assertIs(gp.action, GraphAction.RECAPTURE)
+            self.assertTrue(
+                torch.equal(self._run(), self.base)
+            )  # the other graph undid normally
+        finally:
+            g.reset()
+        self.assertFalse(any("stale" in r for r in self.reg.unpatchable()))
 
     def test_compaction_removes_in_place_update_cost(self):
         a = torch.randn(1, 2 * 128, device="cuda", dtype=torch.bfloat16)

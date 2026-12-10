@@ -162,11 +162,11 @@ class CudaGraphUpdater:
                         raise
                     self._install(e, work, receipt)
                 receipt.graphs += 1
+            receipt.apply_ms = (time.perf_counter() - t1) * 1e3
+            self.verify(gp)
         except Exception:
             self.undo(receipt)
             raise
-        receipt.apply_ms = (time.perf_counter() - t1) * 1e3
-        self.verify(gp)
         logger.info("live update CUDA graphs: %s", receipt.summary())
         return receipt
 
@@ -205,6 +205,7 @@ class CudaGraphUpdater:
             if e.template is not rec.old_template:
                 driver.destroy_graph(e.template)
                 e.template = rec.old_template
+        failed = []
         for rec in reversed(receipt._patched):
             e = rec.entry
             if e.graph() is None:
@@ -213,9 +214,15 @@ class CudaGraphUpdater:
                 driver.set_params(node, params)
             ok, why = driver.exec_update(e.exec(), e.template)
             if not ok:
-                raise RuntimeError(f"undo of {e.tag} failed: cuGraphExecUpdate {why}")
+                # The template is restored but the executable still runs the patch: nothing can vouch for it.
+                e.stale = f"undo could not update its executable (cuGraphExecUpdate {why}); recapture it"
+                failed.append(e.tag)
         receipt._installs.clear()
         receipt._patched.clear()
+        if failed:
+            raise RuntimeError(
+                f"undo left {len(failed)} graphs stale ({', '.join(sorted(set(failed)))}); they need a recapture"
+            )
 
     def retire(self, receipt: GraphReceipt) -> None:
         """Make ``receipt`` permanent once its commit can no longer roll back; receipts are retired oldest first.
@@ -233,8 +240,13 @@ class CudaGraphUpdater:
             if rec.old_exec:
                 driver.destroy_exec(rec.old_exec)
             elif alive and e.dormant is None:
-                e.dormant, torch_template = torch_template, None  # torch's executable lives on under the shadow
-            for t in {id(t): t for t in (torch_template, rec.old_template) if t is not None}.values():
+                e.dormant, torch_template = (
+                    torch_template,
+                    None,
+                )  # torch's executable lives on under the shadow
+            for t in {
+                id(t): t for t in (torch_template, rec.old_template) if t is not None
+            }.values():
                 if t is not e.template and t is not e.dormant:
                     driver.destroy_graph(t)
         for rec in receipt._patched:
@@ -384,7 +396,9 @@ class CudaGraphUpdater:
             )
         new_exec = driver.instantiate(template)
         torch_copy = (
-            driver.clone(template) if not e.installed and template is e.template else None
+            driver.clone(template)
+            if not e.installed and template is e.template
+            else None
         )
         previous = self.registry.install(e, new_exec)
         receipt._installs.append(

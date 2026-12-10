@@ -33,11 +33,17 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-path", default="Qwen/Qwen3-0.6B")
     p.add_argument("--intermediate-size", type=int, default=3072)
+    p.add_argument("--tp-size", type=int, default=1)
     p.add_argument("--out-dir", default="/tmp/live_update_cuda_graph_demo")
     args = p.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
-    shapes = [[8, 2 * args.intermediate_size], [256, 2 * args.intermediate_size]]
-    llm = sgl.Engine(model_path=args.model_path, disable_flashinfer_autotune=True)
+    h = args.intermediate_size // args.tp_size  # per rank
+    shapes = [[8, 2 * h], [256, 2 * h]]
+    llm = sgl.Engine(
+        model_path=args.model_path,
+        tp_size=args.tp_size,
+        disable_flashinfer_autotune=True,
+    )
     log = {}
 
     def generate():

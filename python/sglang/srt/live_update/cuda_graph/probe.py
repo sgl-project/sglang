@@ -32,6 +32,47 @@ def probe(fn: Callable[[], object]) -> list[tuple[KernelRef, Launch]]:
     return [(KernelRef(name=k.name, func=k.func), k.launch) for k in nodes]
 
 
+def canary(
+    old: Sequence[Callable[[], torch.Tensor]],
+    new: Sequence[Callable[[], torch.Tensor]],
+    *,
+    launch: Optional[LaunchOverride] = None,
+    labels: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """The calls at which an old launch repointed at the new kernel differs from the new op's own launch.
+
+    ``old[i]`` and ``new[i]`` run on the same inputs and return their output. Each old call is captured, its
+    kernel node repointed at the new function with its argument bytes kept (what a patch does to every node),
+    and the replay compared bit for bit with the new call run eagerly. A mismatch means the new kernel reads
+    the old launch's arguments or launch configuration differently; ``labels[i]`` names the call (default i).
+    """
+    bad = []
+    for i, (o, n) in enumerate(zip(old, new, strict=True)):
+        new_ref, _ = _single(n)
+        want = n().clone()
+        o()
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with get_registry().suspended(), torch.cuda.graph(g):
+            got = o()
+        template = driver.as_graph(g.raw_cuda_graph())
+        (k,) = driver.kernel_nodes(template)
+        args = driver.OwnedArgs(k)
+        driver.set_params(
+            k.node, driver.node_params(k, args, func=new_ref.func, launch=launch)
+        )
+        graph_exec = driver.instantiate(template)
+        try:
+            got.zero_()
+            driver.launch(graph_exec, torch.cuda.current_stream().cuda_stream)
+            torch.cuda.synchronize()
+            if not torch.equal(got, want):
+                bad.append(labels[i] if i < len(labels) else str(i))
+        finally:
+            driver.destroy_exec(graph_exec)
+    return tuple(bad)
+
+
 def _single(fn: Callable[[], object]) -> tuple[KernelRef, Launch]:
     launches = probe(fn)
     if len(launches) != 1:
