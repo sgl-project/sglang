@@ -15,6 +15,7 @@ Covers:
 """
 
 import asyncio
+import contextlib
 import itertools
 import pickle
 import sys
@@ -52,6 +53,11 @@ from sglang.srt.managers.io_struct import (  # noqa: E402
     TokenizedEmbeddingReqInput,
     TokenizedGenerateReqInput,
 )
+from sglang.srt.managers.load_snapshot import PushedToRanks  # noqa: E402
+from sglang.srt.managers.multi_tokenizer_mixin import (  # noqa: E402
+    MultiTokenizerRouter,
+)
+from sglang.srt.managers.pending_abort_table import PendingAbortTable  # noqa: E402
 from sglang.srt.managers.req_types import (  # noqa: E402
     MultimodalDataItem,
     MultimodalProcessorOutput,
@@ -86,6 +92,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
+        manager.is_single_token_read = False
         manager.max_req_len = 100
         manager.max_req_input_len = 94
         manager.num_reserved_tokens = 0
@@ -120,6 +127,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         manager = TokenizerManager.__new__(TokenizerManager)
+        manager.is_single_token_read = False
         manager.max_req_len = 100
         manager.max_req_input_len = 91
         manager.num_reserved_tokens = 3
@@ -244,6 +252,7 @@ def _make_tokenizer_manager(case) -> TokenizerManager:
     tm.server_args.dp_size = 1
     tm.disaggregation_mode = "none"
     tm.rid_to_state = {}
+    tm.pending_aborts = PendingAbortTable()
     tm.encoder_dispatch_ready = {}
     tm.enable_metrics = False
     tm.enable_trace = False
@@ -2210,6 +2219,135 @@ class TestAbortBeforeDispatch(CustomTestCase):
                 await asyncio.gather(*responders, return_exceptions=True)
 
         asyncio.run(drive())
+
+
+class _StopRouting(Exception):
+    pass
+
+
+def _tokenized(rid):
+    return TokenizedGenerateReqInput(
+        rid=rid,
+        input_text="",
+        input_ids=[],
+        input_embeds=None,
+        mm_inputs=None,
+        token_type_ids=None,
+        sampling_params=None,
+        return_logprob=False,
+        logprob_start_len=0,
+        top_logprobs_num=0,
+        token_ids_logprob=None,
+        stream=False,
+    )
+
+
+class TestPendingAbortReplay(CustomTestCase):
+    @staticmethod
+    def _make_router():
+        router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
+        router.receive_from_worker = object()
+        router.send_to_scheduler = object()
+        router.all_worker_ipcs = {"ipc_a", "ipc_b"}
+        router.socket_mapping = Mock()
+        router.pending_aborts = PendingAbortTable()
+        router.pushed_to_ranks = PushedToRanks(num_dp_ranks=1)
+        return router
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _sched_patch():
+        # Replayed aborts use async_sock_send, the rest sock_send; keep send order.
+        sent = []
+
+        async def async_send(sock, obj):
+            sent.append(obj)
+
+        def send(sock, obj, flags=0):
+            sent.append(obj)
+
+        with (
+            patch(
+                "sglang.srt.managers.multi_tokenizer_mixin.async_sock_send",
+                new=async_send,
+            ),
+            patch("sglang.srt.managers.multi_tokenizer_mixin.sock_send", new=send),
+        ):
+            yield sent
+
+    @staticmethod
+    def _sched_kinds(sent):
+        return [(type(obj).__name__, getattr(obj, "rid", None)) for obj in sent]
+
+    def _route_all(self, router, *objs):
+        # Feed objs to the router's forward loop, then stop it.
+        pending = list(objs)
+
+        async def recv(_sock):
+            if not pending:
+                raise _StopRouting
+            return pending.pop(0)
+
+        async def drive():
+            with patch(
+                "sglang.srt.managers.multi_tokenizer_mixin.async_sock_recv", new=recv
+            ):
+                with contextlib.suppress(_StopRouting):
+                    await router.router_worker_obj()
+
+        asyncio.run(drive())
+
+    def test_non_owner_abort_is_replayed_behind_the_late_generate(self):
+        # The AbortReq comes from a real worker that does not hold the rid.
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        override = get_context().override_server_args(
+            speculative_algorithm=None, tokenizer_worker_num=2
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        tm.abort_request("early")
+        (abort,) = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
+
+        router = self._make_router()
+        with self._sched_patch() as send:
+            self._route_all(router, abort, _tokenized("early"), _tokenized("early"))
+        # One-shot: a second generate reusing the rid is not aborted.
+        self.assertEqual(
+            self._sched_kinds(send),
+            [
+                ("AbortReq", "early"),
+                ("TokenizedGenerateReqInput", "early"),
+                ("AbortReq", "early"),
+                ("TokenizedGenerateReqInput", "early"),
+            ],
+        )
+        self.assertFalse(send[2].from_non_owner)
+        router.socket_mapping.send_output.assert_not_called()
+
+
+class TestSingleTokenizerPendingAbort(CustomTestCase):
+    @staticmethod
+    async def _drive_generate(tm, rid):
+        obj = GenerateReqInput(text="prompt", rid=rid, sampling_params={})
+        tokenized = MagicMock()
+        tokenized.rid = rid
+        tokenized.mm_inputs = None
+
+        async def tokenize(_obj):
+            return tokenized
+
+        tm._tokenize_one_request = tokenize
+        return await asyncio.wait_for(tm.generate_request(obj).__anext__(), timeout=2)
+
+    def test_abort_before_registration_finishes_the_request(self):
+        tm = TestAbortBeforeDispatch._make_tm(self)
+        tm.abort_request("early_rid")
+        out = asyncio.run(self._drive_generate(tm, "early_rid"))
+
+        self.assertEqual(out["meta_info"]["finish_reason"]["type"], "abort")
+        self.assertNotIn("early_rid", tm.rid_to_state)
+        self.assertEqual(tm._dispatch_to_scheduler.call_count, 0)
 
 
 class TestLoRARequestLifecycle(CustomTestCase):

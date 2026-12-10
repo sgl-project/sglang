@@ -4,6 +4,9 @@ from typing import Callable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+    verify_mamba2_replayssm_spec,
+)
 from sglang.kernels.ops.mamba.triton_ops import (
     mamba_chunk_scan_combined,
     selective_state_update,
@@ -448,6 +451,7 @@ class MambaMixer2(torch.nn.Module):
         metadata: Mamba2Metadata,
         mup_vector: Optional[torch.Tensor] = None,
         use_triton_causal_conv: bool = False,
+        intermediate_state_indices: Optional[torch.Tensor] = None,
     ):
         # Returns the projected result. When `output` is given it is also
         # written into that buffer (required by the cuda-graph split ops, which
@@ -654,9 +658,13 @@ class MambaMixer2(torch.nn.Module):
                     "layer_cache must be SpeculativeState for speculative decoding"
                 )
                 draft_token_num = metadata.draft_token_num
-                self.intermediate_state_indices = torch.arange(
-                    num_decodes, dtype=torch.int32, device=state_indices_tensor_d.device
-                )
+                # Verify scratch rows; batch positions unless the caller pins them.
+                if intermediate_state_indices is None:
+                    intermediate_state_indices = torch.arange(
+                        num_decodes,
+                        dtype=torch.int32,
+                        device=state_indices_tensor_d.device,
+                    )
 
                 # Reshape for batch processing
                 hidden_states_B_C_d_reshaped = hidden_states_B_C_d.view(
@@ -671,7 +679,7 @@ class MambaMixer2(torch.nn.Module):
                     self.activation,
                     conv_state_indices=state_indices_tensor_d[:num_decodes],
                     intermediate_conv_window=layer_cache.intermediate_conv_window[0],
-                    intermediate_state_indices=self.intermediate_state_indices,
+                    intermediate_state_indices=intermediate_state_indices,
                     retrieve_next_token=metadata.retrieve_next_token,
                     retrieve_next_sibling=metadata.retrieve_next_sibling,
                     retrieve_parent_token=metadata.retrieve_parent_token,
@@ -710,7 +718,25 @@ class MambaMixer2(torch.nn.Module):
             C_d = C_d.view(-1, n_groups, C_d.shape[1] // n_groups)
             hidden_states_d = hidden_states_d.view(-1, local_num_heads, self.head_dim)
 
-            if is_target_verify:
+            if is_target_verify and layer_cache.replayssm_cursor is not None:
+                verify_shape = (num_decodes, draft_token_num, local_num_heads, -1)
+                verify_mamba2_replayssm_spec(
+                    state=ssm_state,
+                    x_ring=layer_cache.replayssm_rawv,
+                    b_ring=layer_cache.replayssm_rawk,
+                    dt_ring=layer_cache.replayssm_g,
+                    cursor=layer_cache.replayssm_cursor,
+                    x=hidden_states_d.view(verify_shape),
+                    dt=dt_d.view(verify_shape),
+                    A=A_d,
+                    B=B_d.view(num_decodes, draft_token_num, n_groups, -1),
+                    C=C_d.view(num_decodes, draft_token_num, n_groups, -1),
+                    out=preallocated_ssm_out_d.view(verify_shape),
+                    D=D_d,
+                    dt_bias=dt_bias,
+                    state_batch_indices=state_indices_tensor_d[:num_decodes],
+                )
+            elif is_target_verify:
                 selective_state_update(
                     ssm_state,
                     hidden_states_d.view(
@@ -743,7 +769,7 @@ class MambaMixer2(torch.nn.Module):
                     intermediate_states_buffer=layer_cache.intermediate_ssm,
                     cache_steps=draft_token_num,
                     retrieve_parent_token=metadata.retrieve_parent_token,
-                    intermediate_state_indices=self.intermediate_state_indices,
+                    intermediate_state_indices=intermediate_state_indices,
                 )
             else:
                 selective_state_update(
@@ -772,3 +798,19 @@ class MambaMixer2(torch.nn.Module):
             output[:padded_num_tokens].copy_(mixer_out)
 
         return mixer_out, intermediate_states, track_states
+
+
+def mamba2_A_by_layer(model: nn.Module, layer_ids: List[int]) -> List[torch.Tensor]:
+    """The ``A`` of each layer in ``layer_ids``, read from its Mamba2 mixer."""
+    cache = model.__dict__.setdefault("_mamba2_A_by_layer", {})
+    key = tuple(layer_ids)
+    params = cache.get(key)
+    if params is None:
+        by_id = {
+            m.layer_id: m.mixer.A
+            for m in model.modules()
+            if isinstance(getattr(m, "mixer", None), MambaMixer2)
+        }
+        params = [by_id[i] for i in layer_ids]
+        cache[key] = params
+    return params

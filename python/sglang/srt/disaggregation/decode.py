@@ -28,6 +28,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from functools import partial
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
@@ -1236,6 +1237,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             max_prefix_len = fill_len - max(
                 self._window_tails(fill_len).values(), default=fill_len
             )
+        if req.bidir_prefix_len >= 0:
+            # Question tokens attend to each other; only the state block is reusable.
+            max_prefix_len = (
+                req.bidir_prefix_len
+                if max_prefix_len is None
+                else min(max_prefix_len, req.bidir_prefix_len)
+            )
         # Match and lock only reusable FULL KV. The entire SWA tail must be
         # freshly allocated, including when the prefix comes from L2/L3.
         result = match_kv_cache(
@@ -1961,7 +1969,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.req.lock = None
                 break
 
-            if window_allocatable_tokens is not None:
+            # Admission includes evictable pages; allocation needs them physically
+            # free. A decode radix cache reclaims full-attention pages too.
+            if window_allocatable_tokens is not None or (
+                get_disagg().disaggregation_decode_enable_radix_cache
+                and not self.scheduler.enable_hisparse
+            ):
                 reclaim_error = self._reclaim_prealloc_capacity(
                     self._prealloc_demand(
                         decode_req.req,
@@ -1987,6 +2000,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     self.scheduler.output_streamer.stream_output(
                         [decode_req.req], decode_req.req.return_logprob
                     )
+                    # Tell prefill before dropping the receiver.
+                    decode_req.kv_receiver.abort()
                     decode_req.kv_receiver.clear()
                     decode_req.kv_receiver = None
                     failed_reqs.append(decode_req)
@@ -2307,14 +2322,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         def _request_row_payload():
             return np.array([decode_req.req.kv.req_pool_idx], dtype=np.int32)
 
-        if StateType.DSV4_REQUEST_STATE in state_types and isinstance(
-            self.token_to_kv_pool, DeepSeekV4TokenToKVPool
-        ):
-            # TODO(ch-wan): this C128 ring and pending-pair reset races the row's
-            # previous forward; order it after that forward, before the transfer.
-            self.token_to_kv_pool.clear_request_scoped_state(
-                int(decode_req.req.kv.req_pool_idx)
-            )
         payloads = {
             StateType.MAMBA: _mamba_payload,
             StateType.QSA_PENDING: _qsa_pending_payload,
@@ -2398,6 +2405,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 self.kv_manager.kv_args, state_types, payloads, _swa_payload
             )
 
+        reset_state = None
+        if StateType.DSV4_REQUEST_STATE in state_types and isinstance(
+            self.token_to_kv_pool, DeepSeekV4TokenToKVPool
+        ):
+            reset_state = partial(
+                self.token_to_kv_pool.clear_request_scoped_state,
+                int(decode_req.req.kv.req_pool_idx),
+            )
         self._send_kv_metadata(
             decode_req,
             kv_indices,
@@ -2407,6 +2422,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             non_blocking=non_blocking_metadata,
             receive_rows=(total_prefix_len, fill_len),
             refresh=refresh,
+            reset_state=reset_state,
             **metadata_kwargs,
         )
 
@@ -2444,6 +2460,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         storage.end_receive_hold(decode_req.req)
         return page_indices, metadata_index, state_indices
 
+    def _send_waits_for_forward(self, *, non_blocking: bool, to_device: bool) -> bool:
+        """Whether the send waits for the forward in flight: under overlap, for a
+        device destination without a pinned readback or a deferred publish."""
+        return (
+            get_schedule().launches_before_result
+            and not self._defer_publish
+            and to_device
+            and not non_blocking
+        )
+
+    def _reset_before_send(
+        self, reset_state: Callable[[], None], *, held: bool
+    ) -> None:
+        """Run ``reset_state`` after the row's previous owner, before the peer.
+
+        Under overlap the previous owner may still have a forward in flight, so a
+        held send resets on the forward stream, before the event it waits for.
+        Otherwise none is left: a deferred publish runs an iteration after its
+        allocation, without overlap forwards run on this stream, and under PP a
+        row is freed only after its owner's result (`d2h_event`, behind this
+        stage's forward via `launch_event`)."""
+        if not held:
+            reset_state()
+            return
+        with self.scheduler.device_module.stream(self.scheduler.forward_stream):
+            reset_state()
+
     def _send_kv_metadata(
         self,
         decode_req,
@@ -2454,16 +2497,26 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         non_blocking: bool = False,
         receive_rows: Optional[Tuple[int, int]] = None,
         refresh: Optional[Callable[[], Tuple[Any, Optional[List]]]] = None,
+        reset_state: Optional[Callable[[], None]] = None,
         **metadata_kwargs,
     ) -> None:
         """Send ``decode_req``'s destination, or hold it until the forward in
         flight is done; a held send's rows (``receive_rows``) are held, not
-        recorded as the peer's, and re-read at the send (``refresh``)."""
+        recorded as the peer's, and re-read at the send (``refresh``).
+        ``reset_state`` runs before the send goes out."""
         if not metadata_buffer_preassigned:
             decode_req.metadata_buffer_index = (
                 self.req_to_metadata_buffer_idx_allocator.alloc()
             )
         assert decode_req.metadata_buffer_index is not None
+        # A pinned readback fences the forward only after the reset.
+        assert reset_state is None or not non_blocking
+        to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
+        held = self._send_waits_for_forward(
+            non_blocking=non_blocking, to_device=to_device
+        )
+        if reset_state is not None:
+            self._reset_before_send(reset_state, held=held)
         readback_ready = None
         if non_blocking:
 
@@ -2492,13 +2545,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 decode_req, kv_indices, page_size
             )
             device_pages, device_state_indices = page_indices, state_indices
-        to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
-        held = (
-            readback_ready is None
-            and get_schedule().launches_before_result
-            and not self._defer_publish
-            and to_device
-        )
+            if (
+                reset_state is not None
+                and not held
+                and (kv_indices.device.type == "cpu" or kv_indices.numel() == 0)
+            ):
+                # A device readback waited for the reset; empty indices (a short
+                # HiSparse request) or host indices did not.
+                self.scheduler.device_module.current_stream().synchronize()
         ready = readback_ready
         if held:
             # A forward still in flight may write pages this request was just
@@ -3093,44 +3147,39 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and not self.scheduler.enable_hisparse
         )
         counts_from_zero = self._budgets_count_from_zero()
-        # Evict cached entries if the pool doesn't have enough free pages.
-        if (
-            get_disagg().disaggregation_decode_enable_radix_cache
-            and not counts_from_zero
-            and self._radix_full_available() < required_alloc_tokens
-        ):
-            result = self.tree_cache.evict_for_alloc(
-                KVDemand(full_tokens=required_alloc_tokens)
-            )
-            if self._radix_full_available() < required_alloc_tokens:
-                logger.warning(
-                    f"Eviction insufficient: needed {required_alloc_tokens} tokens, "
-                    f"available {self._radix_full_available()} "
-                    f"after evicting {result.num_tokens_evicted} tokens. "
-                    f"evictable_size={self._radix_full_evictable()}, "
-                    f"protected_size={self._radix_full_protected()}, "
-                    f"fill_len={fill_len}, prefix_len={prefix_len}, "
-                    f"total_prefix_len={total_prefix_len}, delta_len={delta_len}, "
-                    f"page_size={self.token_to_kv_pool_allocator.page_size}, "
-                    f"req={req.rid}"
+        # Admission includes evictable pages; allocation needs free pages.
+        # Every admission path has already reclaimed what it credited, so this
+        # is a safety net for a shortfall that appeared since, e.g. state taken
+        # from a shared memory. Each path reclaims and logs at most once here.
+        if get_disagg().disaggregation_decode_enable_radix_cache:
+            if swa_pages_charged or counts_from_zero:
+                # Reclaims the take's whole demand: the window, then the full side.
+                reclaim_error = self._reclaim_prealloc_capacity(
+                    self._prealloc_demand(
+                        req,
+                        ceil_align(required_alloc_tokens, allocator.page_size),
+                        reserved=False,
+                    ),
+                    req.rid,
                 )
-
-        if get_disagg().disaggregation_decode_enable_radix_cache and (
-            swa_pages_charged or counts_from_zero
-        ):
-            # Admission includes evictable pages; allocation needs free pages.
-            # Separate-pool resumes skip the caller's unified-only reclaim. A
-            # shared memory reclaims the take's whole demand here.
-            reclaim_error = self._reclaim_prealloc_capacity(
-                self._prealloc_demand(
-                    req,
-                    ceil_align(required_alloc_tokens, allocator.page_size),
-                    reserved=False,
-                ),
-                req.rid,
-            )
-            if reclaim_error is not None:
-                logger.warning("%s", reclaim_error)
+                if reclaim_error is not None:
+                    logger.warning("%s", reclaim_error)
+            elif self._radix_full_available() < required_alloc_tokens:
+                result = self.tree_cache.evict_for_alloc(
+                    KVDemand(full_tokens=required_alloc_tokens)
+                )
+                if self._radix_full_available() < required_alloc_tokens:
+                    logger.warning(
+                        f"Eviction insufficient: needed {required_alloc_tokens} tokens, "
+                        f"available {self._radix_full_available()} "
+                        f"after evicting {result.num_tokens_evicted} tokens. "
+                        f"evictable_size={self._radix_full_evictable()}, "
+                        f"protected_size={self._radix_full_protected()}, "
+                        f"fill_len={fill_len}, prefix_len={prefix_len}, "
+                        f"total_prefix_len={total_prefix_len}, delta_len={delta_len}, "
+                        f"page_size={self.token_to_kv_pool_allocator.page_size}, "
+                        f"req={req.rid}"
+                    )
 
         if self.scheduler.enable_hisparse:
             # HiSparse is incompatible with decode-side L1 radix cache. Keep
@@ -4492,7 +4541,9 @@ class SchedulerDisaggregationDecodeMixin:
 
         if self.enable_priority_scheduling:
             self.waiting_queue.reorder(
-                self.policy.calc_priority(self.waiting_queue, running_batch)
+                self.schedule_planner.calc_priority(
+                    self.waiting_queue, running_batch.reqs
+                )
             )
 
         host_restore = get_disagg().disaggregation_decode_host_receive_threshold < 1
