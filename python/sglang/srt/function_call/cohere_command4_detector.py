@@ -14,6 +14,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import _partial_json_loads
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +76,7 @@ class CohereCommand4Detector(BaseFormatDetector):
                 arr, _ = _partial_json_loads(body, Allow.ALL)
             except (MalformedJSON, json.JSONDecodeError, ValueError) as e:
                 logger.warning(
-                    f"Cohere tool-call body did not parse as JSON: {e}; "
+                    f"Cohere tool-call body did not parse as JSON: {redact_exception(e)}; "
                     "returning surrounding text as normal output."
                 )
                 return StreamingParseResult(normal_text=normal_text)

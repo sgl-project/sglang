@@ -14,6 +14,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -112,15 +113,15 @@ class InternlmDetector(BaseFormatDetector):
                         parameters = {}
 
                     logger.info(
-                        f"[InternLM Tool Call] Parsed tool call #{idx + 1}: name={name}, "
-                        f"parameters={json.dumps(parameters, ensure_ascii=False)}"
+                        f"[InternLM Tool Call] Parsed tool call #{idx + 1}: name={redact_content(name)}, "
+                        f"parameters={redact_content(json.dumps(parameters, ensure_ascii=False))}"
                     )
 
                     # Validate tool name
                     if not (name and name in tool_indices):
                         logger.warning(
-                            f"[InternLM Tool Call] Model attempted to call undefined function: {name}, "
-                            f"available_tools={list(tool_indices.keys())}"
+                            f"[InternLM Tool Call] Model attempted to call undefined function: {redact_content(name)}, "
+                            f"available_tools={redact_content(list(tool_indices.keys()))}"
                         )
                         if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                             continue  # Skip this tool call
@@ -135,7 +136,7 @@ class InternlmDetector(BaseFormatDetector):
 
                 except json.JSONDecodeError as e:
                     logger.error(
-                        f"[InternLM Tool Call] Failed to parse JSON for tool call #{idx + 1}: {e}"
+                        f"[InternLM Tool Call] Failed to parse JSON for tool call #{idx + 1}: {redact_exception(e)}"
                     )
                     continue
 
@@ -147,7 +148,8 @@ class InternlmDetector(BaseFormatDetector):
 
         except Exception as e:
             logger.error(
-                f"[InternLM Tool Call] Error in detect_and_parse: {e}", exc_info=True
+                f"[InternLM Tool Call] Error in detect_and_parse: {redact_exception(e)}",
+                exc_info=True,
             )
             return StreamingParseResult(normal_text=text, calls=[])
 

@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
     extract_types_from_schema,
     get_schema_properties,
 )
+from sglang.srt.observability.log_redaction import redact_content
 
 logger = logging.getLogger(__name__)
 
@@ -219,7 +220,9 @@ class MinimaxM2Detector(BaseFormatDetector):
                             self.tool_call_function_end_token, function_match.end()
                         )
                         if invoke_end != -1:
-                            logger.warning(f"Invalid function name: {function_name}")
+                            logger.warning(
+                                f"Invalid function name: {redact_content(function_name)}"
+                            )
                             self._buf = self._buf[
                                 invoke_end + len(self.tool_call_function_end_token) :
                             ]
@@ -418,7 +421,9 @@ class MinimaxM2Detector(BaseFormatDetector):
                 # call will always be -1 in parse_base_json
                 res.extend(self.parse_base_json(raw, tools))
             except Exception:
-                logger.warning("invalid tool call for %s dropped", fname)
+                logger.warning(
+                    "invalid tool call for %s dropped", redact_content(fname)
+                )
         return res
 
     def _parse_parameter(

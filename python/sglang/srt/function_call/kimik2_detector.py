@@ -16,6 +16,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +107,9 @@ class KimiK2Detector(BaseFormatDetector):
                 return name, call_index
             return None, call_index
 
-        logger.warning("Unexpected tool_call_id format: %s", function_id)
+        logger.warning(
+            "Unexpected tool_call_id format: %s", redact_content(function_id)
+        )
         return None, 0
 
     def _infer_tool_name(self, tools: List[Tool], function_args: str = None):
@@ -201,7 +204,9 @@ class KimiK2Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=content, calls=tool_calls)
 
         except Exception as e:
-            logger.error("Error in detect_and_parse: %s", e, exc_info=True)
+            logger.error(
+                "Error in detect_and_parse: %s", redact_exception(e), exc_info=True
+            )
             return StreamingParseResult(normal_text=text)
 
     def parse_streaming_increment(
@@ -277,8 +282,8 @@ class KimiK2Detector(BaseFormatDetector):
                             # Wait for the end marker before deciding.
                             break
                         logger.warning(
-                            "Kimi-K2 unrecognized tool_call_id %r; skipping section.",
-                            function_id,
+                            "Kimi-K2 unrecognized tool_call_id %s; skipping section.",
+                            redact_content(function_id),
                         )
                         self._buffer = buffer[end_idx + len(self.tool_call_end_token) :]
                         self._reset_inflight_call_state()
@@ -343,7 +348,11 @@ class KimiK2Detector(BaseFormatDetector):
             )
 
         except Exception as e:
-            logger.error("Error in parse_streaming_increment: %s", e, exc_info=True)
+            logger.error(
+                "Error in parse_streaming_increment: %s",
+                redact_exception(e),
+                exc_info=True,
+            )
             # Drop the buffer to avoid leaking raw special tokens.
             self._buffer = ""
             self._reset_inflight_call_state()

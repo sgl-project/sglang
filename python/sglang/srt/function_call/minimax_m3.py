@@ -11,6 +11,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import get_schema_properties
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ class MinimaxM3Detector(BaseFormatDetector):
         except Exception as exc:
             logger.warning(
                 "invalid MiniMax M3 tool call returned as content: %s",
-                exc,
+                redact_exception(exc),
                 exc_info=True,
             )
             return StreamingParseResult(normal_text=original_text, calls=[])
@@ -157,7 +158,9 @@ class MinimaxM3Detector(BaseFormatDetector):
                     call.tool_index = len(results)
                     results.append(call)
             except Exception:
-                logger.warning("invalid tool call for %s dropped", func_name)
+                logger.warning(
+                    "invalid tool call for %s dropped", redact_content(func_name)
+                )
         return results
 
     def parse_streaming_increment(

@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
     get_schema_properties,
     safe_literal_eval,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +166,7 @@ class Step3Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}")
+            logger.error(f"Error in detect_and_parse: {redact_exception(e)}")
             # Return the original text if parsing fails
             return StreamingParseResult(normal_text=text)
 
@@ -307,7 +308,9 @@ class Step3Detector(BaseFormatDetector):
                     )
                 else:
                     # Invalid function name
-                    logger.warning(f"Invalid function name: {func_name}")
+                    logger.warning(
+                        f"Invalid function name: {redact_content(func_name)}"
+                    )
                     self._reset_streaming_state()
                     return StreamingParseResult(calls=calls)
             else:

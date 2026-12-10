@@ -20,6 +20,7 @@ from sglang.srt.function_call.utils import (
     _is_complete_json,
     get_schema_properties,
 )
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +192,9 @@ class DotsToolDetector(BaseFormatDetector):
                 for parsed in self._parse_block(block.group(1), tools):
                     calls.extend(self.parse_base_json(parsed, tools))
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
-                logger.warning("Failed to parse dots tool call: %s", exc)
+                logger.warning(
+                    "Failed to parse dots tool call: %s", redact_exception(exc)
+                )
 
         return StreamingParseResult(
             normal_text=text[:marker_index].strip(), calls=calls
@@ -278,7 +281,10 @@ class DotsToolDetector(BaseFormatDetector):
                 elif not self.current_tool_name_sent:
                     normal_parts.append(content.strip())
             except (json.JSONDecodeError, ValueError, TypeError) as exc:
-                logger.warning("Failed to parse streamed dots tool call: %s", exc)
+                logger.warning(
+                    "Failed to parse streamed dots tool call: %s",
+                    redact_exception(exc),
+                )
                 normal_parts.append(content.strip())
 
             self.current_tool_name_sent = False

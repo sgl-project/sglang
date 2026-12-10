@@ -26,6 +26,7 @@ from sglang.srt.function_call.kimik3_structural_tag import (
     get_kimik3_auto_tool_call_structural_tag,
     get_kimik3_structural_tag,
 )
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -178,7 +179,11 @@ class KimiK3Detector(BaseFormatDetector):
             ]
             return StreamingParseResult(normal_text=before, calls=calls)
         except Exception as e:
-            logger.error("Error in Kimi K3 detect_and_parse: %s", e, exc_info=True)
+            logger.error(
+                "Error in Kimi K3 detect_and_parse: %s",
+                redact_exception(e),
+                exc_info=True,
+            )
             return StreamingParseResult(normal_text=before)
 
     def parse_streaming_increment(
@@ -197,7 +202,9 @@ class KimiK3Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
             logger.error(
-                "Error in Kimi K3 parse_streaming_increment: %s", e, exc_info=True
+                "Error in Kimi K3 parse_streaming_increment: %s",
+                redact_exception(e),
+                exc_info=True,
             )
             # _sent_normal_idx indexes into _buffer, so it must be reset with it;
             # otherwise every later _emit_normal_text sees limit <= _sent_normal_idx

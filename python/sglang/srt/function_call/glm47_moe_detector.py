@@ -17,6 +17,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import safe_literal_eval
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -408,7 +409,9 @@ class Glm47MoeDetector(BaseFormatDetector):
                 calls.extend(self.parse_base_json(match_result, tools))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
+            logger.error(
+                f"Error in detect_and_parse: {redact_exception(e)}", exc_info=True
+            )
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
 
@@ -850,7 +853,10 @@ class Glm47MoeDetector(BaseFormatDetector):
                     return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
+            logger.error(
+                f"Error in parse_streaming_increment: {redact_exception(e)}",
+                exc_info=True,
+            )
             return StreamingParseResult(normal_text=current_text)
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)

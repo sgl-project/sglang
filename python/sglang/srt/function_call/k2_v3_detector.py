@@ -20,6 +20,7 @@ from sglang.srt.function_call.utils import (
     get_schema_properties,
     infer_type_from_json_schema,
 )
+from sglang.srt.observability.log_redaction import redact_content
 
 logger = logging.getLogger(__name__)
 
@@ -446,7 +447,10 @@ class K2V3Detector(BaseFormatDetector):
         items: list[ToolCallItem] = []
         for name, arguments in parsed:
             if name not in known_names and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
-                logger.warning("Model attempted to call undefined function: %s", name)
+                logger.warning(
+                    "Model attempted to call undefined function: %s",
+                    redact_content(name),
+                )
                 continue
             items.append(
                 ToolCallItem(

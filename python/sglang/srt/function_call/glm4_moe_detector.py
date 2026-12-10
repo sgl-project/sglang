@@ -20,6 +20,7 @@ from sglang.srt.function_call.utils import (
     infer_type_from_json_schema,
     safe_literal_eval,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -409,7 +410,9 @@ class Glm4MoeDetector(BaseFormatDetector):
                 calls.extend(self.parse_base_json(match_result, tools))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
+            logger.error(
+                f"Error in detect_and_parse: {redact_exception(e)}", exc_info=True
+            )
             # return the normal text if parsing fails
             return StreamingParseResult(normal_text=text)
 
@@ -491,7 +494,7 @@ class Glm4MoeDetector(BaseFormatDetector):
             except (ValueError, AttributeError):
                 # Fallback to string if not a valid number
                 logger.warning(
-                    f"Failed to parse '{value}' as number, treating as string"
+                    f"Failed to parse {redact_content(value)} as number, treating as string"
                 )
                 return json.dumps(str(value), ensure_ascii=False)
         else:
@@ -803,7 +806,10 @@ class Glm4MoeDetector(BaseFormatDetector):
             return StreamingParseResult(normal_text="", calls=calls)
 
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
+            logger.error(
+                f"Error in parse_streaming_increment: {redact_exception(e)}",
+                exc_info=True,
+            )
             return StreamingParseResult(normal_text=current_text)
 
     def _parse_argument_pairs(

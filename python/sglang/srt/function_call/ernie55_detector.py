@@ -40,6 +40,7 @@ from sglang.srt.function_call.utils import (
     extract_types_from_schema,
     get_schema_properties,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +250,7 @@ class Ernie5_5Detector(BaseFormatDetector):
                 elif not self._advance_block(calls):
                     break
         except Exception as e:
-            logger.error(f"Error in parse_streaming_increment: {e}")
+            logger.error(f"Error in parse_streaming_increment: {redact_exception(e)}")
         return StreamingParseResult(normal_text=normal, calls=calls)
 
     def _advance_block(self, calls: List[ToolCallItem]) -> bool:
@@ -271,7 +272,9 @@ class Ernie5_5Detector(BaseFormatDetector):
         stop = self._first_of((_FUNCTION_END, self.tool_call_end_token), invoke.end())
         if stop is None:
             return False
-        logger.warning(f"Model attempted to call undefined function: {name}")
+        logger.warning(
+            f"Model attempted to call undefined function: {redact_content(name)}"
+        )
         pos, tag = stop
         self._buf = self._buf[pos + len(tag) if tag == _FUNCTION_END else pos :]
         return True
@@ -442,7 +445,9 @@ class Ernie5_5Detector(BaseFormatDetector):
             try:
                 res.extend(self.parse_base_json(raw, tools))
             except Exception:
-                logger.warning("invalid tool call for %s dropped", fname)
+                logger.warning(
+                    "invalid tool call for %s dropped", redact_content(fname)
+                )
         return res
 
     def supports_structural_tag(self) -> bool:

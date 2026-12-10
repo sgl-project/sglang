@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 import msgspec
 
+from sglang.srt.observability.log_redaction import redact_content
 from sglang.srt.parser.deepseek_recipe_renderer import (
     THINK_END_TOKEN,
     THINK_START_TOKEN,
@@ -224,7 +225,8 @@ class DeepSeekRecipeOutputParser:
             # No callable name is `tool_choice: none`, which drops calls by design.
             elif self._callable_names:
                 logger.warning(
-                    "Model attempted to call undefined function: %s", call.name
+                    "Model attempted to call undefined function: %s",
+                    redact_content(call.name),
                 )
             self._call_indices[call.index] = index
         index = self._call_indices[call.index]

@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
     StructureInfo,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ class HermesDetector(BaseFormatDetector):
                 calls.extend(self.parse_base_json(parsed, tools))
             return StreamingParseResult(normal_text=normal_text, calls=calls)
         except Exception as e:
-            logger.error(f"Error in detect_and_parse: {e}")
+            logger.error(f"Error in detect_and_parse: {redact_exception(e)}")
             return StreamingParseResult(normal_text=text)
 
     def _clean_normal_text(self, text: str) -> str:

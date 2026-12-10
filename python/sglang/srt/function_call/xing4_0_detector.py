@@ -23,6 +23,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_content
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +202,8 @@ class Xing4_0Detector(BaseFormatDetector):
                     continue
                 if tool_name not in tool_indices:
                     logger.warning(
-                        "Model attempted to call undefined function: %s", tool_name
+                        "Model attempted to call undefined function: %s",
+                        redact_content(tool_name),
                     )
                     if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                         continue

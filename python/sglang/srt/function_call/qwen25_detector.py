@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
     StructureInfo,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ class Qwen25Detector(BaseFormatDetector):
                 calls.extend(self.parse_base_json(parsed_call, tools))
             except json.JSONDecodeError as e:
                 logger.warning(
-                    f"Failed to parse JSON part: {match_result}, JSON parse error: {str(e)}"
+                    f"Failed to parse JSON part: {redact_content(match_result)}, JSON parse error: {redact_exception(e)}"
                 )
                 continue
         return StreamingParseResult(normal_text=normal_text, calls=calls)

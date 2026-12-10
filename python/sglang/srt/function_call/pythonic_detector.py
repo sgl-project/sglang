@@ -13,6 +13,7 @@ from sglang.srt.function_call.core_types import (
     _GetInfoFunc,
 )
 from sglang.srt.function_call.utils import safe_ast_parse
+from sglang.srt.observability.log_redaction import redact_content, redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +91,7 @@ class PythonicDetector(BaseFormatDetector):
                 # Validate that the function exists in the tools
                 if function_name not in tool_indices:
                     logger.warning(
-                        f"Model attempted to call undefined function: {function_name}"
+                        f"Model attempted to call undefined function: {redact_content(function_name)}"
                     )
                     if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                         continue  # Skip unknown tools (default legacy behavior)
@@ -111,7 +112,9 @@ class PythonicDetector(BaseFormatDetector):
                         arguments, ensure_ascii=False, allow_nan=False
                     )
                 except (ValueError, TypeError) as e:
-                    logger.warning(f"Skipping tool call {function_name}: {e}")
+                    logger.warning(
+                        f"Skipping tool call {redact_content(function_name)}: {redact_exception(e)}"
+                    )
                     continue
                 calls.append(
                     ToolCallItem(

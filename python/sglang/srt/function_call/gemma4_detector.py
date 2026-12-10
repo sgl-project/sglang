@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
     ToolCallItem,
     _GetInfoFunc,
 )
+from sglang.srt.observability.log_redaction import redact_exception
 
 logger = logging.getLogger(__name__)
 
@@ -307,7 +308,9 @@ class Gemma4Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=normal_text, calls=calls)
 
         except (ValueError, IndexError, TypeError, KeyError) as e:
-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
+            logger.error(
+                f"Error in detect_and_parse: {redact_exception(e)}", exc_info=True
+            )
             return StreamingParseResult(normal_text=text)
 
     def parse_streaming_increment(
@@ -422,7 +425,10 @@ class Gemma4Detector(BaseFormatDetector):
                             break
 
         except (ValueError, IndexError, TypeError, KeyError) as e:
-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
+            logger.error(
+                f"Error in parse_streaming_increment: {redact_exception(e)}",
+                exc_info=True,
+            )
             # Reset parser state to prevent corruption
             self.is_inside_tool_call = False
             self.current_func_name = None

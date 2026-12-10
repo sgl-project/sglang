@@ -26,6 +26,7 @@ from sglang.srt.function_call.utils import (
     get_schema_properties,
     safe_literal_eval,
 )
+from sglang.srt.observability.log_redaction import redact_content
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +70,11 @@ def _convert_param_value(
             return int(param_value)
         except (ValueError, TypeError):
             logger.warning(
-                "Parsed value '%s' of parameter '%s' is not an "
-                "integer in tool '%s', degenerating to string.",
-                param_value,
-                param_name,
-                func_name,
+                "Parsed value %s of parameter %s is not an "
+                "integer in tool %s, degenerating to string.",
+                redact_content(param_value),
+                redact_content(param_name),
+                redact_content(func_name),
             )
             return param_value
     elif param_type.startswith("num") or param_type.startswith("float"):
@@ -86,23 +87,23 @@ def _convert_param_value(
             )
         except (ValueError, TypeError):
             logger.warning(
-                "Parsed value '%s' of parameter '%s' is not a float "
-                "in tool '%s', degenerating to string.",
-                param_value,
-                param_name,
-                func_name,
+                "Parsed value %s of parameter %s is not a float "
+                "in tool %s, degenerating to string.",
+                redact_content(param_value),
+                redact_content(param_name),
+                redact_content(func_name),
             )
             return param_value
     elif param_type in ["boolean", "bool", "binary"]:
         param_value = param_value.lower()
         if param_value not in ["true", "false"]:
             logger.warning(
-                "Parsed value '%s' of parameter '%s' is not a boolean "
-                "(`true` or `false`) in tool '%s', degenerating to "
+                "Parsed value %s of parameter %s is not a boolean "
+                "(`true` or `false`) in tool %s, degenerating to "
                 "false.",
-                param_value,
-                param_name,
-                func_name,
+                redact_content(param_value),
+                redact_content(param_name),
+                redact_content(func_name),
             )
         return param_value == "true"
     else:
@@ -116,23 +117,23 @@ def _convert_param_value(
                 return param_value
             except (json.JSONDecodeError, TypeError, ValueError):
                 logger.warning(
-                    "Parsed value '%s' of parameter '%s' cannot be "
-                    "parsed with json.loads in tool '%s', will try "
+                    "Parsed value %s of parameter %s cannot be "
+                    "parsed with json.loads in tool %s, will try "
                     "other methods to parse it.",
-                    param_value,
-                    param_name,
-                    func_name,
+                    redact_content(param_value),
+                    redact_content(param_name),
+                    redact_content(func_name),
                 )
         try:
             param_value = safe_literal_eval(param_value)
         except (ValueError, SyntaxError, TypeError):
             logger.warning(
-                "Parsed value '%s' of parameter '%s' cannot be "
+                "Parsed value %s of parameter %s cannot be "
                 "converted via Python `ast.literal_eval()` in tool "
-                "'%s', degenerating to string.",
-                param_value,
-                param_name,
-                func_name,
+                "%s, degenerating to string.",
+                redact_content(param_value),
+                redact_content(param_name),
+                redact_content(func_name),
             )
         return param_value
 
@@ -183,7 +184,7 @@ class MiMoDetector(BaseFormatDetector):
                 func_name = parsed.get("name")
                 if func_name not in tool_indices:
                     # Unknown function
-                    logger.warning(f"Unknown function: {func_name}")
+                    logger.warning(f"Unknown function: {redact_content(func_name)}")
                     if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                         # Return tool call block as normal text
                         normal_text += text[last_end : match.end()]
