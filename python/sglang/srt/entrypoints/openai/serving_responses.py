@@ -1397,7 +1397,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                     status="completed",
                 )
             )
-        if content:
+        # Whitespace-only text beside a call (e.g. the "\n\n" between
+        # </think> and <tool_call>) is a separator, not a message.
+        if content and not (calls and not content.strip()):
             output_text = ResponseOutputText(
                 text=content,
                 annotations=[],
@@ -2855,6 +2857,8 @@ class OpenAIServingResponses(OpenAIServingChat):
             "text": "",
         }
         tool_call_states: dict[int, dict[str, Any]] = {}
+        # Whitespace-only text not yet given a message item.
+        held_whitespace = ""
         # Items closed during the stream, in wire order. Feeds the final
         # ``response.completed`` snapshot and the stored response.
         emitted_items: list = []
@@ -3029,6 +3033,52 @@ class OpenAIServingResponses(OpenAIServingChat):
             emitted_items.append(completed_item)
             message_state["open"] = False
             return events
+
+        def _emit_message_text(text: str):
+            if not message_state["open"]:
+                item_id = _open_message_item()
+                yield _send_event(
+                    openai_responses_types.ResponseOutputItemAddedEvent(
+                        type="response.output_item.added",
+                        sequence_number=-1,
+                        output_index=message_state["output_index"],
+                        item=ResponseOutputMessage(
+                            id=item_id,
+                            type="message",
+                            role="assistant",
+                            content=[],
+                            status="in_progress",
+                            phase="final_answer",
+                        ),
+                    )
+                )
+                yield _send_event(
+                    openai_responses_types.ResponseContentPartAddedEvent(
+                        type="response.content_part.added",
+                        sequence_number=-1,
+                        output_index=message_state["output_index"],
+                        item_id=message_state["item_id"],
+                        content_index=0,
+                        part=openai_responses_types.ResponseOutputText(
+                            type="output_text",
+                            text="",
+                            annotations=[],
+                            logprobs=None,
+                        ),
+                    )
+                )
+            message_state["text"] += text
+            yield _send_event(
+                openai_responses_types.ResponseTextDeltaEvent(
+                    type="response.output_text.delta",
+                    sequence_number=-1,
+                    content_index=0,
+                    output_index=message_state["output_index"],
+                    item_id=message_state["item_id"],
+                    delta=text,
+                    logprobs=[],
+                )
+            )
 
         def _namespace_field(state: dict) -> dict:
             return {"namespace": state["namespace"]} if state["namespace"] else {}
@@ -3287,7 +3337,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                     segments = [(delta, [])]
 
                 def _emit_tool_calls(calls):
-                    nonlocal current_output_index
+                    nonlocal current_output_index, held_whitespace
                     if calls:
                         if reasoning_state["open"]:
                             for ev in _close_reasoning_item():
@@ -3297,6 +3347,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 yield ev
 
                     if calls:
+                        held_whitespace = ""
                         for item in emitted_items:
                             if isinstance(item, ResponseOutputMessage):
                                 item.phase = "commentary"
@@ -3415,62 +3466,27 @@ class OpenAIServingResponses(OpenAIServingChat):
                                 )
 
                 def _emit_normal_text():
+                    nonlocal held_whitespace
                     if normal_text and _should_emit_normal_text_as_message(
                         normal_text,
                         any_tool_call_in_progress=any(
                             not s.get("done") for s in tool_call_states.values()
                         ),
                     ):
+                        # Whitespace before any visible text may only separate
+                        # </think> from a call; hold it until text follows.
+                        if not message_state["open"] and not normal_text.strip():
+                            held_whitespace += normal_text
+                            return
+                        text, held_whitespace = held_whitespace + normal_text, ""
                         if reasoning_state["open"]:
                             for ev in _close_reasoning_item():
                                 yield ev
                         for tool_index in list(tool_call_states):
                             for ev in _close_tool_call_state(tool_index):
                                 yield ev
-                        if not message_state["open"]:
-                            item_id = _open_message_item()
-                            yield _send_event(
-                                openai_responses_types.ResponseOutputItemAddedEvent(
-                                    type="response.output_item.added",
-                                    sequence_number=-1,
-                                    output_index=message_state["output_index"],
-                                    item=ResponseOutputMessage(
-                                        id=item_id,
-                                        type="message",
-                                        role="assistant",
-                                        content=[],
-                                        status="in_progress",
-                                        phase="final_answer",
-                                    ),
-                                )
-                            )
-                            yield _send_event(
-                                openai_responses_types.ResponseContentPartAddedEvent(
-                                    type="response.content_part.added",
-                                    sequence_number=-1,
-                                    output_index=message_state["output_index"],
-                                    item_id=message_state["item_id"],
-                                    content_index=0,
-                                    part=openai_responses_types.ResponseOutputText(
-                                        type="output_text",
-                                        text="",
-                                        annotations=[],
-                                        logprobs=None,
-                                    ),
-                                )
-                            )
-                        message_state["text"] += normal_text
-                        yield _send_event(
-                            openai_responses_types.ResponseTextDeltaEvent(
-                                type="response.output_text.delta",
-                                sequence_number=-1,
-                                content_index=0,
-                                output_index=message_state["output_index"],
-                                item_id=message_state["item_id"],
-                                delta=normal_text,
-                                logprobs=[],
-                            )
-                        )
+                        for ev in _emit_message_text(text):
+                            yield ev
 
                 # The parser's (text, calls) tuple is unordered, but positions
                 # are recoverable: continuing arguments precede this segment's
@@ -3511,6 +3527,10 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         for ev in _close_reasoning_item():
             yield ev
+        # Without a call, whitespace-only output is still the answer.
+        if held_whitespace and not tool_call_states:
+            for ev in _emit_message_text(held_whitespace):
+                yield ev
         for ev in _close_message_item():
             yield ev
         for tool_index in list(tool_call_states):

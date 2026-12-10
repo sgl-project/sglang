@@ -332,6 +332,113 @@ class NonHarmonyStreamTestCase(CustomTestCase):
         self.assertEqual(streamed, "Answer<|e")
 
 
+class WhitespaceBeforeToolCallTestCase(CustomTestCase):
+    """Whitespace-only text before a call (e.g. "\n\n" between </think> and
+    <tool_call>) is not a message, streamed or not; before real text it is kept."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        self.serving = make_serving()
+        self.serving.reasoning_parser = "qwen3"
+        self.serving.tool_call_parser = "qwen"
+        self.request = ResponsesRequest(
+            model="x",
+            input="weather in Paris?",
+            stream=True,
+            store=False,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+        )
+
+    def _run(self, parts):
+        """Stream ``parts`` as cumulative chunks; return (events, streamed
+        output, non-streamed output) for the full text."""
+        chunks, text = [], ""
+        for i, part in enumerate(parts):
+            text += part
+            chunks.append(engine_chunk(text, i + 1, finish=i == len(parts) - 1))
+        events = StreamFixture(self.serving, self.request, require_reasoning=True).run(
+            chunks
+        )
+        full = self.serving._make_response_output_items(
+            self.request,
+            text,
+            self.serving.tokenizer_manager.tokenizer,
+            require_reasoning=True,
+        )
+        return events, find_completed_event(events)["response"]["output"], full
+
+    def test_whitespace_before_tool_call_opens_no_message(self):
+        events, streamed, full = self._run(
+            [
+                "Need the weather.\n",
+                "</think>",
+                "\n\n",
+                "<tool_call>",
+                '\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n',
+                "</tool_call>",
+            ]
+        )
+        self.assertEqual([i["type"] for i in streamed], ["reasoning", "function_call"])
+        self.assertEqual([i.type for i in full], ["reasoning", "function_call"])
+        self.assertEqual(json.loads(streamed[1]["arguments"]), {"city": "Paris"})
+        types = event_types(events)
+        self.assertNotIn("response.output_text.delta", types)
+        added = [
+            p["item"]["type"]
+            for p in event_payloads(events)
+            if p["type"] == "response.output_item.added"
+        ]
+        self.assertEqual(added, ["reasoning", "function_call"])
+
+    def test_whitespace_before_text_is_still_emitted(self):
+        for parts, answer in (
+            (
+                ["Think.\n", "</think>", "\n\n", "The answer is 4."],
+                "\n\nThe answer is 4.",
+            ),
+            (["Think.\n", "</think>", "\n\n"], "\n\n"),
+        ):
+            with self.subTest(answer=answer):
+                events, streamed, _ = self._run(parts)
+                self.assertEqual(
+                    [i["type"] for i in streamed], ["reasoning", "message"]
+                )
+                self.assertEqual(streamed[1]["content"][0]["text"], answer)
+                deltas = "".join(
+                    p["delta"]
+                    for p in event_payloads(events)
+                    if p["type"] == "response.output_text.delta"
+                )
+                self.assertEqual(deltas, answer)
+
+    def test_unstripped_detector_drops_whitespace_before_call(self):
+        """qwen3_coder keeps the text before a call as-is, so the full response
+        path must skip a whitespace-only message the same way streaming does."""
+        from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+
+        self.serving.tool_call_parser = "qwen3_coder"
+        det = Qwen3CoderDetector()
+        call = (
+            f"{det.tool_call_start_token}{det.tool_call_prefix}get_weather>"
+            f"{det.parameter_prefix}city>Paris{det.parameter_end_token}"
+            f"{det.function_end_token}{det.tool_call_end_token}"
+        )
+        _, streamed, full = self._run(["Need the weather.\n", "</think>", "\n\n", call])
+        self.assertEqual([i["type"] for i in streamed], ["reasoning", "function_call"])
+        self.assertEqual([i.type for i in full], ["reasoning", "function_call"])
+
+
 class HarmonyStreamLifecycleTestCase(CustomTestCase):
     def test_truncated_harmony_arguments_close_the_emitted_item(self):
         from openai_harmony import Role
