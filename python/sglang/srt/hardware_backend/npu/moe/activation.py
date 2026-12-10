@@ -1,5 +1,4 @@
 import math
-import re
 from abc import ABC, abstractmethod
 from typing import Optional, Tuple
 
@@ -36,161 +35,48 @@ class NPUSwiglu(BaseActivation):
 
 _NPU_CLIPPED_SWIGLU_SUPPORT: dict[tuple[Optional[int], torch.dtype], bool] = {}
 
-_NAMED_NPU_OP_RE = re.compile(
-    r"(?<![/\\])\b(?:aclnn(?!_err_)[a-z0-9_]+|npu::[a-z0-9_]+|torch\.ops\.npu\.[a-z0-9_]+)\b"
-    r"(?!\.(?:h|hpp|c|cc|cpp|py|so)\b)"
-)
-_TARGET_CLIPPED_SWIGLU_OPS = frozenset(
-    {
-        "aclnnclippedswiglu",
-        "aclnnclippedswiglugetworkspacesize",
-        "npu::npu_clipped_swiglu",
-        "torch.ops.npu.npu_clipped_swiglu",
-    }
-)
-_CANN_ERROR_CODE_RE = re.compile(
-    r"(?:\berror\s*(?:code)?|\berrcode|\bret(?:urn)?\s*(?:code)?"
-    r"|\bstatus\s*(?:code)?|\bcode)\s*(?:\bis\b\s*)?[:=#]?\s*(\d{6})\b"
-)
-_FATAL_EXECUTION_ERROR_RE = re.compile(
-    r"(?:"
-    r"\bout\s+of\s+memory\b|\boom\b"
-    r"|\bstream\s+not\s+found\b|\binvalid\s+stream\b|\baclrt\b"
-    r"|\baicore\b|\bdevice\s+(?:error(?!\s+type\s*[:=]?\s*0\b)|fault|lost|reset|offline)\b"
-    r"|\bexecution\s+(?:error|failed|timeout)\b"
-    r"|\bhccl\b|\btask\s+timeout\b"
-    r")"
-)
-_INPUT_ATTR_RE = (
-    r"\b(?:shape|layout|stride|strides|dim|dims|dimension|dimensions|ndim"
-    r"|[0-8]d|batch\s*size|rank(?!\s*id\b)|dtype|data\s+type"
-    r"|contiguous|non-?contiguous)\b(?!\s*(?:pointer\b|nullptr\b))"
-)
-_PRE_MODIFIER_RE = (
-    r"(?:\s+(?:for|of|with|the|this|that|a|an|input|inputs|tensor|tensors"
-    r"|self|x|last|inner|outer|non-?contiguous)){0,3}"
-)
-_PRE_RESTRICTION_RE = (
-    r"\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support"
-    r"|not\s+implemented|unimplemented|invalid|not\s+valid"
-    r"|must\s+be|should\s+be|only\s+supports?"
-    r"|no\s+kernel(?:\s+(?:is\s+)?(?:found|available|implemented|registered))?\s+for)\b"
-)
-_POST_VALUE_RE = (
-    r"(?:\s*=\s*(?:\([^)\n]{1,32}\)|\[[^\]\n]{1,32}\]|[a-z0-9_.\-]+))?"
-)
-_POST_RESTRICTION_RE = (
-    r"\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support"
-    r"|not\s+implemented|unimplemented|invalid|not\s+valid"
-    r"|out\s+of\s+range|must\s+be|should\s+be|exceed(?:s|ed)?|required)\b"
-)
-_COMPARATIVE_RESTRICTION_RE = (
-    r"\b(?:unsupported|not\s+support(?:ed)?|does\s+not\s+support"
-    r"|not\s+implemented|unimplemented|only\s+supports?)\b"
-    r"[^\n;,.]{0,48}\b(?:rank(?!\s*id\b)|ndim|dim|dims|dimension|dimensions|shape|batch\s*size)\s*(?:[<>]=?|==|!=)\s*\d+"
-)
-_INPUT_UNSUPPORTED_RE = re.compile(
-    rf"(?:{_PRE_RESTRICTION_RE}{_PRE_MODIFIER_RE}\s+{_INPUT_ATTR_RE}(?!\s*=)"
-    rf"|{_INPUT_ATTR_RE}{_POST_VALUE_RE}(?:\s+(?:input|inputs|tensor|tensors|is|are|was|were|not|\([^)\n]{{1,32}}\)|\[[^\]\n]{{1,32}}\]|\d+)){{0,4}}\s+{_POST_RESTRICTION_RE}"
-    rf"|{_COMPARATIVE_RESTRICTION_RE})"
-)
-_MISSING_CLIPPED_SWIGLU_SYMBOL_RE = re.compile(
-    r"(?:"
-    r"\b(?:aclnnclippedswiglu(?:getworkspacesize)?|npu_clipped_swiglu)\b"
-    r"(?:[^\n]{0,80}\bnot\s+in\b[^\n]{0,40}\b(?:lib)?opapi\b"
-    r"|\s+(?:function\s+|symbol\s+)?not\s+found\b)"
-    r"|\bget\s+aclnnclippedswiglu(?:getworkspacesize)?\s+failed\b"
-    r"|\bundefined\s+symbol:[^\n]*\baclnnclippedswiglu(?:getworkspacesize)?\b"
-    r")"
-)
-_OP_UNAVAILABLE_RE = re.compile(
-    r"(?:"
-    r"\bcould\s+not\s+run\b[^\n]*\b(?:npu::npu_clipped_swiglu|npu_clipped_swiglu)\b"
-    r"[^\n]*\bwith\s+arguments\s+from\s+the\s+['\"]?(?:privateuse1|npu)['\"]?\s+backend\b"
-    r"|\bno\s+kernel\s+(?:is\s+)?(?:registered|implemented|available|found)\s+for\s+"
-    r"(?:the\s+)?['\"]?(?:privateuse1|npu|ascend|cann|npu::npu_clipped_swiglu|npu_clipped_swiglu|aclnnclippedswiglu)['\"]?"
-    r"(?:\s+backend)?(?=\s*(?:$|[.,;\n]))"
-    r"|\b(?:op|operator|symbol)\s+not\s+found\b"
-    r"|\b(?:unsupported|not\s+supported)\s+on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b(?=\s*(?:$|[.,;\n/]))"
-    r"|\bunsupported\s+(?:soc|cann)\b"
-    r"|\bdoes\s+not\s+support\s+this\s+(?:soc|cann|device|chip)\b"
-    r"|\b(?:aclnnclippedswiglu|npu_clipped_swiglu)[^\n]{0,30}"
-    r"\b(?:not\s+implemented|unimplemented)\b"
-    r"(?=\s*(?:$|[.,;\n])|\s+on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b(?=\s*(?:$|[.,;\n/])))"
-    r"|\b(?:not\s+implemented|unimplemented)\s+(?:for\s+['\"]?(?:privateuse1|npu|ascend)['\"]?(?:\s+backend)?(?=\s*(?:$|[.,;\n]))"
-    r"|on\s+(?:this\s+)?(?:cann|soc|ascend|npu|device|chip|platform)\b(?=\s*(?:$|[.,;\n/])))"
-    r")"
-)
 
-
-def _extract_cann_error_codes(msg: str) -> set[str]:
-    """Extract 6-digit CANN error codes from error-code fields, ignoring PIDs."""
-    return {m.group(1) for m in _CANN_ERROR_CODE_RE.finditer(msg)}
-
-
-def _classify_clipped_swiglu_error(exc: Exception) -> Optional[str]:
-    """Classify a ``npu_clipped_swiglu`` exception into fallback tiers.
-
-    Returns:
-        ``"input_unsupported"``: shape/layout/rank/dim/dtype-specific
-            unsupported error (single-call fallback only; do not negative-cache).
-        ``"op_unavailable"``: backend/CANN/SoC lacks the operator or symbol
-            (safe to negative-cache ``(device, dtype) = False``).
-        ``None``: OOM, foreign-op async error, null-pointer (CANN 161001),
-            unattributed 161002, stream/device execution faults, or other
-            errors (re-raise verbatim).
-    """
+def _is_clipped_swiglu_unavailable(exc: Exception) -> bool:
+    """Return True only when the runtime/CANN/SoC lacks npu_clipped_swiglu."""
     if isinstance(exc, torch.OutOfMemoryError):
-        return None
+        return False
     msg = str(exc).lower()
-    # Never swallow or cache errors explicitly attributed to another NPU/aclnn
-    # operator (e.g. an asynchronous aclnnGroupedMatmul failure surfaced here).
-    named_ops = set(_NAMED_NPU_OP_RE.findall(msg))
-    if named_ops and not (named_ops <= _TARGET_CLIPPED_SWIGLU_OPS):
-        return None
-    error_codes = _extract_cann_error_codes(msg)
-    if (
-        _FATAL_EXECUTION_ERROR_RE.search(msg)
-        or "161001" in error_codes
-        or "aclnn_err_param_nullptr" in msg
-        or any(code.startswith(("507", "500")) for code in error_codes)
+    if "aclnnclippedswiglu" in msg and (
+        "libopapi" in msg
+        or "get aclnnclippedswiglu" in msg
+        or "function not found" in msg
+        or "aclnnclippedswiglu not found" in msg
+        or "aclnnclippedswiglugetworkspacesize not found" in msg
     ):
-        return None
-    # Check explicit tensor-restriction diagnostics first (strictly within the
-    # same clause so log metadata like RankID:0 or "invalid parameter; input
-    # shape=(4, 16)" never falsely triggers fallback).
-    if _INPUT_UNSUPPORTED_RE.search(msg):
-        return "input_unsupported"
-    # Unattributed CANN 161002 (invalid param without a tensor restriction
-    # diagnostic) must re-raise verbatim even if wrapped in NotImplementedError.
-    if "161002" in error_codes or "aclnn_err_param_invalid" in msg:
-        return None
-    if _MISSING_CLIPPED_SWIGLU_SYMBOL_RE.search(msg) or _OP_UNAVAILABLE_RE.search(msg):
-        return "op_unavailable"
-    # Bare NotImplementedError without backend-unregistered diagnostics falls
-    # back for this call only, preserving subsequent fused attempts.
-    if isinstance(exc, NotImplementedError) and not msg.strip():
-        return "input_unsupported"
-    return None
+        return True
+    if (
+        "could not run" in msg
+        and "npu_clipped_swiglu" in msg
+        and ("'privateuse1' backend" in msg or "'npu' backend" in msg)
+    ):
+        return True
+    return any(
+        marker in msg
+        for marker in (
+            "unsupported on this cann",
+            "unsupported on this soc",
+            "unsupported soc",
+            "unsupported cann",
+            "does not support this soc",
+        )
+    )
 
 
 def try_npu_clipped_swiglu(
     hidden_states: torch.Tensor, limit: float
 ) -> Optional[torch.Tensor]:
-    """Run fused ``npu_clipped_swiglu`` when supported at runtime, else return None.
-
-    A registered ``torch.ops.npu.npu_clipped_swiglu`` binding can still be
-    unsupported by the underlying CANN build, Ascend SoC, or a specific input
-    shape/layout. Only explicit op-unavailable or input-unsupported errors
-    trigger fallback; OOM and unrelated runtime errors are re-raised verbatim.
-    Negative caching is applied only for op/SoC unavailability, never for
-    input shape/layout errors.
-    """
+    """Run fused ``npu_clipped_swiglu`` when supported, else return None."""
     limit_val = float(limit)
     if (
         not (limit_val > 0.0 and math.isfinite(limit_val))
         or hidden_states.device.type != "npu"
         or hidden_states.layout != torch.strided
+        or not hidden_states.is_contiguous()
         or hidden_states.dtype not in (torch.bfloat16, torch.float16)
         or not (1 <= hidden_states.ndim <= 8)
         or hidden_states.shape[-1] % 2 != 0
@@ -216,12 +102,10 @@ def try_npu_clipped_swiglu(
             interleaved=False,
         )
     except (RuntimeError, NotImplementedError) as exc:
-        err_kind = _classify_clipped_swiglu_error(exc)
-        if err_kind is None:
-            raise
-        if err_kind == "op_unavailable":
+        if _is_clipped_swiglu_unavailable(exc):
             _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = False
-        return None
+            return None
+        raise
 
     _NPU_CLIPPED_SWIGLU_SUPPORT[cache_key] = True
     return out
