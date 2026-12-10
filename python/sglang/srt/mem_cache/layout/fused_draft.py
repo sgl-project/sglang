@@ -209,7 +209,7 @@ class DraftStateRegion(msgspec.Struct, frozen=True, kw_only=True):
         """Draft state bytes per slot, before the host entry's alignment."""
         return self.entry_layout().entry_bytes
 
-    def entry_layout(self):
+    def entry_layout(self, address_granule: int = 1):
         from sglang.srt.mem_cache.kv.decl import TensorPartDecl
         from sglang.srt.mem_cache.kv.layout.state import state_entry_layout
 
@@ -231,7 +231,8 @@ class DraftStateRegion(msgspec.Struct, frozen=True, kw_only=True):
                     dtype=self.state.temporal_dtype,
                     layer_ids=layers,
                 ),
-            )
+            ),
+            address_granule=address_granule,
         )
 
 

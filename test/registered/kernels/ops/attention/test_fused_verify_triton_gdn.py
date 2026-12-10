@@ -439,6 +439,86 @@ def test_pp_spec_padded_entry_writes_no_request_row():
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_verify_scratch_in_padded_request_entry():
+    """Verify scratch that is one part of a multi-layer request entry, whose
+    pitch is padded to whole states, is written at arbitrary rows exactly as a
+    contiguous scratch; a pitch that is not whole states is refused."""
+    from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+    from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+
+    N, T, ALLOCATED, units, layer = 3, 4, 5, 6, 1
+    H, HV, K, V = 4, 8, 128, 128
+    state_bytes = HV * V * K * 4
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    indices[1] = -1  # a padded entry, whose scratch row is the row-0 sink
+    rows = torch.tensor([4, 0, 2], dtype=torch.int32, device="cuda")
+
+    def layout(pitch_multiple):
+        return TensorEntryLayout(
+            (
+                TensorPartDecl(
+                    name="ssm",
+                    shape=(ALLOCATED, HV, V, K),
+                    dtype=torch.float32,
+                    layer_ids=(0, 1),
+                ),
+                TensorPartDecl(
+                    name="conv",
+                    shape=(T, 3, 40),
+                    dtype=torch.bfloat16,
+                    layer_ids=(0, 1),
+                ),
+            ),
+            pitch_multiple=pitch_multiple,
+        )
+
+    def verify(buffer):
+        run_fused_mtp(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            state,
+            indices,
+            cu_seqlens,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=rows,
+            cache_steps=T,
+        )
+
+    padded = layout(state_bytes)
+    raw = torch.zeros(units * padded.entry_bytes, dtype=torch.uint8, device="cuda")
+    scratch = padded.views(raw, units)["ssm"][layer]
+    assert scratch.stride(0) > ALLOCATED * HV * V * K
+    contiguous = torch.zeros(units, ALLOCATED, HV, V, K, device="cuda")
+    raw_before = raw.clone()
+
+    verify(scratch)
+    verify(contiguous)
+
+    live = [0, 2]
+    assert torch.equal(scratch[rows[live].long()], contiguous[rows[live].long()])
+    written = torch.zeros_like(raw, dtype=torch.bool)
+    base = scratch.storage_offset() * 4
+    for row in (0, *rows[live].tolist()):
+        start = base + row * scratch.stride(0) * 4
+        written[start : start + T * state_bytes] = True
+    assert torch.equal(raw[~written], raw_before[~written])
+
+    unpadded = layout(1)
+    assert unpadded.entry_bytes % state_bytes
+    raw = torch.zeros(units * unpadded.entry_bytes, dtype=torch.uint8, device="cuda")
+    with pytest.raises(AssertionError, match="whole number"):
+        verify(unpadded.views(raw, units)["ssm"][layer])
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
 def test_fused_recurrent_update_strided_state_pool():
     """A strided state pool is updated in place and matches a contiguous pool."""
     from sglang.srt.mem_cache.kv.decl import TensorPartDecl

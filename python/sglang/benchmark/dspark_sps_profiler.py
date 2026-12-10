@@ -115,6 +115,7 @@ INFO_RECORD_ENABLE_HINT = (
 
 class ServerContext(msgspec.Struct, frozen=True):
     base_url: str
+    load_url: str
     tokenizer_path: str
     tp_size: int
     dp_size: int
@@ -176,6 +177,7 @@ def run_profile(
     local_tokenizer_path: Optional[str],
     fracs: Optional[list[float]],
     admin_api_key: Optional[str] = None,
+    load_url: Optional[str] = None,
 ) -> None:
     if get_tokenizer is None:
         raise RuntimeError(
@@ -211,6 +213,7 @@ def run_profile(
         local_tokenizer_path=local_tokenizer_path,
         allowed_modes=("compact", "cap-accept") if offdiag else ("static",),
         admin_api_key=admin_api_key,
+        load_url=load_url,
     )
     vocab_size = len(get_tokenizer(context.tokenizer_path))
     batch_sizes = sorted(set(batch_sizes))
@@ -355,6 +358,7 @@ def profile_all(
     fracs: Optional[list[float]],
     plot: bool,
     admin_api_key: Optional[str] = None,
+    load_url: Optional[str] = None,
 ) -> None:
     run_profile(
         base_url=base_url,
@@ -365,6 +369,7 @@ def profile_all(
         local_tokenizer_path=local_tokenizer_path,
         fracs=fracs,
         admin_api_key=admin_api_key,
+        load_url=load_url,
     )
     fit_profile(
         out=out,
@@ -420,6 +425,7 @@ def fetch_server_context(
     local_tokenizer_path: Optional[str],
     allowed_modes: tuple[str, ...] = ("static",),
     admin_api_key: Optional[str] = None,
+    load_url: Optional[str] = None,
 ) -> ServerContext:
     response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
     response.raise_for_status()
@@ -494,8 +500,11 @@ def fetch_server_context(
             "--local-tokenizer-path explicitly."
         )
 
+    if load_url and load_url != base_url:
+        requests.get(load_url + "/health", timeout=DEFAULT_TIMEOUT).raise_for_status()
+
     internal_state = internal_states[0]
-    dp_size = int(internal_state.get("dp_size") or 1)
+    dp_size = len(internal_states)
     cuda_graph_max_bs = resolve_cuda_graph_max_bs(internal_state=internal_state)
     max_running_per_dp = internal_state.get("effective_max_running_requests_per_dp", -1)
     if max_running_per_dp and max_running_per_dp > 0:
@@ -516,6 +525,7 @@ def fetch_server_context(
 
     return ServerContext(
         base_url=base_url,
+        load_url=load_url or base_url,
         tokenizer_path=tokenizer_path,
         tp_size=int(info.get("tp_size", 1) or 1),
         dp_size=dp_size,
@@ -666,7 +676,7 @@ def run_one_round(
 
     start_time = time.monotonic()
     load_thread = start_load(
-        base_url=context.base_url,
+        base_url=context.load_url,
         num_requests=batch_size,
         input_len=settings.input_len,
         max_new_tokens=max_new_tokens,
@@ -1307,6 +1317,7 @@ def write_manifest(
 ) -> None:
     manifest = {
         "base_url": context.base_url,
+        "load_url": context.load_url,
         "tp_size": context.tp_size,
         "dp_size": context.dp_size,
         "verify_num_draft_tokens": context.verify_num_draft_tokens,
@@ -1411,6 +1422,17 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
         default="",
         help="Base URL of the already-running DSpark server, e.g. "
         "http://localhost:30000. The profiler never launches a server.",
+    )
+    parser.add_argument(
+        "--load-url",
+        type=str,
+        default=None,
+        help="Base URL that receives the /generate load (default: --base-url). "
+        "For a PD deployment, set --base-url to the decode server, which "
+        "serves /server_info, abort, flush and the budget pin, and --load-url "
+        "to a router whose only decode worker is that server, so every load "
+        "request is prefilled before it decodes. The decode server must spread "
+        "requests evenly over its DP ranks (round_robin).",
     )
     parser.add_argument(
         "--admin-api-key",
@@ -1592,6 +1614,7 @@ def cli_main() -> None:
             local_tokenizer_path=args.local_tokenizer_path,
             fracs=args.fracs,
             admin_api_key=args.admin_api_key,
+            load_url=args.load_url,
         )
     elif args.command == "fit":
         fit_profile(
@@ -1613,6 +1636,7 @@ def cli_main() -> None:
             fracs=args.fracs,
             admin_api_key=args.admin_api_key,
             plot=args.plot,
+            load_url=args.load_url,
         )
 
 
