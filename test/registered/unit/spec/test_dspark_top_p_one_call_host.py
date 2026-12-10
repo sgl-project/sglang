@@ -1,5 +1,5 @@
 """Host side of the DSpark one-call top-p accept: the kernel's scratch buffer, the
-NVIDIA gate and the switches read once. No kernel runs: the JIT module is a stub."""
+NVIDIA gate, the switches read once and shared with the simulated-acceptance bonus. No kernel runs: the JIT module is a stub."""
 
 import unittest
 from types import SimpleNamespace
@@ -147,6 +147,59 @@ class TestSwitchesReadOnce(CustomTestCase):
                 self.assertFalse(dspark_accept._top_p_one_call())
         nv.assert_called_once_with()
         self.assertEqual(len(logs.records), 1)
+
+
+class TestSimulatedBonusSharesTheAcceptOptions(CustomTestCase):
+    """SGLANG_SIMULATE_ACC_LEN with top-p: the bonus row's target distribution is
+    formed with the accept's options, so it is drawn from the kept set the accept used."""
+
+    def test_bonus_takes_the_accept_options(self):
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative.dspark_components import dspark_verify
+
+        bs, rows, vocab = 2, 3, 5
+        seen = []
+
+        def fake_target_probs(**kwargs):
+            seen.append(kwargs)
+            probs = torch.zeros(bs, vocab)
+            probs[:, 4] = 1.0
+            return probs
+
+        for fused, one_call in ((False, False), (True, False), (False, True)):
+            seen.clear()
+            with (
+                mock.patch.object(
+                    dspark_accept, "_top_p_fused_softmax", return_value=fused
+                ),
+                mock.patch.object(
+                    dspark_accept, "_top_p_one_call", return_value=one_call
+                ),
+                mock.patch.object(
+                    dspark_verify,
+                    "build_speculative_verify_target_probs",
+                    side_effect=fake_target_probs,
+                ),
+            ):
+                bonus = dspark_verify.sample_simulated_bonus(
+                    target_logits=torch.zeros(bs * rows, vocab),
+                    correct_len=torch.tensor([0, 2]),
+                    greedy_bonus=torch.zeros(bs, dtype=torch.int64),
+                    sampling_info=SimpleNamespace(
+                        temperatures=torch.ones(bs, 1),
+                        top_ps=torch.full((bs,), 0.9),
+                        facts=SamplingFacts(need_top_p=True),
+                    ),
+                    bs=bs,
+                    verify_num_draft_tokens=rows,
+                    seed=0,
+                )
+                accept_options = dspark_accept.top_p_target_probs_options()
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0]["fused_softmax"], fused)
+            self.assertEqual(seen[0]["one_call_top_p"], one_call)
+            self.assertEqual({k: seen[0][k] for k in accept_options}, accept_options)
+            self.assertTrue(torch.equal(bonus, torch.full((bs,), 4)))
 
 
 if __name__ == "__main__":

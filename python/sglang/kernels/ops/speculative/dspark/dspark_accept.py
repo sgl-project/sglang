@@ -147,6 +147,14 @@ def _top_p_one_call() -> bool:
     return True
 
 
+def top_p_target_probs_options() -> dict[str, bool]:
+    """The top-p accept's target-probability options, as keyword arguments of
+    ``build_speculative_verify_target_probs``. The accept and the simulated-acceptance
+    bonus both take them from here, so a row's bonus is drawn from the kept set the
+    accept used."""
+    return dict(fused_softmax=_top_p_fused_softmax(), one_call_top_p=_top_p_one_call())
+
+
 def prewarm_top_p_accept() -> None:
     """At startup: build or load the kernel module the top-p accept would otherwise
     build at its first step. Nothing to do unless the one-call accept is on (the
@@ -235,8 +243,7 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
-            fused_softmax=_top_p_fused_softmax(),
-            one_call_top_p=_top_p_one_call(),
+            **top_p_target_probs_options(),
         )
     (
         retrieve_index,

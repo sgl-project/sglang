@@ -1,7 +1,8 @@
 """DSpark accept target distribution with top-p and no top-k: the tie-preserving row
 softmax (SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX) against torch's softmax, both followed
 by the deterministic top-p renormalization, and the one-call chain
-(SGLANG_DSPARK_TOP_P_ONE_CALL) against that renormalization on its own softmax."""
+(SGLANG_DSPARK_TOP_P_ONE_CALL) against that renormalization on its own softmax and
+against the torch-softmax path."""
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -56,9 +57,10 @@ def _logits(kind: str, seed: int) -> torch.Tensor:
 
 
 def _target_probs(logits, top_p, temperature, *, fused=False, one_call=False):
+    # Every tensor of a call lives on the logits' device.
     info = SimpleNamespace(
-        temperatures=torch.full((1, 1), temperature, device=DEVICE),
-        top_ps=torch.full((1,), top_p, device=DEVICE),
+        temperatures=torch.full((1, 1), temperature, device=logits.device),
+        top_ps=torch.full((1,), top_p, device=logits.device),
         top_ks=None,
         facts=SamplingFacts(need_top_p=True),
     )
@@ -75,6 +77,12 @@ def _target_probs(logits, top_p, temperature, *, fused=False, one_call=False):
 KINDS = ("lm", "lm_bf16", "one_hot", "uniform", "ties")
 
 
+def _other_devices():
+    """Every GPU past the first. A call there runs under ``torch.cuda.device`` of
+    that GPU: kernels launch on the current device, not the inputs' device."""
+    return [torch.device("cuda", i) for i in range(1, torch.cuda.device_count())]
+
+
 def _whole_tie_groups(logits_row, kept) -> bool:
     """The kept tokens are a union of whole groups of equal logits: the smallest kept
     logit is above the largest dropped one."""
@@ -84,6 +92,9 @@ def _whole_tie_groups(logits_row, kept) -> bool:
 
 
 class TestTopPFusedSoftmax(CustomTestCase):
+    # The option under test, as _target_probs keywords.
+    PATH = dict(fused=True)
+
     def setUp(self):
         # More than one TP rank runs the deterministic renormalization.
         self._saved = dflash_utils.top_p_renorm_prob
@@ -122,17 +133,25 @@ class TestTopPFusedSoftmax(CustomTestCase):
             runs = [self._softmax(logits, 0.8) for _ in range(4)]
             for other in runs[1:]:
                 self.assertTrue(torch.equal(runs[0], other), kind)
-            for index in range(1, torch.cuda.device_count()):
-                there = self._softmax(logits.to(torch.device("cuda", index)), 0.8)
-                self.assertTrue(torch.equal(runs[0].cpu(), there.cpu()), (kind, index))
-            a = _target_probs(logits, 0.95, 0.8, fused=True)
-            b = _target_probs(logits, 0.95, 0.8, fused=True)
+            for device in _other_devices():
+                with torch.cuda.device(device):
+                    there = self._softmax(logits.to(device), 0.8)
+                self.assertEqual(there.device, device)
+                self.assertTrue(torch.equal(runs[0].cpu(), there.cpu()), (kind, device))
+            a = _target_probs(logits, 0.95, 0.8, **self.PATH)
+            b = _target_probs(logits, 0.95, 0.8, **self.PATH)
             self.assertTrue(torch.equal(a, b), kind)
+            for device in _other_devices():
+                with torch.cuda.device(device):
+                    there = _target_probs(logits.to(device), 0.95, 0.8, **self.PATH)
+                self.assertEqual(there.device, device)
+                self.assertTrue(torch.equal(a.cpu(), there.cpu()), (kind, device))
 
     def test_kept_set_is_whole_tie_groups_and_close_to_torch_path(self):
         """The cut never falls inside a group of tied tokens, on either path. The two
         kept sets may still differ where the normalizer's last bits move the cut from
-        one group boundary to the next; that is counted and bounded."""
+        one group boundary to the next; that is counted and bounded. Runs for each
+        option against the same torch-softmax path."""
         rows = differing_rows = 0
         worst_prob_diff = 0.0
         per_kind = {}
@@ -142,7 +161,7 @@ class TestTopPFusedSoftmax(CustomTestCase):
                 for temperature in (0.7, 1.0, 1.3):
                     logits = _logits(kind, 11)
                     ref = _target_probs(logits, top_p, temperature, fused=False)
-                    new = _target_probs(logits, top_p, temperature, fused=True)
+                    new = _target_probs(logits, top_p, temperature, **self.PATH)
                     self.assertTrue(torch.isfinite(new).all())
                     torch.testing.assert_close(
                         new.sum(-1), torch.ones(ROWS, device=DEVICE), atol=1e-4, rtol=0
@@ -164,7 +183,7 @@ class TestTopPFusedSoftmax(CustomTestCase):
             rows += kind_rows
             differing_rows += kind_diff
         print(
-            f"top-p kept set, tie-preserving vs torch softmax: rows that differ {per_kind}"
+            f"top-p kept set, {self.PATH} vs torch softmax: rows that differ {per_kind}"
             f" (total {differing_rows}/{rows}); same-set rows: max |dp| {worst_prob_diff:.2e}"
         )
         self.assertLessEqual(differing_rows / rows, MAX_DIFFERING_ROW_FRACTION)
@@ -181,7 +200,10 @@ class TestTopPFusedSoftmax(CustomTestCase):
 
 class TestTopPOneCall(TestTopPFusedSoftmax):
     """The one-call chain. Its softmax passes the tie-preserving softmax's tests; its
-    kept set is exactly what the deterministic renormalization keeps on that softmax."""
+    kept set is exactly what the deterministic renormalization keeps on that softmax,
+    and is held to the same bound against the torch-softmax path as the fused option."""
+
+    PATH = dict(one_call=True)
 
     def _softmax(self, logits, temperature):
         return top_p_probs_softmax(
@@ -189,27 +211,6 @@ class TestTopPOneCall(TestTopPFusedSoftmax):
             temperatures=torch.full((1, 1), temperature, device=logits.device),
             rows_per_request=ROWS,
         )
-
-    def test_softmax_is_bit_repeatable(self):
-        super().test_softmax_is_bit_repeatable()
-        for kind in KINDS:
-            logits = _logits(kind, 3)
-            runs = [_target_probs(logits, 0.95, 0.8, one_call=True) for _ in range(4)]
-            for other in runs[1:]:
-                self.assertTrue(torch.equal(runs[0], other), kind)
-            for index in range(1, torch.cuda.device_count()):
-                there = dflash_utils.build_speculative_verify_target_probs(
-                    next_token_logits=logits.to(torch.device("cuda", index)),
-                    sampling_info=SimpleNamespace(
-                        temperatures=torch.full((1, 1), 0.8, device=f"cuda:{index}"),
-                        top_ps=torch.full((1,), 0.95, device=f"cuda:{index}"),
-                        facts=SamplingFacts(need_top_p=True),
-                    ),
-                    draft_token_num=ROWS,
-                    bs=1,
-                    one_call_top_p=True,
-                ).view(ROWS, VOCAB)
-                self.assertTrue(torch.equal(runs[0].cpu(), there.cpu()), (kind, index))
 
     def test_kept_set_is_the_renorm_of_its_softmax(self):
         worst = 0.0
@@ -339,8 +340,7 @@ class TestTopPOneCall(TestTopPFusedSoftmax):
         got = _target_probs(logits.bfloat16(), 0.9, 1.3, one_call=True)
         self.assertTrue(torch.equal(got, ref))
 
-    # Inherited comparisons against the torch-softmax path belong to the parent.
-    test_kept_set_is_whole_tie_groups_and_close_to_torch_path = None
+    # The switch-off check belongs to the parent.
     test_switch_off_is_the_torch_softmax_path = None
 
 

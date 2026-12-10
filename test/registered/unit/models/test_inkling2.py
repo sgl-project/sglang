@@ -348,6 +348,7 @@ def test_mega_nvfp4_padding_matches_padded_checkpoint():
 
 @pytest.fixture
 def logits_runtime(monkeypatch):
+    monkeypatch.setattr(logits_module, "lm_head_vp_group", lambda: None)
     monkeypatch.setattr(
         logits_module,
         "get_parallel",
@@ -1402,6 +1403,7 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
             legacy_cfg = SimpleNamespace(
                 model_path=str(legacy_dir), revision=None, dtype=torch.float32
             )
+            model_cfg.is_lm_only = legacy_cfg.is_lm_only = False
             device_cfg = SimpleNamespace(device="cpu")
 
             old_reader = _legacy_key_model(canonical_state)

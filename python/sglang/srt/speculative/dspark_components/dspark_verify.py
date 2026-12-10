@@ -18,6 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
+    top_p_target_probs_options,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -425,6 +426,7 @@ class TargetVerifyExecutor:
             commit_lens=commit_lens,
             state_slot=state_slot,
             iteration_ids=verify_window.iteration_ids,
+            batch=batch,
         )
 
     def _run_ragged(
@@ -1232,7 +1234,8 @@ def sample_simulated_bonus(
     seed: int,
 ) -> torch.Tensor:
     """The bonus token at the (simulated) correct_len row, drawn from the target
-    distribution the sampling accept uses: temperature, then top-k / top-p / min-p."""
+    distribution the sampling accept uses: temperature, then top-k / top-p / min-p,
+    with the accept's own target-probability options."""
     if sampling_info.facts.truncates:
         probs = build_speculative_verify_target_probs(
             next_token_logits=target_logits.index_select(
@@ -1241,6 +1244,7 @@ def sample_simulated_bonus(
             sampling_info=sampling_info,
             draft_token_num=1,
             bs=bs,
+            **top_p_target_probs_options(),
         ).view(bs, -1)
         bonus = torch.multinomial(probs, num_samples=1)
     else:
