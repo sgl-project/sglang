@@ -45,6 +45,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
 )
 from sglang.srt.mem_cache.pool_host.mla import MLAHostAllocation, MLATokenToKVPoolHost
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -1225,6 +1226,33 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         )
         self.assertEqual(packed._draft_host_layer(5), 2)
         self.assertEqual(packed.get_size_per_token(), 132 * 3)
+
+    def test_kv_sharing_consumers_relocate_without_latent_rows(self):
+        """Consumer layers hold 0-row latent placeholders: relocation must move the
+        providers' rows around them and still move the index keys."""
+        pool = DSATokenToKVPool.__new__(DSATokenToKVPool)
+        pool.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
+        pool.custom_mem_pool = None
+        pool.size, pool.page_size, pool.kv_cache_dim = 6, 2, 3
+        pool.store_dtype, pool.device = torch.float32, "cpu"
+        pool.skip_kv_layers = [False, True, False]
+        pool.index_key_cache = unittest.mock.Mock()
+
+        pool._create_buffers()
+        self.assertEqual([buf.shape[0] for buf in pool.kv_buffer], [8, 0, 8])
+        for layer, buf in enumerate(pool.kv_buffer):
+            buf.copy_(torch.arange(buf.numel()).view_as(buf) + 100 * layer)
+        before = [buf.clone() for buf in pool.kv_buffer]
+
+        tgt, src = torch.tensor([5, 6]), torch.tensor([1, 2])
+        pool.move_kv_cache(tgt, src)
+
+        for layer in (0, 2):
+            expected = before[layer].clone()
+            expected[tgt] = before[layer][src]
+            torch.testing.assert_close(pool.kv_buffer[layer], expected)
+        self.assertEqual(pool.kv_buffer[1].shape[0], 0)
+        pool.index_key_cache.move.assert_called_once_with(tgt, src)
 
 
 class TestHostPagePadding(CustomTestCase):

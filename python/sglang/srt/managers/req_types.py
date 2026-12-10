@@ -558,33 +558,28 @@ class MultimodalProcessorOutput(
         return padded_input_ids
 
     @staticmethod
-    def build_token_modalities(
-        input_ids, mm_items: List[MultimodalDataItem]
-    ) -> Optional[List[int]]:
-        """Build the pre-padding token modality map from item offsets."""
+    def check_token_offsets(input_ids, mm_items: List[MultimodalDataItem]) -> None:
+        """Check that item offsets lie inside the pre-padding ids and do not
+        overlap: the forward reads each token's modality from them."""
         if input_ids is None or not mm_items:
-            return None
+            return
         if isinstance(input_ids, torch.Tensor):
             num_tokens = input_ids.numel()
         else:
             num_tokens = len(flatten_nested_list(input_ids))
-        token_modalities = [0] * num_tokens
+        covered = bytearray(num_tokens)
         for item in mm_items:
-            if not item.offsets:
-                continue
-            modality = item.modality.value
-            for start, end in item.offsets:
+            for start, end in item.offsets or ():
                 if start < 0 or end < start or end >= num_tokens:
                     raise ValueError(
                         "Invalid multimodal token offsets: "
                         f"offset=({start}, {end}), num_tokens={num_tokens}"
                     )
-                if any(token_modalities[index] for index in range(start, end + 1)):
+                if any(covered[start : end + 1]):
                     raise ValueError(
                         f"Overlapping multimodal token offsets at ({start}, {end})"
                     )
-                token_modalities[start : end + 1] = [modality] * (end - start + 1)
-        return token_modalities
+                covered[start : end + 1] = b"\x01" * (end - start + 1)
 
 
 class BaseFinishReason:
@@ -675,7 +670,6 @@ class MultimodalInputs:
     padded_input_ids: Optional[List[int]] = None
     image_pad_len: Optional[list] = None
     num_image_tokens: Optional[int] = None
-    token_modalities: Optional[List[int]] = None
 
     # image
     im_token_id: Optional[int] = None
@@ -706,6 +700,9 @@ class MultimodalInputs:
     has_causal_image_positions: bool = True
     causal_media_prefix: bool = False
 
+    # LLaVA models: the start position of each padded image
+    image_offsets: Optional[List[int]] = None
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -713,6 +710,17 @@ class MultimodalInputs:
                 1
             ).to(device=device, dtype=torch.int64)
         return self.mrope_position_delta_device_cache
+
+    @staticmethod
+    def fit_mrope_positions(positions: torch.Tensor, length: int) -> torch.Tensor:
+        """``positions`` cut to ``length`` tokens, or extended to it with text
+        positions after its last."""
+        positions = positions[:, :length]
+        start = positions.max() + 1 if positions.numel() else 0
+        text = torch.arange(
+            length - positions.shape[1], dtype=positions.dtype, device=positions.device
+        ).expand(3, -1)
+        return torch.cat([positions, text + start], dim=1)
 
     def release_features(self):
         """Release feature tensors to free GPU memory."""
@@ -773,11 +781,8 @@ class MultimodalInputs:
                     if isinstance(item.feature, torch.Tensor):
                         item.feature = try_add_to_buffer(item.feature)
 
-        token_modalities = (
-            MultimodalProcessorOutput.build_token_modalities(obj.input_ids, mm_items)
-            if requires_mm_token_modalities
-            else None
-        )
+        if requires_mm_token_modalities:
+            MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)
 
         for item in mm_items:
             item.set_pad_value()
@@ -794,7 +799,6 @@ class MultimodalInputs:
         mm_inputs = MultimodalInputs(
             mm_items=mm_items,
             padded_input_ids=obj.padded_input_ids,
-            token_modalities=token_modalities,
             has_causal_image_positions=obj.has_causal_image_positions,
         )
         optional_args = [
@@ -856,6 +860,9 @@ class MultimodalInputs:
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
 
+        if other.image_offsets is not None:
+            self.image_offsets = (self.image_offsets or []) + other.image_offsets
+
         # args needed to be merged
         optional_args = [
             "mm_items",
@@ -865,12 +872,6 @@ class MultimodalInputs:
             self_arg = getattr(self, arg, None)
             if self_arg is not None:
                 setattr(self, arg, self_arg + getattr(other, arg))
-
-        if other.token_modalities is not None:
-            if self.token_modalities is None:
-                self.token_modalities = list(other.token_modalities)
-            else:
-                self.token_modalities += other.token_modalities
 
         mrope_positions = self.mrope_positions
         if mrope_positions is not None:

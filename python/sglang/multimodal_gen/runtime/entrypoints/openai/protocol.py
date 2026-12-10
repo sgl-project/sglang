@@ -120,6 +120,10 @@ class VideoResponse(BaseModel):
     revised_prompt: Optional[str] = None
     action: Optional[Dict[str, Any]] = None
     lidar: Optional[Dict[str, Any]] = None
+    # Latest latent preview while the job runs (requests with preview_interval):
+    # {"step", "total_steps", "mime_type", "outputs"}; fetch one with
+    # GET /v1/videos/{id}/content?variant=preview (or preview_<output>).
+    preview: Optional[Dict[str, Any]] = None
 
 
 class VideoGenerationsRequest(BaseModel):

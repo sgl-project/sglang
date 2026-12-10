@@ -46,6 +46,8 @@ class MultimodalProcessorMixin:
     # `process_and_combine_mm_data` -- resolves that clone instead of
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
+    # Model dtype that image and video pixel values are cast to before transport.
+    _pixel_values_dtype: Optional[torch.dtype] = None
     video_preprocessing_device = None
     precompute_hash_before_cpu_transfer = False
     keep_mm_features_on_device = False
@@ -179,7 +181,20 @@ class MultimodalProcessorMixin:
         with torch.cuda.use_mem_pool(pool, device=device):
             yield
 
+    def _cast_pixel_values(self, value):
+        if (
+            self._pixel_values_dtype is not None
+            and isinstance(value, torch.Tensor)
+            and value.dtype == torch.float32
+        ):
+            return value.to(self._pixel_values_dtype)
+        return value
+
     def _move_processor_output_to_cpu(self, result):
+        # Cast while still on the GPU so the host copy moves half the bytes.
+        for key in ("pixel_values", "pixel_values_videos"):
+            if key in result:
+                result[key] = self._cast_pixel_values(result[key])
         # Deferred: the hash is computed on the GPU tensor first, and
         # _precompute_hashes_before_cpu_transfer moves it down afterwards.
         if (
