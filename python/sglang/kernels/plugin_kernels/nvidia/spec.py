@@ -264,6 +264,11 @@ class MegakernelSlots(msgspec.Struct, frozen=True):
     # non-padded row count and routes the padded rows to no expert (id -1, weight 0)
     # in its own launch, in place of the separate padded-row mask launch.
     moe_router_masks_padded_rows: bool = False
+    # RMSNorm.forward_cuda on its JIT fused add + RMSNorm path: (norm) -> whether the
+    # kernel launched next with PDL may start when this norm starts
+    # (fused_add_rmsnorm's pdl_trigger_at_start); that kernel must not read the norm's
+    # outputs before its griddepcontrol.wait. Numerics are unchanged.
+    rmsnorm_pdl_trigger_at_start: Optional[Callable[[Any], bool]] = None
     # DeepseekV2MLP.forward on its plain unquantized gate_up + SiLU-mul path, in place
     # of those two: (mlp, x) -> the SiLU-mul output [rows, intermediate], which SGLang
     # hands to down_proj.
