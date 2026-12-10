@@ -72,17 +72,19 @@ def prepare(hidden_size: int) -> bool:
     tp = get_parallel().tp_group
     if tp.world_size <= 1:
         return False
-    # The backend and topology checks of --flashinfer-allreduce-fusion-backend;
-    # their inputs are the same on every rank.
     multi_node = not all(in_the_same_node_as(tp.cpu_group, source_rank=0))
-    try:
-        name = fi_comm._resolve_backend(name, is_multi_node=multi_node)
-    except ValueError as error:
-        logger.warning(
-            "MiniMax-M3 low-batch attention all-reduce off: %s The push-plane "
-            "kernel keeps the boundary.",
-            error,
-        )
+    ok, name = _local_backend(fi_comm, name, multi_node)
+    # A rank whose checks disagree (e.g. a failed NVML query on one rank)
+    # must not enter initialize() alone: it would wait there for peers that
+    # returned. Every rank goes on only if all resolved the same backend.
+    if not _all_ranks_agree(ok, name, tp.cpu_group):
+        if ok:
+            logger.warning(
+                "MiniMax-M3 low-batch attention all-reduce off: the TP ranks did "
+                "not all resolve the FlashInfer %s backend. The push-plane kernel "
+                "keeps the boundary.",
+                name,
+            )
         return False
     manager = fi_comm.FlashInferWorkspaceManager()
     # A failed workspace marks FlashInfer all-reduce unavailable process-wide;
@@ -131,6 +133,32 @@ def prepare(hidden_size: int) -> bool:
         MAX_ROWS,
     )
     return True
+
+
+def _local_backend(fi_comm, name: str, multi_node: bool) -> Tuple[bool, str]:
+    """This rank's result of the backend and topology checks of
+    --flashinfer-allreduce-fusion-backend, as (ok, backend)."""
+    try:
+        resolved = fi_comm._resolve_backend(name, is_multi_node=multi_node)
+    except Exception as error:
+        logger.warning(
+            "MiniMax-M3 low-batch attention all-reduce off: %s The push-plane "
+            "kernel keeps the boundary.",
+            error,
+        )
+        return False, name
+    return resolved in BACKENDS, resolved
+
+
+def _all_ranks_agree(ok: bool, name: str, cpu_group) -> bool:
+    """True on every rank iff every rank is ok and resolved the same backend."""
+    index = BACKENDS.index(name) if ok else 0
+    vote = torch.tensor([int(ok), index, -index], dtype=torch.int32, device="cpu")
+    torch.distributed.all_reduce(
+        vote, op=torch.distributed.ReduceOp.MIN, group=cpu_group
+    )
+    all_ok, lowest, highest = vote[0].item(), vote[1].item(), -vote[2].item()
+    return bool(all_ok) and lowest == highest
 
 
 def run(

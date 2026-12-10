@@ -81,8 +81,9 @@ class _Manager:
 
 @pytest.fixture
 def tp4(monkeypatch):
-    """A one-node TP4 group of which this process is rank 1; the readiness
-    vote returns this rank's own answer, and every manager built is kept."""
+    """A one-node TP4 group of which this process is rank 1; the backend and
+    readiness votes return this rank's own answer, and every manager built is
+    kept."""
     group = SimpleNamespace(
         world_size=4, rank_in_group=1, cpu_group="cpu", device_group="device"
     )
@@ -104,7 +105,7 @@ def tp4(monkeypatch):
     monkeypatch.setattr(
         torch.distributed,
         "all_reduce",
-        lambda t, op=None, group=None: votes.append((int(t.item()), op, group)),
+        lambda t, op=None, group=None: votes.append((t.tolist(), op, group)),
     )
     return SimpleNamespace(group=group, managers=managers, votes=votes)
 
@@ -285,7 +286,11 @@ def test_prepare_builds_its_own_one_shot_workspace(monkeypatch, tp4):
     assert kwargs["max_token_num"] == ar.MAX_ROWS and kwargs["hidden_dim"] == 6144
     assert kwargs["backend"] == "mnnvl" and kwargs["use_oneshot"] is True
     assert kwargs["device_group"] == "device" and kwargs["cpu_group"] == "cpu"
-    assert tp4.votes == [(1, torch.distributed.ReduceOp.MIN, "cpu")]
+    mnnvl = ar.BACKENDS.index("mnnvl")
+    assert tp4.votes == [
+        ([1, mnnvl, -mnnvl], torch.distributed.ReduceOp.MIN, "cpu"),
+        ([1], torch.distributed.ReduceOp.MIN, "cpu"),
+    ]
 
     monkeypatch.setattr(ar, "_manager", None)
     tp4.group.world_size = 1
@@ -340,7 +345,9 @@ def test_backend_and_topology_are_validated_before_the_workspace(
     )
     with SWITCH.override(name), override_platform(**platform):
         assert ar.prepare(6144) is False
-    assert tp4.managers == [] and tp4.votes == []
+    # The refusal is still voted on, so every rank returns before initialize.
+    assert tp4.managers == []
+    assert tp4.votes == [([0, 0, 0], torch.distributed.ReduceOp.MIN, "cpu")]
 
 
 def test_a_failed_workspace_stays_with_this_candidate(tp4):
@@ -354,18 +361,25 @@ def test_a_failed_workspace_stays_with_this_candidate(tp4):
     (manager,) = tp4.managers
     assert manager.built and manager.cleaned
     assert flashinfer_comm_fusion._flashinfer_allreduce_unavailable is False
-    assert tp4.votes == [(0, torch.distributed.ReduceOp.MIN, "cpu")]
+    assert tp4.votes[-1] == ([0], torch.distributed.ReduceOp.MIN, "cpu")
 
 
 def test_a_rank_that_failed_turns_it_off_everywhere(tp4, monkeypatch):
-    # This rank built its workspace; a peer did not.
+    # This rank built its workspace; a peer did not (the readiness vote is
+    # the one-element tensor).
     monkeypatch.setattr(
-        torch.distributed, "all_reduce", lambda t, op=None, group=None: t.zero_()
+        torch.distributed,
+        "all_reduce",
+        lambda t, op=None, group=None: t.zero_() if t.numel() == 1 else t,
     )
     with SWITCH.override("mnnvl"):
         assert ar.prepare(6144) is False
     (manager,) = tp4.managers
     assert manager.cleaned and ar._manager is None
+
+
+def _same_node(pg, source_rank=0):
+    return [True] * torch.distributed.get_world_size(pg)
 
 
 def _vote_worker(rank, world_size, init_file, results):
@@ -393,6 +407,7 @@ def _vote_worker(rank, world_size, init_file, results):
         ar._manager, ar._backend = None, None
         ar.get_exec = lambda: _exec()
         ar.get_parallel = lambda: SimpleNamespace(tp_group=group)
+        parallel_state.in_the_same_node_as = _same_node
         flashinfer_comm_fusion.FlashInferWorkspaceManager = Manager
         flashinfer_comm_fusion._resolve_backend = lambda name, is_multi_node: name
         os.environ[SWITCH.name] = "mnnvl"
@@ -409,13 +424,78 @@ def _vote_worker(rank, world_size, init_file, results):
         torch.distributed.destroy_process_group()
 
 
-def test_readiness_vote_over_a_gloo_group():
+@pytest.mark.parametrize(
+    "peer_backend, peer_raises",
+    [("trtllm", False), (None, True)],
+    ids=["peer_resolves_another_backend", "peer_check_raises"],
+)
+def test_a_rank_whose_backend_differs_turns_it_off_everywhere(
+    tp4, monkeypatch, peer_backend, peer_raises
+):
+    # This rank resolved mnnvl; the vote carries a peer's different answer.
+    def vote(t, op=None, group=None):
+        if t.numel() == 3:
+            peer = (
+                [0, 0, 0]
+                if peer_raises
+                else [
+                    1,
+                    ar.BACKENDS.index(peer_backend),
+                    -ar.BACKENDS.index(peer_backend),
+                ]
+            )
+            t.copy_(torch.minimum(t, torch.tensor(peer, dtype=t.dtype)))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", vote)
+    with SWITCH.override("mnnvl"):
+        assert ar.prepare(6144) is False
+    assert tp4.managers == [] and ar._manager is None
+
+
+def _backend_vote_worker(rank, world_size, init_file, results):
+    """One rank of a gloo TP group; the backend check raises on rank 0 only."""
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size
+    )
+    try:
+        cpu_group = torch.distributed.group.WORLD
+        group = SimpleNamespace(
+            world_size=world_size,
+            rank_in_group=rank,
+            cpu_group=cpu_group,
+            device_group=cpu_group,
+        )
+        initialized = []
+
+        class Manager(_Manager):
+            def initialize(self, **kwargs):
+                initialized.append(kwargs)
+                super().initialize(**kwargs)
+
+        def resolve(name, is_multi_node):
+            if rank == 0:
+                raise RuntimeError("NVML query failed")
+            return name
+
+        ar._manager, ar._backend = None, None
+        ar.get_exec = lambda: _exec()
+        ar.get_parallel = lambda: SimpleNamespace(tp_group=group)
+        parallel_state.in_the_same_node_as = _same_node
+        flashinfer_comm_fusion.FlashInferWorkspaceManager = Manager
+        flashinfer_comm_fusion._resolve_backend = resolve
+        os.environ[SWITCH.name] = "mnnvl"
+        results.put((rank, ar.prepare(6144), len(initialized)))
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def _run_gloo(worker):
     ctx = multiprocessing.get_context("fork")
     results = ctx.Queue()
     with tempfile.TemporaryDirectory() as tmp:
         init_file = os.path.join(tmp, "init")
         procs = [
-            ctx.Process(target=_vote_worker, args=(rank, 2, init_file, results))
+            ctx.Process(target=worker, args=(rank, 2, init_file, results))
             for rank in range(2)
         ]
         for proc in procs:
@@ -424,6 +504,16 @@ def test_readiness_vote_over_a_gloo_group():
         for proc in procs:
             proc.join(timeout=60)
             assert proc.exitcode == 0
+    return got
+
+
+def test_backend_vote_over_a_gloo_group():
+    # Rank 1 alone would accept mnnvl; both ranks return before initialize.
+    assert _run_gloo(_backend_vote_worker) == [(0, False, 0), (1, False, 0)]
+
+
+def test_readiness_vote_over_a_gloo_group():
+    got = _run_gloo(_vote_worker)
     # Both ranks keep the push plane; rank 0 frees the workspace it built,
     # and neither marks FlashInfer all-reduce unavailable process-wide.
     assert got == [(0, False, True, False), (1, False, True, False)]
