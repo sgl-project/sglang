@@ -285,7 +285,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "kv_canary.write",
         "kv_canary.verify",
         "kv_canary.scatter_req_token_ids",
-        "mm.process.image",
+        "mm.process.resize",
         "speculative.row_argmax",
         "sampling.topk",
     )
