@@ -10,6 +10,9 @@ class AiterGDNKernel(TritonGDNKernel):
     dispatcher before it reaches this kernel.
     """
 
+    # Its verify and conv update keep batch-position scratch.
+    supports_request_scratch = False
+
     supports_strided_target_verify_qkv: bool = True
 
     def __init__(self):

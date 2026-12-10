@@ -95,7 +95,10 @@ class _Arena:
                     layer_ids=(0, 1),
                 ),
             ),
-            row_alignments=(("ssm", self.granule),),
+            # Laid out as the committed state, a whole number of granules
+            # from the storage's first byte, as the storage plan places it.
+            row_alignments=(("ssm", max(32, 16 * state_dtype.itemsize)),),
+            offset_alignments=(("ssm", self.granule),),
             # A whole-state pitch, which the Triton verify kernel also needs.
             pitch_multiple=HV * V * K * state_dtype.itemsize,
         )

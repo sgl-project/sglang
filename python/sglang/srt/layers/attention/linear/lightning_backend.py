@@ -83,6 +83,8 @@ class LightningAttentionBackend(MambaAttnBackendBase):
     - For each forward batch, init_replay_cuda_graph will be called first and then replay the graph.
     """
 
+    supports_request_scratch: bool = True
+
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
         # seg_la processes draft tokens as a chain -- it has no parent-indices
