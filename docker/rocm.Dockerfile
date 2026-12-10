@@ -493,9 +493,10 @@ ARG LLVM_COMMIT="6520ace8227ffe2728148d5f3b9872a870b0a560"
 ARG MOONCAKE_REPO="https://github.com/kvcache-ai/Mooncake.git"
 ARG MOONCAKE_COMMIT="748af1a53dba2d57c110de0e7feb5613ddb8835b"
 
-# v0.1.12 (aligned with python/pyproject.toml and natively compatible with apache-tvm-ffi==0.1.11)
+# v0.1.14, the first release with tile-ai/tilelang#2919: v0.1.12's HIP stub gave extensions loaded
+# after `import tilelang` device properties in the pre-ROCm-6 layout (wrong warp size in AITER launches).
 ARG TILELANG_REPO="https://github.com/tile-ai/tilelang.git"
-ARG TILELANG_COMMIT="2d63708c8ad57196051c4636a1167c5453c73a48"
+ARG TILELANG_COMMIT="7e3bbf3703e769479757eb7ecec2f2626f3cd0a8"
 
 ARG FHT_REPO="https://github.com/jeffdaily/fast-hadamard-transform.git"
 ARG FHT_BRANCH="rocm"
@@ -932,7 +933,7 @@ RUN /bin/bash -lc 'set -euo pipefail; \
   "$VENV_PIP" cache purge || true; \
   \
   # TVM/TileLang build needs Cython>=3.1, patchelf, and z3 before configure.
-  # Pin apache-tvm-ffi==0.1.11: matches TileLang v0.1.12 (>=0.1.10,<=0.1.11),
+  # Pin apache-tvm-ffi==0.1.11: within TileLang v0.1.14's range (>=0.1.11,<0.1.13),
   # preserves the ROCm DLPack fix, and provides extra_lib_paths for xgrammar>=0.2.8.
   # Pin z3-solver==4.15.4.0: 4.15.4.0 has a manylinux wheel; 4.15.5.0 has no wheel and builds from source (fails: C++20 <format> needs GCC 14+, image has GCC 11).
   "$VENV_PIP" install --no-cache-dir "cython>=3.1.0" "patchelf>=0.17.2" "apache-tvm-ffi==0.1.11" "z3-solver==4.15.4.0"; \

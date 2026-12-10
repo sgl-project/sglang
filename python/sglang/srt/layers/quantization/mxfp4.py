@@ -46,6 +46,9 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.srt.layers.quantization.batch_invariant_quant import (
+    use_flashinfer_bi_quantizers,
+)
 from sglang.srt.layers.quantization.utils import is_layer_skipped
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
@@ -91,21 +94,27 @@ def _prepare_flashinfer_mxfp8_activations(
 
         prepared = route_quant_handoff.take(x)
 
+    # The deterministic mode runs FlashInfer's batch-invariant kernel (fp32 too).
+    batch_invariant = use_flashinfer_bi_quantizers(x.device)
     if prepared is not None:
         prepared_packed_topk, x_quant, x_scale = prepared
         x_scale = x_scale.view(torch.float8_e4m3fn)
     # FlashInfer handles SM107 inputs unless K3 reaches this fallback with an
     # exact-width FP32 tensor, which its quantizer rejects. Use SGLang's compatible
     # MXFP8/UE8M0 quantizer for that case; padded inputs still need alignment.
-    elif x.shape[-1] != hidden_size or (
-        _is_sm107_supported() and x.dtype != torch.float32
+    elif (
+        x.shape[-1] != hidden_size
+        or (_is_sm107_supported() and x.dtype != torch.float32)
+        or batch_invariant
     ):
         from sglang.srt.layers.quantization.fp8_utils import (
             flashinfer_mxfp8_quantize,
         )
 
         prepared_packed_topk = None
-        x_quant, x_scale = flashinfer_mxfp8_quantize(x, False, alignment=hidden_size)
+        x_quant, x_scale = flashinfer_mxfp8_quantize(
+            x, False, alignment=hidden_size, batch_invariant=batch_invariant
+        )
         x_scale = x_scale.view(torch.float8_e4m3fn).reshape(*x.shape[:-1], -1)
     else:
         from sglang.kernels.ops.quantization.per_token_group_quant import (
@@ -874,7 +883,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.tensor([_limit] * E, dtype=torch.float32).cuda(),
                 requires_grad=False,
             )
-            layer._situ_routing_bias_bf16 = None
             sf_block_size = 32  # mxfp4 block size
 
             assert (
@@ -1747,21 +1755,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.runner.run(dispatch_output, quant_info)
 
     def _apply_sm100_trtllm_gen(self, layer, dispatch_output):
-        from sglang.srt.layers.moe.topk import TopKOutputChecker
-
-        routing_bias = layer._situ_routing_bias_bf16
-        topk_output = dispatch_output.topk_output
-        if (
-            self.moe_runner_config.activation == "situ"
-            and routing_bias is None
-            and TopKOutputChecker.format_is_bypassed(topk_output)
-        ):
-            correction_bias = topk_output.topk_config.correction_bias
-            if correction_bias is not None:
-                routing_bias = correction_bias.to(torch.bfloat16)
-                layer._situ_routing_bias_bf16 = routing_bias
-
-        quant_info = self.trtllm_gen_quant_info(layer, routing_bias=routing_bias)
+        quant_info = self.trtllm_gen_quant_info(layer)
         return self.runner.run(dispatch_output, quant_info)
 
     def uses_trtllm_situ_routed(self) -> bool:
@@ -1778,7 +1772,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         return self.uses_trtllm_situ_routed() and not self.use_mega_moe
 
     def trtllm_gen_quant_info(
-        self, layer: torch.nn.Module, *, routing_bias: Optional[torch.Tensor] = None
+        self, layer: torch.nn.Module
     ) -> FlashInferTrtllmGenMxfp4MoeQuantInfo:
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmGenMxfp4MoeQuantInfo,
@@ -1800,7 +1794,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             intermediate_size_per_partition=self.intermediate_size_per_partition,
             hidden_size=self.hidden_size,
             flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
-            routing_bias=routing_bias,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
         )
 
