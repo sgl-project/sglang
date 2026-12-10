@@ -3901,7 +3901,6 @@ class Scheduler(
                 req.session_generation = self.tree_cache.ensure_session_generation(
                     session_id
                 )
-            # TODO: set trace context
             if self.metrics_reporter.enable_metrics:
                 req.time_stats.set_metrics_collector(self.metrics_collector)
             # A turn the session rejected keeps a one-token stub for its ids, so
