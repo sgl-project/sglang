@@ -291,6 +291,39 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         self.assertEqual(case.pool.store_calls, 0)
         self.assertEqual(tuple(out.shape), (sum(case.extend_lens), 4 * 16))
 
+    def test_cached_prefix_3d_topk_indices_falls_back_to_packed(self):
+        case = _make_backend_and_batch(with_metadata=True)
+        topk_3d = torch.zeros((sum(case.extend_lens), 2, 8), dtype=torch.int32)
+        paged_spy = Mock(wraps=qsa_backend_module.sparse_gqa_paged_prefill_triton)
+        pack_mock = Mock(return_value=(torch.zeros(1), torch.zeros(1)))
+        ck_mock = Mock(side_effect=lambda q, *args, **kwargs: torch.ones_like(q))
+
+        with (
+            patch.object(
+                qsa_backend_module, "sparse_gqa_paged_prefill_triton", paged_spy
+            ),
+            patch.object(qsa_backend_module, "pack_qsa_prefill_kv", pack_mock),
+            patch.object(
+                qsa_backend_module, "sparse_gqa_fwd_interface_triton_ck", ck_mock
+            ),
+        ):
+            out = case.backend.forward_extend(
+                case.q,
+                case.k,
+                case.v,
+                case.layer,
+                case.batch,
+                save_kv_cache=True,
+                topk_indices=topk_3d,
+            )
+
+        paged_spy.assert_not_called()
+        pack_mock.assert_called_once()
+        ck_mock.assert_called_once()
+        self.assertEqual(tuple(ck_mock.call_args.args[3].shape), tuple(topk_3d.shape))
+        self.assertEqual(case.pool.store_calls, 1)
+        self.assertEqual(tuple(out.shape), (sum(case.extend_lens), 4 * 16))
+
 
 if __name__ == "__main__":
     unittest.main()
