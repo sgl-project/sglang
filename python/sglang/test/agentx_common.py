@@ -263,8 +263,16 @@ _REMOVED_MONOKERNEL_BACKENDS = {
 }
 
 
+_TRUTHY = ("1", "true", "yes", "y", "on")  # what EnvBool accepts
+
+
 def _migrate_removed_options(args: dict, env: dict) -> None:
     """Rewrite removed engine flags and env vars in ``args`` / ``env`` in place."""
+    # _engine_cli_args also accepts underscore spellings of a flag.
+    for key in list(args):
+        if "_" in key:
+            args.setdefault(key.replace("_", "-"), args.pop(key))
+
     backend = args.pop("monokernel-backend", None)
     if backend is not None:
         if backend not in _REMOVED_MONOKERNEL_BACKENDS:
@@ -278,18 +286,16 @@ def _migrate_removed_options(args: dict, env: dict) -> None:
                 args.setdefault("attn-dp-size", args.pop(key))
 
     engram = {}
-    if env.pop("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "0").lower() in ("1", "true"):
+    if env.pop("SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE", "0").lower() in _TRUTHY:
         engram["placement"] = "cpu"
     layout = env.pop("SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT", None)
     if engram and layout == "per_node":
         engram["replication"] = "per_node"
-    if env.pop("SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS", "0").lower() in ("1", "true"):
-        engram["lookup"] = "peer_read"
-    if engram:
-        current = args.get("engram-config")
-        if isinstance(current, str):
-            current = json.loads(current)
-        args["engram-config"] = json.dumps({**engram, **(current or {})})
+    # Before 1.0 this took effect only on CUDA.
+    env.pop("SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS", None)
+    # As before 1.0, a recipe's own --engram-config makes the env vars moot.
+    if engram and "engram-config" not in args:
+        args["engram-config"] = json.dumps(engram)
 
 
 def _server_launch(recipe: dict) -> tuple:
