@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.req import Req
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
@@ -48,7 +48,6 @@ def _req():
 def _queue():
     """A decode queue facing a prefill whose DP rank cannot be derived locally."""
     queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-    queue.pending_reqs = []
     queue.kv_manager = SimpleNamespace(
         prefill_info_table={
             f"{BOOTSTRAP_HOST}:{BOOTSTRAP_PORT}": SimpleNamespace(
@@ -106,17 +105,18 @@ class TestRebootstrapPrefillDpRankPinning(CustomTestCase):
         req = _req()
 
         queue.add(req)
-        (first,) = queue.pending_reqs
+        (first,) = queue.created
+        self.assertTrue(first.awaiting_prefill_dp_rank)
         first.kv_receiver.init.assert_not_called()
-        queue.pending_reqs.clear()
         queue._init_receiver(first, 3)
 
         queue.add(req, is_rebootstrap=True)
 
         # The bootstrap server's room -> rank entry may have expired by now, so
-        # the rebootstrap must not wait in the pending queue to query it again.
-        self.assertEqual(queue.pending_reqs, [])
+        # the rebootstrap must not be left awaiting a prefill DP rank and query
+        # it again.
         _, second = queue.created
+        self.assertFalse(second.awaiting_prefill_dp_rank)
         self.assertTrue(second.is_rebootstrap)
         second.kv_receiver.init.assert_called_once_with(3)
 
@@ -126,7 +126,8 @@ class TestRebootstrapPrefillDpRankPinning(CustomTestCase):
 
         queue.add(req)
 
-        self.assertEqual(len(queue.pending_reqs), 1)
+        (entry,) = queue.created
+        self.assertTrue(entry.awaiting_prefill_dp_rank)
         payload = req.build_rebootstrap_payload()
         self.assertIsNone(payload["routed_dp_rank"])
         self.assertIsNone(payload["disagg_prefill_dp_rank"])
