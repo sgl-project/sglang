@@ -596,6 +596,27 @@ class CudaGraphBufferRegistry:
         return dataclasses.replace(forward_batch_template, **replace_kwargs)
 
 
+def _register_global_num_token_non_padded(reg: CudaGraphBufferRegistry) -> None:
+    def post_fill(buf, fb, ctx):
+        if fb.global_num_token_non_padded_cpu is not None:
+            buf.fill_(fb.global_num_token_non_padded_cpu)
+        elif fb.global_num_token_non_padded is not None:
+            buf.copy_(fb.global_num_token_non_padded.reshape_as(buf))
+        else:
+            buf.fill_(ctx.raw_num_tokens)
+
+    reg.register_slot(
+        GraphSlot(
+            "global_num_token_non_padded",
+            lambda _bs, _mt: (1,),
+            torch.int32,
+            axis="none",
+            copy_from_fb=False,
+            post_fill=post_fill,
+        )
+    )
+
+
 def build_decode_registry(
     *,
     device: torch.device,
@@ -608,6 +629,7 @@ def build_decode_registry(
     encoder_len_fill_value: int = 0,
     encoder_lens_dtype: torch.dtype = torch.int32,
     enable_num_token_non_padded: bool = False,
+    enable_global_num_token_non_padded: bool = False,
     require_gathered_buffer: bool = False,
     enable_prefill_cp: bool = False,
     require_mlp_tp_gather: bool = False,
@@ -903,6 +925,9 @@ def build_decode_registry(
                     bind=canary,
                 )
 
+    if enable_global_num_token_non_padded:
+        _register_global_num_token_non_padded(reg)
+
     # ZERO covers replay; a mid-serving recapture is covered by
     # ForwardInputBuffers.reset_index_buffers, which keys off
     # INDEX_SEMANTIC_BUFFERS. Diverge and one of the two skips a buffer.
@@ -934,6 +959,7 @@ def build_prefill_registry(
     deepstack_replay_width: int = 0,
     enable_mamba_track: bool = False,
     enable_num_token_non_padded: bool = False,
+    enable_global_num_token_non_padded: bool = False,
     require_gathered_buffer: bool = False,
     enable_prefill_cp: bool = False,
     # Per-bucket attn-TP sharded (SP) predicate; defaults to replicated.
@@ -1121,6 +1147,8 @@ def build_prefill_registry(
                     ),
                     bind=_backing,
                 )
+    if enable_global_num_token_non_padded:
+        _register_global_num_token_non_padded(reg)
     return reg
 
 

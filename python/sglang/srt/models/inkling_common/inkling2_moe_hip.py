@@ -193,7 +193,12 @@ def gate_and_route(gate, experts, x):
     ):
         return *gate(x), None, None
     num_local = experts.w13_weight.shape[0]
-    block_m = experts_hip.default_config(8 * x.shape[0], experts.num_global_experts).bm
+    build_route = experts.dispatch_info is None
+    block_m = (
+        experts_hip.default_config(8 * x.shape[0], experts.num_global_experts).bm
+        if build_route
+        else 1
+    )
     x = x.contiguous()
     partials = linear_k_group_partials(
         x, gate.weight, native_stages=gate._native_k_group_stages
@@ -210,7 +215,7 @@ def gate_and_route(gate, experts, x):
         x,
         "nvfp4" if nvfp4 else "mxfp8",
         experts_hip.activation_dtype(experts.w13_weight.dtype),
-        build_route=experts.dispatch_info is None,
+        build_route=build_route,
     )
     route = None
     if meta is not None:

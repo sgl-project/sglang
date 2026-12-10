@@ -276,6 +276,42 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                 self.assertEqual(batch.full_prefill_cuda_graph_capture, expected)
                 self.assertEqual(batch.batch_size, 2 if expected else 1)
 
+    def test_capture_binds_live_global_count_without_local_count(self):
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_prefill_registry,
+        )
+
+        runner, _, _, _ = self._capture_runner(
+            prefill_backend_name=Backend.FULL, capture_req_slots=2
+        )
+        runner.buffer_registry = build_prefill_registry(
+            device=torch.device("cpu"),
+            max_bs=4,
+            max_num_token=4,
+            cache_loc_dtype=torch.int64,
+            enable_global_num_token_non_padded=True,
+            share_pool=False,
+        )
+        batch, _ = runner.capture_prepare(4)
+        count = runner.buffer_registry.get_slot("global_num_token_non_padded").buffer
+        self.assertIs(batch.global_num_token_non_padded, count)
+        self.assertEqual(int(count), 4)
+        self.assertIsNone(batch.num_token_non_padded)
+        live = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.arange(2),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([2]),
+            out_cache_loc=torch.arange(2),
+            seq_lens_sum=2,
+            global_num_token_non_padded_cpu=2,
+        )
+        runner.buffer_registry.fill_from(
+            live, raw_bs=1, padded_bs=2, raw_num_tokens=2, padded_num_tokens=4
+        )
+        self.assertEqual(int(batch.global_num_token_non_padded), 2)
+
     def test_trim_logits_output_preserves_input_logprobs(self):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner.model_runner = SimpleNamespace(

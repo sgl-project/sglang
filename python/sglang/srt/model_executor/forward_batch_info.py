@@ -694,7 +694,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     #                                      the eager forward and the cuda-graph
     #                                      registry localize from on each forward /
     #                                      replay. Present only when
-    #                                      enable_num_token_non_padded().
+    #                                      enable_global_num_token_non_padded().
     #     global_num_token_non_padded_cpu  host int. Host-side attention/backend
     #                                      slices read it directly; the prefill
     #                                      graph registry derives its per-rank GPU
@@ -1429,7 +1429,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens = self.batch_size * self.spec_info.num_tokens_per_req
         else:
             num_tokens = 0
-        if enable_num_token_non_padded():
+        if enable_global_num_token_non_padded():
             if _kernel_writes_metadata(device):
                 # A kernel writes the 0-dim count; see _host_ints_to_device.
                 self.global_num_token_non_padded = _host_ints_to_device(
@@ -2419,10 +2419,6 @@ def enable_num_token_non_padded():
     # customized A2A backend consumes the count whatever the EP size.
     if (
         get_parallel().moe_ep_size > 1
-        or (
-            get_exec().moe.expert_distribution_recorder_mode is not None
-            and _inkling2_recorder_needs_token_count()
-        )
         or world_dp_gather_enabled()
         or get_moe_a2a_backend().is_customized()
     ):
@@ -2431,6 +2427,19 @@ def enable_num_token_non_padded():
     # so the model needs the real count to zero the pad rows (see
     # deepseek_common.moe_transport).
     return _dp_tp_moe_masks_pad_rows()
+
+
+def enable_global_num_token_non_padded():
+    """Inkling recording consumes the global count without needing a local one."""
+    return enable_num_token_non_padded() or enable_inkling2_recorder_token_count()
+
+
+def enable_inkling2_recorder_token_count():
+    """The extra full-graph global count is only needed by Inkling's recorder."""
+    return (
+        get_exec().moe.expert_distribution_recorder_mode is not None
+        and _inkling2_recorder_needs_token_count()
+    )
 
 
 @lru_cache(maxsize=1)

@@ -210,11 +210,15 @@ def route_topk_metadata(
             xq = torch.empty_like(x, dtype=torch.bfloat16)
             quant_args, quantized = (x, xq, xq), (xq, None)
     topk = 8
-    max_blocks = triton.cdiv(m * topk, block_size_m) + num_local - 1
     logits = torch.empty((m, n), device=device, dtype=torch.float32)
     ids = torch.empty((m, topk), device=device, dtype=torch.int32)
     weights = torch.empty((m, topk), device=device, dtype=torch.float32)
     if build_route:
+        max_blocks = triton.cdiv(m * topk, block_size_m) + num_local - 1
+        ids_block = max(triton.next_power_of_2(m * topk), 16)
+        block_e = triton.next_power_of_2(num_local + 1)
+        block_s = triton.next_power_of_2(max_blocks)
+        search_n, search_e = ids_block.bit_length(), block_e.bit_length()
         sorted_ids, src2dst, dst2src = (
             torch.empty(m * topk, device=device, dtype=torch.int32) for _ in range(3)
         )
@@ -224,12 +228,12 @@ def route_topk_metadata(
         block_offsets = torch.empty(num_local + 1, device=device, dtype=torch.int32)
         schedule = torch.empty(max_blocks, device=device, dtype=torch.int32)
     else:
+        # BUILD_ROUTE=False eliminates the metadata code at compile time.
+        # Its geometry is unused; the placed experts plan their schedule once.
+        max_blocks = ids_block = block_e = block_s = search_n = search_e = 1
         sorted_ids = src2dst = dst2src = gammas = counts = offsets = block_offsets = (
             schedule
         ) = None
-    # route_metadata's block for m * topk ids.
-    ids_block = max(triton.next_power_of_2(m * topk), 16)
-    block_e = triton.next_power_of_2(num_local + 1)
     _route_topk_metadata[(programs,)](
         partials,
         bias,
@@ -257,10 +261,10 @@ def route_topk_metadata(
         num_local,
         ids_block,
         block_e,
-        triton.next_power_of_2(max_blocks),
+        block_s,
         block_size_m,
-        ids_block.bit_length(),
-        block_e.bit_length(),
+        search_n,
+        search_e,
         mode,
         width,
         amax_block,

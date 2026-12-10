@@ -157,6 +157,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     PPProxyTensors,
+    enable_num_token_non_padded,
     resolve_moe_skips_dp_pad_rows,
 )
 from sglang.srt.model_executor.forward_context import (
@@ -2051,7 +2052,10 @@ class ModelRunner:
         # MHA-arch prefill CP (Qwen3/Qwen2 MoE) keeps the attn_tp-replicated
         # layout and wants sharding to apply — see docs/design/prefill-cp-mla.md
         # §Phase 5.
-        if forward_batch.global_num_token_non_padded is not None:
+        if (
+            forward_batch.global_num_token_non_padded is not None
+            and enable_num_token_non_padded()
+        ):
             forward_batch.set_local_num_token_non_padded(
                 sharded=(
                     forward_batch.attn_tp_sequence_sharded

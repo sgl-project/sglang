@@ -1584,4 +1584,4 @@ class Inkling2MoE(nn.Module):
             num_local,
         )
         with recorder.with_current_layer(self.layer_id):
-            recorder.on_select_experts(recorded)
+            recorder.on_select_experts(recorded, hook_enabled=True)

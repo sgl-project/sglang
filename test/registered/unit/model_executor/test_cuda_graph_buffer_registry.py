@@ -1116,5 +1116,91 @@ class TestFillOncePolicy(unittest.TestCase):
         self.assertTrue(torch.equal(buf[2:], torch.tensor([99, 99], dtype=torch.int32)))
 
 
+class TestGlobalLiveTokenCount(unittest.TestCase):
+    def test_replay_retains_global_count_while_local_count_uses_padded_shard(self):
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_decode_registry,
+            build_prefill_registry,
+        )
+        from sglang.srt.runtime_context import get_parallel
+
+        for builder in (build_decode_registry, build_prefill_registry):
+            with self.subTest(runner=builder.__name__):
+                kwargs = dict(
+                    device=torch.device("cpu"),
+                    max_bs=4,
+                    max_num_token=8,
+                    cache_loc_dtype=torch.int64,
+                    enable_num_token_non_padded=True,
+                    enable_global_num_token_non_padded=True,
+                    attn_tp_sharded_fn=lambda _: True,
+                    share_pool=False,
+                )
+                if builder is build_decode_registry:
+                    kwargs["seq_len_fill_value"] = 0
+                    kwargs["register_global_num_tokens"] = False
+                reg = builder(**kwargs)
+                glob = reg.get_slot("global_num_token_non_padded").buffer
+                local = reg.get_slot("num_token_non_padded").buffer
+                pointer = glob.data_ptr()
+                glob.fill_(8)  # capture sees the full bucket
+                fb = _MiniForwardBatch()
+                with get_parallel().override(attn_tp_size=2, attn_tp_rank=1):
+                    for live in (2, 0, 7):
+                        fb.global_num_token_non_padded_cpu = live
+                        fb.global_num_token_non_padded = torch.tensor(live)
+                        reg.fill_from(
+                            fb,
+                            raw_bs=1,
+                            padded_bs=4,
+                            raw_num_tokens=live,
+                            padded_num_tokens=8,
+                        )
+                        self.assertEqual(glob.data_ptr(), pointer)
+                        self.assertEqual(int(glob), live)
+                        self.assertEqual(int(local), max(live - 4, 0))
+
+    def test_global_only_recorder_never_registers_local_count(self):
+        from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+            build_decode_registry,
+            build_prefill_registry,
+        )
+
+        for builder in (build_decode_registry, build_prefill_registry):
+            with self.subTest(runner=builder.__name__):
+                kwargs = dict(
+                    device=torch.device("cpu"),
+                    max_bs=4,
+                    max_num_token=8,
+                    cache_loc_dtype=torch.int64,
+                    enable_global_num_token_non_padded=True,
+                    share_pool=False,
+                )
+                if builder is build_decode_registry:
+                    kwargs["seq_len_fill_value"] = 0
+                    kwargs["register_global_num_tokens"] = False
+                reg = builder(**kwargs)
+                self.assertFalse(reg.has_slot("num_token_non_padded"))
+                glob = reg.get_slot("global_num_token_non_padded").buffer
+                for host_count, device_count, raw_count, expected in (
+                    (2, None, 4, 2),
+                    (None, torch.tensor(3, dtype=torch.int32), 4, 3),
+                    (None, torch.tensor([3], dtype=torch.int32), 4, 3),
+                    (None, None, 0, 0),
+                ):
+                    fb = _MiniForwardBatch(
+                        global_num_token_non_padded_cpu=host_count,
+                        global_num_token_non_padded=device_count,
+                    )
+                    reg.fill_from(
+                        fb,
+                        raw_bs=1,
+                        padded_bs=4,
+                        raw_num_tokens=raw_count,
+                        padded_num_tokens=8,
+                    )
+                    self.assertEqual(int(glob), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

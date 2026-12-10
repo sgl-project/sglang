@@ -488,6 +488,94 @@ def test_stopped_recorder_skips_mask_and_live_count_lookup(monkeypatch):
     )
 
 
+def test_record_experts_checks_hook_once_before_masking(monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from sglang.srt.eplb.expert_distribution import _ExpertDistributionRecorderReal
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    gather = Mock()
+    recorder = _ExpertDistributionRecorderReal.__new__(_ExpertDistributionRecorderReal)
+    recorder._hook_enabled = Mock(return_value=True)
+    recorder._current_layer_idx = SimpleNamespace(value=0)
+    recorder._current_debug_name = SimpleNamespace(value=None)
+    recorder._accumulator = SimpleNamespace(
+        get_single_pass_gatherer_key=lambda _: "stat"
+    )
+    recorder._single_pass_gatherers = {
+        "stat": SimpleNamespace(on_select_experts=gather)
+    }
+    recorder.with_current_layer = lambda _: nullcontext()
+    monkeypatch.setattr(
+        moe, "get_global_expert_distribution_recorder", lambda: recorder
+    )
+    ids = torch.tensor([[0, 2], [1, 3], [0, 3]], dtype=torch.int32)
+    moe.Inkling2MoE.record_experts(
+        SimpleNamespace(
+            _record_distribution=True,
+            layer_id=0,
+            experts=SimpleNamespace(num_physical_experts=4, ep_size=2, ep_rank=0),
+        ),
+        ids,
+        SimpleNamespace(global_num_token_non_padded=torch.tensor(2)),
+    )
+    recorder._hook_enabled.assert_called_once_with()
+    assert gather.call_args.kwargs["topk_ids"].tolist() == [[0, -1], [1, -1], [-1, -1]]
+
+
+def test_placed_route_skips_logical_schedule_geometry(monkeypatch):
+    from unittest.mock import Mock
+
+    from sglang.kernels.ops.moe import inkling2_route_hip as route
+
+    launch = Mock()
+    monkeypatch.setattr(route, "_route_topk_metadata", {(1,): launch})
+    monkeypatch.setattr(
+        route.triton,
+        "cdiv",
+        lambda *_: pytest.fail("planned the discarded logical schedule"),
+    )
+    weights, ids, metadata, quantized = route.route_topk_metadata(
+        torch.zeros(1, 2, 8), None, 1.0, torch.ones(1), 0, 8, 1, build_route=False
+    )
+    assert weights.shape == ids.shape == (2, 8)
+    assert metadata is quantized is None
+    assert not launch.call_args.kwargs["BUILD_ROUTE"]
+
+
+def test_placed_gate_defers_tile_selection_to_physical_experts(monkeypatch):
+    from unittest.mock import Mock
+
+    from sglang.srt.models.inkling_common import inkling2_moe_hip as hip
+
+    x = torch.zeros(2, 256, dtype=torch.bfloat16)
+    monkeypatch.setattr(hip, "is_batch_invariant_mode_enabled", lambda: False)
+    monkeypatch.setattr(hip, "_route_partials", lambda *_: True)
+    monkeypatch.setattr(hip, "linear_k_group_partials", lambda *_: torch.zeros(1, 2, 8))
+    monkeypatch.setattr(
+        hip.experts_hip,
+        "default_config",
+        lambda *_: pytest.fail("picked a discarded logical tile"),
+    )
+    monkeypatch.setattr(hip.experts_hip, "activation_dtype", lambda _: torch.bfloat16)
+    routed = Mock(return_value=(torch.zeros(2, 8), torch.zeros(2, 8), None, (x, None)))
+    monkeypatch.setattr(hip, "route_topk_metadata", routed)
+    gate = SimpleNamespace(
+        topk=8, weight=x, bias=None, route_scale=1.0, _one=torch.ones(1)
+    )
+    experts = SimpleNamespace(
+        w13_weight=torch.zeros(8, 1, dtype=torch.uint8),
+        ep_rank=0,
+        num_global_experts=8,
+        dispatch_info=object(),
+    )
+    _, _, metadata, quantized = hip.gate_and_route(gate, experts, x)
+    assert metadata is None
+    assert quantized[0] is x
+    assert not routed.call_args.kwargs["build_route"]
+
+
 @pytest.mark.parametrize("consumes_count", [False, True])
 def test_ep1_recorder_only_allocates_count_for_consumers(monkeypatch, consumes_count):
     from sglang.srt.model_executor import forward_batch_info as fb
@@ -512,7 +600,33 @@ def test_ep1_recorder_only_allocates_count_for_consumers(monkeypatch, consumes_c
         "get_moe_a2a_backend",
         lambda: SimpleNamespace(is_customized=lambda: False),
     )
-    assert fb.enable_num_token_non_padded() == consumes_count
+    assert not fb.enable_num_token_non_padded()
+    assert fb.enable_global_num_token_non_padded() == consumes_count
+
+
+@pytest.mark.parametrize("local_consumer", [False, True])
+def test_eager_batch_only_localizes_for_local_consumers(monkeypatch, local_consumer):
+    from unittest.mock import Mock
+
+    from sglang.srt.model_executor import model_runner as runner
+
+    monkeypatch.setattr(runner, "enable_num_token_non_padded", lambda: local_consumer)
+    monkeypatch.setattr(runner, "is_dsa_enable_prefill_cp", lambda: False)
+    monkeypatch.setattr(runner, "is_mla_cp_enabled", lambda: False)
+    localize = Mock()
+    batch = SimpleNamespace(
+        global_num_tokens_cpu=None,
+        prepare_attn_tp_scatter_input=lambda _: None,
+        global_num_token_non_padded=torch.tensor(2),
+        attn_tp_sequence_sharded=True,
+        set_local_num_token_non_padded=localize,
+    )
+    runner.ModelRunner._prepare_eager_forward_batch(
+        SimpleNamespace(lora_manager=None, hisparse_coordinator=None), batch
+    )
+    assert localize.call_count == int(local_consumer)
+    if local_consumer:
+        localize.assert_called_once_with(sharded=True)
 
 
 @pytest.mark.skipif(not _ON_ROCM, reason="Requires a ROCm GPU")
@@ -533,7 +647,9 @@ def test_replicated_input_records_global_live_rows_during_replay(monkeypatch):
         recorder = SimpleNamespace(
             _hook_enabled=lambda: True,
             with_current_layer=lambda _: nullcontext(),
-            on_select_experts=lambda recorded: record_physical_counts(recorded, counts),
+            on_select_experts=lambda recorded, **_: record_physical_counts(
+                recorded, counts
+            ),
         )
         monkeypatch.setattr(
             moe, "get_global_expert_distribution_recorder", lambda: recorder
@@ -563,6 +679,82 @@ def test_replicated_input_records_global_live_rows_during_replay(monkeypatch):
         graph.replay()
         assert int(counts.sum()) == 1
         live.fill_(2)
+
+
+@pytest.mark.skipif(not _ON_ROCM, reason="Requires a ROCm GPU")
+@pytest.mark.parametrize("runner", ["decode", "prefill"])
+def test_graph_registry_replay_records_only_global_live_rows(monkeypatch, runner):
+    from contextlib import nullcontext
+
+    from sglang.kernels.ops.moe.eplb_map_record import record_physical_counts
+    from sglang.srt.model_executor.cuda_graph_buffer_registry import (
+        build_decode_registry,
+        build_prefill_registry,
+    )
+    from sglang.srt.models.inkling_common import inkling2_moe as moe
+
+    kwargs = {
+        "device": torch.device("cuda"),
+        "max_bs": 4,
+        "max_num_token": 4,
+        "cache_loc_dtype": torch.int64,
+        "enable_global_num_token_non_padded": True,
+        "share_pool": False,
+    }
+    builder = build_prefill_registry
+    if runner == "decode":
+        builder = build_decode_registry
+        kwargs.update(seq_len_fill_value=0, register_global_num_tokens=False)
+    registry = builder(**kwargs)
+    global_count = registry.get_slot("global_num_token_non_padded").buffer
+    global_count.fill_(4)
+    ids = torch.tensor([[0, 2], [1, 3], [0, 3], [1, 2]], device="cuda")
+    counts = torch.zeros(1, 4, dtype=torch.int64, device="cuda")
+    recorder = SimpleNamespace(
+        _hook_enabled=lambda: True,
+        with_current_layer=lambda _: nullcontext(),
+        on_select_experts=lambda recorded, **_: record_physical_counts(
+            recorded, counts
+        ),
+    )
+    monkeypatch.setattr(
+        moe, "get_global_expert_distribution_recorder", lambda: recorder
+    )
+    batch = SimpleNamespace(global_num_token_non_padded=global_count)
+
+    def record():
+        for rank in range(2):
+            moe.Inkling2MoE.record_experts(
+                SimpleNamespace(
+                    _record_distribution=True,
+                    layer_id=0,
+                    experts=SimpleNamespace(
+                        num_physical_experts=4, ep_size=2, ep_rank=rank
+                    ),
+                ),
+                ids,
+                batch,
+            )
+
+    record()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        record()
+    for live, expected in ((2, [1, 1, 1, 1]), (0, [0, 0, 0, 0])):
+        registry.fill_from(
+            SimpleNamespace(
+                global_num_token_non_padded_cpu=live,
+                global_num_token_non_padded=None,
+                num_token_non_padded=None,
+            ),
+            raw_bs=live,
+            padded_bs=4,
+            raw_num_tokens=live,
+            padded_num_tokens=4,
+        )
+        counts.zero_()
+        graph.replay()
+        assert counts.tolist() == [expected]
 
 
 def test_small_single_pass_per_token_recording_reaches_model_build(monkeypatch):
