@@ -156,6 +156,8 @@ def _commit(pool, last, track_idx, track_steps, req_pool_indices=None, sel=ALL_R
     state_pool = types.SimpleNamespace(
         get_speculative_mamba2_params_all_layers=lambda: pool.mamba_cache,
         replayssm_is_kda=False,
+        replayssm_is_mamba2=False,
+        verify_scratch_by_request_unit=False,
     )
     # No PLE side-state parts are bound.
     layer_router = types.SimpleNamespace(part_view=lambda part: None)
