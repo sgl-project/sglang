@@ -368,6 +368,7 @@ impl Proxy {
                 forwarded.append(name.clone(), value.clone());
             }
         }
+        crate::server::spans::inject_trace_context(&mut forwarded);
         *request.metadata_mut() = tonic::metadata::MetadataMap::from_headers(forwarded);
         // Keep the tonic future off the nested routing/dispatch futures' stacks.
         let call =

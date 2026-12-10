@@ -6,7 +6,7 @@ use sgl_kv_indexer::{GrpcPrefixIndex, PrefixIndex, PrefixIndexConfig};
 use sgl_router::{
     config::{
         CachePrefixProvider, ChatRoutingKind, Cli, Config, DiscoveryBackend,
-        KvIndexerEndpointConfig, LogFormat, PolicyKind,
+        KvIndexerEndpointConfig, PolicyKind,
     },
     discovery::{spawn_discovery, ModelId},
     policies::{factory::build_registry as build_policy_registry, PolicyRegistry},
@@ -59,10 +59,15 @@ async fn main() -> Result<()> {
     // Resolve CLI configuration and set up startup logging.
     let cli = Cli::try_parse_rejecting_gateway_flags(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
-    let routing = cli.routing.chat_routing;
-    init_tracing(&cli.server.log_level, cli.server.log_format)?;
+    // Before the telemetry's export client, a TLS client, is built.
     #[cfg(feature = "fips")]
     install_fips_crypto_provider()?;
+    let routing = cli.routing.chat_routing;
+    let telemetry = sgl_router::telemetry::Telemetry::init(
+        &cli.server.log_level,
+        cli.server.log_format,
+        &cli.server.trace_config(),
+    )?;
     let config = cli
         .into_config()
         .context("resolve configuration from CLI flags")?;
@@ -192,33 +197,8 @@ async fn main() -> Result<()> {
         cleanup.shutdown().await;
     }
     log_shutdown(&outcome.result, outcome.inflight_drain_secs);
+    telemetry.shutdown().await;
     outcome.result
-}
-
-// Respect RUST_LOG and tolerate an already-installed subscriber.
-fn init_tracing(default_level: &str, format: LogFormat) -> Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_level));
-    let install_result = match format {
-        LogFormat::Json => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .json()
-            .try_init(),
-        LogFormat::Text => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
-            .try_init(),
-    };
-    if let Err(e) = install_result {
-        tracing::debug!(
-            default_level = %default_level,
-            ?format,
-            error = %e,
-            "tracing subscriber already installed; continuing"
-        );
-    }
-    Ok(())
 }
 
 /// Make aws-lc-rs's FIPS module the process-wide rustls provider before any TLS
@@ -237,7 +217,6 @@ fn install_fips_crypto_provider() -> Result<()> {
         rustls::crypto::CryptoProvider::get_default().is_some_and(|provider| provider.fips()),
         "the installed rustls crypto provider is not FIPS-approved"
     );
-    tracing::info!("FIPS mode: aws-lc-rs FIPS module is the rustls crypto provider");
     Ok(())
 }
 
@@ -736,16 +715,5 @@ mod tests {
             handle_further_signal(&mut expedite_tx, false),
             FurtherSignal::Ignored,
         );
-    }
-
-    #[test]
-    fn init_tracing_is_idempotent() {
-        let _ = init_tracing("info", LogFormat::Text);
-        let _ = init_tracing("info", LogFormat::Text);
-    }
-
-    #[test]
-    fn init_tracing_accepts_json_format() {
-        assert!(init_tracing("info", LogFormat::Json).is_ok());
     }
 }

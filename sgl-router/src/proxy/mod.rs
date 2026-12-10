@@ -384,11 +384,7 @@ impl Proxy {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
         let mut req = self.client_for(protocol).post(url.clone()).body(body);
-        for (k, v) in headers {
-            if should_forward_request_header(k) {
-                req = req.header(k, v);
-            }
-        }
+        req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
             .timeout(self.request_timeout);
@@ -445,6 +441,22 @@ impl Proxy {
         Ok(out)
     }
 
+    /// `req` with the caller's allow-listed headers, under the trace context of
+    /// the span the request is sent in.
+    fn forwarded_headers(mut req: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+        let mut forwarded = HeaderMap::new();
+        for (name, value) in headers {
+            if should_forward_request_header(name) {
+                forwarded.append(name, value.clone());
+            }
+        }
+        crate::server::spans::inject_trace_context(&mut forwarded);
+        for (name, value) in &forwarded {
+            req = req.header(name, value);
+        }
+        req
+    }
+
     /// Breaker-gated streaming POST: acquires a cancellation-safe permit first, classifies
     /// the response status through [`breaker_outcome`], and returns
     /// `ApiError::BreakerOpen` when Open.
@@ -487,11 +499,7 @@ impl Proxy {
             ApiError::Internal(anyhow::Error::new(e).context(format!("join worker path {path}")))
         })?;
         let mut req = self.client_for(protocol).post(url.clone()).body(body);
-        for (k, v) in headers {
-            if should_forward_request_header(k) {
-                req = req.header(k, v);
-            }
-        }
+        req = Self::forwarded_headers(req, headers);
         req = req
             .header("content-type", "application/json")
             .header("accept", "text/event-stream");

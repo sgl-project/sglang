@@ -372,6 +372,20 @@ pub struct ObservabilityConfig {
     pub log_level: String,
     /// Tracing output format.
     pub log_format: LogFormat,
+    pub trace: TraceConfig,
+}
+
+/// Export of the router's `tracing` spans as OpenTelemetry spans over OTLP
+/// gRPC. Off unless `--enable-trace` is passed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TraceConfig {
+    pub enable_trace: bool,
+    /// OTLP gRPC endpoint. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+    /// and then `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4317`).
+    pub otlp_traces_endpoint: Option<String>,
+    /// Fraction of root spans to sample. `None` defers to `OTEL_TRACES_SAMPLER`
+    /// and `OTEL_TRACES_SAMPLER_ARG`, which sample every span when unset.
+    pub trace_sampler_ratio: Option<f64>,
 }
 
 /// `text` for human-readable dev output, `json` for one-line-per-record
@@ -394,6 +408,7 @@ impl Default for ObservabilityConfig {
         Self {
             log_level: default_log_level(),
             log_format: LogFormat::default(),
+            trace: TraceConfig::default(),
         }
     }
 }

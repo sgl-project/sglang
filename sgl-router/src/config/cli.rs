@@ -19,7 +19,8 @@ use crate::config::{
     InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat,
     ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, SessionAffinityMode,
     StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind, TokenizerBackend, TokenizerConfig,
-    DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    TraceConfig, DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
+    DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -214,6 +215,33 @@ pub struct ServerArgs {
     /// Log output format.
     #[arg(long, value_enum, default_value = "text")]
     pub log_format: LogFormat,
+
+    /// Export the router's request spans to an OpenTelemetry collector over
+    /// OTLP gRPC, continuing the W3C trace context of inbound requests.
+    #[arg(long)]
+    pub enable_trace: bool,
+
+    /// OTLP gRPC endpoint for exported spans, e.g. `http://otel-collector:4317`.
+    /// Unset, the exporter reads `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, then defaults to `http://localhost:4317`.
+    #[arg(long)]
+    pub otlp_traces_endpoint: Option<String>,
+
+    /// Fraction of requests whose spans are exported, from 0.0 to 1.0. A request
+    /// whose inbound trace context was sampled is always exported. Unset, the
+    /// sampler comes from `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`.
+    #[arg(long)]
+    pub trace_sampler_ratio: Option<f64>,
+}
+
+impl ServerArgs {
+    pub fn trace_config(&self) -> TraceConfig {
+        TraceConfig {
+            enable_trace: self.enable_trace,
+            otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
+            trace_sampler_ratio: self.trace_sampler_ratio,
+        }
+    }
 }
 
 #[derive(clap::Args, Debug)]
@@ -702,6 +730,7 @@ impl Cli {
             .as_deref()
             .map(|key| bearer(key, "--worker-management-api-key"))
             .transpose()?;
+        let trace = self.server.trace_config();
         let config = Config {
             server: ServerConfig {
                 host: self.server.host,
@@ -714,6 +743,7 @@ impl Cli {
                 worker_management_auth,
             },
             observability: ObservabilityConfig {
+                trace,
                 log_level: self.server.log_level,
                 log_format: self.server.log_format,
             },
@@ -2447,6 +2477,53 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(c.observability.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn trace_flags_land_in_the_observability_config() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--enable-trace",
+            "--otlp-traces-endpoint",
+            "http://otel-collector:4317",
+            "--trace-sampler-ratio",
+            "0.25",
+        ]))
+        .unwrap();
+        let trace = &c.observability.trace;
+        assert!(trace.enable_trace);
+        assert_eq!(
+            trace.otlp_traces_endpoint.as_deref(),
+            Some("http://otel-collector:4317")
+        );
+        assert_eq!(trace.trace_sampler_ratio, Some(0.25));
+    }
+
+    #[test]
+    fn trace_is_off_unless_enabled() {
+        let c = into_config_owned(with_model(&["--worker-urls", "http://x:30000"])).unwrap();
+        assert_eq!(
+            c.observability.trace,
+            TraceConfig::default(),
+            "nothing may be exported until the operator opts in"
+        );
+    }
+
+    #[test]
+    fn trace_sampler_ratio_must_be_a_fraction() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-sampler-ratio",
+            "1.5",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--trace-sampler-ratio must be between 0.0 and 1.0"),
+            "got: {err}"
+        );
     }
 
     #[test]

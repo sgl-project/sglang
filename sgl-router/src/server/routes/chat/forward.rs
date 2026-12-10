@@ -20,6 +20,7 @@ use crate::server::metrics::{
     classify_stream_end, outcome_from_status, MediaCounts, MetricsRegistry, RequestLogContext,
     RequestOutcome, StaleRequestOutcome, WorkerModeLabel,
 };
+use crate::server::spans::stage_span;
 use crate::state::kv_events::prefix_provider::RankDepths;
 use crate::state::load_monitor::router_inflight_load::RouterInflightLoadGuard;
 use crate::workers::{DecodeSlot, DpRankGuard, LoadGuard, Worker};
@@ -37,6 +38,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 // Expose the selected decode worker to both PD workers and the client.
 const X_SGL_DECODE_URL: HeaderName = HeaderName::from_static("x-sgl-decode-url");
@@ -215,10 +218,62 @@ async fn dispatch<T: Transport>(
     .await
 }
 
+/// One attempt on `workers`, under a span naming the worker that answers. In PD
+/// mode the worker's span and the prefill span are siblings.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_once<T: Transport>(
+    transport: T,
+    ctx: &AppContext,
+    request: &mut PreparedRequest,
+    workers: SelectedWorkers,
+    headers: HeaderMap,
+    request_started_at: Instant,
+    duration: &Arc<RequestDurationGuard>,
+    pd_closed: ClosedConnection,
+) -> Result<Dispatched<T::Response>, ApiError> {
+    let span = stage_span!("router.dispatch");
+    let response_worker = workers.decode.as_ref().unwrap_or(&workers.prefill);
+    let prefill_worker = workers.decode.as_ref().map(|_| workers.prefill.url.clone());
+    span.set_attribute("gen_ai.request.model", request.model.0.clone());
+    span.set_attribute("sgl_router.worker.url", response_worker.url.clone());
+    if let Some(prefill_worker) = prefill_worker {
+        span.set_attribute("sgl_router.prefill.worker.url", prefill_worker);
+    }
+    let dispatched = dispatch_attempt(
+        transport,
+        ctx,
+        request,
+        workers,
+        headers,
+        request_started_at,
+        duration,
+        pd_closed,
+    )
+    .instrument(span.clone())
+    .await?;
+    match &dispatched.result {
+        Ok(response) => {
+            crate::server::spans::set_response_status(
+                &span,
+                "http.response.status_code",
+                T::status(response),
+            );
+        }
+        Err(error) => {
+            crate::server::spans::set_response_status(
+                &span,
+                "http.response.status_code",
+                error.status_code().as_u16(),
+            );
+        }
+    }
+    Ok(dispatched)
+}
+
 /// `pd_closed` is what a PD leg does when its connection is closed before an
 /// answer; a plain request is resent as is.
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_once<T: Transport>(
+async fn dispatch_attempt<T: Transport>(
     transport: T,
     ctx: &AppContext,
     request: &mut PreparedRequest,
@@ -1045,48 +1100,54 @@ fn spawn_prefill_request<T: Transport>(
 ) -> tokio::task::JoinHandle<PrefillOutcome<T::Response>> {
     let proxy = Arc::clone(&ctx.proxy);
     let (registry, model) = (Arc::clone(&metrics.registry), metrics.model.clone());
-    tokio::spawn(async move {
-        let _load_guards = load_guards;
-        let mut cancel_metric = CancelMetricOnDrop(Some((
-            Arc::clone(&registry),
-            prefill_worker.url.clone(),
-            model.clone(),
-        )));
-        let prefill = transport
-            .prefill(
-                proxy,
-                Arc::clone(&prefill_worker),
-                path,
-                leg,
-                engine_rid.as_deref(),
-            )
-            .await;
-        if let Some(slot) = &slot {
-            slot.release();
-        }
-        let failure = match &prefill {
-            PrefillOutcome::Completed(_) => None,
-            PrefillOutcome::Failed(failure) => Some(failure),
-        };
-        let prefill_url = &prefill_worker.url;
-        let outcome = failure.map_or(RequestOutcome::Success, dispatch_outcome::<T>);
-        cancel_metric.disarm();
-        registry.record_worker_request(prefill_url, &model, WorkerModeLabel::Prefill, outcome);
-        match failure {
-            None => tracing::debug!(%prefill_url, bootstrap_room, "prefill side completed"),
-            Some(Ok(response)) => tracing::debug!(
-                %prefill_url, bootstrap_room, status = T::status(response),
-                "prefill rejected the request",
-            ),
-            Some(Err(error)) => {
-                tracing::warn!(%prefill_url, bootstrap_room, %error, "prefill failed")
+    let span = stage_span!("router.prefill");
+    span.set_attribute("sgl_router.worker.url", prefill_worker.url.clone());
+    span.set_attribute("sgl_router.pd.bootstrap_room", bootstrap_room.to_string());
+    tokio::spawn(
+        async move {
+            let _load_guards = load_guards;
+            let mut cancel_metric = CancelMetricOnDrop(Some((
+                Arc::clone(&registry),
+                prefill_worker.url.clone(),
+                model.clone(),
+            )));
+            let prefill = transport
+                .prefill(
+                    proxy,
+                    Arc::clone(&prefill_worker),
+                    path,
+                    leg,
+                    engine_rid.as_deref(),
+                )
+                .await;
+            if let Some(slot) = &slot {
+                slot.release();
             }
+            let failure = match &prefill {
+                PrefillOutcome::Completed(_) => None,
+                PrefillOutcome::Failed(failure) => Some(failure),
+            };
+            let prefill_url = &prefill_worker.url;
+            let outcome = failure.map_or(RequestOutcome::Success, dispatch_outcome::<T>);
+            cancel_metric.disarm();
+            registry.record_worker_request(prefill_url, &model, WorkerModeLabel::Prefill, outcome);
+            match failure {
+                None => tracing::debug!(%prefill_url, bootstrap_room, "prefill side completed"),
+                Some(Ok(response)) => tracing::debug!(
+                    %prefill_url, bootstrap_room, status = T::status(response),
+                    "prefill rejected the request",
+                ),
+                Some(Err(error)) => {
+                    tracing::warn!(%prefill_url, bootstrap_room, %error, "prefill failed")
+                }
+            }
+            if failure.is_some() {
+                stream_abort.cancel();
+            }
+            prefill
         }
-        if failure.is_some() {
-            stream_abort.cancel();
-        }
-        prefill
-    })
+        .instrument(span),
+    )
 }
 
 /// Client errors and backpressure pass through; only a prefill fault becomes

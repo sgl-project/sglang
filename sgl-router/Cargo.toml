@@ -75,6 +75,15 @@ thiserror = "2"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# Distributed tracing: an `OpenTelemetry` span exporter for the `tracing`
+# spans the router already emits, over OTLP gRPC. Kept opt-in
+# (`--enable-trace`); nothing is initialized or exported without it.
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio"] }
+# `grpc-tonic` rather than the default HTTP exporter: the router already links
+# tonic, and so does every engine, so this adds no second HTTP stack.
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "trace"] }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
 futures = "0.3"
 bytes = "1"
 # Gzips the /internal/kv_snapshot body once per build and inflates a peer's (see `fetch_body` in state/kv_events/bootstrap/fetch.rs).
@@ -135,6 +144,8 @@ tokio = { version = "1.42", features = ["test-util"] }
 # The hand-rolled mock engine in tests/proxy/grpc_routing.rs.
 prost = "0.14"
 tonic-prost = "0.14.6"
+# The mock OTLP collector in tests/tracing.rs, which decodes what the router exports.
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 # Low-level msgpack encoder used to hand-construct wire bytes in
 # kv_events golden-bytes tests (decode-only path uses rmp-serde).
 rmp = "0.8"

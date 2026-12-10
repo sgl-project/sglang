@@ -21,8 +21,11 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
 use tonic::{Request, Response, Status};
+use tracing::Instrument;
 
 type RpcResult<T> = Result<Response<T>, Status>;
+
+const GENERATE_ROUTE: &str = "/sglang.api.v1.SglangService/Generate";
 
 fn unserved<T>(rpc: &str) -> RpcResult<T> {
     Err(Status::unimplemented(format!(
@@ -66,6 +69,7 @@ fn log_call(
     headers: &HeaderMap,
     status: u16,
     log_context: Option<&RequestLogContext>,
+    trace_ids: crate::server::spans::TraceIds,
     started: Instant,
 ) {
     tracing::info!(
@@ -90,6 +94,8 @@ fn log_call(
         videos = log_context.map_or(0, |c| c.media.videos),
         audios = log_context.map_or(0, |c| c.media.audios),
         latency_ms = started.elapsed().as_millis() as u64,
+        trace_id = %trace_ids.trace_id(),
+        span_id = %trace_ids.span_id(),
         "grpc_request",
     );
 }
@@ -100,9 +106,10 @@ impl RouterGrpc {
         &self,
         headers: HeaderMap,
         call: impl Future<Output = Routed>,
+        span: tracing::Span,
     ) -> Result<Replies, Status> {
         let started = Instant::now();
-        let route = "/sglang.api.v1.SglangService/Generate";
+        let route = GENERATE_ROUTE;
         let metrics = &self.ctx.metrics;
         metrics.record_ingress(route, "POST");
         let inflight = self.ctx.inflight_http.enter();
@@ -112,12 +119,24 @@ impl RouterGrpc {
             Err(error) => error.status_code().as_u16(),
         };
         metrics.record_response(route, "POST", status);
-        log_call(route, &headers, status, log_context.as_ref(), started);
-        let replies = result.map_err(ApiError::into_grpc_status)?.replies;
-        // Counted until the client's stream ends, as an HTTP body is.
+        let result = result.map_err(ApiError::into_grpc_status);
+        let grpc_code = result.as_ref().err().map_or(tonic::Code::Ok, |s| s.code());
+        crate::server::spans::set_grpc_status(&span, grpc_code);
+        let trace_ids = crate::server::spans::trace_ids(&span);
+        log_call(
+            route,
+            &headers,
+            status,
+            log_context.as_ref(),
+            trace_ids,
+            started,
+        );
+        let replies = result?.replies;
+        // Counted until the client's stream ends, as an HTTP body is; the
+        // root span is held for as long.
         Ok(replies
             .map(move |reply| {
-                let _ = &inflight;
+                let _ = (&inflight, &span);
                 reply
             })
             .boxed())
@@ -140,8 +159,9 @@ macro_rules! sglang_service {
             ) -> RpcResult<Self::GenerateStream> {
                 let (metadata, _, request) = request.into_parts();
                 let headers = metadata.into_headers();
-                let call = route_generate(&self.ctx, request, headers.clone());
-                self.finish(headers, call).await.map(Response::new)
+                let span = crate::server::spans::grpc_span(GENERATE_ROUTE, &headers);
+                let call = route_generate(&self.ctx, request, headers.clone()).instrument(span.clone());
+                self.finish(headers, call, span).await.map(Response::new)
             }
 
             $(
