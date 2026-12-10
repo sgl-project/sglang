@@ -364,6 +364,50 @@ class SupportsDFlashRuntime(Protocol):
     dflash_runtime: str
 
 
+class KvSideRowQuery(msgspec.Struct, frozen=True):
+    """A KV pool configurator's question to a build that keeps side rows
+    (``SupportsKvSideRows``)."""
+
+    pool: str  # "dsv4": the only configurator that charges side rows
+    kv_layout: str  # the pool's KV layout name as the pool will build it ("V4", ...)
+    # SWA rows are paged slots: no unified KV, SWA ring or encoder request window,
+    # not the trtllm uniform-FP8 pool
+    paged_swa: bool
+    compress_ratio: int  # one target layer's compress ratio (0: SWA only)
+
+
+@runtime_checkable
+class SupportsKvSideRows(Protocol):
+    """A target build keeping per-token rows of its own beside the KV pool (for
+    example a re-encoded copy of some layers' KV), allocated in its prepare from
+    ``PreparationView.dsv4`` and charged to the KV budget before the pools are
+    sized. kv_side_row_bytes(query) is (bytes per SWA row, bytes per compressed row)
+    kept for one target layer of query.compress_ratio, (0, 0) for none.
+    kv_side_bytes_allocated, read after prepare, must not exceed
+    ``Dsv4PoolView.side_bytes_charged``."""
+
+    kv_side_bytes_allocated: int
+
+    def kv_side_row_bytes(self, query: KvSideRowQuery) -> tuple[int, int]: ...
+
+
+@runtime_checkable
+class SupportsPrefixReady(Protocol):
+    """A target build told when requests' KV rows were written outside it.
+    prefix_ready(request_rows, kv_lens, req_to_token) runs eagerly on the forward
+    stream, never under capture, before the next target forward: the KV rows
+    [0, kv_len) of these request-table rows were written by a prefill, a PD
+    transfer or a mixed chunk and are now in the pool. kv_len may exceed the
+    written rows by one."""
+
+    def prefix_ready(
+        self,
+        request_rows: Sequence[int],
+        kv_lens: Sequence[int],
+        req_to_token: torch.Tensor,
+    ) -> None: ...
+
+
 @runtime_checkable
 class SupportsDSparkRuntime(Protocol):
     """A target build naming its whole-round DSpark runtime as module:attribute.

@@ -14,6 +14,8 @@ and the reads listed below.
 
 from __future__ import annotations
 
+import collections
+import dataclasses
 import functools
 import importlib
 import logging
@@ -44,11 +46,14 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
     BuildContext,
     BuiltMegakernel,
     Feature,
+    KvSideRowQuery,
     MegakernelSpec,
     SpeculativeRuntimeHooks,
     Step,
     SupportsDecodeTensorEntry,
+    SupportsKvSideRows,
     SupportsPrefillBody,
+    SupportsPrefixReady,
     SupportsStateSlotReset,
     WeightRelayout,
     find_spec,
@@ -116,6 +121,7 @@ TOLERATED_CALLABLES = (
     "KdaStepView.track_decode_state",  # host snapshots after the fused forward
     "KvPoolView.set_swa_key_buffer_radix_fused_norm_rope",  # the fused SWA key write
     "KvPoolView.pool",  # passed back to SGLang's own draft KV store only
+    "Dsv4PoolView.translate_full_to_swa",  # the pool's full-to-SWA loc mapping
     "sglang.kernels.ops",  # SGLang's kernel ops
     "the replaced model's modules, weights and quant methods",
 )
@@ -210,8 +216,34 @@ class HybridPoolView:
 
 
 @dataclass(frozen=True)
+class Dsv4PoolView:
+    """A DeepSeek-V4 family target pool, for a build that allocates rows beside it
+    (SupportsKvSideRows). Layer ids are the target's; buffers are the pool's own."""
+
+    kv_layout: str  # KVLayout name: "V4", "V41", ...
+    # SWA rows are paged slots (KvSideRowQuery.paged_swa, as the budget was asked)
+    paged_swa: bool
+    sliding_window: int
+    swa_page_size: int  # 0 without a paged SWA pool
+    # target layer id -> its SWA KV buffer, rows = shape[0] * swa_page_size
+    swa_buffers: Mapping[int, torch.Tensor]
+    compressed_page_size: Mapping[int, int]  # compress ratio -> its pool's page size
+    # compress ratio -> its pool's buffers, by compress layer index
+    compressed_buffers: Mapping[int, tuple[torch.Tensor, ...]]
+    # target layer id -> (compress ratio, compress layer index) of the compressed
+    # storage it reads, or None
+    layer_source: Mapping[int, Optional[tuple[int, int]]]
+    compress_ratios: Mapping[int, int]  # target layer id -> compress ratio
+    # full-pool locs (int64) -> SWA-pool locs
+    translate_full_to_swa: Callable[[torch.Tensor], torch.Tensor]
+    # the build's kv_side_row_bytes applied to these buffers' rows (0 without it)
+    side_bytes_charged: int
+
+
+@dataclass(frozen=True)
 class PreparationView:
     hybrid: Optional[HybridPoolView] = None
+    dsv4: Optional[Dsv4PoolView] = None
 
 
 @dataclass(frozen=True)
@@ -1265,6 +1297,10 @@ class _InstalledMegakernel(msgspec.Struct, frozen=True):
     prepare: Optional[Callable[[BuiltMegakernel, PreparationView], None]]
     # the TENSOR_ENTRY_KINDS adapter the build runs through, else None
     tensor_entry: Any = None
+    # (request row, kv len) noted for SupportsPrefixReady, drained by the forward
+    prefix_ready_queue: collections.deque = msgspec.field(
+        default_factory=collections.deque
+    )
 
 
 def megakernel_enabled() -> bool:
@@ -1380,6 +1416,7 @@ def install_megakernel(
     model.__dict__["_megakernel"] = _InstalledMegakernel(
         built=built, binding=binding, prepare=spec.prepare, tensor_entry=tensor_entry
     )
+    _note_installed_hooks(built)
     # Different widths would leave ranks waiting in different collectives, and
     # different entries would run different code around them.
     megakernel_agree(tuple(built.widths), what=f"widths {spec.name} built")
@@ -1462,10 +1499,173 @@ def prepare_megakernel(model_runner: ModelRunner) -> None:
                 model_runner.token_to_kv_pool, model_runner.req_to_token_pool
             )
         )
+        if isinstance(view, PreparationView) and not model_runner.is_draft_worker:
+            dsv4 = _dsv4_pool_view(model_runner.token_to_kv_pool, installed.built)
+            if dsv4 is not None:
+                view = dataclasses.replace(view, dsv4=dsv4)
         installed.prepare(installed.built, view)
+        _check_kv_side_rows(installed.built, view)
     own_state = megakernel_state(model_runner.model)
     if own_state is not None:
         model_runner.token_to_kv_pool_allocator.state.own_state = own_state
+
+
+# Whether this process installed a target build that implements the protocol. The
+# scheduler and runner hooks below return on it before reading any of their state, so
+# native SGLang pays one lookup.
+_INSTALLED_HOOKS = {"prefix_ready": False, "kv_side_rows": False}
+
+
+def _note_installed_hooks(built: Any) -> None:
+    if isinstance(built, SupportsPrefixReady):
+        _INSTALLED_HOOKS["prefix_ready"] = True
+    if isinstance(built, SupportsKvSideRows):
+        _INSTALLED_HOOKS["kv_side_rows"] = True
+
+
+def _reset_installed_hooks() -> None:
+    """Tests: forget every installed build's hooks."""
+    _INSTALLED_HOOKS.update(prefix_ready=False, kv_side_rows=False)
+
+
+def megakernel_kv_side_rows(model: torch.nn.Module) -> Optional[SupportsKvSideRows]:
+    """The installed build when it keeps KV side rows, else None."""
+    if not _INSTALLED_HOOKS["kv_side_rows"]:
+        return None
+    built = built_megakernel(model)
+    return built if isinstance(built, SupportsKvSideRows) else None
+
+
+def _dsv4_pool_view(pool: Any, built: Any) -> Optional[Dsv4PoolView]:
+    """The view of a DeepSeek-V4 family target pool, or None for another pool."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+        DeepSeekV4TokenToKVPool,
+    )
+
+    if not isinstance(pool, DeepSeekV4TokenToKVPool):
+        return None
+    swa = pool.swa_kv_pool
+    paged_swa = (
+        swa is not None
+        and pool.request_window is None
+        and pool.swa_req_ring_size is None
+        and not pool._unified_kv
+        and not pool.uniform_fp8
+    )
+    stage = tuple(pool.stage_layer_ids)
+    swa_layers = set(pool.swa_layer_ids()) if paged_swa else set()
+    swa_buffers = {
+        layer: swa.kv_buffer[pool._swa_local_layer_id(layer)]
+        for layer in stage
+        if layer in swa_layers
+    }
+    compressed = {r: p for r, p in pool.kv_pools.items() if p is not None}
+    layer_source = {}
+    for layer in stage:
+        item = pool.layer_mapping[layer]
+        layer_source[layer] = (
+            None
+            if item is None or item.compress_kv_pool is None
+            else (item.compress_ratio, item.compress_layer_id)
+        )
+    view = Dsv4PoolView(
+        kv_layout=pool.kv_layout.name,
+        paged_swa=paged_swa,
+        sliding_window=pool.sliding_window,
+        swa_page_size=swa.page_size if paged_swa else 0,
+        swa_buffers=MappingProxyType(swa_buffers),
+        compressed_page_size=MappingProxyType(
+            {r: p.page_size for r, p in compressed.items()}
+        ),
+        compressed_buffers=MappingProxyType(
+            {r: tuple(p.kv_buffer) for r, p in compressed.items()}
+        ),
+        layer_source=MappingProxyType(layer_source),
+        compress_ratios=MappingProxyType(
+            {layer: pool.compression_ratios[layer] for layer in stage}
+        ),
+        translate_full_to_swa=pool.translate_loc_from_full_to_swa,
+        side_bytes_charged=0,
+    )
+    if not isinstance(built, SupportsKvSideRows):
+        return view
+    return dataclasses.replace(view, side_bytes_charged=_side_bytes(view, built))
+
+
+def _side_bytes(view: Dsv4PoolView, built: SupportsKvSideRows) -> int:
+    """The build's declared side rows applied to the view's buffers: per SWA row of
+    each layer, and per compressed row of each compressed pool buffer."""
+
+    def row_bytes(ratio: int) -> tuple[int, int]:
+        query = KvSideRowQuery(
+            pool="dsv4",
+            kv_layout=view.kv_layout,
+            paged_swa=view.paged_swa,
+            compress_ratio=ratio,
+        )
+        return tuple(map(int, built.kv_side_row_bytes(query)))
+
+    total = 0
+    for layer, buf in view.swa_buffers.items():
+        total += row_bytes(view.compress_ratios[layer])[0] * (
+            buf.shape[0] * view.swa_page_size
+        )
+    for ratio, bufs in view.compressed_buffers.items():
+        page_size = view.compressed_page_size[ratio]
+        total += row_bytes(ratio)[1] * sum(buf.shape[0] * page_size for buf in bufs)
+    return total
+
+
+def _check_kv_side_rows(built: Any, view: Any) -> None:
+    if not isinstance(built, SupportsKvSideRows):
+        return
+    dsv4 = view.dsv4 if isinstance(view, PreparationView) else None
+    charged = 0 if dsv4 is None else dsv4.side_bytes_charged
+    allocated = int(built.kv_side_bytes_allocated)
+    if allocated > charged:
+        _refuse(
+            [
+                f"the megakernel allocated {allocated} bytes of KV side rows, more "
+                f"than the {charged} its kv_side_row_bytes declared for this pool"
+            ]
+        )
+
+
+def note_prefix_ready(scheduler: Any, reqs: Sequence[Any]) -> None:
+    """The scheduler's join points (the PD decode prebuilt batch, the merge of a
+    prefill into the running batch): these requests' KV rows [0, kv_len) were written
+    outside the target build (a prefill, a PD transfer, a mixed chunk) and are in the
+    pool now, kv_len = their input plus output length (or one more). Queued for the
+    next target forward; returns at once unless an installed build implements
+    SupportsPrefixReady."""
+    if not _INSTALLED_HOOKS["prefix_ready"] or not reqs:
+        return
+    installed = _installed(scheduler.tp_worker.model_runner.model)
+    if installed is None or not isinstance(installed.built, SupportsPrefixReady):
+        return
+    for req in reqs:
+        row, n = req.kv.req_pool_idx, len(req.origin_input_ids) + len(req.output_ids)
+        if row is not None and n > 0:
+            installed.prefix_ready_queue.append((int(row), int(n)))
+
+
+def drain_prefix_ready(model_runner: ModelRunner) -> None:
+    """ModelRunner.forward, eager on the forward stream, outside every CUDA graph:
+    hand the target build the requests noted since its last forward."""
+    if not _INSTALLED_HOOKS["prefix_ready"]:
+        return
+    installed = _installed(model_runner.model)
+    if installed is None or not installed.prefix_ready_queue:
+        return
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    queue = installed.prefix_ready_queue
+    items = [queue.popleft() for _ in range(len(queue))]
+    installed.built.prefix_ready(
+        [row for row, _ in items],
+        [n for _, n in items],
+        model_runner.req_to_token_pool.req_to_token,
+    )
 
 
 def megakernel_state(model: torch.nn.Module) -> Optional[SupportsStateSlotReset]:

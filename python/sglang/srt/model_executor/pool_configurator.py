@@ -11,7 +11,8 @@ from __future__ import annotations
 import logging
 from bisect import bisect_right
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Mapping, Optional
 
 import torch
 
@@ -1493,6 +1494,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     # replacing the (T+D)/T inflation.
     _draft_kv_priced_exactly = False
     _npu_dspark_draft_layers = 0
+    # compress ratio -> a megakernel target build's (SWA, compressed) side-row bytes
+    # per layer (SupportsKvSideRows); empty for none
+    side_rows: Mapping[int, tuple[int, int]] = MappingProxyType({})
 
     def __init__(
         self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
@@ -1744,6 +1748,12 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             self._spec_infl = (target_layers + draft_layers) / target_layers
             self.bytes_per_full_token *= self._spec_infl
             self.bytes_per_swa_token *= self._spec_infl
+        # A megakernel target build's own rows beside the pool, after the draft
+        # inflation: the draft keeps none.
+        self.side_rows = self._resolve_side_rows(kvc)
+        if self.side_rows:
+            self.bytes_per_swa_token += self._side_bytes_per_swa_token()
+            self.bytes_per_full_token += self._side_bytes_per_full_token()
 
         # Online c128 keeps one in-progress (max, sum, kv) state per index and
         # assumes forward-only; MTP would need rollback across draft and verify.
@@ -1898,10 +1908,72 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         assert ratio == 128, f"unsupported compression ratio: {ratio}"
         return 1 / 128 * self._get_paged_kv_bytes_per_token(128)
 
+    def _resolve_side_rows(
+        self, kvc: KVCacheConfigurator
+    ) -> dict[int, tuple[int, int]]:
+        """Ask the target build that declares side rows for each compress ratio of
+        this stage, as the pool will be built."""
+        if kvc.kv_side_row_bytes is None or kvc.is_draft_worker:
+            return {}
+        from sglang.kernels.plugin_kernels.nvidia.spec import KvSideRowQuery
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+            select_dsv4_kv_layout,
+        )
+
+        kv_layout = select_dsv4_kv_layout()[0].name
+        paged_swa = not (
+            self._unified
+            or self.encoder_replay
+            or get_exec().kernel.dsv4_attn_backend == "trtllm"
+        )
+        rows = {}
+        for ratio in sorted(set(self.stage_compress_ratios)):
+            swa, main = kvc.kv_side_row_bytes(
+                KvSideRowQuery(
+                    pool="dsv4",
+                    kv_layout=kv_layout,
+                    paged_swa=paged_swa,
+                    compress_ratio=ratio,
+                )
+            )
+            if swa or main:
+                rows[ratio] = (int(swa), int(main) if ratio else 0)
+        return rows
+
+    def _side_bytes_per_swa_token(self) -> float:
+        """Side bytes per SWA slot: each stage layer's SWA row."""
+        return sum(
+            self.side_rows.get(ratio, (0, 0))[0] for ratio in self.stage_compress_ratios
+        )
+
+    def _side_bytes_per_full_token(self) -> float:
+        """Side bytes per full token: the SWA rows it brings (ratio sizing only; cap
+        mode prices SWA as fixed bytes) and a compressed row of each layer owning
+        ratio's storage per ``ratio`` tokens."""
+        swa_ratio = (
+            0 if self._unified or self.swa_cap_tokens is not None else self.swa_ratio
+        )
+        return swa_ratio * self._side_bytes_per_swa_token() + sum(
+            main / ratio * self.num_layers(ratio)
+            for ratio, (_, main) in self.side_rows.items()
+            if main
+        )
+
+    def _side_padding_bytes(self) -> float:
+        """A reserved page of compressed side rows per layer owning ratio's storage,
+        as the main KV reserves one."""
+        return sum(
+            self.page_size * main * self.num_layers(ratio)
+            for ratio, (_, main) in self.side_rows.items()
+            if main
+        )
+
     def _get_low_ratio_kv_padding_bytes(self, full_tokens: int) -> float:
-        """Reserved main/indexer pages beyond the token-scaled low-ratio bytes."""
+        """Reserved main/indexer pages beyond the token-scaled low-ratio bytes, and
+        the side rows' reserved pages."""
+        side_padding = self._side_padding_bytes()
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
-            return 0
+            return side_padding
         from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
             DSV41_INDEX_PAGE_SIZE,
             _num_dsv4_physical_kv_pages,
@@ -1927,7 +1999,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
                 index_slots - full_tokens // ratio
             ) * self.low_ratio_index_bytes
             padding_bytes += (main_padding + index_padding) * num_layers
-        return padding_bytes
+        return padding_bytes + side_padding
 
     def _get_bytes_per_full_token(self) -> float:
         # Cap mode and ring mode both move the SWA pool and the c4 state that
@@ -2201,6 +2273,17 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             f"c4_state_fixed={c4_state_fixed_bytes / (1 << 30):.2f} GB, "
             f"full_token={sizes.full_max_total_num_tokens}"
         )
+        if self.side_rows:
+            full = sizes.full_max_total_num_tokens
+            side = (
+                full * self._side_bytes_per_full_token()
+                + (self.swa_cap_tokens or 0) * self._side_bytes_per_swa_token()
+                + self._side_padding_bytes()
+            )
+            logger.info(
+                f"megakernel KV side rows: {side / (1 << 30):.2f} GiB "
+                f"({{ratio: (swa, compressed) bytes}} = {dict(self.side_rows)})"
+            )
         return self._to_config(sizes)
 
     def calculate_pool_sizes_from_max_tokens(

@@ -95,6 +95,7 @@ from sglang.srt.disaggregation.utils import (
     state_indices_per_entry,
 )
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.binding import note_prefix_ready
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -4443,6 +4444,8 @@ class SchedulerDisaggregationDecodeMixin:
         self.ngram_embedding_manager.prepare_for_forward(
             batch, chunked_req=self.chunked_req
         )
+        # Every request's KV has arrived from the prefill.
+        note_prefix_ready(self, batch.reqs)
         if nonblocking:
             # Reused FutureMap rows are seeded after the previous forward and
             # before the next one, without parking the host behind that forward.

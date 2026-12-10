@@ -5,7 +5,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import msgspec
 import torch
@@ -486,6 +486,9 @@ class KVCacheConfigurator:
     extra_mamba_cache_bytes_per_req: int = 0
     extra_mamba_cache_bytes_per_request_row: int = 0
     allocate_intermediate_ssm: bool = True
+    # A megakernel target build's side rows (SupportsKvSideRows.kv_side_row_bytes),
+    # charged by the pool configurator that sizes them; None for none.
+    kv_side_row_bytes: Optional[Callable[[Any], tuple[int, int]]] = None
     mambaish_config: Optional[Any] = field(init=False)
     hybrid_gdn_config: Optional[Any] = field(init=False)
     hybrid_kda_config: Optional[Any] = field(init=False)

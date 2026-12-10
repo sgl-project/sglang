@@ -94,6 +94,7 @@ def _make_model_runner(
     mr.use_mla_backend = use_mla_backend
     mr.modelslim_cache_layout = None
     mr.is_draft_worker = False
+    mr.kv_side_row_bytes = None
     mr.sparse_kv_budget_plan = None
     mr.dflash_draft_cell_size_per_token = None
     mr.dflash_draft_loc_space_scale = 1
@@ -2043,6 +2044,8 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             enable_hisparse=False,
         )
         mr.server_args = get_server_args()
+        mr.kv_side_row_bytes = getattr(_make_model_runner, "side_rows", None)
+        mr.is_draft_worker = getattr(_make_model_runner, "draft", False)
         mr.kv_cache_dtype_str = "fp8_e4m3"
         mr.model_config.qk_nope_head_dim = 448
         mr.model_config.qk_rope_head_dim = 64
@@ -2116,6 +2119,64 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             for _ in pool.sources_by_ratio.get(2, ())
         )
         return main, index, state
+
+    def test_side_rows_a_build_declares_are_charged(self):
+        """A megakernel target build's side rows (SupportsKvSideRows), priced as the
+        uniform-E4M3 decode copy of the ratio-1/2 layers' KV was: 512 B per SWA row
+        of each ratio-1/2 layer and per compressed row of each ratio-1/2 pool layer,
+        plus that pool layer's reserved page."""
+        asked = []
+
+        def declared(query):
+            asked.append(query)
+            on = query.kv_layout == "V4" and query.paged_swa
+            return (512, 512) if on and query.compress_ratio in (1, 2) else (0, 0)
+
+        ratios, sources = [1, 2, 2, 4, 128, 0], [0, 1]
+        with self._planner("v4", None, 256, 128, ratios, sources) as plain:
+            self.assertEqual(dict(plain.side_rows), {})
+            plain_padding = plain._get_low_ratio_kv_padding_bytes(4096)
+        for layout, want in (("v4", {1: (512, 512), 2: (512, 512)}), ("v41", {})):
+            asked.clear()
+            with (
+                self.subTest(layout=layout),
+                patch.object(_make_model_runner, "side_rows", declared, create=True),
+                self._planner(layout, None, 256, 128, ratios, sources) as planner,
+            ):
+                self.assertEqual(dict(planner.side_rows), want)
+                self.assertEqual(
+                    [(q.pool, q.paged_swa, q.compress_ratio) for q in asked],
+                    [("dsv4", True, r) for r in (0, 1, 2, 4, 128)],
+                )
+                self.assertEqual({q.kv_layout for q in asked}, {layout.upper()})
+                if not want:
+                    continue
+                # three ratio-1/2 layers own SWA rows; one ratio-1 and one ratio-2
+                # pool layer own compressed rows
+                per_swa = 3 * 512
+                self.assertEqual(planner._side_bytes_per_swa_token(), per_swa)
+                planner.swa_cap_tokens, planner.swa_ratio = None, 0.25
+                self.assertEqual(
+                    planner._side_bytes_per_full_token(),
+                    0.25 * per_swa + 512 / 1 + 512 / 2,
+                )
+                planner.swa_cap_tokens = 0  # cap mode: SWA is fixed bytes
+                self.assertEqual(planner._side_bytes_per_full_token(), 512 + 256)
+                self.assertEqual(
+                    planner._get_low_ratio_kv_padding_bytes(4096) - plain_padding,
+                    256 * 512 * 2,
+                )
+
+    def test_a_draft_or_no_build_charges_no_side_rows(self):
+        def declared(query):
+            raise AssertionError("asked")
+
+        with (
+            patch.object(_make_model_runner, "side_rows", declared, create=True),
+            patch.object(_make_model_runner, "draft", True, create=True),
+            self._planner("v4", None, 256, 128, [1, 2], [0, 1]) as planner,
+        ):
+            self.assertEqual(dict(planner.side_rows), {})
 
     def test_low_ratio_coefficient_matches_allocated_growth(self):
         for layout, option in (("v4", None), ("v41", "fp8"), ("v41", None)):

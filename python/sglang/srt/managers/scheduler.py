@@ -146,6 +146,9 @@ from sglang.srt.hf_transformers import (
     get_tokenizer,
     get_tokenizer_from_processor,
 )
+from sglang.srt.kernel_plugins.nvidia.binding import (
+    note_prefix_ready,
+)
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
@@ -5082,6 +5085,9 @@ class Scheduler(
                     [req for req in last_batch.reqs if req not in self.running_reqs],
                     self.running_reqs,
                 )
+                # All of them: a mixed batch's decode rows were written outside
+                # decode too.
+                note_prefix_ready(self, last_batch.reqs)
                 if running_batch.is_empty():
                     running_batch = last_batch
                 else:

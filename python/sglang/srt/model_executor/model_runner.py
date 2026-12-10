@@ -113,7 +113,9 @@ from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
 from sglang.srt.kernel_plugins.nvidia.binding import (
+    drain_prefix_ready,
     install_megakernel,
+    megakernel_kv_side_rows,
     megakernel_state,
 )
 from sglang.srt.kv_canary.api import install_canary
@@ -797,6 +799,9 @@ class ModelRunner:
         # the one a draft scope reports; the pool is allocated outside any scope,
         # so the PP width comes from the runner's own group.
         own_state = megakernel_state(self.model)
+        side_rows = (
+            None if self.is_draft_worker else megakernel_kv_side_rows(self.model)
+        )
         self.kv_cache_configurator = KVCacheConfigurator(
             device=self.device,
             gpu_id=self.gpu_id,
@@ -838,6 +843,9 @@ class ModelRunner:
                 0 if own_state is None else own_state.state_bytes_per_request_row
             ),
             allocate_intermediate_ssm=own_state is None or own_state.keeps_draft_ssm,
+            kv_side_row_bytes=None
+            if side_rows is None
+            else side_rows.kv_side_row_bytes,
         )
 
     def init_mindspore_runner(self):
@@ -2210,6 +2218,8 @@ class ModelRunner:
         # On the forward stream, outside every CUDA graph: orders a reused row's
         # reset after its previous request's last forward.
         self._reset_new_request_rows()
+        # Then the target build's view of rows written outside it (prefix_ready).
+        drain_prefix_ready(self)
 
         # Try msprob debugger
         if self.msprobe_debugger is not None:
