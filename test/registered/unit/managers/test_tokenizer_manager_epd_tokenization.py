@@ -25,6 +25,7 @@ class _TokenizerManagerStub:
     _will_process_mm_in_tokenizer = staticmethod(
         TokenizerManager._will_process_mm_in_tokenizer
     )
+    _process_mm_data_locally = TokenizerManager._process_mm_data_locally
     _tokenize_one_request = TokenizerManager._tokenize_one_request
     _validate_token_indices_to_pool = TokenizerManager._validate_token_indices_to_pool
 
