@@ -176,6 +176,30 @@ def test_single_key_rows_are_exact(prefill):
     _check(prefill, _batch(11, [(256, 32768)], single_every=3), attn="triton_split")
 
 
+@pytest.mark.parametrize(
+    "reqs, attn",
+    [
+        ([(8, 1000)], "triton_split"),
+        ([(1024, 9000)], "triton"),
+        ([(4096, 16384)], "cute"),
+    ],
+)
+def test_non_finite_v_stays_in_the_rows_that_select_it(prefill, reqs, attn):
+    """A NaN V row turned every row of its 8-row tile into NaN (p = 0 times NaN in P.V);
+    only the rows that select it may be NaN, the others match the paged Triton prefill."""
+    b = _batch(16, reqs)
+    b.v[kv_row(b, 0, reqs[0][1] - 1)] = float("nan")  # the extend's last token
+    plan = _plan(prefill, b)
+    assert plan.attn == attn
+    o, ref = _run(prefill, b, plan), triton_prefill(b, SCALE)
+    nan_rows = ref.isnan().flatten(1).any(1)
+    assert nan_rows.sum() == 1 and torch.equal(o.isnan().flatten(1).any(1), nan_rows)
+    rows = torch.nonzero(~nan_rows).flatten()[-64:]
+    err = (o[rows].float() - reference(b, rows, SCALE)).abs().max().item()
+    err_triton = (ref[rows].float() - reference(b, rows, SCALE)).abs().max().item()
+    assert err <= max(2 * err_triton, 2e-3), (err, err_triton)
+
+
 # ---------------------------------------------------------------- scratch hygiene
 
 
