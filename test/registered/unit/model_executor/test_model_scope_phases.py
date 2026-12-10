@@ -7,6 +7,7 @@ from unittest import mock
 from sglang.srt.configs.model_execution import ModelExecutionConfig
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.model_executor import model_runner as mr
+from sglang.srt.model_executor.model_interfaces import ModelForwardPreparation
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_context, get_model
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -73,7 +74,13 @@ class TestModelScopePhases(CustomTestCase):
         )
 
     def test_prepare_for_forward_is_scoped(self):
-        self.runner.model.prepare_for_forward = self._record_then_fail
+        record_then_fail = self._record_then_fail
+
+        class PreparingModel(ModelForwardPreparation):
+            def prepare_for_forward(self, forward_batch):
+                record_then_fail(forward_batch)
+
+        self.runner.model = PreparingModel()
         outer = get_model().shared_experts
         with self.assertRaises(_Stop):
             self.runner._forward_raw(SimpleNamespace(), None)
