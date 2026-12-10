@@ -1164,6 +1164,15 @@ class Envs:
     # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
     SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
     SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
+    # gfx950 ROCm sequence-parallel prefill (rocm_muse_spark/sequence_parallel.py): the Ulysses all-to-alls, the expert
+    # output reduce-scatters and the token-shard all-gathers up to SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES per rank run the
+    # vendored tlx.ops collectives (kernels/ops/communication/tlx_collectives_*) instead of RCCL / aiter. Their symmetric
+    # workspace holds SGLANG_TLX_SP_WORKSPACE_MB of input per rank (twice that allocated): 160 fits the reduce-scatter
+    # of a 16K-token chunk. Larger transfers stay on RCCL / aiter. Pulled reads are link-bound from about 8 MB per
+    # rank, where RCCL's all-gather is faster.
+    SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
+    SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
+    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no

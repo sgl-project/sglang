@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 from dataclasses import dataclass
 
@@ -62,6 +63,9 @@ _PREFILL_ULYSSES = envs.SGLANG_ROCM_MUSE_PREFILL_ULYSSES.get()
 _ULYSSES_LOCAL_GATE = envs.SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE.get()
 _ULYSSES_PIPELINE = envs.SGLANG_ROCM_MUSE_ULYSSES_PIPELINE.get()
 _comm_stream = None
+_TLX_SP = envs.SGLANG_USE_TLX_SP_COLLECTIVES.get()
+# The TP group's tlx.ops collectives workspace (SGLANG_USE_TLX_SP_COLLECTIVES), made at load by prepare_ulysses.
+_tlx_ws = None
 _VERIFY_SP = os.environ.get("SGLANG_ROCM_MUSE_VERIFY_SP", "1") == "1"
 # From 128-row verify widths; narrower ones keep the all-reduce path.
 VERIFY_SP_MIN_ROWS = 128
@@ -129,6 +133,21 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
         # only) carries them instead of RCCL; a gather copies bytes, the result is exact.
         return sp_gather(shard.view(torch.bfloat16), rows).view(torch.uint8)
     out = shard.new_empty((shard.shape[0] * group.world_size, *shard.shape[1:]))
+    nbytes = shard.numel() * shard.element_size()
+    if (
+        _tlx_ws is not None
+        and nbytes % 16 == 0
+        and nbytes <= envs.SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES.get()
+    ):
+        staged = _symmetric_empty(shard.shape, shard)
+        if _tlx_ws.offset(staged) is not None:
+            from sglang.kernels.ops.communication.tlx_collectives_all_gather import (
+                all_gather,
+            )
+
+            staged.copy_(shard)
+            all_gather(staged, _tlx_ws, out)
+            return out[:rows]
     group.all_gather_into_tensor(out, shard)
     return out[:rows]
 
@@ -243,6 +262,22 @@ def sp_reduce_scatter(
                 tuning=spc.Tuning(*_push_tuning()),
             )
         return out
+    world = group.world_size
+    if (
+        _tlx_ws is not None
+        and full.dtype == torch.bfloat16
+        and full.numel() // world % 8 == 0
+    ):
+        # The expert output staged into the TLX workspace (one local copy) for the pulled reduce-scatter.
+        staged = _symmetric_empty(full.shape, full)
+        if _tlx_ws.offset(staged) is not None:
+            from sglang.kernels.ops.communication.tlx_collectives_reduce_scatter import (
+                reduce_scatter,
+            )
+
+            staged.copy_(full)
+            reduce_scatter(staged, _tlx_ws, out)
+            return out
     group.reduce_scatter_tensor(out, full.contiguous())
     return out
 
@@ -643,6 +678,62 @@ def _pad_rows(x: torch.Tensor, rows: int) -> torch.Tensor:
     return x.contiguous()
 
 
+def _make_tlx_workspace() -> None:
+    """Create the TP group's symmetric workspace for the tlx.ops collectives, once. Collective: at load time, never
+    inside a forward or a graph capture."""
+    global _tlx_ws
+    if _TLX_SP and _tlx_ws is None and torch.version.hip:
+        from sglang.kernels.ops.communication.tlx_collectives_all_reduce import (
+            Workspace,
+        )
+
+        group = get_parallel().tp_group
+        # Workspace counts BF16 elements: 2**19 per MB of input.
+        _tlx_ws = Workspace(
+            envs.SGLANG_TLX_SP_WORKSPACE_MB.get() << 19, group.device_group
+        )
+
+
+def _symmetric_empty(shape, like: torch.Tensor, offset: int = 0) -> torch.Tensor:
+    """An uninitialized ``like``-typed tensor of ``shape``: a view of the TLX workspace's symmetric input at byte
+    ``offset`` when it fits (every rank picks the same view, as the pulled collectives need), else a fresh one."""
+    nbytes = math.prod(shape) * like.element_size()
+    if _tlx_ws is None or offset % 16 or offset + nbytes > 2 * _tlx_ws.max_numel:
+        return like.new_empty(shape)
+    raw = _tlx_ws.input(2 * _tlx_ws.max_numel, dtype=torch.uint8)
+    return raw[offset : offset + nbytes].view(like.dtype).view(shape)
+
+
+def _pad_rows_symmetric(x: torch.Tensor, rows: int) -> torch.Tensor:
+    """``_pad_rows`` into the TLX workspace when it fits, so the all-to-all after it sends without another copy."""
+    out = _symmetric_empty((rows, *x.shape[1:]), x)
+    if _tlx_ws is None or _tlx_ws.offset(out) is None:
+        return _pad_rows(x, rows)
+    out[: x.shape[0]].copy_(x)
+    out[x.shape[0] :].zero_()
+    return out
+
+
+def _tlx_sendable(x: torch.Tensor) -> bool:
+    """``x`` [world, ...] can go through the TLX all-to-all as is: in the workspace, 16-byte blocks and offset."""
+    return (
+        _tlx_ws is not None
+        and _tlx_ws.offset(x) is not None
+        and _tlx_ws.offset(x) % 16 == 0
+        and x[0].is_contiguous()
+        and x[0].numel() * x.element_size() % 16 == 0
+        and x.stride(0) * x.element_size() % 16 == 0
+    )
+
+
+def _tlx_all_to_all(x: torch.Tensor, out: torch.Tensor) -> None:
+    from sglang.kernels.ops.communication.tlx_collectives_all_to_all import (
+        all_to_all,
+    )
+
+    all_to_all(x, _tlx_ws, out)
+
+
 def _sp_comm_stream() -> torch.cuda.Stream:
     global _comm_stream
     if _comm_stream is None:
@@ -667,6 +758,7 @@ def prepare_ulysses(attention, fp8: bool) -> None:
     attention.ulysses_o_weight = None if fp8 else o
     attention.ulysses_qkv_fp8 = quantize_weight(qkv) if fp8 else None
     attention.ulysses_o_fp8 = quantize_weight(o) if fp8 else None
+    _make_tlx_workspace()
 
 
 def ulysses_prepared(attention) -> bool:
@@ -677,8 +769,14 @@ def ulysses_prepared(attention) -> bool:
 
 
 def _all_to_all(x: torch.Tensor, group) -> torch.Tensor:
-    out = torch.empty_like(x)
-    dist.all_to_all_single(out, x, group=group.device_group)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    # all_to_all_single splits dim 0 into world equal blocks; the TLX op takes those blocks as its dim 0.
+    world = group.world_size
+    blocks = x.view(world, x.shape[0] // world, *x.shape[1:])
+    if _tlx_sendable(blocks):
+        _tlx_all_to_all(blocks, out.view(blocks.shape))
+    else:
+        dist.all_to_all_single(out, x, group=group.device_group)
     return out
 
 
@@ -705,7 +803,9 @@ def ulysses_attention(
             attention, qkv, positions, forward_batch, sp, group
         )
     # [rows, hidden] shard -> all-to-all -> [world * rows, q|k|v|gate of this rank's heads]
-    qkv = _all_to_all(qkv.transpose(0, 1).contiguous(), group).view(world * rows, -1)
+    send = _symmetric_empty((world, rows, qkv.shape[2]), qkv)
+    send.copy_(qkv.transpose(0, 1))
+    qkv = _all_to_all(send, group).view(world * rows, -1)
     q, k, v, o_gate = qkv[: sp.num_tokens].split(
         [attention.q_size, attention.kv_size, attention.kv_size, attention.q_size],
         dim=-1,
@@ -714,7 +814,7 @@ def ulysses_attention(
     out = attention.attn(q, k, v, forward_batch)
     out = attention._fused_o_norm_gate.forward(out, o_gate)
     # [tokens, this rank's heads] -> all-to-all -> full O projection of this rank's token shard
-    out = _pad_rows(out, sp.padded)
+    out = _pad_rows_symmetric(out, sp.padded)
     shard_rows = sp.padded // world
     heads = _all_to_all(out, group).view(world, shard_rows, -1)
     if attention.ulysses_o_fp8 is not None:
@@ -769,7 +869,7 @@ def _ulysses_attention_local_gate(
     qkv_width = attention.q_size + 2 * attention.kv_size
     # [rows, world, q|k|v|gate] -> [world, rows, q|k|v] to send (one copy); the gate stays in place for the BF16 O
     # projection, whose norm-gate reads it token-major, and is copied to [world, rows, gate] for the FP8 one.
-    send = qkv.new_empty((world, rows, qkv_width))
+    send = _symmetric_empty((world, rows, qkv_width), qkv)
     _copy_rows(send, qkv[:, :, :qkv_width].transpose(0, 1))
     gate = qkv[:, :, qkv_width:]
     if attention.ulysses_o_fp8 is not None:
@@ -783,7 +883,7 @@ def _ulysses_attention_local_gate(
     q, k = attention.qk_norm_rope(positions, q, k)
     out = attention.attn(q, k, v, forward_batch)
     # Padded rows enter the norm-gate as zeros and leave as zeros, as when they were padded after it.
-    out = _pad_rows(out, sp.padded)
+    out = _pad_rows_symmetric(out, sp.padded)
     heads = _all_to_all(out, group).view(world, rows, -1)
     if attention.ulysses_o_fp8 is None:
         return F.linear(
@@ -839,7 +939,7 @@ def _ulysses_attention_pipelined(
     )
     q, k = attention.qk_norm_rope(positions, q, k)
     out = attention.attn(q, k, v, forward_batch)
-    out = _pad_rows(out, sp.padded)
+    out = _pad_rows_symmetric(out, sp.padded)
     return _pipelined_o_projection(
         attention, out, gates, group, o_chunks=o_chunks, hidden=x.shape[1]
     )
@@ -859,17 +959,27 @@ def _pipelined_qkv_all_to_all(attention, x, x_fp8, group, qkv_chunks, o_chunks):
     for lo, hi in qkv_chunks:
         qkv = fp8_prefill_gemm(xq[lo:hi], xs[lo:hi], attention.ulysses_qkv_fp8)
         qkv = qkv.view(hi - lo, world, -1)
-        send = qkv.new_empty((world, hi - lo, qkv_width))
+        # Each chunk has its own region of the TLX workspace: the main stream fills the next one while the side
+        # stream still sends this one.
+        send = _symmetric_empty(
+            (world, hi - lo, qkv_width),
+            qkv,
+            offset=world * lo * qkv_width * qkv.element_size(),
+        )
         _copy_rows(send, qkv[:, :, :qkv_width].transpose(0, 1))
         comm.wait_stream(main)
         with torch.cuda.stream(comm):
-            send.record_stream(comm)
             # Sender s's chunk rows land at recv[s, lo:hi], each a contiguous block.
-            dist.all_to_all(
-                list(recv[:, lo:hi].unbind(0)),
-                list(send.unbind(0)),
-                group=group.device_group,
-            )
+            if _tlx_sendable(send):
+                _tlx_all_to_all(send, recv[:, lo:hi])
+            else:
+                # A workspace view is not caching-allocator memory: only a fresh send is recorded.
+                send.record_stream(comm)
+                dist.all_to_all(
+                    list(recv[:, lo:hi].unbind(0)),
+                    list(send.unbind(0)),
+                    group=group.device_group,
+                )
         for (a, b), gate in zip(o_chunks, gates):
             if a < hi and lo < b:
                 first, last = max(a, lo), min(b, hi)
@@ -891,14 +1001,18 @@ def _pipelined_o_projection(attention, out, gates, group, o_chunks, hidden):
     comm.wait_stream(main)
     received = []
     with torch.cuda.stream(comm):
-        out.record_stream(comm)
+        if _tlx_ws is None or _tlx_ws.offset(out) is None:
+            out.record_stream(comm)
         for lo, hi in o_chunks:
             heads = out.new_empty((world, hi - lo, out.shape[-1]))
-            dist.all_to_all(
-                list(heads.unbind(0)),
-                list(out[:, lo:hi].unbind(0)),
-                group=group.device_group,
-            )
+            if _tlx_sendable(out[:, lo:hi]):
+                _tlx_all_to_all(out[:, lo:hi], heads)
+            else:
+                dist.all_to_all(
+                    list(heads.unbind(0)),
+                    list(out[:, lo:hi].unbind(0)),
+                    group=group.device_group,
+                )
             received.append((heads, comm.record_event()))
     for (lo, hi), (heads, ready), gate in zip(o_chunks, received, gates):
         main.wait_event(ready)

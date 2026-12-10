@@ -53,10 +53,14 @@ Ordered by expected payoff within each section. Evidence for each item is in the
      `_qkv_fused_kernel` (0.2 s). So the cause is system or driver level, not the collective protocol.
    - Leads: dynolog's RDC sampling, the amdgpu "queue evicted" messages (handoff README 6b).
    - Also: the trace analyzer should count `_one_stage_kernel` as a collective.
-9. **TLX all-gather** to replace aiter `allgather_vec` (bf16: 820 prefill + 730 decode calls per rank; f32: ~2.2K
-   small calls). It is the vendored one-stage all-reduce with the sum replaced by a copy, using the same IPC buffers
-   and signals.
-10. **Replace the NCCL prefill all-gathers** (`reg_all_gather_into_tensor`: ~2.9K calls and 1.2 s per rank per 184K
+9. **Done for sequence-parallel prefill, no end-to-end gain:** `SGLANG_USE_TLX_SP_COLLECTIVES` (off by default)
+   moves the Ulysses all-to-alls, the expert-output reduce-scatters and the small token-shard all-gathers to new
+   `tlx.ops` collectives (facebookexperimental/triton#5744). They need triton-lang/triton-ext#201 under uTLX.
+   - The kernels are 0.48-0.88x RCCL at TP8.
+   - Time to first token is unchanged: the collectives mostly wait on rank skew. See `sp_collectives_vs_rccl.md`.
+   - Still open: the decode-time aiter all-gathers (bf16 and f32) outside sequence parallelism, and a push-based
+     large all-gather.
+10. **(Covered by item 9: these were Ulysses all-to-alls, not all-gathers.) Replace the NCCL prefill all-gathers** (`reg_all_gather_into_tensor`: ~2.9K calls and 1.2 s per rank per 184K
     request, about a quarter of the prefill window). These are MB-sized, so they need large IPC staging buffers or
     aiter-style registered inputs.
 11. **Vendor fbtriton's newer `collectives/`:**
