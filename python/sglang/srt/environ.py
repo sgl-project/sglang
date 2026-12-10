@@ -2663,6 +2663,9 @@ class Envs:
     SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON = EnvBool(True)
     # Full-layer FP8 extend on the FlyDSL kernel; =0 keeps the Gluon kernel there.
     SGLANG_ROCM_MUSE_EXTEND_FLYDSL = EnvBool(True)
+    # gfx1250: FP8 extend (full and sliding layers) on the Triton port of the Gluon kernel; =0 keeps aiter's
+    # unified 2D kernel.
+    SGLANG_ROCM_MUSE_GFX1250_EXTEND = EnvBool(True)
     # gfx1250: prefix-free FP8 extends (full and sliding layers) on the FlyDSL m32x8 kernel over this step's K/V
     # gathered from the cache; =0 keeps the Triton kernel.
     SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY = EnvBool(True)
