@@ -134,7 +134,7 @@ def _ideogram_qk_norm(
 
 
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``silu(a) * b`` in one kernel, bit-exact vs the eager pair (CUDA and ROCm)."""
+    """``silu(a) * b`` in one kernel, bit-exact vs the eager pair."""
     if a.is_cuda and a.dtype is torch.bfloat16:
         return _IDEOGRAM_SWIGLU.run(
             lambda: fused_silu_mul_bitexact(a, b),
@@ -496,10 +496,8 @@ class Ideogram4TransformerBlock(nn.Module):
         self.ffn_norm1 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.attention_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
         self.ffn_norm2 = Ideogram4RMSNorm(hidden_size, eps=norm_eps)
-        # high-tier fusion sites: each RMSNorm modulate/gate chain
-        # collapses into one Triton kernel (Z-Image bf16-native suite). Off by
-        # default (bit-exact reference path); mounted per batch by the
-        # denoising stage.
+        # RMSNorm modulate/gate fusion sites, mounted per batch by quality tier:
+        # FP32 math from lossless, BF16-native at high; exact keeps the eager chain
         norm_attrs = ("attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2")
         FUSED_GATE_RMSNORM.mark(self, norm_attrs)
         FUSED_GATE_RMSNORM_FP32.mark(self, norm_attrs)
@@ -570,18 +568,17 @@ class Ideogram4TransformerBlock(nn.Module):
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
         )
-        fused = None
-        if self.attention_norm2.eps == self.ffn_norm1.eps:
-            fused = fused_rmsnorm_tanh_residual(
-                attn_out,
-                gate_msa,
-                x,
-                _norm_weight(self.attention_norm2, x),
-                self.attention_norm2.eps,
-                scale_weight=_norm_weight(self.ffn_norm1, x),
-                scale=scale_mlp,
-                fp32_math=True,
-            )
+        # one kernel takes both norms' eps; all four block norms share norm_eps
+        fused = fused_rmsnorm_tanh_residual(
+            attn_out,
+            gate_msa,
+            x,
+            _norm_weight(self.attention_norm2, x),
+            self.attention_norm2.eps,
+            scale_weight=_norm_weight(self.ffn_norm1, x),
+            scale=scale_mlp,
+            fp32_math=True,
+        )
         if fused is None:
             x = _gate_residual(attn_out, gate_msa, x, self.attention_norm2, False)
             ffn_in = _norm_scale(x, scale_mlp, self.ffn_norm1, False)
