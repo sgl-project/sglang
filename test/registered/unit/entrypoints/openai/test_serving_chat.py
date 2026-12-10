@@ -4667,6 +4667,59 @@ class ServingChatTestCase(CustomTestCase):
             rendered_unopened, prompt_without_think + "<think>\nStep 1: check rows."
         )
 
+    def test_continued_final_message_skips_reasoning_prefix_for_template_detector(
+        self,
+    ):
+        self.tm._config_overrides.update(
+            {"reasoning_parser": "beam", "tool_call_parser": "beam"}
+        )
+        self.chat = OpenAIServingChat(self.tm, self.template_manager)
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+
+        prompt = "<|start|>assistant"
+        self.tm.tokenizer.apply_chat_template.return_value = prompt
+        self.tm.tokenizer.decode.side_effect = lambda ids, **kw: "".join(
+            chr(i) for i in ids
+        )
+        self.tm.tokenizer.encode.side_effect = lambda text, **kw: (
+            text if isinstance(text, list) else [ord(c) for c in text]
+        )
+
+        req_with_content = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "Ans",
+                },
+            ],
+            continue_final_message=True,
+        )
+        adapted, _ = self._convert_rendered_as("", request=req_with_content)
+        self.assertEqual(req_with_content._continuation_prefix, "Ans")
+        rendered_text = "".join(chr(t) for t in adapted.input_ids)
+        self.assertEqual(rendered_text, f"{prompt}<|channel|>final<|message|>Ans")
+        self.assertNotIn("<think>", rendered_text)
+
+        req_without_content = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Solve this"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "step 1",
+                    "content": "",
+                },
+            ],
+            continue_final_message=True,
+        )
+        adapted_empty, _ = self._convert_rendered_as("", request=req_without_content)
+        self.assertEqual(req_without_content._continuation_prefix, "")
+        self.assertEqual("".join(chr(t) for t in adapted_empty.input_ids), prompt)
+
     # --- fallback path tests (config=None, uses reasoning_default) ---
 
     def _setup_fallback(self, parser_name):
