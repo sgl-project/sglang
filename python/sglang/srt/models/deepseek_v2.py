@@ -520,6 +520,14 @@ class DeepseekV2MLP(nn.Module):
         return x
 
 
+def dsv4_router_scoring_func(config) -> str:
+    # Under noaux_tc the bias ranks softmax experts without entering their
+    # weights; the router's plain softmax scores softmax(logit + bias) instead.
+    if config.scoring_func == "softmax" and config.topk_method == "noaux_tc":
+        return "softmax_noaux"
+    return config.scoring_func
+
+
 def routes_with_fp32_correction_bias(config) -> bool:
     """GLM-5.3-Flash's 288 fp32 biases per layer sit in a ~0.4-wide band where bf16
     keeps 8-11 of them, which reorders top-k, so it routes with the fp32 bias."""
@@ -846,7 +854,7 @@ class DeepseekV2MoE(nn.Module):
             if is_deepseek_v4:
                 topk_kwargs.update(
                     use_grouped_topk=False,
-                    scoring_func=config.scoring_func,
+                    scoring_func=dsv4_router_scoring_func(config),
                     sqrtsoftplus_log1p=(
                         getattr(config, "model_type", None) == "deepseek_v41"
                     ),

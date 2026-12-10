@@ -35,6 +35,7 @@ from sglang.kernels.ops.kvcache.dsv4_c128_cleanup import (
     clear_unaccepted_c128_draft_states,
 )
 from sglang.kernels.ops.kvcache.dsv4_main_kv_store import NopeFp8RopeBf16Pack
+from sglang.srt.configs.model_config import serves_dsv4_bf16_cache
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
@@ -53,13 +54,37 @@ from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
-from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils import ceil_div, is_cuda, is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
+_is_cuda = is_cuda()
 
 ONLINE_C128 = not _is_hip and envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get()
+
+
+def dsv4_main_kv_is_bf16(*, kv_cache_dtype: torch.dtype, hf_config) -> bool:
+    """Whether the SWA / c4 / c128 main-KV pools store plain BF16 rows.
+
+    Selected by ``--kv-cache-dtype bfloat16`` for NexN3 on CUDA only: NPU keeps
+    its own BF16 PA_ND pools, HIP / XPU kernels read the FP8 layout, and ERNIE
+    5.5 shares this pool but passes ``bfloat16`` for its MLA latent cache.
+    """
+    return (
+        _is_cuda
+        and kv_cache_dtype == torch.bfloat16
+        and serves_dsv4_bf16_cache(hf_config)
+    )
+
+
+def dsv4_indexer_is_bf16() -> bool:
+    """Whether the c4 indexer K pool stores plain BF16 rows.
+
+    Selected by ``--enable-bf16-indexer``, independently of the main-KV dtype;
+    startup validation limits it to NexN3 on CUDA.
+    """
+    return get_exec().kernel.enable_bf16_indexer
 
 
 def get_dsv4_indexer_bytes_per_token(
@@ -554,6 +579,65 @@ class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPoo
         raise NotImplementedError("HiSparseC4DevicePool does not support load_cpu_copy")
 
 
+class DeepSeekV4BF16SingleKVPool(DeepSeekV4SingleKVPool):
+    """SWA / c4 / c128 pool of plain BF16 rows (``--kv-cache-dtype bfloat16``).
+
+    ``kv_buffer[layer]`` is ``[num_pages, page_size * head_dim]`` bf16 with no
+    scales and no page padding, so token slot ``loc`` is row ``loc`` of
+    ``kv_buffer[layer].view(-1, head_dim)``.
+    Rows are written only by the fused norm + RoPE kernels with ``bf16_store``.
+    """
+
+    def paged_buffer_info(self) -> DSV4PagedBufferInfo:
+        # kv_layout stays V4 for the attention backend, but the rows are plain
+        # BF16 that the V4 token-granular copy cannot split.
+        return DSV4PagedBufferInfo.from_buffers(
+            self.kv_buffer, page_slots=self.page_size, layout="bf16"
+        )
+
+    def get_bytes_per_token(self) -> int:
+        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        return head_dim * self.store_dtype.itemsize
+
+    def create_buffer(self, *, num_pages: int):
+        assert self.store_dtype == torch.bfloat16
+        bytes_per_token = self.get_bytes_per_token()
+        head_dim = bytes_per_token // self.store_dtype.itemsize
+        # Elements per row; hisparse-style consumers multiply by store_dtype.itemsize.
+        self.kv_cache_total_dim = head_dim
+        self.bytes_per_page_padded = self.page_size * bytes_per_token
+        return torch.zeros(
+            num_pages,
+            self.page_size * head_dim,
+            dtype=self.store_dtype,
+            device=self.device,
+        )
+
+    def set_key_buffer(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_nope_fp8_rope_bf16_pack: NopeFp8RopeBf16Pack,
+    ):
+        raise NotImplementedError(
+            "BF16 DSV4 main KV has no FP8 NoPE pack; rows are written by the "
+            "fused norm + RoPE kernels."
+        )
+
+    def set_key_buffer_fused(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        cache_k: torch.Tensor,
+        freqs_cis: Optional[torch.Tensor] = None,
+    ) -> None:
+        # Pre-normed K reaches here with its RoPE half already rounded once, so
+        # storing it would round twice; rejected rather than inserted.
+        raise NotImplementedError(
+            "BF16 DSV4 main KV does not accept pre-normed K rows from store_cache."
+        )
+
+
 # Low-ratio indexer-K pool page, in compressed slots: the DeepGEMM indexer reads
 # K in blocks of at most 128 and sglang's JIT metadata builder asserts 64.
 def dsv41_index_page_size() -> int:
@@ -590,6 +674,7 @@ class DeepSeekV4IndexerPool(KVCache):
         start_layer: Optional[int] = None,
         end_layer: Optional[int] = None,
         use_fp4_indexer: Optional[bool] = None,
+        use_bf16_indexer: Optional[bool] = None,
         global_page_size: Optional[int] = None,
     ):
         super().__init__(
@@ -608,6 +693,17 @@ class DeepSeekV4IndexerPool(KVCache):
         if use_fp4_indexer is None:
             use_fp4_indexer = get_exec().kernel.enable_deepseek_v4_fp4_indexer
         self.use_fp4_indexer = use_fp4_indexer
+        # BF16 layout: index_k_with_scale_buffer[layer] is
+        # [num_pages, page_size * index_head_dim] bf16 with no scales and no
+        # page padding, so slot loc is row loc of view(-1, index_head_dim).
+        if use_bf16_indexer is None:
+            use_bf16_indexer = dsv4_indexer_is_bf16()
+        self.use_bf16_indexer = use_bf16_indexer
+        if self.use_bf16_indexer and self.use_fp4_indexer:
+            raise ValueError(
+                "--enable-bf16-indexer and --enable-deepseek-v4-fp4-indexer select "
+                "different index-K layouts; set at most one."
+            )
         self.uses_aiter_fp4_layout = _is_hip and self.use_fp4_indexer
         # Low-ratio pools round to nearest even; c4 keeps threshold rounding.
         self.index_k_rne = False
@@ -620,11 +716,18 @@ class DeepSeekV4IndexerPool(KVCache):
 
     def get_bytes_per_token(self) -> int:
         return get_dsv4_indexer_bytes_per_token(
-            self.index_head_dim, self.use_fp4_indexer
+            self.index_head_dim,
+            self.use_fp4_indexer,
+            use_bf16_indexer=self.use_bf16_indexer,
         )
 
     def _create_buffer(self):
         page_bytes = self.page_size * self.get_bytes_per_token()
+        buffer_dtype = self.index_k_with_scale_buffer_dtype
+        page_elems = page_bytes
+        if self.use_bf16_indexer:
+            buffer_dtype = torch.bfloat16
+            page_elems = self.page_size * self.index_head_dim
         # Same page count as the KV pool of this ratio: PD registers both by page.
         num_pages = _num_dsv4_physical_kv_pages(
             self.size, self.page_size, self.global_page_size
@@ -658,8 +761,8 @@ class DeepSeekV4IndexerPool(KVCache):
                 self.index_k_with_scale_buffer = [
                     torch.zeros(
                         num_pages,
-                        page_bytes,
-                        dtype=self.index_k_with_scale_buffer_dtype,
+                        page_elems,
+                        dtype=buffer_dtype,
                         device=self.device,
                     )
                     for _ in range(self.layer_num)
@@ -696,7 +799,8 @@ class DeepSeekV4IndexerPool(KVCache):
                 key=DSV4PagedBufferInfo.from_buffers(
                     self.index_k_with_scale_buffer,
                     page_slots=self.index_page_size,
-                    layout="index_fused",
+                    # BF16 rows carry no scale, unlike the fused FP8 rows.
+                    layout="index_bf16" if self.use_bf16_indexer else "index_fused",
                 )
             )
         page_slots = self.index_k_payload_buffer[0].shape[3]
@@ -731,6 +835,7 @@ class DeepSeekV4IndexerPool(KVCache):
         seq_len_sum: int,
         max_seq_len: int,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        self._reject_bf16_layout()
         buf = self.index_k_with_scale_buffer[layer_id]
         return dsa_index_k_cache.GetKAndS.execute(
             self,
@@ -748,6 +853,7 @@ class DeepSeekV4IndexerPool(KVCache):
         index_k: torch.Tensor,
         index_k_scale: torch.Tensor,
     ) -> None:
+        self._reject_bf16_layout()
         buf = self.index_k_with_scale_buffer[layer_id - self.start_layer]
         dsa_index_k_cache.SetKAndS.execute(
             pool=self, buf=buf, loc=loc, index_k=index_k, index_k_scale=index_k_scale
@@ -759,6 +865,7 @@ class DeepSeekV4IndexerPool(KVCache):
         loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        self._reject_bf16_layout()
         return fused_store_cache(
             input=cache_k,
             cache=self.index_k_with_scale_buffer[layer_id - self.start_layer],
@@ -773,6 +880,7 @@ class DeepSeekV4IndexerPool(KVCache):
         loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        self._reject_bf16_layout()
         if self.uses_aiter_fp4_layout:
             # the FlyDSL kernels read the fp4 payload and the packed ue8m0 scales
             # from two buffers
@@ -800,6 +908,13 @@ class DeepSeekV4IndexerPool(KVCache):
             page_size=self.page_size,
             rne=self.index_k_rne,
         )
+
+    def _reject_bf16_layout(self) -> None:
+        if self.use_bf16_indexer:
+            raise NotImplementedError(
+                "BF16 DSV4 index K has no FP8 / FP4 scales; rows are written by "
+                "the fused norm + RoPE + Hadamard indexer kernel with bf16_store."
+            )
 
     def get_index_k_fp4(
         self, layer_id: int, slots: torch.Tensor
@@ -1073,6 +1188,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         is_draft_worker: bool = False,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         compressed_kv_layout: Optional[str] = None,
+        main_kv_bf16: bool = False,
     ):
         super().__init__(
             swa_size,
@@ -1217,7 +1333,17 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
 
         # Layers without SWA (a subclass's full-attention ones) get no buffer.
         swa_layer_num = len(self.swa_layer_ids())
-        kv_pool_cls: type = DeepSeekV4SingleKVPool
+        # Init-time layout switch read by the attention backend and compressor;
+        # the caller resolves it, since dtype alone does not tell the models apart.
+        self.main_kv_bf16 = main_kv_bf16
+        kv_pool_cls: type = (
+            DeepSeekV4BF16SingleKVPool if self.main_kv_bf16 else DeepSeekV4SingleKVPool
+        )
+        if self.main_kv_bf16:
+            logger.info(
+                "DSV4 main KV (SWA / c4 / c128) stores plain BF16 rows "
+                f"({(qk_nope_head_dim + qk_rope_head_dim) * 2} B/token)."
+            )
 
         self.request_window = None
         self.request_window_memory = None
@@ -1777,6 +1903,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             for ratio, config in configs.items():
                 pool_cls = kv_pool_cls
                 if ratio == 4 and enable_hisparse:
+                    if self.main_kv_bf16:
+                        raise ValueError(
+                            "HiSparse keeps the c4 pool in the FP8 584 B layout; it "
+                            "is not supported with --kv-cache-dtype bfloat16."
+                        )
                     assert not self.uniform_fp8, (
                         "enable_hisparse is not supported with --dsv4-attn-backend trtllm."
                     )
@@ -1852,6 +1983,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.c4_kv_pool = self.kv_pools.get(4)
         self.c128_kv_pool = self.kv_pools.get(128)
         self.c4_indexer_kv_pool = self.index_pools.get(4)
+        # Init-time layout switch read by the attention backend and compressor.
+        self.use_bf16_indexer = (
+            self.c4_indexer_kv_pool is not None
+            and self.c4_indexer_kv_pool.use_bf16_indexer
+        )
+        if self.use_bf16_indexer:
+            logger.info(
+                "DSV4 c4 indexer K stores plain BF16 rows "
+                f"({self.c4_indexer_kv_pool.get_bytes_per_token()} B/token)."
+            )
 
     def _make_kv_pool(
         self,
@@ -1936,6 +2077,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 device,
                 enable_memory_saver,
                 use_fp4_indexer=True,
+                use_bf16_indexer=False,
                 global_page_size=global_page_size,
             )
             # The dsv41 low-ratio indexer rounds to nearest even (reference rounding).
@@ -2443,6 +2585,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             page_size=self.swa_page_size,
             layout=self.kv_layout,
             q=q,
+            bf16_store=self.main_kv_bf16,
         )
 
     def set_unified_key_buffer_radix_fused_norm_rope(

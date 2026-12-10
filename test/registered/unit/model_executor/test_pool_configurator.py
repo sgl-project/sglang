@@ -194,6 +194,9 @@ def _make_model_runner(
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
     mr.fused_entry_bytes.return_value = None
+    # FP8 DeepSeek-V4 main-KV rows unless a test opts in (a bare MagicMock
+    # attribute would read as truthy and take the BF16 pricing branch).
+    mr.dsv4_main_kv_bf16 = False
 
     return mr
 
@@ -1948,6 +1951,36 @@ class TestSWAPoolFloor(CustomTestCase):
             + cfg._get_c128_state_fixed_bytes(max_running_requests)
             + cfg._get_c2_state_fixed_bytes(max_running_requests)
         )
+
+    def test_bf16_decode_workspace_is_set_aside_outside_the_pool(self):
+        """The attention backend pins the BF16 decode gather workspace outside the
+        KV pool, for the largest decode graph bucket the request slots allow; a
+        budget that ignores it oversizes the pool by that many bytes. FP8 main KV
+        has no such workspace."""
+        from sglang.srt.layers.attention.dsv4.bf16_decode import (
+            bf16_decode_workspace_bytes,
+        )
+        from sglang.srt.model_executor import pool_configurator
+
+        cfg = self._dsv4_configurator_for_budget()
+        cfg._main_kv_bf16 = True
+        cfg._bf16_decode_index_width = 1024
+        decode = SimpleNamespace(bs=[1, 8, 64])
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        with patch.object(
+            pool_configurator, "get_exec", return_value=SimpleNamespace(graph=graph)
+        ):
+            # 15 running requests hold 16 slots, under the largest bucket.
+            for max_running_requests, max_num_queries in ((256, 64), (15, 16)):
+                with self.subTest(max_running_requests=max_running_requests):
+                    self.assertEqual(
+                        cfg._bf16_decode_workspace_fixed_bytes(max_running_requests),
+                        bf16_decode_workspace_bytes(
+                            max_num_queries=max_num_queries, max_index_width=1024
+                        ),
+                    )
+            cfg._main_kv_bf16 = False
+            self.assertEqual(cfg._bf16_decode_workspace_fixed_bytes(256), 0)
 
     def _dspark_replay_planner(self, *, draft_ring):
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator

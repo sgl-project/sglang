@@ -872,6 +872,9 @@ register_kernel(
 for _op, _module in (
     ("finish_prefill_indexer_topk", "fp4_indexer"),
     ("select_candidate_block_ids_triton", "candidate_blocks"),
+    ("bf16_indexer_logits", "bf16_indexer"),
+    ("gather_bf16_kv_rows", "bf16_kv_gather"),
+    ("gather_bf16_decode_workspace", "bf16_kv_gather"),
 ):
     register_kernel(
         KernelSpec(

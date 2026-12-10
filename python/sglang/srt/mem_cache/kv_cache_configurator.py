@@ -73,6 +73,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
+    dsv4_main_kv_is_bf16,
     select_dsv4_kv_layout,
 )
 from sglang.srt.mem_cache.draft_kv_budget import resolve_dflash_draft_cell_size
@@ -505,6 +506,14 @@ class KVCacheConfigurator:
             get_bool_env_var("SGLANG_NPU_USE_FLASH_MLA", "False")
             and self.spec_algorithm.is_dspark()
             and not self.is_draft_worker
+        )
+
+    @property
+    def dsv4_main_kv_bf16(self) -> bool:
+        # The one resolution of the DeepSeek-V4 main-KV row format: the pool
+        # planner prices it and the pool builder allocates it.
+        return dsv4_main_kv_is_bf16(
+            kv_cache_dtype=self.kv_cache_dtype, hf_config=self.model_config.hf_config
         )
 
     @property
@@ -2436,7 +2445,9 @@ class KVCacheConfigurator:
             pool_cls = DeepSeekV4TokenToKVPool
             kv_layout, compressed_kv_layout = select_dsv4_kv_layout()
             kv_layout_kwargs = dict(
-                kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
+                kv_layout=kv_layout,
+                compressed_kv_layout=compressed_kv_layout,
+                main_kv_bf16=self.dsv4_main_kv_bf16,
             )
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (

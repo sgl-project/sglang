@@ -119,7 +119,9 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                     patch.object(deepseek_v4, "_is_cuda", cuda),
                     patch.object(deepseek_v4, "ViT", return_value=nn.Identity()),
                     patch.object(deepseek_v4, "Aligner", return_value=nn.Identity()),
-                    patch.object(deepseek_v4, "DeepseekV4Model", return_value=backbone),
+                    patch.object(
+                        DeepseekV4ForCausalLM, "model_cls", return_value=backbone
+                    ),
                     patch.object(
                         deepseek_v4, "LogitsProcessor", return_value=nn.Identity()
                     ),

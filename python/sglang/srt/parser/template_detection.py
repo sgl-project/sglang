@@ -1043,7 +1043,7 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
         reasoning_parser, tool_call_parser = "ling3", "ling3"
     elif is_deepseek_v41_arch(arch=arch, model_type=model_type):
         reasoning_parser, tool_call_parser = "deepseek-v41", "deepseekv41"
-    elif "DeepseekV4" in arch:
+    elif "DeepseekV4" in arch or "NexN3" in arch:
         reasoning_parser, tool_call_parser = "deepseek-v4", "deepseekv4"
     elif "DeepseekV3" in arch:
         reasoning_parser, tool_call_parser = "deepseek-v3", "deepseekv32"

@@ -113,6 +113,7 @@ from sglang.srt.configs.inkling2 import (
     Inkling2ModelConfig,
 )
 from sglang.srt.configs.internvl import InternVLChatConfig
+from sglang.srt.configs.nex_n3 import NexN3Config
 from sglang.srt.configs.qwen4_exp import Qwen4Config, Qwen4MoeConfig
 from sglang.srt.utils import get_bool_env_var, logger, lru_cache_frozenset
 from sglang.srt.utils.hf_transformers_patches import normalize_rope_scaling_compat
@@ -254,6 +255,7 @@ try:
     _CONFIG_REGISTRY.update(
         {cls.model_type: cls for cls in DEEPSEEK_V41_CONFIG_CLASSES}
     )
+    _CONFIG_REGISTRY[NexN3Config.model_type] = NexN3Config
 
     # For kimi_k25_eagle3
     class _KimiK2ConfigAlias(_HFDeepseekV3Config):

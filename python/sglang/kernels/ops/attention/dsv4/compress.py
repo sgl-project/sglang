@@ -63,9 +63,11 @@ def _jit_compress_norm_rope_module(
     )
     cuda_wrappers = [("forward", f"FusedNormRopeKernel<{args}>::forward")]
     if head_dim == 128:
-        cuda_wrappers.append(
-            ("forward_fp4", f"FusedNormRopeKernel<{args}>::forward_fp4")
-        )
+        # The FP4 store has its own row format, so a BF16 module never calls it.
+        if not bf16_store:
+            cuda_wrappers.append(
+                ("forward_fp4", f"FusedNormRopeKernel<{args}>::forward_fp4")
+            )
     # elif because forward_fp8_2buff cannot even instantiate at head_dim 128 -- the kernel
     # static_asserts the two-pool store is latent-only. The default latent arm skips it as
     # well, so it doesn't carry a symbol nothing calls.
@@ -418,6 +420,7 @@ def compress_norm_rope_store(
         )
     if use_fp4:
         assert kv.shape[-1] == 128
+        assert not bf16_store, "the FP4 and BF16 index-K rows are separate layouts"
     if is_hip() and use_fp4:
         from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
             aiter_k_indexer_fp4_cache_write,

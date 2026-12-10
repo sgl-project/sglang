@@ -17,10 +17,13 @@ from unittest.mock import patch
 
 from transformers import PretrainedConfig
 
+from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.arg_groups import model_override_base as base_module
+from sglang.srt.arg_groups import overrides as overrides_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
+from sglang.srt.arg_groups.model_overrides import nex_n3 as nex_n3_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
     collect_model_override_declarations,
@@ -2486,6 +2489,251 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         # SM100 reads an NVFP4 KV cache natively in trtllm_mha.
         overrides = self._overrides(is_sm100=True, kv_cache_dtype="nvfp4")
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
+
+
+class TestNexN3ModelOverrides(CustomTestCase):
+    def _args(self, **overrides):
+        args = SimpleNamespace(
+            device="cuda",
+            tp_size=8,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            dcp_size=1,
+            enable_prefill_cp=False,
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+            moe_a2a_backend="none",
+            moe_dense_tp_size=None,
+            enable_waterfill=False,
+            speculative_algorithm=None,
+            speculative_draft_model_path=None,
+        )
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def _run_overrides(self, *, n_dense_layers=3, is_hip=False, **overrides):
+        args = self._args(**overrides)
+        # A multimodal wrapper keeps the text model's fields on hf_text_config only.
+        model_cfg = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["NexN3ForCausalLM"]),
+            hf_text_config=SimpleNamespace(n_dense_layers=n_dense_layers),
+        )
+        platform = SimpleNamespace(is_hip=is_hip)
+        with (
+            patch.object(nex_n3_module, "model_config_of", return_value=model_cfg),
+            patch.object(nex_n3_module, "get_platform", return_value=platform),
+        ):
+            return nex_n3_module._nex_n3_overrides(args, model_cfg.hf_config)
+
+    def test_auto_sets_moe_dense_tp_size_for_dp_or_a2a_with_attn_tp1(self):
+        self.assertEqual(self._run_overrides(attn_dp_size=8), {"moe_dense_tp_size": 1})
+        self.assertEqual(
+            self._run_overrides(attn_dp_size=8, moe_a2a_backend="deepep"),
+            {"moe_dense_tp_size": 1},
+        )
+        self.assertEqual(
+            self._run_overrides(tp_size=1, attn_dp_size=1, moe_a2a_backend="deepep"),
+            {"moe_dense_tp_size": 1},
+        )
+
+    def test_leaves_tp_sharded_and_dense_free_layouts_unchanged(self):
+        self.assertEqual(self._run_overrides(), {})
+        self.assertEqual(self._run_overrides(n_dense_layers=0, attn_dp_size=8), {})
+        # attn_tp_size == 4 > 1 cannot use replicated dense FFNs; leave unset so
+        # the model build reports the unsupported hybrid layout.
+        self.assertEqual(
+            self._run_overrides(tp_size=8, attn_dp_size=2, moe_a2a_backend="deepep"),
+            {},
+        )
+        # Explicit user value is preserved.
+        self.assertEqual(self._run_overrides(attn_dp_size=8, moe_dense_tp_size=8), {})
+
+    def test_rejects_unvalidated_day0_features(self):
+        rejected = (
+            ("CUDA GPUs only", dict(device="npu")),
+            ("CUDA GPUs only", dict(is_hip=True)),
+            ("hisparse", dict(enable_hisparse=True)),
+            ("megamoe", dict(moe_a2a_backend="megamoe")),
+            ("overlap", dict(enable_two_batch_overlap=True)),
+            ("overlap", dict(enable_single_batch_overlap=True)),
+            ("context parallelism", dict(enable_prefill_cp=True)),
+            ("context parallelism", dict(attn_cp_size=2)),
+            ("context parallelism", dict(dcp_size=2)),
+            ("draft layers", dict(speculative_algorithm="EAGLE")),
+            ("draft layers", dict(speculative_algorithm="DSPARK")),
+        )
+        for pattern, kwargs in rejected:
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaisesRegex(ValueError, pattern),
+            ):
+                self._run_overrides(**kwargs)
+        self.assertEqual(
+            self._run_overrides(
+                speculative_algorithm="EAGLE",
+                speculative_draft_model_path="/tmp/draft",
+            ),
+            {},
+        )
+
+
+class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
+    """The BF16 main-KV and index-K rows are written and read by their own
+    kernels only, so every feature that reads, writes or ships the FP8 rows must
+    be refused at startup instead of running on rows of the wrong layout."""
+
+    def _validate(
+        self,
+        *,
+        arch="NexN3ForCausalLM",
+        model_type="nex_n3",
+        is_cuda=True,
+        is_sm120=False,
+        **overrides,
+    ):
+        args = SimpleNamespace(
+            kv_cache_dtype="fp8_e4m3",
+            enable_bf16_indexer=False,
+            enable_deepseek_v4_fp4_indexer=False,
+            dsv4_attn_backend="flashmla",
+            dsv4_prefill_backend="auto",
+            enable_two_batch_overlap=False,
+            speculative_algorithm=None,
+            disaggregation_mode="null",
+            enable_hierarchical_cache=False,
+            enable_hisparse=False,
+            enable_prefill_cp=False,
+            attn_cp_size=1,
+            enable_encoder_swa_bounded_replay=False,
+            enable_decoder_swa_bounded_replay=False,
+        )
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        hf_config = SimpleNamespace(architectures=[arch], model_type=model_type)
+        model_cfg = SimpleNamespace(hf_config=hf_config)
+        platform = SimpleNamespace(is_cuda=is_cuda, is_sm120=is_sm120)
+        with (
+            patch.object(deepseek_v4_hook, "model_config_of", return_value=model_cfg),
+            patch.object(deepseek_v4_hook, "get_platform", return_value=platform),
+        ):
+            deepseek_v4_hook.validate_deepseek_v4_bf16_cache(args)
+
+    # Refused by both row formats.
+    _FP8_ROW_FEATURES = (
+        (
+            "model architecture DeepseekV4ForCausalLM",
+            dict(arch="DeepseekV4ForCausalLM", model_type="deepseek_v4"),
+        ),
+        ("SM120", dict(is_sm120=True)),
+        ("speculative decoding", dict(speculative_algorithm="NEXTN")),
+        ("PD disaggregation", dict(disaggregation_mode="prefill")),
+        ("HiCache", dict(enable_hierarchical_cache=True)),
+        ("HiSparse", dict(enable_hisparse=True)),
+        ("context parallel", dict(enable_prefill_cp=True)),
+        ("context parallel", dict(attn_cp_size=2)),
+    )
+
+    def test_supported_configurations_pass(self):
+        self._validate(kv_cache_dtype="bfloat16", enable_bf16_indexer=True)
+        # Other architectures, and DeepSeek-V4 off CUDA, keep their own BF16 KV pools.
+        self._validate(arch="LlamaForCausalLM", kv_cache_dtype="bfloat16")
+        self._validate(
+            arch="DeepseekV4ForCausalLM",
+            model_type="deepseek_v4",
+            is_cuda=False,
+            kv_cache_dtype="bfloat16",
+        )
+
+    def test_bf16_alias_resolves_to_bfloat16(self):
+        """--kv-cache-dtype bf16 is a CLI choice and must select the BF16 rows
+        like bfloat16, the spelling the pool and this validator compare against,
+        instead of failing the dtype assertion at startup."""
+        view = SimpleNamespace(kv_cache_dtype="bf16", device="cuda")
+        hf_config = SimpleNamespace(architectures=["NexN3ForCausalLM"])
+        with patch.object(
+            overrides_module,
+            "model_config_of",
+            return_value=SimpleNamespace(hf_config=hf_config),
+        ):
+            self.assertEqual(
+                overrides_module._deepseek_v4_kv_cache_dtype(view),
+                {"kv_cache_dtype": "bfloat16"},
+            )
+
+    def test_bf16_main_kv_refuses_readers_of_the_fp8_rows(self):
+        main_kv_only = (
+            ("--dsv4-attn-backend trtllm", dict(dsv4_attn_backend="trtllm")),
+            (
+                "--dsv4-attn-backend flashmla_mega",
+                dict(dsv4_attn_backend="flashmla_mega"),
+            ),
+            # Otherwise accepted and never run: the BF16 extend path has one kernel.
+            (
+                "--dsv4-prefill-backend cutedsl_h16",
+                dict(dsv4_prefill_backend="cutedsl_h16"),
+            ),
+            # Each TBO child backend would pin a decode workspace the budget omits.
+            ("two-batch overlap", dict(enable_two_batch_overlap=True)),
+            # The late-layer tail would send extend rows to the per-query gather.
+            ("SWA bounded replay", dict(enable_decoder_swa_bounded_replay=True)),
+            ("SWA bounded replay", dict(enable_encoder_swa_bounded_replay=True)),
+        )
+        for feature, kwargs in (*self._FP8_ROW_FEATURES, *main_kv_only):
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaisesRegex(ValueError, f"BF16 main KV.*{feature}"),
+            ):
+                self._validate(kv_cache_dtype="bfloat16", **kwargs)
+        # A replay that resolution turned on is a declaration, not a record field.
+        declared = ("resolution", {"enable_decoder_swa_bounded_replay": True})
+        with self.assertRaisesRegex(ValueError, "SWA bounded replay"):
+            self._validate(
+                kv_cache_dtype="bfloat16",
+                enable_decoder_swa_bounded_replay=None,
+                _resolved_overrides=[declared],
+            )
+        for env, value in (
+            # Off, small extends would take the per-query decode gather.
+            (envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL, False),
+            (envs.SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE, True),
+            # On SM100 / SM103 it resolves to a V4.1 layout the BF16 writer asserts on.
+            (envs.SGLANG_DSV4_KV_LAYOUT, "auto"),
+        ):
+            with (
+                self.subTest(env=env.name),
+                env.override(value),
+                self.assertRaisesRegex(ValueError, f"BF16 main KV.*{env.name}"),
+            ):
+                self._validate(kv_cache_dtype="bfloat16")
+
+    def test_bf16_indexer_refuses_readers_of_the_fp8_rows(self):
+        indexer_only = (
+            ("model architecture", dict(arch="LlamaForCausalLM")),
+            ("non-CUDA", dict(is_cuda=False)),
+            (
+                "--enable-deepseek-v4-fp4-indexer",
+                dict(enable_deepseek_v4_fp4_indexer=True),
+            ),
+        )
+        option = "--enable-bf16-indexer"
+        for feature, kwargs in (*self._FP8_ROW_FEATURES, *indexer_only):
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaisesRegex(ValueError, f"{option}.*{feature}"),
+            ):
+                self._validate(enable_bf16_indexer=True, **kwargs)
+        for env in (
+            envs.SGLANG_OPT_USE_TILELANG_INDEXER,
+            envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH,
+        ):
+            with (
+                self.subTest(env=env.name),
+                env.override(True),
+                self.assertRaisesRegex(ValueError, f"{option}.*{env.name}"),
+            ):
+                self._validate(enable_bf16_indexer=True)
 
 
 if __name__ == "__main__":

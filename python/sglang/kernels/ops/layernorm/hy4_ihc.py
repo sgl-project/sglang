@@ -217,6 +217,7 @@ def _hy4_ihc_pre_stage2(
     magnitude: tl.constexpr,
     norm_eps: tl.constexpr,
     hc_eps: tl.constexpr,
+    post_eps: tl.constexpr,
 ):
     pid_t = tl.program_id(0).to(tl.int64)
     pid_d = tl.program_id(1)
@@ -245,7 +246,7 @@ def _hy4_ihc_pre_stage2(
     pre = tl.sigmoid(mix_pre * rsqrt * scale_pre + base_pre) + hc_eps
     if pid_d == 0:
         post = (
-            magnitude * tl.sigmoid(mix_post * rsqrt * scale_post + base_post) + hc_eps
+            magnitude * tl.sigmoid(mix_post * rsqrt * scale_post + base_post) + post_eps
         )
         tl.store(post_ptr + pid_t * HC_MULT + m_idx, post, mask=m_mask)
 
@@ -317,11 +318,19 @@ def fused_hy4_ihc_pre(
     hc_eps: float,
     rms_weight: torch.Tensor | None = None,
     rms_eps: float = 0.0,
+    *,
+    post_eps: float | None = None,
+    batch_invariant: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """post_eps is the eps added to the post gate; None adds hc_eps, as the
+    pre gate does. batch_invariant keeps the in-tree per-token stage 1 at every
+    T, so a row's fp32 sums do not depend on its batch."""
     assert x.dim() == 3, f"x must be 3D (T, hc_mult, hidden_size), got {x.shape}"
     assert hc_fn.dtype == torch.float32
     assert hc_scale.dtype == torch.float32 and hc_base.dtype == torch.float32
 
+    if post_eps is None:
+        post_eps = hc_eps
     x = x.contiguous()
     hc_fn = hc_fn.contiguous()
     T, hc_mult, hidden_size = x.shape
@@ -336,7 +345,12 @@ def fused_hy4_ihc_pre(
             torch.empty((0, hc_mult), dtype=torch.float32, device=x.device),
         )
 
-    hpc_op = _hpc_ihc_op("fuse_ihc_pre", hc_mult, hidden_size)
+    # hpc.fuse_ihc_pre adds hc_eps to both gates and picks its own tiling.
+    hpc_op = (
+        _hpc_ihc_op("fuse_ihc_pre", hc_mult, hidden_size)
+        if post_eps == hc_eps and not batch_invariant
+        else None
+    )
     if hpc_op is not None:
         return hpc_op(
             x,
@@ -353,7 +367,8 @@ def fused_hy4_ihc_pre(
 
     y = torch.empty((T, hidden_size), dtype=x.dtype, device=x.device)
     post = torch.empty((T, hc_mult), dtype=torch.float32, device=x.device)
-    token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T
+    # Token blocking reorders each row's fp32 sums.
+    token_blocked = T >= _IHC_TOKEN_BLOCKED_MIN_T and not batch_invariant
     BLOCK_K = _IHC_TOKEN_BLOCK_K if token_blocked else 1024
     BLOCK_D = 1024
     hc_pow2 = triton.next_power_of_2(hc_mult)
@@ -413,6 +428,7 @@ def fused_hy4_ihc_pre(
         magnitude=magnitude,
         norm_eps=norm_eps,
         hc_eps=hc_eps,
+        post_eps=post_eps,
         num_warps=4,
         enable_fp_fusion=False,
     )
@@ -430,6 +446,8 @@ def fused_hy4_ihc_post(
     output: torch.Tensor,
     residual: torch.Tensor,
     post: torch.Tensor,
+    *,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
     assert output.dim() == 2, f"output must be 2D (T, hidden_size), got {output.shape}"
     assert post.dtype == torch.float32
@@ -446,7 +464,9 @@ def fused_hy4_ihc_post(
             (0, hc_mult, hidden_size), dtype=output.dtype, device=output.device
         )
 
-    hpc_op = _hpc_ihc_op("fuse_ihc_post", hc_mult, hidden_size)
+    hpc_op = (
+        None if batch_invariant else _hpc_ihc_op("fuse_ihc_post", hc_mult, hidden_size)
+    )
     if hpc_op is not None:
         return hpc_op(output, residual, post)
 
