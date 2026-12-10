@@ -4024,6 +4024,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 logits_output.next_token_logits = target_lp.finish_deferred_gather(
                     logits_output.next_token_logits
                 )
+                logits_output.clear_logits_layout()
 
         logits, info = verify.adjust(
             logits_output,
