@@ -27,7 +27,9 @@ class TestSchedulerMlxRequestValidation(CustomTestCase):
         )
         scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-        scheduler.kv_events_publisher = SimpleNamespace(enable_kv_cache_events=False)
+        scheduler.kv_events_publisher = SimpleNamespace(
+            enable_kv_cache_events=False, storage_publishes_kv_events=False
+        )
         scheduler.tokenizer = None
         scheduler.uocr_runtime = None
         scheduler.dllm_config = None
