@@ -16,10 +16,10 @@ from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.logprob_test_utils import coverage_cases
+from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 VOCAB = 11
 # Heterogeneous per-sequence parameters; uniform ones hide misalignment.
@@ -88,7 +88,7 @@ def _run(proc, batch, chunked, chunk_size):
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
         return states.float()
 
-    return proc.forward(
+    result, sampled = proc.forward(
         pruned_states=pruned_states,
         sample_indices=sample_indices,
         input_logprob_indices=input_logprob_indices,
@@ -97,6 +97,7 @@ def _run(proc, batch, chunked, chunk_size):
         get_logits_fn=get_logits_fn,
         logits_metadata=metadata,
     )
+    return finalized(result), sampled
 
 
 class TestLogprobChunkStitching(CustomTestCase):

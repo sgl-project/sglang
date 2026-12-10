@@ -1,7 +1,6 @@
 # Adapted from https://github.com/thinking-machines-lab/batch_invariant_ops/blob/main/batch_invariant_ops/batch_invariant_ops.py
 
 import contextlib
-import functools
 from collections import namedtuple
 from collections.abc import Callable
 from typing import Any, Dict, Optional, Tuple
@@ -17,8 +16,9 @@ from sglang.srt.utils.common import calc_diff
 from sglang.srt.utils.device import (
     get_device_core_count,
     get_dispatch_device_backend,
-    is_flashinfer_available,
 )
+
+from .flashinfer_support import flashinfer_bi_supported
 
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
@@ -510,22 +510,8 @@ def _matmul_persistent_deepgemm(
     return out
 
 
-# Compute capabilities of FlashInfer's batch-invariant BF16 GEMM class.
-_FLASHINFER_MM_BF16_ARCHS = ((10, 0), (10, 3), (10, 7))
-
-
-@functools.lru_cache(maxsize=None)
 def _flashinfer_mm_bf16_supported(device_index: int) -> bool:
-    if not is_flashinfer_available():
-        return False
-    try:
-        # FlashInfer >= 0.7.4
-        from flashinfer.batch_invariant import is_supported_device
-    except ImportError:
-        return False
-    return is_supported_device(
-        torch.device("cuda", device_index), _FLASHINFER_MM_BF16_ARCHS
-    )
+    return flashinfer_bi_supported(device_index, "mm_bf16")
 
 
 def _can_use_flashinfer_mm_bf16(
