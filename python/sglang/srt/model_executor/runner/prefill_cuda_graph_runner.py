@@ -2596,10 +2596,12 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if not full_path:
             # The MTP eager wrapper fuses the target's live multimodal embeddings
             # with draft hidden states padded to the bucket, before the body replays.
+            # EAGLE3 drafts read the static input_embeds slot instead.
             mm_input_embeds = forward_batch.mm_input_embeds
             if (
                 mm_input_embeds is not None
                 and mm_input_embeds.shape[0] < static_num_tokens
+                and not self._use_draft_input_embeds
             ):
                 mm_input_embeds = pad_with_zero_rows(mm_input_embeds, static_num_tokens)
             tail_batch.mm_input_embeds = mm_input_embeds
