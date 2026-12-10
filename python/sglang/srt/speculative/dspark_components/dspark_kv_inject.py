@@ -48,6 +48,8 @@ class TargetHiddenKvInjector:
         self.device = device
         self.verify_num_draft_tokens = verify_num_draft_tokens
         self._block_pos_offsets = block_pos_offsets
+        self.draft_kv_ring = None
+        self.hidraft = None
 
     @property
     def swa_ring_size(self) -> Optional[int]:
@@ -104,7 +106,22 @@ class TargetHiddenKvInjector:
                 repeats,
                 output_size=num_tokens,
             )
-        # The draft KV goes to the slots the target prefill writes.
+        # The draft KV goes to the slots the target prefill writes (or the paged
+        # draft KV ring when HiDraft manages a bounded GPU ring + host tier).
+        if self.draft_kv_ring is not None:
+            self.draft_kv_ring.record_floors(
+                batch.reqs,
+                batch.prefix_lens,
+                self.model_runner.req_to_token_pool.req_generation,
+            )
+            num_tokens = sum(batch.extend_lens)
+            req_of_tok = torch.repeat_interleave(
+                batch.req_pool_indices.to(device=device, dtype=torch.int64),
+                ctx_lens.to(torch.int64),
+                output_size=num_tokens,
+            )
+            cache_loc = self.draft_kv_ring.locs(req_of_tok, positions)
+            return PrefillPlacement(cache_loc, positions, state_slot, final_pos, None)
         iteration_ids = self.model_runner.runner_ids.own_plan(batch)
         cache_loc = self.ids_for(iteration_ids)
         pool = self.draft_model_runner.token_to_kv_pool
@@ -238,17 +255,55 @@ class TargetHiddenKvInjector:
             )
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)
+        ring = self.draft_kv_ring
+        hidraft = self.hidraft
         with torch.inference_mode():
-            self.draft_model.write_target_hidden_kv(
-                target_hidden=target_hidden,
-                pool=pool,
-                positions=positions,
-                cache_loc=cache_loc,
-                cache_loc_2d=cache_loc_2d,
-                commit_lens=commit_lens,
-                target_hidden_is_projected=target_hidden_is_projected,
-                swa_loc=swa_loc,
-            )
+            if ring is not None and commit_lens is None:
+                # Prefill into bounded ring: slice below half the ring span so no
+                # chunk wraps onto itself before HiDraft mirrors it to pooled host DRAM.
+                chunk_sz = max(64, int(ring.rows_per_req) // 2)
+                for i0 in range(0, n_real, chunk_sz):
+                    i1 = min(n_real, i0 + chunk_sz)
+                    cl = cache_loc[i0:i1]
+                    ps = positions[i0:i1]
+                    self.draft_model.write_target_hidden_kv(
+                        target_hidden=target_hidden[i0:i1],
+                        pool=pool,
+                        positions=ps,
+                        cache_loc=cl,
+                        target_hidden_is_projected=target_hidden_is_projected,
+                        swa_loc=None,
+                    )
+                    if hidraft is not None:
+                        hidraft.on_ring_kv_written(cl, ps)
+            else:
+                self.draft_model.write_target_hidden_kv(
+                    target_hidden=target_hidden,
+                    pool=pool,
+                    positions=positions,
+                    cache_loc=cache_loc,
+                    cache_loc_2d=cache_loc_2d,
+                    commit_lens=commit_lens,
+                    target_hidden_is_projected=target_hidden_is_projected,
+                    swa_loc=swa_loc,
+                )
+                if ring is not None and hidraft is not None:
+                    locs = (
+                        cache_loc_2d.reshape(-1)
+                        if cache_loc_2d is not None and commit_lens is not None
+                        else cache_loc
+                    )
+                    row_w = (
+                        int(cache_loc_2d.shape[1])
+                        if cache_loc_2d is not None and commit_lens is not None
+                        else 0
+                    )
+                    hidraft.on_ring_kv_written(
+                        locs,
+                        positions,
+                        commit_lens=commit_lens,
+                        row_width=row_w,
+                    )
 
     @in_draft_model_scope
     def _inject_mla(
@@ -422,7 +477,12 @@ class TargetHiddenKvInjector:
             return
 
         positions_2d = prefix_lens.unsqueeze(1) + self._block_pos_offsets
-        verify_cache_loc = self.ids_for(iteration_ids)
+        if self.draft_kv_ring is not None:
+            verify_cache_loc = self.draft_kv_ring.block_locs(
+                batch.req_pool_indices[:bs], positions_2d.reshape(-1), stride
+            )
+        else:
+            verify_cache_loc = self.ids_for(iteration_ids)
         verify_cache_loc_2d = verify_cache_loc.view(bs, stride)
         self.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),

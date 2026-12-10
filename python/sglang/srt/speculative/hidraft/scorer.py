@@ -9,7 +9,7 @@ overlapped with the remaining target layers inside captured verify CUDA graphs.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
@@ -112,6 +112,9 @@ class TargetPageScorer:
         target_model_runner,
         verify_width: int,
         budget: int,
+        min_pos: Optional[torch.Tensor] = None,
+        on_pick_selected: Optional[Callable[[torch.Tensor, torch.Tensor], None]] = None,
+        on_slot_reset: Optional[Callable[[int], None]] = None,
     ) -> None:
         self.cfg = cfg
         self.tmr = target_model_runner
@@ -121,6 +124,8 @@ class TargetPageScorer:
         self.recent = int(cfg.recent)
         self.far = self.budget - self.recent
         self.overlap = bool(cfg.overlap)
+        self._on_pick_selected = on_pick_selected
+        self._on_slot_reset = on_slot_reset
 
         if not (HIDRAFT_PAGE_SIZE <= self.recent < self.budget):
             raise ValueError(
@@ -170,12 +175,13 @@ class TargetPageScorer:
         # Per-slot page selection read by every draft adapter.
         npick = HIDRAFT_MAX_PICKED_PAGES
         self.sel = PageSelection(
-            min_pos=torch.zeros(R, **i32),
+            min_pos=min_pos if min_pos is not None else torch.zeros(R, **i32),
             far_n=torch.zeros(R, **i32),
             far_tok=torch.zeros(R, **i32),
             far_page=torch.full((R, npick), -1, **i32),
             far_size=torch.zeros((R, npick), **i32),
             far_start=torch.zeros((R, npick), **i32),
+            far_slot=torch.full((R, npick), -1, **i32),
         )
 
         # Pre-allocate ScanWorkspace before any CUDA graph capture for every bs in 1..R.
@@ -277,6 +283,8 @@ class TargetPageScorer:
         self.sel.far_tok[r] = 0
         self.qpos[r] = -1
         self.prev_n[r] = -1
+        if self._on_slot_reset is not None:
+            self._on_slot_reset(r)
 
     def sync_generations(self, req_pool_indices: list[int]) -> list[int]:
         """Reset any slot whose req_generation changed; returns newly reset slots."""
@@ -334,6 +342,8 @@ class TargetPageScorer:
             sel.far_start,
             far=self.far,
         )
+        if self._on_pick_selected is not None:
+            self._on_pick_selected(rpi, active)
 
     # ---- target lifecycle hooks ------------------------------------------------------------------
 
@@ -422,7 +432,9 @@ class TargetPageScorer:
             self.ev_done.record(stream)
             self.pending = "join"
 
-    def on_target_forward_end(self, logits_metadata) -> None:
+    def on_target_forward_end(
+        self, logits_metadata, *, run_prefill_pick: bool = True
+    ) -> None:
         fm = logits_metadata.forward_mode
         if fm.is_target_verify():
             p, self.pending = self.pending, None
@@ -433,7 +445,7 @@ class TargetPageScorer:
                 self._launch_verify_pick(cur, cur, p[1], p[2])
             return
         fb, self._target_prefill_fb = self._target_prefill_fb, None
-        if fb is not None:
+        if fb is not None and run_prefill_pick:
             self.prefill_pick(fb.req_pool_indices, fb.seq_lens)
 
     def prefill_pick(

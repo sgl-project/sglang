@@ -1,8 +1,10 @@
-"""Unified HiDraft controller binding target scoring and draft attention.
+"""Unified HiDraft controller binding target scoring, draft page tier, and draft attention.
 
 Works uniformly across SGLang speculative workers without per-model patches:
-  - DFlash / DFlash2 (``attach_dflash``) and DSpark (``attach_dspark``):
-    non-causal block attention over the draft KV pool.
+  - DFlash / DFlash2 (``attach_dflash``): paged ring + dynamic pooled host tier
+    (or resident GPU pool when no ring is enabled), non-causal block attention.
+  - DSpark (``attach_dspark``): non-causal block attention over resident/tiered
+    draft KV.
   - EAGLE / EAGLE3 / MultiLayerEagle / Standalone / MTP (``attach_eagle``):
     causal extend + decode attention via ``hidraft_attend``, with prefill
     last-row re-read.
@@ -23,15 +25,35 @@ from sglang.kernels.ops.speculative.hidraft.scan import PAGE_SIZE as HIDRAFT_PAG
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_memory, get_parallel, get_spec
 from sglang.srt.speculative.hidraft.config import (
     HIDRAFT_DEFAULT_BUDGET,
     HiDraftConfig,
     get_hidraft_config,
 )
 from sglang.srt.speculative.hidraft.scorer import TargetPageScorer
+from sglang.srt.speculative.hidraft.tier import DraftPageTier
 
 logger = logging.getLogger(__name__)
+
+
+def _target_cache_tokens(target_model_runner) -> tuple[int, bool]:
+    """Target KV tokens the radix cache can keep, and whether HiCache is on.
+
+    That is the GPU KV pool, or with HiCache its host pool, which is built after
+    HiDraft and so is derived here from the same --hicache-ratio/--hicache-size.
+    """
+    tokens = int(target_model_runner.max_total_num_tokens)
+    memory = get_memory()
+    if not memory.enable_hierarchical_cache:
+        return tokens, False
+    if memory.hicache_size > 0:
+        kv = target_model_runner.token_to_kv_pool.get_kv_size_bytes()
+        kv_bytes = sum(kv) if isinstance(kv, (tuple, list)) else int(kv)
+        host = int(memory.hicache_size * 1e9 * tokens // kv_bytes) if kv_bytes else 0
+    else:
+        host = int(tokens * float(memory.hicache_ratio or 1.0))
+    return max(tokens, host), True
 
 
 def _discover_draft_attn_pairs(
@@ -81,7 +103,7 @@ def _bind_target_hooks(
 
 
 class HiDraftController:
-    """Orchestrates HiDraft: target page scoring and the draft attention that reads it."""
+    """Orchestrates HiDraft across target scoring, optional host tiering, and draft reads."""
 
     def __init__(
         self,
@@ -95,6 +117,8 @@ class HiDraftController:
         window: int,
         compact_rope: bool,
         causal_block: Optional[bool] = None,
+        draft_kv_ring=None,
+        defer_prefill_pick: bool = False,
     ) -> None:
         self.cfg = cfg
         self.mode = mode
@@ -105,6 +129,8 @@ class HiDraftController:
         self.window = int(window)
         self.recent = int(cfg.recent)
         self.compact_rope = bool(compact_rope)
+        self.ring = draft_kv_ring
+        self.defer_prefill_pick = bool(defer_prefill_pick)
 
         draft_pairs = _discover_draft_attn_pairs(draft_model_runner.model)
         if not draft_pairs:
@@ -162,13 +188,60 @@ class HiDraftController:
                 rot, int(ctx) + 2 * HIDRAFT_PAGE_SIZE, self.device
             )
 
+        # Optional pooled host + GPU staging tier (when backed by a paged draft KV ring).
+        self.tier: Optional[DraftPageTier] = None
+        min_pos = None
+        if self.ring is not None and getattr(self.ring, "paged", False) and cfg.offload:
+            k0 = self.draft_k[0]
+            kvh, d = int(k0.shape[1]), int(k0.shape[2])
+            min_pos = self.ring.min_pos
+            cache_tokens, hicache = _target_cache_tokens(target_model_runner)
+            self.tier = DraftPageTier(
+                cfg=cfg,
+                max_reqs=int(R),
+                max_ctx=int(ctx),
+                num_layers=len(draft_pairs),
+                num_kv_heads=kvh,
+                head_dim=d,
+                dtype=k0.dtype,
+                device=self.device,
+                budget=self.budget,
+                ring_k=self.draft_k,
+                ring_v=self.draft_v,
+                rpr=int(self.ring.rows_per_req),
+                sink=int(self.ring.sink_rows),
+                min_pos=min_pos,
+                target_tokens=cache_tokens,
+                tp_size=int(get_parallel().tp_size),
+                hicache=hicache,
+            )
+            self.sink = int(self.ring.sink_rows)
+            self.rpr = int(self.ring.rows_per_req)
+        else:
+            self.sink = 0
+            self.rpr = 0
+
+        # Target page scorer.
+        def _on_pick(rpi: torch.Tensor, active: torch.Tensor) -> None:
+            self.tier.fetch(rpi, self.sel, active=active)
+
         self.scorer = TargetPageScorer(
             cfg=cfg,
             target_model_runner=target_model_runner,
             verify_width=verify_width,
             budget=self.budget,
+            min_pos=min_pos,
+            on_pick_selected=_on_pick if self.tier is not None else None,
+            on_slot_reset=self._release_slot if self.tier is not None else None,
         )
         self.sel = self.scorer.sel
+        # Live (or finished, not yet retired) ring requests by slot.
+        self._slot_req: dict[int, object] = {}
+        if self.tier is not None:
+            self.ring.restore_floors = self._restore_floors
+
+        # Active prefill slot mapping (used during DFlash context KV materialization).
+        self._prefill_slot: Optional[torch.Tensor] = None
 
         # Bind target & draft hooks.
         _bind_target_hooks(target_model_runner, self.scorer, self)
@@ -182,7 +255,7 @@ class HiDraftController:
 
         logger.info(
             "HiDraftController attached: mode=%s, layers=%d, budget=%d, window=%d, "
-            "recent=%d, compact_rope=%s, causal=%s",
+            "recent=%d, compact_rope=%s, causal=%s, tier=%s",
             mode,
             len(draft_pairs),
             self.budget,
@@ -190,6 +263,7 @@ class HiDraftController:
             self.recent,
             self.compact_rope,
             self.causal_block,
+            "pooled_host" if self.tier is not None else "resident_gpu",
         )
 
     # ---- Factory constructors --------------------------------------------------------------------
@@ -208,7 +282,7 @@ class HiDraftController:
     def _maybe_attach_block_drafter(
         cls, worker, mode: str, verify_width: int
     ) -> Optional[HiDraftController]:
-        """DFlash / DSpark: non-causal block drafters."""
+        """DFlash / DSpark: non-causal block drafters, optionally over a paged ring."""
         spec = get_spec()
         if not spec.enable_hidraft:
             return None
@@ -235,6 +309,8 @@ class HiDraftController:
             compact_rope = has_native_window or max_pos <= 4096
         else:
             compact_rope = bool(cfg.compact_rope)
+        ring = getattr(worker, "draft_kv_ring", None)
+        use_ring = ring is not None and getattr(ring, "paged", False) and cfg.offload
         return cls(
             cfg=cfg,
             mode=mode,
@@ -244,6 +320,8 @@ class HiDraftController:
             budget=budget,
             window=max(native_window, budget),
             compact_rope=compact_rope,
+            draft_kv_ring=ring if use_ring else None,
+            defer_prefill_pick=use_ring,
         )
 
     @classmethod
@@ -288,6 +366,8 @@ class HiDraftController:
             window=budget + verify_width,
             compact_rope=compact_rope,
             causal_block=True,
+            draft_kv_ring=None,
+            defer_prefill_pick=False,
         )
 
     # ---- Target hooks (called by ModelRunner, RadixAttention, LogitsProcessor) -------------------
@@ -299,7 +379,110 @@ class HiDraftController:
         self.scorer.on_target_attention(attn, q, fb)
 
     def on_target_forward_end(self, logits_metadata) -> None:
-        self.scorer.on_target_forward_end(logits_metadata)
+        self.scorer.on_target_forward_end(
+            logits_metadata, run_prefill_pick=not self.defer_prefill_pick
+        )
+
+    # ---- DFlash context KV tiering hooks ---------------------------------------------------------
+
+    def on_dflash_prefill_before(
+        self, batch, positions: torch.Tensor, extend_lens: torch.Tensor
+    ) -> None:
+        if self.tier is None:
+            return
+        slots = [req.kv.req_pool_idx for req in batch.reqs]
+        self.tier.ensure_pages_for_prefill(slots, batch.prefix_lens, batch.extend_lens)
+        rpi = batch.req_pool_indices.to(torch.int32)
+        self._prefill_slot = torch.repeat_interleave(
+            rpi, extend_lens.to(rpi.device).long(), output_size=int(positions.numel())
+        )
+
+    def on_dflash_prefill_after(self, batch) -> None:
+        self._prefill_slot = None
+        if self.tier is None:
+            return
+        self.scorer.prefill_pick(batch.req_pool_indices, batch.seq_lens)
+
+    def on_dflash_decode_before_commit(self, batch, block_size: int) -> None:
+        """Ensure host pages exist (and lazily spill short->long transitions) with zero GPU sync."""
+        if self.tier is None:
+            return
+        slots = [req.kv.req_pool_idx for req in batch.reqs]
+        # CPU upper bound on the sequence length after this commit. Under overlap
+        # scheduling req.output_ids lags one step, so allow two blocks.
+        upper_lens = [
+            len(req.origin_input_ids) + len(req.output_ids) + 2 * int(block_size)
+            for req in batch.reqs
+        ]
+        self.tier.ensure_pages_for_decode(slots, upper_lens)
+
+    # ---- Ring floors and the draft prefix cache -------------------------------------
+
+    def _restore_floors(self, reqs, prefix_lens: list[int]) -> list[int]:
+        """``DFlashDraftKVRing.record_floors`` hook for freshly placed requests:
+        restore a radix-cached prefix's draft KV from the host prefix cache and
+        floor the ring at 0, else at the prefix length."""
+        slots = [req.kv.req_pool_idx for req in reqs]
+        self.scorer.sync_generations(slots)  # Retires the slots' previous requests.
+        free = set(self.tmr.req_to_token_pool.free_slots)
+        for r in [r for r in self._slot_req if r in free]:
+            self._release_slot(r)
+        floors = []
+        for req, r, prefix_len in zip(reqs, slots, prefix_lens):
+            floor = int(prefix_len)
+            if self.cfg.prefix_cache and floor > 0:
+                tokens = (req.origin_input_ids + req.output_ids)[:floor]
+                floor = self.tier.restore(r, tokens, floor)
+            self.tier.set_min_pos(r, floor)
+            self._slot_req[r] = req
+            floors.append(floor)
+        return floors
+
+    def _release_slot(self, r: int) -> None:
+        """A slot's request finished (or its slot was reused): cache its draft
+        pages, then free its tier resources."""
+        req = self._slot_req.pop(r, None)
+        if req is not None and self.cfg.prefix_cache:
+            # Committed positions have target KV, hence draft KV (written in the
+            # same prefill / verify step, earlier on the stream).
+            ids = req.origin_input_ids + req.output_ids
+            self.tier.retire(r, ids, min(req.kv.kv_committed_len, len(ids)))
+        self.tier.release_slot(r)
+
+    def on_draft_ctx_kv(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc: torch.Tensor,
+    ) -> None:
+        if self.tier is None:
+            return
+        if self._prefill_slot is not None:
+            slot = self._prefill_slot
+        else:
+            slot = torch.div(cache_loc - self.sink, self.rpr, rounding_mode="floor").to(
+                torch.int32
+            )
+        self.tier.write_ctx_kv(layer_idx, k, v, positions, slot)
+
+    def on_ring_kv_written(
+        self,
+        locs: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        commit_lens: Optional[torch.Tensor] = None,
+        row_width: int = 0,
+    ) -> None:
+        if self.tier is None:
+            return
+        self.tier.copy_from_ring(
+            locs,
+            positions,
+            commit_lens=commit_lens,
+            row_width=row_width,
+        )
 
     # ---- Draft attention hooks (called by RadixAttention.forward) --------------------------------
 
@@ -388,16 +571,23 @@ class HiDraftController:
     ) -> Optional[torch.Tensor]:
         if fb.batch_size == 0 or q.shape[0] == 0:
             return None
+        # Eager (uncaptured) batch with no long request: native attention reads
+        # the same window, so skip the HiDraft kernel.
+        if (
+            self.tier is not None
+            and self.tier.active_long_requests == 0
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
         causal = self._layer_causal[self.layer_id_to_idx[attn.layer_id]]
+        if self.tier is not None:
+            li = self.layer_id_to_idx[attn.layer_id]
+            stage_k, stage_v = self.tier.stage_kv_views(li)
+            where = dict(stage_k=stage_k, stage_v=stage_v, rpr=self.rpr, sink=self.sink)
+        else:
+            where = dict(req_to_token=self.d_r2t)
         return self._attend(
-            attn,
-            q,
-            k,
-            v,
-            fb.req_pool_indices,
-            fb.seq_lens,
-            causal=causal,
-            req_to_token=self.d_r2t,
+            attn, q, k, v, fb.req_pool_indices, fb.seq_lens, causal=causal, **where
         )
 
     def _draft_eagle_attend(

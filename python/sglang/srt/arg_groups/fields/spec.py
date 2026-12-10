@@ -203,15 +203,16 @@ class Spec(msgspec.Struct):
     ] = None
     enable_hidraft: A[
         bool,
-        "Enable HiDraft: target-guided sparse draft attention for speculative "
-        "drafters (DFLASH, DSPARK, EAGLE/EAGLE3, NEXTN/MTP, STANDALONE).",
+        "Enable HiDraft: target-guided hierarchical sparse draft attention with "
+        "bounded GPU draft KV and dynamically pooled host DRAM offloading for "
+        "speculative drafters (DFLASH, DSPARK, EAGLE/EAGLE3, NEXTN/MTP, STANDALONE).",
     ] = False
     hidraft_config: A[
         Optional[str],
         Arg(
             help="A dictionary in JSON string format for HiDraft configuration. "
             'Example: \'{"budget": 2047, "recent": 512, "pick_layer": -1, '
-            '"compact_rope": "auto"}\''
+            '"host_memory_gb": 0, "compact_rope": "auto", "offload": true}\''
         ),
     ] = None
     speculative_moe_runner_backend: A[

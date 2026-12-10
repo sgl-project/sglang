@@ -746,6 +746,8 @@ Both keys default to `0`, so a checkpoint whose config lost them builds no convo
 
 HiDraft bounds the draft model's attention at long context. During verify (and prefill), one full-attention layer of the **target** scores the context in 64-token pages on a side CUDA stream inside the verify CUDA graph. The draft then attends to the highest-scoring far pages plus a recent window, within a fixed budget (default 2,047 tokens: 1,535 far + 512 recent), instead of the whole context or only its own sliding window. Verification is unchanged, so outputs are lossless.
 
+For DFlash/DFlash2 and DSpark drafts, the draft KV lives in a small GPU ring backed by a pinned host-memory page tier, which frees most of the full-length draft KV pool for the target's KV cache.
+
 ```bash
 python3 -m sglang.launch_server \
   --model-path RadixArk/Qwen3.8-27B-NVFP4 \
@@ -759,8 +761,8 @@ python3 -m sglang.launch_server \
 
 | Drafter | Enable? | What it buys |
 |---|---|---|
-| **DFlash / DFlash2** (sliding-window drafts) | **Yes, for long context**, especially code, RAG and anything that quotes or copies distant context | The draft sees target-selected far pages its native window cannot reach, so acceptance rises sharply on far-context tasks (Qwen3.8-27B on B200, RULER 64K: accept length 3.4 → 8.1, up to 3.6x decode speed). Short prompts are unchanged. |
-| **DSpark** (full-context drafts) | **Optional, at long context** | Draft step time stays flat instead of growing with context x batch, but DSpark's verify dominates, so decode speed stays about native. |
+| **DFlash / DFlash2** (sliding-window drafts) | **Yes, for long context**, especially code, RAG and anything that quotes or copies distant context | The draft sees target-selected far pages its native window cannot reach, so acceptance rises sharply on far-context tasks (Qwen3.8-27B on B200, RULER 64K: accept length 3.4 → 8.1, up to 3.6x decode speed). Draft KV drops from tens of GB to a ~2 GB ring (+50–75% target KV capacity). Short prompts are unchanged. |
+| **DSpark** (full-context drafts) | **Yes, for memory and concurrency** | Same draft-KV memory saving (+50–60% concurrent long requests in the same memory). Draft step time stays flat instead of growing with context x batch, but DSpark's verify dominates, so decode speed stays about native. |
 | **MTP / NEXTN** (built-in heads, full attention) | **Optional, at long context** | Draft attention is capped, so the MTP draft step stays flat (up to ~2x cheaper at 64K+ and high batch; about 3–7% faster speculative steps from 32K). No memory change (the one-layer head's KV stays resident) and no acceptance gain. Sparse-index (QSA/DSA) MTP heads, such as Qwen3.8-Flash-Next's, are not supported yet. |
 | **EAGLE-3** | Only for far-context tasks | Supported, but 1–12% slower on tasks that do not use far context (measured on H100). |
 
@@ -773,8 +775,12 @@ Pass overrides as JSON or a path to a JSON file with `--hidraft-config`:
 | `budget` | `0` (auto) | Draft context budget in tokens (far + recent). Auto uses the draft's native sliding window, else 2,047. |
 | `recent` | `512` | Most-recent tokens always kept. |
 | `pick_layer` | `-1` (auto) | Target full-attention layer that scores pages; auto picks the middle full-attention layer. |
+| `offload` | `true` | Keep the full draft KV in a pinned host page pool behind a bounded GPU ring (DFlash/DSpark). |
+| `host_memory_gb` | `0` (auto) | Pinned host pool per TP rank. Auto sizes it from the target KV capacity (the HiCache host pool when `--enable-hierarchical-cache` is on), capped at a quarter of host RAM per rank. |
+| `stage_memory_mb` | `0` (auto) | GPU staging pool for active long requests, one group each. Auto holds up to 64 (at least 32) within a quarter of the GPU memory left after the KV pools; beyond that, long requests fall back to the native draft window (still lossless, but full-context drafters such as DSpark lose some acceptance). Raise it for very high concurrency at long context. |
 | `overlap` | `true` | Run the target page scorer on a side stream inside the verify graph. Turning it off roughly doubles the scorer's verify overhead. |
 | `compact_rope` | `auto` | Re-rotate far pages next to the recent run for short-window drafts; absolute RoPE for MTP/NEXTN and Standalone. |
+| `prefix_cache` | `true` | Restore draft KV pages on radix-cache prefix hits. |
 
 ### Notes and limitations
 
@@ -782,6 +788,9 @@ Pass overrides as JSON or a path to a JSON file with `--hidraft-config`:
 - Parallelism:
   - **Works with** tensor parallelism (`--tp-size`), expert parallelism (`--ep-size`) and data-parallel replicas (`--dp-size` without DP attention).
   - **Not yet supported:** DP attention (`--attn-dp-size`), PD disaggregation, decode or attention context parallelism, pipeline parallelism, and HiSparse (`--enable-hisparse`), whose host-resident target KV the page scorer cannot read. These are rejected at launch with an error.
+- Works with the hierarchical cache (`--enable-hierarchical-cache`): prefixes reloaded from HiCache's host pool are exact, and HiDraft's draft prefix cache is sized to the HiCache host pool so their draft KV is restored too. Only host memory is used for draft pages; HiCache storage backends (file, Mooncake, 3FS) do not hold draft pages yet.
+- On unified-memory systems where the GPU and CPU share one memory pool (for example DGX Spark / GB10), the host page tier frees no memory, so set `--hidraft-config '{"offload": false}'`. The draft keeps its regular KV pool and still attends to the target-selected pages. Discrete-GPU NVLink-C2C systems (GH200, GB200) are the best case for the default host tier.
+- The draft KV ring needs a draft attention backend that reads rows by position (`trtllm_mha`, `fa3`, `fa4`). For DSpark, HiDraft picks `fa4` (Blackwell) or `fa3` (Hopper) automatically when no `--speculative-draft-attention-backend` is given; otherwise it warns that no draft memory is freed.
 - Greedy outputs match native speculative decoding wherever the engine's verify is bit-stable. On targets whose verify numerics depend on the accept pattern (for example Qwen3.8-Flash-Next with QSA), native decoding itself changes at near-tie tokens when only the draft changes, and HiDraft behaves the same way.
 
 ---

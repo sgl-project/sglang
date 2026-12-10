@@ -1,6 +1,6 @@
 """HiDraft end to end: with DFLASH, greedy outputs match native DFLASH on short
-prompts and on long prompts that exceed the draft budget (far pages picked).
-HiDraft only changes proposals, never verification."""
+prompts and on long prompts that exceed the draft budget (far pages picked, draft
+KV tiered to host memory). HiDraft only changes proposals, never verification."""
 
 import random
 import unittest

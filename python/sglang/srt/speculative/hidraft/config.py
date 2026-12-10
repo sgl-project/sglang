@@ -36,21 +36,46 @@ class HiDraftConfig(msgspec.Struct, frozen=True):
         recent: Number of most-recent context tokens always kept in place.
         pick_layer: Target full-attention layer_id whose queries score pages.
             -1 auto-selects the middle full-attention layer of the target.
-        overlap: Run target query keep, page scan and selection on a side
-            stream overlapped with the remaining target layers inside the
-            verify CUDA graph.
+        offload: Keep full draft KV off GPU in a dynamically page-pooled pinned
+            host store when using a bounded GPU draft ring.
+        host_memory_gb: Pinned host draft KV pool per TP rank (GiB). 0 sizes it
+            to the target KV pool's token capacity plus 25% for the prefix
+            cache, capped at a quarter of available host RAM per rank.
+        stage_slots: Per-active-long-request GPU LRU staging slots (pages).
+            Must be >= 2 * max_picked_pages so the previous pick is never
+            evicted while still read.
+        stage_memory_mb: Total GPU staging pool budget (MiB) shared across
+            active long-context requests (0 = auto: room for up to 64
+            concurrent long requests within a quarter of the GPU memory still
+            free after the KV pools, never fewer than 32, and bounded by
+            max_running_requests). Long requests beyond it fall back to the
+            native window.
+        overlap: Run target query keep, page scan, selection, and host->stage
+            fetch on a side stream overlapped with the remaining target layers
+            inside the verify CUDA graph.
         compact_rope: Whether to re-rotate selected far pages to compact
             positions right before the recent run. "auto" enables compaction for
             short-window / short-trained drafters (DFlash, DSpark, EAGLE-3) and
             keeps absolute RoPE for full-context-trained drafters (MTP/NEXTN,
             Standalone).
+        spill_margin: Pages of headroom before the ring wraps when lazily
+            spilling pages to the host pool.
+        prefix_cache: Keep finished requests' draft KV pages in the host pool,
+            keyed by token prefix, and restore them on radix-cache prefix hits
+            (the bounded ring otherwise starts empty at the cached prefix).
     """
 
     budget: int = 0
     recent: int = 512
     pick_layer: int = -1
+    offload: bool = True
+    host_memory_gb: float = 0.0
+    stage_slots: int = 48
+    stage_memory_mb: int = 0
     overlap: bool = True
     compact_rope: Union[Literal["auto"], bool] = "auto"
+    spill_margin: int = 2
+    prefix_cache: bool = True
 
 
 _VALID_FIELDS = frozenset(HiDraftConfig.__struct_fields__)
@@ -117,6 +142,19 @@ def validate_hidraft_config(cfg: HiDraftConfig) -> None:
                 f"hidraft far budget ({far} = budget - recent) exceeds max "
                 f"{HIDRAFT_PAGE_SIZE * HIDRAFT_MAX_PICKED_PAGES}"
             )
+    if cfg.host_memory_gb < 0:
+        raise ValueError(
+            f"hidraft host_memory_gb must be >= 0, got {cfg.host_memory_gb}"
+        )
+    if cfg.stage_slots < 2 * HIDRAFT_MAX_PICKED_PAGES:
+        raise ValueError(
+            f"hidraft stage_slots must be >= {2 * HIDRAFT_MAX_PICKED_PAGES}, "
+            f"got {cfg.stage_slots}"
+        )
+    if cfg.stage_memory_mb < 0:
+        raise ValueError(
+            f"hidraft stage_memory_mb must be >= 0, got {cfg.stage_memory_mb}"
+        )
     if cfg.compact_rope not in ("auto", True, False):
         raise ValueError(
             f"hidraft compact_rope must be 'auto', true, or false; got {cfg.compact_rope!r}"
