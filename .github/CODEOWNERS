@@ -71,7 +71,7 @@
 /python/sglang/srt/models/deepseek_common @Fridge003 @ispobock @fzyzcjy @ch-wan
 /python/sglang/srt/models/deepseek_v2.py @fzyzcjy @zhyncs @ispobock @ch-wan @merrymercy @Fridge003
 /python/sglang/srt/models/transformers.py @adarshxs
-/python/sglang/srt/monokernels @kevin-mii @HaiShaw @kkHuang-amd @1am9trash @zijiecod
+/python/sglang/srt/monokernels @kevin-mii @HaiShaw @kkHuang-amd @1am9trash @zijiecode
 /python/sglang/srt/multimodal @mickqian @JustinTong0323 @yhyang201 @yuan-luo @HaiShaw @yctseng0211
 /python/sglang/srt/observability @merrymercy @fzyzcjy @sufeng-buaa
 /python/sglang/srt/parser @JustinTong0323
