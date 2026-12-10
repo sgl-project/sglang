@@ -18,8 +18,8 @@ export const MiniMaxM25Deployment = () => {
         { id: 'mi300x', label: 'MI300X', default: false },
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
-        { id: 'a2', label: 'Ascend A2', description: '8 × 910B4 / 32 GiB per device. The fixed single-request configuration is smoke tested.', default: false },
-        { id: 'a3', label: 'Ascend A3', description: '8 cards / 16 dies · W8A8 + EAGLE3. Reference configuration only; A3 hardware validation is pending.', default: false },
+        { id: 'a2', label: 'Ascend A2', description: '8 × 910B4 / 32 GiB per device. The fixed single-request configuration is verified.', default: false },
+        { id: 'a3', label: 'Ascend A3', description: '8 cards / 16 dies · W8A8 + EAGLE3. Verified on A3 hardware.', default: false },
         { id: 'xeon', label: 'XEON', default: false }
       ]
     },
@@ -136,7 +136,7 @@ export const MiniMaxM25Deployment = () => {
       }
       const shellQuote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
       const environment = [
-        '# Ascend A2: 8 x 910B4, 32 GiB per device, single-request smoke configuration',
+        '# Ascend A2: 8 x 910B4, 32 GiB per device, single-request verified configuration',
         '# Complete the A2 prerequisites in this guide before launching.',
         '# Observed KV pool: 4096 tokens; synthetic input up to 3500 + 128 output tested.',
         '# Tool-call parser configured; tool calling has not been tested.',
@@ -158,7 +158,7 @@ export const MiniMaxM25Deployment = () => {
         '    --context-length 4096 --max-running-requests 1',
         '    --chunked-prefill-size 128 --max-prefill-tokens 4096',
         '    --mem-fraction-static 0.96 --max-total-tokens 4096',
-        '    --disable-cuda-graph --disable-radix-cache'
+        '    --disable-decode-cuda-graph --disable-prefill-cuda-graph --disable-radix-cache'
       ];
       return environment.join('\n') + '\n' + launch.join(' \\\n');
     }
@@ -205,8 +205,7 @@ export const MiniMaxM25Deployment = () => {
         '    --model-path "$MODEL_PATH"',
         '    --host 127.0.0.1 --port 6688',
         '    --tp-size 16',
-        '    --enable-dp-attention',
-        '    --dp-size 16',
+        '    --attn-dp-size 16',
         '    --mem-fraction-static 0.75',
         '    --max-running-requests 320',
         '    --disable-radix-cache',
@@ -290,7 +289,7 @@ export const MiniMaxM25Deployment = () => {
     }
 
     if (useAllreduceFusion) {
-      cmd += ` \\\n  --enable-flashinfer-allreduce-fusion`;
+      cmd += ` \\\n  --flashinfer-allreduce-fusion-backend auto`;
     }
 
     if (isAMD) {
