@@ -181,6 +181,9 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.cuda_vmm import CudaVmmFeatureTransport
+from sglang.srt.multimodal.transport.feature_transport import (
+    move_cuda_ipc_features_to_host,
+)
 from sglang.srt.multimodal.transport.memory_pool import InactivePoolLeaseError
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.metrics_collector import (
@@ -207,6 +210,7 @@ from sglang.srt.observability.request_metrics_exporter import (
     RequestMetricsExporterManager,
 )
 from sglang.srt.observability.trace import SpanAttributes, extract_trace_headers
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
     attention_backends,
@@ -1966,7 +1970,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
         attn_chunk = self.model_config.attention_chunk_size
         sliding_window = self.model_config.sliding_window_size
-        budget_ratio = get_schedule().shortest_prefill_budget_min_ratio
         if (
             attention_backends()[0] != "triton"
             or get_schedule().page_size != 1
@@ -1981,19 +1984,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or get_exec().deterministic.enable_deterministic_inference
             or get_parallel().attn_dcp_size > 1
             or get_exec().overlap.enable_two_batch_overlap
-            or (
-                get_schedule().shortest_prefill_boundary_halving_chunks
-                and (budget_ratio is None or 0 < budget_ratio < 1)
-            )
         ):
             raise ValueError(
                 "bidir_prefix_len requires --attention-backend triton with "
                 "--page-size 1 and no sliding-window or "
                 "chunked local attention, without "
-                "--enable-deterministic-inference, DCP, "
-                "--enable-two-batch-overlap, or a "
-                "--shortest-prefill-boundary-halving-chunks prefill token "
-                "budget."
+                "--enable-deterministic-inference, DCP, or "
+                "--enable-two-batch-overlap."
             )
         memory = get_memory()
         if memory.enable_flexkv or memory.radix_cache_backend == "flexkv":
@@ -3187,6 +3184,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             tokenized_objs = await asyncio.gather(
                 *(self._tokenize_one_request(obj) for obj in objs)
             )
+            if self.mm_processor is not None:
+                # A CUDA IPC slice is freed once one dispatch consumes it,
+                # but the warmup and each sample below dispatch these features.
+                await move_cuda_ipc_features_to_host(
+                    mm_inputs_batch=[t.mm_inputs for t in tokenized_objs],
+                    pool=self.mm_processor.cudaipc_mmfeature_pool,
+                )
 
             # Cache the common prefix for parallel sampling
             for i in range(batch_size):
@@ -4508,7 +4512,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self, hostname: str = os.getenv("HOSTNAME", socket.gethostname())
     ):
         should_dump_pyspy = envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.get()
-        should_dump_cuda_coredump = envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get()
+        should_dump_cuda_coredump = (
+            envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.get() and current_platform.is_cuda()
+        )
         should_dump_diagnostics = should_dump_pyspy or should_dump_cuda_coredump
         if not self.crash_dump_folder and not should_dump_diagnostics:
             return
