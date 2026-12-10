@@ -167,14 +167,19 @@ class Inkling2Gate(nn.Module):
             return linear_k_group_partials(x.contiguous(), self.weight)
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
-    def forward(self, x):
+    def forward(self, x, sp_tokens=None):
+        """sp_tokens: the step's token count when x is this rank's block of a sequence-parallel prefill step;
+        None when x holds every row of the step."""
         partials = self.partials(x)
-        # The token count is fixed per captured graph, so a graph either always counts or never does.
-        counts = (
-            self.eplb_counts
-            if self.eplb_counting and x.shape[0] >= EPLB_COUNT_MIN_TOKENS
-            else None
-        )
+        # The expert placement counts prefill steps of at least EPLB_COUNT_MIN_TOKENS tokens. Without SP every rank
+        # routes every row and group rank 0 alone counts (eplb_counting); under SP each rank routes only its block,
+        # so every rank counts it, whatever the block's size. The refit sums the ranks' counts. The token count is
+        # fixed per captured graph, so a graph either always counts or never does.
+        if sp_tokens is None:
+            count = self.eplb_counting and x.shape[0] >= EPLB_COUNT_MIN_TOKENS
+        else:
+            count = self.eplb_counts is not None and sp_tokens >= EPLB_COUNT_MIN_TOKENS
+        counts = self.eplb_counts if count else None
         if self.topk == 8:
             _, ids, weights = route_topk(
                 partials, self.bias, self.topk, self.route_scale, self._one, counts

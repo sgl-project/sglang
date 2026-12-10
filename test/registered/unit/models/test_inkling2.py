@@ -1736,7 +1736,8 @@ def test_eplb_refuses_plans_that_differ_across_ranks(monkeypatch):
         p.planning = (thread, result, 0)
 
     def plan():
-        return {"loads": [np.array([4, 1, 1, 4])], "srcs": [[0, 3, 2, 1]]}
+        # loads as _start_plan's planner returns them: [layers, slots]
+        return {"loads": np.array([[4, 1, 1, 4]]), "srcs": [[0, 3, 2, 1]]}
 
     def peer(offset=None, digest=None):
         # MAX all-reduce with one peer holding (d, -d): d = ours + offset, or a fixed digest
@@ -1768,6 +1769,65 @@ def test_eplb_refuses_plans_that_differ_across_ranks(monkeypatch):
     monkeypatch.setattr(eplb.dist, "all_reduce", peer(offset=0))
     p._collect_plan()
     assert p.pending == [(p.moes[0], [0, 3, 2, 1])] and p.refits == 1
+
+
+EPLB_EXPERTS, EPLB_TOPK, EPLB_HIDDEN, EPLB_WORLD = 16, 8, 32, 8
+
+
+def _counting_gate(monkeypatch, rank):
+    """An Inkling2Gate as InklingExpertPlacement leaves it on group rank `rank`, routed on CPU by route_topk's
+    counts contract (+1 per routed (row, expert); the kernel's own check is test_route_topk_counts_routed_rows)."""
+
+    def route_topk(partials, bias, topk, route_scale, global_scale, counts=None):
+        logits = partials.sum(0)
+        ids = (logits.sigmoid() + bias).topk(topk, dim=1).indices.to(torch.int32)
+        if counts is not None:
+            counts += torch.bincount(ids.flatten(), minlength=counts.numel()).int()
+        return logits, ids, torch.full(ids.shape, 1.0 / topk)
+
+    monkeypatch.setattr(moe, "route_topk", route_topk)
+    config = SimpleNamespace(
+        num_experts_per_tok=EPLB_TOPK,
+        route_scale=1.0,
+        n_routed_experts=EPLB_EXPERTS,
+        hidden_size=EPLB_HIDDEN,
+        use_gate_bias=True,
+    )
+    gate = moe.Inkling2Gate(config)
+    gate.eplb_counts = torch.zeros(EPLB_EXPERTS, dtype=torch.int32)
+    gate.eplb_counting = rank == 0
+    return gate
+
+
+@pytest.mark.parametrize(
+    "rank, sp, below_min, counted",
+    [
+        (0, False, False, True),
+        (0, False, True, False),
+        (3, False, False, False),
+        (0, True, False, True),
+        (3, True, False, True),
+        (3, True, True, False),
+    ],
+)
+def test_eplb_gate_counts_sequence_parallel_blocks(
+    monkeypatch, rank, sp, below_min, counted
+):
+    """Without SP every rank routes every row of the step and group rank 0 alone counts them, in steps of at least
+    COUNT_MIN_TOKENS tokens. Under sequence-parallel prefill a rank routes only its block, about 1/world of the
+    step, so every rank counts its block when the step (not the block) reaches COUNT_MIN_TOKENS; the refit's
+    all-reduce sums the ranks."""
+    from sglang.srt.models.inkling_common import inkling2_eplb as eplb
+
+    gate = _counting_gate(monkeypatch, rank)
+    tokens = eplb.COUNT_MIN_TOKENS - below_min
+    rows = -(-tokens // EPLB_WORLD) if sp else tokens
+    x = torch.randn(rows, EPLB_HIDDEN)
+    if sp:
+        gate(x, sp_tokens=tokens)
+    else:
+        gate(x)
+    assert int(gate.eplb_counts.sum()) == (rows * EPLB_TOPK if counted else 0)
 
 
 def test_eplb_load_weights_quiesces_before_reading_a_tensor():

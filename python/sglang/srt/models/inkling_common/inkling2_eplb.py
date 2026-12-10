@@ -2,11 +2,12 @@
 
 Under expert parallelism every rank runs its local experts over all routed rows, and the MoE all-reduce waits for the
 rank with the most rows. Which experts are popular depends on the served content, so the placement follows the
-traffic: the gate counts routed rows per physical slot in large prefill steps (route_topk's counts), and every
-REFIT_TOKENS counted tokens, up to MAX_REFITS times, each layer swaps expert slots between ranks
-(sglang.srt.eplb.swap_planner, shared with Muse Spark), moving its heaviest rank toward the mean. A swap moves the
-two experts' weights between their ranks, renumbers the gate's rows in place and rebinds expert_slots, so the model
-computes the same function and captured graphs keep their addresses.
+traffic: the gate counts routed rows per physical slot in large prefill steps (route_topk's counts; group rank 0
+counts every row, or, when the caller passes the step's token count under sequence-parallel prefill, every rank
+counts its own block), and every REFIT_TOKENS counted tokens, up to MAX_REFITS times, each layer swaps expert slots
+between ranks (sglang.srt.eplb.swap_planner, shared with Muse Spark), moving its heaviest rank toward the mean. A
+swap moves the two experts' weights between their ranks, renumbers the gate's rows in place and rebinds
+expert_slots, so the model computes the same function and captured graphs keep their addresses.
 
 Refits stay off the serving thread's critical path: the counts are all-reduced at the trigger step and planned on a
 background thread; every rank applies the identical plan at the same forward index (checked across ranks); one layer
@@ -65,7 +66,8 @@ class InklingExpertPlacement:
         self.num_local = moes[0].experts.w13_weight.shape[0]
         self.num_experts = moes[0].experts.num_global_experts
         self.device = moes[0].gate.weight.device
-        # Without SP every rank routes every row, so one rank's counts are the global counts.
+        # Without SP every rank routes every row, so one rank's counts are the global counts. Under SP each rank
+        # routes its own block and every rank counts (Inkling2Gate.forward's sp_tokens); _start_plan sums the ranks.
         counting = group.rank_in_group == 0
         for moe in moes:
             moe.gate.eplb_counts = torch.zeros(
@@ -217,6 +219,8 @@ class InklingExpertPlacement:
     @torch.no_grad()
     def _start_plan(self) -> None:
         counts = torch.stack([m.gate.eplb_counts for m in self.moes]).to(torch.int64)
+        # Summed over ranks: the rows per slot counted since the first served forward, halved at each plan start,
+        # whether rank 0 counted every row or each rank its SP block.
         dist.all_reduce(counts, group=self.group.device_group)
         for moe in self.moes:
             moe.gate.eplb_counts.div_(2, rounding_mode="floor")
@@ -278,9 +282,11 @@ class InklingExpertPlacement:
                 moved += changed
         self.refits += 1
         layers = len(self.moes)
+        # Counted (row, expert) pairs per layer, top-k per counted row: about top-k x REFIT_TOKENS at the first refit.
         logger.info(
             f"Inkling2 EPLB refit {self.refits}: heaviest rank {before / layers:.3f}x -> {after / layers:.3f}x the "
-            f"mean (counted rows), {int(moved)} slots to move in {len(self.pending)} layers"
+            f"mean (counted rows), {int(moved)} slots to move in {len(self.pending)} layers, "
+            f"{loads.sum() / layers:.0f} counted (row, expert) pairs per layer"
         )
 
     @torch.no_grad()
