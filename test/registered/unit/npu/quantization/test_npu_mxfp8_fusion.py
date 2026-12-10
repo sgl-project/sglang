@@ -47,8 +47,8 @@ class TestNPUMXFP8Fusion(CustomTestCase):
         matmul_ops = MagicMock()
         matmul_ops.quant_matmul.return_value = matmul_out
         with (
-            patch.object(lm_mod, "npu_quant_ops", quant_ops),
-            patch.object(lm_mod, "npu_matmul_ops", matmul_ops),
+            patch.object(lm_mod, "npu_quant_ops", quant_ops, create=True),
+            patch.object(lm_mod, "npu_matmul_ops", matmul_ops, create=True),
         ):
             out = npu_w8a8_mxfp8_linear(
                 qx,

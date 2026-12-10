@@ -274,14 +274,30 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if isinstance(x, tuple):
-            # MLAProlog supplies a [tokens, hidden] quantized query norm.
+            # MLAProlog or fused norm+mx_quant supplies pre-quantized (fp8, scale).
             qx, input_scale = x
             input_shape = qx.shape
+            if qx.ndim != 2:
+                qx = qx.reshape(-1, qx.shape[-1])
             if input_scale.dtype == torch.uint8:
-                input_scale = input_scale.view(_get_float8_e8m0fnu_dtype())
-            input_scale = input_scale.reshape(
-                qx.shape[0], qx.shape[1] // (2 * MXFP8_BLOCK_SIZE), 2
-            ).contiguous()
+                view_dtype = _get_float8_e8m0fnu_dtype()
+                if view_dtype is not None:
+                    input_scale = input_scale.view(view_dtype)
+            if not (
+                input_scale.ndim == 3
+                and input_scale.shape[0] == qx.shape[0]
+                and input_scale.shape[-1] == 2
+            ):
+                if qx.shape[1] % (2 * MXFP8_BLOCK_SIZE) != 0:
+                    raise ValueError(
+                        f"Pre-quantized MXFP8 input width {qx.shape[1]} must be a "
+                        f"multiple of {2 * MXFP8_BLOCK_SIZE}"
+                    )
+                input_scale = input_scale.reshape(
+                    qx.shape[0], qx.shape[1] // (2 * MXFP8_BLOCK_SIZE), 2
+                )
+            if not input_scale.is_contiguous():
+                input_scale = input_scale.contiguous()
             original_dtype = torch.bfloat16
         else:
             original_dtype = x.dtype

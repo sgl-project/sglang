@@ -243,6 +243,15 @@ def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
 
 
+def _npu_mxfp8_norm_quant_available() -> bool:
+    if not (_is_npu and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()):
+        return False
+    npu_ops = getattr(torch.ops, "npu", None)
+    return hasattr(npu_ops, "npu_add_rms_norm_dynamic_mx_quant") and hasattr(
+        npu_ops, "npu_rms_norm_dynamic_mx_quant"
+    )
+
+
 def _qwen3_5_stage_facts(
     config: Qwen3_5TextConfig, layer_id: int, *, attn_read=NORM_QUANT_READOUT
 ):
@@ -252,29 +261,36 @@ def _qwen3_5_stage_facts(
     read, which declares what the plain one does and also hands on the
     quantized input its projection takes."""
     sparse = _qwen3_5_is_moe(config)
+    hidden_size = getattr(config, "hidden_size", 0)
+    use_npu_mxfp8_read = (
+        not sparse
+        and hidden_size > 0
+        and hidden_size % 64 == 0
+        and _npu_mxfp8_norm_quant_available()
+        and getattr(config, "quantization_config", None) is not None
+    )
     return (
         declare_attn(read=attn_read),
         declare_ffn(
             sparse=sparse,
             next_layer_sparse=sparse,
-            read=NORM_QUANT_READOUT if (_is_npu and not sparse) else None,
+            read=NORM_QUANT_READOUT if use_npu_mxfp8_read else None,
         )
-        if (_is_npu and not sparse)
+        if use_npu_mxfp8_read
         else declare_ffn(sparse=sparse, next_layer_sparse=sparse),
     )
 
 
 def _linear_uses_npu_mxfp8(linear: nn.Module) -> bool:
-    if not (_is_npu and envs.SGLANG_NPU_ENABLE_MXFP8_FUSION.get()):
+    if not _npu_mxfp8_norm_quant_available():
         return False
     # LoRA wrappers attach after layer __init__ and expect unquantized tensors.
     if hasattr(linear, "base_layer"):
         return False
-    npu_ops = getattr(torch.ops, "npu", None)
-    if not (
-        hasattr(npu_ops, "npu_add_rms_norm_dynamic_mx_quant")
-        and hasattr(npu_ops, "npu_rms_norm_dynamic_mx_quant")
-    ):
+    in_size = getattr(linear, "input_size_per_partition", None)
+    if in_size is None:
+        in_size = getattr(linear, "input_size", 0)
+    if not in_size or in_size % 64 != 0:
         return False
     qm = getattr(linear, "quant_method", None)
     if qm is None:
