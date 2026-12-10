@@ -197,7 +197,6 @@ export const config = {
   },
 
   playgroundFeatures: {
-    normalizeDeltas: (deltas, derived, base) => base.hw === "arc_b" ? {} : deltas,
 
     // ----- Card: "Parsers" -----
     // Baked into every cell, so this card is an opt-out: without the parsers
