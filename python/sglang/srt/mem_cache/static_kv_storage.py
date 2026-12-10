@@ -1122,12 +1122,11 @@ def _static_state_entries(
             )
             # Hybrid DSA pools keep their index cache and kpool tail in the
             # full-attention sub-pool rather than in the Mamba state above.
-            # Ascend registers index-K alongside K/V in its KV entry groups.
-            # Registering it again as DSA state gives split ranks a different
-            # state schema from decode (including ranks owning no layers).
-            if getattr(token_to_kv_pool, "use_dsa", False) and not isinstance(
-                token_to_kv_pool.full_kv_pool, NPUMLATokenToKVPool
-            ):
+            # Ascend registers index-K alongside K/V in its KV entry groups, so
+            # only the kpool tail is a separate state entry. Its per-layer
+            # buffer list is the same on every rank, split or not, so both
+            # sides still share one state schema.
+            if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
                 dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
                 tail_ptrs, tail_lens, tail_item_lens = (
@@ -1210,7 +1209,7 @@ def _static_state_entries(
                 )
         elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
             tail_ptrs, tail_lens, tail_item_lens = [], [], []
-            if isinstance(token_to_kv_pool, DSATokenToKVPool):
+            if isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
                 tail_ptrs, tail_lens, tail_item_lens = (
                     token_to_kv_pool.get_compress_tail_buf_infos()
                 )
@@ -1231,12 +1230,13 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            # An NPU MLA pool sends its index and tail with the KV (PD reads
-            # its buffer groups from the pool), so it adds no state entry.
+            # An NPU MLA pool sends its index with the KV (PD reads its buffer
+            # groups from the pool), so it adds no DSA entry; its kpool tail is
+            # still separate and must reach decode for the last partial group.
             if not isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
                 add(StateType.DSA, data_ptrs, data_lens, item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            if tail_ptrs:
+                add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no

@@ -138,6 +138,11 @@ from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
 
+
+# One-shot call-stack dump for large sends (default: first 2 sends >= 8MB),
+# per-chunk transfer that should only ride the last chunk.
+
+
 _REPLICATED_STATE_TYPES = frozenset(
     {
         StateType.QSA_PENDING,
@@ -1024,7 +1029,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             or info.requires_dcp_relayout
             # `_validate_envelope_kv_layout` checks the unified-memory envelope.
             or get_memory().enable_unified_memory
-            or get_parallel().enable_dsa_cache_layer_split
             # TP-sliced MHA (`send_kvcache_slice`) has a different stride by design.
             or not (
                 self.is_mla_backend
@@ -1032,6 +1036,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 or self.attn_tp_size == info.dst_attn_tp_size
             )
         ):
+            #or get_parallel().enable_dsa_cache_layer_split
             return None
         try:
             if _uses_flat_entry_layout(
@@ -1583,7 +1588,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     )
                 host_backed_kv_count = len(dst_kv_ptrs) - num_draft_entries
             dst_device_entries = set(range(host_backed_kv_count, len(dst_kv_ptrs)))
-        return self._send_kvcache_generic(
+        ret = self._send_kvcache_generic(
             mooncake_session_id=mooncake_session_id,
             item_lens=self.kv_args.kv_item_lens,
             prefill_data_indices=prefill_kv_indices,
@@ -1597,6 +1602,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             src_keys=self._local_keys.kv,
             dst_keys=self._peers[mooncake_session_id].keys.kv,
         )
+        return ret
 
     def _dsa_index_k_dcp_copies(
         self,
@@ -2690,6 +2696,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         or rc
                     )
             elif st == StateType.DSA_TAIL:
+                # The kpool tail is replicated on every prefill rank under
+                # cache layer split, and every decode attention-TP rank needs
+                # a full copy. _is_request_peer already pairs this rank with
+                # one decode rank, so elect one writer per pair: otherwise all
+                # 16 prefill ranks write the same rows.
+                if (
+                    target_rank_registration_info is not None
+                    and get_parallel().enable_dsa_cache_layer_split
+                    and self.state_tp_size
+                    > target_rank_registration_info.dst_attn_tp_size
+                    and self.kv_args.engine_rank
+                    % (
+                        self.state_tp_size
+                        // target_rank_registration_info.dst_attn_tp_size
+                    )
+                    != 0
+                ):
+                    continue
                 rc = (
                     self._send_slot_state(
                         req,
@@ -3372,6 +3396,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         skip_kv, skip_state = self._get_dsa_cache_transfer_skip_flags(
                             target_rank_registration_info
                         )
+                        # Layer-split pools rotate a single remote scratch, so
+                        # per-entry direct addressing repeatedly imports peer
+                        # memory for each rotated buffer. Prefer the staging
+                        # gather path (one registered staging buffer) whenever
+                        # it is available for this peer.
+                        prefer_staging = (
+                            get_parallel().enable_dsa_cache_layer_split
+                            and staging_strategy is not None
+                            and (
+                                target_rank_registration_info.staging_base_ptr != 0
+                                or target_rank_registration_info.staging_total_size != 0
+                            )
+                        )
                         if (
                             len(kv_chunk.prefill_kv_indices) == 0
                             or not self.kv_args.kv_data_ptrs
@@ -3432,7 +3469,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             or self.is_hybrid_mla_backend
                             or self.attn_tp_size
                             == target_rank_registration_info.dst_attn_tp_size
-                        ):
+                        ) and not prefer_staging:
                             ret = self.send_kvcache(
                                 req.mooncake_session_id,
                                 kv_chunk.prefill_kv_indices,
@@ -3445,7 +3482,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dst_attn_tp_size=target_rank_registration_info.dst_attn_tp_size,
                                 dst_num_draft_entries=target_rank_registration_info.num_draft_entries,
                             )
-                        elif self.kv_args.main_kv_page_row:
+                        elif self.kv_args.main_kv_page_row and not prefer_staging:
                             ret = self.send_kvcache_page_row_slice(
                                 mooncake_session_id=req.mooncake_session_id,
                                 prefill_kv_indices=kv_chunk.prefill_kv_indices,
@@ -3525,10 +3562,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             break
 
                         if kv_chunk.is_last_chunk:
+                            state_peer_only = (
+                                self.kv_shard_state_peer_only
+                                or get_parallel().enable_dsa_cache_layer_split
+                            )
                             is_request_peer = (
-                                not self.kv_shard_state_peer_only
+                                not state_peer_only
                                 or self._is_request_peer(
-                                    target_rank_registration_info.dst_tp_rank
+                                    target_rank_registration_info.dst_tp_rank,
+                                    target_rank_registration_info.dst_attn_tp_size,
                                 )
                             )
                             if (

@@ -431,14 +431,34 @@ def maybe_prefetch_next_full_attention_kv(
             if not get_memory().disable_radix_cache
             else _dsa_split_row_bound(forward_batch)
         )
-        prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
-        if prefetch_kv_buffer is not None:
-            prefetch_kv_buffer(next_full_attention_layer_id, used_bound=used_bound)
-        prefetch_index_k = getattr(
-            get_token_to_kv_pool(), "prefetch_index_k_buffer", None
-        )
-        if prefetch_index_k is not None:
-            prefetch_index_k(next_full_attention_layer_id, used_bound=used_bound)
+        pool = get_token_to_kv_pool()
+        full_pool = getattr(pool, "full_kv_pool", pool)
+        if getattr(full_pool, "layer_shard_enabled", False):
+            # Owner-side source rows must already be received when this rank is
+            # the DP-attention consumer; same barrier the get path uses.
+            wait_for_layer = getattr(pool, "_wait_for_layer", None)
+            if wait_for_layer is not None:
+                wait_for_layer(next_full_attention_layer_id)
+            # The hybrid wrapper numbers its sharded child densely over the
+            # full-attention layers (0..num_full_layers-1) while the model
+            # kicks with global layer ids (3, 7, 11, ...); every get path
+            # translates through the wrapper, so the direct prefetch kick
+            # must too. Flat pools expose no mapping and are addressed
+            # globally already — pass the id through.
+            transfer_id = getattr(pool, "_transfer_full_attention_id", None)
+            layer_id = (
+                transfer_id(next_full_attention_layer_id)
+                if transfer_id is not None
+                else next_full_attention_layer_id
+            )
+            prefetch_kv_buffer = getattr(full_pool, "prefetch_kv_buffer", None)
+            if prefetch_kv_buffer is not None:
+                prefetch_kv_buffer(layer_id, used_bound=used_bound)
+            prefetch_index_k = getattr(
+                full_pool, "prefetch_index_k_buffer", None
+            )
+            if prefetch_index_k is not None:
+                prefetch_index_k(layer_id, used_bound=used_bound)
     else:
         prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
         if prefetch_kv_buffer is not None:
@@ -474,6 +494,61 @@ def maybe_prefetch_next_kimi_full_attention_kv(
     # densely numbered Full Attention layers. Wait before either broadcast.
     pool._wait_for_layer(next_full_attention_layer_id)
     layer_id = pool._transfer_full_attention_id(next_full_attention_layer_id)
+    full_pool.prefetch_kv_buffer(layer_id, used_bound=used_bound)
+    prefetch_index = getattr(full_pool, "prefetch_index_k_buffer", None)
+    if prefetch_index is not None:
+        prefetch_index(layer_id, used_bound=used_bound)
+
+
+# Diagnostic budget for the GLM prefetch path: the first few calls log every
+# gate so a silent no-op can be told apart from a mis-addressed kick.
+
+
+def maybe_prefetch_next_glm5_full_attention_kv(
+    forward_batch: "ForwardBatch",
+    next_full_attention_layer_id: Optional[int],
+) -> None:
+    """Prefetch GLM-5's next Full Attention layer through its hybrid NPU pool.
+
+    GLM-5 is a KDA + DSA hybrid exactly like Kimi-K3: the sharded MLA pool is
+    ``full_kv_pool`` on the hybrid wrapper, and that child numbers only the
+    Full Attention layers densely (0..10) while the model passes global layer
+    ids (3, 7, 11, ...). The id must be translated before the kick, otherwise
+    the broadcast either targets the wrong owner or raises on ids >= 11.
+
+    Mirrors ``maybe_prefetch_next_kimi_full_attention_kv``: both the latent-KV
+    and the indexer prefix broadcasts kick one layer ahead at this call site
+    (after the current layer's attention), overlapping the transfer with the
+    current layer's MoE compute.
+    """
+    if next_full_attention_layer_id is None:
+        return
+
+    pool = get_token_to_kv_pool()
+    full_pool = getattr(pool, "full_kv_pool", None)
+    shard_on = bool(getattr(full_pool, "layer_shard_enabled", False))
+    cp_on = dsa_use_prefill_cp(forward_batch)
+    prefix_lens = forward_batch.extend_prefix_lens_cpu
+
+    if not cp_on or not shard_on:
+        return
+    if prefix_lens is not None and all(n == 0 for n in prefix_lens):
+        return
+
+    used_bound = (
+        None
+        if not get_memory().disable_radix_cache
+        else _dsa_split_row_bound(forward_batch)
+    )
+    wait_for_layer = getattr(pool, "_wait_for_layer", None)
+    if wait_for_layer is not None:
+        wait_for_layer(next_full_attention_layer_id)
+    transfer_id = getattr(pool, "_transfer_full_attention_id", None)
+    layer_id = (
+        transfer_id(next_full_attention_layer_id)
+        if transfer_id is not None
+        else next_full_attention_layer_id
+    )
     full_pool.prefetch_kv_buffer(layer_id, used_bound=used_bound)
     prefetch_index = getattr(full_pool, "prefetch_index_k_buffer", None)
     if prefetch_index is not None:

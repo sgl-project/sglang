@@ -212,6 +212,16 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         token_table = self.req_to_token_pool.req_to_token[
             forward_batch.req_pool_indices[:batch], : max(1, batch_max_kv_len)
         ]
+        # A layer-split pool reads every non-owned layer through an owner
+        # broadcast. Bound it to the rows this chunk actually references:
+        # without the bound the fallback copies the whole pool per layer,
+        # which dominates long-prefill TTFT.
+        split_pool = getattr(
+            self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+        )
+        set_row_bound = getattr(split_pool, "set_forward_row_bound", None)
+        if not capture and set_row_bound is not None and token_table.numel() > 0:
+            set_row_bound(int(token_table.amax()) + 1)
         page_table = (token_table[:, :: self.page_size] // self.page_size).to(
             torch.int32
         )
@@ -338,6 +348,14 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         page_table = (token_table[:, :: self.page_size] // self.page_size).to(
             torch.int32
         )
+
+        # Keep the layer-split broadcast bound in step with the replayed batch.
+        split_pool = getattr(
+            self.token_to_kv_pool, "full_kv_pool", self.token_to_kv_pool
+        )
+        set_row_bound = getattr(split_pool, "set_forward_row_bound", None)
+        if set_row_bound is not None and token_table.numel() > 0:
+            set_row_bound(int(token_table.amax()) + 1)
 
         # --- update real_page_table metadata ---
         metadata.cache_lens_int32.copy_(cache_lens)

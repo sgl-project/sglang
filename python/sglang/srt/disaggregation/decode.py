@@ -183,6 +183,9 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
 
+# request's KV transfer is fully committed, so the scheduler can report the
+# KV-ready -> first-token gap. Debug-only; remove for upstreaming.
+
 _is_npu = is_npu()
 
 if TYPE_CHECKING:
@@ -960,6 +963,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             num_hidden_layers=self.scheduler.model_config.num_hidden_layers,
             storage=storage,
         )
+        # TEMP PROBE (layer-split PD accuracy hunt): what this decode registers
+        # for by-value pairing. One line per process; remove after the hunt.
+        # address? A pointer from another pool (draft / hisparse / MTP) lands
+        # outside the main rows, and the peer then writes where decode never
+        # reads.
         if self.transfer_backend == TransferBackend.NIXL:
             kv_args.kv_data_mem_kinds = kv_data_mem_kinds
         setup_page_row_kv_args(
@@ -1146,7 +1154,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 "Transfer backend does not support decode host KV destinations"
             )
         # Staging buffer setup (only when heterogeneous TP staging is enabled)
-        if self.enable_staging and not self.is_mla_backend:
+        if self.enable_staging and (
+            not self.is_mla_backend or get_parallel().enable_dsa_cache_layer_split
+        ):
             kv_pool_for_heads = self.token_to_kv_pool.layer_router.view(
                 IdSpaceKind.FULL
             )
@@ -3701,6 +3711,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.kv_receiver.clear()
         decode_req.kv_receiver = None
         decode_req.req.time_stats.set_wait_queue_entry_time()
+        # receiver) -> first-token gap, paired with the first_token probe in
+        # batch_result_processor. Debug-only; remove for upstreaming.
         return
 
     def _pollers(self) -> list:

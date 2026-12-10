@@ -193,6 +193,8 @@ class SchedulerProfilerManager:
                 activity_map[current_platform.get_torch_profiler_activity_str()] = (
                     current_platform.get_torch_profiler_activity()
                 )
+        if _is_npu:
+            activity_map["NPU"] = torch_npu.profiler.ProfilerActivity.NPU
         if hasattr(torch.profiler.ProfilerActivity, "XPU"):
             activity_map["XPU"] = torch.profiler.ProfilerActivity.XPU
         if hasattr(torch.profiler.ProfilerActivity, "MLU"):

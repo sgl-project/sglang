@@ -587,23 +587,41 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
             )
         self.index_k_buffer = None
         if native.index_k is not None:
-            self.index_k_buffer = alloc_func(
-                (*indexer_dims, native.index_width),
-                dtype=native.index_k.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
+            if native.index_k.numel() == 0:
+                # Layer split can leave a rank owning no indexer layer; the
+                # device mirror is then a zero-element tensor. Keep the same
+                # zero-element shape here instead of mmap-ing 0 bytes, which
+                # the kernel rejects with EINVAL.
+                self.index_k_buffer = torch.empty(
+                    (*indexer_dims, native.index_width),
+                    dtype=native.index_k.dtype,
+                    device=self.device,
+                )
+            else:
+                self.index_k_buffer = alloc_func(
+                    (*indexer_dims, native.index_width),
+                    dtype=native.index_k.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
         # Host-side mirror of the NPU quantized-Indexer scale cache.
         self.index_k_scale_buffer = None
         if native.index_scales is not None:
-            self.index_k_scale_buffer = alloc_func(
-                (*indexer_dims, 1),
-                dtype=native.index_scales.dtype,
-                device=self.device,
-                pin_memory=self.pin_memory,
-                allocator=self.allocator,
-            )
+            if native.index_scales.numel() == 0:
+                self.index_k_scale_buffer = torch.empty(
+                    (*indexer_dims, 1),
+                    dtype=native.index_scales.dtype,
+                    device=self.device,
+                )
+            else:
+                self.index_k_scale_buffer = alloc_func(
+                    (*indexer_dims, 1),
+                    dtype=native.index_scales.dtype,
+                    device=self.device,
+                    pin_memory=self.pin_memory,
+                    allocator=self.allocator,
+                )
         # Return k_buffer to preserve kv_buffer/data_refs init logic.
         return self.k_buffer
 
