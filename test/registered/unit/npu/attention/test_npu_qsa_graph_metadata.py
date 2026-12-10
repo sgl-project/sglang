@@ -26,7 +26,7 @@ class TestNpuQsaGraphMetadata(unittest.TestCase):
         from sglang.srt.layers.attention.qsa import graph_metadata as gm
 
         fake_seq = MagicMock()
-        fake_seq.device = torch.device("npu:0")
+        fake_seq.device = SimpleNamespace(type="npu", index=0)
         page_table = MagicMock()
         page_table.shape = (4, 16)
         indexer = SimpleNamespace(
@@ -124,7 +124,7 @@ class TestNpuQsaGraphMetadata(unittest.TestCase):
         )
         fake_seq = MagicMock()
         fake_seq.is_cuda = False
-        fake_seq.device = torch.device("npu:0")
+        fake_seq.device = SimpleNamespace(type="npu", index=0)
         self.assertTrue(backend._can_replay_with_gpu_kernels(meta, fake_seq))
 
     def test_qsa_dense_fia_graph_variants_select(self):
@@ -264,7 +264,7 @@ class TestNpuQsaGraphMetadata(unittest.TestCase):
         from sglang.srt.layers.attention.qsa import graph_metadata as gm
 
         fake_seq = MagicMock()
-        fake_seq.device = torch.device("npu:0")
+        fake_seq.device = SimpleNamespace(type="npu", index=0)
         req_to_token = MagicMock()
         bufs = [tuple(MagicMock() for _ in range(9)) for _ in range(2)]
         args = (bufs, req_to_token, 64, 16, 4, 64)

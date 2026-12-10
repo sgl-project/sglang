@@ -161,9 +161,10 @@ def supports_graph_metadata_kernels(pool, device) -> bool:
 
     from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
-    return torch.device(device).type in ("cuda", "npu") and isinstance(
-        pool, QSATokenToKVPool
+    device_type = (
+        device.type if hasattr(device, "type") else str(device).split(":", 1)[0]
     )
+    return device_type in ("cuda", "npu") and isinstance(pool, QSATokenToKVPool)
 
 
 def launch_graph_metadata(

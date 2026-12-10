@@ -555,7 +555,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             return False
         dense_limit = int(self.token_to_kv_pool.qsa_token_topk)
         mode = forward_batch.forward_mode
-        seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
+        seq_lens_cpu = getattr(self, "_eager_seq_lens_cpu", None)
+        if seq_lens_cpu is None:
+            seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         if (
             seq_lens_cpu is None
             or not isinstance(seq_lens_cpu, torch.Tensor)
@@ -662,15 +664,16 @@ class QwenSparseAttnBackend(AttentionBackend):
             .clamp_min(0)
             .contiguous()
         )
+        seq_lens_cpu = getattr(self, "_eager_seq_lens_cpu", None)
+        if seq_lens_cpu is None:
+            seq_lens_cpu = forward_batch.seq_lens_cpu
         if forward_batch.forward_mode.is_target_verify():
             width = int(forward_batch.spec_info.draft_token_num)
-            base = forward_batch.seq_lens_cpu[: forward_batch.batch_size].to(
-                torch.int32
-            )
+            base = seq_lens_cpu[: forward_batch.batch_size].to(torch.int32)
             offsets = torch.arange(1, width + 1, dtype=torch.int32)
             kv_lens = (base[:, None] + offsets[None, :]).reshape(-1)[:num_rows].tolist()
         else:
-            kv_lens = forward_batch.seq_lens_cpu[:num_rows].to(torch.int32).tolist()
+            kv_lens = seq_lens_cpu[:num_rows].to(torch.int32).tolist()
         out = torch_npu.npu_fused_infer_attention_score(
             q_bsnd,
             k_paged,
@@ -1004,6 +1007,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
 
     def _metadata_from_forward_batch(self, forward_batch) -> QwenSparseAttnMetadata:
+        self._eager_seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         self._require_chain_speculation(
             forward_batch.forward_mode,
             getattr(forward_batch, "spec_info", None),
