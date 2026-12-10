@@ -36,6 +36,7 @@ from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
+    default_mm_attention_backend,
     prepare_flashinfer_cudnn_vision_attention_metadata,
     prepare_vision_attention_metadata,
 )
@@ -584,9 +585,14 @@ class VisionTransformer(nn.Module):
         positions = position_meshgrid(
             patch_embeds_list, expand_batch=True, device=patch_embeds.device
         )
-        position_embeddings = (
-            self._get_rope_cache(patch_embeds.device),
+        rope_cache = self._get_rope_cache(patch_embeds.device)
+        if get_exec().deterministic.rl_on_policy_target is not None:
+            # RL on-policy mode rotates with a model-dtype table, like the other towers' tables.
+            rope_cache = rope_cache.to(patch_embeds.dtype)
+        position_embeddings = _prepare_pixtral_rope(
+            rope_cache,
             positions[:, 0] * self.max_patches_per_side + positions[:, 1],
+            dtype=patch_embeds.dtype,
         )
 
         cu_seqlens, forward_metadata = _prepare_pixtral_vision_attention_metadata(
@@ -902,6 +908,23 @@ class FeedForward(nn.Module):
         return out
 
 
+def _prepare_pixtral_rope(
+    cos_sin_cache: torch.Tensor, positions: torch.Tensor, *, dtype: torch.dtype
+) -> PreparedInplaceComplexRoPE:
+    """(table, ids) for the in-place kernel, else (complex freqs, ids) gathered once for every layer."""
+    # The in-place kernel is tested for fp16/bf16 q/k only (test_vision_rope_inplace)
+    # and reads an fp32 table.
+    if (
+        _is_cuda
+        and dtype in (torch.float16, torch.bfloat16)
+        and cos_sin_cache.dtype == torch.float32
+        and not torch.compiler.is_compiling()
+    ):
+        return cos_sin_cache, positions
+    cos, sin = cos_sin_cache[positions].float().chunk(2, dim=-1)
+    return torch.complex(cos, sin), positions
+
+
 def _apply_pixtral_rotary_emb(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -909,21 +932,23 @@ def _apply_pixtral_rotary_emb(
     x_shape: Tuple[int, ...],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     del x_shape
-    cos_sin_cache, positions = position_embeddings
-    # The in-place kernel is tested for fp16/bf16 q/k only (test_vision_rope_inplace)
-    # and reads an fp32 table; RL on-policy mode casts the table to the model dtype.
-    if (
-        _is_cuda
-        and q.dtype in (torch.float16, torch.bfloat16)
-        and cos_sin_cache.dtype == torch.float32
-        and not torch.compiler.is_compiling()
-    ):
+    freqs_or_table, _ = position_embeddings
+    if not freqs_or_table.is_complex():
         return apply_fused_qk_complex_rope_inplace(q, k, position_embeddings)
-    cos, sin = cos_sin_cache[positions].float().chunk(2, dim=-1)
     q_rot, k_rot = apply_rotary_emb_vit(
-        q.unsqueeze(0), k.unsqueeze(0), freqs_cis=torch.complex(cos, sin)
+        q.unsqueeze(0), k.unsqueeze(0), freqs_cis=freqs_or_table
     )
     return q_rot.squeeze(0), k_rot.squeeze(0)
+
+
+def _native_qkv_backend() -> Optional[str]:
+    # FA3 and FA4 take fp16/bf16 only; an fp32 model keeps SDPA where one is the default.
+    if (
+        torch.get_default_dtype() == torch.float32
+        and default_mm_attention_backend() in ("fa3", "fa4")
+    ):
+        return "sdpa"
+    return None
 
 
 class TransformerBlock(nn.Module):
@@ -937,8 +962,7 @@ class TransformerBlock(nn.Module):
         self.attention = VisionAttention(
             embed_dim=args.hidden_size,
             num_heads=args.num_attention_heads,
-            # FA4 and FA3 take fp16/bf16 only; an fp32 model keeps SDPA, as the old tower did.
-            qkv_backend="sdpa" if torch.get_default_dtype() == torch.float32 else None,
+            qkv_backend=_native_qkv_backend(),
             projection_size=args.hidden_size,
             use_qkv_parallel=True,
             dropout=0.0,

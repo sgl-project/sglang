@@ -196,26 +196,28 @@ def test_native_tower_rejects_an_image_past_its_rope_table(native_tower):
 
 
 def test_rope_takes_a_model_dtype_table():
-    """RL on-policy mode casts the cos/sin table to the model dtype (ids stay integers);
-    RoPE must then run unfused and match the fp32-table result."""
+    """RL on-policy mode rotates with a model-dtype table; RoPE must then run unfused,
+    from frequencies prepared once per forward, and match the fp32-table result."""
     torch.manual_seed(0)
     tokens, heads, head_dim = 12, 4, 16
     table = torch.randn(64, head_dim, device="cuda")
     ids = torch.randint(0, 64, (tokens,), device="cuda")
     q = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
-    want = pixtral._apply_pixtral_rotary_emb(
-        q.clone(), k.clone(), (table, ids), q.shape
+    fused = pixtral._prepare_pixtral_rope(table, ids, dtype=torch.bfloat16)
+    unfused = pixtral._prepare_pixtral_rope(
+        table.to(torch.bfloat16), ids, dtype=torch.bfloat16
     )
-    got = pixtral._apply_pixtral_rotary_emb(
-        q.clone(), k.clone(), (table.to(torch.bfloat16), ids), q.shape
-    )
+    assert not fused[0].is_complex() and unfused[0].is_complex()
+    want = pixtral._apply_pixtral_rotary_emb(q.clone(), k.clone(), fused, q.shape)
+    got = pixtral._apply_pixtral_rotary_emb(q.clone(), k.clone(), unfused, q.shape)
     for g, w in zip(got, want):
         torch.testing.assert_close(g, w, atol=3e-2, rtol=3e-2)
 
 
-def test_native_tower_keeps_sdpa_for_an_fp32_model(request):
-    """FA4 and FA3 reject fp32 inputs, so an fp32 model's native tower must pick SDPA."""
+def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):
+    """FA4 and FA3 reject fp32 inputs, so an fp32 model's native tower picks SDPA where
+    one of them is the default, and keeps the default (Triton on A100) elsewhere."""
     _publish_backend(request, None)
     for dtype, want_sdpa in ((torch.float32, True), (torch.bfloat16, False)):
         prev = torch.get_default_dtype()
@@ -226,6 +228,13 @@ def test_native_tower_keeps_sdpa_for_an_fp32_model(request):
         finally:
             torch.set_default_dtype(prev)
         assert (block.attention.qkv_backend_name == "sdpa") == want_sdpa
+    monkeypatch.setattr(pixtral, "default_mm_attention_backend", lambda: "triton_attn")
+    prev = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        assert pixtral._native_qkv_backend() is None
+    finally:
+        torch.set_default_dtype(prev)
 
 
 if __name__ == "__main__":

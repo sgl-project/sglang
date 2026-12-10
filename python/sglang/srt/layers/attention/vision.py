@@ -1134,6 +1134,35 @@ QKV_BACKEND_IMPL = {
 STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
 
 
+def default_mm_attention_backend() -> str:
+    """The multimodal attention backend a platform uses when none is set."""
+    if is_cuda():
+        major, _ = get_device_capability()
+        if major == 9:
+            return "fa3"
+        elif major == 10:
+            return "fa4"
+        else:
+            return "triton_attn"
+    elif _is_npu:
+        return "ascend_attn"
+    elif _is_musa:
+        if get_device_capability() >= (3, 1):
+            return "fa3"
+        else:
+            return "triton_attn"
+    elif _is_hip:
+        if get_device_capability() >= (9, 4) and _use_aiter:
+            return "aiter_attn"
+        else:
+            return "triton_attn"
+    elif _is_cpu and _is_cpu_amx_available:
+        return "amx_attn"
+    elif _is_xpu:
+        return "xpu_attn"
+    return "sdpa"
+
+
 class VisionAttention(nn.Module):
     r"""
         Multi-headed attention without any cache, mostly used for multimodal transformers.
@@ -1362,32 +1391,8 @@ class VisionAttention(nn.Module):
             backend = override_backend
         elif passed_backend is not None:
             backend = passed_backend
-        elif is_cuda():
-            major, _ = get_device_capability()
-            if major == 9:
-                backend = "fa3"
-            elif major == 10:
-                backend = "fa4"
-            else:
-                backend = "triton_attn"
-        elif _is_npu:
-            backend = "ascend_attn"
-        elif _is_musa:
-            if get_device_capability() >= (3, 1):
-                backend = "fa3"
-            else:
-                backend = "triton_attn"
-        elif _is_hip:
-            if get_device_capability() >= (9, 4) and _use_aiter:
-                backend = "aiter_attn"
-            else:
-                backend = "triton_attn"
-        elif _is_cpu and _is_cpu_amx_available:
-            backend = "amx_attn"
-        elif _is_xpu:
-            backend = "xpu_attn"
         else:
-            backend = "sdpa"
+            backend = default_mm_attention_backend()
         if backend == "fa3" and get_platform().is_blackwell:
             raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
 
