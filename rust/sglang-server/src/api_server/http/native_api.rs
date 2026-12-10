@@ -18,6 +18,7 @@ use super::generate_hook::{
 };
 use super::pre_generate::HeldGeneration;
 use super::request_headers::apply_header_overrides;
+use crate::api_server::core::flat_top_logprobs::{self, FrameKeys, TopLogprobKeys};
 use crate::api_server::core::{
     CoreError, CoreEvent, CoreOutput, HealthStatus, RawBody, ReceivedAs,
     STREAM_INVALID_REQUEST_ERROR,
@@ -27,7 +28,7 @@ use crate::api_server::handlers::{CoreCall, PendingGeneration, recv_indexed};
 use crate::message::ids::Rid;
 #[cfg(test)]
 use crate::message::request::GenerationPolicy;
-use crate::message::request::{GenerateRequest, into_requests};
+use crate::message::request::{FlatTopLogprobs, GenerateRequest, into_requests};
 use crate::message::response::{CustomizedInfo, RequestStats};
 use crate::message::wire::{ClientMaxNewTokens, merge_preferred_sampling};
 use crate::utils::{
@@ -121,6 +122,9 @@ pub(super) struct RequestState {
     output_token_logprobs: usize,
     customized_info: CustomizedInfoState,
     hook: Option<RequestHook>,
+    /// The top-logprob keys outside the schema it reports, for a request that
+    /// asked for top logprobs.
+    top_logprobs: Option<TopLogprobKeys>,
 }
 
 /// A request's annotator, with the hook that started it.
@@ -147,6 +151,11 @@ impl RequestState {
                 hook: hook.clone(),
                 frames: hook.start(request, headers, client_sampling_params),
             }),
+            top_logprobs: TopLogprobKeys::new(
+                request.return_logprob,
+                request.top_logprobs_num,
+                request.flat_top_logprobs,
+            ),
         }
     }
 
@@ -156,6 +165,9 @@ impl RequestState {
         self.timing.observe_first_output();
         self.customized_info.observe(output.take_customized_info());
         self.count_output_token_logprobs(output);
+        if let Some(keys) = &mut self.top_logprobs {
+            keys.observe(output);
+        }
     }
 
     fn finish(&mut self, terminal: &mut CoreOutput) {
@@ -164,6 +176,9 @@ impl RequestState {
         self.timing.observe_terminal_output();
         self.scheduler_decode_latency = terminal.scheduler_decode_latency();
         self.count_output_token_logprobs(terminal);
+        if let Some(keys) = &mut self.top_logprobs {
+            keys.observe(terminal);
+        }
     }
 
     fn count_output_token_logprobs(&mut self, delta: &CoreOutput) {
@@ -212,6 +227,10 @@ impl RequestState {
         {
             stats.insert("decode_throughput".into(), throughput.into());
         }
+        let logprob_keys = self
+            .top_logprobs
+            .as_ref()
+            .and_then(|keys| keys.frame(&mut output, finished));
         let frame = output.frame(id, index, e2e_latency);
         let mut keys = None;
         if let Some(RequestHook { frames, .. }) = &mut self.hook {
@@ -233,6 +252,7 @@ impl RequestState {
                 return false;
             }
             let repeated = SCHEMA_META_INFO_KEYS.contains(&key)
+                || logprob_keys.is_some() && flat_top_logprobs::KEYS.contains(&key)
                 || stats_keys.is_some_and(|stats| stats.contains_key(key))
                 || hook_keys.is_some_and(|keys| keys.contains_key(key));
             if repeated && !REPEATED_KEY_WARNED.swap(true, Ordering::Relaxed) {
@@ -256,6 +276,7 @@ impl RequestState {
         }
         NativeFrame {
             frame,
+            logprob_keys,
             request_stats,
             customized_info,
             keys,
@@ -416,11 +437,12 @@ impl serde::Serialize for ReportedCustomizedInfo {
 }
 
 /// One native `/generate` frame: the `api.v1` frame, then in its `meta_info`
-/// a finished request's stats, the request's `customized_info` keys and the
-/// keys a model package's hook added.
+/// the top-logprob keys outside the schema, a finished request's stats, the
+/// request's `customized_info` keys and the keys a model package's hook added.
 #[derive(Debug)]
 pub(super) struct NativeFrame {
     frame: api::GenerateResponse,
+    logprob_keys: Option<FrameKeys>,
     request_stats: Option<RequestStats>,
     customized_info: ReportedCustomizedInfo,
     keys: Option<Box<GenerateFrameKeys>>,
@@ -436,6 +458,8 @@ impl serde::Serialize for NativeFrame {
             #[serde(flatten)]
             schema: &'a T,
             #[serde(flatten)]
+            logprob_keys: Option<&'a FrameKeys>,
+            #[serde(flatten)]
             request_stats: Option<&'a RequestStats>,
             #[serde(flatten)]
             customized_info: &'a ReportedCustomizedInfo,
@@ -443,7 +467,10 @@ impl serde::Serialize for NativeFrame {
             added: &'a serde_json::Map<String, serde_json::Value>,
         }
 
-        if self.request_stats.is_none() && self.keys.is_none() && self.customized_info.0.is_empty()
+        if self.logprob_keys.is_none()
+            && self.request_stats.is_none()
+            && self.keys.is_none()
+            && self.customized_info.0.is_empty()
         {
             return self.frame.serialize(serializer);
         }
@@ -465,6 +492,7 @@ impl serde::Serialize for NativeFrame {
         if let Some(meta_info) = meta_info {
             let meta_info = WithKeys {
                 schema: meta_info,
+                logprob_keys: self.logprob_keys.as_ref(),
                 request_stats: self.request_stats.as_ref(),
                 customized_info: &self.customized_info,
                 added: &keys.meta_info,
@@ -558,7 +586,7 @@ fn health_routes() -> Router<Arc<AppState>> {
 }
 
 async fn health_without_generation(State(state): State<Arc<AppState>>) -> Response {
-    if state.core.is_serving() && !state.core.is_draining() {
+    if state.core.is_serving() && !state.core.is_draining() && !state.core.thread_panicked() {
         StatusCode::OK.into_response()
     } else {
         StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -568,9 +596,10 @@ async fn health_without_generation(State(state): State<Arc<AppState>>) -> Respon
 /// `GET /health_generate` — deep health: confirm the scheduler → detok path is
 /// producing output. 200 if the response heartbeat advances within `timeout`
 /// (from `SGLANG_HEALTH_CHECK_TIMEOUT`, frozen at router build), else 503.
-/// It also returns 503 until startup warmup completes. (`/health` uses the same
-/// handler when its env gate is on, without `metadata_headers`.) A healthy
-/// `/health_generate` carries the configured `health_generate_headers`.
+/// It also returns 503 until startup warmup completes, and once a runtime
+/// thread has panicked. (`/health` uses the same handler when its env gate is
+/// on, without `metadata_headers`.) A healthy `/health_generate` carries the
+/// configured `health_generate_headers`.
 ///
 /// Fires a pre-tokenized 1-token probe (`input_ids = [0]`, skips the tokenizer) so
 /// an idle pipeline produces a frame, then watches the *global*
@@ -598,9 +627,12 @@ async fn health_generate(
             }
             response
         }
-        Ok(HealthStatus::NotReady | HealthStatus::Stalled | HealthStatus::Draining) => {
-            StatusCode::SERVICE_UNAVAILABLE.into_response()
-        }
+        Ok(
+            HealthStatus::NotReady
+            | HealthStatus::Stalled
+            | HealthStatus::ThreadPanicked
+            | HealthStatus::Draining,
+        ) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         Err(CoreError::Unavailable) => native_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "service unavailable",
@@ -622,47 +654,45 @@ async fn generate(
     State(state): State<Arc<AppState>>,
     start: Option<Extension<crate::RequestStart>>,
     held: Option<Extension<HeldGeneration>>,
+    ext: Option<Extension<crate::GenerateExt>>,
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
-    let (mut body, raw_body) = match json_body(&state, request).await {
-        Ok(body) => body,
-        // A body that fails to parse has no readable `stream` flag, so this one
-        // can only answer unary -- as Python's does (FastAPI rejects before its
-        // handler runs).
+    let raw_body = match json_bytes(&state, request).await {
+        Ok(raw_body) => raw_body,
         Err(rejection) => {
             return native_error(StatusCode::BAD_REQUEST, &rejection.body_text(), false);
         }
     };
-    let overrides = if state.server_args.enable_request_header_overrides {
-        match apply_header_overrides(&mut body, &headers) {
-            Ok(applied) => Some(applied),
-            Err(error) => return native_error(StatusCode::BAD_REQUEST, &error, false),
+    let started_at = start.map(|Extension(crate::RequestStart(at))| at);
+    // Decoding a large body, and freeing its parse, is CPU work that would
+    // stall every other request on this async worker, so they run on the
+    // blocking pool.
+    let (decoded, headers) = off_worker(raw_body.len(), {
+        let state = state.clone();
+        move || {
+            let decoded = decode_body(&state, &headers, raw_body, started_at);
+            (decoded, headers)
         }
-    } else {
-        None
-    };
-    // What the client sent as `sampling_params` (an object, or one per batch
-    // item), for a package's hook, before anything fills in beneath it.
-    let client_sampling_params = state
-        .generate_hook
-        .as_ref()
-        .and_then(|_| body.get("sampling_params").cloned());
-    // The request log and crash dump show the body as the client sent it:
-    // the defaults merged below go into a copy, as Python does.
-    let raw_body = RawBody {
-        bytes: raw_body,
-        overrides,
-    };
-    let received = ReceivedAs::Body {
-        snapshot: state.core.snapshot_body(&body, Some(raw_body), &headers),
-        started_at: start.map(|Extension(crate::RequestStart(at))| at),
-    };
-    let (payloads, is_batch) = match generate_requests(&state, body) {
-        Ok(requests) => requests,
+    })
+    .await;
+    let DecodedBody {
+        payloads,
+        is_batch,
+        client_sampling_params,
+        received,
+    } = match decoded {
+        Ok(decoded) => decoded,
         Err((code, message, stream)) => return native_error(code, &message, stream),
     };
     let stream = payloads.first().is_some_and(|request| request.stream);
+    if is_batch && ext.is_some() {
+        // A layer's per-request data names no item; inserting it on a batch
+        // is the layer's bug, not the client's.
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        tracing::error!(error = %message, "rejected request");
+        return native_error(StatusCode::INTERNAL_SERVER_ERROR, message, stream);
+    }
     // Python starts APIServerReqTimeStats after request normalization and before
     // tokenization / multimodal preprocessing / scheduler dispatch. Start at the
     // equivalent boundary: into_requests() has normalized the body, while prefetch
@@ -677,6 +707,7 @@ async fn generate(
             .into_iter()
             .next()
             .expect("into_requests yields >=1 payload");
+        payload.ext = ext.map(|Extension(ext)| ext);
         let held = held
             .and_then(|Extension(held)| held.take())
             .map(|held| held.claim(&mut payload));
@@ -703,6 +734,30 @@ async fn generate(
     }
 }
 
+/// The body's flat top-logprob flags, each read as Python reads a bool field
+/// it only tests: by truthiness.
+fn flat_top_logprobs_of(body: &serde_json::Value) -> FlatTopLogprobs {
+    let set = |key| body.get(key).is_some_and(python_truthy);
+    FlatTopLogprobs {
+        prompt: set("return_flat_raw_top_logprobs"),
+        output: set("return_flat_raw_output_top_logprobs"),
+        b64: set("return_flat_raw_top_logprobs_b64"),
+    }
+}
+
+/// Python's `bool()` of a JSON value.
+fn python_truthy(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64().is_some_and(|value| value != 0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
 /// Whether Python reads `sampling_logprobs_mode` as set: any value but `null`,
 /// or for a batch of `n` prompts a list naming a mode for one of them (Python
 /// reads no entry past them; an empty list is set, being no per-prompt list).
@@ -713,6 +768,17 @@ fn sampling_logprobs_mode_set(mode: &serde_json::Value, batch: Option<usize>) ->
             modes.is_empty() || modes.iter().take(n).any(|mode| !mode.is_null())
         }
         _ => true,
+    }
+}
+
+// A top-level `null` or `-1` is unset; anything else is set,
+// including a batch's list unless it holds `n` entries that are all `-1`.
+fn bidir_prefix_len_set(len: &serde_json::Value, batch: Option<usize>) -> bool {
+    match (len, batch) {
+        (serde_json::Value::Array(lens), Some(n)) => {
+            lens.len() != n || lens.iter().any(|len| len.as_i64() != Some(-1))
+        }
+        _ => !len.is_null() && len.as_i64() != Some(-1),
     }
 }
 
@@ -728,21 +794,102 @@ fn item_sampling_params(
     }
 }
 
-/// The body exactly as axum's `Json<Value>` extracts it (the same content-type
-/// check, body limit and rejections), with its raw bytes, which a crash dump
-/// keeps as they came rather than serializing the body again.
-async fn json_body<S: Send + Sync>(
+/// The largest `/generate` body decoded inline on the async worker; a smaller
+/// one is not worth a hop to the blocking pool.
+const INLINE_MAX_BYTES: usize = 64 << 10;
+
+/// `work`'s result, computed on the blocking pool for a body of more than
+/// [`INLINE_MAX_BYTES`].
+async fn off_worker<T: Send + 'static>(
+    bytes: usize,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    if bytes <= INLINE_MAX_BYTES {
+        return work();
+    }
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        // `work` panicked, which carries on here as it would have inline; or
+        // the runtime is shutting down and dropped it unrun, as it is
+        // dropping this request.
+        Err(error) => std::panic::resume_unwind(match error.try_into_panic() {
+            Ok(panic) => panic,
+            Err(error) => Box::new(error.to_string()),
+        }),
+    }
+}
+
+/// A `/generate` body decoded into what the handler submits.
+struct DecodedBody {
+    payloads: Vec<GenerateRequest>,
+    is_batch: bool,
+    /// What the client sent as `sampling_params` (an object, or one per batch
+    /// item), for a package's hook, before anything fills in beneath it.
+    client_sampling_params: Option<serde_json::Value>,
+    received: ReceivedAs,
+}
+
+/// [`generate`]'s synchronous part: parse `raw_body`, apply the header
+/// overrides, snapshot it for the request log and decode it into its
+/// requests. The parse is dropped here. An error carries the body's `stream`
+/// flag once known.
+fn decode_body(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw_body: bytes::Bytes,
+    started_at: Option<Instant>,
+) -> Result<DecodedBody, (StatusCode, String, bool)> {
+    let mut body = match Json::<serde_json::Value>::from_bytes(&raw_body) {
+        Ok(Json(body)) => body,
+        // A body that fails to parse has no readable `stream` flag, so this one
+        // can only answer unary -- as Python's does (FastAPI rejects before its
+        // handler runs).
+        Err(rejection) => return Err((StatusCode::BAD_REQUEST, rejection.body_text(), false)),
+    };
+    let overrides = if state.server_args.enable_request_header_overrides {
+        match apply_header_overrides(&mut body, headers) {
+            Ok(applied) => Some(applied),
+            Err(error) => return Err((StatusCode::BAD_REQUEST, error, false)),
+        }
+    } else {
+        None
+    };
+    let client_sampling_params = state
+        .generate_hook
+        .as_ref()
+        .and_then(|_| body.get("sampling_params").cloned());
+    // The request log and crash dump show the body as the client sent it:
+    // the defaults merged below go into a copy, as Python does.
+    let raw_body = RawBody {
+        bytes: raw_body,
+        overrides,
+    };
+    let received = ReceivedAs::Body {
+        snapshot: state.core.snapshot_body(&body, Some(raw_body), headers),
+        started_at,
+    };
+    let (payloads, is_batch) = generate_requests(state, body)?;
+    Ok(DecodedBody {
+        payloads,
+        is_batch,
+        client_sampling_params,
+        received,
+    })
+}
+
+/// The body's bytes after the checks axum's `Json<Value>` makes before it
+/// parses (the same content-type check, body limit and rejections). A crash
+/// dump keeps them as they came rather than serializing the body again.
+async fn json_bytes<S: Send + Sync>(
     state: &S,
     request: axum::extract::Request,
-) -> Result<(serde_json::Value, bytes::Bytes), JsonRejection> {
+) -> Result<bytes::Bytes, JsonRejection> {
     use axum::extract::FromRequest;
 
     if !json_content_type(request.headers()) {
         return Err(axum::extract::rejection::MissingJsonContentType::default().into());
     }
-    let raw = bytes::Bytes::from_request(request, state).await?;
-    let Json(body) = Json::<serde_json::Value>::from_bytes(&raw)?;
-    Ok((body, raw))
+    Ok(bytes::Bytes::from_request(request, state).await?)
 }
 
 /// axum's `Json` content-type rule: `application/json` or `application/*+json`.
@@ -781,8 +928,10 @@ pub(super) fn generate_requests(
     if let Err(error) = merge_preferred_sampling(&mut body, &default_max_new_tokens) {
         return Err((StatusCode::INTERNAL_SERVER_ERROR, error, false));
     }
-    // Outside the schema, so decoding drops it; checked below.
+    // Outside the schema, so decoding drops them; checked below.
     let sampling_logprobs_mode = body.get("sampling_logprobs_mode").cloned();
+    let bidir_prefix_len = body.get("bidir_prefix_len").cloned();
+    let flat_top_logprobs = flat_top_logprobs_of(&body);
     // The schema (sglang_api_types) is the contract: decode errors carry
     // serde's field-level text, as Python's 400s do.
     let body: api::GenerateRequest = match serde_json::from_value(body) {
@@ -805,6 +954,38 @@ pub(super) fn generate_requests(
         tracing::warn!(error = %message, "rejected request");
         return Err((StatusCode::BAD_REQUEST, message.into(), stream));
     }
+    // Python acts on the boundary; dropped, the request would be served causally.
+    if bidir_prefix_len.is_some_and(|len| bidir_prefix_len_set(&len, batch)) {
+        let message = "bidir_prefix_len is not supported by the Rust server";
+        tracing::warn!(error = %message, "rejected request");
+        return Err((StatusCode::BAD_REQUEST, message.into(), stream));
+    }
+    // `GenerateReqInput._validate_inputs`.
+    let FlatTopLogprobs {
+        prompt,
+        output,
+        b64,
+    } = flat_top_logprobs;
+    let flat_refusal = if output && stream {
+        Some(
+            "return_flat_raw_output_top_logprobs is only set on the finished response and does \
+             not support stream=True.",
+        )
+    } else if b64 && !(prompt || output) {
+        Some(
+            "return_flat_raw_top_logprobs_b64 requires return_flat_raw_top_logprobs or \
+             return_flat_raw_output_top_logprobs.",
+        )
+    } else {
+        None
+    };
+    if let Some(message) = flat_refusal {
+        tracing::warn!(error = %message, "rejected request");
+        return Err((StatusCode::BAD_REQUEST, message.into(), stream));
+    }
+    for request in &mut requests {
+        request.flat_top_logprobs = flat_top_logprobs;
+    }
     client_max_new_tokens.mark(&mut requests);
     Ok((requests, is_batch))
 }
@@ -816,7 +997,7 @@ async fn generate_single(
     req: GenerateRequest,
     held: Option<PendingGeneration>,
     stream: bool,
-    request: RequestState,
+    mut request: RequestState,
     received: ReceivedAs,
 ) -> Response {
     // `return_text_in_logprobs` is decoded on the detok shard into `*_txt`, so
@@ -827,7 +1008,11 @@ async fn generate_single(
     };
     let mut call = match call {
         Ok(call) => call,
-        Err(error) => return native_core_error(error, stream),
+        // Refused before admission: the hook sees the failure the client gets.
+        Err(error) => {
+            request.fail(&error);
+            return native_core_error(error, stream);
+        }
     };
     let rid = call.public_id().to_owned();
     // Cumulative frames (SGLang default) vs per-step deltas.
@@ -844,7 +1029,31 @@ async fn generate_single(
         // Unary: fold to the terminal and respond once. `CoreCall` disarms
         // itself on a terminal item; truncation leaves it armed for drop cleanup.
         let (status, item) = drain_unary(&mut call, &rid, request).await;
+        if item.has_prompt_rows() {
+            return json_response(status, render_json(item, true).await);
+        }
         (status, Json(item)).into_response()
+    }
+}
+
+impl NativeFrame {
+    /// Whether the frame carries a prompt's worth of top logprobs, whose
+    /// rendering scales with the prompt.
+    fn has_prompt_rows(&self) -> bool {
+        self.logprob_keys
+            .as_ref()
+            .is_some_and(FrameKeys::has_prompt_rows)
+            || self
+                .frame
+                .meta_info
+                .as_ref()
+                .is_some_and(|meta_info| !meta_info.input_top_logprobs.is_empty())
+    }
+}
+
+impl GenerateItem {
+    fn has_prompt_rows(&self) -> bool {
+        matches!(self, Self::Frame(frame) if frame.has_prompt_rows())
     }
 }
 
@@ -922,7 +1131,7 @@ async fn generate_batch(
     state: &AppState,
     requests: Vec<GenerateRequest>,
     stream: bool,
-    request_states: Vec<RequestState>,
+    mut request_states: Vec<RequestState>,
     received: ReceivedAs,
 ) -> Response {
     // No cross-item rid collision to worry about: `into_requests` rejected duplicate
@@ -930,7 +1139,14 @@ async fn generate_batch(
     // every other in-flight request.
     let calls = match state.core.generate_batch(requests, received).await {
         Ok(calls) => calls.into_iter().zip(request_states).collect(),
-        Err(error) => return native_core_error(error, stream),
+        // The refusal refuses every item, before any was admitted: each
+        // item's hook sees it.
+        Err(error) => {
+            for request in &mut request_states {
+                request.fail(&error);
+            }
+            return native_core_error(error, stream);
+        }
     };
 
     if stream {
@@ -952,6 +1168,9 @@ async fn generate_batch(
                 item
             }))
             .await;
+        if drained.iter().any(GenerateItem::has_prompt_rows) {
+            return json_response(StatusCode::OK, render_json(drained, true).await);
+        }
         (StatusCode::OK, Json(drained)).into_response()
     }
 }
@@ -1020,7 +1239,7 @@ pub(super) fn generation_event_stream_with(
                         accumulated[i].append_delta(&out);
                         if incremental {
                             let out = delta_output(out, &accumulated[i]);
-                            yield json_string(&requests[i].frame(out, FrameMode::Incremental, &rid_strs[i], idx(i), None));
+                            yield frame_json(requests[i].frame(out, FrameMode::Incremental, &rid_strs[i], idx(i), None)).await;
                         } else {
                             coalesced = true;
                         }
@@ -1050,13 +1269,13 @@ pub(super) fn generation_event_stream_with(
                 } else {
                     (std::mem::take(&mut accumulated[i]), FrameMode::Cumulative)
                 };
-                yield json_string(&requests[i].frame(out, mode, &rid_strs[i], idx(i), e2e_latency));
+                yield frame_json(requests[i].frame(out, mode, &rid_strs[i], idx(i), e2e_latency)).await;
             } else {
                 if coalesced {
                     // An intermediate cumulative frame has to clone: the accumulated
                     // output stays behind for the next one.
                     let out = accumulated[i].clone();
-                    yield json_string(&requests[i].frame(out, FrameMode::Cumulative, &rid_strs[i], idx(i), None));
+                    yield frame_json(requests[i].frame(out, FrameMode::Cumulative, &rid_strs[i], idx(i), None)).await;
                 }
                 futs.push(recv_indexed(i, call)); // keep this item flowing
             }
@@ -1102,9 +1321,41 @@ fn json_string<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("api.v1 types serialize to JSON")
 }
 
+/// [`json_string`], on the blocking pool when `off_worker`: a prompt's top
+/// logprobs take long enough to render to stall an async worker.
+async fn render_json<T: serde::Serialize + Send + 'static>(value: T, off_worker: bool) -> String {
+    if !off_worker {
+        return json_string(&value);
+    }
+    match tokio::task::spawn_blocking(move || json_string(&value)).await {
+        Ok(json) => json,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// A stream frame's `data` text (see [`NativeFrame::has_prompt_rows`]).
+async fn frame_json(frame: NativeFrame) -> String {
+    let off_worker = frame.has_prompt_rows();
+    render_json(frame, off_worker).await
+}
+
+/// A unary response of rendered JSON, as `Json` answers.
+fn json_response(status: StatusCode, json: String) -> Response {
+    (
+        status,
+        [(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        json,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::buffers::{BufferData, BufferStore};
     use crate::message::request::RequestKind;
     use crate::message::response::{ChunkEvent, ResponseItem};
     use crate::tokenizer_manager::wiring::TmEvent;
@@ -1163,6 +1414,7 @@ mod tests {
                 output_token_logprobs: 0,
                 customized_info: CustomizedInfoState::default(),
                 hook: None,
+                top_logprobs: None,
             },
         )
     }
@@ -1178,6 +1430,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: false,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1205,9 +1458,10 @@ mod tests {
 
     /// The generation-free `/health` of a multimodal model answers 503 until
     /// its MM processor is installed, even with startup warmup skipped, since
-    /// a generation sent earlier would wait in admission.
+    /// a generation sent earlier would wait in admission; and again once a
+    /// runtime thread has died of a panic.
     #[tokio::test]
-    async fn generation_free_health_waits_for_the_mm_processor() {
+    async fn generation_free_health_waits_for_the_mm_processor_and_fails_on_a_panic() {
         struct NoMedia;
         impl crate::multi_modality::worker::MmProcessor for NoMedia {
             fn process(
@@ -1221,6 +1475,7 @@ mod tests {
                 unreachable!("no request carries media")
             }
         }
+        let thread_panics = Arc::new(crate::utils::threads::ThreadPanics::default());
         let state = Arc::new(AppState {
             core: crate::api_server::handlers::CoreHandle::new(
                 flume::unbounded().0,
@@ -1228,6 +1483,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: thread_panics.clone(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1250,8 +1506,11 @@ mod tests {
         let response = health_without_generation(State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(state.core.set_mm_processor(Arc::new(NoMedia)));
-        let response = health_without_generation(State(state)).await;
+        let response = health_without_generation(State(state.clone())).await;
         assert_eq!(response.status(), StatusCode::OK);
+        thread_panics.record_thread_death("test-pool", &"injected panic");
+        let response = health_without_generation(State(state)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// `/health` answers 503 while Python runs `--warmups` through the
@@ -1276,6 +1535,7 @@ mod tests {
                     request_log: None,
                     generate_validator: None,
                     abort_hook: None,
+                    thread_panics: Default::default(),
                 },
             ),
             server_args: Arc::new(crate::message::config::ServerArgs::default()),
@@ -1316,6 +1576,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: activity.clone(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1363,6 +1624,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: true,
                     mm_limits: Default::default(),
@@ -1396,9 +1658,14 @@ mod tests {
         assert!(intake_rx.try_recv().is_err());
     }
 
+    /// A layer's [`crate::GenerateExt`]: the msgpack map `{"k": true}`.
+    const TEST_EXT: &[u8] = b"\x81\xa1k\xc3";
+
     /// Also: an HTTP layer's [`crate::RequestStart`] starts the request's
-    /// timing, so `e2e_latency` covers the layer's work too.
-    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool) {
+    /// timing, so `e2e_latency` covers the layer's work too; with `ext`, its
+    /// [`crate::GenerateExt`] reaches the request and leaves as the `ext`
+    /// buffer, which a request without one does not carry.
+    async fn assert_native_http_rid_echo(client_rid: &str, stream: bool, ext: bool) {
         let (intake_tx, intake_rx) = flume::unbounded();
         let (abort_tx, abort_rx) = flume::unbounded();
         let core = crate::api_server::handlers::CoreHandle::new(
@@ -1407,6 +1674,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -1430,15 +1698,25 @@ mod tests {
 
         let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
         let responder = tokio::spawn(async move {
-            let TmEvent::Intake { request, admission } = intake_rx.recv_async().await.unwrap()
+            let TmEvent::Intake {
+                mut request,
+                admission,
+            } = intake_rx.recv_async().await.unwrap()
             else {
                 panic!("HTTP generation must enter through core intake");
             };
             assert!(admission.try_accept());
-            let RequestKind::Generate(generate) = &request.kind else {
+            let RequestKind::Generate(generate) = &mut request.kind else {
                 panic!("/generate must submit a generation request");
             };
             assert_eq!(generate.input_ids.as_deref(), Some([1, 2].as_slice()));
+            let buffers = generate.take_buffers();
+            let ext_bytes = match crate::message::buffers::find(&buffers, "ext").map(|b| &b.store) {
+                Some(BufferStore::Inline(BufferData::U8(bytes))) => Some(bytes.clone()),
+                None => None,
+                Some(store) => panic!("ext must be inline bytes: {store:?}"),
+            };
+            assert_eq!(ext_bytes.as_deref(), ext.then_some(TEST_EXT));
             let rid = request.rid.clone();
             if stream {
                 request
@@ -1471,13 +1749,17 @@ mod tests {
         });
 
         let layer_work = Duration::from_secs(5);
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method("POST")
             .uri("/generate")
             .header("content-type", "application/json")
             .extension(crate::RequestStart(
                 Instant::now().checked_sub(layer_work).unwrap(),
-            ))
+            ));
+        if ext {
+            request = request.extension(crate::GenerateExt(TEST_EXT.to_vec()));
+        }
+        let request = request
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
                     "rid": client_rid,
@@ -1534,14 +1816,14 @@ mod tests {
 
     #[tokio::test]
     async fn unary_http_generate_round_trips_through_frontend_handle() {
-        assert_native_http_rid_echo("client-rid", false).await;
+        assert_native_http_rid_echo("client-rid", false, true).await;
     }
 
     #[tokio::test]
     async fn long_rids_round_trip_through_unary_and_streaming_http() {
         for client_rid in ["x".repeat(200), "é".repeat(128)] {
             for stream in [false, true] {
-                assert_native_http_rid_echo(&client_rid, stream).await;
+                assert_native_http_rid_echo(&client_rid, stream, false).await;
             }
         }
     }
@@ -1573,6 +1855,7 @@ mod tests {
                 request_log: None,
                 generate_validator: None,
                 abort_hook: None,
+                thread_panics: Default::default(),
             },
         );
         let state = Arc::new(AppState {
@@ -1643,7 +1926,7 @@ mod tests {
     /// whether that value is marked defaulted.
     async fn submitted_max_new_tokens(
         server_args: crate::message::config::ServerArgs,
-        body: serde_json::Value,
+        body: impl ToString,
         items: usize,
     ) -> Vec<(Option<i64>, bool)> {
         let (intake_tx, intake_rx) = flume::unbounded();
@@ -1653,6 +1936,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -1698,7 +1982,13 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let response = routes().with_state(state).oneshot(request).await.unwrap();
+        // As the app serves it, with no body limit.
+        let response = routes()
+            .layer(axum::extract::DefaultBodyLimit::disable())
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         responder.await.unwrap()
     }
@@ -1715,6 +2005,7 @@ mod tests {
             crate::api_server::handlers::CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Default::default(),
@@ -1812,6 +2103,31 @@ mod tests {
                 );
             }
         }
+        // A layer's GenerateExt is for one request: on a batch it is the
+        // server's error, logged as one.
+        let logs = crate::utils::logging::capture_logs();
+        let request = Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header("content-type", "application/json")
+            .extension(crate::GenerateExt(TEST_EXT.to_vec()))
+            .body(Body::from(r#"{"text": ["a", "b"]}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let message = "a batch /generate body cannot carry a GenerateExt";
+        assert_eq!(
+            parse(std::str::from_utf8(&bytes).unwrap())["error"]["message"],
+            message
+        );
+        let rejections = logs.rejections();
+        assert!(
+            matches!(rejections.as_slice(), [line] if line.contains("ERROR") && line.contains(message)),
+            "{rejections:?}"
+        );
         // A mode Python reads as unset passes.
         for body in [
             serde_json::json!({"text": "hi", "sampling_logprobs_mode": null}),
@@ -1845,6 +2161,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -1952,6 +2269,36 @@ mod tests {
                 submitted_max_new_tokens(server_args, body.clone(), expected.len()).await;
             assert_eq!(submitted, expected, "{body}");
         }
+    }
+
+    /// A million `input_ids` are parsed and decoded on the blocking pool, so
+    /// the async worker runs its other tasks on time meanwhile.
+    #[tokio::test]
+    async fn a_large_body_does_not_stall_the_worker() {
+        let ids = vec!["7"; 1 << 20].join(",");
+        let body = format!(r#"{{"input_ids": [{ids}]}}"#);
+        let done = Arc::new(AtomicBool::new(false));
+        let ticker = tokio::spawn({
+            let done = done.clone();
+            async move {
+                let mut worst = Duration::ZERO;
+                while !done.load(Ordering::Relaxed) {
+                    let start = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    worst = worst.max(start.elapsed());
+                }
+                worst
+            }
+        });
+        tokio::task::yield_now().await;
+        let submitted = submitted_max_new_tokens(Default::default(), body, 1).await;
+        done.store(true, Ordering::Relaxed);
+        let worst = ticker.await.unwrap();
+        assert_eq!(submitted, vec![(Some(128), true)]);
+        assert!(
+            worst < Duration::from_millis(200),
+            "the ticker stalled {worst:?}"
+        );
     }
 
     /// An omitted `max_new_tokens` takes the launch default, beneath the
@@ -2109,7 +2456,9 @@ mod tests {
     /// anything is submitted, a batch's valid items included: native
     /// `/generate` with its 400 (a stream's error frame), and the OpenAI
     /// routes with their 400, unary even for a stream, as Python answers the
-    /// tokenizer manager's `ValueError` before the stream starts.
+    /// tokenizer manager's `ValueError` before the stream starts. A generate
+    /// hook sees each native request, every item of a batch, fail once with
+    /// the status and message the client gets.
     #[tokio::test]
     async fn generate_validator_refuses_every_ingress_before_submission() {
         let native = serde_json::json!({"code": 400, "message": "top_logprobs_num 2"});
@@ -2143,7 +2492,9 @@ mod tests {
                 "stream": stream,
             })
         };
-        for (uri, body, status, error) in [
+        // The last field: how many requests a generate hook sees fail, each
+        // with the client's status and message (one per native batch item).
+        for (uri, body, status, error, hook_failures) in [
             (
                 "/generate",
                 generate(
@@ -2153,6 +2504,7 @@ mod tests {
                 ),
                 StatusCode::BAD_REQUEST,
                 &native,
+                2,
             ),
             (
                 "/generate",
@@ -2163,26 +2515,31 @@ mod tests {
                 ),
                 StatusCode::OK,
                 &native_stream,
+                2,
             ),
             (
                 "/generate",
                 generate(serde_json::json!("x"), serde_json::json!(2), false),
                 StatusCode::BAD_REQUEST,
                 &native,
+                1,
             ),
             (
                 "/v1/completions",
                 completion(false),
                 StatusCode::BAD_REQUEST,
                 &openai,
+                0,
             ),
             (
                 "/v1/completions",
                 completion(true),
                 StatusCode::BAD_REQUEST,
                 &openai,
+                0,
             ),
         ] {
+            let hook = TopPHook::default();
             let (intake_tx, intake_rx) = flume::unbounded();
             let core = crate::api_server::handlers::CoreHandle::new(
                 intake_tx,
@@ -2190,6 +2547,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2210,7 +2568,7 @@ mod tests {
                 }),
                 generation_policy: GenerationPolicy::default(),
                 chat_formatter: None,
-                generate_hook: None,
+                generate_hook: Some(Arc::new(hook.clone())),
                 openai_chat: None,
             });
             let case = format!("{uri} {body}");
@@ -2241,6 +2599,18 @@ mod tests {
             assert!(
                 intake_rx.is_empty(),
                 "{case}: an item reached the scheduler"
+            );
+            let failed: Vec<_> = hook
+                .log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["failed"].clone())
+                .collect();
+            assert_eq!(
+                failed,
+                vec![serde_json::json!([400, "top_logprobs_num 2"]); hook_failures],
+                "{case}"
             );
         }
     }
@@ -2302,6 +2672,7 @@ mod tests {
                 crate::api_server::handlers::CoreConfig {
                     response_capacity: 8,
                     response_activity: Default::default(),
+                    thread_panics: Default::default(),
                     startup_ready: true,
                     is_disaggregation: false,
                     mm_limits: Default::default(),
@@ -2587,6 +2958,7 @@ mod tests {
                     request_log: None,
                     generate_validator: None,
                     abort_hook: None,
+                    thread_panics: Default::default(),
                 },
             );
             let state = Arc::new(AppState {
@@ -2802,7 +3174,7 @@ mod tests {
         for frame in fixture["frames"].as_array().unwrap() {
             let framed =
                 frame_decode_batch_cols(&bytes(&frame["header"]), &[&bytes(&frame["data"])]);
-            let decoded = for_each_chunk(&framed[1..], |output| {
+            let decoded = for_each_chunk(&framed.slice(1..), |output| {
                 let rid = output.rid.as_str().to_owned();
                 outputs.entry(rid).or_default().push(output);
             });
@@ -3022,6 +3394,284 @@ mod tests {
         assert_eq!(decode_throughput(None, 3), None);
     }
 
+    /// The top-logprob keys outside the schema, as Python's TokenizerManager
+    /// writes them from the same frame (`testdata/frame_metadata.json`, built
+    /// by `prompt_logprob_batch`): byte for byte for each layout a client may
+    /// ask for, in place of the nested rows they replace.
+    #[test]
+    fn top_logprob_keys_match_python_byte_for_byte() {
+        use crate::message::request::FlatTopLogprobs;
+        let (case, events) = crate::api_server::core::frame_metadata_case("prompt_logprobs");
+        let flags = |prompt, output, b64| FlatTopLogprobs {
+            prompt,
+            output,
+            b64,
+        };
+        let render = |event: usize, flat: FlatTopLogprobs, finished: bool| {
+            let mut keys = TopLogprobKeys::new(true, 2, flat).unwrap();
+            let mut output = CoreOutput::from(events[event].clone());
+            keys.observe(&output);
+            let added = keys
+                .frame(&mut output, finished)
+                .map(|keys| json_string(&keys));
+            (added, output.meta_info("rid", None))
+        };
+        for (event, flat, expected) in [
+            (0, flags(false, false, false), "nested"),
+            (1, flags(true, false, false), "flat"),
+            (1, flags(true, false, true), "b64"),
+            (1, flags(true, true, false), "flat_output"),
+            (1, flags(true, true, true), "b64_output"),
+        ] {
+            let (added, meta_info) = render(event, flat, true);
+            assert_eq!(
+                added.as_deref(),
+                case["keys"][expected].as_str(),
+                "{expected}"
+            );
+            let nested_input = if flat.prompt { 0 } else { 3 };
+            assert_eq!(
+                meta_info.input_top_logprobs.len(),
+                nested_input,
+                "{expected}"
+            );
+            let nested_output = if flat.output { 0 } else { 1 };
+            assert_eq!(
+                meta_info.output_top_logprobs.len(),
+                nested_output,
+                "{expected}"
+            );
+        }
+        // Before the finished response a flat output table is not written,
+        // nor the nested one.
+        let (added, meta_info) = render(1, flags(false, true, false), false);
+        assert!(!added.unwrap().contains("output_top_logprobs"));
+        assert!(meta_info.output_top_logprobs.is_empty());
+        // Nothing outside the schema for a request with neither.
+        assert_eq!(render(2, flags(false, false, false), true).0, None);
+        // Rows of two widths have no flat layout: they stay nested.
+        let mut keys = TopLogprobKeys::new(true, 2, flags(true, false, true)).unwrap();
+        let mut output = CoreOutput {
+            extras: Some(Box::new(crate::message::response::ChunkExtras {
+                in_top_val: [-1.0f32, -2.0, -3.0][..].into(),
+                in_top_idx: [1, 2, 3][..].into(),
+                in_top_lens: vec![0, 2, 1],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        keys.observe(&output);
+        assert!(keys.frame(&mut output, true).is_none());
+        assert_eq!(output.meta_info("rid", None).input_top_logprobs.len(), 3);
+    }
+
+    /// The flat flags are request-level and read by truthiness, as Python's
+    /// `GenerateReqInput` reads them, with its two refusals.
+    #[tokio::test]
+    async fn flat_top_logprob_flags_follow_generate_req_input() {
+        use crate::message::request::FlatTopLogprobs;
+        let core = crate::api_server::handlers::CoreHandle::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            crate::api_server::handlers::CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                thread_panics: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                metadata: crate::api_server::handlers::CoreMetadata::default(),
+                metrics: None,
+                peer_endpoints: Vec::new(),
+                request_log: None,
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let server_args = crate::message::config::ServerArgs::default();
+        let state = AppState {
+            core,
+            generation_policy: GenerationPolicy::from(&server_args),
+            server_args: Arc::new(server_args),
+            chat_formatter: None,
+            generate_hook: None,
+            openai_chat: None,
+        };
+        let (requests, _) = generate_requests(
+            &state,
+            serde_json::json!({
+                "text": ["a", "b"],
+                "return_flat_raw_top_logprobs": 1,
+                "return_flat_raw_output_top_logprobs": "",
+                "return_flat_raw_top_logprobs_b64": true,
+            }),
+        )
+        .unwrap();
+        let expected = FlatTopLogprobs {
+            prompt: true,
+            output: false,
+            b64: true,
+        };
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.flat_top_logprobs == expected)
+        );
+        for (body, message) in [
+            (
+                serde_json::json!({"text": "a", "return_flat_raw_top_logprobs_b64": true}),
+                "return_flat_raw_top_logprobs_b64 requires return_flat_raw_top_logprobs or \
+                 return_flat_raw_output_top_logprobs.",
+            ),
+            (
+                serde_json::json!({
+                    "text": "a", "stream": true, "return_flat_raw_output_top_logprobs": true,
+                }),
+                "return_flat_raw_output_top_logprobs is only set on the finished response and \
+                 does not support stream=True.",
+            ),
+        ] {
+            let stream = body["stream"] == true;
+            let error = generate_requests(&state, body).unwrap_err();
+            assert_eq!(error, (StatusCode::BAD_REQUEST, message.to_owned(), stream));
+        }
+    }
+
+    /// Timing of a long prompt's top logprobs, decode and render, against the
+    /// nested rows every other family still takes (decoded by copy, rendered
+    /// one row at a time): `cargo test --release -p sglang-server
+    /// prompt_logprob_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, not a check"]
+    fn prompt_logprob_timing() {
+        use crate::message::request::FlatTopLogprobs;
+        use crate::message::response::{for_each_chunk, frame_decode_batch_cols};
+        use rmpv::Value;
+        use std::time::Instant;
+
+        const ROWS: usize = 32 * 1024;
+        const K: usize = 32;
+        let entries = ROWS * K;
+        let arr_u = |xs: &[u32]| Value::Array(xs.iter().map(|&x| Value::from(x)).collect());
+        let mut poslens = vec![0u32];
+        poslens.extend(std::iter::repeat_n(K as u32, ROWS));
+        let reqlens = [ROWS as u32 + 1];
+        // `input` puts the rows in the prompt family, with weights; else in
+        // the output family, as the nested path decodes every family.
+        let frame = |input: bool| {
+            let mut header = vec![
+                Value::Array(vec![Value::from("1")]),
+                Value::Array(vec![Value::Nil]),
+                arr_u(&[3]),
+                arr_u(&[0]),
+                arr_u(&[0]),
+                arr_u(&[0]),
+                arr_u(&[]),
+                arr_u(&[]),
+            ];
+            // out_top, in_top, out_tokids_lp, in_tokids_lp.
+            let with_rows = usize::from(input);
+            for family in 0..4 {
+                let rows = family == with_rows;
+                header.push(arr_u(if rows { &reqlens } else { &[] }));
+                header.push(arr_u(if rows { &poslens } else { &[] }));
+            }
+            header.extend([arr_u(&[]), arr_u(&[])]);
+            if input {
+                for _ in 0..6 {
+                    header.push(arr_u(&[]));
+                }
+                header.extend([
+                    Value::Binary(Vec::new()),
+                    arr_u(&[]),
+                    Value::Nil,
+                    arr_u(&[]),
+                ]);
+                header.push(Value::Array(vec![Value::from(entries as u32)]));
+            }
+            let mut bytes = Vec::new();
+            rmpv::encode::write_value(&mut bytes, &Value::Array(header)).unwrap();
+            let mut data: Vec<u8> = (0..entries)
+                .flat_map(|j| (-(j as f32) * 1e-3 - 0.1).to_le_bytes())
+                .collect();
+            data.extend((0..entries).flat_map(|j| ((j * 7919 % 200_000) as i32).to_le_bytes()));
+            if input {
+                data.extend((0..entries).flat_map(|j| (1.0 / (1 + j % K) as f32).to_le_bytes()));
+            }
+            frame_decode_batch_cols(&bytes, &[&data]).slice(1..)
+        };
+        let best = |runs: usize, mut run: Box<dyn FnMut() -> usize + '_>| {
+            let mut best = f64::MAX;
+            let mut len = 0;
+            for _ in 0..runs {
+                let start = Instant::now();
+                len = std::hint::black_box(run());
+                best = best.min(start.elapsed().as_secs_f64() * 1e3);
+            }
+            (best, len)
+        };
+        let decode = |body: &bytes::Bytes| {
+            let mut events = Vec::new();
+            assert!(for_each_chunk(body, |ev| events.push(ev)).ok);
+            CoreOutput::from(events.pop().unwrap())
+        };
+        let render = |output: &CoreOutput, flat: Option<FlatTopLogprobs>| {
+            let mut output = output.clone();
+            let logprob_keys = flat.and_then(|flat| {
+                let mut keys = TopLogprobKeys::new(true, K as i64, flat)?;
+                keys.observe(&output);
+                keys.frame(&mut output, true)
+            });
+            let frame = NativeFrame {
+                frame: output.frame("rid", None, None),
+                logprob_keys,
+                request_stats: None,
+                customized_info: ReportedCustomizedInfo::default(),
+                keys: None,
+            };
+            json_string(&frame).len()
+        };
+        let nested_frame = frame(false);
+        let prompt_frame = frame(true);
+        let (decode_nested, _) = best(
+            5,
+            Box::new(|| decode(&nested_frame).completion_tokens as usize),
+        );
+        let (decode_prompt, _) = best(
+            5,
+            Box::new(|| decode(&prompt_frame).completion_tokens as usize),
+        );
+        let nested = decode(&nested_frame);
+        let prompt = decode(&prompt_frame);
+        let flags = |prompt, b64| FlatTopLogprobs {
+            prompt,
+            output: false,
+            b64,
+        };
+        let (render_nested, nested_len) = best(5, Box::new(|| render(&nested, None)));
+        let (render_weighted, weighted_len) =
+            best(5, Box::new(|| render(&prompt, Some(flags(false, false)))));
+        let (render_flat, flat_len) =
+            best(5, Box::new(|| render(&prompt, Some(flags(true, false)))));
+        let (render_b64, b64_len) = best(5, Box::new(|| render(&prompt, Some(flags(true, true)))));
+        eprintln!("{ROWS} rows x K={K} ({entries} entries), best of 5:");
+        eprintln!("  decode, nested family (copy):            {decode_nested:8.2} ms");
+        eprintln!("  decode, prompt family + weights (slices): {decode_prompt:8.2} ms");
+        eprintln!(
+            "  render nested rows, no weights:          {render_nested:8.2} ms, {nested_len} bytes"
+        );
+        eprintln!(
+            "  render nested rows + nested weights:     {render_weighted:8.2} ms, {weighted_len} bytes"
+        );
+        eprintln!(
+            "  render flat + weights:                   {render_flat:8.2} ms, {flat_len} bytes"
+        );
+        eprintln!(
+            "  render flat b64 + weights:               {render_b64:8.2} ms, {b64_len} bytes"
+        );
+    }
+
     /// The serializer writes the generated one's keys, in its order, then a
     /// finished request's stats, then the hook's.
     #[test]
@@ -3040,6 +3690,7 @@ mod tests {
         let expected = json_string(&schema);
         let empty = NativeFrame {
             frame: schema.clone(),
+            logprob_keys: None,
             request_stats: Some(RequestStats::default()),
             customized_info: ReportedCustomizedInfo::default(),
             keys: Some(Box::default()),
@@ -3054,6 +3705,7 @@ mod tests {
         stats.insert("queue_time".into(), serde_json::json!(0.5));
         let added = NativeFrame {
             frame: schema,
+            logprob_keys: None,
             request_stats: Some(RequestStats(stats)),
             customized_info: ReportedCustomizedInfo::default(),
             keys: Some(Box::new(keys)),
@@ -3229,6 +3881,7 @@ mod tests {
             output_token_logprobs: 0,
             customized_info: CustomizedInfoState::default(),
             hook: None,
+            top_logprobs: None,
         };
         let (status, item) = drain_unary(&mut call, "client-rid", request).await;
         let value = serde_json::to_value(&item).unwrap();
@@ -3489,6 +4142,65 @@ mod tests {
         assert_eq!(v["error"]["message"], "media decode failed");
     }
 
+    /// A request that ends with no output tokens (a `max_new_tokens: 0`
+    /// scoring read, or a scheduler abort before the first token) still
+    /// carries `output_ids`, empty, on every frame shape, as Python's output
+    /// dict does: the unary body, a cumulative and an incremental stream's
+    /// terminal frame, and a batch item's frame.
+    #[tokio::test]
+    async fn zero_token_finish_keeps_empty_output_ids() {
+        let zero = |rid: u64, finish_reason: serde_json::Value| {
+            ResponseItem::Done(ChunkEvent {
+                rid: Rid::from(rid.to_string()),
+                prompt_tokens: 5,
+                finish_reason: serde_json::from_value(finish_reason).unwrap(),
+                ..Default::default()
+            })
+        };
+        let length_zero = serde_json::json!({"type": "length", "length": 0});
+
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(zero(20, length_zero.clone())).await.unwrap();
+        let (mut call, timing) = timed_call(20, rx);
+        let (status, item) = drain_unary(&mut call, "20", timing).await;
+        assert_eq!(status, StatusCode::OK);
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["output_ids"], serde_json::json!([]));
+        assert_eq!(v["meta_info"]["completion_tokens"], 0);
+        assert_eq!(v["meta_info"]["finish_reason"]["length"], 0);
+
+        for (incremental, with_index) in [(false, false), (true, false), (false, true)] {
+            let (tx, rx) = mpsc::channel(8);
+            let stream = generation_event_stream(vec![timed_call(21, rx)], incremental, with_index);
+            futures::pin_mut!(stream);
+            tx.send(zero(21, length_zero.clone())).await.unwrap();
+            let v = parse(&stream.next().await.unwrap());
+            assert_eq!(
+                v["output_ids"],
+                serde_json::json!([]),
+                "{incremental} {with_index}"
+            );
+            assert_eq!(v["meta_info"]["finish_reason"]["length"], 0);
+            assert_eq!(stream.next().await.unwrap(), "[DONE]");
+        }
+
+        // An abort before any token ends the stream on a frame with no ids.
+        let abort = serde_json::json!({
+            "type": "abort",
+            "message": "aborted before the first token",
+            "status_code": 503,
+            "err_type": "ServiceUnavailable"
+        });
+        let (tx, rx) = mpsc::channel(8);
+        let stream = generation_event_stream(vec![timed_call(22, rx)], false, false);
+        futures::pin_mut!(stream);
+        tx.send(zero(22, abort.clone())).await.unwrap();
+        let v = parse(&stream.next().await.unwrap());
+        assert_eq!(v["output_ids"], serde_json::json!([]));
+        assert_eq!(v["meta_info"]["finish_reason"], abort);
+        assert_eq!(stream.next().await.unwrap(), "[DONE]");
+    }
+
     /// `incremental=true`: each frame carries this step's **delta** text/output_ids,
     /// but `meta_info.completion_tokens` stays cumulative (matching Python), and
     /// so does the cached-token split, which a scheduler abort does not carry.
@@ -3651,10 +4363,11 @@ mod tests {
         }
     }
 
-    /// `json_body` accepts and rejects exactly what `Json<Value>` does, with
-    /// the same rejection text, and hands back the bytes it was sent.
+    /// `json_bytes` and the parse `decode_body` makes of them accept and
+    /// reject exactly what `Json<Value>` does, with the same rejection text,
+    /// and keep the bytes as sent.
     #[tokio::test]
-    async fn json_body_matches_the_json_extractor() {
+    async fn json_bytes_and_their_parse_match_the_json_extractor() {
         use axum::extract::FromRequest;
 
         let request = |content_type: Option<&str>, body: &'static str| {
@@ -3674,7 +4387,11 @@ mod tests {
             (Some("application/json"), "{\"text\": "),
             (Some("application/json"), "[1, 2"),
         ] {
-            let ours = json_body(&(), request(content_type, body)).await;
+            let ours = json_bytes(&(), request(content_type, body))
+                .await
+                .and_then(|raw| {
+                    Json::<serde_json::Value>::from_bytes(&raw).map(|Json(value)| (value, raw))
+                });
             let axums =
                 Json::<serde_json::Value>::from_request(request(content_type, body), &()).await;
             match (ours, axums) {
@@ -3708,6 +4425,7 @@ mod tests {
             CoreConfig {
                 response_capacity: 8,
                 response_activity: Default::default(),
+                thread_panics: Default::default(),
                 startup_ready: true,
                 is_disaggregation: false,
                 mm_limits: Vec::new(),

@@ -17,10 +17,12 @@ use crate::message::response::{
     CachedTokensDetails, ChunkEvent, ChunkExtras, ResponseItem, ResponseSink,
 };
 use crate::multi_modality::worker::MmProcessor;
+use crate::tokenizer_manager::channel::PushedCounters;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
 use crate::utils::error::Error;
 use crate::utils::fsm::RequestState;
+use crate::utils::threads::ThreadPanics;
 
 use super::control::PEER_ABORT_MAX_IN_FLIGHT;
 use super::frontend_state::FrontendState;
@@ -37,6 +39,8 @@ pub(crate) const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct CoreConfig {
     pub(crate) response_capacity: usize,
     pub(crate) response_activity: ActivityCounter,
+    /// The runtime's thread panics, which fail health.
+    pub(crate) thread_panics: Arc<ThreadPanics>,
     pub(crate) startup_ready: bool,
     pub(crate) is_disaggregation: bool,
     pub(crate) mm_limits: Vec<(String, usize)>,
@@ -66,6 +70,7 @@ pub(crate) struct CoreConfig {
 /// depend on the full launch-configuration object.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CoreMetadata {
+    pub(super) media_policy: sglang_mm::common::fetch::MediaPolicy,
     pub(super) model_path: String,
     pub(super) served_model_name: String,
     pub(super) tokenizer_path: String,
@@ -86,6 +91,7 @@ pub(crate) struct CoreMetadata {
     pub(super) incremental_streaming_output: bool,
     pub(super) allow_auto_truncate: bool,
     pub(super) skip_tokenizer_init: bool,
+    pub(super) external_encoder_handoff: bool,
     pub(super) deployment_info: crate::message::config::DeploymentInfo,
     pub(super) launch_server_info: Arc<serde_json::Map<String, serde_json::Value>>,
     pub(super) launch_model_info: Arc<serde_json::Map<String, serde_json::Value>>,
@@ -112,6 +118,7 @@ impl CoreMetadata {
 impl From<&ServerArgs> for CoreMetadata {
     fn from(args: &ServerArgs) -> Self {
         Self {
+            media_policy: args.media_policy.clone(),
             model_path: args.model_path.clone(),
             served_model_name: args.served_model_name.clone(),
             tokenizer_path: args.public_tokenizer_path.clone(),
@@ -132,6 +139,7 @@ impl From<&ServerArgs> for CoreMetadata {
             incremental_streaming_output: args.incremental_streaming_output,
             allow_auto_truncate: args.allow_auto_truncate,
             skip_tokenizer_init: args.skip_tokenizer_init,
+            external_encoder_handoff: args.external_encoder_handoff,
             deployment_info: args.deployment_info.clone(),
             launch_server_info: args.launch_server_info.0.clone(),
             launch_model_info: args.launch_model_info.0.clone(),
@@ -155,6 +163,7 @@ pub(super) struct CoreInner {
     pub(super) abort_tx: flume::Sender<AbortSource>,
     pub(super) response_capacity: usize,
     pub(super) response_activity: ActivityCounter,
+    pub(super) thread_panics: Arc<ThreadPanics>,
     pub(super) startup_ready: AtomicBool,
     /// `true` while Python runs its `--warmups` through this listener.
     pub(super) custom_warmups_pending: watch::Sender<bool>,
@@ -187,6 +196,9 @@ pub(super) struct CoreInner {
     pub(super) peer_abort_permits: tokio::sync::Semaphore,
     /// The pause flag and the model-facts cache; see `frontend_state`.
     pub(super) frontend: FrontendState,
+    /// The generation requests intake pushed to the local scheduler (see
+    /// [`CoreHandle::set_pushed_counters`]).
+    pub(super) pushed: OnceLock<Arc<PushedCounters>>,
 }
 
 impl CoreHandle {
@@ -203,6 +215,7 @@ impl CoreHandle {
                 abort_tx,
                 response_capacity: config.response_capacity,
                 response_activity: config.response_activity,
+                thread_panics: config.thread_panics,
                 startup_ready: AtomicBool::new(config.startup_ready),
                 custom_warmups_pending: watch::Sender::new(false),
                 is_disaggregation: config.is_disaggregation,
@@ -222,6 +235,7 @@ impl CoreHandle {
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
                 frontend: FrontendState::new(&metadata),
                 metadata,
+                pushed: OnceLock::new(),
             }),
         }
     }
@@ -265,6 +279,18 @@ impl CoreHandle {
         let _ = pending.wait_for(|pending| !*pending).await;
     }
 
+    /// Whether a runtime thread died of a panic: health answers 503 for good.
+    pub(crate) fn thread_panicked(&self) -> bool {
+        self.inner.thread_panics.thread_died()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_thread_death_for_test(&self) {
+        self.inner
+            .thread_panics
+            .record_thread_death("test-pool", &"injected panic");
+    }
+
     /// The request metrics, when enabled.
     pub(crate) fn metrics(&self) -> Option<&Arc<FrontendMetrics>> {
         self.inner.metrics.as_ref()
@@ -281,6 +307,21 @@ impl CoreHandle {
     /// resolves once none is left in flight. `force` skips that wait.
     pub(crate) fn begin_drain(&self, force: bool) {
         self.inner.drain.begin(force);
+    }
+
+    /// Report `pushed`, intake's count of the generation requests it pushed
+    /// to the local scheduler, in `/v1/loads`; set once, at boot.
+    pub(crate) fn set_pushed_counters(&self, pushed: Arc<PushedCounters>) {
+        let _ = self.inner.pushed.set(pushed);
+    }
+
+    /// `(requests, input tokens)` intake pushed to the local scheduler so far;
+    /// zeros when no count is wired.
+    pub(crate) fn pushed(&self) -> (u64, u64) {
+        self.inner
+            .pushed
+            .get()
+            .map_or((0, 0), |pushed| pushed.get())
     }
 
     /// Set the graceful-close timeout once, at boot; the first value wins.
