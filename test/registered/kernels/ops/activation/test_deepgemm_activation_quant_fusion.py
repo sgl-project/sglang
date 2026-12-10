@@ -20,6 +20,34 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-l
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
 
 
+@pytest.mark.parametrize(
+    "rows,intermediate_size,expected",
+    [
+        (8192, 256, True),
+        (32768, 512, True),
+        (65536, 1536, True),
+        (262144, 2048, True),
+        (294912, 512, True),
+        (65536, 8192, True),
+        (65537, 4096, False),
+        (294912, 8192, False),
+        (0, 512, False),
+        (4, 512, False),
+        (8191, 512, False),
+        (294913, 512, False),
+        (8192, 128, False),
+        (8192, 768, False),
+        (8192, 16384, False),
+    ],
+)
+def test_automatic_shape_selection_and_fallback(rows, intermediate_size, expected):
+    from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+        _is_fused_activation_quant_shape,
+    )
+
+    assert _is_fused_activation_quant_shape(rows, intermediate_size) is expected
+
+
 def _reference(x):
     activated = torch.empty(
         (x.shape[0], x.shape[1] // 2), device=x.device, dtype=x.dtype

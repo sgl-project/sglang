@@ -1647,8 +1647,6 @@ class Envs:
     # DeepGEMM
     # ===================================================================
     SGLANG_ENABLE_JIT_DEEPGEMM = EnvBool(True)
-    # Fuse clamped SwiGLU and BF16-rounded FP8 quantization in contiguous MoE.
-    SGLANG_DEEPGEMM_FUSE_ACTIVATION_QUANT = EnvBool(False)
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_DEEPGEMM = EnvBool(True)
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
     # Debug: cross-check every DeepGEMM matmul against the Triton kernel.

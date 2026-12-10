@@ -87,6 +87,26 @@ _masked_standard_layout_memory_budget_bytes: Optional[int] = None
 _masked_standard_layout_budget_is_all_rank = False
 
 
+def _is_fused_activation_quant_shape(num_rows: int, intermediate_size: int) -> bool:
+    """Enable the fused tail only over the measured prefill shape range.
+
+    Small/decode batches and unmeasured widths keep the original path. Width
+    is local to this MoE rank, after SwiGLU, rather than the model hidden size.
+    """
+    max_rows = 294912 if intermediate_size in (512, 2048) else 65536
+    return 8192 <= num_rows <= max_rows and intermediate_size in (
+        256,
+        512,
+        1024,
+        1536,
+        2048,
+        2560,
+        3072,
+        4096,
+        8192,
+    )
+
+
 @lru_cache(maxsize=1)
 def _is_h20() -> bool:
     # H20 and H20-3e are the only SM90 parts with 78 SMs.
@@ -534,18 +554,16 @@ class DeepGemmRunnerCore(MoeRunnerCore):
         dispose_tensor(hidden_states_scale)
 
         fused_bf16_quant = (
-            envs.SGLANG_DEEPGEMM_FUSE_ACTIVATION_QUANT.get()
-            and _is_cuda
+            _is_cuda
             and self.config.activation == "silu"
-            and self.swiglu_limit is not None
+            and self.swiglu_limit == 10.0
             and not self.config.silu_mul_keep_fp32
             and not self.use_swizzle
             and quant_info.w13_weight.dtype == torch.float8_e4m3fn
             and not quant_info.use_mxfp8
             and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
             and scale_block_size == 128
-            and 0 < N // 2 <= 8192
-            and (N // 2) % 256 == 0
+            and _is_fused_activation_quant_shape(all_tokens, N // 2)
         )
         if fused_bf16_quant:
             half_n = N // 2
