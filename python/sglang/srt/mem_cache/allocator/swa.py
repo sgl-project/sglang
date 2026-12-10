@@ -510,6 +510,25 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 seq_lens, seq_lens_cpu, last_loc
             )
 
+        # Atomic dual-pool capacity pre-check: popping full pages before SWA
+        # fails leaks the popped full pages on every retry. Gate both pools
+        # before either alloc_decode, as PagedTokenToKVPoolAllocator does.
+        bs = len(seq_lens)
+        if bs == 0:
+            return torch.empty((0,), dtype=torch.int64, device=self.device)
+
+        num_new_pages = get_num_new_pages(
+            seq_lens=seq_lens_cpu,
+            page_size=self.page_size,
+            decode=True,
+        )
+        allocators = (self.full_attn_allocator, self.swa_attn_allocator)
+        for allocator in allocators:
+            if max(bs, num_new_pages) > len(allocator.free_pages):
+                allocator.merge_and_sort_free()
+        if any(num_new_pages > len(allocator.free_pages) for allocator in allocators):
+            return None
+
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
 
         alloc_full_indices = self.full_attn_allocator.alloc_decode(
@@ -519,6 +538,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             seq_lens, seq_lens_cpu, swa_last_loc
         )
 
+        # Keep the defensive guard: a race or a non-paged allocator may still
+        # hand back None after the gate.
         if alloc_full_indices is None or alloc_swa_indices is None:
             return None
 
