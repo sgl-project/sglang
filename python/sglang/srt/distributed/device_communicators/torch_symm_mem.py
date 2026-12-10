@@ -127,19 +127,18 @@ class TorchSymmMemCommunicator:
             return
         self.disabled = False
 
-    def should_torch_symm_mem_allreduce(self, inp: torch.Tensor):
+    def fits_buffer(self, inp: torch.Tensor) -> bool:
         """
-        Fast-path eligibility check for a given tensor.
+        Whether a tensor can be staged in the symmetric-memory buffer.
 
         Conditions:
           - Communicator must be enabled.
           - dtype must be bfloat16 (matches kernel + buffer dtype).
           - Total byte size must be 4-byte aligned (hardware requirement).
-          - Payload must be smaller than the symmetric-memory max size and,
-            when set, than SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.
+          - Payload must be smaller than the symmetric-memory max size.
 
-        Returns:
-            True if the symmetric-memory path can handle this tensor.
+        Callers that only reuse ``self.buffer`` use this check; it ignores
+        SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.
         """
         if self.disabled:
             return False
@@ -151,10 +150,24 @@ class TorchSymmMemCommunicator:
         # enforce 4-byte alignment
         if inp_size % 4 != 0:
             return False
-        max_size = self.max_size
-        if self.all_reduce_cap is not None:
-            max_size = min(max_size, self.all_reduce_cap)
-        return inp_size < max_size
+        return inp_size < self.max_size
+
+    def should_torch_symm_mem_allreduce(self, inp: torch.Tensor):
+        """
+        Fast-path eligibility check for a given tensor.
+
+        Requires ``fits_buffer(inp)`` and, when set, a payload smaller than
+        SGLANG_TORCH_SYMM_MEM_AR_MAX_MB.
+
+        Returns:
+            True if the symmetric-memory path can handle this tensor.
+        """
+        if not self.fits_buffer(inp):
+            return False
+        return (
+            self.all_reduce_cap is None
+            or inp.numel() * inp.element_size() < self.all_reduce_cap
+        )
 
     def all_reduce(
         self, inp: torch.Tensor, *, out: Optional[torch.Tensor] = None

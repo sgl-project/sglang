@@ -51,6 +51,11 @@ class TestTorchSymmMemLimits(CustomTestCase):
         comm = _communicator(cap=1 << 20, max_size=4096)
         self.assertFalse(comm.should_torch_symm_mem_allreduce(_rows(4096)))
 
+    def test_cap_keeps_buffer_reuse(self):
+        comm = _communicator(cap=4096, max_size=1 << 20)
+        self.assertTrue(comm.fits_buffer(_rows(8192)))
+        self.assertFalse(comm.should_torch_symm_mem_allreduce(_rows(8192)))
+
     def test_two_shot_switch_selects_the_kernel(self):
         for force, expected in (
             (False, "multimem_all_reduce_"),
