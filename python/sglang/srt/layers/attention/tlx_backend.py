@@ -158,15 +158,18 @@ class TlxAttnBackend(AiterAttnBackend):
             reason = self._tlx_failed_configs.get(self._config_key(tlx_args))
         if reason is None:
             try:
-                result = self._tlx_attention(**tlx_args)
+                kernel = self._run_specialized_attention(forward_mode, phase, tlx_args)
+                if kernel is None:
+                    self._tlx_attention(**tlx_args)
+                    kernel = "unified"
             except (CompilationError, OutOfResources) as error:
                 # Raised before the attention output is complete; AITER rewrites it.
                 config = self._config_key(tlx_args)
                 reason = f"cannot build the uTLX kernel for {config}: {error}"
                 self._tlx_failed_configs[config] = reason
             else:
-                self._log_dispatch(forward_mode, tlx_args)
-                return result
+                self._log_dispatch(forward_mode, kernel, tlx_args)
+                return tlx_args["out"]
         self._warn_fallback(reason)
         return super()._run_unified_attention(
             forward_mode=forward_mode,
@@ -197,6 +200,56 @@ class TlxAttnBackend(AiterAttnBackend):
         )
 
     @staticmethod
+    def _run_specialized_attention(forward_mode: ForwardMode, phase: str, args):
+        if args["q"].dtype is not torch.bfloat16 or not args["causal"]:
+            return None
+        left, right = args["window_size"]
+        if right != 0 and (left, right) != (-1, -1):
+            return None
+        window = left + 1
+        common = dict(
+            q=args["q"],
+            k=args["k"],
+            v=args["v"],
+            out=args["out"],
+            block_table=args["block_table"],
+            max_seqlen_k=args["max_seqlen_k"],
+            window=window,
+            k_scale=args.get("k_descale"),
+            v_scale=args.get("v_descale"),
+        )
+        if forward_mode.is_decode() or forward_mode.is_target_verify():
+            from sglang.kernels.ops.attention.tlx import gfx1250_decode
+
+            decode_args = dict(
+                **common,
+                seq_lens=args["seqused_k"],
+                query_length=args["max_seqlen_q"],
+            )
+            if gfx1250_decode.unsupported_reason(**decode_args) is None:
+                gfx1250_decode.paged_decode(
+                    **decode_args, softmax_scale=args["softmax_scale"]
+                )
+                return "paged_decode"
+        elif phase != "decode":
+            from sglang.kernels.ops.attention.tlx import gfx1250_prefill
+
+            if (
+                gfx1250_prefill.unsupported_reason(
+                    **common, softmax_scale=args["softmax_scale"]
+                )
+                is None
+            ):
+                gfx1250_prefill.paged_prefill(
+                    **common,
+                    cu_seqlens_q=args["cu_seqlens_q"],
+                    seqused_k=args["seqused_k"],
+                    max_seqlen_q=args["max_seqlen_q"],
+                )
+                return "paged_prefill"
+        return None
+
+    @staticmethod
     def _phase(forward_mode: ForwardMode, max_seqlen_q: int, window_left: int) -> str:
         if (
             forward_mode.is_decode_or_idle()
@@ -208,9 +261,10 @@ class TlxAttnBackend(AiterAttnBackend):
             return "prefill_window"
         return "prefill_long" if max_seqlen_q >= LONG_PREFILL_MIN_Q else "prefill_short"
 
-    def _log_dispatch(self, forward_mode: ForwardMode, kwargs):
+    def _log_dispatch(self, forward_mode: ForwardMode, kernel: str, kwargs):
         # Host-side metadata only; under graph capture this runs once per captured shape.
         key = (
+            kernel,
             forward_mode.name.lower(),
             tuple(kwargs["window_size"]),
             kwargs["q"].dtype,
@@ -221,11 +275,12 @@ class TlxAttnBackend(AiterAttnBackend):
         if key not in self._tlx_dispatched:
             self._tlx_dispatched.add(key)
             logger.info(
-                "uTLX attention: kernel=unified mode=%s window=%s q=%s%s kv=%s%s",
+                "uTLX attention: kernel=%s mode=%s window=%s q=%s%s kv=%s%s",
                 key[0],
                 key[1],
                 key[2],
-                tuple(key[4]),
                 key[3],
                 tuple(key[5]),
+                key[4],
+                tuple(key[6]),
             )

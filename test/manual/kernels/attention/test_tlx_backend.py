@@ -58,7 +58,7 @@ class TestTlxBackend(CustomTestCase):
 
     def case(self, qlens, klens, window=-1):
         args, reference = make_paged_case(
-            fp8=True, qlens=qlens, klens=klens, window=window
+            fp8=True, qlens=qlens, klens=klens, window=window, softmax_scale=0.125
         )
         backend = object.__new__(TlxAttnBackend)
         backend._tlx_attention = unified_attention
@@ -169,8 +169,9 @@ class TestTlxBackend(CustomTestCase):
                 )
                 self.assert_accuracy(output, reference)
                 self.assertFalse(backend._tlx_fallback_reasons)
+                kernel = "unified" if window == 31 else "paged_prefill"
                 self.assertTrue(
-                    any(key[0] == "extend" for key in backend._tlx_dispatched)
+                    any(key[0] == kernel for key in backend._tlx_dispatched)
                 )
 
     def test_dflash_verify(self):
@@ -187,7 +188,7 @@ class TestTlxBackend(CustomTestCase):
                 self.assert_accuracy(output, reference)
                 self.assertFalse(backend._tlx_fallback_reasons)
                 self.assertTrue(
-                    any(key[0] == "target_verify" for key in backend._tlx_dispatched)
+                    any(key[0] == "paged_decode" for key in backend._tlx_dispatched)
                 )
 
     def test_decode_with_fp8_cache(self):
@@ -198,7 +199,9 @@ class TestTlxBackend(CustomTestCase):
         )
         self.assert_accuracy(output, reference)
         self.assertFalse(backend._tlx_fallback_reasons)
-        self.assertTrue(any(key[0] == "decode" for key in backend._tlx_dispatched))
+        self.assertTrue(
+            any(key[0] == "paged_decode" for key in backend._tlx_dispatched)
+        )
 
     def test_fp8_decode_fallback_quantizes_queries_for_aiter(self):
         backend, batch, layer, args, _ = self.case((1, 1), (71, 2051))
@@ -355,17 +358,18 @@ class TestTlxBackend(CustomTestCase):
         args["q_descale"] = None
         expected = torch.empty_like(args["out"])
         aiter_attention(**(args | {"out": expected}))
+        # This prefill reaches the specialized kernel before the unified one.
         failing = patch.object(
             backend,
-            "_tlx_attention",
+            "_run_specialized_attention",
             side_effect=OutOfResources(2**20, 2**18, "shared memory"),
         )
-        with failing as tlx_attention:
+        with failing as specialized:
             for _ in range(2):
                 args["out"].zero_()
                 backend._run_unified_attention(forward_mode=ForwardMode.EXTEND, **args)
                 torch.testing.assert_close(args["out"], expected)
-        tlx_attention.assert_called_once()
+        specialized.assert_called_once()
         self.assertEqual(len(backend._tlx_failed_configs), 1)
         self.assertTrue(
             any("cannot build" in reason for reason in backend._tlx_fallback_reasons)

@@ -34,6 +34,12 @@ implementation. The adapter inherits AITER's cache writes, metadata
 construction and graph lifecycle. Calls outside the kernel's contract, such as
 attention softcapping, delegate to AITER with a one-time warning.
 
+For BF16 queries with head dimension 64, GQA 8, and a compatible 16- or
+64-token KV page layout, the backend tries `gfx1250_prefill.paged_prefill`
+and `gfx1250_decode.paged_decode`. The latter handles decode and fixed
+7- or 8-query speculative verification. Other supported shapes use
+`paged.unified_attention`. The dispatch log identifies the selected kernel.
+
 `SGLANG_TLX_PHASES` selects the phases eligible to run on uTLX. The phases
 are `decode` (decode and speculative verification),
 `prefill_window` (sliding-window prefill), `prefill_short` and `prefill_long`
@@ -68,6 +74,8 @@ GPU:
 ```bash
 python -m pytest -q \
   test/manual/kernels/attention/test_tlx_paged_attention.py \
+  test/manual/kernels/attention/test_tlx_gfx1250_prefill.py \
+  test/manual/kernels/attention/test_tlx_gfx1250_decode.py \
   test/manual/kernels/attention/test_tlx_backend.py
 ```
 
