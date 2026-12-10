@@ -323,6 +323,75 @@ IMAGE_TOKEN = "<|vision_start|><|image_pad|><|vision_end|>"
 
 
 class TestImagePromptTokenization(CustomTestCase):
+    @staticmethod
+    def _make(encode):
+        processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
+        processor.uses_media_artifacts_without_cache = True
+        processor._tokenizer = SimpleNamespace(encode=encode)
+        processor.mm_tokens = SimpleNamespace(
+            image_token=IMAGE_TOKEN,
+            image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
+        )
+        processor.io_executor = ThreadPoolExecutor(max_workers=1)
+        return processor
+
+    @staticmethod
+    def _process(processor):
+        return processor.process_mm_data_async(
+            image_data=["image"],
+            input_text=f"look {IMAGE_TOKEN}",
+            request_obj=SimpleNamespace(
+                video_data=None, audio_data=None, mm_content_hashes=None
+            ),
+        )
+
+    def _encodes_after_request_ends_early(self, prepare, expected_error, cancel):
+        """Run one request whose tokenization is still queued behind other work
+        when the request ends, and return the prompts encoded afterwards."""
+        encoded = []
+        pool_released = threading.Event()
+
+        async def run():
+            processor = self._make(lambda text: encoded.append(text) or [7])
+            processor.io_executor.submit(pool_released.wait, 5)
+            try:
+                with patch.object(
+                    processor, "prepare_media_artifacts_without_cache", prepare
+                ):
+                    request = asyncio.ensure_future(self._process(processor))
+                    if cancel:
+                        await asyncio.sleep(0)
+                        request.cancel()
+                    with self.assertRaises(expected_error):
+                        await request
+            finally:
+                pool_released.set()
+                processor.io_executor.shutdown(wait=True)
+
+        asyncio.run(run())
+        return encoded
+
+    def test_queued_tokenization_is_dropped_when_image_preparation_fails(self):
+        async def prepare(image_data, *, content_hashes=None):
+            raise ValueError("bad image")
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(prepare, ValueError, cancel=False),
+            [],
+        )
+
+    def test_queued_tokenization_is_dropped_when_the_request_is_cancelled(self):
+        async def prepare(image_data, *, content_hashes=None):
+            await asyncio.Event().wait()
+
+        self.assertEqual(
+            self._encodes_after_request_ends_early(
+                prepare, asyncio.CancelledError, cancel=True
+            ),
+            [],
+        )
+
     def test_prompt_is_tokenized_in_a_thread_while_images_are_prepared(self):
         """A long prompt takes tens of milliseconds to tokenize:
         on the event loop, after the image work, every request waits that long."""
@@ -348,18 +417,7 @@ class TestImagePromptTokenization(CustomTestCase):
                 composed_prompts.append(prompt)
                 return "composed"
 
-            processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
-            processor.mm_preprocess_cache = SimpleNamespace(enabled=False)
-            processor.uses_media_artifacts_without_cache = True
-            processor._tokenizer = SimpleNamespace(encode=encode)
-            processor.mm_tokens = SimpleNamespace(
-                image_token=IMAGE_TOKEN,
-                image_token_regex=re.compile(re.escape(IMAGE_TOKEN) + "|<image>"),
-            )
-            processor.io_executor = ThreadPoolExecutor(max_workers=1)
-            request = SimpleNamespace(
-                video_data=None, audio_data=None, mm_content_hashes=None
-            )
+            processor = self._make(encode)
             try:
                 with (
                     patch.object(
@@ -367,11 +425,7 @@ class TestImagePromptTokenization(CustomTestCase):
                     ),
                     patch.object(processor, "compose_image_artifacts", compose),
                 ):
-                    return await processor.process_mm_data_async(
-                        image_data=["image"],
-                        input_text=f"look {IMAGE_TOKEN}",
-                        request_obj=request,
-                    )
+                    return await self._process(processor)
             finally:
                 processor.io_executor.shutdown(wait=False)
 

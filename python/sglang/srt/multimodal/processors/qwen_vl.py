@@ -1258,9 +1258,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 else None
             ),
         )
-        artifacts = await prepare_artifacts(
-            image_data, content_hashes=getattr(request_obj, "mm_content_hashes", None)
-        )
+        try:
+            artifacts = await prepare_artifacts(
+                image_data,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+        except BaseException:
+            # A failed or cancelled request must not keep its tokenization queued.
+            prompt_ids_future.cancel()
+            raise
         prompt_ids = await asyncio.wrap_future(prompt_ids_future)
         if prompt_ids is not None:
             composed = self.compose_image_artifacts(prompt_ids, artifacts)
