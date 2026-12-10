@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/moe/gfx950.py at 264d457af (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/moe/gfx950.py at 6f4f919e0 (MIT); see kernels/README.md.
 """BF16 routed MoE on gfx950, built on the shared ``tlx.ops.mm`` register core.
 
 One call runs: local-expert block alignment, the stage-1 gate/up dual-B GEMM with fused SiLU

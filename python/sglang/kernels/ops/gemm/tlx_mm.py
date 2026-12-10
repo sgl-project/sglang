@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/mm/gfx950.py at 264d457af (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/mm/gfx950.py at 6f4f919e0 (MIT); see kernels/README.md.
 """gfx950 GEMM implementation for :func:`triton.tlx.ops.mm`.
 
 The single public entry dispatches to reusable LocalSplitU, persistent,

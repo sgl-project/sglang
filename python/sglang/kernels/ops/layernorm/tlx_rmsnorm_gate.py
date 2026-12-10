@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/fused/rmsnorm_gate/gfx950.py at 264d457af (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/fused/rmsnorm_gate/gfx950.py at 6f4f919e0 (MIT); see kernels/README.md.
 """Per-head weightless RMSNorm times a sigmoid gate, on gfx950.
 
 For 64-element heads, ``y = bf16(x * rstd * sigmoid(g))`` with ``rstd = 1 / sqrt(sum(x * x) / 64 + eps)`` per head,

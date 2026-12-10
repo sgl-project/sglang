@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/router_gemm/gfx950.py at 264d457af (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/router_gemm/gfx950.py at 6f4f919e0 (MIT); see kernels/README.md.
 """FP32 MoE router logits ``x.float() @ weight.T`` for a BF16 ``x`` and an FP32 ``weight``, on gfx950.
 
 gfx950 has no TF32 matrix instruction, and FP32 MFMA runs at a sixteenth of the BF16 rate. Every product here is
@@ -24,6 +24,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 GEMV_MAX_TOKENS = 9
 # Element offsets at or past this need 64-bit row offsets.
@@ -118,7 +119,8 @@ def _gemv_kernel(X, W, OUT, stride_x, N: tl.constexpr, K: tl.constexpr, BLOCK_N:
 
 @triton.jit
 def _mfma_kernel(X, W, P, M, stride_x, N: tl.constexpr, K: tl.constexpr, K_PER_SPLIT: tl.constexpr,
-                 BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, ROW64: tl.constexpr):
+                 BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, ROW64: tl.constexpr,
+                 ACCUM_K: tl.constexpr):
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     pid_m = tl.program_id(2)
@@ -126,7 +128,15 @@ def _mfma_kernel(X, W, P, M, stride_x, N: tl.constexpr, K: tl.constexpr, K_PER_S
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     m_mask = offs_m < M
     rows = offs_m.to(tl.int64) if ROW64 else offs_m
-    acc = mfma_tile(X, W, rows, m_mask, offs_n, pid_k, stride_x, K, K_PER_SPLIT, BLOCK_M, BLOCK_N, BLOCK_K)
+    if ACCUM_K:
+        groups: tl.constexpr = K_PER_SPLIT // ACCUM_K
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for group in range(groups):
+            partial = mfma_tile(X, W, rows, m_mask, offs_n, pid_k * groups + group, stride_x, K, ACCUM_K, BLOCK_M,
+                                BLOCK_N, BLOCK_K)
+            acc = libdevice.add_rn(acc, partial)
+    else:
+        acc = mfma_tile(X, W, rows, m_mask, offs_n, pid_k, stride_x, K, K_PER_SPLIT, BLOCK_M, BLOCK_N, BLOCK_K)
     out_rows = (pid_k * M + rows).to(tl.int64) if ROW64 else pid_k * M + rows
     tl.store(P + out_rows[:, None] * N + offs_n[None, :], acc, mask=m_mask[:, None])
 
@@ -154,12 +164,12 @@ def router_gemm_partials(x, weight, out=None):
     if splits == 1:
         if out is None:
             out = torch.empty(T, E, device=x.device, dtype=torch.float32)
-        _mfma_kernel[grid](x, weight, out, T, x.stride(0), E, K, K, block_m, block_n, block_k, row64,
+        _mfma_kernel[grid](x, weight, out, T, x.stride(0), E, K, K, block_m, block_n, block_k, row64, 0,
                            num_warps=num_warps, num_stages=num_stages)
         return out, 1
     partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
     row64 = row64 or splits * T * E >= INT32_OFFSETS
-    _mfma_kernel[grid](x, weight, partials, T, x.stride(0), E, K, K // splits, block_m, block_n, block_k, row64,
+    _mfma_kernel[grid](x, weight, partials, T, x.stride(0), E, K, K // splits, block_m, block_n, block_k, row64, 0,
                        num_warps=num_warps, num_stages=num_stages)
     return partials, splits
 

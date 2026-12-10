@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/fused/moe_mxfp4_sort_quant/gfx950.py at 264d457af (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/fused/moe_mxfp4_sort_quant/gfx950.py at 6f4f919e0 (MIT); see kernels/README.md.
 """Decode-sized MXFP4 MoE prologue on gfx950: expert-aligned slot sort plus MXFP4 activation quantization in one launch.
 
 An A4W4 routed MoE with AITER's FlyDSL / asm stage-1 kernels needs, before its first GEMM: the slots sorted by local

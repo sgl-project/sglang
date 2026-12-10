@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/paged_attn/gfx950_decode.py at 264d457af (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/paged_attn/gfx950_decode.py at 6f4f919e0 (MIT); see kernels/README.md.
 """gfx950 paged-attention decode behind ``tlx.ops.paged_attention_decode``.
 
 Two-phase split-K decode, ported from the algorithm in ROCm/aiter
@@ -219,6 +219,8 @@ def _pa_decode_partition_kernel(
     STREAMING_KV: tl.constexpr,
     DIRECT_KV: tl.constexpr,
     KV_STAGES: tl.constexpr,
+    HEAD_PREFETCH: tl.constexpr,
+    K_OPERAND: tl.constexpr,
     STREAM_WARPS: tl.constexpr,
     GLUON_COMPAT: tl.constexpr,
     GLUON_K_LOAD_LAYOUT: tl.constexpr,
@@ -275,7 +277,7 @@ def _pa_decode_partition_kernel(
     # follows Gluon and scales the score tile after QK.
     if GLUON_COMPAT:
         q = q.to(Kc.dtype.element_ty)
-    else:
+    elif not (HEAD_PREFETCH and DIRECT_KV):
         q = (q.to(tl.float32) * QK_SCALE).to(cdt)
     m_qpos = offs_m // GROUP_POW2  # query position per row
     vis_limit = ctx_len - QLEN  # min visible abs key index over rows (m_qpos >= 0)
@@ -597,8 +599,39 @@ def _pa_decode_partition_kernel(
             # tensor there, so every later layout conversion is the BF16 path's, on BF16 data.
             kv_layout: tl.constexpr = tlx.layout(shape=((8, 8, STREAM_WARPS), (8, BLOCK_N // (8 * STREAM_WARPS))),
                                                  stride=((8, HEAD_DIM, 8 * HEAD_DIM), (1, 8 * STREAM_WARPS * HEAD_DIM)))
+            dk_mfma: tl.constexpr = tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, 32], transposed=True,
+                                                        warps_per_cta=[1, STREAM_WARPS])
+            dk_rhs: tl.constexpr = tlx.dot_operand_layout(1, dk_mfma, k_width=8)
+        first_tile = 0
+        if HEAD_PREFETCH:
+            # Issue the first tile's page-table rows and K/V before Q's prescale (and its LDS layout change), so
+            # the Q load no longer waits ahead of the table load: Q, table and K/V latencies overlap.
+            physical = tl.load(BlockTables + seq * stride_bt_s +
+                               tl.where(start_page + row_page < end_page, start_page + row_page, end_page - 1) *
+                               stride_bt_p).to(tl.int64)
+            k_off = physical[:, None] * stride_kc_b + kv_head * stride_kc_h + row_in_page[:, None] * stride_kc_p + \
+                offs_d[None, :] * stride_kc_d
+            v_off = physical[:, None] * stride_vc_b + kv_head * stride_vc_h + row_in_page[:, None] * stride_vc_p + \
+                offs_d[None, :] * stride_vc_d
+            if K_OPERAND:
+                # K is required in the QK operand layout without the BF16 load-layout pin, so the compiler relays
+                # out the FP8 tensor before the upcast instead of the BF16 one; the MFMA instructions are the same.
+                kt = tlx.require_layout(
+                    tl.trans(tl.load(Kc + tl.max_contiguous(k_off, (1, 8)), cache_modifier=".cg").to(cdt)), dk_rhs,
+                    pin=False)
+            else:
+                kt = tl.trans(
+                    tlx.require_layout(
+                        tl.load(Kc + tl.max_contiguous(k_off, (1, 8)), cache_modifier=".cg").to(cdt), kv_layout))
+            v = tlx.require_layout(
+                tl.load(Vc + tl.max_contiguous(v_off, (1, 8)), cache_modifier=".cg").to(cdt), kv_layout)
+            q = (q.to(tl.float32) * QK_SCALE).to(cdt)
+            m_i, l_i, acc = _online_softmax_step(q, kt, v, m_i, l_i, acc, start_page, end_page, ctx_len, vis_limit,
+                                                 window, row_page, offs_n, m_qpos, PAGE_SIZE, BLOCK_N, PAGES_PER_TILE,
+                                                 HAS_WINDOW)
+            first_tile = 1
         # K/V go straight from HBM to registers; the loop pipeliner keeps KV_STAGES - 1 tiles in flight.
-        for tidx in tl.range(0, num_tiles, num_stages=KV_STAGES):
+        for tidx in tl.range(first_tile, num_tiles, num_stages=KV_STAGES):
             tile_page0 = start_page + tidx * PAGES_PER_TILE
             page_of_row = tile_page0 + row_page
             physical = tl.load(BlockTables + seq * stride_bt_s +
@@ -608,16 +641,22 @@ def _pa_decode_partition_kernel(
             v_off = physical[:, None] * stride_vc_b + kv_head * stride_vc_h + row_in_page[:, None] * stride_vc_p + \
                 offs_d[None, :] * stride_vc_d
             if KV_FP8:
-                k = tlx.require_layout(
-                    tl.load(Kc + tl.max_contiguous(k_off, (1, 8)), cache_modifier=".cg").to(cdt), kv_layout)
+                if K_OPERAND:
+                    kt = tlx.require_layout(
+                        tl.trans(tl.load(Kc + tl.max_contiguous(k_off, (1, 8)), cache_modifier=".cg").to(cdt)), dk_rhs,
+                        pin=False)
+                else:
+                    kt = tl.trans(
+                        tlx.require_layout(
+                            tl.load(Kc + tl.max_contiguous(k_off, (1, 8)), cache_modifier=".cg").to(cdt), kv_layout))
                 v = tlx.require_layout(
                     tl.load(Vc + tl.max_contiguous(v_off, (1, 8)), cache_modifier=".cg").to(cdt), kv_layout)
             else:
-                k = tl.load(Kc + k_off, cache_modifier=".cg")
+                kt = tl.trans(tl.load(Kc + k_off, cache_modifier=".cg"))
                 v = tl.load(Vc + v_off, cache_modifier=".cg")
-            m_i, l_i, acc = _online_softmax_step(q, tl.trans(k), v, m_i, l_i, acc, tile_page0, end_page, ctx_len,
-                                                 vis_limit, window, row_page, offs_n, m_qpos, PAGE_SIZE, BLOCK_N,
-                                                 PAGES_PER_TILE, HAS_WINDOW)
+            m_i, l_i, acc = _online_softmax_step(q, kt, v, m_i, l_i, acc, tile_page0, end_page, ctx_len, vis_limit,
+                                                 window, row_page, offs_n, m_qpos, PAGE_SIZE, BLOCK_N, PAGES_PER_TILE,
+                                                 HAS_WINDOW)
 
     has_kv = l_i > 0.0
     if STREAMING_KV:
@@ -994,6 +1033,8 @@ class PagedDecodeConfig:
     kv_layout: str
     direct_kv: bool = False
     kv_stages: int = 1
+    head_prefetch: bool = False
+    k_operand: bool = False
 
     @property
     def fused(self):
@@ -1106,6 +1147,7 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
     # and from 16 sequence x KV-head programs a 256-key tile with ~512 programs beats the 64-key, 3-stage plan (tuned on
     # MI350X, page 16, contexts 2K-30K under a 32K plan bound, batch 1-64).
     progs = num_seqs * num_kv_heads
+    window_spans = False
     fp8_direct = (direct_kv is None and key_cache.dtype == torch.float8_e4m3fn and kv_layout == "NHD" and not cache_5d
                   and head_dim == 64 and query_length == 1 and num_kv_heads <= 2 and not streaming_kv
                   and not gluon_compat and block_n is None and (sliding_window or progs >= 16))
@@ -1113,6 +1155,13 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
         auto_direct = False
         direct_kv = True
         block_n, kv_stages = (128, 2) if sliding_window and progs <= 16 else (256, 1)
+        # From 32 to 192 programs a window of up to 33 spans of 256 keys splits into those spans, so no split ends in a
+        # short tail tile, and from 96 programs walks them in 128-key tiles (tuned on MI350X at windows 2047-8191,
+        # batch 16-96; from 128 sequences the ~512-program plan below is faster).
+        window_keys = max_pages * page_size if max_context_len is None else min(max_context_len, max_pages * page_size)
+        window_spans = bool(sliding_window and 32 <= progs <= 192 and num_splits is None and window_keys <= 33 * 256)
+        if window_spans and progs >= 96:
+            block_n = 128
     elif auto_direct:
         direct_kv = True
         if num_kv_heads > 2:
@@ -1154,6 +1203,8 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
             num_splits = 32
         elif small_verify:
             num_splits = min(128, _next_pow2(512 // (num_seqs * num_kv_heads)))
+        elif window_spans:
+            num_splits = -(-window_keys // 256)
         elif fp8_direct:
             # ~512 programs and none walking more than ~64 tiles; a window caps this at one tile per split below.
             ctx_keys = max_pages * page_size if max_context_len is None else min(max_context_len, max_pages * page_size)
@@ -1192,6 +1243,12 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
         num_splits = max(2, num_splits)
     assert not (norm_gate and num_splits == 1), "the output norm and gate run in the split reduce"
 
+    # Sliding-window FP8 direct decode with a BF16 query: fetch the first tile before Q's prescale, and relayout K to
+    # the QK operand on its FP8 bytes (tuned on MI350X at window 2047, batch 9-64; full-attention layers and FP8
+    # queries keep the original schedule).
+    head_prefetch = k_operand = bool(fp8_direct and query_length == 1 and sliding_window
+                                     and query.dtype == torch.bfloat16)
+
     if waves_per_eu is None and packed_qlen1:
         waves_per_eu = 2
     elif waves_per_eu is None:
@@ -1220,6 +1277,8 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
         kv_layout=kv_layout,
         direct_kv=bool(direct_kv),
         kv_stages=kv_stages or 1,
+        head_prefetch=head_prefetch,
+        k_operand=k_operand,
     )
 
 
@@ -1297,6 +1356,8 @@ def pa_decode_tlx(output,  # [num_tokens, num_q_heads, HEAD_DIM]
     else:
         assert isinstance(config, PagedDecodeConfig)
         assert config.query_length == query_length
+        assert not config.head_prefetch or (config.direct_kv and kv_fp8 and query.dtype == torch.bfloat16), (
+            "head_prefetch needs the direct-load plan, an FP8 K/V cache and a BF16 query")
         assert num_splits is None or config.num_splits == num_splits
         assert num_warps is None or config.num_warps == num_warps
         assert waves_per_eu is None or config.waves_per_eu == waves_per_eu
@@ -1421,6 +1482,8 @@ def pa_decode_tlx(output,  # [num_tokens, num_q_heads, HEAD_DIM]
         STREAMING_KV=streaming_kv,
         DIRECT_KV=config.direct_kv,
         KV_STAGES=config.kv_stages,
+        HEAD_PREFETCH=config.head_prefetch,
+        K_OPERAND=config.k_operand,
         STREAM_WARPS=num_warps,
         GLUON_COMPAT=gluon_compat,
         GLUON_K_LOAD_LAYOUT=_make_gluon_k_load_layout(page_size),
