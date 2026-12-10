@@ -305,57 +305,94 @@ inline void parallel_for(int n, const func_t& f) {
 #endif
 }
 
-// for 1d parallel, use `actual_nth`
-// for 2d parallel, use even nths, e.g. 43->42
-int inline adjust_num_threads(int m) {
-  int actual_nth = at::get_num_threads();
-  if (m == 1) {
-    return actual_nth;
-  }
-  return std::max(1, (actual_nth >> 1) * 2);
-}
-
-// 2D thread partition preferring square tiles; falls back to 1D split over N when m <= 1.
-// n_scale weights the N dimension for paired-N kernels (e.g., gate+up = 2) so tile aspect ratio stays square.
+// Adaptive 2D/1D partition over [0, m) x [0, n) using the full OpenMP team
+// (never resizes the team via num_threads()). Picks the most balanced 2D grid
+// (tm * tn <= T, breaking ties by squareness with n_scale), and falls back to a
+// flat 1D split (<= 3 contiguous rectangles per thread) when 2D rounding inflates
+// max per-thread tiles by >10%.
 template <typename func_t>
 inline void parallel_2d(int m, int n, const func_t& f, int n_scale = 1) {
-  int nth = adjust_num_threads(m);
-  int nth_m = 1;
-  int nth_n = nth;
+  if (m <= 0 || n <= 0) {
+    return;
+  }
+#if defined(_OPENMP)
+  const int nth = at::get_num_threads();
+  const int total = m * n;
+  const int max_1d = div_up(total, nth);
 
-  if (m > 1) {
-    // [NOTE] thread blocking:
-    //   1) prefer square block per thread: TM * TN = T, BM / TM = (BN * n_scale) / TN
-    //   2) use even number of CPU cores
-    //   3) use all `num_threads` cores
-    float r = float(m) / (n * n_scale);
-    nth_m = std::min(m, static_cast<int>(std::ceil(std::sqrt(r * nth))));
-    for (; nth_m > 0; --nth_m) {
-      nth_n = nth / nth_m;
-      if (nth_m * nth_n == nth) {
-        break;
+  auto split = [](int len, int parts, int idx, int& begin, int& end) {
+    int q = len / parts;
+    int r = len % parts;
+    begin = idx * q + std::min(idx, r);
+    end = begin + q + (idx < r ? 1 : 0);
+  };
+
+  bool use_flat_1d = (m == 1 || n == 1 || total <= nth);
+  int nth_m = 1;
+  int nth_n = std::min(n, nth);
+
+  if (!use_flat_1d) {
+    int best_max = m * div_up(n, nth_n);
+    float best_aspect = 1e30f;
+    const int max_tm = std::min(m, nth);
+    for (int tm = 1; tm <= max_tm; ++tm) {
+      int tn = std::min(n, nth / tm);
+      if (tn <= 0) {
+        continue;
       }
+      int mx = div_up(m, tm) * div_up(n, tn);
+      float tile_m = static_cast<float>(m) / tm;
+      float tile_n = static_cast<float>(n * n_scale) / tn;
+      float aspect = tile_m > tile_n ? (tile_m / tile_n) : (tile_n / tile_m);
+      if (mx < best_max || (mx == best_max && aspect < best_aspect)) {
+        best_max = mx;
+        nth_m = tm;
+        nth_n = tn;
+        best_aspect = aspect;
+      }
+    }
+    if (best_max * 10 > max_1d * 11) {
+      use_flat_1d = true;
     }
   }
 
-#if defined(_OPENMP)
-#pragma omp parallel num_threads(nth)
+#pragma omp parallel
   {
-    int ith = omp_get_thread_num();
-    int ith_m = ith / nth_n;
-    int ith_n = ith % nth_n;
-
-    auto split = [](int total, int parts, int idx, int& begin, int& end) {
-      int q = total / parts;
-      int r = total % parts;
-      begin = idx * q + std::min(idx, r);
-      end = begin + q + (idx < r ? 1 : 0);
-    };
-
-    int begin_m, end_m, begin_n, end_n;
-    split(m, nth_m, ith_m, begin_m, end_m);
-    split(n, nth_n, ith_n, begin_n, end_n);
-    f(begin_m, end_m, begin_n, end_n);
+    const int ith = omp_get_thread_num();
+    const int active_nth = omp_get_num_threads();
+    if (use_flat_1d) {
+      int begin = 0, end = 0;
+      split(total, active_nth, ith, begin, end);
+      if (begin < end) {
+        int mb_first = begin / n;
+        int nb_first = begin % n;
+        int mb_last = (end - 1) / n;
+        int nb_last = (end - 1) % n + 1;
+        if (mb_first == mb_last) {
+          f(mb_first, mb_first + 1, nb_first, nb_last);
+        } else {
+          if (nb_first > 0) {
+            f(mb_first, mb_first + 1, nb_first, n);
+            ++mb_first;
+          }
+          if (nb_last == n) {
+            f(mb_first, mb_last + 1, 0, n);
+          } else {
+            if (mb_first < mb_last) {
+              f(mb_first, mb_last, 0, n);
+            }
+            f(mb_last, mb_last + 1, 0, nb_last);
+          }
+        }
+      }
+    } else if (ith < nth_m * nth_n) {
+      int ith_m = ith / nth_n;
+      int ith_n = ith % nth_n;
+      int begin_m, end_m, begin_n, end_n;
+      split(m, nth_m, ith_m, begin_m, end_m);
+      split(n, nth_n, ith_n, begin_n, end_n);
+      f(begin_m, end_m, begin_n, end_n);
+    }
   }
 #else
   f(0, m, 0, n);

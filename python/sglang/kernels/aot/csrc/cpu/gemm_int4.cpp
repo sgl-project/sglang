@@ -426,46 +426,36 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
     at::Tensor scales,   // awq: (*, K / group_size, N) ||  gptq: (*, K / group_size, N) , bfloat16
     int64_t quant_method_4bit,
     bool is_symmetric) {  // GPTQ only: true forces zero point 8; ignored for AWQ
-  at::Tensor _qweight;
-  at::Tensor _qzeros;
-
-  auto res = int4pack(qweight, qzeros, quant_method_4bit, is_symmetric);
-  _qweight = std::get<0>(res);
-  _qzeros = std::get<1>(res);
-
-  auto _scales = scales;
-  _qzeros = _qzeros.transpose(-2, -1).contiguous();  // .T
-  _scales = _scales.transpose(-2, -1).contiguous();
-  if (_qweight.dim() == 3) {  // Dim=3 for MOE packing, TODO: refine a unified loop
-    int64_t E = _qweight.size(0);
-    int64_t K = _qweight.size(2);
-    int64_t G = _scales.size(2);
-    int64_t group_size = K / G;
-    int64_t _block_k = get_4bit_block_k_size(group_size);
-    int64_t block_n = block_size_n();
-    int64_t Nc = _qweight.size(1) / block_n;
-    int64_t Kc = K / _block_k;
-    int64_t buffer_size_nbytes = _block_k * block_n / 2 + block_n * sizeof(int32_t);
-    auto blocked_weight = at::empty({E, Nc, Kc, buffer_size_nbytes}, _qweight.options());
-    auto blocked_scales = at::empty({E, Nc, G, block_n}, _scales.options()).to(at::kFloat);
-    auto blocked_qzeros = at::empty({E, Nc, G, block_n}, _qzeros.options()).to(at::kChar);
-    for (int i = 0; i < _qweight.size(0); i++) {
-      auto res_ = convert_int4_weight_packed_with_compensation(_qweight[i], _scales[i], _qzeros[i]);
-      blocked_weight[i] = std::get<0>(res_);
-      blocked_scales[i] = std::get<1>(res_);
-      blocked_qzeros[i] = std::get<2>(res_);
+  if (qweight.dim() == 3) {
+    // Pack one expert at a time so 3D MoE weights do not materialize multi-GB int32 intermediates at once.
+    const int64_t E = qweight.size(0);
+    TORCH_CHECK(E > 0, "convert_weight_packed_scale_zp: expected non-empty expert dimension");
+    auto first = convert_weight_packed_scale_zp(qweight[0], qzeros[0], scales[0], quant_method_4bit, is_symmetric);
+    auto make_3d = [E](const at::Tensor& t) {
+      auto sizes = t.sizes().vec();
+      sizes.insert(sizes.begin(), E);
+      auto out = at::empty(sizes, t.options());
+      out[0].copy_(t);
+      return out;
+    };
+    auto blocked_weight = make_3d(std::get<0>(first));
+    auto blocked_qzeros = make_3d(std::get<1>(first));
+    auto blocked_scales = make_3d(std::get<2>(first));
+    for (int64_t i = 1; i < E; ++i) {
+      auto res = convert_weight_packed_scale_zp(qweight[i], qzeros[i], scales[i], quant_method_4bit, is_symmetric);
+      blocked_weight[i].copy_(std::get<0>(res));
+      blocked_qzeros[i].copy_(std::get<1>(res));
+      blocked_scales[i].copy_(std::get<2>(res));
     }
-    _qweight = blocked_weight;
-    _scales = blocked_scales;
-    _qzeros = blocked_qzeros;
-  } else {
-    auto res_ = convert_int4_weight_packed_with_compensation(_qweight, _scales, _qzeros);
-    _qweight = std::get<0>(res_);
-    _scales = std::get<1>(res_);
-    _qzeros = std::get<2>(res_);
+    return std::make_tuple(std::move(blocked_weight), std::move(blocked_qzeros), std::move(blocked_scales));
   }
 
-  return std::make_tuple(_qweight, _qzeros, _scales);
+  auto res = int4pack(qweight, qzeros, quant_method_4bit, is_symmetric);
+  auto _qweight = std::get<0>(res);
+  auto _qzeros = std::get<1>(res).transpose(-2, -1).contiguous();
+  auto _scales = scales.transpose(-2, -1).contiguous();
+  auto packed = convert_int4_weight_packed_with_compensation(_qweight, _scales, _qzeros);
+  return std::make_tuple(std::get<0>(packed), std::get<2>(packed), std::get<1>(packed));
 }
 
 at::Tensor int4_scaled_mm_cpu_with_quant(

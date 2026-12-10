@@ -397,6 +397,45 @@ class TestGemm(CustomTestCase):
         atol = rtol = precision[ref_res.dtype]
         torch.testing.assert_close(ref_res, target_res, atol=atol, rtol=rtol)
 
+    @parametrize(is_symmetric=[False, True])
+    def test_int4_gptq_moe_packing_matches_per_expert(self, is_symmetric):
+        """3D MoE INT4 packing must match stacked 2D per-expert packing bit-for-bit."""
+        generator = torch.Generator().manual_seed(127)
+        num_experts, input_size, output_size, group_size = 3, 256, 64, 128
+        weight = torch.randint(
+            -(1 << 31),
+            1 << 31,
+            (num_experts, input_size // 8, output_size),
+            generator=generator,
+            dtype=torch.int32,
+        )
+        zeros = torch.randint(
+            -(1 << 31),
+            1 << 31,
+            (num_experts, input_size // group_size, output_size // 8),
+            generator=generator,
+            dtype=torch.int32,
+        )
+        scales = torch.rand(
+            num_experts,
+            input_size // group_size,
+            output_size,
+            generator=generator,
+            dtype=torch.bfloat16,
+        )
+        actual = torch.ops.sgl_kernel.convert_weight_packed_scale_zp(
+            weight, zeros, scales, 1, is_symmetric=is_symmetric
+        )
+        per_expert = [
+            torch.ops.sgl_kernel.convert_weight_packed_scale_zp(
+                weight[i], zeros[i], scales[i], 1, is_symmetric=is_symmetric
+            )
+            for i in range(num_experts)
+        ]
+        for idx in range(3):
+            expected = torch.stack([res[idx] for res in per_expert], dim=0)
+            torch.testing.assert_close(actual[idx], expected, atol=0, rtol=0)
+
     @parametrize(
         batch_size=[1, 32],
         packed_zero=[0x77777777, -2004318072],
