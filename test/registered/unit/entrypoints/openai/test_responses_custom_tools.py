@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from unittest.mock import Mock
 
@@ -13,6 +14,7 @@ from utils import (
 
 from sglang.srt.entrypoints.openai.protocol import ResponsesRequest
 from sglang.srt.entrypoints.openai.responses_adapters import (
+    CustomToolInputDecoder,
     decode_custom_tool_input,
     decode_custom_tool_input_prefix,
     decode_reasoning_state,
@@ -47,6 +49,25 @@ def _custom_request(**kwargs) -> ResponsesRequest:
 
 
 class CustomToolAdapterTestCase(CustomTestCase):
+    def test_incremental_payload_decoder_preserves_every_decodable_prefix(self):
+        buffers = [
+            json.dumps({"input": value}, ensure_ascii=ascii_only)
+            for value in ("", "plain", "{", 'quote " and slash \\ and\n😀')
+            for ascii_only in (False, True)
+        ] + ['{"input": "\\uD83D\\u0041', '{"input": "bad\\q', '{"other": "none"}']
+        for buffer in buffers:
+            for width in (1, 2, 7, len(buffer)):
+                with self.subTest(buffer=buffer, width=width):
+                    decoder = CustomToolInputDecoder()
+                    seen = ""
+                    for end in range(width, len(buffer) + width, width):
+                        stop = min(end, len(buffer))
+                        seen += decoder.feed(buffer[end - width : stop])
+                        self.assertEqual(
+                            seen, decode_custom_tool_input_prefix(buffer[:stop])
+                        )
+                    self.assertEqual(decoder.feed(" ignored"), "")
+
     def test_payload_survives_encode_decode(self):
         for payload in ("pwd", 'echo "hi"', "a\nb\tc", "naïve 😀", "{not json}"):
             self.assertEqual(
