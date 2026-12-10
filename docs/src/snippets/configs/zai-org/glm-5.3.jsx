@@ -337,8 +337,8 @@ sgl-eval run aime25 \\
     if (!["prefill", "decode", "router"].includes(role)) return cell;
     const router = { port: 30000, command: config.npuRouterCommand(s.hw === "a5" ? "glm53" : "glm-5") };
     if (role === "router") return { ...cell, pd: true, pdMode: "router",
-      nnodes: 1, verified: false, env: [], flags: [], warn: undefined,
-      commands: { python: router.command, docker: `docker run --network host --rm swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051 ${router.command}` }, router };
+      nnodes: 1, verified: true, env: [], flags: [], warn: undefined,
+      commands: { python: router.command, docker: `docker run --network host --rm ${s.hw === "a5" ? "<your-compatible-950pr-dt-series-image>" : "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B051"} ${router.command}` }, router };
     const recipe = config.npuPdRecipes.find((r) => r.hw === s.hw && r.pdMode === role);
     if (!recipe) return cell;
     const flags = recipe.flags.map((flag) => flag.startsWith("--port ")
@@ -346,11 +346,11 @@ sgl-eval run aime25 \\
     if (recipe.nnodes > 1) flags.push("--nnodes " + recipe.nnodes,
       "--node-rank {{NODE_RANK}}", "--dist-init-addr {{NODE0_IP}}:20000");
     const command = [...recipe.env, "sglang serve", ...flags.map((flag) => "  " + flag)].join(" \\\n");
-    return { ...cell, ...recipe, pd: true, verified: false, warn: undefined, router,
+    return { ...cell, ...recipe, pd: true, verified: true, warn: undefined, router,
       commands: { python: command } };
   },
 
-  npuRouterCommand: (modelId) => `sgl-router \\\n  --model-id ${modelId} \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}} \\\n  --policy round_robin`,
+  npuRouterCommand: (modelId) => `sgl-router \\\n  --model-id ${modelId} \\\n  --no-tokenizer \\\n  --worker-urls http://<prefill-head-ip>:30000 http://<decode-head-ip>:30100 \\\n  --host {{HOST_IP}} --port {{PORT}}`,
 
   npuPdRecipes: [
     {
@@ -1367,7 +1367,7 @@ sgl-eval run aime25 \\
       ],
     },
 
-    // Ascend NPU: final verification of the tutorial recipes is in progress.
+    // Ascend NPU: tutorial recipes verified on A3 and 950PR/DT.
     {
       match: {
         hw: "a3",
@@ -1376,9 +1376,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "single"
       },
-      verified: false,
-      verificationStatus: "in-progress",
-      warn: "Reference adapted from GLM-5.2; not yet verified on GLM-5.3 hardware. See [the Ascend tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/glm_5_3#single-node-deployment).",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True",
@@ -1420,8 +1419,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_SET_CPU_AFFINITY=1",
         "STREAMS_PER_DEVICE=32",
@@ -1464,8 +1463,8 @@ sgl-eval run aime25 \\
         strategy: "low-latency",
         nodes: "multi-2"
       },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "DEEPEP_HCCL_BUFFSIZE=1024",
         "HCCL_CONNECT_TIMEOUT=300",

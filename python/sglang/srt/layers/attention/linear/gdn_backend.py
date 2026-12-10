@@ -66,11 +66,18 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
-from sglang.srt.utils.device import is_gfx95_supported, is_pin_memory_available
+from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.device import (
+    is_gfx95_supported,
+    is_pin_memory_available,
+    is_sm100_supported,
+)
 from sglang.srt.utils.log_utils import rank0_log
 
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+# Up to this many requests the Triton ReplaySSM verify is faster than the CUDA one (GB300).
+_REPLAYSSM_VERIFY_TRITON_MAX_BATCH = 8
+_use_aiter = use_aiter()
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
@@ -342,17 +349,18 @@ class GDNKernelDispatcher:
         self,
         decode_backend: LinearAttnKernelBackend,
         prefill_backend: LinearAttnKernelBackend,
-        verify_backend: Optional[LinearAttnKernelBackend] = None,
+        verify_backend: LinearAttnKernelBackend,
         *,
         round_beta_to_input_dtype: bool = False,
     ):
+        """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
             round_beta_to_input_dtype=round_beta_to_input_dtype
         )
         self.tree_verify_kernel = triton_kernel
         xpu_kernel = None
         if any(
-            backend is not None and backend.is_intel_xpu()
+            backend.is_intel_xpu()
             for backend in (decode_backend, prefill_backend, verify_backend)
         ):
             if not is_xpu():
@@ -362,6 +370,7 @@ class GDNKernelDispatcher:
             xpu_kernel = XpuGDNKernel()
 
         cutedsl_kernel = None
+        flashinfer_kernel = None
         if decode_backend.is_triton():
             self.decode_kernel = triton_kernel
         elif decode_backend.is_intel_xpu():
@@ -405,30 +414,23 @@ class GDNKernelDispatcher:
                 )
 
                 cutedsl_kernel = CuteDSLGDNKernel()
-            # The CuteDSL prefill kernel only exists on SM10x. Elsewhere
-            # (SM90, SM120) fall back to Triton so users can pick
-            # `cutedsl` uniformly across hardware.
-            if cutedsl_kernel.supports_prefill:
-                self.extend_kernel = cutedsl_kernel
-            else:
-                rank0_log(
-                    "CuTe DSL GDN prefill is not supported on this GPU "
-                    "(requires SM10x). Falling back to Triton for prefill."
+            if not cutedsl_kernel.supports_prefill:
+                raise ValueError(
+                    "CuTe DSL GDN prefill requires SM10x; the resolved prefill "
+                    "backend should have been triton on this GPU."
                 )
-                self.extend_kernel = triton_kernel
+            self.extend_kernel = cutedsl_kernel
         elif prefill_backend.is_flashinfer():
             if not is_cuda():
                 raise ValueError("FlashInfer GDN backend requires CUDA")
             # Reuse the FlashInfer kernel if already created for decode
-            if decode_backend.is_flashinfer():
-                self.extend_kernel = flashinfer_kernel
-            else:
+            if flashinfer_kernel is None:
                 from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
                     FlashInferGDNKernel,
                 )
 
                 flashinfer_kernel = FlashInferGDNKernel()
-                self.extend_kernel = flashinfer_kernel
+            self.extend_kernel = flashinfer_kernel
         elif prefill_backend.is_flydsl():
             if not _use_aiter or not is_gfx95_supported():
                 raise ValueError(
@@ -443,22 +445,17 @@ class GDNKernelDispatcher:
         else:
             raise ValueError(f"Unsupported GDN prefill backend: {prefill_backend}")
 
-        # Verify kernel. An explicitly configured verify backend wins; the
-        # historical auto rule (FlashInfer when the selected FlashInfer kernel
-        # supports MTP verify) only applies when no explicit choice was made.
-        # SM90 FlashInfer verify requires a fp32 SSM state, so e.g.
-        # --mamba-ssm-dtype bfloat16 setups must be able to force Triton here.
         self.verify_kernel_is_aiter = False
         self.verify_conv_update = causal_conv1d_update
-        if verify_backend is not None and verify_backend.is_triton():
+        if verify_backend.is_triton():
             self.verify_kernel = triton_kernel
             self.verify_kernel_is_flashinfer = False
-        elif verify_backend is not None and verify_backend.is_intel_xpu():
+        elif verify_backend.is_intel_xpu():
             self.verify_kernel = xpu_kernel
             self.tree_verify_kernel = xpu_kernel
             self.verify_kernel_is_flashinfer = False
-        elif verify_backend is not None and verify_backend.is_aiter():
-            if not (is_hip() and envs.SGLANG_USE_AITER.get()):
+        elif verify_backend.is_aiter():
+            if not use_aiter():
                 raise ValueError(
                     "--linear-attn-verify-backend aiter requires ROCm with "
                     "SGLANG_USE_AITER=1"
@@ -475,14 +472,21 @@ class GDNKernelDispatcher:
             self.verify_kernel_is_flashinfer = False
             self.verify_kernel_is_aiter = True
             self.verify_conv_update = causal_conv1d_update_sglang_flydsl
-        elif (
-            decode_backend.is_flashinfer() or prefill_backend.is_flashinfer()
-        ) and flashinfer_kernel.supports_target_verify:
+        elif verify_backend.is_flashinfer():
+            # Verify reuses the decode or prefill FlashInfer kernel.
+            if (
+                flashinfer_kernel is None
+                or not flashinfer_kernel.supports_target_verify
+            ):
+                raise ValueError(
+                    "FlashInfer GDN verify needs a FlashInfer GDN decode or "
+                    "prefill kernel on SM90 or SM100; the resolved verify "
+                    "backend should have been triton here."
+                )
             self.verify_kernel = flashinfer_kernel
             self.verify_kernel_is_flashinfer = True
         else:
-            self.verify_kernel = triton_kernel
-            self.verify_kernel_is_flashinfer = False
+            raise ValueError(f"Unsupported GDN verify backend: {verify_backend}")
 
         self.supports_packed_decode = getattr(
             self.decode_kernel, "supports_packed_decode", False
@@ -646,6 +650,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
+    _replayssm_verify_cuda: bool = False
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -699,6 +704,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # Checked once at the first lossless verify (see
         # _assert_lossless_verify_kernel).
         self._lossless_kernel_checked = False
+        # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
+        self._replayssm_verify_cuda = (
+            envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
+            and is_sm100_supported()
+            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+        )
+        if self._replayssm_verify_cuda:
+            from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
+                prewarm_gdn_replayssm_verify_cuda,
+            )
+
+            prewarm_gdn_replayssm_verify_cuda()
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
@@ -1526,6 +1543,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 forward_batch.req_pool_indices,
                 lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
                 self.req_to_token_pool.size,
+                forward_metadata.verify_scratch_rows,
             )
             # Lossless verify writes (u, k, g) tuples instead of the full
             # [HV, V, K] state cache (None unless the pool allocated the tuples).
@@ -1659,7 +1677,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mamba_pool=mamba_pool,
                     layer_cache=mamba_cache_params,
                     cache_indices=cache_indices,
-                    replay_indices=self.forward_metadata.replayssm_ring_indices,
+                    replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
                 )
@@ -2005,6 +2023,68 @@ class GDNAttnBackend(MambaAttnBackendBase):
             replayssm_beta=layer_cache.replayssm_beta,
         )
 
+    def _replayssm_target_verify_cuda(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        out: torch.Tensor,
+        mamba_pool: MambaPool,
+        layer_cache: "MambaPool.SpeculativeState",
+        cache_indices: torch.Tensor,
+        replay_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        draft_token_num: int,
+    ) -> bool:
+        """Runs the SM100 CUDA verify into ``out``; returns False for other layouts and
+        for batches small enough that the Triton verify is faster."""
+        if cache_indices.shape[0] <= _REPLAYSSM_VERIFY_TRITON_MAX_BATCH:
+            return False
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda import (
+            gdn_replayssm_verify_cuda,
+            gdn_replayssm_verify_cuda_supported,
+        )
+
+        verify_args = dict(
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            A_log=layer.A_log.detach(),
+            dt_bias=layer.dt_bias.detach(),
+            checkpoint_state=layer_cache.temporal,
+            d_cache=layer_cache.replayssm_d,
+            k_cache=layer_cache.replayssm_k,
+            g_cache=layer_cache.replayssm_g,
+            d_residual_cache=layer_cache.replayssm_rawv,
+            k_residual_cache=layer_cache.replayssm_rawk,
+            query_start_loc=query_start_loc,
+            ssm_state_indices=cache_indices,
+            replay_indices=replay_indices,
+            write_pos=mamba_pool.replayssm_spec_write_pos,
+            cache_base=mamba_pool.replayssm_cache_base,
+        )
+        is_flush = mamba_pool.replayssm_is_flush
+        if not gdn_replayssm_verify_cuda_supported(
+            **verify_args,
+            is_flush=is_flush,
+            beta_cache=layer_cache.replayssm_beta,
+            max_spec_len=draft_token_num,
+        ):
+            return False
+        gdn_replayssm_verify_cuda(
+            **verify_args,
+            out=out,
+            is_flush=is_flush,
+            scale=layer.head_k_dim**-0.5,
+        )
+        return True
+
     def _replayssm_target_verify(
         self,
         *,
@@ -2052,6 +2132,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
         d_cache = layer_cache.replayssm_d  # [slots, HV, L, V]
         max_cache_len = d_cache.shape[-2]  # ring length L
         out = q.new_empty(seq_len, HV, V)
+        if self._replayssm_verify_cuda and (
+            self._replayssm_target_verify_cuda(
+                layer=layer,
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                out=out,
+                mamba_pool=mamba_pool,
+                layer_cache=layer_cache,
+                cache_indices=cache_indices,
+                replay_indices=replay_indices,
+                query_start_loc=query_start_loc,
+                draft_token_num=draft_token_num,
+            )
+        ):
+            return out.reshape(value.shape)
         gdn_replayssm_spec_decode(
             q=q,
             k=k,

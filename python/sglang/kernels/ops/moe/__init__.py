@@ -78,6 +78,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="moe.moe_align_single_cta",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.moe_align:moe_align_single_cta",
+        capabilities=CUDA_ONLY,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.topk_softmax",
         backend=KernelBackend.AOT,
         target="sgl_kernel:topk_softmax",
@@ -230,9 +238,7 @@ for _mod, _fn in _PHASE25_TRITON_KERNELS:
     )
 del _mod, _fn
 
-# Single-CTA align for tiny batches: covers the corner the AOT/JIT
-# moe_align_block_size small-batch path leaves out (num_experts > 64), and is
-# selected by the moe_runner call site on numel <= SMALL_NUMEL_LIMIT.
+# Pairwise align for tiny routing tensors with many expert buckets.
 register_kernel(
     KernelSpec(
         op="moe.moe_align_small_numel",
@@ -467,3 +473,15 @@ for _fn in (
         )
     )
 del _fn
+
+
+for _name in ("dispatch", "grouped_w4a8_linear"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.vidu_s3_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.vidu_s3_moe:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name

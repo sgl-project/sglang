@@ -1,12 +1,4 @@
-"""Each model in a process carries its own linear-attn kernel choice.
-
-A target and its draft coexist in one process and can want different kernels:
-only eligible GDN/KDA models get the FlashInfer prefill default. The scheduler
-resolves every model's choice once, into a per-role table in the ``model``
-namespace; a runner's ``model_context()`` selects its role's entry as the
-``linear_attn_backends`` leaf, which the linear-attention backends read when
-they are built.
-"""
+"""Per-role execution entries isolate linear-attention choices and draft-model construction."""
 
 import unittest
 from types import SimpleNamespace
@@ -42,7 +34,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _TRITON = LinearAttnKernelBackend.TRITON
 _FLASHINFER = LinearAttnKernelBackend.FLASHINFER
