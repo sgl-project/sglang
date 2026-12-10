@@ -43,6 +43,7 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
+    topk_v2_jit_flags,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
@@ -318,6 +319,45 @@ def test_topk_v2_waits_for_a_producer_that_releases_early(
         assert not bad, (
             f"{name} entry={entry} attempt {attempt}: rows {bad[:8]} selected from stale scores"
         )
+
+
+def _discard_scores_module():
+    from sglang.kernels.jit.utils import load_jit
+    from sglang.kernels.ops.attention.dsv4.utils import make_name
+
+    mode, flags, args = topk_v2_jit_flags(discard_scores=True)
+    return load_jit(
+        make_name("topk_v2_discard_test"),
+        *args,
+        f"mode{mode}",
+        extra_cuda_cflags=flags,
+        cuda_files=["deepseek_v4/topk_v2.cuh"],
+        cuda_wrappers=[
+            ("topk_transform_paged", f"TopKKernel<{args}>::transform_paged")
+        ],
+    )
+
+
+@pytest.mark.skipif(is_hip(), reason="discard.global.L2 is a CUDA instruction")
+@pytest.mark.parametrize("batch,seq", [(3, 300), (4, 12000), (2, 70000), (64, 30000)])
+@torch.inference_mode()
+def test_topk_v2_discard_scores_selects_the_same(batch: int, seq: int) -> None:
+    """Dropping each row's scores from L2 after its last read leaves the selection and
+    the page-table transform unchanged on every paged path."""
+    torch.manual_seed(batch * 7 + seq)
+    scores = torch.randn(batch, seq, dtype=torch.float32, device="cuda")
+    seq_lens = torch.full((batch,), seq, dtype=torch.int32, device="cuda")
+    num_pages = (seq + PAGE_SIZE - 1) // PAGE_SIZE
+    page_table, _ = _make_page_table(batch, num_pages, "perm", "cuda")
+    expected = torch.full((batch, 2048), -1, dtype=torch.int32, device="cuda")
+    topk_transform_paged_v2(
+        scores, seq_lens, page_table, expected, PAGE_SIZE, _plan(seq_lens)
+    )
+    got = torch.full_like(expected, -1)
+    _discard_scores_module().topk_transform_paged(
+        scores, seq_lens, page_table, got, PAGE_SIZE, _plan(seq_lens), None
+    )
+    assert torch.equal(got.sort(dim=1).values, expected.sort(dim=1).values)
 
 
 @pytest.mark.parametrize("k", [512, 1024, 2048])
