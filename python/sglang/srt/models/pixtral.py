@@ -589,6 +589,8 @@ class VisionTransformer(nn.Module):
             self._get_rope_cache(patch_embeds.device),
             positions[:, 0] * self.max_patches_per_side + positions[:, 1],
             dtype=patch_embeds.dtype,
+            # RL on-policy mode keeps the fp32 complex rotation for training parity.
+            allow_fused=get_exec().deterministic.rl_on_policy_target is None,
         )
 
         cu_seqlens, forward_metadata = _prepare_pixtral_vision_attention_metadata(
@@ -905,13 +907,18 @@ class FeedForward(nn.Module):
 
 
 def _prepare_pixtral_rope(
-    cos_sin_cache: torch.Tensor, positions: torch.Tensor, *, dtype: torch.dtype
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    dtype: torch.dtype,
+    allow_fused: bool = True,
 ) -> PreparedInplaceComplexRoPE:
     """(table, ids) for the in-place kernel, else (complex freqs, ids) gathered once for every layer."""
     # The in-place kernel is tested for fp16/bf16 q/k only (test_vision_rope_inplace)
     # and reads an fp32 table.
     if (
-        _is_cuda
+        allow_fused
+        and _is_cuda
         and dtype in (torch.float16, torch.bfloat16)
         and cos_sin_cache.dtype == torch.float32
         and not torch.compiler.is_compiling()
@@ -938,13 +945,11 @@ def _apply_pixtral_rotary_emb(
 
 
 def _native_qkv_backend() -> Optional[str]:
-    # FA3 and FA4 take fp16/bf16 only; an fp32 model keeps SDPA where one is the default.
-    if (
-        torch.get_default_dtype() == torch.float32
-        and default_mm_attention_backend() in ("fa3", "fa4")
-    ):
-        return "sdpa"
-    return None
+    # FA3, FA4 and aiter take fp16/bf16 only; an fp32 model keeps SDPA unless the
+    # platform default (Triton) takes fp32.
+    if torch.get_default_dtype() != torch.float32:
+        return None
+    return None if default_mm_attention_backend() in ("triton_attn", "sdpa") else "sdpa"
 
 
 class TransformerBlock(nn.Module):
@@ -968,7 +973,7 @@ class TransformerBlock(nn.Module):
             use_data_parallel=use_data_parallel,
             use_dp_attention_reduce=not use_data_parallel,
             customized_position_embedding_applier=_apply_pixtral_rotary_emb,
-            # The fused RoPE reads the fp32 table and int ids as prepared, RL mode included.
+            # The prepared fp32 table or complex freqs and the int ids are used as built.
             cast_position_embeddings_for_rl=False,
             prefix=f"transformer.layers.{layer_id}.attention",
         )
