@@ -692,12 +692,16 @@ class MambaAttnBackendBase(AttentionBackend):
 
     def _request_source_needs(self) -> tuple[bool, bool, bool]:
         """Whether the forward needs request rows, request units and verify
-        scratch rows."""
+        scratch rows.
+
+        Verify scratch rows exist only when the pool keeps verify scratch per
+        request unit: writers then address them, and commits read them back.
+        Otherwise both stay on fixed scratch's positional (or PP-stable) rows."""
         scratch = self._holds_verify_scratch()
         return (
             scratch or self.accept_lens_pool is not None,
             scratch or self._replayssm_request_ring(),
-            scratch,
+            scratch and self.state_pool.verify_scratch_by_request_unit,
         )
 
     def _request_source(self, rows: torch.Tensor) -> tuple[Optional[torch.Tensor], ...]:
@@ -1329,6 +1333,7 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
                 forward_batch.req_pool_indices,
                 lambda: slots >= 0,
                 self.req_to_token_pool.size,
+                metadata.verify_scratch_rows,
             )
         mixer_out, intermediate_states, track_states = mixer.forward(
             hidden_states=hidden_states,
