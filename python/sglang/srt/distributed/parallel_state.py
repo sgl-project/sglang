@@ -2423,6 +2423,7 @@ _ATTN_TP: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
+_LM_HEAD_VP: Optional[GroupCoordinator] = None
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2515,7 +2516,14 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            for group in (
+                _DCP,
+                _ATTN_TP,
+                _SHARED_EXPERTS_TP,
+                _MOE_EP,
+                _MOE_TP,
+                _LM_HEAD_VP,
+            ):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -3046,6 +3054,30 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _LM_HEAD_VP
+    assert _LM_HEAD_VP is None, "lm_head_vp group already initialized"
+    lm_head_vp_size = parallel.lm_head_vp_size
+    if lm_head_vp_size > 1 and lm_head_vp_size == tensor_model_parallel_size:
+        _LM_HEAD_VP = _TP
+    elif lm_head_vp_size > 1 and lm_head_vp_size == attn_tp_size:
+        _LM_HEAD_VP = _ATTN_TP
+    elif lm_head_vp_size > 1:
+        # Contiguous ranks: the size divides TP, so groups never cross PP stages.
+        _LM_HEAD_VP = init_model_parallel_group(
+            [
+                list(range(start, start + lm_head_vp_size))
+                for start in range(0, world_size, lm_head_vp_size)
+            ],
+            get_world_group().local_rank,
+            backend,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="lm_head_vp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
     if (
@@ -3218,6 +3250,7 @@ def initialize_model_parallel(
         "attn_cp_group": _ATTN_CP,
         "shared_experts_tp_group": _SHARED_EXPERTS_TP,
         "dcp_group": _DCP,
+        "lm_head_vp_group": _LM_HEAD_VP,
     }
     get_parallel().override_permanently(
         **{name: group for name, group in built.items() if group is not None}
@@ -3488,11 +3521,15 @@ def get_moe_tensor_parallel_rank():
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
+    from sglang.srt.distributed.device_communicators.vocab_exchange import (
+        vocab_gather_for,
+    )
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import get_resources
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
+    vocab_gather_for.cache_clear()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
     get_resources().attn_tp_push_comm = None
@@ -3502,7 +3539,7 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
@@ -3513,8 +3550,9 @@ def destroy_model_parallel():
         _MOE_DP,
         _ATTN_CP,
         _ATTN_TP,
+        _LM_HEAD_VP,
     )
-    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
+    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
 
