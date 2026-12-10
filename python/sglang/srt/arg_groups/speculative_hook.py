@@ -1265,7 +1265,9 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         draft_kv_ring_unsupported_reason,
     )
 
-    if not envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
+    switch = envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING
+    if not switch.get():
+        logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
         return
     cfg = resolving_view(server_args)
     reason = draft_kv_ring_unsupported_reason(
@@ -1279,12 +1281,16 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         enable_unified_memory=cfg.enable_unified_memory,
         dcp_size=cfg.dcp_size,
         attn_cp_size=cfg.attn_cp_size,
+        enable_cp_tp_group_sharing=cfg.enable_cp_tp_group_sharing,
         enable_dp_attention=attn_dp_enabled_of(cfg),
         draft_window_size=cfg.speculative_draft_window_size,
         is_cuda=current_platform.is_cuda(),
     )
     if reason is not None:
-        raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        if switch.is_set():
+            raise ValueError(f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but {reason}.")
+        logger.info("DFLASH draft KV ring: off, %s.", reason)
+        return
     logger.info("DFLASH draft KV ring: on.")
     declare_resolution(
         server_args,
