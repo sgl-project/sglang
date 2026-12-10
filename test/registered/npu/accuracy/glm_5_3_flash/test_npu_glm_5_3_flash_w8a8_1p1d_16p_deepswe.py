@@ -238,11 +238,11 @@ class TestNPUGLM5_3_FLASH_W8A8_1P1D_16P_DeepSWE(
     # Evaluate this many DeepSWE tasks concurrently; each one runs its own
     # Docker environment inside the eval pod's dind sidecar (the dind CPU and
     # memory limits scale with this value).
-    eval_batch_size = 4
-    # One parallel wave of 4 tasks: ~2h wall clock (the agent budget alone is
-    # 5400s), which fits the multi-node "Run test" step (timeout-minutes: 300).
-    # Raise together with eval_batch_size only after measuring the per-task
-    # build + agent time.
+    eval_batch_size = 2
+    # Two waves of 2 tasks: ~2h per wave (the agent budget alone is 5400s),
+    # which fits the multi-node "Run test" step (timeout-minutes: 300) with
+    # limited slack. Raise together with eval_batch_size only after measuring
+    # the per-task build + agent time.
     limit = 4
     # dataset-level timeout forwarded to evalscope (task verifier 1800s + agent
     # 5400s, plus image pulls).

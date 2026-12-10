@@ -557,8 +557,13 @@ def _build_deepswe_eval_pod(
                 name="share", mount_path="/root/sglang", sub_path=share_sub_path
             ),
         ],
+        # The eval container only drives evalscope and the docker CLI; the
+        # builds and task containers run inside the dind cgroup below. Keep
+        # the request small so the pod fits on a busy amd64 node (10C/20Gi
+        # requests previously left it Pending and failed the case), while the
+        # limits still allow a burst.
         resources=k8s.V1ResourceRequirements(
-            requests={"cpu": "8", "memory": "16Gi"},
+            requests={"cpu": "2", "memory": "4Gi"},
             limits={"cpu": "16", "memory": "32Gi"},
         ),
     )
