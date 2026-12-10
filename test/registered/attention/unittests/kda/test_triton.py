@@ -14,6 +14,7 @@ from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner i
     run_kda_cuda_graph_decode_case,
 )
 from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_runner import (
+    run_kda_dflash_draft_round_case,
     run_kda_eagle_verify_case,
     run_kda_eagle_verify_cuda_graph_case,
 )
@@ -156,6 +157,28 @@ class TestTritonKDABackendCorrectness(CustomTestCase):
             2,
         ),
     )
+
+    # A DFLASH draft's KDA layers: (case, rows of the block the target commits).
+    DFLASH_DRAFT_ROUND_CASES = (
+        (
+            KDAAttentionCase(
+                name="runner_dflash_draft_round_kda",
+                backend="triton",
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                num_k_heads=2,
+                num_v_heads=2,
+                page_size=16,
+                prefix_lens=(0, 5, 9),
+                extend_lens=(4, 4, 4),
+            ),
+            (4, 1, 3),
+        ),
+    )
+
+    def test_dflash_draft_round_cases(self):
+        for case, commit_lens in self.DFLASH_DRAFT_ROUND_CASES:
+            with self.subTest(case=case.name, commit_lens=commit_lens):
+                run_kda_dflash_draft_round_case(self, case, commit_lens=commit_lens)
 
     def test_projected_kda_attention_cases(self):
         for case in self.CASES:

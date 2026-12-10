@@ -568,9 +568,10 @@ def draft_swa_layer_ids(draft_model_config) -> Tuple[int, ...]:
 
 
 def draft_state_layer_ids(draft_model_config, *, num_depths: int) -> Tuple[int, ...]:
-    """The draft depth ids that own a recurrent-state block of their own.
+    """The draft layer ids that own a recurrent-state block of their own.
 
-    Only a per-depth conv-chain MTP head carries state: the baseline serves
+    A DFLASH draft carries state in its own KDA layers. Among MTP heads, only
+    a per-depth conv-chain head carries state: the baseline serves
     it with a state cache cloned beside the target's. A plain NEXTN head of
     a linear-attention trunk inherits the trunk's mamba-ish config class but
     is a full-attention block; its config lists the TRUNK's state layers,
@@ -579,6 +580,8 @@ def draft_state_layer_ids(draft_model_config, *, num_depths: int) -> Tuple[int, 
     from sglang.srt.configs.hybrid_arch import mambaish_config
 
     mc = draft_model_config
+    if mc.draft_state_layer_ids:
+        return tuple(mc.draft_state_layer_ids)
     if mambaish_config(mc) is None or mc.num_nextn_predict_layers is None:
         return ()
     if getattr(mc.hf_text_config, "mtp_local_layer_ids", None) is None:
@@ -615,10 +618,14 @@ def draft_kv_profile(
         f"draft window layer ids {window_ids} outside range({num_layers})"
     )
     kinds: Dict[str, DraftLayerSet] = {}
-    full_ids = tuple(i for i in range(num_layers) if i not in window_ids)
-    if full_ids:
+    state_layer_ids = tuple(
+        i
+        for i in range(num_layers)
+        if i not in window_ids and i not in mc.draft_state_layer_ids
+    )
+    if state_layer_ids:
         kinds[LAYER_FULL] = DraftLayerSet(
-            layer_ids=full_ids,
+            layer_ids=state_layer_ids,
             dcp_size=dcp_size,
             geometry=DraftMLAGeometry(
                 kv_lora_rank=int(mc.kv_lora_rank),

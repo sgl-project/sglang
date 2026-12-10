@@ -1791,21 +1791,20 @@ class HybridReqToTokenPool(ReqToTokenPool):
         cache_params: BaseLinearStateParams,
         device: str,
         enable_mamba_extra_buffer: bool,
-        draft_model_idx: int,
+        mamba_layer_ids: List[int],
         speculative_num_draft_tokens: int = None,
         speculative_eagle_topk: Optional[int] = None,
     ) -> HybridReqToTokenPool:
         """Shallow copy that shares the req_to_token mapping but owns a fresh mamba
-        pool keyed on a single draft layer. Used by multi-layer EAGLE draft workers:
-        each draft head shares the target's request-to-token mapping but needs its
-        own sconv/mamba cache at layer_id=draft_model_idx.
+        pool for a draft runner's own state layers: one MTP depth of a multi-layer
+        EAGLE head, or every KDA layer of a DFLASH draft.
         """
         clone = copy.copy(self)
         clone._init_mamba_pool(
             mamba_size=mamba_size,
             mamba_spec_state_size=mamba_spec_state_size,
             cache_params=cache_params,
-            mamba_layer_ids=[draft_model_idx],
+            mamba_layer_ids=mamba_layer_ids,
             device=device,
             enable_mamba_extra_buffer=enable_mamba_extra_buffer,
             speculative_num_draft_tokens=speculative_num_draft_tokens,
@@ -5472,12 +5471,14 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         commit_lens: torch.Tensor,
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
+        layer_id_override: Optional[int] = None,
     ):
         self.set_mla_kv_buffer(
             layer,
             _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope),
             cache_k_nope,
             cache_k_rope,
+            layer_id_override=layer_id_override,
         )
 
     def get_mla_kv_buffer(

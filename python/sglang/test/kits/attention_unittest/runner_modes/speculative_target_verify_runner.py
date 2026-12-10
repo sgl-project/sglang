@@ -1,9 +1,11 @@
+from types import SimpleNamespace
 from typing import Literal
 
 import torch
 
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.speculative.dflash_draft_state import DFlashDraftState
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.eagle_info import EagleVerifyInput
 from sglang.srt.speculative.frozen_kv_mtp_info import FrozenKVMTPVerifyInput
@@ -1007,6 +1009,106 @@ def run_kda_eagle_verify_case(
         actual = run_kda_forward(fixture, fixture.forward_batch, inputs)
 
     torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
+
+
+def run_kda_dflash_draft_round_case(
+    testcase,
+    case: KDAAttentionCase,
+    *,
+    commit_lens: tuple[int, ...],
+    head_k_dim: int = KDA_DEFAULT_HEAD_K_DIM,
+    head_v_dim: int = KDA_DEFAULT_HEAD_V_DIM,
+    max_context_len: int = KDA_DEFAULT_MAX_CONTEXT_LEN,
+    dtype: torch.dtype = KDA_DEFAULT_DTYPE,
+    device: str = KDA_DEFAULT_DEVICE,
+    atol: float = 3e-2,
+    rtol: float = 3e-2,
+):
+    """One decode round of a DFLASH draft's KDA state. The draft runs two
+    TARGET_VERIFY-mode forwards on the same slots: its proposal, then the
+    target's rows for the same positions. The proposal must leave the state
+    unchanged, so the round must end in the state a plain extend over the
+    accepted rows gives."""
+    fixture = build_kda_attention_fixture(
+        testcase,
+        case,
+        head_k_dim=head_k_dim,
+        head_v_dim=head_v_dim,
+        max_context_len=max_context_len,
+        dtype=dtype,
+        device=device,
+    )
+    batch = fixture.forward_batch
+    _prepare_target_verify_batch(batch, case, device)
+    batch.spec_info = _make_spec_verify_input(
+        case, batch, topk=1, device=device, spec_kind="dflash"
+    )
+    draft_token_num = _check_target_verify_case(case)
+    proposal = make_kda_random_inputs(case, fixture, dtype=dtype, device=device)
+    context = kda_fixture_inputs(fixture)
+    committed_rows = [
+        req * draft_token_num + step
+        for req, commit_len in enumerate(commit_lens)
+        for step in range(commit_len)
+    ]
+    runner = fixture.runner
+    runner.attn_backend, runner.model = fixture.backend, None
+    fixture.backend.linear_attn_backend._is_dflash_draft = True
+    draft_state = DFlashDraftState(draft_runner=runner, draft_model=None, kda_layers=[])
+    schedule_batch = SimpleNamespace(
+        req_pool_indices=batch.req_pool_indices, mamba_track_indices=None
+    )
+    slots = runner.req_to_token_pool.get_mamba_indices(batch.req_pool_indices).long()
+    # The fixture's conv passes its input through; give it a history tap and
+    # every request with a prefix a history, so that a row's output depends on
+    # the conv state before it.
+    layer = fixture.actual_module.attn
+    layer.conv_weights = torch.randn_like(layer.conv_weights)
+    conv_states, ssm_states = _clone_kda_cache(fixture)
+    has_prefix = torch.tensor(case.prefix_lens, device=device) > 0
+    conv_states[slots[has_prefix]] = torch.randn_like(conv_states[slots[has_prefix]])
+    _restore_kda_cache(fixture, (conv_states, ssm_states))
+    start = _clone_kda_cache(fixture)
+
+    with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
+        fixture.backend.init_forward_metadata(batch)
+        run_kda_forward(fixture, batch, proposal)
+        torch.testing.assert_close(_clone_kda_cache(fixture), start, rtol=0, atol=0)
+
+        draft_state.prepare_verify_state_forward(batch, schedule_batch)
+        run_kda_forward(fixture, batch, context)
+        fixture.backend.update_mamba_state_after_mtp_verify(
+            last_correct_step_indices=torch.tensor(commit_lens, device=device) - 1,
+            mamba_track_indices=None,
+            mamba_steps_to_track=None,
+            model=None,
+            req_pool_indices=batch.req_pool_indices,
+        )
+        committed = _clone_kda_cache(fixture)
+
+        _restore_kda_cache(fixture, start)
+        extend_case = KDAAttentionCase(
+            name=case.name,
+            backend=case.backend,
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=case.num_k_heads,
+            num_v_heads=case.num_v_heads,
+            page_size=case.page_size,
+            prefix_lens=case.prefix_lens,
+            extend_lens=commit_lens,
+        )
+        extend_batch = _make_kda_forward_batch(
+            extend_case, runner, max_context_len=max_context_len, device=device
+        )
+        fixture.backend.init_forward_metadata(extend_batch)
+        fixture.actual_module(
+            extend_batch,
+            context["mixed_qkv"][committed_rows],
+            context["a"][:, committed_rows],
+            context["b"][:, committed_rows],
+        )
+    for actual, expected in zip(committed, _clone_kda_cache(fixture)):
+        torch.testing.assert_close(actual[slots], expected[slots], atol=atol, rtol=rtol)
 
 
 def _prepare_kda_verify_batch(case, batch, *, topk: int, device: str) -> None:

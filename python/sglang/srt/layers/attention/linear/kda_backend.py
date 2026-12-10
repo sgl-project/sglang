@@ -80,6 +80,20 @@ def _validate_flashinfer_kda_prefill(
         )
 
 
+def _copy_conv_states_for_scratch(
+    *, conv_states: torch.Tensor, conv_state_indices: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    local_indices = torch.arange(
+        conv_state_indices.shape[0],
+        dtype=conv_state_indices.dtype,
+        device=conv_state_indices.device,
+    )
+    return (
+        conv_states.index_select(0, conv_state_indices.clamp_min(0)),
+        torch.where(conv_state_indices < 0, conv_state_indices, local_indices),
+    )
+
+
 def _trim_kda_token_padding(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -544,6 +558,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
+        self._is_dflash_draft = (
+            self.is_draft_worker and model_runner.spec_algorithm.is_dflash()
+        )
         self.prefill_graph_max_seqs = envs.SGLANG_KDA_PREFILL_GRAPH_MAX_SEQS.get()
         # Needed by the extra_buffer track path: _init_track_conv_indices reads
         # conv_states_shape[-1] as the conv window length (kernel_size - 1).
@@ -619,8 +636,10 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # (num_accepted_tokens), so the per-round SSM commit scatter is skipped.
         # accept_lens_pool holds last round's accept length per mamba slot;
         # extend stages fresh requests with 1 (read slot 0). Its presence is the
-        # signal that switches the post-verify commit to conv-only.
-        if self._can_fuse_accept_state(verify_backend):
+        # signal that switches the post-verify commit to conv-only. A DFLASH
+        # draft runs two TARGET_VERIFY-mode forwards per round on the same slots
+        # (proposal, then target rows); the second would start from the first's.
+        if not self.is_draft_worker and self._can_fuse_accept_state(verify_backend):
             self.accept_lens_pool = torch.ones(
                 self.req_to_token_pool.size + 1,
                 dtype=torch.int32,
@@ -1574,13 +1593,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
         # causal_conv1d_update expects [.., dim, width]. KDA keeps dense conv-window
         # scratch because the deduplicated overlapping layout cannot be transposed.
         mixed_qkv_reshaped = mixed_qkv_dense.transpose(1, 2)
+        conv_state_indices = cache_indices[:batch_size]
+        if self._is_dflash_draft:
+            conv_states, conv_state_indices = _copy_conv_states_for_scratch(
+                conv_states=conv_states, conv_state_indices=conv_state_indices
+            )
         mixed_qkv_processed = causal_conv1d_update(
             mixed_qkv_reshaped,
             conv_states.transpose(-1, -2),
             layer.conv_weights,
             layer.bias,
             activation="silu",
-            conv_state_indices=cache_indices[:batch_size],
+            conv_state_indices=conv_state_indices,
             intermediate_conv_window=intermediate_conv_window_cache.transpose(-1, -2),
             intermediate_state_indices=intermediate_state_indices[:batch_size],
             retrieve_next_token=retrieve_next_token,

@@ -293,6 +293,7 @@ def _config(**overrides):
         is_compressed_kv_arch=False,
         swa_attention_layer_ids=[0],
         num_nextn_predict_layers=None,
+        draft_state_layer_ids=[],
         hf_text_config=SimpleNamespace(),
         get_num_kv_heads=lambda tp: max(1, 8 // tp),
         head_dim=64,
@@ -391,6 +392,24 @@ class TestDraftKVProfile(CustomTestCase):
         self.assertEqual(profile.kinds[LAYER_WINDOW].layer_ids, (1,))
         state = profile.kinds[LAYER_STATE]
         self.assertEqual(state.layer_ids, (0, 1))
+        self.assertEqual(state.geometry, _STATE)
+
+    def test_a_dflash_draft_keeps_its_kda_layers_as_state_not_kv(self):
+        """A DFLASH draft builds its own KDA layers, which hold no attention
+        KV: profiling them as full layers would place KV lanes no layer binds."""
+        config = _config(
+            is_hybrid_swa=False,
+            swa_attention_layer_ids=[],
+            num_nextn_predict_layers=0,
+            draft_state_layer_ids=[0, 2],
+        )
+        with patch(
+            "sglang.srt.configs.hybrid_arch.mambaish_config", return_value=_TRUNK_STATE
+        ):
+            profile = draft_kv_profile(config, num_layers=3, attn_tp_size=1)
+        self.assertEqual(profile.kinds[LAYER_FULL].layer_ids, (1,))
+        state = profile.kinds[LAYER_STATE]
+        self.assertEqual(state.layer_ids, (0, 2))
         self.assertEqual(state.geometry, _STATE)
 
 
@@ -687,6 +706,7 @@ class TestFusedDraftDecision(CustomTestCase):
                 swa_v_head_dim=64,
                 is_compressed_kv_arch=False,
                 num_nextn_predict_layers=None,
+                draft_state_layer_ids=[],
                 get_num_kv_heads=lambda tp: max(1, 4 // tp),
                 head_dim=64,
                 v_head_dim=64,

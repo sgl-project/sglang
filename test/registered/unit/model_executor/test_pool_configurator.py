@@ -1636,6 +1636,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
             kv_lora_rank=512,
             qk_rope_head_dim=64,
             attention_arch=AttentionArch.MLA,
+            draft_state_layer_ids=[],
             hf_config={
                 "architectures": ["DFlashDraftModel"],
                 "num_hidden_layers": 5,
@@ -1651,6 +1652,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
                 v_head_dim=128,
                 get_num_kv_heads=lambda tp: 8 // tp,
                 attention_arch=AttentionArch.MHA,
+                draft_state_layer_ids=[],
                 hf_config={
                     "architectures": ["DFlashDraftModel"],
                     "num_hidden_layers": 5,

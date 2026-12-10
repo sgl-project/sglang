@@ -681,13 +681,16 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     "If this is a custom hybrid model, use register_linear_attn_model() "
                     "from sglang.srt.configs.linear_attn_model_registry."
                 )
-        if runner.is_draft_worker:
-            # FIXME: we assume that MTP/NEXTN always use full-attention.
-            full_attn_layers = [0]
-        else:
-            full_attn_layers = cfg.full_attention_layer_ids
+        full_attention_layer_ids = (
+            sorted(
+                runner.model_config.draft_full_attention_layer_ids
+                + runner.model_config.draft_swa_attention_layer_ids
+            )
+            if runner.is_draft_worker
+            else cfg.full_attention_layer_ids
+        )
         return hybrid_backend_cls(
-            full_attn_backend, linear_attn_backend, full_attn_layers
+            full_attn_backend, linear_attn_backend, full_attention_layer_ids
         )
 
     return full_attn_backend

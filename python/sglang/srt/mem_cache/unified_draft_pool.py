@@ -268,15 +268,14 @@ def routed_draft_pool(
 register_draft_binder("dense", _bind_dense)
 
 
-def _runner_state_layer_ids(ctx: BindContext) -> Tuple[int, ...]:
+def runner_state_layer_ids(model_config, *, runner: Optional[int]) -> Tuple[int, ...]:
     """The recurrent-state layer ids this runner serves: its own depth for a
     per-depth head, every state layer otherwise."""
-    mc = ctx.model_config
-    num_depths = mc.num_nextn_predict_layers
+    num_depths = model_config.num_nextn_predict_layers
     num_depths = 1 if num_depths is None else int(num_depths)
-    layer_ids = draft_state_layer_ids(mc, num_depths=num_depths)
+    layer_ids = draft_state_layer_ids(model_config, num_depths=num_depths)
     if num_depths > 1:
-        return (ctx.runner,) if ctx.runner in layer_ids else ()
+        return (runner,) if runner in layer_ids else ()
     return layer_ids
 
 
@@ -314,7 +313,7 @@ def _bind_state(ctx: BindContext, binding: FusedDraftBinding) -> FusedDraftBindi
     assert target is not None, (
         "a fused draft state block needs the target's unified state pool"
     )
-    layer_ids = _runner_state_layer_ids(ctx)
+    layer_ids = runner_state_layer_ids(ctx.model_config, runner=ctx.runner)
     lanes = ctx.placement.lanes_for(ctx.runner, "mamba")
     assert len(layer_ids) == len(lanes), (
         f"draft runner {ctx.runner}: state layers {list(layer_ids)} vs placed "

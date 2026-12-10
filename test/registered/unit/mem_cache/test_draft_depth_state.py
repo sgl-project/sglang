@@ -84,7 +84,7 @@ class TestDraftDepthState(CustomTestCase):
             cache_params=_params([depth]),
             device="cpu",
             enable_mamba_extra_buffer=False,
-            draft_model_idx=depth,
+            mamba_layer_ids=[depth],
         )
         state = runner_state(clone, self.allocator, table_owns_state=True)
         router = KVLayerRouter.from_layer_maps(
