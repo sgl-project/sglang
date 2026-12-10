@@ -415,19 +415,32 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B --device xpu \
 ```
 
 Each rank all-gathers the chunk's K/V into its pool and attends its two zigzag
-segments against the full cache. The server refuses MLA models, other CP
+segments against the full cache. The server refuses other MLA models, other CP
 strategies, other attention backends and decode context parallelism (`--dcp-size`).
 Sliding-window, local, cross and bidirectional attention fail at the first prefill.
 Models whose attention layers split KV heads by the full TP size instead of
 attention TP (Llama) cannot run `--attn-cp-size > 1`; use a model that splits by
 attention TP, such as Qwen3.
 
+DSA models (GLM-5.x, DeepSeek-V3.2) take `--cp-strategy interleave` instead, with
+the default `intel_xpu` DSA prefill and decode backends:
+
+```bash
+python -m sglang.launch_server --model-path <dsa-model> --device xpu \
+    --tp-size 2 --attn-cp-size 2 --enable-prefill-cp --cp-strategy interleave
+```
+
+Each rank holds every second token of the chunk, all-gathers the K/V and index
+keys, and attends each of its queries through that query's own top-k keys. The
+server refuses DSA models with another CP strategy, another DSA backend, or
+`--dcp-size` above 1.
+
 XPU graphs stay opt-in under prefill CP:
 
 | Graph | With prefill CP |
 | --- | --- |
 | `--cuda-graph-backend-decode full` | Supported. Decode does not split tokens across CP ranks. |
-| `--cuda-graph-backend-prefill breakable` | Supported when `--attn-cp-size` equals `--tp-size`. Graph segments replay on CP-local rows; CP attention runs eagerly between them. Batches the CP split does not cover run eagerly. |
+| `--cuda-graph-backend-prefill breakable` | Supported when `--attn-cp-size` equals `--tp-size`; under interleave CP, for the GLM-5.x DSA architectures. Graph segments replay on CP-local rows; CP attention (and the DSA indexer) runs eagerly between them. Batches the CP split does not cover run eagerly. |
 | `--cuda-graph-backend-prefill full` | Refused at startup: the CP split and K/V all-gather are planned per batch on the host. |
 
 ```bash

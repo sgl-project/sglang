@@ -359,7 +359,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def materialize_full_indexer_k_cache(self, key: Any, forward_batch) -> Any:
         return self.gather_kv_cache(
-            key.contiguous(), forward_batch, torch.cuda.current_stream()
+            key.contiguous(), forward_batch, torch.get_device_module().current_stream()
         )
 
     def run_attention(
@@ -382,7 +382,7 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         # Pack → gather in raw bytes to avoid dtype issues with FP8
         kv = torch.cat((k, k_rope), dim=-1).view(torch.uint8)
         kv = self.gather_kv_cache(
-            kv.contiguous(), forward_batch, torch.cuda.current_stream()
+            kv.contiguous(), forward_batch, torch.get_device_module().current_stream()
         ).view(kv_dtype)
         return kv.split((kv_lora_rank, qk_rope_head_dim), dim=-1)
 
@@ -408,7 +408,9 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         kv_lora_rank = k_nope.shape[-1]
         latent_cache = torch.cat([k_nope, k_rope], dim=-1).squeeze(1)
         full_latent = self.gather_kv_cache(
-            latent_cache.contiguous(), forward_batch, torch.cuda.current_stream()
+            latent_cache.contiguous(),
+            forward_batch,
+            torch.get_device_module().current_stream(),
         )
         k_nope = full_latent[..., :kv_lora_rank].unsqueeze(1)
         k_rope = full_latent[..., kv_lora_rank:].unsqueeze(1)
@@ -456,11 +458,11 @@ class DSAInterleaveCPIndexerOverlap:
             uses_raw_fp8_dsa_kv_layout,
         )
         from sglang.srt.model_executor.forward_context import get_attn_backend
-        from sglang.srt.utils import is_cuda
+        from sglang.srt.utils import is_cuda, is_xpu
 
         attention = self.attention
         if not (
-            is_cuda()
+            (is_cuda() or is_xpu())
             and is_interleave_extend(self.forward_batch)
             and hasattr(attention.indexer, "topk_output_width")
         ):
@@ -573,12 +575,12 @@ def run_indexer_with_kv_gather(
     """
     from sglang.srt.runtime_context import get_stream
 
-    current_stream = torch.cuda.current_stream()
+    current_stream = torch.get_device_module().current_stream()
     stream = get_stream("dsa_cp_kv")
     stream.wait_stream(current_stream)
 
     def gather_kv():
-        with torch.cuda.stream(stream):
+        with torch.get_device_module().stream(stream):
             # Match the serial TRT-LLM FP8 path: communicate and reorder raw
             # bytes, since not all collectives/indexing kernels support FP8.
             if kv_local.dtype == torch.float8_e4m3fn:

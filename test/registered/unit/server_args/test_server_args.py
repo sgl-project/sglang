@@ -5673,6 +5673,40 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, error):
                         _validate_xpu_prefill_cp(args, view)
 
+    def test_xpu_dsa_prefill_cp_admits_only_interleave_on_intel_xpu_dsa(self):
+        """DSA runs prefill CP on XPU with interleave through the intel_xpu DSA
+        kernels; other combinations must be refused at startup."""
+        from sglang.srt.arg_groups.parallel_hook import _validate_xpu_prefill_cp
+
+        # (cp strategy, DSA prefill backend, DSA decode backend, dcp, error)
+        cases = (
+            ("interleave", None, None, 1, None),
+            ("interleave", "intel_xpu", "intel_xpu", 1, None),
+            ("zigzag", None, None, 1, "interleave only"),
+            ("interleave", "trtllm", None, 1, "--dsa-prefill-backend intel_xpu"),
+            ("interleave", None, "trtllm", 1, "--dsa-decode-backend intel_xpu"),
+            ("interleave", None, None, 2, "decode context parallelism"),
+        )
+        for strategy, prefill, decode, dcp_size, error in cases:
+            with self.subTest(s=strategy, p=prefill, d=decode, dcp=dcp_size):
+                # The DSA model runs the dsa attention backend, never intel_xpu.
+                args = self._args(attention_backend="dsa", device="xpu")
+                args._model_config.attention_arch = AttentionArch.MLA
+                args._model_config.hf_config = SimpleNamespace(
+                    architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+                )
+                view = SimpleNamespace(
+                    cp_strategy=strategy,
+                    dsa_prefill_backend=prefill,
+                    dsa_decode_backend=decode,
+                    dcp_size=dcp_size,
+                )
+                if error is None:
+                    _validate_xpu_prefill_cp(args, view)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        _validate_xpu_prefill_cp(args, view)
+
     def test_hisparse_allocator_is_rejected(self):
         args = self._args(enable_hisparse=True)
 
