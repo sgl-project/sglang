@@ -275,7 +275,7 @@ def test_ideogram46_magic_prompt_rewrites_brief_and_reads_ordered_references(tmp
         )
         try:
             generated = await enhancer.enhance(
-                "a mug", task="image", image_paths=[], canvas=(512, 256)
+                "{blue} mug", task="image", image_paths=[], canvas=(512, 256)
             )
             edited = await enhancer.enhance(
                 "turn it blue", task="image_edit", image_paths=[str(reference)]
@@ -297,6 +297,7 @@ def test_ideogram46_magic_prompt_rewrites_brief_and_reads_ordered_references(tmp
     )
     assert edited == '{"instruction_caption":{"high_level_instruction":"turn it blue"}}'
     assert [c["messages"][0]["content"] for c in calls] == ["brief", "caption", "edit"]
+    assert calls[0]["messages"][1]["content"][0]["text"].endswith("Prompt: {blue} mug")
     assert (
         calls[1]["messages"][1]["content"][0]["text"]
         == "Aspect ratio: 2:1\nPrompt: expanded brief"

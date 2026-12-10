@@ -249,9 +249,14 @@ class PromptEnhancer:
             raise HTTPException(
                 400, "Ideogram prompt enhancement requires an image request"
             )
-        # The reference CLI forwards an already structured caption unchanged.
+        # Forward structured captions verbatim. A plain prompt can also start with a brace.
         if prompt.lstrip().startswith("{"):
-            return prompt
+            try:
+                json.loads(prompt)
+            except (ValueError, RecursionError):
+                pass
+            else:
+                return prompt
         prompts = self.ideogram_prompts
         kwargs = self.config.tasks.get(
             task, PromptEnhancerTaskConfig()
