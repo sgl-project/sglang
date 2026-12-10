@@ -6,7 +6,6 @@ per-request block scores plus per-row noise, which sets how much neighbouring ro
 overlap) and the 0-3 token causal tail.
 """
 
-from itertools import accumulate
 from types import SimpleNamespace
 from typing import Optional
 
@@ -14,9 +13,8 @@ import torch
 
 from sglang.kernels.ops.attention.qsa_prefill import tile_union_sm90 as tu
 from sglang.srt.layers.attention.qsa.sparse_attn import (
-    pack_qsa_prefill_kv,
     sparse_gqa_fwd_interface_triton,
-    sparse_gqa_fwd_interface_triton_ck,
+    sparse_gqa_paged_prefill_triton,
 )
 
 HQ, HKV, D, TOPK = 16, 2, 256, 2051
@@ -89,8 +87,8 @@ def qsa_batch(
         q=q, idx=idx.contiguous(), q_lens=q_lens, kv_lens=kv_lens, slots=slots, T=T
     )
     b.cu_q = torch.tensor(cu, dtype=torch.int64, device="cuda")
+    b.cu_q32 = b.cu_q.int()
     b.kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
-    b.cu_k = torch.tensor([0, *accumulate(kv_lens)], dtype=torch.int32, device="cuda")
     if not slots:
         b.k = torch.randn((T, HKV, D), generator=gen, device="cuda").bfloat16()
         b.v = torch.randn((T, HKV, D), generator=gen, device="cuda").bfloat16()
@@ -107,6 +105,7 @@ def qsa_batch(
         b.r2t[i + 1, : n * PAGE] = (perm[off + tok // PAGE] * PAGE + tok % PAGE).int()
         off += n
     b.req = torch.arange(1, len(reqs) + 1, dtype=torch.int64, device="cuda")
+    b.slot_table = b.r2t[b.req]
     b.k = torch.randn((n_pages * PAGE, HKV, D), generator=gen, device="cuda").bfloat16()
     b.v = torch.randn((n_pages * PAGE, HKV, D), generator=gen, device="cuda").bfloat16()
     return b
@@ -131,23 +130,19 @@ def reference(b, rows, scale):
 
 
 def triton_prefill(b, scale):
-    """The Triton kernels the QSA backend runs for prefill (packed rows, or pool slots
-    packed into a bf16 copy of each request's context first)."""
+    """The Triton kernels the QSA backend runs for prefill (packed rows, or the pool
+    slots read in place through each request's slot-table row)."""
     if not b.slots:
         return sparse_gqa_fwd_interface_triton(
-            b.q, b.k, b.v, max(b.kv_lens), b.idx, b.cu_q.int(), scale
+            b.q, b.k, b.v, max(b.kv_lens), b.idx, b.cu_q32, scale
         )
-    pk, pv = pack_qsa_prefill_kv(
-        k=b.k, v=b.v, req_to_token=b.r2t, req_indices=b.req, cu_k=b.cu_k, total_k=sum(b.kv_lens),
-        max_k=max(b.kv_lens), output_dtype=torch.bfloat16,
-    )  # fmt: skip
-    return sparse_gqa_fwd_interface_triton_ck(
+    return sparse_gqa_paged_prefill_triton(
         b.q,
-        pk,
-        pv,
+        b.k,
+        b.v,
+        b.slot_table,
         b.idx,
-        b.cu_q.int(),
-        b.cu_k,
+        b.cu_q32,
         b.kv_lens_t,
         scale,
         max_q=max(b.q_lens),
