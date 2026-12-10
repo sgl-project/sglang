@@ -258,6 +258,8 @@ class HiCacheFastFile(HiCacheFile):
         )
 
     def _log_key(self, pool_name: str, key: str) -> str:
+        if pool_name == PoolName.KV:
+            return key
         storage_key = super()._log_key(pool_name, key)
         tag = self._sidecar_key_tags.get(pool_name)
         return f"{storage_key}.{tag}" if tag else storage_key

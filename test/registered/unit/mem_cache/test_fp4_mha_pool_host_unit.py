@@ -585,7 +585,7 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
     def test_fast_file_flattens_segments_and_file_rejects_fp4_host(self):
         from types import SimpleNamespace
 
-        from sglang.srt.mem_cache.hicache_storage import HiCacheFile
+        from sglang.srt.mem_cache.hicache_storage import HiCacheFile, PoolName
         from sglang.srt.mem_cache.storage.fast_file.fast_file_store import (
             HiCacheFastFile,
         )
@@ -619,6 +619,10 @@ class TestFP4MHATokenToKVPoolHost(CustomTestCase):
             fast.register_mem_host_pool_v2(host, "draft")
             self.assertEqual(fast._log_key("draft", "k1"), "k1.draft.nvfp4")
             self.assertEqual(fast._log_key("kv", "k1"), "k1")
+            # KV keys never take a sidecar tag; the namespace carries the KV format.
+            fast.register_mem_host_pool_v2(host, PoolName.KV)
+            self.assertNotIn(PoolName.KV, fast._sidecar_key_tags)
+            self.assertEqual(fast._log_key(PoolName.KV, "k1"), "k1")
             pages = fast._pool_page_buffers(
                 host, torch.arange(PAGE_SIZE, dtype=torch.int64), page_count=1
             )
