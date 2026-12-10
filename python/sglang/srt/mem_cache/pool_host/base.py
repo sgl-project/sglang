@@ -418,6 +418,29 @@ def sync_fixed_hicache_size(size: int, host_size: int) -> int:
     return synced_size
 
 
+_EMPTY_STAGE_CAPACITY_SENTINEL = 1 << 62
+
+
+def sync_fixed_hicache_capacity(host_size: float, size_per_token: int) -> int:
+    """Compute and PP-sync fixed-size HiCache capacity, handling 0-byte stages.
+
+    A PP stage with no layers for this pool has ``size_per_token == 0``;
+    participating in the PP MIN reduction with a sentinel keeps every rank in
+    the same collective so peers sync without colliding or deadlocking.
+    """
+    local_size = (
+        fixed_host_token_capacity(host_size, size_per_token)
+        if size_per_token > 0
+        else _EMPTY_STAGE_CAPACITY_SENTINEL
+    )
+    synced = sync_fixed_hicache_size(local_size, host_size)
+    return (
+        0
+        if size_per_token == 0 and synced == _EMPTY_STAGE_CAPACITY_SENTINEL
+        else synced
+    )
+
+
 def synchronized(func):
     @wraps(func)
     def wrapper(self, *args, **kwargs):
@@ -492,10 +515,7 @@ class HostKVCache(abc.ABC):
             self.page_num = self.size // self.page_size
         else:
             if host_size > 0:
-                self.size = sync_fixed_hicache_size(
-                    fixed_host_token_capacity(host_size, self.size_per_token),
-                    host_size,
-                )
+                self.size = sync_fixed_hicache_capacity(host_size, self.size_per_token)
             else:
                 self.size = int(device_capacity_tokens * host_to_device_ratio)
             # Reserve the padding page only when sizing an independent pool.

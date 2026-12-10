@@ -335,7 +335,23 @@ def _split_mamba_hicache_size(
         if full_bytes > 0:
             weights = [full_bytes, *kv_sizes[1:], full_bytes * ratio]
             total = sum(weights)
-            return tuple(float(hicache_size) * w / total for w in weights)
+            shares = [float(hicache_size) * w / total for w in weights]
+            if hicache_size > 0:
+                shares = [s if s > 0 else 1e-9 for s in shares]
+            return tuple(shares)
+        if hicache_size > 0:
+            # Empty full-KV PP stage (e.g. Mamba-only): keep a positive sentinel
+            # budget for every empty KV pool so HostKVCache still enters the PP
+            # MIN reduction alongside peers before MambaPoolHost enters its own.
+            mamba_bytes = _pool_bytes(mamba_pool)
+            other_kv_bytes = sum(kv_sizes[1:])
+            if other_kv_bytes > 0:
+                mamba_weight = mamba_bytes if mamba_bytes > 0 else other_kv_bytes * ratio
+                weights = [0.0, *kv_sizes[1:], mamba_weight]
+                total = sum(weights)
+                shares = [float(hicache_size) * w / total for w in weights]
+                return tuple(s if s > 0 else 1e-9 for s in shares)
+            return (*(1e-9 for _ in kv_pools), float(hicache_size))
 
     return _split_hicache_size(hicache_size, (*kv_pools, mamba_pool))
 

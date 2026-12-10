@@ -21,7 +21,8 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
 )
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
-from sglang.srt.mem_cache.pool_host import mamba as mamba_host_mod
+from sglang.srt.mem_cache.pool_host import base as base_host_mod
+from sglang.srt.mem_cache.pool_host.base import sync_fixed_hicache_capacity
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
 from sglang.srt.runtime_context import get_context, get_schedule
 from sglang.srt.server_args import ServerArgs
@@ -178,7 +179,7 @@ class TestHicacheMambaFullMemoryRatio(CustomTestCase):
             return 512
 
         with patch.object(
-            mamba_host_mod, "sync_fixed_hicache_size", side_effect=fake_sync
+            base_host_mod, "sync_fixed_hicache_size", side_effect=fake_sync
         ):
             host = MambaPoolHost(
                 empty_info,
@@ -194,7 +195,7 @@ class TestHicacheMambaFullMemoryRatio(CustomTestCase):
 
         # Without PP peers, the sentinel resolves back to 0 base slots (+1 padding).
         with patch.object(
-            mamba_host_mod, "sync_fixed_hicache_size", side_effect=lambda s, _: s
+            base_host_mod, "sync_fixed_hicache_size", side_effect=lambda s, _: s
         ):
             solo = MambaPoolHost(
                 empty_info,
@@ -205,6 +206,39 @@ class TestHicacheMambaFullMemoryRatio(CustomTestCase):
                 layout="page_first_direct",
             )
         self.assertEqual(solo.size, 1)
+
+    def test_mamba_only_pp_stage_joins_kv_and_mamba_reductions(self):
+        """A Mamba-only PP stage still receives a positive KV share so
+        HostKVCache joins the KV PP reduction with a sentinel before Mamba."""
+        empty_kv = _fake_pool(0)
+        mamba_pool = _fake_pool(5 << 30)
+        with get_context().override_server_args(
+            enable_hierarchical_cache=True,
+            hicache_size=120,
+            hicache_mamba_full_memory_ratio=0.5,
+        ):
+            kv_gb, mamba_gb = _split_mamba_hicache_size(120, (empty_kv,), mamba_pool)
+        self.assertGreater(kv_gb, 0.0)
+        self.assertAlmostEqual(mamba_gb, 120.0)
+
+        seen_calls = []
+
+        def fake_sync(size: int, host_size: int) -> int:
+            seen_calls.append((size, host_size))
+            return 4096
+
+        with patch.object(
+            base_host_mod, "sync_fixed_hicache_size", side_effect=fake_sync
+        ):
+            synced = sync_fixed_hicache_capacity(kv_gb, 0)
+        self.assertEqual(len(seen_calls), 1)
+        self.assertGreater(seen_calls[0][0], 1 << 60)
+        self.assertEqual(synced, 4096)
+
+        with patch.object(
+            base_host_mod, "sync_fixed_hicache_size", side_effect=lambda s, _: s
+        ):
+            self.assertEqual(sync_fixed_hicache_capacity(kv_gb, 0), 0)
 
     def test_unified_memory_ratio_mode_applies_hicache_mamba_ratio(self):
         from sglang.srt.mem_cache.kv.layout.mha import MHAHostLayout
