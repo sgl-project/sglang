@@ -82,7 +82,7 @@ python3 -m sglang.launch_server \
 - The launch command runs inside the SAIL container started in the
   [tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b). The multi-platform recipe —
   including the day-0 PPU container `egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/sglang:sail-qwen4-35b-a3b-ppu2.2.1`
-  — lives in the [SGLang cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B#zhenwu-ppu-m890--810e).
+  — lives in the [SGLang cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B#24-zhenwu-ppu-m890--810e).
 - Speculative decoding uses the **MTP** strategy only, via the in-checkpoint MTP head through
   `--speculative-algorithm NEXTN` (3 steps / top-k 1 / 4 draft tokens).
 - Context length is up to 1,048,576 tokens natively; set `--context-length` lower to cap it when your workload does not

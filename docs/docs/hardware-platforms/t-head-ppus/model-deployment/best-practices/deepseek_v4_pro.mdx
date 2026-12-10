@@ -23,7 +23,6 @@ See the hardware and parallelism combinations in each section below — they dif
 
 ## Optimal Configuration
 
-
 ## 1. Model Weights
 
 |  | int8 | mxf4 + fp8 |
@@ -211,6 +210,8 @@ Measured on the platform (SGLang 0.5.23, MXFP4-FP8, EP32 4 nodes × 32 cards / T
 | EP32 TP1 DP32 | 4-8 | 16 / 1000 | 64 | 224.37 | 16.25 | 117.68 | 115.83 |
 | TP16 | 2-8 | 4000 / 1500 | 32 | 1304.92 | 18.38 | 374.43 | 102.12 |
 | TP16 | 2-8 | 16 / 1000 | 32 | 230.04 | 16.56 | 116.19 | 114.36 |
+
+<a id="deepseek-v4-pro-mxfp4-fp8-pd-disaggregation-zhenwu-m890" title="Referenced by external docs. Verify before removing."></a>
 
 ##### 2.1.1.3 P/D Disaggregation - E2E Performance Test
 

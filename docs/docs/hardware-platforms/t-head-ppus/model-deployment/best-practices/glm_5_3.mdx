@@ -68,8 +68,8 @@ python3 -m sglang.launch_server \
     --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
     --attention-backend dsa \
     --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
-    --enable-dsa-prefill-context-parallel \
-    --dsa-prefill-cp-mode round-robin-split --attn-cp-size 8 \
+    --enable-prefill-cp \
+    --cp-strategy interleave --attn-cp-size 8 \
     --disable-custom-all-reduce --chunked-prefill-size 32768 \
     --moe-a2a-backend deepep --deepep-mode auto \
     --disable-overlap-schedule --disable-shared-experts-fusion \
@@ -250,11 +250,11 @@ python3 -m sglang.launch_server \
   --disaggregation-mode prefill --mem-fraction-static 0.85 \
   --attention-backend dsa \
   --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
-  --enable-dsa-prefill-context-parallel \
+  --enable-prefill-cp \
   --chunked-prefill-size 32768 \
   --disable-cuda-graph --disable-overlap-schedule \
   --ep-size 8 \
-  --dsa-prefill-cp-mode round-robin-split --attn-cp-size 8 \
+  --cp-strategy interleave --attn-cp-size 8 \
   --enable-request-time-stats-logging
 ```
 
@@ -369,9 +369,9 @@ python3 -m sglang.launch_server \
     --model-path ${MODEL_PATH} \
     --tp-size 4 \
     --disable-custom-all-reduce \
-    --attention-backend nsa \
-    --nsa-prefill-backend flashmla_sparse \
-    --nsa-decode-backend flashmla_kv \
+    --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse \
+    --dsa-decode-backend flashmla_kv \
     --mem-fraction-static 0.9 \
     --watchdog-timeout 24000 \
     --dist-timeout 24000 \
@@ -384,8 +384,8 @@ python3 -m sglang.launch_server \
     --enable-metrics \
     --reasoning-parser glm45 \
     --tool-call-parser glm47 \
-    --enable-nsa-prefill-context-parallel \
-    --nsa-prefill-cp-mode round-robin-split \
+    --enable-prefill-cp \
+    --cp-strategy interleave \
     --attn-cp-size 4 \
     --disable-cuda-graph \
     --disable-overlap-schedule \
@@ -574,10 +574,10 @@ python3 -m sglang.launch_server \
     --tp-size 16 --mem-fraction-static 0.9 \
     --dist-timeout 24000 --watchdog-timeout 24000 \
     --quantization w8a8_int8 \
-    --attention-backend nsa \
-    --nsa-prefill-backend flashmla_sparse --nsa-decode-backend flashmla_kv \
-    --enable-nsa-prefill-context-parallel \
-    --nsa-prefill-cp-mode round-robin-split --attn-cp-size 16 \
+    --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+    --enable-prefill-cp \
+    --cp-strategy interleave --attn-cp-size 16 \
     --chunked-prefill-size 32768 \
     --disable-overlap-schedule --disable-shared-experts-fusion \
     --disable-custom-all-reduce \

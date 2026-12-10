@@ -46,7 +46,7 @@ RuntimeError: Not enough memory. Please try to increase --mem-fraction-static.
 
 ### Solution
 
-First, use the `ppu-smi info` command to check the PPU memory usage.
+First, use the `ppu-smi` command to check the PPU memory usage.
 
 If the PPUs are occupied by other processes, use `--base-gpu-id` to specify the starting device index.
 
@@ -56,7 +56,7 @@ If the PPUs are not occupied, you can use `--tp` to deploy across multiple devic
 
 ### Solution
 
-The PPU kernel packages are part of the [sglang-for-sail](https://github.com/flytiger-eco/sglang-for-sail) repository and published on the SAIL PyPI index. To switch to a newer PPU build:
+The PPU kernel packages are part of the [sglang-for-sail](https://github.com/t-head/sglang-for-sail) repository and published on the SAIL PyPI index. To switch to a newer PPU build:
 
 ```bash
 # Install a specific PPU build from the SAIL PyPI index (check the exact
@@ -165,6 +165,7 @@ The following known issues are tracked in the [SGLang-for-SAIL User Guide](https
 - **EAGLE + DP attention deadlock:** enabling `--speculative-algorithm EAGLE` together with DP attention may deadlock or time out on some models because of per-rank data mismatch. Switch to EAGLE3 (`--speculative-algorithm EAGLE3`).
 - **flashinfer version check failure:** v0.5.23 pins a high `flashinfer_python` version in pyproject.toml; if the runtime check fails, set `export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1`.
 - **AWQ/GPTQ functional issues:** PPU SGLang v0.5.23 has not optimized the Marlin kernel yet; AWQ (w4a16) and GPTQ (w4a16, w8a16) may have functional issues and poor performance. Prefer the T-Head INT8 quantization schemes.
+
 ## 8. How to install `evalscope` in an isolated venv
 
 Accuracy evaluation uses the `evalscope` package. To avoid dependency conflicts with the serving environment, install

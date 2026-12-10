@@ -25,13 +25,15 @@ Check the exact device count on your machine with `ppu-smi`; benchmark pages use
 
 ### PPU
 
-**PPU** stands for Neural Processing Unit. Each PPU device is a single `alixpu` core.
+**PPU** is T-Head's AI accelerator. Each PPU device is a single `alixpu` core.
 The terms "PPU" and "alixpu" are used interchangeably in commands and error logs.
 
-On the ZhenWu 810E, devices are numbered `/dev/alixpu0` through `/dev/alixpu15` (16 devices).
-On ZhenWu M890, each card exposes a single device, numbered `/dev/alixpu0` through `/dev/alixpu7` (8 devices).
+The host exposes the PPU device nodes under `/dev/alixpu` (verify with `ls /dev/alixpu_ppu*`); the
+cards and their device IDs are listed by `ppu-smi`. To expose the devices to a container, pass
+`--device=/dev/alixpu --device=/dev/alixpu_ctl` to `docker run` and select specific cards inside
+the container with `CUDA_VISIBLE_DEVICES`.
 
-On an ZhenWu 810E server, run `ppu-smi info` to view PPU information such as device
+On a ZhenWu 810E server, run `ppu-smi` to view PPU information such as device
 health, memory usage, and chip status. If the command is not found or reports no devices,
 the driver is likely not installed. Follow the
 [T-Head driver installation guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=2&chapterId=84)
@@ -122,7 +124,6 @@ section headings, e.g., `W8A8 2P1D 32P` means "W8A8 quantization, 2 prefill node
 
 | Abbreviation                                     | Expansion                                                               |
 | ------------------------------------------------ | ----------------------------------------------------------------------- |
-| **ACL** (T-Head Computing Language)              | Low-level T-Head compute API; seen in error logs                        |
 | **DVFS** (Dynamic Voltage and Frequency Scaling) | Hardware frequency scaling to maintain performance stability            |
 | **NUMA** (Non-Uniform Memory Access)             | Memory architecture affecting multi-socket performance                  |
 | **KV Cache** (Key-Value Cache)                   | Cached attention key-value tensors to avoid recomputation during decode |

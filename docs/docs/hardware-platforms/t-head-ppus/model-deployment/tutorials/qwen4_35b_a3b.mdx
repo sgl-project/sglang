@@ -30,7 +30,7 @@ For tuned launch commands and the verified recipe, see
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
 mode, and workload. For parameter details, see
-[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#parameter-reference); for
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
 recommended configurations for each deployment scenario, see [Best practices](#best-practices).
 </Note>
 
@@ -83,8 +83,8 @@ docker exec -it "$NAME" bash
 ```
 
 <Tip>
-- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the container, for example: `-v /path/to/models:/models`.
-- Replace `<your-docker-name>` with your own container name.
+- If the model weights have already been downloaded to a shared directory, mount the model path into the container, for example: `--volume /path/to/models:/models`.
+- `NAME` is the container name; change it as needed.
 </Tip>
 
 ## Online service deployment
@@ -125,6 +125,13 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head
 ## Performance
 
 For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing) and the benchmark commands on the
+[Qwen4-35B-A3B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b) page.
+
+## Best practices
+
+### Best practice configuration reference
+
+For complete optimal configurations with deployment scripts and benchmark commands, see the
 [Qwen4-35B-A3B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b) page.
 
 ## Performance tuning

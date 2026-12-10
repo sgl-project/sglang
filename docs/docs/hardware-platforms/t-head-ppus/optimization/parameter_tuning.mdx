@@ -212,7 +212,7 @@ The following system-level tuning steps reduce OS interference and improve CPU s
   </tbody>
 </table>
 
-### MoE & Expert Parallelism
+### MoE and Expert Parallelism
 
 <table>
   <thead>
@@ -225,8 +225,8 @@ The following system-level tuning steps reduce OS interference and improve CPU s
   <tbody>
     <tr>
       <td>`--moe-a2a-backend`</td>
-      <td>Selects the all-to-all communication backend for MoE expert dispatch and combine. On T-Head PPU, the supported option is `deepep` (DeepEP). DeepEP is optimized for large-scale models with flexible prefill/decode dispatch paths.</td>
-      <td>`deepep`</td>
+      <td>Selects the all-to-all communication backend for MoE expert dispatch and combine. On T-Head PPU, the supported options are `deepep` (DeepEP, available on both ZhenWu 810E and ZhenWu M890) and `megamoe` (PPU MegaMoE, ZhenWu M890 only). DeepEP is optimized for large-scale models with flexible prefill/decode dispatch paths.</td>
+      <td>`deepep` (M890 MegaMoE deployments: `megamoe`)</td>
     </tr>
     <tr>
       <td>`--deepep-mode`</td>
@@ -397,8 +397,8 @@ Speculative decoding reduces per-token latency by generating draft tokens that a
   <tbody>
     <tr>
       <td>`--quantization w8a8_int8`</td>
-      <td>Uses the T-Head ModelSlim quantization tool to load W4A4/W8A8/W4A8 pre-quantized model weights (plus MXFP8/MXFP4 variants). This reduces model weight footprint by approximately 50% (for w8) or 75% (for w4) compared to BF16, allowing larger models to fit in PPU memory with minimal accuracy degradation. The quantization method is auto-detected from the model's `quant_model_description.json` file.</td>
-      <td>`w8a8_int8`, `w4a8_int8`, `mxfp8`, `mxfp_w4a8`, `mxfp4`</td>
+      <td>Uses the T-Head ModelSlim quantization tool to load W4A4/W8A8/W4A8 pre-quantized model weights (plus MXFP8/MXFP4 variants). This reduces model weight footprint by approximately 50% (for w8) or 75% (for w4) compared to BF16, allowing larger models to fit in PPU memory with minimal accuracy degradation. The quantization method is auto-detected from the model's `quant_model_description.json` file, so offline checkpoints normally need no flag.</td>
+      <td>`w8a8_int8`, `modelslim` (auto-detected for W4A8/W8A8/MXFP8/MXFP4 checkpoints), `mxfp8`, `mxfp_w4a8`, `mxfp4`</td>
     </tr>
   </tbody>
 </table>
@@ -460,13 +460,13 @@ The following environment variables are used in other best practice configuratio
 
 Reduce decode latency by cutting per-step overhead: enable [PPU Graph](#decode-optimizations) with an explicit
 batch-size list, add [speculative decoding](#speculative-decoding) while acceptance holds, and prefer
-[attention DP](#moe--expert-parallelism) over raw TP replication at small batch.
+[attention DP](#moe-and-expert-parallelism) over raw TP replication at small batch.
 
 ### Higher throughput
 
 Serve more requests per second by filling the step: raise `--max-running-requests` until memory headroom or TPOT SLO
 runs out, size `--chunked-prefill-size` so prefill chunks keep the compute busy, and rebalance
-[TP/EP](#moe--expert-parallelism) toward more expert parallelism on MoE models.
+[TP/EP](#moe-and-expert-parallelism) toward more expert parallelism on MoE models.
 
 ### Lower time to first token (TTFT)
 
@@ -535,23 +535,20 @@ The symbols used are defined as follows:
       <th>PrefixCache</th>
       <th>Overlap Schedule</th>
       <th>DP LM Head</th>
-            <th>EPLB</th>
+      <th>EPLB</th>
     </tr>
   </thead>
   <tbody>
     <tr>
       <td>Tensor Parallelism</td>
       <td></td>
-      
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
@@ -560,17 +557,14 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Data Parallelism</td>
-      
+      <td>🟢</td>
       <td></td>
-      
-      <td>🟠</td>
-      
       <td>🟢</td>
       <td>🟠</td>
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
+      <td>🟠</td>
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
@@ -579,31 +573,28 @@ The symbols used are defined as follows:
     </tr>
     <tr>
       <td>Expert Parallelism</td>
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
       <td></td>
       <td>🟠</td>
-      
+      <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
-      <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
       <td>🟠</td>
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
+      <td>🟠</td>
       <td>🟢</td>
     </tr>
     <tr>
       <td>Context Parallelism</td>
-      
+      <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
       <td></td>
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
       <td>🟢</td>
@@ -611,34 +602,28 @@ The symbols used are defined as follows:
       <td>🟠</td>
       <td>❔</td>
       <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
     </tr>
     <tr>
       <td>PD Disaggregation</td>
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
       <td></td>
       <td>🟢</td>
-      
-      <td>🟠</td>
-      <td>🟢</td>
-      <td>🟠</td>
-      <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
       <td>🟢</td>
       <td>🟠</td>
       <td>🟢</td>
+      <td>🟠</td>
+      <td>🟠</td>
     </tr>
     <tr>
       <td>Quantization</td>
-      
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
       <td></td>
@@ -648,15 +633,12 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
       <td>🟢</td>
     </tr>
     <tr>
       <td>Chunked Prefill</td>
-      
-      
+      <td>🟠</td>
+      <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -664,19 +646,16 @@ The symbols used are defined as follows:
       <td></td>
       <td>🟠</td>
       <td>🟠</td>
-      
-      <td>🟠</td>
-      <td>🟠</td>
-      <td>🟠</td>
-      <td>🟠</td>
-      <td>🟠</td>
       <td>🟢</td>
+      <td>🟠</td>
+      <td>🟠</td>
+      <td>🟠</td>
     </tr>
     <tr>
       <td>PPU Graph</td>
-      
-      
-      
+      <td>🟠</td>
+      <td>🟠</td>
+      <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -684,18 +663,15 @@ The symbols used are defined as follows:
       <td></td>
       <td>🟠</td>
       <td>🟢</td>
-      <td>🟠</td>
-      <td>🟠</td>
-      <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
       <td>🟠</td>
     </tr>
     <tr>
       <td>Speculative Decoding</td>
-      
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
@@ -705,16 +681,13 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
       <td>🟢</td>
     </tr>
     <tr>
       <td>PrefixCache</td>
-      
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
       <td>🟢</td>
@@ -722,18 +695,15 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td></td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
     </tr>
     <tr>
       <td>Overlap Schedule</td>
-      
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
+      <td>🟢</td>
       <td>🟠</td>
       <td>🟢</td>
       <td>🟠</td>
@@ -744,15 +714,12 @@ The symbols used are defined as follows:
       <td></td>
       <td>🟢</td>
       <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
-      <td>🟢</td>
     </tr>
     <tr>
       <td>DP LM Head</td>
-      
-      
-      
+      <td>🟢</td>
+      <td>🟢</td>
+      <td>🟠</td>
       <td>❔</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -762,10 +729,7 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td></td>
-      <td>🟢</td>
-      <td>🟢</td>
       <td>🟠</td>
-      <td>🟢</td>
     </tr>
     <tr>
       <td>EPLB</td>
@@ -773,7 +737,7 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td>🟢</td>
-      
+      <td>🟠</td>
       <td>🟢</td>
       <td>🟠</td>
       <td>🟠</td>
@@ -781,10 +745,7 @@ The symbols used are defined as follows:
       <td>🟢</td>
       <td>🟢</td>
       <td>🟠</td>
-      
-      <td>❔</td>
-      
-      <td>🟠</td>
+      <td></td>
     </tr>
   </tbody>
 </table>
@@ -805,11 +766,11 @@ Each device holds a subset of experts and routes tokens via all-to-all communica
 
 ### Context Parallelism (`--attn-cp-size`)
 
-Splits long input sequences across devices so that the KV cache and attention computation for a single request are distributed. This enables serving very long context lengths (e.g., 128k tokens) that exceed single-device memory. On T-Head, `--attn-cp-size` must equal `--tp-size`.
+Splits long input sequences across devices so that the KV cache and attention computation for a single request are distributed. This enables serving very long context lengths (e.g., 128k tokens) that exceed single-device memory. `--tp-size` must be divisible by `--attn-cp-size`, and by `attn_dp_size × attn_cp_size` when attention DP is also on. Models that implement CP-TP group sharing — GLM-5.3-Flash, Qwen4-Exp, and Kimi-K3.1 — additionally require `--attn-cp-size` to equal `--tp-size` and pin their own `--cp-strategy` (`interleave` for GLM-5.3-Flash and Kimi-K3.1, `zigzag` for Qwen4-Exp).
 
 ### PD Disaggregation (`--disaggregation-mode`)
 
-Separates the prefill (P) and decode (D) phases onto different device groups, allowing each phase to be independently optimized for its compute and memory characteristics. Prefill nodes handle long input processing at high throughput, while decode nodes focus on low-latency token generation. Uses the T-Head MemFabric transfer backend (`--disaggregation-transfer-backend ppu`).
+Separates the prefill (P) and decode (D) phases onto different device groups, allowing each phase to be independently optimized for its compute and memory characteristics. Prefill nodes handle long input processing at high throughput, while decode nodes focus on low-latency token generation. Uses the `mooncake` KV cache transfer backend (`--disaggregation-transfer-backend mooncake`).
 
 ### Quantization (`--quantization`)
 
@@ -825,7 +786,7 @@ Breaks large prefill computations into smaller, fixed-size chunks for better sch
 
 ### PPU Graph (`--cuda-graph-bs-decode`, `--cuda-graph-max-bs-decode`)
 
-Captures the compute graph on PPU and replays it to eliminate kernel launch overhead, analogous to CUDA Graph on NVIDIA GPUs. Internally uses `torch.ppu.PPUGraph`. Most effective for decode with stable, predictable batch sizes: capture an explicit batch-size list via `--cuda-graph-bs-decode`, or let sizes be bucketed automatically up to `--cuda-graph-max-bs-decode`. Has partial compatibility with most features because graph capture requires fixed control flow and tensor shapes.
+Captures the compute graph on PPU and replays it to eliminate kernel launch overhead, analogous to CUDA Graph on NVIDIA GPUs. Most effective for decode with stable, predictable batch sizes: capture an explicit batch-size list via `--cuda-graph-bs-decode`, or let sizes be bucketed automatically up to `--cuda-graph-max-bs-decode`. Has partial compatibility with most features because graph capture requires fixed control flow and tensor shapes.
 
 ### Speculative Decoding (`--speculative-algorithm`)
 

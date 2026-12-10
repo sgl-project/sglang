@@ -83,16 +83,6 @@ These variables activate PPU-specific optimizations. The table is maintained in 
   </thead>
   <tbody>
     <tr>
-      <td><code>SGLANG_PPU_USE_MULTI_STREAM</code></td>
-      <td>Enable dual-stream computation of shared experts <br/> and routing experts in DeepSeek models.<br/> Enable dual-stream computation in DeepSeek DSA Indexer.</td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
-      <td><code>SGLANG_PPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
-      <td>Disable casting model weight tensor to a specific PPU <br/> ACL format.</td>
-      <td><code>false</code></td>
-    </tr>
-    <tr>
       <td><code>SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK</code></td>
       <td>The maximum number of dispatched tokens on each rank.</td>
       <td><code>128</code></td>
@@ -182,6 +172,19 @@ Used by the built-in PyTorch Profiler — see
     </tr>
   </tbody>
 </table>
+
+## Mooncake (PD KV cache transfer)
+
+Set these variables on each prefill and decode service when you use Mooncake for PD KV cache transfer on T-Head PPUs.
+They appear in the per-model best-practice P/D launch commands.
+
+| Environment variable | Example value | Description |
+| --- | --- | --- |
+| `MC_LOG_LEVEL` | `TRACE` | Mooncake transfer-engine log level. |
+| `MC_NUM_QP_PER_EP` | `4` | Number of RDMA queue pairs per endpoint. |
+| `MC_TE_METRIC` | `1` | Enables transfer-engine metrics collection. |
+
+For the Mooncake PPU wheel install, see [Disaggregation of Diffusion Pipeline](/docs/hardware-platforms/t-head-ppus/diffusion/disaggregation).
 
 ## Others
 
