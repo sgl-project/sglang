@@ -660,44 +660,72 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(result, verdict)
                     self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
 
-    def test_ignore_eos_chunks_a_streaming_session_turn_after_its_prefix(self):
-        self.mock_tree_cache.disable = True
+    def test_a_shared_prefix_is_held_until_its_last_running_user_finishes(self):
+        """Two running requests share a 200-row tree prefix: the candidate's
+        projection frees it once, when the later of them finishes, and frees
+        each one's own 100 rows when it does."""
+        self.mock_tree_cache.supports_prefix_sharing.return_value = True
         self.mock_tree_cache.supports_mamba.return_value = False
-        self.mock_token_allocator.available_size.return_value = 4096
-        adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=128)
+        shared, own = MagicMock(), MagicMock()
+        paths = {shared: (("system", 200),), own: ()}
+        self.mock_tree_cache.lock_paths.side_effect = lambda nodes: [
+            paths[node] for node in nodes
+        ]
+        running = []
+        for rid, max_new_tokens in (("running-a", 10), ("running-b", 20)):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
+            req.sampling_params.ignore_eos = True
+            req.origin_input_ids = list(range(300))
+            req.kv.protect_prefix(200)
+            req.last_node = shared
+            running.append(req)
+        # The candidate decodes 700 rows after both finish: it fits with 302
+        # rows left past its 101-row prompt, on the 100 + 100 + 200 they free.
+        for available, admitted in ((403, True), (402, False)):
+            with self.subTest(available=available):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(self.create_running_batch(running))
+                req = self.create_mock_req("candidate", priority=0, max_new_tokens=700)
+                req.sampling_params.ignore_eos = True
+                req.origin_input_ids = req.full_untruncated_fill_ids = list(range(100))
+                req.last_node = own
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(adder.can_run_list == [req], admitted)
 
-        req = self.create_mock_req("session-turn", priority=0, max_new_tokens=8)
-        req.sampling_params.ignore_eos = True
-        req.origin_input_ids = list(range(512))
-        req.full_untruncated_fill_ids = list(range(512))
-        req.prefix_len = 64
-
-        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
-
-        self.assertEqual(adder.can_run_list, [req])
-        self.assertIs(adder.new_chunked_req, req)
-        self.assertEqual(req.extend_end, 64 + 128)
-        self.assertEqual(adder.rem_chunk_tokens, 0)
-
-    def test_ignore_eos_refuses_a_second_unfinished_chunk(self):
-        """As on the selection path, a request that needs a chunk while another
-        chunked request is unfinished is refused: only one is tracked."""
-        self.mock_tree_cache.disable = True
+    def test_a_later_admitted_request_is_in_the_next_projection(self):
+        """An ignore-EOS request's decode projection counts every request
+        admitted before it in the pass, whichever check admitted it."""
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_tree_cache.supports_mamba.return_value = False
-        self.mock_token_allocator.available_size.return_value = 4096
-        adder = self.create_adder(self.create_running_batch(), rem_chunk_tokens=128)
-
-        req = self.create_mock_req("second-chunk", priority=0, max_new_tokens=8)
-        req.sampling_params.ignore_eos = True
-        req.origin_input_ids = list(range(512))
-        req.full_untruncated_fill_ids = list(range(512))
-
+        self.mock_token_allocator.available_size.return_value = 1000
+        adder = self.create_adder(self.create_running_batch())
+        reqs = []
+        for rid, max_new_tokens, ignore_eos in (
+            ("first", 10, True),
+            ("second", 400, False),
+            # 398 fits beside the first alone; beside the second's 400 too,
+            # the two decode 2 * 398 rows before either finishes.
+            ("third", 398, True),
+        ):
+            req = self.create_mock_req(rid, priority=0, max_new_tokens=max_new_tokens)
+            req.sampling_params.ignore_eos = ignore_eos
+            req.origin_input_ids = req.full_untruncated_fill_ids = list(range(100))
+            reqs.append(req)
+        first, second, third = reqs
+        for req in (first, second):
+            self.assertEqual(
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                ),
+                AddReqResult.CONTINUE,
+            )
         self.assertEqual(
-            adder.add_one_req(req, has_chunked_req=True, truncation_align_size=None),
-            AddReqResult.OTHER,
+            adder.add_one_req(third, has_chunked_req=False, truncation_align_size=None),
+            AddReqResult.NO_TOKEN,
         )
-        self.assertEqual(adder.can_run_list, [])
-        self.assertIsNone(adder.new_chunked_req)
+        self.assertEqual(adder.can_run_list, [first, second])
 
     def create_sharded_adder(
         self,
@@ -795,8 +823,8 @@ class TestPrefillAdder(CustomTestCase):
                 capacity=capacity, page_size=page_size, shard_size=shard_size
             )
             limit = queue.max_input_len
-            # Both admission paths fit the limit; the stricter ignore_eos path
-            # (radix cache disabled) refuses one token more.
+            # Every request fits the limit; an ignore_eos request's decode
+            # projection, the strictest check, refuses one token more.
             for prompt_len, ignore_eos, fits in (
                 (limit, False, True),
                 (limit, True, True),

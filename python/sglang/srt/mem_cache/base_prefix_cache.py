@@ -746,6 +746,12 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if lock is not None:
             self.dec_lock_ref(lock.node, lock.receipt)
 
+    def lock_paths(self, nodes: Sequence[Any]) -> list[tuple[tuple[Any, int], ...]]:
+        """For each of ``nodes``, the tree nodes a lock on it holds, root
+        first, each as (node, device rows). Empty here: a tree that shows no
+        path leaves every locked prefix held."""
+        return [() for _ in nodes]
+
     def path_device_indices(self, node: Any) -> torch.Tensor:
         """Device KV indices on the path from the root to ``node``; valid until
         the next allocation or eviction unless the path is locked."""

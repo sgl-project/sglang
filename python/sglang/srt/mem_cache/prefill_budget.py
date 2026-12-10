@@ -21,7 +21,16 @@ realizes the selected reservation before a host transfer pins device rows.
 
 from contextlib import nullcontext
 from types import MappingProxyType
-from typing import Dict, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Dict,
+    Hashable,
+    Iterator,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import msgspec
 
@@ -82,6 +91,60 @@ def estimate_swa_kv_tokens(
     if host_hit_length > 0:
         reserved += -(-host_hit_length // page_size) * page_size
     return reserved
+
+
+class DecodingRequest(NamedTuple):
+    """One request of a `DecodeProjection`."""
+
+    # Tokens it still decodes: exact for an ignore-EOS request, estimated
+    # otherwise; one at or below zero is left out of the stages.
+    tokens_left: float
+    # Rows only it holds, freed when it finishes: its prompt past
+    # ``prefix_nodes`` and its output so far.
+    private_tokens: int
+    # The tree nodes its lock holds, (node, rows), root first. A node several
+    # requests hold is counted once and freed when its last user finishes.
+    prefix_nodes: Tuple[Tuple[Hashable, int], ...] = ()
+
+
+class DecodeProjection(NamedTuple):
+    """The future-memory check of a candidate that decodes an exact length:
+    its prompt takes ``paged_input`` rows now, and every request in
+    ``requests`` (the candidate included) must decode to its end with
+    ``reserve_tokens`` to spare each, instead of all decodes charged at once.
+
+    Every request's rows only grow until it finishes, so the rows peak just
+    before a finish, and checking at each finish is exact. State slots are
+    constant per request while it decodes: `state_slots_fit` covers them."""
+
+    requests: Sequence[DecodingRequest]
+    paged_input: int
+    reserve_tokens: int
+
+    def finish_stages(self) -> Iterator[Tuple[float, int, int]]:
+        """At each finish, fewest tokens left first: the finishing request's
+        tokens left, the requests still decoding, and the rows the earlier
+        finishes freed (rows a request outside the stages holds stay held)."""
+        stages = sorted(
+            (r for r in self.requests if r.tokens_left > 0),
+            key=lambda r: r.tokens_left,
+        )
+        last_user: Dict[Hashable, Tuple[Optional[int], int]] = {}
+        for i, r in enumerate(stages):
+            for node, rows in r.prefix_nodes:
+                last_user[node] = (i, rows)
+        for r in self.requests:
+            if r.tokens_left <= 0:
+                for node, rows in r.prefix_nodes:
+                    last_user[node] = (None, rows)
+        released = [0] * len(stages)
+        for i, rows in last_user.values():
+            if i is not None:
+                released[i] += rows
+        freed = 0
+        for i, r in enumerate(stages):
+            yield r.tokens_left, len(stages) - i, freed
+            freed += r.private_tokens + released[i]
 
 
 def _single_window_hit(
@@ -238,15 +301,40 @@ class PrefillBudget:
         chunk_align: int | None = None,
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
+        decode_projection: Optional[DecodeProjection] = None,
     ) -> tuple[bool, int | None]:
         """Return admission feasibility and a memory bound on the requested
         chunk. ``host_hit_tokens`` are the prompt tokens a host hit restores,
-        which ``total_tokens`` charges and ``extend_input_len`` leaves out."""
+        which ``total_tokens`` charges and ``extend_input_len`` leaves out.
+        ``decode_projection`` is given for a request that decodes an exact
+        length (`_future_fits`)."""
         return (
             (True, chunk_limit)
-            if total_tokens + state_slots * self.state_slot_cost < self.remaining_total
+            if self._future_fits(total_tokens, state_slots, decode_projection)
             and self.state_slots_fit(state_slots)
             else (False, None)
+        )
+
+    def _future_fits(
+        self,
+        total_tokens: int,
+        state_slots: int,
+        decode_projection: Optional[DecodeProjection],
+    ) -> bool:
+        """Whether a request, ``total_tokens`` with its decode, still fits
+        once every admitted and running request takes what it will: all
+        their decodes at once, or, with ``decode_projection``, as they
+        finish one after another."""
+        if decode_projection is None:
+            return (
+                total_tokens + state_slots * self.state_slot_cost < self.remaining_total
+            )
+        available = self.remaining_current - decode_projection.paged_input
+        reserve = decode_projection.reserve_tokens
+        return all(
+            # tokens_left is conservative: the last token is never stored.
+            available + freed - tokens_left * decoding > reserve * decoding
+            for tokens_left, decoding, freed in decode_projection.finish_stages()
         )
 
     def can_allocate_prefill(
@@ -268,28 +356,6 @@ class PrefillBudget:
         return paged_input + state_slots * self.state_slot_cost <= min(
             self.remaining_current, self.remaining_total
         ) and self.state_slots_fit(state_slots)
-
-    def ignore_eos_decode_fits(
-        self,
-        req_states: Sequence[Tuple[float, int]],
-        *,
-        paged_input: int,
-        reserve_tokens: int,
-        **request,
-    ) -> bool:
-        """Whether admitting ``paged_input`` rows lets every running request decode
-        to its end, fewest-left first (``req_states``), plus ``reserve_tokens`` each."""
-        cur_rem_tokens = self.remaining_current - paged_input
-        tokens_freed = 0
-        for i, (tokens_left, tokens_occupied) in enumerate(req_states):
-            # tokens_left gives a reservative calculation as the last token is not stored
-            bs = len(req_states) - i
-            min_free_tokens = cur_rem_tokens + tokens_freed - tokens_left * bs
-            # reserve tokens for corner cases
-            if min_free_tokens <= reserve_tokens * bs:
-                return False
-            tokens_freed += tokens_occupied
-        return True
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
         available_tokens = int(self.remaining_total)
@@ -455,8 +521,16 @@ class SWAPrefillBudget(PrefillBudget):
         chunk_align: int | None = None,
         host_hit_tokens: int = 0,
         held_state_slots: int = 0,
+        decode_projection: Optional[DecodeProjection] = None,
     ) -> tuple[bool, int | None]:
-        if total_tokens + state_slots * self.state_slot_cost >= self.remaining_total:
+        # The projection prices the FULL pool, which holds the whole prompt. A
+        # pure-SWA pool's total is its window, which holds a prompt in chunks
+        # it cannot hold whole: there the total stays. The window check below
+        # caps each request's decode at its window, and static pools track no
+        # window rows of running requests to project.
+        if not self._future_fits(
+            total_tokens, state_slots, None if self.all_swa else decode_projection
+        ):
             return False, None
         prefix_tokens = input_tokens - extend_input_len
         if is_cp_sharded_padded():
@@ -927,27 +1001,27 @@ class ChainPrefillBudget(PrefillBudget):
 
         return largest_fitting_chunk(fits, max_tokens, granule)
 
-    def ignore_eos_decode_fits(
+    def _decode_peak_fits(
         self,
-        req_states: Sequence[Tuple[float, int]],
+        decode_projection: DecodeProjection,
         *,
-        paged_input: int,
-        reserve_tokens: int,
         extend_input_len: int,
         max_new_tokens: int,
         chunk_limit: Optional[int],
         state_slots: int,
-        request_rows: int = 0,
+        request_rows: int,
         cached_tokens: int,
     ) -> bool:
-        """The static rule's staged finish as one demand: the worst stage's token rows
-        beside the prompt rows, windows and state slots (admission is monotone)."""
-        peak = 0
-        tokens_freed = 0
-        for i, (tokens_left, tokens_occupied) in enumerate(req_states):
-            bs = len(req_states) - i
-            peak = max(peak, (tokens_left + reserve_tokens) * bs - tokens_freed)
-            tokens_freed += tokens_occupied
+        """The projection's staged finish as one demand: the worst stage's token
+        rows beside the prompt rows, windows and state slots (admission is monotone)."""
+        reserve = decode_projection.reserve_tokens
+        peak = max(
+            [0]
+            + [
+                (tokens_left + reserve) * decoding - freed
+                for tokens_left, decoding, freed in decode_projection.finish_stages()
+            ]
+        )
         request = self.request_demand(
             extend_input_len,
             max_new_tokens,
@@ -957,7 +1031,7 @@ class ChainPrefillBudget(PrefillBudget):
             cached_tokens=cached_tokens,
         )
         return self._fits(
-            paged_input + peak,
+            decode_projection.paged_input + peak,
             request.window_tokens,
             request.state_slots,
             request.request_rows,
@@ -978,8 +1052,48 @@ class ChainPrefillBudget(PrefillBudget):
     def admits_more(self) -> bool:
         return self._one_memory_state(super().admits_more)
 
-    def check_prefill(self, **request) -> tuple[bool, int | None]:
-        return self._one_memory_state(self._check_prefill, **request)
+    def check_prefill(
+        self,
+        *,
+        extend_input_len: int,
+        max_new_tokens: int,
+        input_tokens: int,
+        state_slots: int = 0,
+        request_rows: int = 0,
+        decode_projection: Optional[DecodeProjection] = None,
+        **request,
+    ) -> tuple[bool, int | None]:
+        """Admit as `_check_prefill` decides. Its total also sizes the chunk,
+        so a ``decode_projection`` cannot stand in for it; with the radix cache
+        disabled and no window pool, the projection's peak is checked beside
+        it, at the chunk limit it selects."""
+        shape = dict(
+            extend_input_len=extend_input_len,
+            max_new_tokens=max_new_tokens,
+            state_slots=state_slots,
+            request_rows=request_rows,
+        )
+
+        def decide():
+            admitted, limit = self._check_prefill(
+                input_tokens=input_tokens, **shape, **request
+            )
+            if (
+                admitted
+                and decode_projection is not None
+                and self.tree_cache.disable
+                and not self.allocator.has_window_pool
+                and not self._decode_peak_fits(
+                    decode_projection,
+                    chunk_limit=limit,
+                    cached_tokens=input_tokens - extend_input_len,
+                    **shape,
+                )
+            ):
+                return False, None
+            return admitted, limit
+
+        return self._one_memory_state(decide)
 
     def _check_prefill(
         self,

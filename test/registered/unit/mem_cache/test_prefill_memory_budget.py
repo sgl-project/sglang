@@ -31,7 +31,12 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     WindowRetirement,
 )
-from sglang.srt.mem_cache.prefill_budget import ChainPrefillBudget, PrefillBudget
+from sglang.srt.mem_cache.prefill_budget import (
+    ChainPrefillBudget,
+    DecodeProjection,
+    DecodingRequest,
+    PrefillBudget,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -374,6 +379,10 @@ class TestSharedPrefillAdmission(unittest.TestCase):
             window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
             supports_mamba=lambda: False,
+            # A disabled cache locks and accounts nothing.
+            lock=lambda node: None,
+            unlock=lambda lock: None,
+            finish_storage_prefetch_admission=lambda *args, **kwargs: None,
         )
         adder = PrefillAdder(
             page_size=page_size,
@@ -502,11 +511,14 @@ def _random_passes(allocator, cache, rng, *, passes=12, steps=8):
             trace.append(
                 (
                     "decode",
-                    budget.ignore_eos_decode_fits(
-                        [(8, 16)],
-                        paged_input=extend + 4,
-                        reserve_tokens=2,
+                    budget._decode_peak_fits(
+                        DecodeProjection(
+                            [DecodingRequest(8, 16)],
+                            paged_input=extend + 4,
+                            reserve_tokens=2,
+                        ),
                         cached_tokens=r["cached"],
+                        request_rows=0,
                         **shape,
                     ),
                 )
@@ -669,11 +681,12 @@ class TestRunningDecodeReservation(CustomTestCase):
                     SamplingParams(max_new_tokens=400, ignore_eos=ignore_eos),
                 )
                 running.output_ids.extend([1] * decoded)
+                # An ignore-EOS candidate would project the decodes instead.
                 waiting = Req(
                     "waiting",
                     None,
                     array("q", [2] * 600),
-                    SamplingParams(max_new_tokens=100, ignore_eos=True),
+                    SamplingParams(max_new_tokens=100),
                 )
                 waiting.init_next_round_input(cache)
                 adder = PrefillAdder(
@@ -824,6 +837,79 @@ class TestRunningDecodeReservation(CustomTestCase):
                 at = f"window {name}, pass {step}"
                 self.assertGreaterEqual(committed[name], adds, at)
                 self.assertLessEqual(committed[name], adds + interval + lag + page, at)
+
+
+class TestDecodeProjection(unittest.TestCase):
+    """An exact-length request's future-memory check: every decode beside it
+    runs to its end, fewest tokens left first, instead of the total."""
+
+    def _fits(self, available, *requests):
+        """Whether a fixed pool with ``available`` rows left after the
+        candidate's prompt admits it; the total check would refuse it."""
+        budget = PrefillBudget(
+            SimpleNamespace(state=None, page_size=1, available_size=lambda: 1000),
+            SimpleNamespace(supports_mamba=lambda: False, evictable_size=lambda: 0),
+        )
+        admitted, _ = budget.check_prefill(
+            extend_input_len=1,
+            total_tokens=1 << 30,
+            max_new_tokens=1,
+            input_tokens=1,
+            chunk_limit=None,
+            decode_projection=DecodeProjection(
+                list(requests), paged_input=1000 - available, reserve_tokens=1
+            ),
+        )
+        return admitted
+
+    def test_private_rows_are_freed_at_finish(self):
+        # Two decode 10 rows each, then the second decodes 40 more on the 100 rows the first frees.
+        first, second = DecodingRequest(10, 100), DecodingRequest(50, 0)
+        self.assertTrue(self._fits(23, first, second))
+        self.assertFalse(self._fits(22, first, second))
+
+    def test_shared_prefix_is_counted_once_and_freed_at_its_last_user(self):
+        node = ("prefix", 100)
+        # The prefix stays held until the later of its users finishes.
+        first, last = DecodingRequest(1, 5, (node,)), DecodingRequest(50, 5, (node,))
+        self.assertTrue(self._fits(47, first, last))
+        self.assertFalse(self._fits(46, first, last))
+        # Its 100 rows come back once, beside each user's own 5.
+        users = DecodingRequest(1, 5, (node,)), DecodingRequest(2, 5, (node,))
+        self.assertTrue(self._fits(192, *users, DecodingRequest(300, 5)))
+        self.assertFalse(self._fits(191, *users, DecodingRequest(300, 5)))
+
+    def test_without_shared_nodes_it_is_the_static_rule(self):
+        """With the radix cache disabled nothing is shared: the projection
+        decides as the static rule did on the same requests, in any order."""
+
+        def static_rule(available, states, reserve=1):
+            freed = 0
+            for i, (tokens_left, held) in enumerate(states):
+                decoding = len(states) - i
+                if available + freed - tokens_left * decoding <= reserve * decoding:
+                    return False
+                freed += held
+            return True
+
+        rng = random.Random(0)
+        for _ in range(2000):
+            requests = [
+                DecodingRequest(
+                    rng.choice((4, 50, 400)) * rng.choice((1.0, 0.4))
+                    - rng.randint(0, 60),
+                    rng.randint(0, 300),
+                )
+                for _ in range(rng.randint(0, 8))
+            ]
+            available = rng.randint(-50, 3000)
+            states = sorted(
+                (r.tokens_left, r.private_tokens) for r in requests if r.tokens_left > 0
+            )
+            rng.shuffle(requests)
+            self.assertEqual(
+                self._fits(available, *requests), static_rule(available, states)
+            )
 
 
 class TestFixedPrefillMemoryBudget(unittest.TestCase):
