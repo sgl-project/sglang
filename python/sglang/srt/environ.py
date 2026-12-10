@@ -1390,6 +1390,16 @@ class Envs:
     SGLANG_MLX_CLEAR_CACHE_STEPS = EnvInt(256)
     # MLX buffer-cache cap in GB.
     SGLANG_MLX_CACHE_LIMIT_GB = EnvFloat(None)
+    # Compute dtype for every float tensor loaded from the checkpoint:
+    # "" (keep the checkpoint dtypes), "fp16"/"float16" or "bf16"/"bfloat16".
+    # MLX runs quantized matmul in fp32 whenever the activations are bf16, so
+    # a bf16 checkpoint with float32 quantization scales (MiniCPM5-15B-A2.5B)
+    # keeps the whole residual stream in fp32, roughly halving decode speed.
+    SGLANG_MLX_COMPUTE_DTYPE = EnvStr("")
+    # Quantize lm_head to N bits on load (0 = keep the exported dtype). The
+    # bf16 130560x2048 head of MiniCPM5 is read in full every decode step and
+    # is most of the per-token weight traffic.
+    SGLANG_MLX_QUANT_LM_HEAD_BITS = EnvInt(0)
 
     # ===================================================================
     # Ascend NPU

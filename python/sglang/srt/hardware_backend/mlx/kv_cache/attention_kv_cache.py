@@ -67,9 +67,15 @@ class ContiguousAttentionKVCache:
 
     Shape ``(1, n_kv_heads, max_seq_len, head_dim)``.  Slice assignment
     instead of ``mx.concatenate``.  Lazy-allocated on first write.
+
+    ``dtype`` fixes the storage dtype independently of the projection
+    outputs (``--kv-cache-dtype``); writes are cast into it and reads are
+    served in it, so attention runs in the cache dtype when the caller
+    downcasts its queries.  ``None`` keeps the previous behaviour of
+    inheriting the first key tensor's dtype.
     """
 
-    __slots__ = ("keys", "values", "offset", "max_seq_len")
+    __slots__ = ("keys", "values", "offset", "max_seq_len", "dtype")
 
     def __init__(
         self,
@@ -78,6 +84,7 @@ class ContiguousAttentionKVCache:
         max_seq_len: int = _DEFAULT_MAX_SEQ_LEN,
         dtype: mx.Dtype | None = None,
     ):
+        self.dtype = dtype
         if n_kv_heads is not None and head_dim is not None and dtype is not None:
             self.keys = mx.zeros((1, n_kv_heads, max_seq_len, head_dim), dtype=dtype)
             self.values = mx.zeros((1, n_kv_heads, max_seq_len, head_dim), dtype=dtype)
@@ -95,12 +102,9 @@ class ContiguousAttentionKVCache:
     def _allocate(self, keys: mx.array) -> None:
         """Allocate buffers matching the first key tensor's shape."""
         B, n_kv_heads, _, head_dim = keys.shape
-        self.keys = mx.zeros(
-            (B, n_kv_heads, self.max_seq_len, head_dim), dtype=keys.dtype
-        )
-        self.values = mx.zeros(
-            (B, n_kv_heads, self.max_seq_len, head_dim), dtype=keys.dtype
-        )
+        dtype = self.dtype if self.dtype is not None else keys.dtype
+        self.keys = mx.zeros((B, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype)
+        self.values = mx.zeros((B, n_kv_heads, self.max_seq_len, head_dim), dtype=dtype)
 
     @property
     def state(self):
@@ -130,6 +134,10 @@ class ContiguousAttentionKVCache:
         """Append K/V and return all valid K/V up to current offset."""
         if self.keys is None:
             self._allocate(keys)
+        store_dtype = self.keys.dtype
+        if keys.dtype != store_dtype:
+            keys = keys.astype(store_dtype)
+            values = values.astype(store_dtype)
         S = keys.shape[2]
         end = self.offset + S
         if end > self.max_seq_len:
@@ -144,6 +152,10 @@ class ContiguousAttentionKVCache:
         end = self.offset + 1
         if end > self.max_seq_len:
             self._grow(end)
+        store_dtype = self.keys.dtype
+        if k.dtype != store_dtype:
+            k = k.astype(store_dtype)
+            v = v.astype(store_dtype)
         self.keys[:, :, self.offset : end, :] = k
         self.values[:, :, self.offset : end, :] = v
         self.offset = end
@@ -176,10 +188,11 @@ class WindowedAttentionKVCache:
     clamps to, so mask width always equals returned key length.
     """
 
-    __slots__ = ("keys", "values", "offset", "window", "_local")
+    __slots__ = ("keys", "values", "offset", "window", "_local", "dtype")
 
-    def __init__(self, window: int):
+    def __init__(self, window: int, dtype: mx.Dtype | None = None):
         self.window = window
+        self.dtype = dtype
         self.keys: mx.array | None = None
         self.values: mx.array | None = None
         self.offset = 0  # absolute: every token ever written
@@ -218,6 +231,10 @@ class WindowedAttentionKVCache:
         Split out of ``update_and_fetch`` so the decode path can skip building
         the two return slices, which it discards in favour of ``get_kv``.
         """
+        store_dtype = self.dtype if self.dtype is not None else keys.dtype
+        if keys.dtype != store_dtype:
+            keys = keys.astype(store_dtype)
+            values = values.astype(store_dtype)
         S = keys.shape[2]
         kept = min(self._local, self.window)
         capacity = self.window + max(S, self.window)
@@ -228,8 +245,8 @@ class WindowedAttentionKVCache:
             # fills (amortised O(1) per decode token), and shrinks back to
             # 2 * window once an oversized prefill chunk is behind us.
             B, n_kv_heads, _, head_dim = keys.shape
-            new_k = mx.zeros((B, n_kv_heads, capacity, head_dim), dtype=keys.dtype)
-            new_v = mx.zeros((B, n_kv_heads, capacity, head_dim), dtype=keys.dtype)
+            new_k = mx.zeros((B, n_kv_heads, capacity, head_dim), dtype=store_dtype)
+            new_v = mx.zeros((B, n_kv_heads, capacity, head_dim), dtype=store_dtype)
             if kept:
                 src = slice(self._local - kept, self._local)
                 new_k[:, :, :kept, :] = self.keys[:, :, src, :]
@@ -329,6 +346,13 @@ class PoolBackedAttentionKVCache:
         self, keys: mx.array, values: mx.array
     ) -> tuple[mx.array, mx.array]:
         """Gather cached prefix from pool, concatenate with new K/V."""
+        store_dtype = self._pool.dtype
+        if keys.dtype != store_dtype:
+            # ``--kv-cache-dtype``: keep the gathered prefix and the new chunk
+            # in one storage dtype so the concat neither promotes to float32
+            # (which would double the prefix allocation) nor fights the pool.
+            keys = keys.astype(store_dtype)
+            values = values.astype(store_dtype)
         S = keys.shape[2]
 
         if self.offset > 0:
@@ -353,7 +377,9 @@ class PoolBackedAttentionKVCache:
 
     def to_contiguous(self, max_seq_len: int = 4096) -> ContiguousAttentionKVCache:
         """Convert to contiguous attention KV reusing forward-pass arrays."""
-        cache = ContiguousAttentionKVCache(max_seq_len=max_seq_len)
+        cache = ContiguousAttentionKVCache(
+            max_seq_len=max_seq_len, dtype=self._pool.dtype
+        )
         if self._full_keys is not None:
             cache.update_and_fetch(self._full_keys, self._full_values)
         return cache

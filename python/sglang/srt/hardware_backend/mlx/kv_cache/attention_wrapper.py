@@ -282,7 +282,18 @@ class MLXAttentionWrapper(nn.Module):
         cache_idx = ctx.attention_pool_index_by_layer[layer_idx]
         window = self._window_size
 
-        if ctx.aot.rope is not None and window is None:
+        # ``--kv-cache-dtype``: the AOT RoPE kernel's pool-scatter epilogue
+        # writes the pool's storage dtype, so it can only run when the queries
+        # already share it (a bf16-KV override on a float32 model takes the
+        # fallback path below).  ``kv_pool`` is optional on the rope context,
+        # hence the guarded lookup.
+        rope_ctx = ctx.aot.rope
+        rope_pool = getattr(rope_ctx, "kv_pool", None) if rope_ctx is not None else None
+        if (
+            rope_ctx is not None
+            and window is None
+            and (rope_pool is None or rope_pool.dtype == queries.dtype)
+        ):
             # AOT path: real .metallib RoPE + fused scatter into this layer's
             # pool buffer.
             queries, keys = self._rope_custom_aot(
@@ -291,7 +302,7 @@ class MLXAttentionWrapper(nn.Module):
                 values,
                 offsets,
                 ctx.full_kv_pool_index_by_layer[layer_idx],
-                ctx.aot.rope,
+                rope_ctx,
             )
         else:
             # Fallback: MLX's built-in mx.fast.rope. Used when the AOT kernel
@@ -304,31 +315,48 @@ class MLXAttentionWrapper(nn.Module):
         # A sliding-window layer reads only the trailing ``window`` keys, so its
         # padded width differs from the unwindowed one.  Both are memoised on
         # the context and shared by every layer of their kind.
-        pad_sizes, attn_mask = ctx.decode_padding(window)
+        if B == 1:
+            # Single request: there is nothing to pad against, so the gathered
+            # KV *is* the batch.  Skip both the padding metadata and the
+            # ``concatenate`` below -- for one input it would only copy the
+            # whole context once per layer per step, i.e. O(context) extra
+            # traffic per decoded token (2 MB per layer at 2k context, 32 MB at
+            # 32k).
+            layer_caches[0].write_token(keys, values)
+            keys_b, values_b = layer_caches[0].get_kv(window)
+            attn_mask = None
+        else:
+            pad_sizes, attn_mask = ctx.decode_padding(window)
 
-        # TODO: replace per-request loop with native batched/ragged
-        # attention once mx.fast.scaled_dot_product_attention supports
-        # variable-length sequences.
-        all_k = []
-        all_v = []
+            # TODO: replace per-request loop with native batched/ragged
+            # attention once mx.fast.scaled_dot_product_attention supports
+            # variable-length sequences.
+            all_k = []
+            all_v = []
 
-        for i in range(B):
-            layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
+            for i in range(B):
+                layer_caches[i].write_token(keys[i : i + 1], values[i : i + 1])
 
-            k_all, v_all = layer_caches[i].get_kv(window)
+                k_all, v_all = layer_caches[i].get_kv(window)
 
-            pad = pad_sizes[i]
-            if pad > 0:
-                k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
-                v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
-                k_all = mx.concatenate([k_all, k_pad], axis=2)
-                v_all = mx.concatenate([v_all, v_pad], axis=2)
+                pad = pad_sizes[i]
+                if pad > 0:
+                    k_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=k_all.dtype)
+                    v_pad = mx.zeros((1, n_kv_heads, pad, head_dim), dtype=v_all.dtype)
+                    k_all = mx.concatenate([k_all, k_pad], axis=2)
+                    v_all = mx.concatenate([v_all, v_pad], axis=2)
 
-            all_k.append(k_all)
-            all_v.append(v_all)
+                all_k.append(k_all)
+                all_v.append(v_all)
 
-        keys_b = mx.concatenate(all_k, axis=0)
-        values_b = mx.concatenate(all_v, axis=0)
+            keys_b = mx.concatenate(all_k, axis=0)
+            values_b = mx.concatenate(all_v, axis=0)
+
+        if keys_b.dtype != queries.dtype:
+            # ``--kv-cache-dtype``: run attention in the cache dtype instead of
+            # letting MLX promote the whole cached prefix back to the model
+            # dtype on every call (measured ~3x slower at 32k context).
+            queries = queries.astype(keys_b.dtype)
 
         output = mx.fast.scaled_dot_product_attention(
             queries,
@@ -341,7 +369,10 @@ class MLXAttentionWrapper(nn.Module):
 
         output = output.transpose(0, 2, 1, 3).reshape(B, 1, -1)
         if gate is not None:
-            output = output * mx.sigmoid(gate)
+            # Gate in float32 like the model's own attention: a chunked prefill
+            # and a decode of the same token must produce the same output.
+            gate = mx.sigmoid(gate.astype(mx.float32)).astype(output.dtype)
+            output = output * gate
         return inner.o_proj(output)
 
     @staticmethod

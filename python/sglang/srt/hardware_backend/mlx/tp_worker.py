@@ -99,6 +99,7 @@ class MlxTpModelWorker(TpModelWorker):
             deterministic_seeding=(
                 get_exec().deterministic.enable_deterministic_inference
             ),
+            kv_cache_dtype=self.server_args.kv_cache_dtype,
         )
         if get_schedule().max_total_tokens is not None:
             init_kwargs["pool_size"] = get_schedule().max_total_tokens
