@@ -232,7 +232,15 @@ def _tlx_qk_norm_rope_kv_write(
         target.k_scale.dtype == target.v_scale.dtype == torch.float32
     ):
         return None
-    page_size = get_attn_backend().page_size
+    backend = get_attn_backend()
+    # The kernel returns only q. Target verify without unified_attention runs extend_attention_fwd, which also
+    # reads this step's normed, rotated k from the call.
+    if (
+        forward_batch.forward_mode.is_target_verify()
+        and not backend._use_unified_verify
+    ):
+        return None
+    page_size = backend.page_size
     k_cache = target.k_cache.view(
         -1, page_size, attention.num_kv_heads, attention.head_dim
     )
