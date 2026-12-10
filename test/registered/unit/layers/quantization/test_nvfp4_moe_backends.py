@@ -442,9 +442,7 @@ class TestNvFp4MoeBackends(CustomTestCase):
                 self.assertIs(fused_in_topk, expect_fused_in_topk)
                 if backend.is_flashinfer_trtllm():
                     # No post-scale hook on the TRT-LLM payload: no double-scale.
-                    self.assertFalse(
-                        hasattr(quant_info, "apply_routed_scaling_factor")
-                    )
+                    self.assertFalse(hasattr(quant_info, "apply_routed_scaling_factor"))
                     runner_scales = False
                 else:
                     self.assertTrue(quant_info.apply_routed_scaling_factor)
