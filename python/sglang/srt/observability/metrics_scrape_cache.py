@@ -90,6 +90,8 @@ class CachedMetricsApp:
         *,
         cache_ttl_ms: float,
         max_cache_entries: int = 16,
+        max_concurrent_scrapes: int = 1,
+        max_inflight_keys: Optional[int] = None,
         disable_compression: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -105,14 +107,29 @@ class CachedMetricsApp:
             )
         self._cache_ttl_s = ttl_ms / 1000.0
         self._max_cache_entries = max(1, int(max_cache_entries))
+        self._max_concurrent_scrapes = max(1, int(max_concurrent_scrapes))
+        self._max_inflight_keys = (
+            self._max_cache_entries
+            if max_inflight_keys is None
+            else max(1, int(max_inflight_keys))
+        )
         self._clock = clock
 
         self._cache: OrderedDict[_CacheKey, _CacheEntry] = OrderedDict()
         self._inflight: Dict[_CacheKey, asyncio.Task[_ScrapeResponse]] = {}
+        self._scrape_sem: Optional[asyncio.Semaphore] = None
+        self._scrape_sem_loop: Optional[asyncio.AbstractEventLoop] = None
 
         # Observability / test counters
         self.scrapes: int = 0
         self.cache_hits: int = 0
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._scrape_sem is None or self._scrape_sem_loop is not loop:
+            self._scrape_sem = asyncio.Semaphore(self._max_concurrent_scrapes)
+            self._scrape_sem_loop = loop
+        return self._scrape_sem
 
     def _get_cached(self, key: _CacheKey) -> Optional[_ScrapeResponse]:
         if self._cache_ttl_s <= 0.0:
@@ -146,16 +163,20 @@ class CachedMetricsApp:
     async def _run_single_flight(self, key: _CacheKey) -> _ScrapeResponse:
         query_string, accept_header, accept_encoding = key
         try:
-            response = await asyncio.to_thread(
-                _invoke_wsgi_sync,
-                self._wsgi_app,
-                query_string,
-                accept_header,
-                accept_encoding,
-            )
-            self.scrapes += 1
-            self._put_cached(key, response)
-            return response
+            async with self._get_semaphore():
+                cached = self._get_cached(key)
+                if cached is not None:
+                    return cached
+                response = await asyncio.to_thread(
+                    _invoke_wsgi_sync,
+                    self._wsgi_app,
+                    query_string,
+                    accept_header,
+                    accept_encoding,
+                )
+                self.scrapes += 1
+                self._put_cached(key, response)
+                return response
         finally:
             self._inflight.pop(key, None)
 
@@ -177,6 +198,15 @@ class CachedMetricsApp:
 
         task = self._inflight.get(key)
         if task is None:
+            if len(self._inflight) >= self._max_inflight_keys:
+                return (
+                    503,
+                    [
+                        (b"content-type", b"text/plain; charset=utf-8"),
+                        (b"retry-after", b"1"),
+                    ],
+                    b"# HTTP 503 Too many distinct /metrics scrapes in flight\n",
+                )
             task = asyncio.create_task(self._run_single_flight(key))
             task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
             self._inflight[key] = task

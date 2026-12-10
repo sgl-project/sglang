@@ -223,6 +223,70 @@ class TestCachedMetricsApp(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_distinct_inflight_misses_are_bounded_and_serialized(self):
+        import threading
+
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+        first_entered = threading.Event()
+        release = threading.Event()
+
+        class _ConcurrencyTrackingCollector:
+            def describe(self):
+                for name in ("metric_a", "metric_b", "metric_c"):
+                    yield GaugeMetricFamily(name, "Bounded")
+
+            def collect(self):
+                nonlocal active, max_active
+                with lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                first_entered.set()
+                release.wait(timeout=2.0)
+                try:
+                    for name in ("metric_a", "metric_b", "metric_c"):
+                        yield GaugeMetricFamily(name, "Bounded", value=1.0)
+                finally:
+                    with lock:
+                        active -= 1
+
+        reg = CollectorRegistry()
+        reg.register(_ConcurrencyTrackingCollector())
+        app = CachedMetricsApp(
+            registry=reg,
+            cache_ttl_ms=100.0,
+            max_concurrent_scrapes=1,
+            max_inflight_keys=2,
+        )
+
+        async def _run():
+            # Two distinct keys enter in-flight (serialized to 1 worker thread),
+            # a duplicate of key 1 coalesces, and a 3rd distinct key gets 503.
+            t1 = asyncio.create_task(_call_asgi(app, query_string=b"name[]=metric_a"))
+            t2 = asyncio.create_task(_call_asgi(app, query_string=b"name[]=metric_b"))
+            t1_dup = asyncio.create_task(
+                _call_asgi(app, query_string=b"name[]=metric_a")
+            )
+            await asyncio.to_thread(first_entered.wait, 2.0)
+            # Yield once so t2 and t1_dup register in _inflight before key 3 probes.
+            await asyncio.sleep(0)
+            s3, h3, _ = await _call_asgi(app, query_string=b"name[]=metric_c")
+            release.set()
+            (s1, _, _), (s2, _, _), (s1_dup, _, _) = await asyncio.gather(
+                t1, t2, t1_dup
+            )
+            self.assertEqual(s1, 200)
+            self.assertEqual(s2, 200)
+            self.assertEqual(s1_dup, 200)
+            self.assertEqual(s3, 503)
+            self.assertEqual(h3.get(b"retry-after"), b"1")
+            self.assertEqual(max_active, 1)
+            self.assertEqual(app.scrapes, 2)
+            self.assertEqual(len(app._inflight), 0)
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()
