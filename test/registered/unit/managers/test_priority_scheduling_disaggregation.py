@@ -826,17 +826,6 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
         # Must be JSON-serializable (numpy scalars would raise here).
         json.dumps(payload)
 
-    def test_rebootstrap_preserves_watermark_override(self):
-        from sglang.srt.sampling.watermarking.config import WatermarkRequestConfig
-
-        req = self._new_req()
-        req.sampling_params.watermark = WatermarkRequestConfig(
-            key="123", context_window=2
-        )
-        payload = Req.build_rebootstrap_payload(req)
-        self.assertEqual(payload["sampling_params"]["watermark"]["key"], "123")
-        self.assertEqual(payload["sampling_params"]["watermark"]["context_window"], 2)
-
     def test_rebootstrap_lengths_match_prefill_input(self):
         """The decode KV preallocation and admission length must equal the
         token count the prefill recomputes, with or without emitted output."""

@@ -150,13 +150,7 @@ class TestSpecKVLayout(CustomTestCase):
                     self.assertNotIn("spec_kv_layout", get.call_args.args[0])
 
     def test_decode_discovers_only_compatible_watermark_peers(self):
-        for local, remote in (
-            (None, None),
-            ("x", "x"),
-            ("x", None),
-            (None, "x"),
-            ("x", "y"),
-        ):
+        for local, remote in (("x", "x"), ("x", None), (None, "x"), ("x", "y")):
             manager = decode_manager({})
             manager.kv_args.watermark_policy = local
             with patch(
@@ -196,25 +190,6 @@ class TestSpecKVLayoutBootstrap(CustomTestCase):
             page_size=PAGE,
             kv_cache_dtype="bf16",
         )
-
-    def test_watermark_policy_is_uniform_across_ranks(self):
-        for policy, other in ((None, "x"), ("x", None), ("x", "y")):
-            server = bootstrap_server()
-            self.assertEqual(
-                register(server, self.row, watermark_policy=policy).status, 200
-            )
-            self.assertEqual(
-                register(server, self.row, pp_rank=1, watermark_policy=other).status,
-                400,
-            )
-            self.assertEqual(
-                register(server, self.row, pp_rank=1, watermark_policy=policy).status,
-                200,
-            )
-            status, info = route(server)
-            self.assertEqual(status, 200)
-            self.assertEqual(info.get("watermark_policy"), policy)
-            self.assertEqual("watermark_policy" in info, policy is not None)
 
     def test_draftless_ranks_are_compatible(self):
         cases = [

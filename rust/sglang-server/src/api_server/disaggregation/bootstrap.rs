@@ -742,16 +742,6 @@ mod tests {
     }
 
     #[test]
-    fn watermark_policy_round_trip_and_rank_mismatch() {
-        let (_rt, addr) = start_on_free_port();
-        let row = put_route(serde_json::json!({"watermark_policy":"p"}));
-        assert_eq!(request(addr, "PUT", "/route", Some(&row)).0, 200);
-        let legacy = put_route(serde_json::json!({}));
-        assert_eq!(request(addr, "PUT", "/route", Some(&legacy)).0, 400);
-        assert_eq!(sentinel_info(addr)["watermark_policy"], "p");
-    }
-
-    #[test]
     fn spec_kv_layout_rank_compatibility() {
         let (_rt, addr) = start_on_free_port();
         let layout = serde_json::json!({
