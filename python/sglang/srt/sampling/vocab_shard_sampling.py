@@ -221,20 +221,167 @@ def filter_candidate_probs(
     return probs
 
 
+# Columns per program of the shortlist tie kernels.
+_SHORTLIST_CHUNK = 4096
+
+
+@triton.jit
+def _shortlist_cut(top_ptr, top_stride, row, kk, k, BLOCK_K: tl.constexpr):
+    """From a row's ``kk`` (k + 1, or k when the shard has only k columns)
+    largest values: the cut value, which entries lie above it, and how many of
+    the k slots the values equal to the cut fill."""
+    offs = tl.arange(0, BLOCK_K)
+    in_top = offs < kk
+    values = tl.load(top_ptr + row * top_stride + offs, mask=in_top, other=0.0)
+    values = values.to(tl.float32)
+    cut = tl.min(tl.where(in_top, values, float("inf")), 0)
+    above = in_top & (values > cut)
+    num_above = tl.sum(above.to(tl.int32), 0)
+    return values, above, cut, num_above, k - num_above
+
+
+@triton.jit
+def _shortlist_count_kernel(
+    logits_ptr,
+    logits_stride,
+    top_values_ptr,
+    top_ids_ptr,
+    top_stride,
+    packed_ptr,
+    packed_stride,
+    counts_ptr,
+    valid,
+    start,
+    kk,
+    k,
+    CHUNK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Chunk 0 packs the candidates above the cut; when values equal to the cut
+    fill some of the k slots, every chunk counts its columns equal to the cut."""
+    row = tl.program_id(0)
+    chunk = tl.program_id(1)
+    values, above, cut, num_above, num_tied = _shortlist_cut(
+        top_values_ptr, top_stride, row, kk, k, BLOCK_K
+    )
+    if chunk == 0:
+        offs = tl.arange(0, BLOCK_K)
+        ids = tl.load(top_ids_ptr + row * top_stride + offs, mask=above, other=0)
+        slot = tl.cumsum(above.to(tl.int32), 0) - 1
+        out = packed_ptr + row * packed_stride
+        tl.store(out + slot, values, mask=above)
+        # token ids are below 2^24, so float32 holds them exactly
+        tl.store(out + k + slot, (ids + start).to(tl.float32), mask=above)
+    if num_tied > 0:
+        cols = chunk * CHUNK + tl.arange(0, CHUNK)
+        in_shard = cols < valid
+        x = tl.load(logits_ptr + row * logits_stride + cols, mask=in_shard, other=0.0)
+        tied = in_shard & (x.to(tl.float32) == cut)
+        tl.store(
+            counts_ptr + row * tl.num_programs(1) + chunk, tl.sum(tied.to(tl.int32), 0)
+        )
+
+
+@triton.jit
+def _shortlist_fill_kernel(
+    logits_ptr,
+    logits_stride,
+    top_values_ptr,
+    top_stride,
+    packed_ptr,
+    packed_stride,
+    counts_ptr,
+    valid,
+    start,
+    kk,
+    k,
+    CHUNK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_CHUNKS: tl.constexpr,
+):
+    """Fill the remaining slots with the lowest token ids whose value equals the
+    cut, as a stable descending sort orders them."""
+    row = tl.program_id(0)
+    chunk = tl.program_id(1)
+    _, _, cut, num_above, num_tied = _shortlist_cut(
+        top_values_ptr, top_stride, row, kk, k, BLOCK_K
+    )
+    if num_tied > 0:
+        earlier = tl.arange(0, BLOCK_CHUNKS)
+        before = tl.sum(
+            tl.load(
+                counts_ptr + row * tl.num_programs(1) + earlier,
+                mask=earlier < chunk,
+                other=0,
+            ),
+            0,
+        )
+        if before < num_tied:
+            cols = chunk * CHUNK + tl.arange(0, CHUNK)
+            in_shard = cols < valid
+            x = tl.load(
+                logits_ptr + row * logits_stride + cols, mask=in_shard, other=0.0
+            ).to(tl.float32)
+            tied = in_shard & (x == cut)
+            rank = before + tl.cumsum(tied.to(tl.int32), 0) - 1
+            take = tied & (rank < num_tied)
+            out = packed_ptr + row * packed_stride + num_above + rank
+            tl.store(out, x, mask=take)
+            tl.store(out + k, (cols + start).to(tl.float32), mask=take)
+
+
 def pack_shard_candidates(
     logits: torch.Tensor, shard: VocabShard, temperatures: torch.Tensor, k: int
 ) -> torch.Tensor:
     """This rank's exchange for a top-k step: fp32 [rows, 2k + 1] = its top-k
-    logits per row, their global token ids, and its logsumexp of logits / T."""
+    logits per row, their global token ids, and its logsumexp of logits / T.
+
+    Values tied across the k-th place go to the lower token ids, so the
+    candidates are the first k of a stable descending sort of the shard, the
+    order the merge breaks ties in."""
     rows = logits.shape[0]
-    local_values, local_ids = torch.topk(
-        logits[:, : shard.valid], k, dim=-1, sorted=False
-    )
+    valid = shard.valid
+    assert logits.stride(-1) == 1
+    # One more than k shows whether values tie across the k-th place, where
+    # torch.topk's choice among them is unspecified.
+    kk = min(k + 1, valid)
+    top_values, top_ids = torch.topk(logits[:, :valid], kk, dim=-1, sorted=False)
     packed = torch.empty((rows, 2 * k + 1), dtype=torch.float32, device=logits.device)
-    packed[:, :k] = local_values
-    # token ids are below 2^24, so float32 holds them exactly
-    torch.add(local_ids, shard.start, out=packed[:, k : 2 * k])
-    shard_logsumexp(logits, shard.valid, temperatures, out=packed[:, 2 * k])
+    if rows:
+        chunks = triton.cdiv(valid, _SHORTLIST_CHUNK)
+        counts = torch.empty((rows, chunks), dtype=torch.int32, device=logits.device)
+        common = dict(CHUNK=_SHORTLIST_CHUNK, BLOCK_K=triton.next_power_of_2(kk))
+        _shortlist_count_kernel[(rows, chunks)](
+            logits,
+            logits.stride(0),
+            top_values,
+            top_ids,
+            top_values.stride(0),
+            packed,
+            packed.stride(0),
+            counts,
+            valid,
+            shard.start,
+            kk,
+            k,
+            **common,
+        )
+        _shortlist_fill_kernel[(rows, chunks)](
+            logits,
+            logits.stride(0),
+            top_values,
+            top_values.stride(0),
+            packed,
+            packed.stride(0),
+            counts,
+            valid,
+            shard.start,
+            kk,
+            k,
+            BLOCK_CHUNKS=triton.next_power_of_2(chunks),
+            **common,
+        )
+    shard_logsumexp(logits, valid, temperatures, out=packed[:, 2 * k])
     return packed
 
 

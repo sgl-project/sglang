@@ -102,9 +102,11 @@ def _pack(logits, shard, temps, k):
 
 
 def _pack_reference(logits, shard, temps, k):
-    """pack_shard_candidates with torch.logsumexp (runs on CPU)."""
+    """pack_shard_candidates with a stable sort and torch.logsumexp (runs on CPU):
+    ties at the k-th place keep the lower token ids."""
     part = _shard_of(logits, shard)
-    values, ids = torch.topk(part, k, dim=-1, sorted=False)
+    values, ids = part.sort(dim=-1, descending=True, stable=True)
+    values, ids = values[:, :k], ids[:, :k]
     lse = torch.logsumexp(part.float() / temps.view(-1, 1), dim=-1)
     return torch.cat([values.float(), (ids + shard.start).float(), lse[:, None]], -1)
 
@@ -388,6 +390,67 @@ class TestShardKernels(CustomTestCase):
                 # which can flip a near-tie; anything more is a real bug
                 mismatches = int((got.cpu() != ref).sum())
                 self.assertLessEqual(mismatches, 2)
+
+    def test_shortlist_ties_keep_the_lower_token_ids(self):
+        """More values than slots tie at the k-th place: a shard's candidates
+        are the first k of a stable descending sort, and the merged ones and
+        the draws match a stable sort of the full vocabulary."""
+        gen = torch.Generator(device="cpu").manual_seed(13)
+
+        def tied_rows(vocab):
+            x = (torch.randn(6, vocab, generator=gen) * 3).bfloat16()
+            x[1] = 0.5  # all equal
+            x[2] = -5.0
+            x[2, vocab // 3 :] = 1.0  # ties from inside one shard to the end
+            x[3] = torch.randint(0, 4, (vocab,), generator=gen).bfloat16()
+            x[4, -300:] = 9.0  # ties at both ends of the row
+            x[4, :300] = 9.0
+            return x.cuda()
+
+        def by_value_then_id(values, ids):
+            ids, order = ids.sort(dim=-1, stable=True)
+            values = values.gather(-1, order)
+            values, order = values.sort(dim=-1, descending=True, stable=True)
+            return values, ids.gather(-1, order)
+
+        for vocab, tp, k in [(248320, 2, 20), (248320, 2, 256), (9000, 4, 256)]:
+            logits = tied_rows(vocab)
+            rows = logits.shape[0]
+            temps = torch.ones(rows, 1, device="cuda")
+            ref_values, ref_ids = logits.float().sort(
+                dim=-1, descending=True, stable=True
+            )
+            with self.subTest(vocab=vocab, tp=tp, k=k):
+                packs, ref_packs = [], []
+                for shard in _shards(vocab, tp):
+                    packed = _pack(logits, shard, temps, k)
+                    ref = _pack_reference(logits.cpu(), shard, temps.cpu(), k).cuda()
+                    got = by_value_then_id(packed[:, :k], packed[:, k : 2 * k])
+                    torch.testing.assert_close(got[0], ref[:, :k], rtol=0, atol=0)
+                    torch.testing.assert_close(
+                        got[1], ref[:, k : 2 * k], rtol=0, atol=0
+                    )
+                    torch.testing.assert_close(
+                        packed[:, 2 * k], ref[:, 2 * k], rtol=1e-5, atol=1e-5
+                    )
+                    packs.append(packed)
+                    ref_packs.append(ref)
+                gathered = torch.stack(packs)
+                values, ids, _ = merge_shard_candidates(gathered, k)
+                self.assertTrue(torch.equal(values, ref_values[:, :k]))
+                self.assertTrue(torch.equal(ids, ref_ids[:, :k]))
+                info = _info(
+                    [1.0] * rows, [k] * rows, [1.0] * rows, [0.0] * rows, "cuda"
+                )
+                uniform = torch.rand(rows, k, generator=gen).cuda()
+                self.assertTrue(
+                    torch.equal(
+                        sample_from_candidates(gathered, info, k, uniform),
+                        sample_from_candidates(
+                            torch.stack(ref_packs), info, k, uniform
+                        ),
+                    )
+                )
 
     def test_draws_follow_the_stock_distribution(self):
         """Many draws per row against the stock filtered distribution."""
