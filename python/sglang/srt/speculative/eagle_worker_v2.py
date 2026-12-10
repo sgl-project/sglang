@@ -1581,6 +1581,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
     _simulated_acc_len_rng: Optional[torch.Generator] = None
     _speculative_runtime_hooks = STOCK_SPECULATIVE_RUNTIME_HOOKS
+    _async_copy_disagg_draft_to_cpu: bool = False
 
     @property
     def draft_parallel_layout(self):
@@ -1615,6 +1616,9 @@ class EAGLEWorkerV2(BaseSpecWorker):
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
+        self._async_copy_disagg_draft_to_cpu = (
+            self._should_async_copy_disagg_draft_to_cpu()
+        )
 
         # Only the last PP stage runs the draft; other EAGLEWorkerV2 instances
         # return proxies so scheduler dispatch remains rank-uniform.
@@ -1642,6 +1646,14 @@ class EAGLEWorkerV2(BaseSpecWorker):
             )
 
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
+
+    def _should_async_copy_disagg_draft_to_cpu(self) -> bool:
+        return (
+            get_disagg().disaggregation_mode == "prefill"
+            and self.speculative_algorithm.is_eagle()
+            and get_parallel().pp_size == 1
+            and is_pin_memory_available(self.device)
+        )
 
     @property
     def last_shared_read_runner(self):
@@ -1903,12 +1915,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
-            if (
-                get_disagg().disaggregation_mode == "prefill"
-                and self.speculative_algorithm.is_eagle()
-                and get_parallel().pp_size == 1
-                and is_pin_memory_available(self.device)
-            ):
+            if self._async_copy_disagg_draft_to_cpu:
                 batch_output.next_draft_input.copy_disagg_to_cpu()
             return batch_output
 

@@ -8,10 +8,10 @@ import torch
 from numpy.testing import assert_array_equal
 
 from sglang.srt.disaggregation import prefill as pf
-from sglang.srt.managers.scheduler import SpeculativeAlgorithm as SA
 from sglang.srt.mem_cache.kv.alloc.id_space import UnitIds
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm as SA
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -30,9 +30,11 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         for k in ("hidden_states", "topk_p", "topk_index", "dsa_topk_indices"):
             self.assertTrue(torch.equal(getattr(d.disagg_cpu, k), getattr(d, k).cpu()))
         ew = "sglang.srt.speculative.eagle_worker_v2"
+        self.assertFalse(object.__new__(EAGLEWorkerV2)._async_copy_disagg_draft_to_cpu)
         for mode, spec, pp_size, pinned, want in (
             ("prefill", SA.EAGLE, 1, True, 1),
             ("decode", SA.EAGLE, 1, True, 0),
+            ("prefill", SA.STANDALONE, 1, True, 0),
             ("prefill", SA.EAGLE, 2, True, 0),
             ("prefill", SA.EAGLE, 1, False, 0),
         ):
@@ -46,6 +48,9 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 patch(f"{ew}.draft_tp_context"),
                 patch(f"{ew}.spec_stage_span"),
             ):
+                w._async_copy_disagg_draft_to_cpu = (
+                    EAGLEWorkerV2._should_async_copy_disagg_draft_to_cpu(w)
+                )
                 EAGLEWorkerV2._forward_prefill_batch(w, NS(seq_lens=None))
             self.assertEqual(stub.copy_disagg_to_cpu.call_count, want)
 
