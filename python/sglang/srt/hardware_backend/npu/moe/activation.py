@@ -75,11 +75,8 @@ def try_npu_clipped_swiglu(
     if (
         not (limit_val > 0.0 and math.isfinite(limit_val))
         or hidden_states.device.type != "npu"
-        or hidden_states.layout != torch.strided
         or not hidden_states.is_contiguous()
         or hidden_states.dtype not in (torch.bfloat16, torch.float16)
-        or not (1 <= hidden_states.ndim <= 8)
-        or hidden_states.shape[-1] % 2 != 0
     ):
         return None
     npu_ops = getattr(torch.ops, "npu", None)

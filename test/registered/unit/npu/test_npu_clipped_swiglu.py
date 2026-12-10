@@ -100,21 +100,18 @@ class TestNPUClippedSwiGLU(unittest.TestCase):
         fake_ops = SimpleNamespace(npu_clipped_swiglu=counting_op)
         raw_fp32 = torch.randn((4, 16), dtype=torch.float32)
         raw_noncontig = torch.randn((16, 4), dtype=torch.bfloat16).t()
-        raw_9d = torch.randn((1, 1, 1, 1, 1, 1, 1, 2, 16), dtype=torch.bfloat16)
         raw_bf16 = torch.randn((4, 16), dtype=torch.bfloat16) * 5.0
 
         with patch.object(torch.ops, "npu", fake_ops, create=True):
             act = NPUSwigluWithLimit(limit=7.0)
             out_fp32, _ = act._apply_activation(_FakeNpuTensor(raw_fp32))
             out_nc, _ = act._apply_activation(_FakeNpuTensor(raw_noncontig))
-            out_9d, _ = act._apply_activation(_FakeNpuTensor(raw_9d))
             out_zero = swiglu_clamped(_FakeNpuTensor(raw_bf16), 0.0)
 
         self.assertEqual(called, 0)
         self.assertEqual(_NPU_CLIPPED_SWIGLU_SUPPORT, {})
         self.assertTrue(torch.allclose(out_fp32, _ref_clipped_swiglu(raw_fp32, 7.0)))
         self.assertTrue(torch.equal(out_nc, _ref_clipped_swiglu(raw_noncontig, 7.0)))
-        self.assertTrue(torch.equal(out_9d, _ref_clipped_swiglu(raw_9d, 7.0)))
         self.assertTrue(
             torch.equal(
                 out_zero.as_subclass(torch.Tensor),
