@@ -2360,9 +2360,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             elif self.forward_mode.is_target_verify():  # verify
                 num_tokens = bs * self.spec_info.num_tokens_per_req
                 if logits_output.next_token_logits is not None:
-                    logits_output.next_token_logits = logits_output.next_token_logits[
-                        :num_tokens
-                    ]
+                    logits_output.next_token_logits = (
+                        logits_output.trim_next_token_logits(num_tokens)
+                    )
                 if logits_output.hidden_states is not None:
                     logits_output.hidden_states = logits_output.hidden_states[
                         :num_tokens

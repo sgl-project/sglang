@@ -2293,11 +2293,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 )
             else:
                 full_logits = None
-                next_token_logits = (
-                    output.next_token_logits[: self.raw_num_token]
-                    if output.next_token_logits is not None
-                    else None
-                )
+                next_token_logits = output.trim_next_token_logits(self.raw_num_token)
 
             # Preserve extension fields produced by the eager output processor.
             return dataclasses.replace(
