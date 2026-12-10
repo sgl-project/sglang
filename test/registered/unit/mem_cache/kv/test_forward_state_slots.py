@@ -417,7 +417,7 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
         for graph in self._cases():
             f = _Forward(mode=ForwardMode.TARGET_VERIFY, graph=graph)
             ring_rows = torch.tensor([5, 6], dtype=torch.int32)
-            f.backend.forward_metadata.replayssm_ring_indices = ring_rows
+            f.backend.forward_metadata.request_units = ring_rows
             mamba_pool = SimpleNamespace(
                 replayssm_cache_base=torch.zeros(8, dtype=torch.int32),
                 replayssm_spec_write_pos=torch.zeros(8, dtype=torch.int32),
@@ -425,6 +425,8 @@ class TestLateReadsUseTheForwardSlots(CustomTestCase):
                 replayssm_request_ring=False,
                 replayssm_spec_fold=False,
                 replayssm_is_kda=False,
+                replayssm_is_mamba2=False,
+                verify_scratch_by_request_unit=False,
                 get_speculative_mamba2_params_all_layers=lambda: spec_state,
             )
             f.reuse_rows()
