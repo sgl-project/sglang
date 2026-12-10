@@ -2845,6 +2845,7 @@ class TestInitForwardMetadata(CustomTestCase):
 class TestBreakablePrefillGraphHooks(CustomTestCase):
     def test_capture_allocates_capacity_metadata(self):
         backend = _replay_backend()
+        backend._dsv4_is_v41_model = False
         backend.init_forward_metadata = MagicMock()
         forward_batch: Any = SimpleNamespace(
             batch_size=dsv4.MAX_PREFILL_GRAPH_REQS,
