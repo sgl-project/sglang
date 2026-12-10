@@ -8,6 +8,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.schedule_policies.policy import SchedulePolicy
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.multimodal.modality import Modality
@@ -180,6 +181,139 @@ class TestRankersAreReadOnly(_ServerArgsTestCase):
                     self.assertEqual(vars(req).keys(), snapshot.keys())
                     for key, value in vars(req).items():
                         self.assertIs(value, snapshot[key], f"{req.rid}.{key}")
+
+
+class TestPrefillChunkShare(_ServerArgsTestCase):
+    def make_planner(self, share_min_tokens, *, schedule_policy="fcfs"):
+        return SchedulePlanner(
+            policy=schedule_policy,
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            prefill_chunk_share_min_tokens=share_min_tokens,
+        )
+
+    def make_req(self, rid, uncached, *, cached=0):
+        req = _make_req(rid, "", list(range(uncached + cached)))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.num_matched_prefix_tokens = cached
+        req.prefix_len = cached
+        return req
+
+    def make_cached_turn(self, planner, *, cached, new):
+        """A turn whose first `cached` tokens are in the prefix cache."""
+        import torch
+
+        history = array("q", range(cached))
+        planner.tree_cache.insert(
+            InsertParams(
+                key=RadixKey(token_ids=history, extra_key=None),
+                value=torch.empty(len(history), dtype=torch.bool),
+            )
+        )
+        return _make_req("turn", "", list(history) + list(range(-new, 0)))
+
+    def limit(self, planner, waiting, budget, *, join_slots=8, kv_admits=None):
+        return planner.continuing_chunk_limit(
+            self.make_req("continuation", 300000),
+            waiting,
+            budget,
+            256,
+            processed_tokens=0,
+            join_slots=join_slots,
+            kv_admits=kv_admits or (lambda reqs: True),
+        )
+
+    def test_long_waiter_is_passed_over_not_a_stop(self):
+        """In queue order, a cold prompt ahead of a short turn does not keep the
+        turn out of the continuing chunk's batch."""
+        planner = self.make_planner(1024)
+        waiting = [self.make_req("cold", 200000), self.make_req("turn", 1500)]
+        self.assertEqual(self.limit(planner, waiting, 4096), 2560)
+
+    def test_continuation_keeps_the_page_rounded_minimum(self):
+        planner = self.make_planner(1000)
+        for budget, waiting, expected in [
+            # The second request would leave the continuation under 1024 tokens.
+            (4096, [self.make_req("a", 2000), self.make_req("b", 2000)], 2048),
+            # Mixed decode rows leave a budget off the page grid.
+            (4090, [self.make_req("a", 3000)], None),
+            (4090, [self.make_req("a", 2500)], 1280),
+        ]:
+            with self.subTest(budget=budget, waiting=[r.rid for r in waiting]):
+                self.assertEqual(self.limit(planner, waiting, budget), expected)
+
+    def test_reservation_is_bounded_by_the_requests_that_can_join(self):
+        """With no request slot or KV left to admit anyone, the chunk keeps the
+        whole pass; otherwise it reserves for at most that many requests."""
+        planner = self.make_planner(1024)
+        waiting = [self.make_req("a", 500), self.make_req("b", 500)]
+        for join_slots, expected in [(0, None), (1, 3584), (2, 3072)]:
+            with self.subTest(join_slots=join_slots):
+                self.assertEqual(
+                    self.limit(planner, waiting, 4096, join_slots=join_slots),
+                    expected,
+                )
+
+    def test_reservation_stops_where_the_kv_would_refuse_a_joiner(self):
+        """A capped chunk commits its unfinished rest to the KV budget; a request
+        the KV then refuses cannot join, so it reserves nothing, and admission
+        ends there, so neither does any request behind it."""
+        planner = self.make_planner(1024)
+        waiting = [self.make_req(rid, 500) for rid in "abc"]
+        for kv_room, expected in [(0, None), (1, 3584), (2, 3072)]:
+            with self.subTest(kv_room=kv_room):
+                self.assertEqual(
+                    self.limit(
+                        planner,
+                        waiting,
+                        4096,
+                        kv_admits=lambda reqs: len(reqs) <= kv_room,
+                    ),
+                    expected,
+                )
+
+    def test_cached_turn_is_sized_by_its_uncached_tail(self):
+        """FCFS never matches the waiting queue itself, so the reservation does:
+        a turn behind a long cached prefix fits by its new tokens alone."""
+        planner = self.make_planner(1024)
+        turn = self.make_cached_turn(planner, cached=100000, new=500)
+        self.assertEqual(turn.num_matched_prefix_tokens, 0)
+        self.assertEqual(self.limit(planner, [turn], 4096), 3584)
+        self.assertTrue(planner.fits_shared_chunk(turn, 512, 256))
+
+    def test_cached_turn_is_charged_its_encoder_replay_rows(self):
+        """Admission charges a hit up to 128 encoder replay rows beside the chunk;
+        the reservation and the join check must too, or the turn is admitted
+        into a pass with no room for its replay and ends admission."""
+        planner = self.make_planner(1024)
+        turn = self.make_cached_turn(planner, cached=100000, new=450)
+        with patch.object(
+            PrefillAdder,
+            "_replay_len",
+            staticmethod(lambda req, prefix_len: 128 if prefix_len else 0),
+        ):
+            # 512 page-ceiled new tokens plus 128 replay rows.
+            self.assertEqual(self.limit(planner, [turn], 8192), 7424)
+            self.assertFalse(planner.fits_shared_chunk(turn, 512, 256))
+            self.assertTrue(planner.fits_shared_chunk(turn, 640, 256))
+
+    def test_off_by_default_and_rejected_where_it_does_not_apply(self):
+        planner = self.make_planner(0)
+        self.assertIsNone(self.limit(planner, [self.make_req("turn", 512)], 4096))
+        self.assertTrue(
+            planner.fits_shared_chunk(self.make_req("cold", 200000), 0, 256)
+        )
+        for schedule_policy, share_min_tokens in [
+            # Both reserve room for shorter prefills themselves.
+            ("shortest-prefill-first", 1024),
+            ("uniboost", 1024),
+            ("fcfs", -1),
+        ]:
+            with self.subTest(policy=schedule_policy, share=share_min_tokens):
+                with self.assertRaises(ValueError):
+                    self.make_planner(share_min_tokens, schedule_policy=schedule_policy)
 
 
 class TestSchedulePolicyMediaIdentity(CustomTestCase):

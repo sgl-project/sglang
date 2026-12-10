@@ -496,6 +496,19 @@ def check_server_args(server_args: Any):
         raise ValueError(
             "--retraction-policy priority requires --enable-priority-scheduling"
         )
+    share_min_tokens = cfg.prefill_chunk_share_min_tokens
+    if share_min_tokens < 0:
+        raise ValueError(
+            f"--prefill-chunk-share-min-tokens must be >= 0, got {share_min_tokens}"
+        )
+    if share_min_tokens and cfg.schedule_policy in (
+        "shortest-prefill-first",
+        "uniboost",
+    ):
+        raise ValueError(
+            "--prefill-chunk-share-min-tokens does not apply to --schedule-policy "
+            f"{cfg.schedule_policy}, which reserves room for shorter prefills itself"
+        )
 
     # Check hisparse
     # Moved to the resolution pipeline (arg_groups/overrides.py:

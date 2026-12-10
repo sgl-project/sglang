@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
 import torch
@@ -34,6 +35,9 @@ from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+    PrefillChunkSharer,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InsertParams,
@@ -87,6 +91,7 @@ class SchedulePlanner:
         enable_uniboost_gamma_ada: bool = False,
         uniboost_rank_invariant: bool = False,
         uniboost_step_clock: Optional[Callable[[], int]] = None,
+        prefill_chunk_share_min_tokens: int = 0,
     ):
         self.on_bounded_lpm_state_change: Optional[Callable[[bool], None]] = None
         try:
@@ -167,6 +172,26 @@ class SchedulePlanner:
         if isinstance(self.ranker.match_plan, QueueMatch) and tree_cache.disable:
             policy_enum = SchedulePolicy.FCFS
             self.ranker = make_ranker(policy_enum)
+        if prefill_chunk_share_min_tokens < 0:
+            raise ValueError(
+                f"prefill_chunk_share_min_tokens must be >= 0, got {prefill_chunk_share_min_tokens}"
+            )
+        if prefill_chunk_share_min_tokens and self.ranker.ranks_by_prefill_work:
+            raise ValueError(
+                "prefill_chunk_share_min_tokens does not apply to schedule_policy="
+                f"{policy_enum.value}, which reserves room for shorter prefills itself"
+            )
+        self._chunk_sharer = (
+            PrefillChunkSharer(
+                min_tokens=prefill_chunk_share_min_tokens,
+                match_prefix=self._match_for_ranking,
+                prefill_work=partial(prefill_work, tree_cache),
+                chunk_charge=self._continuing_chunk_charge,
+                scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
+            )
+            if prefill_chunk_share_min_tokens
+            else None
+        )
         self._lpm_with_priority = (
             policy_enum == SchedulePolicy.LPM and enable_priority_scheduling
         )
@@ -511,12 +536,7 @@ class SchedulePlanner:
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
-            charge = ceil_div(work, page_size) * page_size
-            # Admission also charges the chunk a hit's encoder replay rows. It
-            # re-matches the prefix, but a longer page-aligned match adds at most
-            # as many replay rows as it drops extend tokens, so this still fits.
-            cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += PrefillAdder._replay_len(req, cached)
+            charge = self._continuing_chunk_charge(req, page_size)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size
@@ -527,3 +547,56 @@ class SchedulePlanner:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def _continuing_chunk_charge(self, req: Req, page_size: int) -> int:
+        """Pass tokens admission charges req beside a continuing chunk."""
+        work = prefill_work(self.tree_cache, req)
+        # Admission also charges the chunk a hit's encoder replay rows. It
+        # re-matches the prefix, but a longer page-aligned match adds at most
+        # as many replay rows as it drops extend tokens, so this still fits.
+        cached = len(req.origin_input_ids) + len(req.output_ids) - work
+        return ceil_div(work, page_size) * page_size + PrefillAdder._replay_len(
+            req, cached
+        )
+
+    def continuing_chunk_limit(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+        join_slots: int,
+        kv_admits: Callable[[List[Req]], bool],
+    ) -> Optional[int]:
+        """Cap the continuing chunk to leave room for waiting requests, or None.
+        `join_slots` is how many requests admission could still add beside it,
+        and `kv_admits(reqs)` whether those requests fit the KV once a capped
+        chunk commits its unfinished rest."""
+        if self._chunk_sharer is not None:
+            return self._chunk_sharer.chunk_limit(
+                chunked_req=chunked_req,
+                waiting_queue=waiting_queue,
+                budget=budget,
+                page_size=page_size,
+                prefix_matched=self.waiting_queue_prefix_matched(waiting_queue),
+                join_slots=join_slots,
+                kv_admits=kv_admits,
+            )
+        return self.chunked_req_limit(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+        )
+
+    def fits_shared_chunk(
+        self, req: Req, rem_chunk_tokens: Optional[int], page_size: int
+    ) -> bool:
+        """Whether req may try to join a pass beside a continuing chunk; always
+        true without chunk sharing."""
+        return self._chunk_sharer is None or self._chunk_sharer.can_join(
+            req=req, rem_chunk_tokens=rem_chunk_tokens, page_size=page_size
+        )

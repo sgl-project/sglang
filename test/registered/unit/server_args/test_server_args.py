@@ -6174,6 +6174,32 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 args(**kwargs).check_server_args()
 
 
+class TestPrefillChunkShareArgs(CustomTestCase):
+    def check(self, **kwargs):
+        ServerArgs(
+            model_path="dummy",
+            served_model_name="dummy",
+            page_size=1,
+            chunked_prefill_size=4096,
+            **kwargs,
+        ).check_server_args()
+
+    def test_rejected_before_the_scheduler_starts(self):
+        """The engine checks the flag up front, not after each scheduler has
+        loaded the model and built its schedule policy."""
+        for kwargs in (
+            dict(prefill_chunk_share_min_tokens=-1),
+            dict(
+                prefill_chunk_share_min_tokens=1024,
+                schedule_policy="shortest-prefill-first",
+            ),
+            dict(prefill_chunk_share_min_tokens=1024, schedule_policy="uniboost"),
+        ):
+            with self.subTest(**kwargs), self.assertRaises(ValueError):
+                self.check(**kwargs)
+        self.check(prefill_chunk_share_min_tokens=1024)
+
+
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
     """A decode graph that can capture a collective must not run with NCCL's
     graph buffer registration: the registered graph-pool temporaries alias
