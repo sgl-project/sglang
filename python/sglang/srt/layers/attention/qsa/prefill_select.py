@@ -38,6 +38,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_sm103
 from sglang.srt.layers.attention.qsa import prefill_scorer_tc as _scorer_tc
 from sglang.srt.layers.attention.qsa.mqa import (
     _QSA_INV_SQRT128_PRELUDE,
@@ -111,6 +112,10 @@ _K46_EXPAND = os.environ.get("SGLANG_K46_EXPAND", "0").strip() == "1"
 _K46_EXPAND_ROWS = _env_int("SGLANG_K46_EXPAND_ROWS", 1)
 _K46_EXPAND_WARPS = _env_int("SGLANG_K46_EXPAND_WARPS", 2)
 _TILELANG_DTYPE = {torch.bfloat16: "bfloat16", torch.float8_e4m3fn: "float8_e4m3fn"}
+
+# GB300 prefill: a forward's layers pass the same cached row ranges, so their lengths, zero
+# starts and padded chunk ranges are built once: (row_starts, row_ends, chunk, value).
+_ROW_RANGE_INPUTS: list = [None]
 
 _STOCK_TILE = 64  # stock relative scorer's block_n: the written coverage unit
 _BLOCK_Q = 32  # rows per CTA (128 // 4 index heads), as stock
@@ -409,13 +414,24 @@ def select_prefill_fast(
     )
     starts = row_starts.to(dtype=torch.int32).contiguous()
     ends = row_ends.to(dtype=torch.int32).contiguous()
+    meta_cache = is_sm103()
+    cached = _ROW_RANGE_INPUTS[0] if meta_cache else None
+    if cached is not None and cached[0] is row_starts and cached[1] is row_ends and cached[2] == chunk:
+        lengths, zeros, padded = cached[3]
+    else:
+        lengths = ends - starts  # qsa_fast_topk's lengths, int32
+        zeros = torch.zeros(chunk, dtype=torch.int32, device=q.device)
+        padded = {} if meta_cache else None  # chunk start -> padded (starts, ends)
+        if meta_cache:
+            _ROW_RANGE_INPUTS[0] = (row_starts, row_ends, chunk, (lengths, zeros, padded))
     work = _ChunkWork(
         q=q.contiguous(),
         keys_2d=compressed_keys[:, 0].contiguous(),
         starts=starts,
         ends=ends,
-        lengths=ends - starts,  # qsa_fast_topk's lengths, int32
-        zeros=torch.zeros(chunk, dtype=torch.int32, device=q.device),
+        lengths=lengths,
+        zeros=zeros,
+        padded=padded,
         block_indices=torch.empty(
             (rows, indexer.block_topk), dtype=torch.int32, device=q.device
         ),
@@ -500,10 +516,11 @@ def _log_stream_once(rows: int, width: int, dtype) -> None:
 class _ChunkWork:
     """One call's inputs and the two per-chunk steps (score, then top-k)."""
 
-    def __init__(self, q, keys_2d, starts, ends, lengths, zeros, block_indices, width, config, topk):
+    def __init__(self, q, keys_2d, starts, ends, lengths, zeros, block_indices, width, config, topk,
+                 padded=None):
         self.q, self.keys_2d, self.starts, self.ends = q, keys_2d, starts, ends
         self.lengths, self.zeros, self.block_indices = lengths, zeros, block_indices
-        self.width, self.config, self.topk = width, config, topk
+        self.width, self.config, self.topk, self.padded = width, config, topk, padded
 
     def new_logits(self, chunk):
         padded = -(-chunk // _BLOCK_Q) * _BLOCK_Q
@@ -515,8 +532,15 @@ class _ChunkWork:
         q_c, s_c, e_c = self.q[r0:r1], self.starts[r0:r1], self.ends[r0:r1]
         if pad:  # stock pads the last block with zero queries and the last row's range
             q_c = torch.cat([q_c, q_c.new_zeros(pad, *q_c.shape[1:])])
-            s_c = torch.cat([s_c, s_c[-1:].expand(pad)])
-            e_c = torch.cat([e_c, e_c[-1:].expand(pad)])
+            ranges = None if self.padded is None else self.padded.get(r0)
+            if ranges is None:
+                ranges = (
+                    torch.cat([s_c, s_c[-1:].expand(pad)]),
+                    torch.cat([e_c, e_c[-1:].expand(pad)]),
+                )
+                if self.padded is not None:
+                    self.padded[r0] = ranges
+            s_c, e_c = ranges
         out = logits[: n + pad]
 
         def run_stock():

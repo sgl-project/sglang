@@ -42,7 +42,7 @@ from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_sm100_supported
+from sglang.srt.utils import is_sm100_supported, is_sm103
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +123,10 @@ _QSA_GROUPED_SCORE_MAX_REQUESTS = _positive_env_int(
 )
 _QSA_GROUPED4_DRAFT_EXTEND = envs.SGLANG_ENABLE_QSA_GROUPED4_DRAFT_EXTEND.get()
 _QSA_DRAFT_EXTEND_UNION = envs.SGLANG_ENABLE_QSA_DRAFT_EXTEND_UNION.get()
+# GB300 prefill: (metadata, key, value) of the last prefill's layer-invariant indexer inputs;
+# the metadata object is per forward, and holding it keeps its identity unique.
+_PREFILL_ROW_SEQLENS: list = [None]
+_PREFILL_GROUP_LOCS: list = [None]
 _QSA_SPLIT_TOPK_MAX_ROWS = 64
 
 
@@ -676,15 +680,14 @@ class QSAIndexer(MultiPlatformOp):
             return
         group_end_positions = metadata.compress_group_positions.long()
         compressed_locs = metadata.write_locs
+        group_locs_i32 = None
         if is_extend:
             # Extend chunks are group-aligned; each planned group lies in this forward,
             # so read its members from the packed chunk tensors.
-            member_rows = metadata.compress_member_rows.long()
-            group_locs = member_rows[:, None] + torch.arange(
-                self.compress_ratio, device=member_rows.device, dtype=torch.long
-            )
             source_keys = token_k
-            group_locs = group_locs.clamp_max(source_keys.shape[0] - 1)
+            group_locs, group_locs_i32 = self._extend_group_locs(
+                metadata, source_keys.shape[0]
+            )
             source_rope = metadata.extend_rope_matrix
             if source_rope is None:
                 source_rope = build_rope_position_matrix(
@@ -705,7 +708,7 @@ class QSAIndexer(MultiPlatformOp):
         if self._use_fused_compress(pool):
             self._fused_compress_store(
                 pool,
-                group_locs,
+                group_locs if group_locs_i32 is None else group_locs_i32,
                 compressed_locs,
                 source_keys=source_keys,
                 source_rope=source_rope,
@@ -718,6 +721,25 @@ class QSAIndexer(MultiPlatformOp):
         )
         normalized = self.normalize_compressed_keys(pooled, compressed_rope_positions)
         pool.set_qsa_compressed_k_buffer(self.layer_id, compressed_locs, normalized)
+
+    def _extend_group_locs(self, metadata, num_rows: int):
+        """Each planned group's member rows in the chunk, and their int32 copy when
+        on GB300, where the forward's layers share both (else None)."""
+        key = (num_rows, self.compress_ratio)
+        meta_cache = is_sm103()
+        cached = _PREFILL_GROUP_LOCS[0] if meta_cache else None
+        if cached is not None and cached[0] is metadata and cached[1] == key:
+            return cached[2]
+        member_rows = metadata.compress_member_rows.long()
+        group_locs = member_rows[:, None] + torch.arange(
+            self.compress_ratio, device=member_rows.device, dtype=torch.long
+        )
+        group_locs = group_locs.clamp_max(num_rows - 1)
+        if not meta_cache:
+            return group_locs, None
+        value = (group_locs, group_locs.to(torch.int32))
+        _PREFILL_GROUP_LOCS[0] = (metadata, key, value)
+        return value
 
     def _compress_decode_cuda_graph(self, metadata) -> None:
         """Fixed-shape graph-replay compression; non-boundary rows write slot 0."""
@@ -1345,9 +1367,18 @@ class QSAIndexer(MultiPlatformOp):
             indexer_metadata.get_prefill_mqa_inputs(self.layer_id, logical_positions)
         )
         query_sequence_ids = indexer_metadata.get_token_to_batch_idx()
-        row_sequence_lengths = sequence_lengths.index_select(
-            0, query_sequence_ids.long()
-        )
+        meta_cache = is_sm103()
+        cached = _PREFILL_ROW_SEQLENS[0] if meta_cache else None
+        if cached is not None and cached[0] is indexer_metadata and cached[1] is sequence_lengths:
+            row_sequence_lengths = cached[2]
+        else:
+            row_sequence_lengths = sequence_lengths.index_select(
+                0, query_sequence_ids.long()
+            )
+            if meta_cache and not indexer_metadata.is_cuda_graph:
+                _PREFILL_ROW_SEQLENS[0] = (
+                    indexer_metadata, sequence_lengths, row_sequence_lengths
+                )
         return self.select_prefill_tokens(
             q,
             compressed_keys,

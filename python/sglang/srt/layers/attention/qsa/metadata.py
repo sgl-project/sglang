@@ -11,10 +11,15 @@ from typing import Optional, Tuple
 import msgspec
 import torch
 
+from sglang.srt.utils import is_sm103
 from sglang.srt.layers.attention.qsa.kernel import (
     gather_qsa_compressed_keys,
     qsa_fast_topk,
 )
+
+# GB300 prefill: (metadata, positions key, row inputs) of the last prefill, shared by the
+# forward's layers; metadata objects are per forward.
+_PREFILL_ROW_INPUTS: list = [None]
 
 
 def build_qsa_row_ranges(
@@ -154,13 +159,35 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
         score a subset of the batch's rows (prefill CP: this rank's zigzag rows);
         ``positions`` must then be those rows' logical positions."""
 
-        pool = self.token_to_kv_pool
-        ratio = self.compress_ratio
-        compressed_buffer = pool.get_qsa_compressed_k_buffer(layer_id)
+        if query_sequence_ids is None and not self.is_cuda_graph and is_sm103():
+            # Only the key gather reads the layer: one forward's layers share the rest.
+            key = (positions.data_ptr(), positions.numel())
+            cached = _PREFILL_ROW_INPUTS[0]
+            if cached is None or cached[0] is not self or cached[1] != key:
+                cached = (self, key, self._prefill_row_inputs(positions, None))
+                _PREFILL_ROW_INPUTS[0] = cached
+            row_inputs = cached[2]
+        else:
+            row_inputs = self._prefill_row_inputs(positions, query_sequence_ids)
+        sequence_lengths, complete_blocks, row_starts, row_ends, compressed_cu_seqlens = (
+            row_inputs
+        )
+        compressed_keys = gather_qsa_compressed_keys(
+            self.token_to_kv_pool.get_qsa_compressed_k_buffer(layer_id),
+            self.token_slot_table,
+            compressed_cu_seqlens,
+            sum(complete_blocks),
+            max(complete_blocks, default=0),
+            self.compress_ratio,
+        )
+        return compressed_keys, row_starts, row_ends, sequence_lengths
+
+    def _prefill_row_inputs(self, positions, query_sequence_ids):
         sequence_lengths = self.sequence_lengths.to(torch.int32)
         sequence_lengths_list = self.prefill_sequence_lengths_cpu
         if sequence_lengths_list is None:
             sequence_lengths_list = sequence_lengths.tolist()
+        ratio = self.compress_ratio
         complete_blocks = [int(length) // ratio for length in sequence_lengths_list]
         if query_sequence_ids is None:
             query_sequence_ids = self.token_to_batch_idx
@@ -175,17 +202,9 @@ class QSAIndexerMetadata(msgspec.Struct, frozen=True):
             sequence_lengths,
             positions.to(sequence_lengths.device),
             query_sequence_ids.to(sequence_lengths.device),
-            self.compress_ratio,
-        )
-        compressed_keys = gather_qsa_compressed_keys(
-            compressed_buffer,
-            self.token_slot_table,
-            compressed_cu_seqlens,
-            sum(complete_blocks),
-            max(complete_blocks, default=0),
             ratio,
         )
-        return compressed_keys, row_starts, row_ends, sequence_lengths
+        return sequence_lengths, complete_blocks, row_starts, row_ends, compressed_cu_seqlens
 
     def get_decode_mqa_inputs(
         self, layer_id: int

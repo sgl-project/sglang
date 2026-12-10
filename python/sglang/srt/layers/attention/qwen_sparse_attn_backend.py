@@ -60,7 +60,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
-from sglang.srt.utils import is_hip, is_sm100_supported, is_sm120
+from sglang.srt.utils import is_hip, is_sm100_supported, is_sm103, is_sm120
 from sglang.srt.utils.common import async_h2d
 
 logger = logging.getLogger(__name__)
@@ -462,6 +462,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         # metadata built here; capture_mtp_sparse_indices uses it only for that
         # same metadata object.
         self._mtp_anchor_host_src = None
+        # GB300 prefill: [key, q side, k side] of forward_extend's layer-invariant
+        # inputs; see _prefill_layer_meta.
+        self._layer_meta: Optional[list] = None
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -2247,15 +2250,25 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         topk_indices = topk_indices.to(torch.int32).contiguous()
-        extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
-        sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
-        prefix_lens = [
-            sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
-        ]
-        cu_seqlens_q = F.pad(
-            forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
-            (1, 0),
-        ).contiguous()
+        layer_meta = (
+            self._prefill_layer_meta(forward_batch)
+            if is_sm103() and not torch.cuda.is_current_stream_capturing()
+            else None
+        )
+        if layer_meta is not None and layer_meta[1] is not None:
+            extend_lens, sequence_lens, prefix_lens, cu_seqlens_q = layer_meta[1]
+        else:
+            extend_lens = [int(x) for x in forward_batch.extend_seq_lens_cpu]
+            sequence_lens = [int(x) for x in forward_batch.seq_lens_cpu]
+            prefix_lens = [
+                sequence_lens[i] - extend_lens[i] for i in range(len(extend_lens))
+            ]
+            cu_seqlens_q = F.pad(
+                forward_batch.extend_seq_lens.to(q.device, dtype=torch.int32).cumsum(0),
+                (1, 0),
+            ).contiguous()
+            if layer_meta is not None:
+                layer_meta[1] = (extend_lens, sequence_lens, prefix_lens, cu_seqlens_q)
         union_out = (
             self._union_prefill_out(q, forward_batch, num_output_rows)
             if qsa_union_prefill.ENABLED and _QSA_UNION_PREFILL_OUT_ALIAS
@@ -2291,19 +2304,24 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Current-chunk K/V has already been committed to the cache above.
         pool = self.token_to_kv_pool
         max_q = None
-        if self._prefill_host_path and not torch.cuda.is_current_stream_capturing():
-            # Staged in pinned memory, so the copy does not drain the stream; max_q
-            # is the host max of the lens cu_seqlens_q is built from.
-            sequence_lens_tensor = async_h2d(
-                sequence_lens, dtype=torch.int32, device=q.device
-            )
-            if len(extend_lens) == forward_batch.extend_seq_lens.shape[0]:
-                max_q = max(extend_lens)
+        if layer_meta is not None and layer_meta[2] is not None:
+            sequence_lens_tensor, cu_seqlens_k, max_q = layer_meta[2]
         else:
-            sequence_lens_tensor = torch.tensor(
-                sequence_lens, dtype=torch.int32, device=q.device
-            )
-        cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+            if self._prefill_host_path and not torch.cuda.is_current_stream_capturing():
+                # Staged in pinned memory, so the copy does not drain the stream; max_q
+                # is the host max of the lens cu_seqlens_q is built from.
+                sequence_lens_tensor = async_h2d(
+                    sequence_lens, dtype=torch.int32, device=q.device
+                )
+                if len(extend_lens) == forward_batch.extend_seq_lens.shape[0]:
+                    max_q = max(extend_lens)
+            else:
+                sequence_lens_tensor = torch.tensor(
+                    sequence_lens, dtype=torch.int32, device=q.device
+                )
+            cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+            if layer_meta is not None:
+                layer_meta[2] = (sequence_lens_tensor, cu_seqlens_k, max_q)
         if _K31_PACK_MAX_MB > 0:
             output = self._k31_grouped_chunk_prefill(
                 q=q.contiguous(),
@@ -3052,6 +3070,23 @@ class QwenSparseAttnBackend(AttentionBackend):
             # release there (unmap, cudaFreeAsync) after this stream's reads.
             get_stream("qsa_cp_kv").wait_stream(torch.cuda.current_stream())
         return self._pad_extend_output(output, num_output_rows)
+
+    def _prefill_layer_meta(self, forward_batch) -> Optional[list]:
+        """forward_extend's host lens and cu_seqlens depend only on the batch: the forward's
+        first QSA layer fills [key, q side, k side] and the others reuse it. The key holds
+        this forward's metadata and length objects, so a later forward cannot match it."""
+        if self.forward_metadata is None:
+            return None
+        key = (
+            self.forward_metadata,
+            forward_batch.extend_seq_lens,
+            forward_batch.extend_seq_lens_cpu,
+            forward_batch.seq_lens_cpu,
+        )
+        meta = self._layer_meta
+        if meta is None or any(a is not b for a, b in zip(meta[0], key)):
+            meta = self._layer_meta = [key, None, None]
+        return meta
 
     @staticmethod
     def _union_prefill_out(q, forward_batch, num_output_rows):

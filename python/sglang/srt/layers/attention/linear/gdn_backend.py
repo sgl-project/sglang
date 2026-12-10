@@ -75,6 +75,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
+    is_sm103,
     is_xpu,
 )
 from sglang.srt.utils.common import is_pin_memory_available, rank0_log
@@ -643,6 +644,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
     _sparse_ckpt_enabled: bool = False
     _sparse_ckpt_args: Optional[tuple] = None
     _sparse_ckpt_passes: int = 0
+    # GB300 prefill: (forward metadata, extend_prefix_lens, the conv's has_initial_state),
+    # so the forward's GDN layers share one compare.
+    _has_initial_state_args: Optional[tuple] = None
 
     def __init__(self, model_runner: ModelRunner):
         _validate_gdn_linear_attn_backends(model_runner.linear_attn_backends)
@@ -1830,6 +1834,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
             v.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _prefill_has_initial_state(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        if not is_sm103():
+            return forward_batch.extend_prefix_lens > 0
+        args = self._has_initial_state_args
+        prefix_lens = forward_batch.extend_prefix_lens
+        if args is None or args[0] is not self.forward_metadata or args[1] is not prefix_lens:
+            args = (self.forward_metadata, prefix_lens, prefix_lens > 0)
+            self._has_initial_state_args = args
+        return args[2]
+
     def _convolve_prefill_split(
         self,
         layer: RadixLinearAttention,
@@ -1852,7 +1866,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             q_dim=layer.q_dim,
             k_dim=layer.k_dim,
             activation=layer.activation,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             **conv_kwargs,
         )
@@ -1874,7 +1888,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             layer.bias,
             activation=layer.activation,
             conv_states=conv_states,
-            has_initial_state=forward_batch.extend_prefix_lens > 0,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
