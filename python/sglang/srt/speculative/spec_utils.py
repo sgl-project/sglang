@@ -988,7 +988,53 @@ def load_token_map(token_map_path: str) -> List[int]:
 
         token_map_path = os.path.join(cache_dir, file_name)
     hot_token_id = torch.load(token_map_path, weights_only=True)
-    return torch.tensor(hot_token_id, dtype=torch.int64)
+    return token_ids_from_map(hot_token_id, token_map_path)
+
+
+def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
+    """Token ids of a loaded --speculative-token-map, checked before the int64 cast.
+
+    A cast alone would truncate fractional values (0.9 -> 0) into valid-looking ids.
+    Lists are checked element by element in their own Python types, so a float
+    such as 65535.999 cannot round to a whole number first and a bool cannot pass
+    as 0/1; tensors are checked in their stored dtype. Whole-number floats load.
+    """
+
+    def reject(detail: str):
+        raise ValueError(
+            f"--speculative-token-map {source}: token ids must be integers; {detail}"
+        )
+
+    if isinstance(value, torch.Tensor):
+        if value.dtype == torch.bool or value.is_complex():
+            reject(f"got a {value.dtype} tensor")
+        if value.is_floating_point() and not bool(
+            (torch.isfinite(value) & (value == value.trunc())).all()
+        ):
+            reject(f"the {value.dtype} tensor holds values that are not whole numbers")
+        if value.is_floating_point():
+            _warn_float_token_map(source, str(value.dtype))
+        return value.to(torch.int64)
+    if not isinstance(value, (list, tuple)):
+        reject(f"expected a list or tensor of ids, got {type(value).__name__}")
+    for item in value:
+        whole = (isinstance(item, int) and not isinstance(item, bool)) or (
+            isinstance(item, float) and item.is_integer()
+        )
+        if not whole:
+            reject(f"got {item!r}")
+    if any(isinstance(item, float) for item in value):
+        _warn_float_token_map(source, "float")
+    return torch.tensor([int(item) for item in value], dtype=torch.int64)
+
+
+def _warn_float_token_map(source: str, dtype: str) -> None:
+    logger.warning(
+        "--speculative-token-map %s stores token ids as %s; loading them as "
+        "integers. Check that the file holds token ids, not counts or scores.",
+        source,
+        dtype,
+    )
 
 
 @contextmanager

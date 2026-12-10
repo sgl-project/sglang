@@ -106,6 +106,16 @@ def test_routed_bf16_sm120_dropped_routes(tokens: int):
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
+# A verify batch whose routes are all dropped computes nothing and returns zeros.
+@pytest.mark.parametrize("tokens", [1, 4, 5, 8, 16])
+@torch.inference_mode()
+def test_routed_bf16_sm120_all_routes_dropped(tokens: int):
+    x, w1, w2, weights, ids = _make_inputs(tokens, num_experts=64, seed=450 + tokens)
+    ids.fill_(-1)
+    actual = routed_bf16_sm120(x, w1, w2, weights, ids)
+    assert torch.equal(actual, torch.zeros_like(actual))
+
+
 @pytest.mark.parametrize("tokens", [1, 4, 8, 16])
 @torch.inference_mode()
 def test_routed_bf16_sm120_cuda_graph(tokens: int):
