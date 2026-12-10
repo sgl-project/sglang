@@ -566,6 +566,10 @@ def _merged_experts_fused_moe_lora_add_impl(
                 "num_warps": 4,
                 "num_stages": 4,
             }
+        # Tuned rows can carry the base runner's USE_TMA flag, which these
+        # non-TMA launches reject; copy so the cached table row keeps it.
+        cfg = dict(cfg)
+        cfg.pop("USE_TMA", None)
         return cfg
 
     def _align_block_size(

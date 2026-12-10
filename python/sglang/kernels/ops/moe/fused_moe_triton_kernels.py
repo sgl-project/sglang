@@ -489,7 +489,10 @@ def fused_moe_kernel(
         offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
     offs_k = tl.arange(0, BLOCK_SIZE_K)
     if a_desc is not None:
-        assert use_fp8_w8a8 and group_n > 0 and group_k > 0
+        # Sorted-row A scales exist only for block-quantized activations;
+        # unquantized activations need none.
+        if use_fp8_w8a8 or use_int8_w8a8:
+            assert use_fp8_w8a8 and group_n > 0 and group_k > 0
         start_offs_m = pid_m * BLOCK_SIZE_M
     else:
         a_ptrs = a_ptr + (

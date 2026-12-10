@@ -5,13 +5,15 @@ must keep those sentinels instead of remapping them onto another adapter's
 virtual-expert slot, and the ``>= 1024``-expert align paths must place every
 valid (token, expert) pair exactly once in its own expert's blocks while
 invalid IDs never enter a real expert's block. Either bug corrupts routing
-silently. The capacity, staged-routing and graph-replay matrices are in
-test_virtual_experts_kernels_matrix.py.
+silently. A tuned MoE table row must also reach these kernels without the
+base runner's USE_TMA flag. The capacity, staged-routing and graph-replay
+matrices are in test_virtual_experts_kernels_matrix.py.
 """
 
 import collections
 import unittest
 from itertools import product
+from unittest.mock import patch
 
 import torch
 
@@ -328,6 +330,82 @@ class TestAlignBlockSizeJitSentinelBucket(_AlignBlockSizeSentinelBucketBase):
 
     def _align(self, topk_ids, block_size, num_experts):
         return _align_block_size_jit(topk_ids, block_size, num_experts)
+
+
+@unittest.skipUnless(is_cuda(), "CUDA required")
+class TestVirtualExpertsTunedRowWithTmaFlag(CustomTestCase):
+    """A tuned row carrying USE_TMA (any value) must launch the LoRA kernels
+    exactly as the same row without it, and stay intact in the shared table."""
+
+    def test_use_tma_is_dropped_before_launch(self):
+        import sglang.kernels.ops.lora.moe.trtllm_lora_temp.virtual_experts as temp
+        import sglang.kernels.ops.lora.moe.virtual_experts as stock
+        from sglang.srt.layers.moe.moe_runner.triton_utils import (
+            fused_moe_triton_config,
+        )
+
+        device = get_device(0)
+        slots, experts, rank, hidden, width, topk, tokens = 2, 4, 16, 64, 32, 2, 8
+        generator = torch.Generator(device=device).manual_seed(0)
+
+        def randn(*shape, scale=1.0):
+            return (torch.randn(shape, generator=generator, device=device) * scale).to(
+                torch.bfloat16
+            )
+
+        lora_a = randn(slots, experts, rank, hidden, scale=hidden**-0.5)
+        lora_b = randn(slots, experts, width, rank, scale=rank**-0.5)
+        hidden_states = randn(tokens, hidden)
+        topk_ids = (
+            torch.arange(tokens * topk, device=device, dtype=torch.int32)
+            .view(tokens, topk)
+            .remainder_(experts)
+        )
+        token_lora_mapping = torch.arange(
+            tokens, device=device, dtype=torch.int32
+        ).remainder_(slots)
+        topk_weights = torch.ones((tokens, topk), device=device)
+        row = {
+            "BLOCK_SIZE_M": 16,
+            "BLOCK_SIZE_N": 32,
+            "BLOCK_SIZE_K": 16,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 2,
+        }
+
+        def run(module, table_row):
+            output = torch.zeros(
+                (tokens, topk, width), device=device, dtype=torch.bfloat16
+            )
+            with patch.object(
+                fused_moe_triton_config,
+                "try_get_optimal_moe_config",
+                return_value=table_row,
+            ):
+                module.merged_experts_fused_moe_lora_add(
+                    output=output,
+                    hidden_states=hidden_states,
+                    lora_a=lora_a,
+                    lora_b=lora_b,
+                    topk_ids=topk_ids,
+                    topk_weights=topk_weights,
+                    token_lora_mapping=token_lora_mapping,
+                    mul_routed_weight=False,
+                    experts_shared_outer_loras_a=False,
+                    experts_shared_outer_loras_b=False,
+                )
+            return output
+
+        for module, use_tma in product((stock, temp), (True, False)):
+            with self.subTest(module=module.__name__, use_tma=use_tma):
+                tuned_row = dict(row, USE_TMA=use_tma)
+                expected = run(module, dict(row))
+                actual = run(module, tuned_row)
+                self.assertGreater(expected.abs().max().item(), 0.1)
+                # The split-K shrink accumulates with atomics, so reruns differ by rounding.
+                torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+                self.assertEqual(tuned_row, dict(row, USE_TMA=use_tma))
 
 
 if __name__ == "__main__":
