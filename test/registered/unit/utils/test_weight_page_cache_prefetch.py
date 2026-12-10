@@ -1,4 +1,4 @@
-"""Unit tests for srt/utils/checkpoint_warmup.py -- no GPU, no model loading."""
+"""Unit tests for srt/utils/weight_page_cache_prefetch.py -- no GPU, no model loading."""
 
 import json
 import os
@@ -10,19 +10,19 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from sglang.srt.utils import checkpoint_warmup as cw
+from sglang.srt.utils import weight_page_cache_prefetch as wp
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(1.0, "base-a-test-cpu")
 
 _LOCAL_MOUNTS = [("/", "ext4")]
-_REAL_GPU_HAS_DEDICATED_MEMORY = cw._gpu_has_dedicated_memory
+_REAL_GPU_HAS_DEDICATED_MEMORY = wp._gpu_has_dedicated_memory
 
 
 def _join_starter(before):
     for t in set(threading.enumerate()) - before:
-        if t.name == "checkpoint-warmup-start":
+        if t.name == "weight-prefetch-start":
             t.join(5)
 
 
@@ -30,7 +30,7 @@ def _readers(before):
     return [
         t
         for t in set(threading.enumerate()) - before
-        if t.name.startswith("checkpoint-warmup-") and t.name[-1].isdigit()
+        if t.name.startswith("weight-prefetch-") and t.name[-1].isdigit()
     ]
 
 
@@ -48,7 +48,7 @@ def _server_args(model_path, **overrides):
     return SimpleNamespace(**args)
 
 
-class TestCheckpointWarmup(CustomTestCase):
+class TestWeightPageCachePrefetch(CustomTestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = self._tmp.name
@@ -57,12 +57,12 @@ class TestCheckpointWarmup(CustomTestCase):
                 f.write(b"x" * 1024)
         self._write_index({"w1": "a.safetensors", "w2": "b.safetensors"})
         patches = [
-            mock.patch.object(cw, "_mount_table", lambda: _LOCAL_MOUNTS),
+            mock.patch.object(wp, "_mount_table", lambda: _LOCAL_MOUNTS),
             mock.patch(
                 "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
                 lambda: 1 << 40,
             ),
-            mock.patch.object(cw, "_gpu_has_dedicated_memory", lambda: True),
+            mock.patch.object(wp, "_gpu_has_dedicated_memory", lambda: True),
             mock.patch.dict(
                 os.environ, {"SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH": "1"}
             ),
@@ -79,7 +79,9 @@ class TestCheckpointWarmup(CustomTestCase):
             json.dump({"weight_map": weight_map}, f)
 
     def _start(self, **overrides):
-        return cw.maybe_start_checkpoint_warmup(_server_args(self.dir, **overrides))
+        return wp.maybe_start_weight_page_cache_prefetch(
+            _server_args(self.dir, **overrides)
+        )
 
     def test_opt_in_and_modes_that_own_loading_skip(self):
         """Off unless enabled; once enabled, modes that own the reads, evict them,
@@ -104,7 +106,7 @@ class TestCheckpointWarmup(CustomTestCase):
             {"w1": "a.safetensors", "w2": "notes.txt", "w3": "../outside.safetensors"}
         )
         self.assertEqual(
-            cw._checkpoint_shards(self.dir), [os.path.join(self.dir, "a.safetensors")]
+            wp._checkpoint_shards(self.dir), [os.path.join(self.dir, "a.safetensors")]
         )
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
@@ -113,10 +115,10 @@ class TestCheckpointWarmup(CustomTestCase):
         fifo = os.path.join(self.dir, "b.safetensors")
         os.unlink(fifo)
         os.mkfifo(fifo)
-        self.assertNotIn(fifo, cw._checkpoint_shards(self.dir))
+        self.assertNotIn(fifo, wp._checkpoint_shards(self.dir))
         done = threading.Event()
         threading.Thread(
-            target=lambda: (cw._read_through(fifo, threading.Event()), done.set()),
+            target=lambda: (wp._read_through(fifo, threading.Event()), done.set()),
             daemon=True,
         ).start()
         self.assertTrue(done.wait(5), "reading a FIFO shard blocked")
@@ -129,7 +131,7 @@ class TestCheckpointWarmup(CustomTestCase):
         os.replace(os.path.join(self.dir, "b.safetensors"), target)
         os.symlink(target, os.path.join(self.dir, "b.safetensors"))
         mounts = [(os.path.realpath(target_dir), "nfs4"), ("/", "ext4")]
-        with mock.patch.object(cw, "_mount_table", lambda: mounts):
+        with mock.patch.object(wp, "_mount_table", lambda: mounts):
             self.assertFalse(self._start())
 
     def test_shard_vanishing_before_sizing_does_not_raise(self):
@@ -140,7 +142,7 @@ class TestCheckpointWarmup(CustomTestCase):
                 raise FileNotFoundError(path)
             return real_getsize(path)
 
-        with mock.patch.object(cw.os.path, "getsize", vanished):
+        with mock.patch.object(wp.os.path, "getsize", vanished):
             self.assertFalse(self._start())
 
     def test_cancel_stops_readers_between_blocks(self):
@@ -164,13 +166,13 @@ class TestCheckpointWarmup(CustomTestCase):
                 return len(buffer)
 
         with (
-            mock.patch.object(cw.os, "fdopen", _File),
+            mock.patch.object(wp.os, "fdopen", _File),
             mock.patch.object(
-                cw.os, "fstat", lambda fd: os.stat(self.dir + "/a.safetensors")
+                wp.os, "fstat", lambda fd: os.stat(self.dir + "/a.safetensors")
             ),
         ):
             start = time.monotonic()
-            cw._read_through(os.path.join(self.dir, "a.safetensors"), cancel)
+            wp._read_through(os.path.join(self.dir, "a.safetensors"), cancel)
         self.assertEqual(len(reads), 1)
         self.assertLess(time.monotonic() - start, 5)
 
@@ -189,7 +191,7 @@ class TestCheckpointWarmup(CustomTestCase):
         for get_platform in platforms:
             with (
                 mock.patch.object(
-                    cw, "_gpu_has_dedicated_memory", _REAL_GPU_HAS_DEDICATED_MEMORY
+                    wp, "_gpu_has_dedicated_memory", _REAL_GPU_HAS_DEDICATED_MEMORY
                 ),
                 mock.patch("sglang.srt.runtime_context.get_platform", get_platform),
             ):
@@ -225,15 +227,15 @@ class TestCheckpointWarmup(CustomTestCase):
                 allocated.append(size)
             return real_bytearray(size)
 
-        with mock.patch.object(cw, "bytearray", spy, create=True):
-            cw._read_through(os.path.join(self.dir, "0.safetensors"), threading.Event())
+        with mock.patch.object(wp, "bytearray", spy, create=True):
+            wp._read_through(os.path.join(self.dir, "0.safetensors"), threading.Event())
         self.assertEqual(allocated, [shard_bytes])
 
     def test_readers_are_daemon_threads(self):
         """Readers must not hold up interpreter exit after a failed start."""
         gate = threading.Event()
         self.addCleanup(gate.set)
-        with mock.patch.object(cw, "_read_through", lambda path, cancel: gate.wait(5)):
+        with mock.patch.object(wp, "_read_through", lambda path, cancel: gate.wait(5)):
             before = set(threading.enumerate())
             self.assertTrue(self._start())
             _join_starter(before)

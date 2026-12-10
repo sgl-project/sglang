@@ -1,10 +1,10 @@
-"""Read a local checkpoint into the OS page cache while the server starts up.
+"""Read a local checkpoint into the Linux page cache while the server starts up.
 
 The launcher and the scheduler spend tens of seconds importing and resolving
 arguments before the loader opens the first shard. Reading the shards in the
 background during that time turns the loader's disk reads into page-cache hits.
 Reads release the GIL, so the imports are not slowed. Best effort: any failure
-skips the warmup and leaves loading as it was.
+skips the prefetch and leaves loading as it was.
 """
 
 from __future__ import annotations
@@ -44,8 +44,8 @@ _SHARED_FILESYSTEMS = frozenset(
 )
 
 
-def maybe_start_checkpoint_warmup(server_args) -> bool:
-    """Warm the page cache for a plain safetensors checkpoint on a local disk."""
+def maybe_start_weight_page_cache_prefetch(server_args) -> bool:
+    """Prefetch a plain safetensors checkpoint on a local disk into the page cache."""
     from sglang.srt.environ import envs
 
     if not envs.SGLANG_ENABLE_WEIGHT_PAGE_CACHE_PREFETCH.get():
@@ -65,9 +65,9 @@ def maybe_start_checkpoint_warmup(server_args) -> bool:
     if server_args.weight_loader_drop_cache_after_load or server_args.encoder_only:
         return False
     try:
-        return _start_checkpoint_warmup(server_args.model_path)
+        return _start_weight_page_cache_prefetch(server_args.model_path)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
-        logger.debug("Checkpoint warmup skipped: %s", error)
+        logger.debug("Weight prefetch skipped: %s", error)
         return False
 
 
@@ -132,15 +132,15 @@ def _reader(shards: queue.SimpleQueue, cancel: threading.Event) -> None:
         try:
             _read_through(path, cancel)
         except OSError as error:
-            logger.debug("Checkpoint warmup read of %s failed: %s", path, error)
+            logger.debug("Weight prefetch read of %s failed: %s", path, error)
 
 
-def _start_checkpoint_warmup(model_path: str) -> bool:
+def _start_weight_page_cache_prefetch(model_path: str) -> bool:
     """Start reading ``model_path``'s safetensors shards in daemon threads.
 
     Skipped for a non-local path or any shard on shared storage (symlinked
     shards are checked where they resolve), or when the shards exceed half of
-    the memory the container may still use, so the warmup cannot evict itself
+    the memory the container may still use, so the prefetch cannot evict itself
     before the loader runs.
     """
     from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
@@ -156,7 +156,7 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
     sizes = [os.path.getsize(path) for path in shards]
     num_readers = min(_NUM_READERS, len(shards))
     total = sum(sizes) + _reader_buffer_bytes(sizes, num_readers)
-    # TODO(yz-wqf): warm the first shards that fit (loader order) and mlock them,
+    # TODO(yz-wqf): prefetch the first shards that fit (loader order) and mlock them,
     # or pin a shared workspace for copy-engine loads; today it is all or nothing.
     if total > host_memory_headroom_bytes() * _MAX_FRACTION_OF_AVAILABLE_MEMORY:
         return False
@@ -171,7 +171,7 @@ def _start_checkpoint_warmup(model_path: str) -> bool:
     threading.Thread(
         target=_start_readers,
         args=(pending, cancel, num_readers),
-        name="checkpoint-warmup-start",
+        name="weight-prefetch-start",
         daemon=True,
     ).start()
     return True
@@ -195,7 +195,7 @@ def _gpu_has_dedicated_memory() -> bool:
         platform = get_platform()
         return bool(platform.is_cuda and not platform.is_integrated_gpu)
     except Exception as error:  # noqa: BLE001 -- unknown means stay out of the way
-        logger.debug("Checkpoint warmup skipped, GPU type unknown: %s", error)
+        logger.debug("Weight prefetch skipped, GPU type unknown: %s", error)
         return False
 
 
@@ -211,6 +211,6 @@ def _start_readers(
         threading.Thread(
             target=_reader,
             args=(shards, cancel),
-            name=f"checkpoint-warmup-{i}",
+            name=f"weight-prefetch-{i}",
             daemon=True,
         ).start()
