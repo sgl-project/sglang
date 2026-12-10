@@ -57,10 +57,6 @@ if TYPE_CHECKING:
     SGLANG_DIFFUSION_DISABLE_AUTO_RESIDENCY: bool = False
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_GPU_PLANS: int = 64
     SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32: bool = False
-    SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG: bool = True
-    SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_ADALN_CACHE: bool = True
-    SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_DEFER_GATE: bool = True
-    SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_VAE_TILE_BATCH: int = 7
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_GPU: bool = True
     SGLANG_DIFFUSION_MINIMAX_H3_RESIZE_THREADS: int = 4
     SGLANG_DIFFUSION_CONVROT_INT8_BACKEND: str = "auto"
@@ -405,25 +401,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # adaln_proj weights; keep off until an e2e trajectory gate clears it.
     "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32": _lazy_bool(
         "SGLANG_DIFFUSION_MINIMAX_H3_ADALN_FP32"
-    ),
-    # Ascend 950 (arch35 / dav-3510) TileLang fused DiT & VAE operator suite for
-    # MiniMax-H3. Automatically skipped on non-arch35 NPUs (910B / A3), non-NPU
-    # platforms, or when `tilelang` is not installed. Set 0 as a kill-switch.
-    "SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG": _lazy_bool(
-        "SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG", "true"
-    ),
-    # Runtime per-step AdaLN LRU cache for MiniMax-H3 arch35 TileLang DiT.
-    "SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_ADALN_CACHE": _lazy_bool(
-        "SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_ADALN_CACHE", "true"
-    ),
-    # Cross-block deferred MLP gate fusion for MiniMax-H3 arch35 TileLang DiT.
-    "SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_DEFER_GATE": _lazy_bool(
-        "SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_DEFER_GATE", "true"
-    ),
-    # L2-optimal spatial tile batch size for MiniMax-H3 VideoVAE on Ascend 950
-    # (7 tiles x 32 heads = 224 = 8 exact waves on 28-AIC Ascend 950PR).
-    "SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_VAE_TILE_BATCH": _lazy_int(
-        "SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_VAE_TILE_BATCH", 7
     ),
     # MiniMax-H3 image: quantize and LANCZOS-resize the decoded canvas on the
     # GPU (byte-identical to Pillow, verified once per geometry at first use,

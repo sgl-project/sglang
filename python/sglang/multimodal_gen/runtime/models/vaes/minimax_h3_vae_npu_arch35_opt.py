@@ -2,18 +2,20 @@
 """Ascend 950 (arch35 / dav-3510) TileLang fast path for MiniMax-H3 Video & Audio VAEs.
 
 Installed via :meth:`NPUPlatformBase.optimize_vae` at VAE load time and strictly
-gated to NPU architecture 35 (``is_npu_arch35()``) with optional ``tilelang``
-availability and ``SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG``.
+gated to NPU architecture 35 (``is_npu_arch35()``) when
+``sgl_kernel_npu.operators.diffusion.minimax_h3`` and TileLang-Ascend are
+available (set ``SGL_NPU_DISABLE_TILELANG=1`` as a runtime kill-switch).
 
 - **VideoVAE (``MiniMaxH3VideoVAE``)**:
   - Registers the decode-scoped :class:`VaeFastPathGate` and caps
-    ``decoder_tile_batch`` to ``SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_VAE_TILE_BATCH``
-    (default ``7``: ``7 * 32 = 224`` heads = 8 exact waves on 28-AIC Ascend 950PR),
-    while respecting ``decoder_tile_batch == 1`` (``--performance-mode memory``).
+    ``decoder_tile_batch`` to ``7`` (``7 * 32 = 224`` heads = 8 exact waves on
+    28-AIC Ascend 950PR), while respecting ``decoder_tile_batch == 1``
+    (``--performance-mode memory``).
   - Replaces ``ViT3DDecoder.forward_transformer_blocks`` when the fast-path gate
     is enabled (``quality="lossless"`` / ``"high"``; ``quality="exact"`` runs the
-    unmodified decoder path bit-for-bit) with TileLang fused residual+RMSNorm,
-    fused QKV QK-Norm+RoPE->BSND, and native ``npu_fusion_attention(..., "BSND")``.
+    unmodified decoder path bit-for-bit) and the VAE is not layerwise-offloaded,
+    using TileLang fused residual+RMSNorm, fused QKV QK-Norm+RoPE->BSND, and
+    native ``npu_fusion_attention(..., "BSND")``.
 - **AudioVAE (``MiniMaxH3AudioVAE``)**:
   - Replaces BigVGAN ``UpSample1d(ratio=2, kernel_size=12)`` with an exact 6-tap
     polyphase FIR TileLang kernel, avoiding CANN's slow FP32 ``Conv3DTransposeV2``.
@@ -30,6 +32,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    is_layerwise_offloaded_module,
+)
 from sglang.multimodal_gen.runtime.models.vaes.alias_free import UpSample1d
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     _VAE_FAST_PATH_GATES,
@@ -44,14 +50,12 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
-# Process-wide compiled kernel cache keyed by (kernel_name, *shape_params).
-_COMPILED_VAE_KERNELS: dict[tuple[Any, ...], Any] = {}
-
 _VIT_HIDDEN = 2048
 _VIT_HEADS = 32
 _VIT_HEAD_DIM = 64
 _VIT_ROPE_DIM = 48
 _UPSAMPLE_BT = 512
+_DEFAULT_ARCH35_VAE_TILE_BATCH = 7
 
 
 def _is_arch35_npu() -> bool:
@@ -65,29 +69,24 @@ def _is_arch35_npu() -> bool:
         return False
 
 
+def _load_minimax_h3_ops():
+    """Return ``sgl_kernel_npu.operators.diffusion.minimax_h3`` or ``None``."""
+    try:
+        from sgl_kernel_npu.operators.diffusion import minimax_h3 as mh3_ops
+
+        return mh3_ops
+    except Exception:
+        return None
+
+
 def is_minimax_h3_vae_arch35_tilelang_enabled() -> bool:
     """Whether the Ascend 950 (arch35) TileLang MiniMax-H3 VAE path is active."""
-    if not envs.SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG:
-        return False
     if not _is_arch35_npu():
         return False
-    from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-        is_tilelang_ascend_available,
-    )
-
-    return is_tilelang_ascend_available()
-
-
-def _get_compiled_vae_kernel(key: tuple[Any, ...], factory) -> Any:
-    kernel = _COMPILED_VAE_KERNELS.get(key)
-    if kernel is None:
-        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-            compile_ascend_kernel,
-        )
-
-        kernel = compile_ascend_kernel(factory())
-        _COMPILED_VAE_KERNELS[key] = kernel
-    return kernel
+    ops = _load_minimax_h3_ops()
+    if ops is None:
+        return False
+    return bool(ops.is_minimax_h3_tilelang_available())
 
 
 class MiniMaxH3VAEArch35Runtime:
@@ -106,56 +105,39 @@ class MiniMaxH3VAEArch35Runtime:
     def ensure_video_device(self, device: torch.device) -> None:
         if self.device == device and self.rope_shuf is not None:
             return
-        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-            build_vae_rope_shuf,
-        )
-
+        ops = _load_minimax_h3_ops()
+        if ops is None:
+            raise RuntimeError(
+                "sgl_kernel_npu.operators.diffusion.minimax_h3 is unavailable"
+            )
         self.device = device
         self._vid_ws.clear()
-        self.rope_shuf = build_vae_rope_shuf(device)
+        self.rope_shuf = ops.build_vae_rope_shuf(device)
 
     def ensure_audio_device(self, device: torch.device) -> None:
         if self.device == device and self.up_sh_a is not None:
             return
-        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-            build_shift_tables_6,
-        )
-
+        ops = _load_minimax_h3_ops()
+        if ops is None:
+            raise RuntimeError(
+                "sgl_kernel_npu.operators.diffusion.minimax_h3 is unavailable"
+            )
         self.device = device
-        self.up_sh_a, self.up_sh_b = build_shift_tables_6(device)
+        self.up_sh_a, self.up_sh_b = ops.build_shift_tables_6(device)
 
     def precompile_video(self) -> None:
-        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-            make_vae_qkv_qknorm_rope_bsnd,
-            make_vae_rmsnorm_f32_to_f16,
-            make_vae_scale_add_f32_f16,
-            make_vae_scale_add_rmsnorm_f32_f16,
-        )
-
-        _get_compiled_vae_kernel(
-            ("v_norm", _VIT_HIDDEN), lambda: make_vae_rmsnorm_f32_to_f16(_VIT_HIDDEN)
-        )
-        _get_compiled_vae_kernel(
-            ("v_scale_norm", _VIT_HIDDEN),
-            lambda: make_vae_scale_add_rmsnorm_f32_f16(_VIT_HIDDEN),
-        )
-        _get_compiled_vae_kernel(
-            ("v_scale_add", _VIT_HIDDEN),
-            lambda: make_vae_scale_add_f32_f16(_VIT_HIDDEN),
-        )
-        _get_compiled_vae_kernel(
-            ("v_qkv_rope", _VIT_HEADS, _VIT_HEAD_DIM),
-            lambda: make_vae_qkv_qknorm_rope_bsnd(_VIT_HEADS, _VIT_HEAD_DIM),
+        ops = _load_minimax_h3_ops()
+        if ops is None:
+            return
+        ops.precompile_minimax_h3_video_vae_kernels(
+            hidden_size=_VIT_HIDDEN, heads=_VIT_HEADS, head_dim=_VIT_HEAD_DIM
         )
 
     def precompile_audio(self) -> None:
-        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-            make_upsample1d_k12_s2,
-        )
-
-        _get_compiled_vae_kernel(
-            ("a_up1d", self.up_bt), lambda: make_upsample1d_k12_s2(BT=self.up_bt)
-        )
+        ops = _load_minimax_h3_ops()
+        if ops is None:
+            return
+        ops.precompile_minimax_h3_audio_vae_kernels(bt=self.up_bt)
 
     def get_video_ws(self, B: int, S: int) -> dict[str, torch.Tensor]:
         assert self.device is not None
@@ -182,20 +164,58 @@ class MiniMaxH3VAEArch35Runtime:
         return ws
 
 
+def _linear_param_compatible(
+    linear: Any,
+    expected_out: int | None,
+    expected_in: int | None,
+    dtype: torch.dtype,
+) -> bool:
+    weight = getattr(linear, "weight", None)
+    if (
+        weight is None
+        or weight.ndim != 2
+        or weight.dtype != dtype
+        or weight.device.type != "npu"
+    ):
+        return False
+    if expected_out is not None and weight.shape[0] != expected_out:
+        return False
+    if expected_in is not None and weight.shape[1] != expected_in:
+        return False
+    bias = getattr(linear, "bias", None)
+    if bias is not None and (
+        bias.ndim != 1
+        or bias.shape[0] != weight.shape[0]
+        or bias.dtype != dtype
+        or bias.device.type != "npu"
+    ):
+        return False
+    return True
+
+
 def _vit_blocks_compatible(blocks) -> bool:
     if len(blocks) == 0:
         return False
     for blk in blocks:
         if (
-            not getattr(blk, "use_scale", False)
+            is_layerwise_offloaded_module(blk)
+            or not getattr(blk, "use_scale", False)
             or not isinstance(blk.norm1, nn.RMSNorm)
             or not isinstance(blk.norm2, nn.RMSNorm)
             or blk.norm1.weight is None
             or blk.norm2.weight is None
             or blk.norm1.weight.dtype != torch.float32
             or blk.norm2.weight.dtype != torch.float32
+            or blk.norm1.weight.shape != (_VIT_HIDDEN,)
+            or blk.norm2.weight.shape != (_VIT_HIDDEN,)
+            or blk.norm1.weight.device.type != "npu"
+            or blk.norm2.weight.device.type != "npu"
             or blk.scale1.dtype != torch.float32
             or blk.scale2.dtype != torch.float32
+            or blk.scale1.shape != (_VIT_HIDDEN,)
+            or blk.scale2.shape != (_VIT_HIDDEN,)
+            or blk.scale1.device.type != "npu"
+            or blk.scale2.device.type != "npu"
             or blk.attn.heads != _VIT_HEADS
             or blk.attn.dim_head != _VIT_HEAD_DIM
             or not isinstance(blk.attn.norm_q, nn.RMSNorm)
@@ -203,10 +223,14 @@ def _vit_blocks_compatible(blocks) -> bool:
             or blk.attn.norm_q.weight is not None
             or blk.attn.norm_k.weight is not None
             or blk.attn.norm_q.eps != blk.attn.norm_k.eps
-            or blk.attn.to_qkv.weight.dtype != torch.float16
-            or blk.attn.to_out.weight.dtype != torch.float16
-            or blk.ff.w1.weight.dtype != torch.float16
-            or blk.ff.w2.weight.dtype != torch.float16
+            or not _linear_param_compatible(
+                blk.attn.to_qkv, _VIT_HIDDEN * 3, _VIT_HIDDEN, torch.float16
+            )
+            or not _linear_param_compatible(
+                blk.attn.to_out, _VIT_HIDDEN, _VIT_HIDDEN, torch.float16
+            )
+            or not _linear_param_compatible(blk.ff.w1, None, _VIT_HIDDEN, torch.float16)
+            or not _linear_param_compatible(blk.ff.w2, _VIT_HIDDEN, None, torch.float16)
         ):
             return False
     return True
@@ -233,7 +257,7 @@ def _rotary_compatible(rotary_pos_emb, seq_len: int) -> bool:
 def _install_video_vae_arch35(
     video_vae: nn.Module,
     *,
-    tile_batch: int | None = None,
+    tile_batch: int = _DEFAULT_ARCH35_VAE_TILE_BATCH,
     precompile: bool = False,
 ) -> MiniMaxH3VAEArch35Runtime:
     from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import MiniMaxH3ImageVAE
@@ -252,18 +276,16 @@ def _install_video_vae_arch35(
         video_vae._orig_arch35_tile_batch = video_vae.decoder_tile_batch
         video_vae._orig_arch35_had_gate = video_vae in _VAE_FAST_PATH_GATES
 
-    cap = (
-        envs.SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_VAE_TILE_BATCH
-        if tile_batch is None
-        else tile_batch
-    )
     if (
-        cap > 0
+        tile_batch > 0
         and not isinstance(video_vae, MiniMaxH3ImageVAE)
         and video_vae.decoder_tile_batch != 1
-        and (video_vae.decoder_tile_batch == 0 or video_vae.decoder_tile_batch > cap)
+        and (
+            video_vae.decoder_tile_batch == 0
+            or video_vae.decoder_tile_batch > tile_batch
+        )
     ):
-        video_vae.decoder_tile_batch = cap
+        video_vae.decoder_tile_batch = tile_batch
 
     gate = video_vae._sgl_gate
     if gate is None:
@@ -275,10 +297,8 @@ def _install_video_vae_arch35(
     if isinstance(dec, ViT3DDecoder):
         dec._sgl_gate = gate
 
-    # 2. Patch ViT3DDecoder.forward_transformer_blocks (quality-gated!)
-    if type(dec) is ViT3DDecoder and not hasattr(
-        dec, "_orig_arch35_forward_blocks"
-    ):
+    # 2. Patch ViT3DDecoder.forward_transformer_blocks (quality- & offload-gated)
+    if type(dec) is ViT3DDecoder and not hasattr(dec, "_orig_arch35_forward_blocks"):
         dec._orig_arch35_forward_blocks = dec.forward_transformer_blocks
         attn_scale = 1.0 / math.sqrt(float(_VIT_HEAD_DIM))
 
@@ -288,6 +308,8 @@ def _install_video_vae_arch35(
                 self._sgl_gate is None
                 or not self._sgl_gate.enabled
                 or not envs.MINIMAX_H3_VAE_DECODER_VIT_FP32_NORM
+                or is_layerwise_offloaded_module(video_vae)
+                or is_layerwise_offloaded_module(self)
                 or self.training
                 or torch.is_grad_enabled()
                 or torch.compiler.is_compiling()
@@ -302,37 +324,20 @@ def _install_video_vae_arch35(
             ):
                 return self._orig_arch35_forward_blocks(hidden_states, rotary_pos_emb)
 
+            mh3_ops = _load_minimax_h3_ops()
+            if mh3_ops is None:
+                return self._orig_arch35_forward_blocks(hidden_states, rotary_pos_emb)
+
             import torch_npu
-            from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-                build_vae_cos_sin_64,
-                make_vae_qkv_qknorm_rope_bsnd,
-                make_vae_rmsnorm_f32_to_f16,
-                make_vae_scale_add_f32_f16,
-                make_vae_scale_add_rmsnorm_f32_f16,
-            )
 
             rt.ensure_video_device(hidden_states.device)
-            k_norm = _get_compiled_vae_kernel(
-                ("v_norm", _VIT_HIDDEN),
-                lambda: make_vae_rmsnorm_f32_to_f16(_VIT_HIDDEN),
-            )
-            k_fused = _get_compiled_vae_kernel(
-                ("v_scale_norm", _VIT_HIDDEN),
-                lambda: make_vae_scale_add_rmsnorm_f32_f16(_VIT_HIDDEN),
-            )
-            k_add = _get_compiled_vae_kernel(
-                ("v_scale_add", _VIT_HIDDEN),
-                lambda: make_vae_scale_add_f32_f16(_VIT_HIDDEN),
-            )
-            k_qkv = _get_compiled_vae_kernel(
-                ("v_qkv_rope", _VIT_HEADS, _VIT_HEAD_DIM),
-                lambda: make_vae_qkv_qknorm_rope_bsnd(_VIT_HEADS, _VIT_HEAD_DIM),
-            )
 
             B, S_len, _ = hidden_states.shape
             M = B * S_len
             ws = rt.get_video_ws(B, S_len)
-            cos64, sin64 = build_vae_cos_sin_64(rotary_pos_emb[0], rotary_pos_emb[1])
+            cos64, sin64 = mh3_ops.build_vae_cos_sin_64(
+                rotary_pos_emb[0], rotary_pos_emb[1]
+            )
 
             res_2d = hidden_states.contiguous().view(M, _VIT_HIDDEN)
             normed_3d = ws["normed"]
@@ -344,12 +349,14 @@ def _install_video_vae_arch35(
 
             num_blocks = len(blocks)
             b0 = blocks[0]
-            k_norm(res_2d, b0.norm1.weight, normed_2d, M, float(b0.norm1.eps))
+            mh3_ops.vae_rmsnorm_f32_to_f16(
+                res_2d, b0.norm1.weight, normed_2d, float(b0.norm1.eps), impl="tilelang"
+            )
 
             for i in range(num_blocks):
                 blk = blocks[i]
                 qkv = blk.attn.to_qkv(normed_3d)
-                k_qkv(
+                mh3_ops.vae_qkv_qknorm_rope_bsnd(
                     qkv.view(M, _VIT_HEADS, 3 * _VIT_HEAD_DIM),
                     cos64,
                     sin64,
@@ -357,42 +364,48 @@ def _install_video_vae_arch35(
                     q_3d,
                     k_3d,
                     v_3d,
-                    M,
                     S_len,
                     float(blk.attn.norm_q.eps),
+                    impl="tilelang",
                 )
                 attn_out = torch_npu.npu_fusion_attention(
                     q_4d, k_4d, v_4d, _VIT_HEADS, "BSND", scale=attn_scale
                 )[0]
                 attn_out = blk.attn.to_out(attn_out.view(B, S_len, _VIT_HIDDEN))
 
-                k_fused(
+                mh3_ops.vae_scale_add_rmsnorm_f32_f16(
                     res_2d,
                     attn_out.view(M, _VIT_HIDDEN),
                     blk.scale1,
                     blk.norm2.weight,
                     res_2d,
                     normed_2d,
-                    M,
                     float(blk.norm2.eps),
+                    impl="tilelang",
                 )
 
                 ff_out = blk.ff(normed_3d)
 
                 if i + 1 < num_blocks:
                     nxt = blocks[i + 1]
-                    k_fused(
+                    mh3_ops.vae_scale_add_rmsnorm_f32_f16(
                         res_2d,
                         ff_out.view(M, _VIT_HIDDEN),
                         blk.scale2,
                         nxt.norm1.weight,
                         res_2d,
                         normed_2d,
-                        M,
                         float(nxt.norm1.eps),
+                        impl="tilelang",
                     )
                 else:
-                    k_add(res_2d, ff_out.view(M, _VIT_HIDDEN), blk.scale2, res_2d, M)
+                    mh3_ops.vae_scale_add_f32_f16(
+                        res_2d,
+                        ff_out.view(M, _VIT_HIDDEN),
+                        blk.scale2,
+                        res_2d,
+                        impl="tilelang",
+                    )
 
             return res_2d.view(B, S_len, _VIT_HIDDEN)
 
@@ -442,35 +455,40 @@ def _install_audio_vae_arch35(
 
             def fused_up1d_forward(self, x: torch.Tensor) -> torch.Tensor:
                 if (
-                    x.ndim != 3
+                    is_layerwise_offloaded_module(audio_vae)
+                    or is_layerwise_offloaded_module(self)
+                    or x.ndim != 3
                     or x.dtype != torch.float32
                     or x.device.type != "npu"
                     or x.shape[0] == 0
                     or x.shape[1] == 0
                     or x.shape[2] == 0
+                    or self.filter.shape != (1, 1, 12)
+                    or self.filter.device.type != "npu"
                     or torch.is_grad_enabled()
                     or torch.compiler.is_compiling()
                 ):
                     return self._orig_arch35_forward(x)
 
-                from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-                    build_polyphase_weights,
-                    make_upsample1d_k12_s2,
-                )
+                mh3_ops = _load_minimax_h3_ops()
+                if mh3_ops is None:
+                    return self._orig_arch35_forward(x)
 
                 rt.ensure_audio_device(x.device)
-                k_up = _get_compiled_vae_kernel(
-                    ("a_up1d", bt), lambda: make_upsample1d_k12_s2(BT=bt)
-                )
 
                 flt = self.filter
                 f_ver = None if flt.is_inference() else flt._version
-                w_key = (flt.data_ptr(), f_ver, x.device)
+                w_key = (
+                    conditioning_weights_epoch(),
+                    flt.data_ptr(),
+                    f_ver,
+                    x.device,
+                )
                 w_cache = getattr(self, "_arch35_w_eo_cache", None)
                 if w_cache is not None and w_cache[0] == w_key:
                     w_eo = w_cache[1]
                 else:
-                    w_eo = build_polyphase_weights(flt, x.device)
+                    w_eo = mh3_ops.build_polyphase_weights(flt, x.device)
                     self._arch35_w_eo_cache = (w_key, w_eo)
 
                 B, C, L = x.shape
@@ -480,7 +498,16 @@ def _install_audio_vae_arch35(
                 pad_r = (l_pad - L) + 64
                 xp = F.pad(x.contiguous().view(N, L), (3, pad_r), mode="replicate")
                 y = torch.empty(N, 2 * l_pad, device=x.device, dtype=torch.float32)
-                k_up(xp, w_eo, rt.up_sh_a, rt.up_sh_b, y, N, l_blk)
+                mh3_ops.audio_upsample1d_k12_s2(
+                    xp,
+                    w_eo,
+                    rt.up_sh_a,
+                    rt.up_sh_b,
+                    y,
+                    l_blk,
+                    bt=bt,
+                    impl="tilelang",
+                )
                 return y[:, : 2 * L].reshape(B, C, 2 * L)
 
             mod.forward = types.MethodType(fused_up1d_forward, mod)
@@ -499,7 +526,7 @@ def _install_audio_vae_arch35(
 def maybe_optimize_minimax_h3_vae_npu_arch35(
     vae: nn.Module,
     *,
-    tile_batch: int | None = None,
+    tile_batch: int = _DEFAULT_ARCH35_VAE_TILE_BATCH,
     precompile: bool = False,
 ) -> nn.Module:
     """Install Ascend 950 (arch35) TileLang optimizations on MiniMax-H3 VAEs."""

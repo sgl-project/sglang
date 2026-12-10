@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Ascend 950 (arch35 / dav-3510) TileLang fused runtime for MiniMax-H3 DiT.
 
-Strictly gated to NPU architecture 35 (``is_npu_arch35()``) with optional
-``tilelang`` availability and env kill-switches:
-- ``SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG`` (default: True)
-- ``SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_ADALN_CACHE`` (default: True)
-- ``SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_DEFER_GATE`` (default: True)
+Strictly gated to NPU architecture 35 (``is_npu_arch35()``) when
+``sgl_kernel_npu.operators.diffusion.minimax_h3`` and TileLang-Ascend are
+available (set ``SGL_NPU_DISABLE_TILELANG=1`` as a runtime kill-switch).
 
-On non-arch35 NPUs (Atlas A2/A3 / 910B), CUDA, ROCm, CPU, or when ``tilelang``
-is absent, installation is an immediate no-op with zero imports of TileLang.
+On non-arch35 NPUs (Atlas A2/A3 / 910B), CUDA, ROCm, CPU, or when
+``sgl_kernel_npu`` / ``tilelang`` is absent, installation is an immediate
+no-op with zero imports of TileLang.
 
 Every runtime block call validates shape, dtype, TP=1, SP=off, plain MXFP8
 linear weights (rejecting active LoRA wrappers), ``AscendFAImpl`` MXFP8 online
@@ -25,7 +24,6 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.cache.conditioning import conditioning_weights_epoch
 from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
 from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
@@ -47,9 +45,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
-# Process-wide compiled kernel cache keyed by (kernel_name, *shape_params).
-_COMPILED_DIT_KERNELS: dict[tuple[Any, ...], Any] = {}
-
 _H = 5376
 _NUM_HEADS = 56
 _HEAD_DIM = 128
@@ -70,17 +65,24 @@ def _is_arch35_npu() -> bool:
         return False
 
 
+def _load_minimax_h3_ops():
+    """Return ``sgl_kernel_npu.operators.diffusion.minimax_h3`` or ``None``."""
+    try:
+        from sgl_kernel_npu.operators.diffusion import minimax_h3 as mh3_ops
+
+        return mh3_ops
+    except Exception:
+        return None
+
+
 def is_minimax_h3_arch35_tilelang_enabled() -> bool:
     """Whether the Ascend 950 (arch35) TileLang MiniMax-H3 DiT path is active."""
-    if not envs.SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG:
-        return False
     if not _is_arch35_npu():
         return False
-    from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-        is_tilelang_ascend_available,
-    )
-
-    return is_tilelang_ascend_available()
+    ops = _load_minimax_h3_ops()
+    if ops is None:
+        return False
+    return bool(ops.is_minimax_h3_tilelang_available())
 
 
 def _norm_eps(norm: Any) -> float:
@@ -99,8 +101,7 @@ def _is_plain_mxfp8_linear(mod: Any) -> bool:
     return (
         isinstance(mod, LinearBase)
         and hasattr(mod, "weight_scale")
-        and getattr(getattr(mod, "weight", None), "dtype", None)
-        == torch.float8_e4m3fn
+        and getattr(getattr(mod, "weight", None), "dtype", None) == torch.float8_e4m3fn
     )
 
 
@@ -115,18 +116,6 @@ def _tensor_version_tag(tensor: torch.Tensor | None) -> tuple[int, int | None] |
     if tensor is None:
         return None
     return (tensor.data_ptr(), None if tensor.is_inference() else tensor._version)
-
-
-def _get_compiled_kernel(key: tuple[Any, ...], factory) -> Any:
-    kernel = _COMPILED_DIT_KERNELS.get(key)
-    if kernel is None:
-        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-            compile_ascend_kernel,
-        )
-
-        kernel = compile_ascend_kernel(factory())
-        _COMPILED_DIT_KERNELS[key] = kernel
-    return kernel
 
 
 class MiniMaxH3Arch35TileLangRuntime:
@@ -173,6 +162,7 @@ class MiniMaxH3Arch35TileLangRuntime:
         self._pending_gate: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None
         ) = None
+        self._patched_indices: set[int] = set()
         self._materialize_set: set[int] = set()
         self._preserve_set: set[int] = set()
         self._cache_dit_bounds_known: bool = False
@@ -187,68 +177,27 @@ class MiniMaxH3Arch35TileLangRuntime:
     def ensure_device(self, device: torch.device) -> None:
         if self.device == device and self.H_rot is not None:
             return
-        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-            build_permuted_hadamard_and_shuf,
-        )
+        ops = _load_minimax_h3_ops()
+        if ops is None:
+            raise RuntimeError(
+                "sgl_kernel_npu.operators.diffusion.minimax_h3 is unavailable"
+            )
 
         self.device = device
         self._workspaces.clear()
         self._adaln_lru.clear()
-        self.H_rot, self.shuf_tabs = build_permuted_hadamard_and_shuf(device)
+        self.H_rot, self.shuf_tabs = ops.build_permuted_hadamard_and_shuf(device)
 
     def precompile(self, chunk_sizes: tuple[int, ...] = (8, 14)) -> None:
-        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-            make_adaln_unpack_v2,
-            make_cv_qk_interleaved_mxfp8_v2,
-            make_fa_chunk_to_mxfp8_v2,
-            make_final_norm_adaln_f32_v2,
-            make_indexed_gate_add_v2,
-            make_indexed_gate_rmsnorm_adaln_mxfp8_v2,
-            make_rmsnorm_indexed_adaln_mxfp8_v2,
-            make_swiglu_mxfp8_v2,
-            make_v_chunked_mxfp8_v2,
+        ops = _load_minimax_h3_ops()
+        if ops is None:
+            return
+        ops.precompile_minimax_h3_dit_kernels(
+            hidden_size=_H,
+            num_heads=_NUM_HEADS,
+            ffn_hidden=_FFN_HIDDEN,
+            chunk_sizes=chunk_sizes,
         )
-
-        _get_compiled_kernel(
-            ("k1_v2", _H, 4), lambda: make_rmsnorm_indexed_adaln_mxfp8_v2(_H, BR=4)
-        )
-        _get_compiled_kernel(
-            ("k2_v2", _H, 4),
-            lambda: make_indexed_gate_rmsnorm_adaln_mxfp8_v2(_H, BR=4),
-        )
-        _get_compiled_kernel(
-            ("k3_v2", _H, 4), lambda: make_indexed_gate_add_v2(_H, BR=4)
-        )
-        _get_compiled_kernel(
-            ("k_swiglu_v2", _FFN_HIDDEN, 8, 2048),
-            lambda: make_swiglu_mxfp8_v2(_FFN_HIDDEN, BR=8, BK=2048),
-        )
-        _get_compiled_kernel(
-            ("k_adaln_unpack_v2", _H), lambda: make_adaln_unpack_v2(_H)
-        )
-        _get_compiled_kernel(
-            ("k_final_norm_v2", _H, 2),
-            lambda: make_final_norm_adaln_f32_v2(_H, BR=2),
-        )
-        for ch in chunk_sizes:
-            bt_aic = 32 if ch == 8 else 16
-            bt_fa = 32 if ch == 8 else 16
-            _get_compiled_kernel(
-                ("k_cv_qk_v2", _NUM_HEADS, ch, bt_aic),
-                lambda c=ch, b=bt_aic: make_cv_qk_interleaved_mxfp8_v2(
-                    _NUM_HEADS, c, BT_AIC=b
-                ),
-            )
-            _get_compiled_kernel(
-                ("k_v_v2", _NUM_HEADS, ch),
-                lambda c=ch: make_v_chunked_mxfp8_v2(_NUM_HEADS, c),
-            )
-            _get_compiled_kernel(
-                ("k_fa_post_v2", ch, _NUM_HEADS, bt_fa),
-                lambda c=ch, b=bt_fa: make_fa_chunk_to_mxfp8_v2(
-                    CHUNK_H=c, TOTAL_H=_NUM_HEADS, BT=b
-                ),
-            )
 
     def get_indices_i32(self, indices: torch.Tensor) -> torch.Tensor:
         ver = None if indices.is_inference() else indices._version
@@ -291,22 +240,41 @@ class MiniMaxH3Arch35TileLangRuntime:
                 "q_5376": torch.empty(T_pad, _H, device=dev, dtype=torch.uint8),
                 "s_5376": torch.empty(T_pad, _H // 32, device=dev, dtype=torch.uint8),
                 "q_fp8": torch.empty(
-                    num_chunks, T_real, chunk_h * _HEAD_DIM, device=dev, dtype=torch.uint8
+                    num_chunks,
+                    T_real,
+                    chunk_h * _HEAD_DIM,
+                    device=dev,
+                    dtype=torch.uint8,
                 ),
                 "q_sc": torch.empty(
                     num_chunks, T_real, chunk_h * 4, device=dev, dtype=torch.uint8
                 ),
                 "k_fp8": torch.empty(
-                    num_chunks, T_real, chunk_h * _HEAD_DIM, device=dev, dtype=torch.uint8
+                    num_chunks,
+                    T_real,
+                    chunk_h * _HEAD_DIM,
+                    device=dev,
+                    dtype=torch.uint8,
                 ),
                 "k_sc": torch.empty(
                     num_chunks, T_real, chunk_h * 4, device=dev, dtype=torch.uint8
                 ),
                 "v_fp8": torch.empty(
-                    num_chunks, t_pad_v, chunk_h, _HEAD_DIM, device=dev, dtype=torch.uint8
+                    num_chunks,
+                    t_pad_v,
+                    chunk_h,
+                    _HEAD_DIM,
+                    device=dev,
+                    dtype=torch.uint8,
                 ),
                 "v_sc": torch.empty(
-                    num_chunks, t_blk64, chunk_h, _HEAD_DIM, 2, device=dev, dtype=torch.uint8
+                    num_chunks,
+                    t_blk64,
+                    chunk_h,
+                    _HEAD_DIM,
+                    2,
+                    device=dev,
+                    dtype=torch.uint8,
                 ),
                 "q_7168": torch.empty(T_pad, _INNER_DIM, device=dev, dtype=torch.uint8),
                 "s_7168": torch.empty(
@@ -352,11 +320,11 @@ class MiniMaxH3Arch35TileLangRuntime:
                 fn = int(cm.Fn_compute_blocks())
                 bn = int(cm.Bn_compute_blocks())
                 materialize_set = {
-                    idx for idx in (fn - 1, n_blk - bn - 1, n_blk - 1) if 0 <= idx < n_blk
+                    idx
+                    for idx in (fn - 1, n_blk - bn - 1, n_blk - 1)
+                    if 0 <= idx < n_blk
                 }
-                preserve_set = {
-                    idx for idx in (0, fn, n_blk - bn) if 0 <= idx < n_blk
-                }
+                preserve_set = {idx for idx in (0, fn, n_blk - bn) if 0 <= idx < n_blk}
                 return materialize_set, preserve_set, True
             except Exception:
                 return {max(0, n_blk - 1)}, set(range(n_blk)), False
@@ -457,9 +425,7 @@ class MiniMaxH3Arch35TileLangRuntime:
         from sgl_kernel_npu.operators import quant as npu_quant_ops
 
         x_2d = adaln_input.reshape(-1, adaln_input.shape[-1])
-        qx, sc = npu_quant_ops.dynamic_mx_quant(
-            x_2d, dst_type=torch_npu.float8_e4m3fn
-        )
+        qx, sc = npu_quant_ops.dynamic_mx_quant(x_2d, dst_type=torch_npu.float8_e4m3fn)
         self._cur_step_adaln_q = (adaln_input, (qx, sc))
         return qx, sc
 
@@ -472,18 +438,24 @@ class MiniMaxH3Arch35TileLangRuntime:
         self._pending_gate = None
         p_res, p_upd, p_gate, _ = pending
         if idx_i32 is not None:
-            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-                make_indexed_gate_add_v2,
-            )
-
-            k3 = _get_compiled_kernel(
-                ("k3_v2", _H, 4), lambda: make_indexed_gate_add_v2(_H, BR=4)
-            )
-            k3(p_res, p_upd, p_gate, idx_i32, p_res, p_res.shape[0])
+            ops = _load_minimax_h3_ops()
+            if ops is None:
+                raise RuntimeError(
+                    "sgl_kernel_npu.operators.diffusion.minimax_h3 is unavailable"
+                )
+            ops.indexed_gate_add(p_res, p_upd, p_gate, idx_i32, p_res, impl="tilelang")
         return p_res
 
 
-def _block_runtime_compatible(blk, x: torch.Tensor, rope_cache, ulysses_active: bool, ring_active: bool, sparse_mask, rt: MiniMaxH3Arch35TileLangRuntime) -> bool:
+def _block_runtime_compatible(
+    blk,
+    x: torch.Tensor,
+    rope_cache,
+    ulysses_active: bool,
+    ring_active: bool,
+    sparse_mask,
+    rt: MiniMaxH3Arch35TileLangRuntime,
+) -> bool:
     if (
         blk.training
         or torch.is_grad_enabled()
@@ -540,6 +512,7 @@ def _block_runtime_compatible(blk, x: torch.Tensor, rope_cache, ulysses_active: 
 
 def _get_block_norm12_f32(blk) -> torch.Tensor:
     tag = (
+        conditioning_weights_epoch(),
         _tensor_version_tag(blk.norm1.weight),
         _tensor_version_tag(blk.norm2.weight),
         blk.norm1.weight.device,
@@ -554,11 +527,13 @@ def _get_block_norm12_f32(blk) -> torch.Tensor:
     return w12
 
 
-def _get_bias_f32(lin, attr_name: str = "_arch35_bias_f32_cache") -> torch.Tensor | None:
+def _get_bias_f32(
+    lin, attr_name: str = "_arch35_bias_f32_cache"
+) -> torch.Tensor | None:
     bias = getattr(lin, "bias", None)
     if bias is None:
         return None
-    tag = (_tensor_version_tag(bias), bias.device)
+    tag = (conditioning_weights_epoch(), _tensor_version_tag(bias), bias.device)
     cached = getattr(lin, attr_name, None)
     if cached is not None and cached[0] == tag:
         return cached[1]
@@ -571,28 +546,18 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
     transformer,
     *,
     precompile: bool = False,
-    enable_adaln_cache: bool | None = None,
-    enable_defer_gate: bool | None = None,
+    enable_adaln_cache: bool = True,
+    enable_defer_gate: bool = True,
 ) -> MiniMaxH3Arch35TileLangRuntime | None:
     """Install the Ascend 950 (arch35) TileLang DiT fast path when supported.
 
     Returns the attached :class:`MiniMaxH3Arch35TileLangRuntime`, or ``None``
-    when the platform is not Ascend arch35, TileLang is unavailable, the
-    kill-switch env var is disabled, or no compatible MXFP8 blocks exist.
+    when the platform is not Ascend arch35, ``sgl_kernel_npu`` / TileLang is
+    unavailable (or ``SGL_NPU_DISABLE_TILELANG=1``), or no compatible MXFP8
+    blocks exist.
     """
     if not is_minimax_h3_arch35_tilelang_enabled():
         return None
-
-    adaln_cache_on = (
-        envs.SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_ADALN_CACHE
-        if enable_adaln_cache is None
-        else enable_adaln_cache
-    )
-    defer_gate_on = (
-        envs.SGLANG_DIFFUSION_MINIMAX_H3_ARCH35_DEFER_GATE
-        if enable_defer_gate is None
-        else enable_defer_gate
-    )
 
     candidate_blocks = [
         blk
@@ -612,14 +577,15 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
     rt = getattr(transformer, "_arch35_tilelang_rt", None)
     if rt is None:
         rt = MiniMaxH3Arch35TileLangRuntime(
-            enable_adaln_cache=adaln_cache_on,
-            enable_defer_gate=defer_gate_on,
+            enable_adaln_cache=enable_adaln_cache,
+            enable_defer_gate=enable_defer_gate,
         )
         transformer._arch35_tilelang_rt = rt
     else:
-        rt.enable_adaln_cache = adaln_cache_on
-        rt.enable_defer_gate = defer_gate_on
+        rt.enable_adaln_cache = enable_adaln_cache
+        rt.enable_defer_gate = enable_defer_gate
 
+    rt._patched_indices = {blk.layer_index for blk in candidate_blocks}
     transformer._arch35_dit_blocks = tuple(candidate_blocks)
     if precompile:
         rt.precompile((8, 14))
@@ -645,9 +611,7 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
             continue
         block._orig_arch35_block_forward = block.forward
 
-        def _make_fused_block_forward(
-            blk, runtime: MiniMaxH3Arch35TileLangRuntime
-        ):
+        def _make_fused_block_forward(blk, runtime: MiniMaxH3Arch35TileLangRuntime):
             norm1_eps = _norm_eps(blk.norm1)
             norm2_eps = _norm_eps(blk.norm2)
             qk_eps = _norm_eps(blk.attn.q_norm)
@@ -671,12 +635,13 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
             ) -> torch.Tensor:
                 def _fallback(resolved_adaln=adaln_params):
                     if runtime._pending_gate is not None:
-                        idx_flush = (
-                            runtime.get_indices_i32(combined_indices)
-                            if combined_indices.device.type == "npu"
-                            else None
+                        p_dev = runtime._pending_gate[0].device
+                        idx_src = (
+                            combined_indices
+                            if combined_indices.device == p_dev
+                            else combined_indices.to(p_dev)
                         )
-                        runtime.flush_pending_gate(idx_flush)
+                        runtime.flush_pending_gate(runtime.get_indices_i32(idx_src))
                     return self._orig_arch35_block_forward(
                         x,
                         adaln_input=adaln_input,
@@ -707,13 +672,25 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                 boundaries = _packed_boundaries(
                     cu_seqlens, cu_seqlens_host, T_pad, "cu_seqlens"
                 )
-                T_real = trailing_padding_used_len(T_pad, max_seqlen, boundaries)
+                if (
+                    len(boundaries) == 2
+                    and boundaries[0] == 0
+                    and boundaries[1] == T_pad
+                    and max_seqlen == T_pad
+                ):
+                    T_real: int | None = T_pad
+                else:
+                    T_real = trailing_padding_used_len(T_pad, max_seqlen, boundaries)
                 if (
                     T_real is None
                     or T_real < 32
                     or T_real > T_pad
                     or rope_cache[0].shape[0] < T_real
                 ):
+                    return _fallback()
+
+                mh3_ops = _load_minimax_h3_ops()
+                if mh3_ops is None:
                     return _fallback()
 
                 runtime.ensure_device(x.device)
@@ -723,17 +700,6 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                 from sgl_kernel_npu.operators import matmul as npu_matmul_ops
                 from sgl_kernel_npu.operators.attention import (
                     fused_infer_attention_score_v2,
-                )
-                from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-                    compute_safe_tile_schedule,
-                    make_adaln_unpack_v2,
-                    make_cv_qk_interleaved_mxfp8_v2,
-                    make_fa_chunk_to_mxfp8_v2,
-                    make_indexed_gate_add_v2,
-                    make_indexed_gate_rmsnorm_adaln_mxfp8_v2,
-                    make_rmsnorm_indexed_adaln_mxfp8_v2,
-                    make_swiglu_mxfp8_v2,
-                    make_v_chunked_mxfp8_v2,
                 )
 
                 # ---- 0. AdaLN parameters (LRU warm cache or cold MatMul + Unpack) ----
@@ -796,22 +762,18 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                             )
 
                         K_tbl = raw.shape[0] * self.adaln_proj.modality_num
-                        k_adaln_unpack = _get_compiled_kernel(
-                            ("k_adaln_unpack_v2", _H),
-                            lambda: make_adaln_unpack_v2(_H),
-                        )
                         sg_out = torch.empty(
                             (4, K_tbl, _H), device=raw.device, dtype=torch.bfloat16
                         )
                         ws_out = torch.empty(
                             (2, K_tbl, _H), device=raw.device, dtype=torch.float32
                         )
-                        k_adaln_unpack(
+                        mh3_ops.adaln_unpack(
                             raw.contiguous().view(K_tbl, 6, _H),
                             norm12_w_f32,
                             sg_out,
                             ws_out,
-                            K_tbl,
+                            impl="tilelang",
                         )
                         shift_msa, gate_msa, shift_mlp, gate_mlp = (
                             sg_out[0],
@@ -851,7 +813,6 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                 num_chunks = _NUM_HEADS // chunk_h
                 chunk_d = chunk_h * _HEAD_DIM
                 chunk_sc = chunk_h * 4
-                t_blk64 = (T_real + 63) // 64
                 ws = runtime.get_workspace(T_pad, T_real, chunk_h)
                 cos_pad64, sin_pad64 = runtime.get_rope_pad64(rope_cache[0])
 
@@ -859,23 +820,6 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                     (self.layer_index in runtime._preserve_set)
                     if runtime._cache_dit_bounds_known
                     else self.preserve_input_for_cache_dit
-                )
-
-                k1_v2 = _get_compiled_kernel(
-                    ("k1_v2", _H, 4),
-                    lambda: make_rmsnorm_indexed_adaln_mxfp8_v2(_H, BR=4),
-                )
-                k2_v2 = _get_compiled_kernel(
-                    ("k2_v2", _H, 4),
-                    lambda: make_indexed_gate_rmsnorm_adaln_mxfp8_v2(_H, BR=4),
-                )
-                k3_v2 = _get_compiled_kernel(
-                    ("k3_v2", _H, 4),
-                    lambda: make_indexed_gate_add_v2(_H, BR=4),
-                )
-                k_swiglu_v2 = _get_compiled_kernel(
-                    ("k_swiglu_v2", _FFN_HIDDEN, 8, 2048),
-                    lambda: make_swiglu_mxfp8_v2(_FFN_HIDDEN, BR=8, BK=2048),
                 )
 
                 # ---- 1. Cross-Block Defer-Gate + Norm1 + AdaLN + qkv_proj MXFP8 ----
@@ -888,7 +832,7 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                 ):
                     p_res, p_upd, p_gate, _ = pending
                     residual = torch.empty_like(p_res) if need_preserve else p_res
-                    k2_v2(
+                    mh3_ops.indexed_gate_rmsnorm_adaln_mxfp8(
                         p_res,
                         p_upd,
                         p_gate,
@@ -898,24 +842,26 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                         residual,
                         ws["q_5376"],
                         ws["s_5376"],
-                        T_pad,
                         norm1_eps,
+                        impl="tilelang",
                     )
                     res_owned = True
                 else:
                     if pending is not None:
                         p_res, p_upd, p_gate, _ = pending
-                        k3_v2(p_res, p_upd, p_gate, idx_i32, p_res, p_res.shape[0])
+                        mh3_ops.indexed_gate_add(
+                            p_res, p_upd, p_gate, idx_i32, p_res, impl="tilelang"
+                        )
                     residual = x if x.is_contiguous() else x.contiguous()
-                    k1_v2(
+                    mh3_ops.rmsnorm_indexed_adaln_mxfp8(
                         residual,
                         shift_msa,
                         ws_msa,
                         idx_i32,
                         ws["q_5376"],
                         ws["s_5376"],
-                        T_pad,
                         norm1_eps,
+                        impl="tilelang",
                     )
                     res_owned = not need_preserve
 
@@ -927,24 +873,9 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                 )
 
                 # ---- 2. Single-Launch Interleaved CV Q+K + Tail-Zeroing V MXFP8 ----
-                bt_aic = 32 if chunk_h == 8 else 16
-                k_cv_qk = _get_compiled_kernel(
-                    ("k_cv_qk_v2", _NUM_HEADS, chunk_h, bt_aic),
-                    lambda c=chunk_h, b=bt_aic: make_cv_qk_interleaved_mxfp8_v2(
-                        _NUM_HEADS, c, BT_AIC=b
-                    ),
-                )
-                k_v = _get_compiled_kernel(
-                    ("k_v_v2", _NUM_HEADS, chunk_h),
-                    lambda c=chunk_h: make_v_chunked_mxfp8_v2(_NUM_HEADS, c),
-                )
                 qkv_2d = qkv.view(T_pad, _QKV_DIM)
                 qkv_3d = qkv.view(T_pad, _NUM_HEADS * 3, _HEAD_DIM)
-                aics_per_chunk = 28 // num_chunks
-                cv_eff, cv_base, cv_rem = compute_safe_tile_schedule(
-                    T_real, bt_aic, aics_per_chunk
-                )
-                k_cv_qk(
+                mh3_ops.cv_qk_interleaved_mxfp8(
                     qkv_2d,
                     self.attn.q_norm.weight,
                     self.attn.k_norm.weight,
@@ -957,22 +888,22 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                     ws["k_fp8"],
                     ws["k_sc"],
                     T_real,
-                    cv_eff,
-                    cv_base,
-                    cv_rem,
                     qk_eps,
+                    chunk_h=chunk_h,
+                    num_heads=_NUM_HEADS,
+                    impl="tilelang",
                 )
-                k_v(qkv_3d, ws["v_fp8"], ws["v_sc"], T_real, t_blk64)
+                mh3_ops.v_chunked_mxfp8(
+                    qkv_3d,
+                    ws["v_fp8"],
+                    ws["v_sc"],
+                    T_real,
+                    chunk_h=chunk_h,
+                    num_heads=_NUM_HEADS,
+                    impl="tilelang",
+                )
 
                 # ---- 3. Head-Chunked MXFP8 FA + L2-Hot Fused Concat-Pad-MXFP8 ----
-                bt_fa = 32 if chunk_h == 8 else 16
-                k_fa_post = _get_compiled_kernel(
-                    ("k_fa_post_v2", chunk_h, _NUM_HEADS, bt_fa),
-                    lambda c=chunk_h, b=bt_fa: make_fa_chunk_to_mxfp8_v2(
-                        CHUNK_H=c, TOTAL_H=_NUM_HEADS, BT=b
-                    ),
-                )
-                fa_eff, fa_base, fa_rem = compute_safe_tile_schedule(T_real, bt_fa, 56)
                 q_7168 = ws["q_7168"]
                 s_7168 = ws["s_7168"]
                 for ci in range(num_chunks):
@@ -991,9 +922,7 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                         dequant_scale_query=ws["q_sc"][ci].reshape(
                             T_real, chunk_h, 2, 2
                         ),
-                        dequant_scale_key=ws["k_sc"][ci].reshape(
-                            T_real, chunk_h, 2, 2
-                        ),
+                        dequant_scale_key=ws["k_sc"][ci].reshape(T_real, chunk_h, 2, 2),
                         dequant_scale_value=ws["v_sc"][ci],
                         actual_seq_qlen=[T_real],
                         actual_seq_kvlen=[T_real],
@@ -1009,16 +938,16 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                         dequant_scale_value_dtype=torch.float8_e8m0fnu,
                         out_dtype=torch.bfloat16,
                     )[0]
-                    k_fa_post(
+                    mh3_ops.fa_chunk_to_mxfp8(
                         out_c.view(T_real, chunk_d),
                         q_7168,
                         s_7168,
                         ci * chunk_d,
                         ci * chunk_sc,
                         T_real,
-                        fa_eff,
-                        fa_base,
-                        fa_rem,
+                        chunk_h=chunk_h,
+                        total_h=_NUM_HEADS,
+                        impl="tilelang",
                     )
 
                 attn_out, _ = self.attn.out_proj(
@@ -1030,7 +959,7 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
 
                 # ---- 4. Fused Gate_MSA + Norm2 + AdaLN + fc1 MXFP8 ----
                 res_out = residual if res_owned else torch.empty_like(residual)
-                k2_v2(
+                mh3_ops.indexed_gate_rmsnorm_adaln_mxfp8(
                     residual,
                     attn_out,
                     gate_msa,
@@ -1040,8 +969,8 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                     res_out,
                     ws["q_5376"],
                     ws["s_5376"],
-                    T_pad,
                     norm2_eps,
+                    impl="tilelang",
                 )
 
                 # ---- 5. MLP fc1 -> Fused SwiGLU MXFP8 -> fc2 ----
@@ -1051,7 +980,9 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                         ws["s_5376"].reshape(T_pad, _H // 64, 2),
                     )
                 )
-                k_swiglu_v2(hidden, ws["q_14336"], ws["s_14336"], T_pad)
+                mh3_ops.swiglu_mxfp8(
+                    hidden, ws["q_14336"], ws["s_14336"], impl="tilelang"
+                )
                 mlp_out, _ = self.mlp.fc2(
                     (
                         ws["q_14336"].view(torch.float8_e4m3fn),
@@ -1059,9 +990,11 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                     )
                 )
 
-                # ---- 6. Cross-Block Defer-Gate (or materialize at boundary) ----
-                if runtime.enable_defer_gate and (
-                    self.layer_index not in runtime._materialize_set
+                # ---- 6. Cross-Block Defer-Gate (only when successor is patched) ----
+                if (
+                    runtime.enable_defer_gate
+                    and (self.layer_index not in runtime._materialize_set)
+                    and ((self.layer_index + 1) in runtime._patched_indices)
                 ):
                     runtime._pending_gate = (
                         res_out,
@@ -1071,7 +1004,9 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                     )
                     return res_out
 
-                k3_v2(res_out, mlp_out, gate_mlp, idx_i32, res_out, T_pad)
+                mh3_ops.indexed_gate_add(
+                    res_out, mlp_out, gate_mlp, idx_i32, res_out, impl="tilelang"
+                )
                 return res_out
 
             return types.MethodType(fused_block_forward, blk)
@@ -1081,9 +1016,8 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
 
     # 3. Patch MiniMaxH3FinalLayer.forward
     final_layer = getattr(transformer, "final_layer", None)
-    if (
-        final_layer is not None
-        and not hasattr(final_layer, "_orig_arch35_final_forward")
+    if final_layer is not None and not hasattr(
+        final_layer, "_orig_arch35_final_forward"
     ):
         final_layer._orig_arch35_final_forward = final_layer.forward
         fl_eps = _norm_eps(final_layer.norm)
@@ -1121,9 +1055,17 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
             ):
                 return _fallback()
 
+            mh3_ops = _load_minimax_h3_ops()
+            if mh3_ops is None:
+                return _fallback()
+
             rt.ensure_device(x.device)
 
-            tag = (_tensor_version_tag(self.norm.weight), self.norm.weight.device)
+            tag = (
+                conditioning_weights_epoch(),
+                _tensor_version_tag(self.norm.weight),
+                self.norm.weight.device,
+            )
             fl_w_cached = getattr(self, "_arch35_fl_w_cache", None)
             if fl_w_cached is not None and fl_w_cached[0] == tag:
                 fl_w_f32 = fl_w_cached[1]
@@ -1185,19 +1127,13 @@ def maybe_optimize_minimax_h3_dit_npu_arch35(
                 shift_f = shift_f.contiguous()
                 ws_f = ((1.0 + scale_f.float()) * fl_w_f32.unsqueeze(0)).contiguous()
 
-            from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-                make_final_norm_adaln_f32_v2,
-            )
-
-            k_final_norm = _get_compiled_kernel(
-                ("k_final_norm_v2", _H, 2),
-                lambda: make_final_norm_adaln_f32_v2(_H, BR=2),
-            )
             T_pad = x.shape[0]
             inv_i32 = rt.get_indices_i32(inverse_indices)
             x_c = x if x.is_contiguous() else x.contiguous()
             h_f32 = torch.empty((T_pad, _H), device=x.device, dtype=torch.float32)
-            k_final_norm(x_c, shift_f, ws_f, inv_i32, h_f32, T_pad, fl_eps)
+            mh3_ops.final_norm_adaln_f32(
+                x_c, shift_f, ws_f, inv_i32, h_f32, fl_eps, impl="tilelang"
+            )
             return self._project(h_f32)
 
         final_layer.forward = types.MethodType(fused_final_forward, final_layer)
@@ -1222,10 +1158,14 @@ def uninstall_minimax_h3_dit_npu_arch35(transformer) -> None:
         if hasattr(block, "_orig_arch35_block_forward"):
             block.forward = block._orig_arch35_block_forward
             delattr(block, "_orig_arch35_block_forward")
+        if hasattr(block, "_arch35_norm12_cache"):
+            delattr(block, "_arch35_norm12_cache")
     final_layer = getattr(transformer, "final_layer", None)
     if final_layer is not None and hasattr(final_layer, "_orig_arch35_final_forward"):
         final_layer.forward = final_layer._orig_arch35_final_forward
         delattr(final_layer, "_orig_arch35_final_forward")
+    if final_layer is not None and hasattr(final_layer, "_arch35_fl_w_cache"):
+        delattr(final_layer, "_arch35_fl_w_cache")
     if hasattr(transformer, "_arch35_tilelang_rt"):
         delattr(transformer, "_arch35_tilelang_rt")
     if hasattr(transformer, "_arch35_dit_blocks"):

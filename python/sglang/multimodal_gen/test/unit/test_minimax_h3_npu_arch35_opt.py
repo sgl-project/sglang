@@ -1,16 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit and numerical parity tests for MiniMax-H3 Ascend 950 (arch35) TileLang ops."""
+"""Unit tests for MiniMax-H3 Ascend 950 (arch35) sgl-kernel-npu TileLang wiring."""
 
 from __future__ import annotations
 
-import math
 import types
 import unittest
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
     AscendFAImpl,
@@ -28,6 +26,7 @@ from sglang.multimodal_gen.runtime.models.vaes import (
 )
 from sglang.multimodal_gen.runtime.models.vaes.alias_free import UpSample1d
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
+from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 
 def _is_arch35_hw_ready() -> bool:
@@ -38,16 +37,93 @@ def _is_arch35_hw_ready() -> bool:
     )
 
 
-def _dequant_mxfp8_rowwise(q_u8: torch.Tensor, sc_u8: torch.Tensor) -> torch.Tensor:
-    q_f32 = q_u8.view(torch.float8_e4m3fn).float()
-    sc_f32 = (sc_u8.to(torch.int32) << 23).view(torch.float32)
-    return (q_f32.view(*q_f32.shape[:-1], -1, 32) * sc_f32.unsqueeze(-1)).reshape_as(
-        q_f32
-    )
+class _DummyMXFP8Linear(LinearBase):
+    def __init__(self, in_features: int, out_features: int, *, bias: bool = False):
+        super().__init__(in_features, out_features)
+        self.weight = nn.Parameter(
+            torch.zeros((out_features, in_features), dtype=torch.float8_e4m3fn),
+            requires_grad=False,
+        )
+        self.weight_scale = nn.Parameter(
+            torch.zeros((out_features, in_features // 64, 2), dtype=torch.uint8),
+            requires_grad=False,
+        )
+        self.bias = (
+            nn.Parameter(torch.zeros((out_features,), dtype=torch.bfloat16))
+            if bias
+            else None
+        )
+
+    def forward(self, x):
+        if isinstance(x, tuple):
+            t_pad = x[0].shape[0]
+            return (
+                torch.zeros(
+                    (t_pad, self.weight.shape[0]),
+                    device=x[0].device,
+                    dtype=torch.bfloat16,
+                ),
+                None,
+            )
+        return torch.zeros((*x.shape[:-1], self.weight.shape[0]), dtype=x.dtype), None
+
+
+def _make_fake_dit_block(layer_index: int, *, mxfp8: bool = True):
+    class MiniMaxH3DiTBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer_index = layer_index
+            self.preserve_input_for_cache_dit = False
+            self.norm1 = nn.Module()
+            self.norm1.weight = nn.Parameter(torch.ones(5376, dtype=torch.bfloat16))
+            self.norm1.eps = 1e-6
+            self.norm2 = nn.Module()
+            self.norm2.weight = nn.Parameter(torch.ones(5376, dtype=torch.bfloat16))
+            self.norm2.eps = 1e-6
+            self.adaln_proj = None
+
+            self.attn = nn.Module()
+            self.attn.num_heads = 56
+            self.attn.head_dim = 128
+            self.attn.hybrid = None
+            self.attn.softmax_scale = 128**-0.5
+            self.attn.q_norm = nn.Module()
+            self.attn.q_norm.weight = nn.Parameter(
+                torch.ones(128, dtype=torch.bfloat16)
+            )
+            self.attn.q_norm.eps = 1e-6
+            self.attn.k_norm = nn.Module()
+            self.attn.k_norm.weight = nn.Parameter(
+                torch.ones(128, dtype=torch.bfloat16)
+            )
+            self.attn.k_norm.eps = 1e-6
+            self.attn._attention_backend_enum = AttentionBackendEnum.FA
+            impl = AscendFAImpl.__new__(AscendFAImpl)
+            impl._quant_scheme = "MXFP8"
+            impl.use_offline_qk_rotation = False
+            impl._sd_metadata = None
+            self.attn._attention_impl = impl
+
+            self.mlp = nn.Module()
+            if mxfp8:
+                self.attn.qkv_proj = _DummyMXFP8Linear(5376, 21504)
+                self.attn.out_proj = _DummyMXFP8Linear(7168, 5376)
+                self.mlp.fc1 = _DummyMXFP8Linear(5376, 28672)
+                self.mlp.fc2 = _DummyMXFP8Linear(14336, 5376)
+            else:
+                self.attn.qkv_proj = nn.Linear(5376, 21504, bias=False)
+                self.attn.out_proj = nn.Linear(7168, 5376, bias=False)
+                self.mlp.fc1 = nn.Linear(5376, 28672, bias=False)
+                self.mlp.fc2 = nn.Linear(14336, 5376, bias=False)
+
+        def forward(self, x, **kwargs):
+            return x
+
+    return MiniMaxH3DiTBlock()
 
 
 # ===========================================================================
-# 1. Platform / Arch35 Gating, Fallbacks, & Runtime Safety Tests (CPU-runnable)
+# 1. Platform / Arch35 Gating, Fallbacks, & P1 Bug Regression Tests (CPU)
 # ===========================================================================
 class TestMiniMaxH3Arch35Guards(unittest.TestCase):
     def test_arch35_gate_disabled_on_non_arch35_npu(self):
@@ -61,67 +137,65 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
             self.assertFalse(vae_opt.is_minimax_h3_vae_arch35_tilelang_enabled())
             dummy = nn.Module()
             self.assertIsNone(dit_opt.maybe_optimize_minimax_h3_dit_npu_arch35(dummy))
-            self.assertIs(vae_opt.maybe_optimize_minimax_h3_vae_npu_arch35(dummy), dummy)
+            self.assertIs(
+                vae_opt.maybe_optimize_minimax_h3_vae_npu_arch35(dummy), dummy
+            )
 
-    def test_arch35_gate_respects_kill_switch_env(self):
+    def test_arch35_gate_disabled_when_sgl_kernel_npu_module_missing(self):
         with (
             patch.object(dit_opt, "_is_arch35_npu", return_value=True),
             patch.object(vae_opt, "_is_arch35_npu", return_value=True),
-            patch.dict(
-                "os.environ",
-                {"SGLANG_DIFFUSION_ENABLE_MINIMAX_H3_ARCH35_TILELANG": "0"},
-            ),
+            patch.object(dit_opt, "_load_minimax_h3_ops", return_value=None),
+            patch.object(vae_opt, "_load_minimax_h3_ops", return_value=None),
+        ):
+            self.assertFalse(dit_opt.is_minimax_h3_arch35_tilelang_enabled())
+            self.assertFalse(vae_opt.is_minimax_h3_vae_arch35_tilelang_enabled())
+            dummy = nn.Module()
+            self.assertIsNone(dit_opt.maybe_optimize_minimax_h3_dit_npu_arch35(dummy))
+            self.assertIs(
+                vae_opt.maybe_optimize_minimax_h3_vae_npu_arch35(dummy), dummy
+            )
+
+    def test_arch35_gate_respects_tilelang_availability(self):
+        fake_ops_off = types.SimpleNamespace(
+            is_minimax_h3_tilelang_available=lambda: False
+        )
+        fake_ops_on = types.SimpleNamespace(
+            is_minimax_h3_tilelang_available=lambda: True
+        )
+        with (
+            patch.object(dit_opt, "_is_arch35_npu", return_value=True),
+            patch.object(vae_opt, "_is_arch35_npu", return_value=True),
+            patch.object(dit_opt, "_load_minimax_h3_ops", return_value=fake_ops_off),
+            patch.object(vae_opt, "_load_minimax_h3_ops", return_value=fake_ops_off),
         ):
             self.assertFalse(dit_opt.is_minimax_h3_arch35_tilelang_enabled())
             self.assertFalse(vae_opt.is_minimax_h3_vae_arch35_tilelang_enabled())
 
-    def test_arch35_gate_disabled_when_tilelang_missing(self):
         with (
             patch.object(dit_opt, "_is_arch35_npu", return_value=True),
             patch.object(vae_opt, "_is_arch35_npu", return_value=True),
-            patch(
-                "sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels.is_tilelang_ascend_available",
-                return_value=False,
-            ),
-            patch(
-                "sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels.is_tilelang_ascend_available",
-                return_value=False,
-            ),
+            patch.object(dit_opt, "_load_minimax_h3_ops", return_value=fake_ops_on),
+            patch.object(vae_opt, "_load_minimax_h3_ops", return_value=fake_ops_on),
         ):
-            self.assertFalse(dit_opt.is_minimax_h3_arch35_tilelang_enabled())
-            self.assertFalse(vae_opt.is_minimax_h3_vae_arch35_tilelang_enabled())
+            self.assertTrue(dit_opt.is_minimax_h3_arch35_tilelang_enabled())
+            self.assertTrue(vae_opt.is_minimax_h3_vae_arch35_tilelang_enabled())
 
     def test_plain_mxfp8_linear_rejects_lora_wrapper(self):
-        class _DummyLinear(LinearBase):
-            def __init__(self):
-                super().__init__(32, 32)
-                self.weight = nn.Parameter(
-                    torch.zeros((32, 32), dtype=torch.float8_e4m3fn),
-                    requires_grad=False,
-                )
-                self.weight_scale = nn.Parameter(
-                    torch.zeros((32, 1), dtype=torch.uint8), requires_grad=False
-                )
-
-            def forward(self, x):
-                return x, None
-
-        plain = _DummyLinear()
+        plain = _DummyMXFP8Linear(64, 64)
         self.assertTrue(dit_opt._is_plain_mxfp8_linear(plain))
         wrapped = BaseLayerWithLoRA(plain)
         self.assertFalse(dit_opt._is_plain_mxfp8_linear(wrapped))
 
     def test_cache_dit_boundary_sets(self):
-        # Standard 50-block model (no Cache-DiT wrapper)
         model_std = types.SimpleNamespace(blocks=[object() for _ in range(50)])
-        mat, pres, known = dit_opt.MiniMaxH3Arch35TileLangRuntime.compute_cache_dit_sets(
-            model_std
+        mat, preserve, known = (
+            dit_opt.MiniMaxH3Arch35TileLangRuntime.compute_cache_dit_sets(model_std)
         )
         self.assertEqual(mat, {49})
-        self.assertEqual(pres, set())
+        self.assertEqual(preserve, set())
         self.assertTrue(known)
 
-        # Cache-DiT wrapped blocks (Fn=1, Bn=1, N=50)
         cm = MagicMock()
         cm.Fn_compute_blocks.return_value = 1
         cm.Bn_compute_blocks.return_value = 1
@@ -131,11 +205,11 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
             transformer_blocks=[object() for _ in range(50)],
         )
         model_cd = types.SimpleNamespace(blocks=[wrapper])
-        mat, pres, known = dit_opt.MiniMaxH3Arch35TileLangRuntime.compute_cache_dit_sets(
-            model_cd
+        mat, preserve, known = (
+            dit_opt.MiniMaxH3Arch35TileLangRuntime.compute_cache_dit_sets(model_cd)
         )
         self.assertEqual(mat, {0, 48, 49})
-        self.assertEqual(pres, {0, 1, 49})
+        self.assertEqual(preserve, {0, 1, 49})
         self.assertTrue(known)
 
     def test_adaln_lru_eviction_and_epoch_invalidation(self):
@@ -152,10 +226,8 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
             rt.begin_step(dummy_model, {"adaln_timestep_bits": (20,)})
             d2 = rt.get_step_cache_dict(adaln_in)
             d2[0] = ("v2",)
-            # Touch step (10,) so (20,) becomes LRU
             rt.begin_step(dummy_model, {"adaln_timestep_bits": (10,)})
             self.assertEqual(rt.get_step_cache_dict(adaln_in)[0], ("v1",))
-            # Insert step (30,) -> evicts (20,), keeps (10,)
             rt.begin_step(dummy_model, {"adaln_timestep_bits": (30,)})
             rt.get_step_cache_dict(adaln_in)[0] = ("v3",)
             self.assertEqual(len(rt._adaln_lru), 2)
@@ -164,10 +236,223 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
             rt.begin_step(dummy_model, {"adaln_timestep_bits": (20,)})
             self.assertNotIn(0, rt.get_step_cache_dict(adaln_in))
 
-        # Advancing conditioning_weights_epoch must flush the entire LRU
         with patch.object(dit_opt, "conditioning_weights_epoch", return_value=2):
             rt.begin_step(dummy_model, {"adaln_timestep_bits": (10,)})
             self.assertEqual(len(rt._adaln_lru), 0)
+
+    def test_p1_defer_gate_materializes_before_unpatched_successor(self):
+        """Regression test for P1 #1: never defer gate into an unpatched block."""
+        blk0 = _make_fake_dit_block(0, mxfp8=True)
+        blk1 = _make_fake_dit_block(1, mxfp8=False)  # skipped (ignored_layers)
+        blk2 = _make_fake_dit_block(2, mxfp8=True)
+
+        class _FakeTransformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([blk0, blk1, blk2])
+
+            def forward(self, **kwargs):
+                return kwargs
+
+        model = _FakeTransformer()
+        fake_ops = MagicMock()
+        fake_ops.is_minimax_h3_tilelang_available.return_value = True
+        fake_ops.build_permuted_hadamard_and_shuf.return_value = (
+            torch.zeros((128, 128), dtype=torch.bfloat16),
+            torch.zeros((3, 64), dtype=torch.uint8),
+        )
+
+        with (
+            patch.object(dit_opt, "_is_arch35_npu", return_value=True),
+            patch.object(dit_opt, "_load_minimax_h3_ops", return_value=fake_ops),
+        ):
+            rt = dit_opt.maybe_optimize_minimax_h3_dit_npu_arch35(
+                model, precompile=False, enable_defer_gate=True
+            )
+            self.assertIsNotNone(rt)
+            self.assertEqual(rt._patched_indices, {0, 2})
+            self.assertFalse(hasattr(blk1, "_orig_arch35_block_forward"))
+
+            rt.begin_step(model, {})
+            self.assertEqual(rt._materialize_set, {2})
+
+            # Simulate running blk0 on the fused path (bypassing device=="npu" check)
+            x = torch.zeros((64, 5376), dtype=torch.bfloat16)
+            adaln_p = tuple(
+                torch.zeros((2, 5376), dtype=torch.bfloat16) for _ in range(6)
+            )
+            idx = torch.zeros((64,), dtype=torch.int64)
+            rope = (torch.zeros((64, 96), dtype=torch.float32), torch.zeros(1))
+            cu = torch.tensor([0, 64], dtype=torch.int32)
+
+            fake_fa = MagicMock(
+                side_effect=lambda q, *a, **kw: (
+                    torch.zeros(
+                        (q.shape[0], q.shape[1], q.shape[2]), dtype=torch.bfloat16
+                    ),
+                )
+            )
+            fake_torch_npu = types.SimpleNamespace(float8_e8m0fnu="e8m0")
+            fake_attn_mod = types.SimpleNamespace(
+                fused_infer_attention_score_v2=fake_fa
+            )
+            fake_ops_pkg = types.SimpleNamespace(
+                matmul=MagicMock(), attention=fake_attn_mod
+            )
+            with (
+                patch.object(dit_opt, "_block_runtime_compatible", return_value=True),
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "torch_npu": fake_torch_npu,
+                        "sgl_kernel_npu": types.SimpleNamespace(operators=fake_ops_pkg),
+                        "sgl_kernel_npu.operators": fake_ops_pkg,
+                        "sgl_kernel_npu.operators.attention": fake_attn_mod,
+                    },
+                ),
+            ):
+                blk0(
+                    x,
+                    adaln_input=torch.zeros((2, 5376), dtype=torch.bfloat16),
+                    combined_indices=idx,
+                    rope_cache=rope,
+                    cu_seqlens=cu,
+                    cu_seqlens_host=(0, 64),
+                    max_seqlen=64,
+                    adaln_params=adaln_p,
+                )
+
+            # Because block 1 is NOT in _patched_indices, block 0 MUST materialize immediately!
+            self.assertIsNone(rt._pending_gate)
+            fake_ops.indexed_gate_add.assert_called_once()
+
+            # Conversely, when block 1 IS in _patched_indices, block 0 defers cleanly.
+            fake_ops.indexed_gate_add.reset_mock()
+            rt._patched_indices = {0, 1, 2}
+            with (
+                patch.object(dit_opt, "_block_runtime_compatible", return_value=True),
+                patch.dict(
+                    "sys.modules",
+                    {
+                        "torch_npu": fake_torch_npu,
+                        "sgl_kernel_npu": types.SimpleNamespace(operators=fake_ops_pkg),
+                        "sgl_kernel_npu.operators": fake_ops_pkg,
+                        "sgl_kernel_npu.operators.attention": fake_attn_mod,
+                    },
+                ),
+            ):
+                blk0(
+                    x,
+                    adaln_input=torch.zeros((2, 5376), dtype=torch.bfloat16),
+                    combined_indices=idx,
+                    rope_cache=rope,
+                    cu_seqlens=cu,
+                    cu_seqlens_host=(0, 64),
+                    max_seqlen=64,
+                    adaln_params=adaln_p,
+                )
+            self.assertIsNotNone(rt._pending_gate)
+            self.assertEqual(rt._pending_gate[3], 1)
+            fake_ops.indexed_gate_add.assert_not_called()
+
+    def test_p1_video_vae_layerwise_offload_and_placeholder_shapes_bypass(self):
+        """Regression test for P1 #2: offloaded VideoVAE & 1-elem placeholders bypass fast path."""
+        called = []
+
+        dec = vae_opt.ViT3DDecoder.__new__(vae_opt.ViT3DDecoder)
+        nn.Module.__init__(dec)
+        dec._sgl_gate = VaeFastPathGate()
+        dec._sgl_gate.enabled = True
+
+        # Build a minimal TransformerBlock-like module with 1-element offload placeholders
+        blk = nn.Module()
+        blk.use_scale = True
+        blk.norm1 = nn.RMSNorm(2048, eps=1e-5)
+        blk.norm2 = nn.RMSNorm(2048, eps=1e-5)
+        blk.norm1.weight = nn.Parameter(torch.empty((1,), dtype=torch.float32))
+        blk.norm2.weight = nn.Parameter(torch.empty((1,), dtype=torch.float32))
+        blk.scale1 = nn.Parameter(torch.empty((1,), dtype=torch.float32))
+        blk.scale2 = nn.Parameter(torch.empty((1,), dtype=torch.float32))
+        blk.attn = nn.Module()
+        blk.attn.heads = 32
+        blk.attn.dim_head = 64
+        blk.attn.norm_q = nn.RMSNorm(64, eps=1e-5, elementwise_affine=False)
+        blk.attn.norm_k = nn.RMSNorm(64, eps=1e-5, elementwise_affine=False)
+        blk.attn.to_qkv = nn.Linear(2048, 6144, bias=False)
+        blk.attn.to_qkv.weight = nn.Parameter(torch.empty((1,), dtype=torch.float16))
+        blk.attn.to_out = nn.Linear(2048, 2048, bias=False)
+        blk.attn.to_out.weight = nn.Parameter(torch.empty((1,), dtype=torch.float16))
+        blk.ff = nn.Module()
+        blk.ff.w1 = nn.Linear(2048, 8192, bias=False)
+        blk.ff.w1.weight = nn.Parameter(torch.empty((1,), dtype=torch.float16))
+        blk.ff.w2 = nn.Linear(4096, 2048, bias=False)
+        blk.ff.w2.weight = nn.Parameter(torch.empty((1,), dtype=torch.float16))
+        dec.transformer_blocks = nn.ModuleList([blk])
+
+        def _orig_forward(self, hidden_states, rotary_pos_emb):
+            called.append("orig")
+            return hidden_states + 2.0
+
+        dec.forward_transformer_blocks = types.MethodType(_orig_forward, dec)
+
+        fake_vae = nn.Module()
+        fake_vae.decoder = dec
+        fake_vae.decoder_tile_batch = 64
+        fake_vae._sgl_gate = dec._sgl_gate
+
+        vae_opt._install_video_vae_arch35(fake_vae, tile_batch=7, precompile=False)
+        self.assertTrue(hasattr(dec, "_orig_arch35_forward_blocks"))
+
+        # Case A: 1-element placeholder shapes MUST fail _vit_blocks_compatible
+        self.assertFalse(vae_opt._vit_blocks_compatible(dec.transformer_blocks))
+
+        # Case B: Layerwise-offloaded video_vae MUST bypass fused path even if blocks mocked ok
+        x = torch.zeros((1, 4, 2048), dtype=torch.float32)
+        cos = torch.ones((1, 4, 1, 48), dtype=torch.float32)
+        sin = torch.zeros((1, 4, 1, 48), dtype=torch.float32)
+        with (
+            patch.object(vae_opt, "is_layerwise_offloaded_module", return_value=True),
+            patch.object(vae_opt, "_vit_blocks_compatible", return_value=True),
+        ):
+            out = dec.forward_transformer_blocks(x, (cos, sin))
+        self.assertEqual(called, ["orig"])
+        self.assertTrue(torch.equal(out, x + 2.0))
+        vae_opt.uninstall_minimax_h3_vae_npu_arch35(fake_vae)
+
+    def test_p1_fp32_derived_caches_invalidate_on_weights_epoch_bump(self):
+        """Regression test for P1 #3: in-place inference-tensor copy_ invalidates caches."""
+        with torch.inference_mode():
+            w1 = torch.ones(16, dtype=torch.bfloat16)
+            w2 = torch.full((16,), 2.0, dtype=torch.bfloat16)
+            bias = torch.full((16,), 3.0, dtype=torch.bfloat16)
+
+        blk = types.SimpleNamespace(
+            norm1=types.SimpleNamespace(weight=w1),
+            norm2=types.SimpleNamespace(weight=w2),
+        )
+        lin = types.SimpleNamespace(bias=bias)
+
+        with patch.object(dit_opt, "conditioning_weights_epoch", return_value=1):
+            n12_v1 = dit_opt._get_block_norm12_f32(blk)
+            b_v1 = dit_opt._get_bias_f32(lin)
+            self.assertEqual(n12_v1[0, 0].item(), 1.0)
+            self.assertEqual(n12_v1[1, 0].item(), 2.0)
+            self.assertEqual(b_v1[0].item(), 3.0)
+
+        # In-place update on inference tensors keeps data_ptr identical and _version unavailable
+        ptr_w1, ptr_b = w1.data_ptr(), bias.data_ptr()
+        w1.data.copy_(torch.full((16,), 5.0, dtype=torch.bfloat16))
+        w2.data.copy_(torch.full((16,), 6.0, dtype=torch.bfloat16))
+        bias.data.copy_(torch.full((16,), 7.0, dtype=torch.bfloat16))
+        self.assertEqual(w1.data_ptr(), ptr_w1)
+        self.assertEqual(bias.data_ptr(), ptr_b)
+
+        with patch.object(dit_opt, "conditioning_weights_epoch", return_value=2):
+            n12_v2 = dit_opt._get_block_norm12_f32(blk)
+            b_v2 = dit_opt._get_bias_f32(lin)
+            self.assertEqual(n12_v2[0, 0].item(), 5.0)
+            self.assertEqual(n12_v2[1, 0].item(), 6.0)
+            self.assertEqual(b_v2[0].item(), 7.0)
 
     def test_step_scoped_caches_cleared_between_steps(self):
         rt = dit_opt.MiniMaxH3Arch35TileLangRuntime()
@@ -176,7 +461,7 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
         self.assertIs(rt.get_indices_i32(idx1), out1)
 
         rope1 = torch.randn(4, 96, dtype=torch.float32)
-        c1, s1 = rt.get_rope_pad64(rope1)
+        c1, _ = rt.get_rope_pad64(rope1)
         self.assertIs(rt.get_rope_pad64(rope1)[0], c1)
 
         rt.end_step()
@@ -185,8 +470,12 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
         self.assertIsNone(rt._cur_step_adaln_q)
 
     def test_choose_chunk_h(self):
-        self.assertEqual(dit_opt.MiniMaxH3Arch35TileLangRuntime.choose_chunk_h(12000), 14)
-        self.assertEqual(dit_opt.MiniMaxH3Arch35TileLangRuntime.choose_chunk_h(32000), 8)
+        self.assertEqual(
+            dit_opt.MiniMaxH3Arch35TileLangRuntime.choose_chunk_h(12000), 14
+        )
+        self.assertEqual(
+            dit_opt.MiniMaxH3Arch35TileLangRuntime.choose_chunk_h(32000), 8
+        )
 
     def test_rotary_compatible_rejects_non_broadcast_batch(self):
         cos_ok = torch.ones(1, 16, 1, 48).expand(7, -1, -1, -1)
@@ -201,23 +490,24 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
         sin_bad_dim = torch.zeros(1, 16, 1, 64)
         self.assertFalse(vae_opt._rotary_compatible((cos_bad_dim, sin_bad_dim), 16))
 
-    def test_video_vae_gate_disabled_bypasses_fast_path(self):
+    def test_video_vae_gate_disabled_and_memory_mode(self):
         called = []
 
-        class _FakeViT3D(vae_opt.ViT3DDecoder):
-            def __init__(self):
-                nn.Module.__init__(self)
-                self.transformer_blocks = nn.ModuleList()
-                self._sgl_gate = VaeFastPathGate()
+        dec = vae_opt.ViT3DDecoder.__new__(vae_opt.ViT3DDecoder)
+        nn.Module.__init__(dec)
+        dec.transformer_blocks = nn.ModuleList()
+        dec._sgl_gate = VaeFastPathGate()
 
-            def forward_transformer_blocks(self, hidden_states, rotary_pos_emb):
-                called.append("orig")
-                return hidden_states + 1.0
+        def _orig_forward(self, hidden_states, rotary_pos_emb):
+            called.append("orig")
+            return hidden_states + 1.0
+
+        dec.forward_transformer_blocks = types.MethodType(_orig_forward, dec)
 
         fake_vae = nn.Module()
-        fake_vae.decoder = _FakeViT3D()
+        fake_vae.decoder = dec
         fake_vae.decoder_tile_batch = 64
-        fake_vae._sgl_gate = fake_vae.decoder._sgl_gate
+        fake_vae._sgl_gate = dec._sgl_gate
 
         vae_opt._install_video_vae_arch35(fake_vae, tile_batch=7, precompile=False)
         self.assertEqual(fake_vae.decoder_tile_batch, 7)
@@ -225,7 +515,7 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
         # quality="exact" -> gate disabled -> original path runs
         fake_vae._sgl_gate.enabled = False
         x = torch.zeros(1, 4, 2048, dtype=torch.float32)
-        out = fake_vae.decoder.forward_transformer_blocks(x, None)
+        out = dec.forward_transformer_blocks(x, None)
         self.assertEqual(called, ["orig"])
         self.assertTrue(torch.equal(out, x + 1.0))
 
@@ -255,7 +545,6 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
 
         impl._forward_mxfp8_tnd = _fake_mxfp8
 
-        # Case 1: trailing padding (used=100, T_pad=128) -> slices [:100], zeroes [100:]
         q = torch.ones((128, 4, 128), dtype=torch.bfloat16)
         cu = torch.tensor([0, 100, 128], dtype=torch.int32)
         out = impl.forward_varlen(
@@ -265,7 +554,6 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
         self.assertTrue(torch.equal(out[:100], q[:100] + 1.0))
         self.assertTrue(torch.equal(out[100:], torch.zeros_like(q[100:])))
 
-        # Case 2: used == 0 -> returns zeros without invoking MXFP8 FA
         mxfp8_calls.clear()
         cu_empty = torch.tensor([0, 0, 128], dtype=torch.int32)
         out_zero = impl.forward_varlen(
@@ -274,7 +562,6 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
         self.assertEqual(mxfp8_calls, [])
         self.assertTrue(torch.equal(out_zero, torch.zeros_like(q)))
 
-        # Case 3: unaligned multi-segment without trailing padding -> falls back to BF16 varlen
         impl.packed_trailing_padding = False
         cu_multi = torch.tensor([0, 50, 128], dtype=torch.int32)
         with patch(
@@ -282,7 +569,12 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
             return_value=q + 2.0,
         ) as mock_varlen:
             out_fb = impl.forward_varlen(
-                q, q, q, cu_seqlens=cu_multi, max_seqlen=78, cu_seqlens_host=(0, 50, 128)
+                q,
+                q,
+                q,
+                cu_seqlens=cu_multi,
+                max_seqlen=78,
+                cu_seqlens_host=(0, 50, 128),
             )
             mock_varlen.assert_called_once()
             self.assertEqual(mxfp8_calls, [])
@@ -301,7 +593,9 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
 
         fake_npu = types.SimpleNamespace(float8_e8m0fnu="e8m0")
         fake_matmul = MagicMock()
-        fake_matmul.quant_matmul.return_value = torch.ones((8, 64), dtype=torch.bfloat16)
+        fake_matmul.quant_matmul.return_value = torch.ones(
+            (8, 64), dtype=torch.bfloat16
+        )
         fake_quant = MagicMock()
 
         with (
@@ -316,352 +610,53 @@ class TestMiniMaxH3Arch35Guards(unittest.TestCase):
 
 
 # ===========================================================================
-# 2. Ascend 950 (arch35) Hardware Kernel Numerical Parity Tests
+# 2. Ascend 950 (arch35) sgl-kernel-npu Integration Tests
 # ===========================================================================
 @unittest.skipUnless(
-    _is_arch35_hw_ready(), "Requires Ascend 950 (arch35) NPU with TileLang installed"
+    _is_arch35_hw_ready(),
+    "Requires Ascend 950 (arch35) NPU with sgl-kernel-npu minimax_h3 + TileLang",
 )
-class TestMiniMaxH3Arch35HardwareKernels(unittest.TestCase):
+class TestMiniMaxH3Arch35HardwareIntegration(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(42)
         self.dev = torch.device("npu:0")
 
-    def test_k2_v2_bit_exact_with_k3_plus_k1(self):
-        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-            compile_ascend_kernel,
-            make_indexed_gate_add_v2,
-            make_indexed_gate_rmsnorm_adaln_mxfp8_v2,
-            make_rmsnorm_indexed_adaln_mxfp8_v2,
-        )
+    def test_dit_runtime_flush_pending_gate_via_sgl_kernel_npu(self):
+        rt = dit_opt.MiniMaxH3Arch35TileLangRuntime()
+        rt.ensure_device(self.dev)
+        m_val, hidden = 128, 5376
+        res = torch.randn(m_val, hidden, device=self.dev, dtype=torch.bfloat16)
+        upd = torch.randn(m_val, hidden, device=self.dev, dtype=torch.bfloat16)
+        gate = torch.randn(4, hidden, device=self.dev, dtype=torch.bfloat16) * 0.2
+        idx = torch.randint(0, 4, (m_val,), device=self.dev, dtype=torch.int32)
+        ref = (res.float() + gate[idx.long()].float() * upd.float()).bfloat16()
 
-        M, H, K_tbl = 256, 5376, 6
-        eps = 1e-6
-        k1 = compile_ascend_kernel(make_rmsnorm_indexed_adaln_mxfp8_v2(H, BR=4))
-        k2 = compile_ascend_kernel(make_indexed_gate_rmsnorm_adaln_mxfp8_v2(H, BR=4))
-        k3 = compile_ascend_kernel(make_indexed_gate_add_v2(H, BR=4))
-
-        res = torch.randn(M, H, device=self.dev, dtype=torch.bfloat16)
-        upd = torch.randn(M, H, device=self.dev, dtype=torch.bfloat16)
-        gate = torch.randn(K_tbl, H, device=self.dev, dtype=torch.bfloat16) * 0.2
-        shift = torch.randn(K_tbl, H, device=self.dev, dtype=torch.bfloat16) * 0.2
-        ws = torch.randn(K_tbl, H, device=self.dev, dtype=torch.float32) + 1.0
-        idx = torch.randint(0, K_tbl, (M,), device=self.dev, dtype=torch.int32)
-
-        res_ref = torch.empty_like(res)
-        q_ref = torch.empty(M, H, device=self.dev, dtype=torch.uint8)
-        s_ref = torch.empty(M, H // 32, device=self.dev, dtype=torch.uint8)
-        k3(res, upd, gate, idx, res_ref, M)
-        k1(res_ref, shift, ws, idx, q_ref, s_ref, M, eps)
-
-        res_k2 = torch.empty_like(res)
-        q_k2 = torch.empty_like(q_ref)
-        s_k2 = torch.empty_like(s_ref)
-        k2(res, upd, gate, shift, ws, idx, res_k2, q_k2, s_k2, M, eps)
+        rt._pending_gate = (res, upd, gate, 1)
+        out = rt.flush_pending_gate(idx)
         torch.npu.synchronize()
+        self.assertIs(out, res)
+        self.assertIsNone(rt._pending_gate)
+        self.assertTrue(torch.equal(out, ref))
 
-        self.assertTrue(torch.equal(res_k2, res_ref))
-        self.assertTrue(torch.equal(q_k2, q_ref))
-        self.assertTrue(torch.equal(s_k2, s_ref))
-
-        # Check numerical parity against FP32 reference and 0 NaNs
-        deq = _dequant_mxfp8_rowwise(q_k2, s_k2)
-        self.assertEqual(torch.isnan(deq).sum().item(), 0)
-        res_f32 = (res.float() + gate[idx.long()].float() * upd.float()).bfloat16().float()
-        rstd = torch.rsqrt(res_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
-        ref_mod = res_f32 * rstd * ws[idx.long()] + shift[idx.long()].float()
-        cos = F.cosine_similarity(deq.flatten(), ref_mod.flatten(), dim=0).item()
-        self.assertGreater(cos, 0.998)
-
-    def test_swiglu_v2_accuracy_and_extreme_negative_safety(self):
-        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-            compile_ascend_kernel,
-            make_swiglu_mxfp8_v2,
-        )
-
-        M, H_half = 64, 14336
-        k_sw = compile_ascend_kernel(make_swiglu_mxfp8_v2(H_half, BR=8, BK=2048))
-
-        x = torch.randn(M, H_half * 2, device=self.dev, dtype=torch.bfloat16)
-        # Inject extreme negative & positive outliers into gate to verify zero NaN/Inf
-        x[0, :64] = -100.0
-        x[1, :64] = -1000.0
-        x[2, :64] = 1000.0
-        x[3, :64] = 0.0
-
-        q = torch.empty(M, H_half, device=self.dev, dtype=torch.uint8)
-        s = torch.empty(M, H_half // 32, device=self.dev, dtype=torch.uint8)
-        k_sw(x, q, s, M)
-        torch.npu.synchronize()
-
-        deq = _dequant_mxfp8_rowwise(q, s)
-        self.assertEqual(torch.isnan(deq).sum().item(), 0)
-        self.assertEqual(torch.isinf(deq).sum().item(), 0)
-
-        g, u = x.float().chunk(2, dim=-1)
-        ref = F.silu(g) * u
-        cos = F.cosine_similarity(deq[4:].flatten(), ref[4:].flatten(), dim=0).item()
-        self.assertGreater(cos, 0.998)
-
-    def test_cv_qk_v_and_fa_post_v2_tail_shapes(self):
-        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-            build_permuted_hadamard_and_shuf,
-            compile_ascend_kernel,
-            compute_safe_tile_schedule,
-            make_cv_qk_interleaved_mxfp8_v2,
-            make_fa_chunk_to_mxfp8_v2,
-            make_v_chunked_mxfp8_v2,
-        )
-
-        H_rot, shuf = build_permuted_hadamard_and_shuf(self.dev)
-        qw = (torch.randn(128, device=self.dev, dtype=torch.bfloat16) * 0.2 + 1.0)
-        kw = (torch.randn(128, device=self.dev, dtype=torch.bfloat16) * 0.2 + 1.0)
-
-        for chunk_h, bt in ((8, 32), (14, 16)):
-            num_chunks = 56 // chunk_h
-            k_cv = compile_ascend_kernel(
-                make_cv_qk_interleaved_mxfp8_v2(56, chunk_h, BT_AIC=bt)
-            )
-            k_v = compile_ascend_kernel(make_v_chunked_mxfp8_v2(56, chunk_h))
-            k_fa = compile_ascend_kernel(
-                make_fa_chunk_to_mxfp8_v2(CHUNK_H=chunk_h, TOTAL_H=56, BT=bt)
-            )
-
-            # Test both aligned and unaligned short/medium tail lengths
-            for T_real in (32, 33, 63, 65, 500):
-                T_pad = ((T_real + 63) // 64) * 64
-                t_blk64 = T_pad // 64
-                qkv = torch.randn(T_pad, 56 * 3 * 128, device=self.dev, dtype=torch.bfloat16)
-                cos_p = F.pad(torch.cos(torch.randn(T_pad, 48, device=self.dev)), (0, 16)).contiguous()
-                sin_p = F.pad(torch.sin(torch.randn(T_pad, 48, device=self.dev)), (0, 16)).contiguous()
-
-                q_fp8 = torch.empty(num_chunks, T_real, chunk_h * 128, device=self.dev, dtype=torch.uint8)
-                q_sc = torch.empty(num_chunks, T_real, chunk_h * 4, device=self.dev, dtype=torch.uint8)
-                k_fp8 = torch.empty_like(q_fp8)
-                k_sc = torch.empty_like(q_sc)
-                v_fp8 = torch.empty(num_chunks, T_pad, chunk_h, 128, device=self.dev, dtype=torch.uint8)
-                v_sc = torch.empty(num_chunks, t_blk64, chunk_h, 128, 2, device=self.dev, dtype=torch.uint8)
-
-                cv_eff, cv_base, cv_rem = compute_safe_tile_schedule(
-                    T_real, bt, 28 // num_chunks
-                )
-                fa_eff, fa_base, fa_rem = compute_safe_tile_schedule(T_real, bt, 56)
-
-                k_cv(
-                    qkv,
-                    qw,
-                    kw,
-                    H_rot,
-                    cos_p,
-                    sin_p,
-                    shuf,
-                    q_fp8,
-                    q_sc,
-                    k_fp8,
-                    k_sc,
-                    T_real,
-                    cv_eff,
-                    cv_base,
-                    cv_rem,
-                    1e-6,
-                )
-                k_v(qkv.view(T_pad, 168, 128), v_fp8, v_sc, T_real, t_blk64)
-
-                # FA post across all chunks
-                fa_in = torch.randn(T_real, 56 * 128, device=self.dev, dtype=torch.bfloat16)
-                q_7168 = torch.zeros(T_pad, 7168, device=self.dev, dtype=torch.uint8)
-                s_7168 = torch.zeros(T_pad, 224, device=self.dev, dtype=torch.uint8)
-                for ci in range(num_chunks):
-                    c_d = chunk_h * 128
-                    c_s = chunk_h * 4
-                    chunk_slice = fa_in[:, ci * c_d : (ci + 1) * c_d].contiguous()
-                    k_fa(
-                        chunk_slice,
-                        q_7168,
-                        s_7168,
-                        ci * c_d,
-                        ci * c_s,
-                        T_real,
-                        fa_eff,
-                        fa_base,
-                        fa_rem,
-                    )
-                torch.npu.synchronize()
-
-                # Verify zero NaNs everywhere
-                self.assertEqual(torch.isnan(_dequant_mxfp8_rowwise(q_fp8, q_sc)).sum().item(), 0)
-                self.assertEqual(torch.isnan(_dequant_mxfp8_rowwise(k_fp8, k_sc)).sum().item(), 0)
-
-                # Verify V tail rows [T_real:T_pad] are strictly zero
-                if T_real < T_pad:
-                    self.assertEqual(v_fp8[:, T_real:].abs().max().item(), 0)
-
-                # Verify FA post numerical parity on all rows [0:T_real]
-                deq_fa = _dequant_mxfp8_rowwise(q_7168[:T_real], s_7168[:T_real])
-                self.assertEqual(torch.isnan(deq_fa).sum().item(), 0)
-                cos_fa = F.cosine_similarity(
-                    deq_fa.flatten(), fa_in.float().flatten(), dim=0
-                ).item()
-                self.assertGreater(cos_fa, 0.998)
-
-    def test_adaln_unpack_and_final_norm_v2(self):
-        from sglang.multimodal_gen.runtime.models.dits.minimax_h3_npu_arch35_kernels import (
-            compile_ascend_kernel,
-            make_adaln_unpack_v2,
-            make_final_norm_adaln_f32_v2,
-        )
-
-        k_ad = compile_ascend_kernel(make_adaln_unpack_v2(5376))
-        raw = torch.randn(6, 6, 5376, device=self.dev, dtype=torch.bfloat16)
-        w12 = torch.randn(2, 5376, device=self.dev, dtype=torch.float32)
-        sg_out = torch.empty(4, 6, 5376, device=self.dev, dtype=torch.bfloat16)
-        ws_out = torch.empty(2, 6, 5376, device=self.dev, dtype=torch.float32)
-        k_ad(raw, w12, sg_out, ws_out, 6)
-        torch.npu.synchronize()
-
-        t_ref = raw.view(6, 2, 3, 5376).permute(2, 1, 0, 3).contiguous()
-        ws_ref = (1.0 + t_ref[1].float()) * w12.unsqueeze(1)
-        self.assertTrue(torch.equal(sg_out[0], t_ref[0, 0]))
-        self.assertTrue(torch.equal(sg_out[1], t_ref[2, 0]))
-        self.assertTrue(torch.equal(sg_out[2], t_ref[0, 1]))
-        self.assertTrue(torch.equal(sg_out[3], t_ref[2, 1]))
-        self.assertEqual((ws_out - ws_ref).abs().max().item(), 0.0)
-
-        k_fn = compile_ascend_kernel(make_final_norm_adaln_f32_v2(5376, BR=2))
-        M = 128
-        x = torch.randn(M, 5376, device=self.dev, dtype=torch.bfloat16)
-        sh = torch.randn(2, 5376, device=self.dev, dtype=torch.bfloat16) * 0.2
-        sc = torch.randn(2, 5376, device=self.dev, dtype=torch.bfloat16) * 0.2
-        wn = torch.randn(5376, device=self.dev, dtype=torch.bfloat16) * 0.2 + 1.0
-        idx = torch.randint(0, 2, (M,), device=self.dev, dtype=torch.int32)
-        out_f32 = torch.empty(M, 5376, device=self.dev, dtype=torch.float32)
-        ws_fn = ((1.0 + sc.float()) * wn.float().unsqueeze(0)).contiguous()
-        k_fn(x, sh, ws_fn, idx, out_f32, M, 1e-6)
-        torch.npu.synchronize()
-
-        xf = x.float()
-        rstd = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-        ref_fn = (
-            (xf * rstd * wn.float() * (1.0 + sc[idx.long()].float()) + sh[idx.long()].float())
-            .bfloat16()
-            .float()
-        )
-        self.assertEqual(torch.isnan(out_f32).sum().item(), 0)
-        cos_fn = F.cosine_similarity(out_f32.flatten(), ref_fn.flatten(), dim=0).item()
-        self.assertGreater(cos_fn, 0.9999)
-
-    def test_vae_video_and_audio_kernels_accuracy(self):
-        from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_vae_npu_arch35_kernels import (
-            build_polyphase_weights,
-            build_shift_tables_6,
-            build_vae_cos_sin_64,
-            build_vae_rope_shuf,
-            compile_ascend_kernel,
-            make_upsample1d_k12_s2,
-            make_vae_qkv_qknorm_rope_bsnd,
-            make_vae_rmsnorm_f32_to_f16,
-            make_vae_scale_add_f32_f16,
-            make_vae_scale_add_rmsnorm_f32_f16,
-        )
-
-        # 1) VideoVAE Set V1 on odd token count M = 2 * 1797
-        B, S_len, H = 2, 1797, 2048
-        M = B * S_len
-        eps = 1e-5
-        k_norm = compile_ascend_kernel(make_vae_rmsnorm_f32_to_f16(H))
-        k_fused = compile_ascend_kernel(make_vae_scale_add_rmsnorm_f32_f16(H))
-        k_add = compile_ascend_kernel(make_vae_scale_add_f32_f16(H))
-
-        res = torch.randn(M, H, device=self.dev, dtype=torch.float32)
-        upd = torch.randn(M, H, device=self.dev, dtype=torch.float16) * 0.5
-        sc = torch.randn(H, device=self.dev, dtype=torch.float32) * 0.1
-        nw = torch.randn(H, device=self.dev, dtype=torch.float32) + 1.0
-
-        y_tl = torch.empty(M, H, device=self.dev, dtype=torch.float16)
-        k_norm(res, nw, y_tl, M, eps)
-        res_tl = res.clone()
-        y2_tl = torch.empty(M, H, device=self.dev, dtype=torch.float16)
-        k_fused(res_tl, upd, sc, nw, res_tl, y2_tl, M, eps)
-        res3_tl = res.clone()
-        k_add(res3_tl, upd, sc, res3_tl, M)
-        torch.npu.synchronize()
-
-        y_ref = F.rms_norm(res, (H,), nw, eps).to(torch.float16)
-        res_ref = res + upd.float() * sc
-        y2_ref = F.rms_norm(res_ref, (H,), nw, eps).to(torch.float16)
-        self.assertLess((y_tl.float() - y_ref.float()).abs().max().item(), 5e-3)
-        self.assertLess((res_tl - res_ref).abs().max().item(), 1e-5)
-        self.assertLess((y2_tl.float() - y2_ref.float()).abs().max().item(), 5e-3)
-        self.assertLess((res3_tl - res_ref).abs().max().item(), 1e-5)
-
-        # 2) VideoVAE Set V2 (QKV -> QK-Norm + 48/64 NeoX RoPE -> BSND)
-        k_qkv = compile_ascend_kernel(make_vae_qkv_qknorm_rope_bsnd(32, 64))
-        qkv = torch.randn(B, S_len, 32, 192, device=self.dev, dtype=torch.float16)
-        ang = torch.randn(1, S_len, 1, 24, device=self.dev, dtype=torch.float32)
-        ang = torch.cat((ang, ang), dim=-1)
-        cos = torch.cos(ang).expand(B, -1, -1, -1)
-        sin = torch.sin(ang).expand(B, -1, -1, -1)
-        shuf = build_vae_rope_shuf(self.dev)
-        cos64, sin64 = build_vae_cos_sin_64(cos, sin)
-
-        q_tl = torch.empty(B, S_len, 32, 64, device=self.dev, dtype=torch.float16)
-        k_tl = torch.empty_like(q_tl)
-        v_tl = torch.empty_like(q_tl)
-        k_qkv(
-            qkv.view(M, 32, 192),
-            cos64,
-            sin64,
-            shuf,
-            q_tl.view(M, 32, 64),
-            k_tl.view(M, 32, 64),
-            v_tl.view(M, 32, 64),
-            M,
-            S_len,
-            eps,
-        )
-        torch.npu.synchronize()
-
-        q_r, k_r, v_r = torch.chunk(qkv, 3, dim=-1)
-        q_r = F.rms_norm(q_r.float(), (64,), None, eps).to(torch.float16)
-        k_r = F.rms_norm(k_r.float(), (64,), None, eps).to(torch.float16)
-
-        def _ref_rope(t):
-            c, s = cos.to(t.dtype), sin.to(t.dtype)
-            t_rot, t_pass = t[..., :48], t[..., 48:]
-            x1, x2 = torch.chunk(t_rot, 2, dim=-1)
-            return torch.cat((t_rot * c + torch.cat((-x2, x1), dim=-1) * s, t_pass), dim=-1)
-
-        q_ref, k_ref = _ref_rope(q_r), _ref_rope(k_r)
-        self.assertGreater(
-            F.cosine_similarity(q_tl.float().flatten(), q_ref.float().flatten(), dim=0).item(),
-            0.9999,
-        )
-        self.assertGreater(
-            F.cosine_similarity(k_tl.float().flatten(), k_ref.float().flatten(), dim=0).item(),
-            0.9999,
-        )
-        self.assertTrue(torch.equal(v_tl, v_r.contiguous()))
-
-        # 3) AudioVAE Set V3 (UpSample1d k=12, s=2) vs exact CPU FP32 reference across edge lengths
+    def test_audio_vae_upsample1d_patch_matches_cpu_reference(self):
         up_cpu = UpSample1d(ratio=2, kernel_size=12)
-        k_up = compile_ascend_kernel(make_upsample1d_k12_s2(BT=512))
-        sh_a, sh_b = build_shift_tables_6(self.dev)
-        w_eo = build_polyphase_weights(up_cpu.filter, self.dev)
+        up_npu = UpSample1d(ratio=2, kernel_size=12).to(self.dev)
+        wrapper = nn.Module()
+        wrapper.up = up_npu
 
-        for L in (1, 2, 3, 7, 511, 512, 513, 1035):
-            x_cpu = torch.randn(2, 16, L, dtype=torch.float32)
-            ref_cpu = up_cpu(x_cpu)
-            x_npu = x_cpu.to(self.dev)
-            N = 2 * 16
-            l_blk = (L + 511) // 512
-            l_pad = l_blk * 512
-            pad_r = (l_pad - L) + 64
-            xp = F.pad(x_npu.view(N, L), (3, pad_r), mode="replicate")
-            y = torch.empty(N, 2 * l_pad, device=self.dev, dtype=torch.float32)
-            k_up(xp, w_eo, sh_a, sh_b, y, N, l_blk)
-            torch.npu.synchronize()
-            out_cpu = y[:, : 2 * L].reshape(2, 16, 2 * L).cpu()
-            max_abs = (out_cpu - ref_cpu).abs().max().item()
-            self.assertLess(max_abs, 2e-5, f"UpSample1d mismatch at L={L}: {max_abs}")
+        rt = vae_opt._install_audio_vae_arch35(wrapper, precompile=False)
+        self.assertEqual(rt.patched_audio_upsamples, 1)
+
+        with torch.no_grad():
+            for length in (1, 7, 511, 513):
+                x_cpu = torch.randn(2, 16, length, dtype=torch.float32)
+                ref = up_cpu(x_cpu)
+                out = wrapper.up(x_cpu.to(self.dev)).cpu()
+                self.assertLess((out - ref).abs().max().item(), 2e-5)
+        self.assertIsNotNone(rt.up_sh_a)
+
+        vae_opt.uninstall_minimax_h3_vae_npu_arch35(wrapper)
+        self.assertFalse(hasattr(wrapper.up, "_orig_arch35_forward"))
 
 
 if __name__ == "__main__":
