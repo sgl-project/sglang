@@ -631,7 +631,7 @@ export ASCEND_NPU_PHY_ID=xxx
 
 On A3 and 950PR/DT Series, Mooncake with TENT and MemFabric transfers KV cache between the prefill and decode services. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#memfabric-hybrid) on each node and ensure the service process can load the MemFabric library `libmf_smem.so`.
 
-The example uses `device_sdma` on A3. On 950PR/DT Series, use the `MF_PROTOCOL` value listed for your device in [MemFabric Hybrid hardware support](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/).
+The A3 example uses `device_sdma`. For a 950PR/DT Series (A5) example with `MF_PROTOCOL=device_urma`, select that hardware tab in the [DeepSeek-V4.1-Flash Mooncake PD tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash#mooncake-pd-disaggregation). Check the protocols supported by your device in [MemFabric Hybrid hardware support](https://memfabric-hybrid.readthedocs.io/zh-cn/latest/wiki/user_guide/basic_configuration/hardware_support/).
 
 1. Select the Mooncake transfer backend in both the prefill and decode launch commands.
 

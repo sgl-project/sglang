@@ -51,6 +51,8 @@ For Mamba state caching, SGLang includes an [NPU L2 test for Kimi-K3](https://gi
 
 This example adds Mooncake Store as the L3 tier for a colocated Ascend A3 service. It uses a dedicated Store transfer engine with TENT and MemFabric `device_sdma`. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#memfabric-hybrid) for the Mooncake MemFabric build, MemFabric-Hybrid, and the kernels for your device. Make sure each worker can load `libmf_smem.so` and `mooncake_master` is available on the master host.
 
+For a 950PR/DT Series (A5) Mooncake Store example with `protocol` set to `tcp`, see [HiCache with Mooncake storage in the DeepSeek-V4.1-Flash tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash#hicache-with-mooncake-storage).
+
 1. Start the Store master on a host that each SGLang worker can reach. The address in `--rpc_address` is the listen address. Point clients to a reachable IP or hostname and the same RPC port.
 
    ```bash
