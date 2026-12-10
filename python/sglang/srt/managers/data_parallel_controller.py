@@ -1206,12 +1206,15 @@ class DataParallelController:
         """Drain the sockets in bounded turns, so neither starves the other.
         Each turn also expires parked copies (rate-limited inside) and drains
         the load reports (non-blocking), so a busy ingress delays neither."""
+        # Chosen once per wake-up; each turn only expires and drains.
+        binder = self.rank_binder
+        reader = self.load_snapshot_reader if self._drains_load_reports() else None
         more = True
         while more:
-            if self.rank_binder is not None:
-                self.rank_binder.expire()
-            if self._drains_load_reports():
-                self.load_snapshot_reader.poll()
+            if binder is not None:
+                binder.expire()
+                if reader is not None:
+                    reader.poll()
             more = self._drain(self.recv_from_tokenizer, self._dispatch_from_tokenizer)
             if self.recv_rank_bind is not None:
                 more = self._drain(self.recv_rank_bind, self.handle_rank_bind) or more
