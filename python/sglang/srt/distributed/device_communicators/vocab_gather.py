@@ -141,13 +141,19 @@ class NVLinkVocabGather(VocabGather):
     def gather_stacked(self, local: torch.Tensor) -> torch.Tensor:
         # Compact argmax partials need rank-major output, no symmetric pull buffer.
         if (
-            local.is_contiguous()
-            and local.data_ptr() % 16 == 0
-            and local.shape[1] * local.element_size() % 16 == 0
+            local.shape[1] * local.element_size() % 16 == 0
             and local.nbytes <= self.slot_bytes
         ):
             return self._push_stacked(local)
         return self.fallback.gather_stacked(local)
+
+    @staticmethod
+    def _kernel_input(local: torch.Tensor) -> torch.Tensor:
+        # Storage offsets and strides can differ across ranks. Fix them locally
+        # so every rank still enters the same collective.
+        if local.is_contiguous() and local.data_ptr() % 16 == 0:
+            return local
+        return local.clone(memory_format=torch.contiguous_format)
 
     def _push(self, local: torch.Tensor) -> torch.Tensor:
         return self._unstack(self._push_stacked(local))
@@ -159,13 +165,15 @@ class NVLinkVocabGather(VocabGather):
         gathered = torch.empty(
             (self.world_size * rows, width), dtype=local.dtype, device=local.device
         )
-        nvlink_comm.all_gather_push(self.comm, local, gathered)
+        nvlink_comm.all_gather_push(self.comm, self._kernel_input(local), gathered)
         return gathered
 
     def _pull(self, local: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         from sglang.kernels.ops.communication import nvlink_comm
 
-        nvlink_comm.all_gather_pull(self.comm, local, out, out_mc_ptr=self.pull_mc_ptr)
+        nvlink_comm.all_gather_pull(
+            self.comm, self._kernel_input(local), out, out_mc_ptr=self.pull_mc_ptr
+        )
         full = self._unstack(out)
         # the transpose copies except at one row, where it would alias the
         # shared buffer that the next call overwrites
