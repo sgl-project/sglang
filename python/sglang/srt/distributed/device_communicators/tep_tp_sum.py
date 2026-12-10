@@ -1,0 +1,38 @@
+"""TP sum of small bf16 partials on TensorRT-LLM's Lamport one-shot (GB300 TEP decode).
+
+The attention / GDN / draft out-projection partials of a 4-rank TEP group, 1-16 rows of hidden
+2560, go through kernels/ops/trtllm_cute/tep_allreduce.build_tp_sum with the dependents released
+right after its PDL wait. Captured calls only (eager keeps the stock path); the slot is the
+captured call count mod 3. The workspace is built at the first eligible eager call, which every
+rank makes.
+"""
+import torch
+
+_MAX_ROWS = 16
+_STATE = {"op": None, "calls": 0}
+
+
+def all_reduce(group, x):
+    """The summed tensor, or None when the stock all-reduce should run."""
+    if not (group.world_size == 4 and x.dtype is torch.bfloat16 and x.dim() == 2
+            and x.shape[1] == 2560 and 1 <= x.shape[0] <= _MAX_ROWS):
+        return None
+    import torch.distributed as dist
+
+    from sglang.srt.layers.dp_attention import is_sm103_tep
+
+    if not is_sm103_tep() or dist.get_world_size() != 4 or group.rank_in_group != dist.get_rank():
+        return None
+    from sglang.kernels.ops.trtllm_cute import tep_allreduce
+
+    capturing = torch.cuda.is_current_stream_capturing()
+    if _STATE["op"] is None:
+        if capturing:
+            return None
+        _STATE["op"] = tep_allreduce.build_tp_sum(dist.get_rank(), True, early=True)
+    if not capturing:
+        return None
+    x = x.contiguous()
+    slot = _STATE["calls"] % tep_allreduce.SLOTS
+    _STATE["calls"] += 1
+    return _STATE["op"](x, slot)
