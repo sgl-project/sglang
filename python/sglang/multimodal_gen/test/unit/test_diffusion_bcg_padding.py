@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     _map_tensors,
     _signature_kwargs,
 )
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.layers.attention import (
     DynamicVarlenMaskMeta,
     build_varlen_mask_meta,
@@ -31,6 +32,9 @@ from sglang.multimodal_gen.runtime.models.dits.ming_image import (
 )
 from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
     _attn_mask_meta_local_pad,
+)
+from sglang.multimodal_gen.runtime.pipelines.sana_video import (
+    SanaVideoDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.stages import (
@@ -932,13 +936,273 @@ class TestDiffusionBCGPadding(unittest.TestCase):
             "other_kwargs": {"preserved": True},
         }
 
+    def test_sana_video_single_entry_prepares_conditioning_once(self):
+        prompt_keys = (
+            "encoder_hidden_states",
+            "encoder_attention_mask",
+            "encoder_hidden_states_mask",
+        )
+        tensor_keys = ("hidden_states", *prompt_keys, "timestep")
+        for pos_width, neg_width in ((64, 64), (300, 64)):
+            with self.subTest(pos_width=pos_width, neg_width=neg_width):
+                batch = SimpleNamespace(do_classifier_free_guidance=True)
+                pos_cond_kwargs = self._sana_kwargs(pos_width)
+                neg_cond_kwargs = self._sana_kwargs(neg_width)
+                original_kwargs = (pos_cond_kwargs, neg_cond_kwargs)
+                original_widths = (pos_width, neg_width)
+                original_snapshots = tuple(
+                    {
+                        key: bcg_utils.first_tensor(kwargs[key]).clone()
+                        for key in tensor_keys
+                    }
+                    for kwargs in original_kwargs
+                )
+                original_keys = tuple(tuple(kwargs) for kwargs in original_kwargs)
+                original_prompt_values = tuple(
+                    {key: kwargs[key] for key in prompt_keys}
+                    for kwargs in original_kwargs
+                )
+                original_other_kwargs = tuple(
+                    kwargs["other_kwargs"] for kwargs in original_kwargs
+                )
+                cfg_policy_builder = CFGPolicy()
+                image_kwargs = {}
+                ctx = SimpleNamespace(
+                    image_kwargs=image_kwargs,
+                    pos_cond_kwargs=pos_cond_kwargs,
+                    neg_cond_kwargs=neg_cond_kwargs,
+                    cfg_policy=cfg_policy_builder.build(
+                        batch, image_kwargs, pos_cond_kwargs, neg_cond_kwargs
+                    ),
+                )
+                server_args = SimpleNamespace(
+                    enable_breakable_cuda_graph=True,
+                    pipeline_config=SimpleNamespace(cfg_policy=cfg_policy_builder),
+                )
+                stage = SanaVideoDenoisingStage.__new__(SanaVideoDenoisingStage)
+                runner = _FakeBCGRunner(max_entries=1)
+                expected_padding_calls = 3 * (pos_width == 64) + 3 * (
+                    neg_width == 64
+                )
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"SGLANG_DIFFUSION_BCG_MAX_ENTRIES": "1"},
+                    ),
+                    patch.object(
+                        bcg_utils,
+                        "pad_tensor_dim",
+                        wraps=bcg_utils.pad_tensor_dim,
+                    ) as pad_spy,
+                    patch.object(
+                        DenoisingStage,
+                        "_prepare_denoising_loop",
+                        return_value=ctx,
+                    ),
+                ):
+                    prepared_ctx = stage._prepare_denoising_loop(batch, server_args)
+                    self.assertIs(prepared_ctx, ctx)
+                    self.assertEqual(pad_spy.call_count, expected_padding_calls)
+
+                    prepared_kwargs = (
+                        ctx.pos_cond_kwargs,
+                        ctx.neg_cond_kwargs,
+                    )
+                    for kwargs, original, snapshot, original_width in zip(
+                        prepared_kwargs,
+                        original_kwargs,
+                        original_snapshots,
+                        original_widths,
+                        strict=True,
+                    ):
+                        self.assertEqual(
+                            kwargs["encoder_hidden_states"].shape[1], 300
+                        )
+                        self.assertIsInstance(
+                            kwargs["encoder_hidden_states_mask"], list
+                        )
+                        self.assertIs(
+                            kwargs["hidden_states"], original["hidden_states"]
+                        )
+                        self.assertIs(kwargs["timestep"], original["timestep"])
+                        self.assertIs(
+                            kwargs["other_kwargs"], original["other_kwargs"]
+                        )
+                        for key in prompt_keys:
+                            original_tensor = bcg_utils.first_tensor(original[key])
+                            prepared_tensor = bcg_utils.first_tensor(kwargs[key])
+                            self.assertEqual(prepared_tensor.shape[1], 300)
+                            self.assertEqual(prepared_tensor.dtype, original_tensor.dtype)
+                            self.assertEqual(
+                                prepared_tensor.device, original_tensor.device
+                            )
+                            if original_width == 64:
+                                self.assertIsNot(prepared_tensor, original_tensor)
+                                torch.testing.assert_close(
+                                    prepared_tensor[:, :64], snapshot[key]
+                                )
+                                self.assertFalse(prepared_tensor[:, 64:].any())
+                            else:
+                                self.assertIs(prepared_tensor, original_tensor)
+
+                    self.assertEqual(len(ctx.cfg_policy.branches), 2)
+                    for branch, kwargs in zip(
+                        ctx.cfg_policy.branches, prepared_kwargs, strict=True
+                    ):
+                        for key in prompt_keys:
+                            self.assertIs(
+                                bcg_utils.first_tensor(branch.kwargs[key]),
+                                bcg_utils.first_tensor(kwargs[key]),
+                            )
+
+                    with (
+                        self._patch_buckets(128, 256, 512),
+                        patch(
+                            "sglang.multimodal_gen.runtime.managers.forward_context.get_forward_context",
+                            return_value=SimpleNamespace(
+                                forward_batch=SimpleNamespace(is_warmup=True)
+                            ),
+                        ),
+                    ):
+                        for _ in range(2):
+                            for branch in ctx.cfg_policy.branches:
+                                self.assertTrue(
+                                    stage._bcg_run(
+                                        runner,
+                                        branch.kwargs,
+                                        self.sana_video_model,
+                                    )
+                                )
+                                self.assertEqual(
+                                    runner.last_kwargs[
+                                        "encoder_hidden_states"
+                                    ].shape[1],
+                                    300,
+                                )
+
+                    self.assertEqual(runner.graph_capture_calls, 1)
+                    self.assertEqual(len(runner.captures), 1)
+                    self.assertEqual(runner.eviction_calls, 0)
+                    captured_kwargs = next(iter(runner.captures.values()))
+                    for key in prompt_keys:
+                        self.assertEqual(
+                            bcg_utils.first_tensor(captured_kwargs[key]).shape[1],
+                            300,
+                        )
+
+                    capture_calls = runner.capture_calls
+                    with (
+                        self._patch_buckets(128, 256, 512),
+                        patch(
+                            "sglang.multimodal_gen.runtime.managers.forward_context.get_forward_context",
+                            return_value=SimpleNamespace(
+                                forward_batch=SimpleNamespace(is_warmup=False)
+                            ),
+                        ),
+                    ):
+                        for _ in range(2):
+                            for branch in ctx.cfg_policy.branches:
+                                self.assertTrue(
+                                    stage._bcg_run(
+                                        runner,
+                                        branch.kwargs,
+                                        self.sana_video_model,
+                                    )
+                                )
+                                self.assertEqual(
+                                    runner.last_kwargs[
+                                        "encoder_hidden_states"
+                                    ].shape[1],
+                                    300,
+                                )
+
+                    self.assertEqual(runner.capture_calls, capture_calls)
+                    self.assertEqual(pad_spy.call_count, expected_padding_calls)
+                    for (
+                        original,
+                        snapshot,
+                        width,
+                        keys,
+                        prompt_values,
+                        other_kwargs,
+                    ) in zip(
+                        original_kwargs,
+                        original_snapshots,
+                        original_widths,
+                        original_keys,
+                        original_prompt_values,
+                        original_other_kwargs,
+                        strict=True,
+                    ):
+                        self.assertEqual(tuple(original), keys)
+                        self.assertIs(original["other_kwargs"], other_kwargs)
+                        for key in tensor_keys:
+                            if key in prompt_keys:
+                                self.assertIs(original[key], prompt_values[key])
+                            original_tensor = bcg_utils.first_tensor(original[key])
+                            if key in prompt_keys:
+                                self.assertEqual(original_tensor.shape[1], width)
+                            torch.testing.assert_close(
+                                original_tensor, snapshot[key]
+                            )
+
+    def test_sana_video_single_entry_preparation_gate(self):
+        for enable_bcg, max_entries in ((False, 1), (True, 32), (True, 0)):
+            with self.subTest(enable_bcg=enable_bcg, max_entries=max_entries):
+                batch = SimpleNamespace(do_classifier_free_guidance=True)
+                pos_cond_kwargs = self._sana_kwargs(64)
+                neg_cond_kwargs = self._sana_kwargs(64)
+                cfg_policy_builder = CFGPolicy()
+                image_kwargs = {}
+                original_policy = cfg_policy_builder.build(
+                    batch, image_kwargs, pos_cond_kwargs, neg_cond_kwargs
+                )
+                ctx = SimpleNamespace(
+                    image_kwargs=image_kwargs,
+                    pos_cond_kwargs=pos_cond_kwargs,
+                    neg_cond_kwargs=neg_cond_kwargs,
+                    cfg_policy=original_policy,
+                )
+                server_args = SimpleNamespace(
+                    enable_breakable_cuda_graph=enable_bcg,
+                    pipeline_config=SimpleNamespace(cfg_policy=cfg_policy_builder),
+                )
+                stage = SanaVideoDenoisingStage.__new__(SanaVideoDenoisingStage)
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "SGLANG_DIFFUSION_BCG_MAX_ENTRIES": str(max_entries)
+                        },
+                    ),
+                    patch.object(
+                        bcg_utils,
+                        "pad_tensor_dim",
+                        wraps=bcg_utils.pad_tensor_dim,
+                    ) as pad_spy,
+                    patch.object(
+                        DenoisingStage,
+                        "_prepare_denoising_loop",
+                        return_value=ctx,
+                    ),
+                ):
+                    prepared_ctx = stage._prepare_denoising_loop(batch, server_args)
+
+                self.assertIs(prepared_ctx, ctx)
+                self.assertIs(ctx.pos_cond_kwargs, pos_cond_kwargs)
+                self.assertIs(ctx.neg_cond_kwargs, neg_cond_kwargs)
+                self.assertIs(ctx.cfg_policy, original_policy)
+                self.assertEqual(pad_spy.call_count, 0)
+
     def test_sana_video_warmup_respects_bcg_cache_capacity(self):
         prompt_keys = (
             "encoder_hidden_states",
             "encoder_attention_mask",
             "encoder_hidden_states_mask",
         )
-        for max_entries in (1, 32, 0):
+        for max_entries in (32, 0):
             with patch.dict(
                 os.environ,
                 {"SGLANG_DIFFUSION_BCG_MAX_ENTRIES": str(max_entries)},
@@ -971,17 +1235,6 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                                     runner, warmup_kwargs, self.sana_video_model
                                 )
                             )
-                            if max_entries == 1:
-                                # Both warmup widths and later steps reuse 300.
-                                repeat_width = 300 if initial_width == 64 else 64
-                                for _ in range(2):
-                                    self.assertTrue(
-                                        self.stage._bcg_run(
-                                            runner,
-                                            self._sana_kwargs(repeat_width),
-                                            self.sana_video_model,
-                                        )
-                                    )
 
                         captured_by_width = {
                             bcg_utils.first_tensor(
@@ -989,44 +1242,35 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                             ).shape[1]: kwargs
                             for kwargs in runner.captures.values()
                         }
-                        expected_widths = {300} if max_entries == 1 else {64, 300}
-                        self.assertEqual(set(captured_by_width), expected_widths)
-                        self.assertEqual(len(runner.captures), len(expected_widths))
-                        self.assertEqual(
-                            runner.graph_capture_calls, len(expected_widths)
-                        )
+                        self.assertEqual(set(captured_by_width), {64, 300})
+                        self.assertEqual(len(runner.captures), 2)
+                        self.assertEqual(runner.graph_capture_calls, 2)
                         self.assertEqual(runner.eviction_calls, 0)
 
-                        checked_width = (
-                            300 if max_entries == 1 or initial_width == 64 else 64
-                        )
-                        checked_kwargs = captured_by_width[checked_width]
+                        alternate_width = 300 if initial_width == 64 else 64
+                        alternate_kwargs = captured_by_width[alternate_width]
                         self.assertIsInstance(
-                            checked_kwargs["encoder_hidden_states_mask"], list
+                            alternate_kwargs["encoder_hidden_states_mask"], list
                         )
                         self.assertIs(
-                            checked_kwargs["hidden_states"],
+                            alternate_kwargs["hidden_states"],
                             warmup_kwargs["hidden_states"],
                         )
                         self.assertIs(
-                            checked_kwargs["other_kwargs"],
+                            alternate_kwargs["other_kwargs"],
                             warmup_kwargs["other_kwargs"],
                         )
                         for key in prompt_keys:
                             original = original_tensors[key]
-                            captured = bcg_utils.first_tensor(checked_kwargs[key])
+                            captured = bcg_utils.first_tensor(alternate_kwargs[key])
                             self.assertEqual(
-                                captured.shape[1],
-                                300 if max_entries == 1 else checked_width,
+                                captured.shape[1], alternate_width
                             )
                             self.assertEqual(captured.dtype, original.dtype)
                             self.assertEqual(captured.device, original.device)
                             if initial_width == 64:
                                 torch.testing.assert_close(captured[:, :64], original)
-                                if captured.shape[1] == 300:
-                                    self.assertFalse(captured[:, 64:].any())
-                            elif max_entries == 1:
-                                torch.testing.assert_close(captured, original)
+                                self.assertFalse(captured[:, 64:].any())
                             else:
                                 torch.testing.assert_close(captured, original[:, :64])
 
@@ -1070,21 +1314,13 @@ class TestDiffusionBCGPadding(unittest.TestCase):
                                     replay = bcg_utils.first_tensor(
                                         runner.last_kwargs[key]
                                     )
-                                    replay_width = (
-                                        300 if max_entries == 1 else serving_width
-                                    )
                                     self.assertEqual(original.shape[1], serving_width)
                                     torch.testing.assert_close(
                                         original, serving_snapshots[key]
                                     )
-                                    self.assertEqual(replay.shape[1], replay_width)
+                                    self.assertEqual(replay.shape[1], serving_width)
                                     self.assertEqual(replay.dtype, original.dtype)
                                     self.assertEqual(replay.device, original.device)
-                                    if max_entries == 1 and serving_width == 64:
-                                        torch.testing.assert_close(
-                                            replay[:, :64], original
-                                        )
-                                        self.assertFalse(replay[:, 64:].any())
                         self.assertEqual(runner.capture_calls, capture_count)
 
     def test_generic_qwen_warmup_keeps_existing_buckets(self):

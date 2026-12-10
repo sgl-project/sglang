@@ -5,6 +5,10 @@ from dataclasses import replace
 
 import torch
 
+from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders.sana_video import (
+    pad_sana_video_prompt_to_default_width,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
@@ -186,6 +190,40 @@ class SanaVideoTextEncodingStage(TextEncodingStage):
 
 
 class SanaVideoDenoisingStage(DenoisingStage):
+    def _prepare_denoising_loop(self, batch: Req, server_args: ServerArgs):
+        ctx = super()._prepare_denoising_loop(batch, server_args)
+
+        if (
+            not server_args.enable_breakable_cuda_graph
+            or envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES != 1
+        ):
+            return ctx
+
+        pos_cond_kwargs = pad_sana_video_prompt_to_default_width(
+            ctx.pos_cond_kwargs
+        )
+        neg_cond_kwargs = (
+            pad_sana_video_prompt_to_default_width(ctx.neg_cond_kwargs)
+            if batch.do_classifier_free_guidance
+            else ctx.neg_cond_kwargs
+        )
+
+        if (
+            pos_cond_kwargs is ctx.pos_cond_kwargs
+            and neg_cond_kwargs is ctx.neg_cond_kwargs
+        ):
+            return ctx
+
+        ctx.pos_cond_kwargs = pos_cond_kwargs
+        ctx.neg_cond_kwargs = neg_cond_kwargs
+        ctx.cfg_policy = server_args.pipeline_config.cfg_policy.build(
+            batch,
+            ctx.image_kwargs,
+            pos_cond_kwargs,
+            neg_cond_kwargs,
+        )
+        return ctx
+
     def set_profile_stage_name(self, stage_name: str) -> None:
         # Keep legacy profiler labels alongside the registered denoising_stage name.
         if stage_name == type(self).__name__:

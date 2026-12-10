@@ -34,22 +34,7 @@ def is_sana_video_transformer(current_model: Any, call_kwargs: dict) -> bool:
 def keep_sana_video_prompt_shape(
     call_kwargs: dict, _current_model: Any, _buckets: tuple[int, ...]
 ) -> dict:
-    """Keep both SANA widths, except use width 300 for one-entry caches.
-
-    Generic buckets add cross-attention work and signatures the text stage does
-    not use. The one-entry cache can retain only the shared width-300 graph.
-    """
-    embeddings = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
-    if (
-        envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES == 1
-        and torch.is_tensor(embeddings)
-        and embeddings.ndim == 3
-        and embeddings.shape[1] == _COMPACT_PROMPT_LENGTH
-    ):
-        resized = _resize_sana_video_prompt_kwargs(
-            call_kwargs, _COMPACT_PROMPT_LENGTH, _DEFAULT_PROMPT_LENGTH
-        )
-        return call_kwargs if resized is None else resized
+    """Preserve the prompt width prepared by the SANA denoising stage."""
     return call_kwargs
 
 
@@ -94,6 +79,16 @@ def _resize_sana_video_prompt_kwargs(
             return None
         out[key] = _resize_nested_prompt_dim(value, source, target)
     return out
+
+
+def pad_sana_video_prompt_to_default_width(call_kwargs: dict) -> dict:
+    """Pad compact SANA conditioning once before single-entry BCG execution."""
+    resized = _resize_sana_video_prompt_kwargs(
+        call_kwargs,
+        _COMPACT_PROMPT_LENGTH,
+        _DEFAULT_PROMPT_LENGTH,
+    )
+    return call_kwargs if resized is None else resized
 
 
 def sana_video_warmup_kwargs(call_kwargs: dict, _current_model: Any) -> dict | None:
