@@ -326,7 +326,7 @@ A detector written from scratch instead of reusing this package must implement t
 | JSON schema and regex grammars | Verified | Grammar masking runs before watermark selection; strict outputs remain valid and detectable. |
 | Streaming chat completions | Verified | Streaming and non-streaming requests use the same watermark state and token selection. |
 | Parallel sampling (`n > 1`) | Verified | Each generated choice owns independent request state and history. |
-| Output log probabilities | Verified | Ordinary and speculative decode report the pre-watermark target distribution. Logits are cloned only for requests that ask for log probabilities. |
+| Output log probabilities | Verified | Ordinary and speculative decode report the pre-watermark target distribution. Logits are cloned for requests that ask for log probabilities and for entropy-gated (`max_probability < 1.0`) block verification. |
 | Top-k, top-p, and min-p | Verified | The selector reproduces SGLang's combined truncation support before keyed selection. |
 | Maximum-probability gate | Verified | Positions above `max_probability` use ordinary sampling and do not consume the repeated-context budget. |
 | Logit bias and frequency, presence, and repetition penalties | Verified | These transforms run before watermark selection. |
@@ -340,9 +340,9 @@ A detector written from scratch instead of reusing this package must implement t
 | EAGLE and EAGLE3 speculative decoding | Verified | Tree nodes use their own ancestor-derived contexts. |
 | NEXTN speculative decoding | Verified | NEXTN resolves to the EAGLE verification path. |
 | DSPARK speculative decoding | Verified | Verify rows form a linear chain; each row's context is the committed tail followed by the earlier draft tokens. On a forced row, DSPARK's rejection-sampling accept, with or without block verification, emits exactly the watermarked token. |
-| DFLASH speculative decoding | Supported | Use a CUDA build with sampled verification and the default acceptance thresholds of 1. The target selects the marked token at each eligible row. Only committed draft tokens and the bonus token advance the watermark state. DFLASH requires `min_p=0`. |
+| DFLASH speculative decoding | Supported | Use a CUDA build with sampled verification and the default acceptance thresholds of 1. The target selects the marked token at each eligible row. Only committed draft tokens and the bonus token advance the watermark state. Built-in speculative decoding requires `min_p=0`. |
 | Pipeline-parallel speculative decoding | Rejected | Startup validation fails closed. |
-| Other speculative algorithms | Rejected | Startup validation fails closed. |
+| Other speculative algorithms | Rejected unless opted in | Startup validation fails closed unless an external block verifier opts in via `CustomSpecAlgo.supports_watermark_block_verify()`. |
 | `--speculative-use-rejection-sampling` | Rejected | Startup validation fails closed. |
 | Custom logit processors | Rejected | Startup validation fails closed because processor ordering is not defined. |
 | Token-oracle sampling backend | Rejected | Startup validation fails closed because oracle-selected tokens bypass the watermark selector. |

@@ -895,7 +895,7 @@ def prepare_speculative_watermark_contexts_triton(
     req_pool_indices: torch.Tensor,
     draft_tokens: torch.Tensor,
     custom_mask: torch.Tensor,
-    positions: torch.Tensor,
+    positions: torch.Tensor | None,
     context_windows: torch.Tensor,
     watermark_enabled: torch.Tensor,
     top_ks: torch.Tensor,
@@ -910,6 +910,11 @@ def prepare_speculative_watermark_contexts_triton(
     num_rows = batch_size * draft_token_num
     if num_rows == 0:
         return
+    if full_mask and positions is None:
+        raise ValueError("full_mask watermark verification requires positions")
+    draft_tokens = draft_tokens.contiguous()
+    custom_mask = custom_mask.contiguous()
+    positions_arg = draft_tokens if positions is None else positions.contiguous()
     _speculative_context_hash_kernel[(num_rows,)](
         token_history,
         lengths,
@@ -917,7 +922,7 @@ def prepare_speculative_watermark_contexts_triton(
         req_pool_indices,
         draft_tokens,
         custom_mask,
-        positions,
+        positions_arg,
         context_windows,
         output_context_hashes,
         output_context_lengths,
@@ -955,6 +960,8 @@ def record_speculative_watermark_contexts_triton(
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
         return
+    accept_indices = accept_indices.contiguous()
+    accept_lens = accept_lens.contiguous()
     _record_speculative_contexts_kernel[(batch_size,)](
         watermarked_context_hashes,
         num_watermarked_contexts,
@@ -980,6 +987,8 @@ def append_speculative_watermark_tokens_triton(
     batch_size = req_pool_indices.shape[0]
     if batch_size == 0:
         return
+    accept_tokens = accept_tokens.contiguous()
+    accept_lens = accept_lens.contiguous()
     _append_speculative_watermark_tokens_kernel[(batch_size,)](
         token_history,
         lengths,

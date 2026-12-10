@@ -680,6 +680,8 @@ def synthid_project_state_triton(
             f"and verify width <= {MAX_CHAIN_WIDTH}."
         )
 
+    verify_tokens = verify_tokens.contiguous()
+    slot_indices = slot_indices.contiguous()
     context_hashes = torch.empty(
         batch_size * verify_width,
         dtype=torch.int64,
@@ -731,6 +733,10 @@ def synthid_commit_state_triton(
         raise ValueError(
             f"The SynthID state commit supports at most {MAX_CHAIN_WIDTH} tokens."
         )
+    token_ids = token_ids.contiguous()
+    slot_indices = slot_indices.contiguous()
+    if lengths is not None:
+        lengths = lengths.contiguous()
 
     _synthid_commit_state_kernel[(token_ids.shape[0],)](
         token_ids,

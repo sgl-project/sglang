@@ -195,6 +195,7 @@ class SpeculativeAlgorithm(Enum):
         return self.is_dflash_family()
 
     def supports_watermark_block_verify(self) -> bool:
+        """Whether this algorithm supports both Gumbel and SynthID block verification."""
         return self.is_dflash()
 
     def supports_sampling_barrier(self) -> bool:

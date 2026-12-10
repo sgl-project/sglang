@@ -275,30 +275,33 @@ class WatermarkState:
         req_pool_indices: torch.Tensor,
         draft_tokens: torch.Tensor,
         custom_mask: torch.Tensor,
-        positions: torch.Tensor,
+        positions: Optional[torch.Tensor],
         draft_token_num: int,
         full_mask: bool,
         context_windows: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size = req_pool_indices.shape[0]
+        device = draft_tokens.device
         draft_tokens = (
             draft_tokens[: batch_size * draft_token_num]
-            .view(batch_size, draft_token_num)
+            .reshape(batch_size, draft_token_num)
             .to(torch.int32)
-        )
-        positions = positions[: batch_size * draft_token_num].view(
-            batch_size, draft_token_num
         )
 
         if full_mask:
+            if positions is None:
+                raise ValueError("full_mask watermark verification requires positions")
+            positions = positions[: batch_size * draft_token_num].reshape(
+                batch_size, draft_token_num
+            )
             prefix_lengths = positions[:, 0].to(torch.int64)
             request_spans = draft_token_num * (prefix_lengths + draft_token_num)
             request_offsets = torch.cumsum(request_spans, dim=0) - request_spans
-            rows = torch.arange(
-                draft_token_num, dtype=torch.int64, device=positions.device
-            ).view(1, -1, 1)
+            rows = torch.arange(draft_token_num, dtype=torch.int64, device=device).view(
+                1, -1, 1
+            )
             columns = torch.arange(
-                draft_token_num, dtype=torch.int64, device=positions.device
+                draft_token_num, dtype=torch.int64, device=device
             ).view(1, 1, -1)
             tree_indices = (
                 request_offsets.view(-1, 1, 1)
@@ -317,7 +320,7 @@ class WatermarkState:
         )
         base_contexts = base_contexts.unsqueeze(1).expand(-1, draft_token_num, -1)
         base_valid = (
-            torch.arange(self.context_window, device=positions.device).view(1, 1, -1)
+            torch.arange(self.context_window, device=device).view(1, 1, -1)
             < base_lengths.view(-1, 1, 1)
         ).expand(-1, draft_token_num, -1)
         ancestor_tokens = (
@@ -331,9 +334,9 @@ class WatermarkState:
             total_lengths,
             context_windows.view(-1, 1).expand(-1, draft_token_num),
         ).to(torch.int32)
-        output_positions = torch.arange(
-            self.context_window, device=positions.device
-        ).view(1, 1, -1)
+        output_positions = torch.arange(self.context_window, device=device).view(
+            1, 1, -1
+        )
         desired_ranks = (
             (total_lengths - context_lengths.to(total_lengths.dtype)).unsqueeze(-1)
             + output_positions
@@ -446,7 +449,7 @@ class WatermarkState:
         req_pool_indices: torch.Tensor,
         draft_tokens: torch.Tensor,
         custom_mask: torch.Tensor,
-        positions: torch.Tensor,
+        positions: Optional[torch.Tensor],
         sampling_info: SamplingBatchInfo,
         draft_token_num: int,
         full_mask: bool,

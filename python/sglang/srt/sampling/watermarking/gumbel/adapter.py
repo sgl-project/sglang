@@ -336,7 +336,9 @@ class GumbelVerify(VerifyWatermark):
             logits = logits.contiguous()
         draft_token_num = verify_rows.width
         draft_tokens = verify_rows.draft_tokens.reshape(-1)
-        positions = verify_rows.positions.reshape(-1)
+        positions = (
+            None if verify_rows.positions is None else verify_rows.positions.reshape(-1)
+        )
         custom_mask = verify_rows.custom_mask
         if verify_rows.is_block:
             batch_size = verify_rows.draft_tokens.shape[0]

@@ -395,7 +395,11 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         raise ValueError(
             f"--watermark-algorithm synthid does not support speculative algorithm {algorithm.name}"
         )
-    if cfg.speculative_num_draft_tokens > MAX_CHAIN_WIDTH:
+    from sglang.srt.arg_groups.model_override_base import record_of
+    from sglang.srt.arg_groups.overrides import max_speculative_num_draft_tokens
+
+    max_draft_tokens = max_speculative_num_draft_tokens(record_of(cfg))
+    if max_draft_tokens is None or max_draft_tokens > MAX_CHAIN_WIDTH:
         raise ValueError(
             "--watermark-algorithm synthid supports at most "
             f"{MAX_CHAIN_WIDTH} --speculative-num-draft-tokens"
