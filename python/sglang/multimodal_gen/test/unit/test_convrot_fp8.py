@@ -50,13 +50,12 @@ _JIT_MODULE = "sglang.multimodal_gen.runtime.layers.quantization.convrot_fp8_jit
 _QWEN_MODULE = "sglang.multimodal_gen.runtime.models.dits.qwen_image"
 _LOAD_JIT_KERNEL = f"{_JIT_MODULE}._load_jit_kernel"
 _SP_WORLD_SIZE = f"{_QWEN_MODULE}.get_sp_world_size"
-_QKV_NAMES = ("to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj")
 
 
-def _spy(name):
-    """A recording pass-through for the kernel op `name` as the method module
+def _spy(fn):
+    """A recording pass-through for the kernel op `fn` as the method module
     calls it: launch counts hold whichever helper a model reaches the op through."""
-    return patch.object(convrot_fp8_jit, name, wraps=getattr(convrot_fp8_jit, name))
+    return patch.object(convrot_fp8_jit, fn.__name__, wraps=fn)
 
 
 # Per-layer rel-L2 of W8A8 e4m3 against the BF16 linear on Gaussian operands:
@@ -293,7 +292,7 @@ def test_qwen_feed_forward_takes_the_fused_gelu_input_branch_once():
     gen = torch.Generator(device="cuda").manual_seed(13)
     x = torch.randn(1, 64, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
 
-    with _spy("convrot_fp8_fused_linear") as linear:
+    with _spy(convrot_fp8_jit.convrot_fp8_fused_linear) as linear:
         out, out_bias = ffn.forward_with_bias(x)
     # the up-projection, then the down-projection with the GELU in its rotate
     gelu_inputs = [
@@ -334,8 +333,9 @@ def test_qwen_attention_forward_takes_the_fp8_shared_input_path_once_per_stream(
     projections; a branch that silently falls to the per-layer path keeps the
     output right and triples the rotate launches."""
     attn = _qwen_attention(ConvRotFp8Config(), device="cuda")
-    for i, name in enumerate(_QKV_NAMES):
-        _seed_and_quantize(getattr(attn, name), seed=20 + i)
+    text_qkv = (attn.add_q_proj, attn.add_k_proj, attn.add_v_proj)
+    for i, layer in enumerate((attn.to_q, attn.to_k, attn.to_v, *text_qkv)):
+        _seed_and_quantize(layer, seed=20 + i)
     attn.attn = _RecordingAttention()
     attn.to_out = torch.nn.ModuleList([_Passthrough()])
     attn.to_add_out = _Passthrough()
@@ -348,8 +348,8 @@ def test_qwen_attention_forward_takes_the_fp8_shared_input_path_once_per_stream(
         with (
             torch.no_grad(),
             patch(_SP_WORLD_SIZE, return_value=1),
-            _spy("convrot_fp8_rotate_quantize_activation") as rotate,
-            _spy("convrot_fp8_linear_prequant") as gemm,
+            _spy(convrot_fp8_jit.convrot_fp8_rotate_quantize_activation) as rotate,
+            _spy(convrot_fp8_jit.convrot_fp8_linear_prequant) as gemm,
         ):
             out = attn.forward(
                 hidden_states=hidden,
@@ -366,8 +366,7 @@ def test_qwen_attention_forward_takes_the_fp8_shared_input_path_once_per_stream(
     assert launches == (2, 6, 0)
 
     # Without its own flag the attention projects through dits/common.py.
-    for flag in [name for name in vars(attn) if name.startswith("separate_convrot")]:
-        setattr(attn, flag, False)
+    attn.separate_convrot_qkv_proj = False
     common_out, launches = forward()
     assert launches == (2, 6, 0)
     # The per-layer chain: no predicate accepts the layers either.
@@ -475,9 +474,9 @@ def test_qwen_image21_block_stacks_its_folds_on_a_cached_prefix_step(
     # The rotate with the modulation, the GEMM with the residual add, and the
     # two in one linear with the SiLU-mul in its rotate.
     fold_ops = (
-        "convrot_fp8_rotate_quantize_layernorm_scale",
-        "convrot_fp8_fused_linear_residual",
-        "convrot_fp8_fused_linear_gated_residual",
+        convrot_fp8_jit.convrot_fp8_rotate_quantize_layernorm_scale,
+        convrot_fp8_jit.convrot_fp8_fused_linear_residual,
+        convrot_fp8_jit.convrot_fp8_fused_linear_gated_residual,
     )
     replaced = {
         "qknorm_complex_rope_pack_": qknorm_complex_rope_pack_,
@@ -489,7 +488,7 @@ def test_qwen_image21_block_stacks_its_folds_on_a_cached_prefix_step(
         """The block's outputs, the launches of each fold op and of each kernel
         a fold replaces, and whether the pack kernel was handed K and V."""
         with torch.no_grad(), ExitStack() as stack:
-            folds = [stack.enter_context(_spy(name)) for name in fold_ops]
+            folds = [stack.enter_context(_spy(op)) for op in fold_ops]
             pack, *kernels = [
                 stack.enter_context(patch.object(qwen_image21, name, wraps=op))
                 for name, op in replaced.items()

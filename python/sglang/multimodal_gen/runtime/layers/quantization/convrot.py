@@ -4,9 +4,8 @@
 A fused form replaces a quantized linear and the glue around it by one op
 chain with the same bits. Each form is a predicate and an apply function: the
 model asks the predicate at the fusion site and keeps its plain chain where it
-declines. The implementation is the one of the layers' quantization method
-(``convrot_int8_jit`` or ``convrot_fp8_jit``); a form that only the FP8 kernels
-implement declines every other layer.
+declines. It asks on every call: LoRA mounting swaps a layer for a wrapper
+that adds its delta in forward, so an answer taken at construction goes stale.
 """
 
 from __future__ import annotations

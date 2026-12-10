@@ -11,13 +11,10 @@ The ops live in ``sglang.kernels.ops.gemm.convrot_fp8`` and are compiled for
 the local GPU on first use. A missing toolchain or a failed build of either
 module makes the method unavailable; there is no second backend to fall to.
 
-After the method, one block per fused form: a predicate and the apply function
-it guards, which stands in for a layer and the glue around it (shared input,
-activation, norm, residual add, Z-Image q / k norm and RoPE). Each is bitwise
-identical to the chain it replaces and names it in its docstring. The
-shared-input, GELU-input and split-output forms exist on every compile target;
-the others are built for CC 10.3 targets only, and their predicates decline
-elsewhere. Model files reach the forms through ``quantization.convrot``.
+The fused forms below, each a predicate and the apply function it guards, are
+bitwise identical to the chain they replace. The shared-input, GELU-input and
+split-output forms exist on every compile target; the others are built for CC
+10.3 targets only, and their predicates decline elsewhere.
 """
 
 from __future__ import annotations
@@ -141,9 +138,8 @@ def convrot_fp8_capability_reason(capability: tuple[int, int] | None) -> str | N
 
 
 def _load_line(capability: tuple[int, int]) -> str:
-    """The once-per-process load line: the GPU, the compile target of the JIT
-    modules and whether that target carries the CC 10.3-only glue folds. A
-    family or CC 10.0 build without them otherwise reads as a slow kernel."""
+    """The load line names the compile target: a family or CC 10.0 build lacks
+    the CC 10.3-only glue folds and otherwise reads as a slow kernel."""
     target = resolve_compile_arch(None, "convrot_fp8")
     if (target.major, target.minor) == (10, 3):
         folds = "the CC 10.3 glue folds are built"
@@ -287,10 +283,8 @@ class ConvRotFp8JitLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight = layer.weight.data
         if weight.dtype == torch.float8_e4m3fn:
-            # Only this hook produces e4m3 weights here (there is no serialized
-            # format), and it registers weight_scale beside them; a layer that
-            # arrives as e4m3 without one came from an FP8 checkpoint and would
-            # otherwise fail at its first forward.
+            # This hook registers weight_scale beside its e4m3 weights; without
+            # one the layer came from an FP8 checkpoint and would fail in forward.
             if "weight_scale" not in layer._parameters:
                 raise ValueError(
                     "convrot_fp8 quantizes a BF16/FP16 checkpoint at load and "
@@ -413,11 +407,8 @@ def convrot_fp8_shares_input(layers: Sequence[torch.nn.Module]) -> bool:
 def apply_convrot_fp8_shared_input(
     x: torch.Tensor, layers: Sequence[LinearBase]
 ) -> list[torch.Tensor]:
-    """``[layer(x)[0] for layer in layers]`` with ``x`` rotated and quantized once.
-
-    Bitwise identical to applying each layer on its own; see
-    ``convrot_fp8_linear_prequant`` in ``sglang.kernels.ops.gemm.convrot_fp8``.
-    """
+    """``[layer(x)[0] for layer in layers]`` with ``x`` rotated and quantized once;
+    bitwise identical to applying each layer on its own."""
     group_size = layers[0].quant_method.group_size
     x_q, x_scale = convrot_fp8_rotate_quantize_activation(_as_rows(x), group_size)
     return _project(x_q=x_q, x_scale=x_scale, layers=layers, x=x)
@@ -426,12 +417,8 @@ def apply_convrot_fp8_shared_input(
 def apply_convrot_fp8_shared_input_out(
     x: torch.Tensor, layers: Sequence[LinearBase], outs: Sequence[torch.Tensor]
 ) -> None:
-    """Writes ``layer(x)[0]`` into ``out`` for each (layer, out) pair with ``x``
-    rotated and quantized once; ``out`` must be a contiguous BF16 slice shaped
-    like ``layer(x)[0]``, so ``x`` must be BF16 as well (an FP16 ``x`` would
-    have ``layer(x)`` return FP16; use ``apply_convrot_fp8_shared_input`` for
-    it). Bitwise identical to ``apply_convrot_fp8_shared_input`` and to
-    ``layer(x)``."""
+    """``apply_convrot_fp8_shared_input`` written into ``outs``, one contiguous
+    BF16 slice shaped like ``layer(x)[0]`` per layer; ``x`` must be BF16."""
     if x.dtype != torch.bfloat16:
         raise ValueError(
             "apply_convrot_fp8_shared_input_out writes BF16 outputs, so its "
@@ -450,9 +437,7 @@ def convrot_fp8_fuses_gelu_input(layer: torch.nn.Module) -> bool:
 
 def apply_convrot_fp8_gelu_input(layer: LinearBase, x: torch.Tensor) -> torch.Tensor:
     """``layer(F.gelu(x, approximate="tanh"))[0]`` as one op, bitwise identical
-    to the eager GELU followed by the layer for a BF16 ``x`` (an FP16 ``x`` is
-    cast to BF16 before the GELU); see ``convrot_fp8_fused_linear`` in
-    ``sglang.kernels.ops.gemm.convrot_fp8``."""
+    to the eager chain for a BF16 ``x`` (an FP16 ``x`` is cast to BF16 first)."""
     out = convrot_fp8_fused_linear(
         _as_rows(x),
         layer.weight,
@@ -467,15 +452,8 @@ def apply_convrot_fp8_gelu_input(layer: LinearBase, x: torch.Tensor) -> torch.Te
 def convrot_fp8_folds_layernorm_scale(
     layers: Sequence[torch.nn.Module], x: torch.Tensor, scale: torch.Tensor
 ) -> bool:
-    """Whether ``apply_convrot_fp8_layernorm_scale_input`` reproduces
-    ``apply_convrot_fp8_shared_input`` on the tensor
-    ``fused_layernorm_modulate(x, scale, None, eps)`` stores, bit for bit and
-    without a copy.
-
-    ``x`` is the contiguous BF16 ``[B, S, K]`` input of an affine-free
-    LayerNorm over K and ``scale`` its BF16 ``[B, K]`` modulation rows (a
-    strided view of a wider projection qualifies).
-    """
+    """Whether ``apply_convrot_fp8_layernorm_scale_input`` reproduces, bit for
+    bit, the shared-input form on ``fused_layernorm_modulate(x, scale, None, eps)``."""
     if not (
         convrot_fp8_shares_input(layers)
         and convrot_fp8_layernorm_scale_prologue_supported()
@@ -509,12 +487,8 @@ def apply_convrot_fp8_layernorm_scale_input(
     outs: Sequence[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     """``apply_convrot_fp8_shared_input`` on ``LayerNorm(x) * (1 + scale[:, None])``
-    with that tensor computed inside the rotate kernel and never written, for
-    arguments ``convrot_fp8_folds_layernorm_scale`` accepts; see
-    ``convrot_fp8_rotate_quantize_layernorm_scale`` in
-    ``sglang.kernels.ops.gemm.convrot_fp8``. With ``outs`` each projection is
-    written into its contiguous BF16 slice instead, as
-    ``apply_convrot_fp8_shared_input_out`` writes it, and ``outs`` is returned."""
+    formed in the rotate kernel, where ``convrot_fp8_folds_layernorm_scale``
+    holds; ``outs`` as in ``apply_convrot_fp8_shared_input_out``."""
     group_size = layers[0].quant_method.group_size
     x_q, x_scale = convrot_fp8_rotate_quantize_layernorm_scale(
         x=x.view(-1, x.shape[-1]), scale=scale, eps=eps, group_size=group_size
@@ -542,14 +516,8 @@ def convrot_fp8_splits_output(layer: torch.nn.Module, sizes: Sequence[int]) -> b
 def apply_convrot_fp8_split_output(
     x: torch.Tensor, layer: LinearBase, sizes: Sequence[int]
 ) -> list[torch.Tensor]:
-    """``layer(x)[0].split(sizes, dim=-1)`` with every part a contiguous tensor
-    of its own, for a layer packing several projections of ``x`` into one
-    weight: ``x`` is rotated and quantized once and each part is one GEMM on
-    its rows of the weight.
-
-    Bitwise identical to the slices of ``layer(x)[0]``; see
-    ``convrot_fp8_linear_prequant`` in ``sglang.kernels.ops.gemm.convrot_fp8``.
-    """
+    """``layer(x)[0].split(sizes, dim=-1)`` as contiguous tensors, bitwise: ``x``
+    is rotated and quantized once and each part is one GEMM on its weight rows."""
     x_q, x_scale = convrot_fp8_rotate_quantize_activation(
         _as_rows(x), layer.quant_method.group_size
     )
@@ -557,10 +525,8 @@ def apply_convrot_fp8_split_output(
 
 
 class OnePlusScale:
-    """The factor ``1.0 + raw`` of a BF16 modulation ``raw`` [B, 1, K], not yet
-    stored: a rotate that folds the norm forms it in its prologue
-    (``PROLOGUE_RMSNORM_ONE_PLUS_SCALE``), any other consumer takes
-    ``stored()``, which runs ``aten::add`` once."""
+    """``1.0 + raw`` of a BF16 modulation ``raw`` [B, 1, K], not yet stored: a
+    rotate that folds the norm forms it, any other consumer takes ``stored()``."""
 
     __slots__ = ("raw", "_stored")
 
@@ -608,18 +574,8 @@ def convrot_fp8_folds_rmsnorm_scale(
     weight: torch.Tensor,
     scale: torch.Tensor | OnePlusScale,
 ) -> bool:
-    """Whether ``apply_convrot_fp8_rmsnorm_scale_input`` reproduces
-    ``apply_convrot_fp8_split_output`` on the tensor
-    ``rmsnorm_scale(x, weight, scale, eps)`` stores, bit for bit and without a
-    copy.
-
-    ``x`` is the contiguous BF16 ``[B, S, K]`` input of Z-Image's RMSNorm over
-    K, ``weight`` the norm's ``[K]`` weight and ``scale`` its contiguous
-    ``[B, 1, K]`` factor, or a ``OnePlusScale`` whose raw ``[B, 1, K]`` rows
-    lie at any stride that is a multiple of 16 elements: the rotate then forms
-    the factor and ``aten::add`` never runs. ``sizes`` are the widths of the
-    parts, as in ``convrot_fp8_splits_output``.
-    """
+    """Whether ``apply_convrot_fp8_rmsnorm_scale_input`` reproduces, bit for bit,
+    ``apply_convrot_fp8_split_output`` on ``rmsnorm_scale(x, weight, scale, eps)``."""
     if not (
         convrot_fp8_splits_output(layer=layer, sizes=sizes)
         and convrot_fp8_rmsnorm_scale_prologue_supported()
@@ -666,11 +622,8 @@ def apply_convrot_fp8_rmsnorm_scale_input(
     layer: LinearBase,
     sizes: Sequence[int],
 ) -> list[torch.Tensor]:
-    """``apply_convrot_fp8_split_output`` on Z-Image's
-    ``RMSNorm(x) * weight * scale`` with that tensor computed inside the rotate
-    kernel and never written, for arguments ``convrot_fp8_folds_rmsnorm_scale``
-    accepts; see ``convrot_fp8_rotate_quantize_rmsnorm_scale`` in
-    ``sglang.kernels.ops.gemm.convrot_fp8``."""
+    """``apply_convrot_fp8_split_output`` on Z-Image's ``RMSNorm(x) * weight * scale``
+    formed in the rotate kernel, where ``convrot_fp8_folds_rmsnorm_scale`` holds."""
     x_q, x_scale = _rotate_quantize_rmsnorm_scale(
         x=x.view(-1, x.shape[-1]),
         weight=weight,
@@ -685,11 +638,8 @@ def convrot_fp8_folds_zimage_qk_norm_rope(
     layer: torch.nn.Module, sizes: Sequence[int], head_dim: int, rows: int
 ) -> bool:
     """Whether ``apply_convrot_fp8_zimage_qk_norm_rope`` has a kernel for a
-    ``layer`` packing (q, k, v) projections of widths ``sizes`` in heads of
-    ``head_dim`` on ``rows`` activation rows: q and k are the two batches of
-    one GEMM, so they share a width, its epilogue normalizes 128-wide heads and
-    adds no bias, and it is built for a CC 10.3 target and the GEMM tile
-    ``convrot_fp8_zimage_qk_folds`` names."""
+    ``layer`` packing (q, k, v) of widths ``sizes``: q and k are the two batches
+    of one GEMM whose epilogue normalizes 128-wide heads and adds no bias."""
     if len(sizes) != 3 or not convrot_fp8_splits_output(layer, sizes):
         return False
     q_size, k_size, _ = sizes
@@ -704,10 +654,8 @@ def convrot_fp8_folds_zimage_qk_norm_rope(
 def convrot_fp8_folds_zimage_v_batch(
     layer: torch.nn.Module, sizes: Sequence[int], rows: int
 ) -> bool:
-    """Whether ``apply_convrot_fp8_zimage_qk_norm_rope`` may take ``v_batch``
-    for arguments ``convrot_fp8_folds_zimage_qk_norm_rope`` accepts: v has the
-    width of q and k, so it is a third batch of their GEMM, and its GEMM alone
-    runs on that kernel's tile (``convrot_fp8_zimage_qkv_folds``)."""
+    """Whether ``apply_convrot_fp8_zimage_qk_norm_rope`` may take ``v_batch``, v
+    as a third batch of the q + k GEMM, where the q / k fold already holds."""
     q_size, _, v_size = sizes
     return v_size == q_size and convrot_fp8_zimage_qkv_folds(
         rows, q_size, layer.weight.shape[1]
@@ -725,27 +673,9 @@ def apply_convrot_fp8_zimage_qk_norm_rope(
     v_batch: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """(q, k, v) of a ``layer`` packing the three projections of a BF16 ``x``
-    [1, S, K], for arguments ``convrot_fp8_folds_zimage_qk_norm_rope`` accepts:
-    ``x`` is rotated and quantized once, q and k leave one GEMM with
-    ZImageRMSNorm over every 128-wide head and the interleaved RoPE applied in
-    its epilogue, and v is a GEMM of its own. Each is a dense [1, S, N].
-
-    ``norm_weights`` are the BF16 [128] weights of the q and the k norm (one
-    ``eps``) and ``rope`` the complex64 [S, 64] table of cos + i sin, row s for
-    token s. Bitwise identical to ``apply_convrot_fp8_split_output`` followed
-    by ``zimage_qk_rmsnorm_native`` on q and on k and
-    ``apply_flashinfer_rope_qk_inplace`` with the cos | sin cache of the same
-    table; see ``convrot_fp8_zimage_qk_norm_rope_prequant`` in
-    ``sglang.kernels.ops.gemm.convrot_fp8``.
-
-    ``rmsnorm_scale`` = (weight, scale, eps) projects Z-Image's
-    ``RMSNorm(x) * weight * scale`` instead, computed inside the rotate kernel
-    as ``apply_convrot_fp8_rmsnorm_scale_input`` computes it, for arguments
-    ``convrot_fp8_folds_rmsnorm_scale`` accepts as well.
-
-    ``v_batch`` makes v the third batch of the q + k launch instead of a GEMM
-    of its own, the same bits, where ``convrot_fp8_folds_zimage_v_batch``
-    holds; see ``convrot_fp8_zimage_qkv_norm_rope_prequant``."""
+    [1, S, K], bitwise the split output followed by the q / k RMSNorm and RoPE,
+    where ``convrot_fp8_folds_zimage_qk_norm_rope`` holds; ``rmsnorm_scale`` needs
+    ``convrot_fp8_folds_rmsnorm_scale`` as well."""
     if x.dtype != torch.bfloat16:
         raise ValueError(
             "apply_convrot_fp8_zimage_qk_norm_rope returns BF16 q and k, so its "
@@ -836,10 +766,9 @@ def _silu_mul_prologue_matches_eager(device: torch.device) -> bool:
 
 
 def _silu_mul_prologue_is_exact(device: torch.device) -> bool:
-    """Whether the kernel's rounded SiLU equals ``F.silu`` on ``device`` for
-    every BF16 input. The kernel computes it with hardware approximations that
-    are not specified bit for bit, so each device is checked once on all 65536
-    inputs; one that fails keeps the eager chain."""
+    """Whether the kernel's rounded SiLU equals ``F.silu`` on ``device``: its
+    hardware approximations are not specified bit for bit, so every BF16 input
+    is checked once per device."""
     index = torch.cuda.current_device() if device.index is None else device.index
     exact = _silu_mul_prologue_exact.get(index)
     if exact is None:
@@ -872,15 +801,9 @@ def convrot_fp8_fuses_silu_mul_input(
     activation_rounding: bool = True,
 ) -> bool:
     """Whether ``apply_convrot_fp8_silu_mul_input`` reproduces the eager SwiGLU
-    in front of ``linear`` bit for bit and without a copy.
-
-    ``gate`` and ``up`` are BF16 ``[..., K]`` of one shape: two contiguous
-    tensors, or the two halves of one packed contiguous ``[..., 2K]`` tensor
-    passed as views (``packed.chunk(2, dim=-1)``). ``activation_rounding``
-    names the eager chain: True is ``F.silu(gate) * up`` (also
-    ``silu_and_mul_with_activation_rounding`` and ``fused_silu_mul_bitexact``),
-    False is ``SiluAndMul`` / ``silu_and_mul`` on the packed tensor.
-    """
+    in front of ``linear`` bit for bit: ``F.silu(gate) * up``, or ``silu_and_mul``
+    without ``activation_rounding``. ``gate`` and ``up`` are two contiguous
+    tensors or the halves of one packed contiguous ``[..., 2K]`` tensor."""
     if not (
         _is_jit_fp8(linear)
         and forward_is_plain_apply(linear)
@@ -918,10 +841,8 @@ def apply_convrot_fp8_silu_mul_input(
     *,
     activation_rounding: bool = True,
 ) -> torch.Tensor:
-    """``linear(silu(gate) * up)[0]`` as one op, the SwiGLU computed inside the
-    rotate kernel, for arguments ``convrot_fp8_fuses_silu_mul_input`` accepts;
-    see ``convrot_fp8_fused_linear_gated`` in
-    ``sglang.kernels.ops.gemm.convrot_fp8``."""
+    """``linear(silu(gate) * up)[0]`` as one op, the SwiGLU formed in the rotate
+    kernel, where ``convrot_fp8_fuses_silu_mul_input`` holds."""
     width = gate.shape[-1]
     out = convrot_fp8_fused_linear_gated(
         gate.view(-1, width),
@@ -942,16 +863,8 @@ def convrot_fp8_folds_residual_gate_add(
     x: torch.Tensor | None = None,
 ) -> bool:
     """Whether ``apply_convrot_fp8_residual_gate_add`` reproduces
-    ``residual_gate_add(residual, linear(x)[0], gate)`` bit for bit, for a BF16
-    ``x`` with ``residual``'s leading shape (checked when ``x`` is given, so a
-    caller can decide before ``x`` exists).
-
-    ``residual`` is a contiguous BF16 ``[..., N]`` and ``gate`` one BF16 row
-    broadcast over every token (``[1, 1, N]``), where the residual-gate kernel
-    and the eager ``residual + update * gate`` round alike. Shapes whose GEMM
-    tile has no residual epilogue decline, as does a compile target other than
-    CC 10.3 and a traced graph.
-    """
+    ``residual_gate_add(residual, linear(x)[0], gate)`` bit for bit; ``x`` is
+    optional so that a caller can decide before it exists."""
     # First: a traced graph must not see the pointer and layout checks below.
     if torch.compiler.is_compiling():
         return False
@@ -989,10 +902,8 @@ def convrot_fp8_folds_residual_gate_add(
 def apply_convrot_fp8_residual_gate_add(
     linear: LinearBase, x: torch.Tensor, residual: torch.Tensor, gate: torch.Tensor
 ) -> torch.Tensor:
-    """``residual_gate_add(residual, linear(x)[0], gate)`` as one op, the gated
-    add in the GEMM epilogue, for arguments
-    ``convrot_fp8_folds_residual_gate_add`` accepts with ``x``; see
-    ``convrot_fp8_fused_linear_residual`` in ``sglang.kernels.ops.gemm.convrot_fp8``."""
+    """``residual_gate_add(residual, linear(x)[0], gate)`` as one op, the add in
+    the GEMM epilogue, where ``convrot_fp8_folds_residual_gate_add`` holds."""
     width = residual.shape[-1]
     out = convrot_fp8_fused_linear_residual(
         _as_rows(x),
@@ -1016,11 +927,8 @@ def apply_convrot_fp8_silu_mul_input_residual_gate_add(
     activation_rounding: bool = True,
 ) -> torch.Tensor:
     """``residual_gate_add(residual, linear(silu(gate) * up)[0], residual_gate)``
-    as one op: the SwiGLU inside the rotate kernel and the gated add in the
-    GEMM epilogue, for arguments ``convrot_fp8_fuses_silu_mul_input`` accepts
-    and ``convrot_fp8_folds_residual_gate_add`` accepts with ``gate`` as its
-    ``x``; see ``convrot_fp8_fused_linear_gated_residual`` in
-    ``sglang.kernels.ops.gemm.convrot_fp8``."""
+    as one op, where ``convrot_fp8_fuses_silu_mul_input`` holds and
+    ``convrot_fp8_folds_residual_gate_add`` holds with ``gate`` as its ``x``."""
     in_width, width = gate.shape[-1], residual.shape[-1]
     out = convrot_fp8_fused_linear_gated_residual(
         gate.view(-1, in_width),

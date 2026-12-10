@@ -2,14 +2,11 @@
 """Config for convrot_fp8: online ConvRot FP8 e4m3 W8A8 on SGLang's JIT ops.
 
 The ConvRot quantization (arXiv:2512.03673) with FP8 e4m3 codes in place of
-INT8: group-wise regular Hadamard rotation, dynamic per-row fp32 activation
-scales (``amax / 448``) and per-output-channel fp32 weight scales, no
-calibration data, weights quantized at load from a stock BF16/FP16
-checkpoint. One kernel backend (``sglang.kernels.ops.gemm.convrot_fp8``), CC
-10.0 and 10.3: Blackwell Ultra has no tcgen05 INT8 instruction, so this is the
-W8A8 method for it. Group size 64, 128, 256 or 512; input width a multiple of
-the group size; output width a multiple of 16. A layer outside those bounds
-stays BF16. There is no serialized checkpoint format.
+INT8, quantized at load from a stock BF16/FP16 checkpoint: no calibration data
+and no serialized format. One kernel backend
+(``sglang.kernels.ops.gemm.convrot_fp8``), CC 10.0 and 10.3. Group size 64,
+128, 256 or 512; a layer whose input width is not a multiple of the group size,
+or whose output width is not a multiple of 16, stays BF16.
 """
 
 from __future__ import annotations

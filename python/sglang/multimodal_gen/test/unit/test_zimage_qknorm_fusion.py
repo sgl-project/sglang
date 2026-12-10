@@ -18,7 +18,7 @@ from sglang.multimodal_gen.runtime.layers.quantization import (
     get_quantization_config,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
-from sglang.multimodal_gen.runtime.models.dits import zimage
+from sglang.multimodal_gen.runtime.models.dits import zimage_convrot
 from sglang.multimodal_gen.runtime.models.dits.zimage import (
     ZImageRMSNorm,
     ZImageTransformer2DModel,
@@ -31,7 +31,6 @@ HEAD_DIM = 128
 # 6 heads of 128 and an FFN width of 2048: every linear of the block divides
 # into the 256-wide groups convrot_fp8 rotates over.
 BLOCK_DIM = 768
-GLUE_OPS = ("rmsnorm_scale", "rmsnorm_tanh_residual", "zimage_qk_rmsnorm_native")
 
 
 # Capability only: on a listed GPU a failed kernel build must fail the test.
@@ -105,41 +104,45 @@ def _bf16_glue_twin(block):
     """The block as the unquantized model builds it, running `block`'s own
     layers: the BF16 model's fused glue around the quantized linears."""
     twin = _block(None)
-    for name in ("to_qkv", "to_out", "norm_q", "norm_k"):
-        setattr(twin.attention, name, getattr(block.attention, name))
-    for name in (
-        "feed_forward",
-        "attention_norm1",
-        "attention_norm2",
-        "ffn_norm1",
-        "ffn_norm2",
-        "adaLN_modulation",
-    ):
-        setattr(twin, name, getattr(block, name))
+    twin.attention.to_qkv = block.attention.to_qkv
+    twin.attention.to_out = block.attention.to_out
+    twin.attention.norm_q = block.attention.norm_q
+    twin.attention.norm_k = block.attention.norm_k
+    twin.feed_forward = block.feed_forward
+    twin.attention_norm1 = block.attention_norm1
+    twin.attention_norm2 = block.attention_norm2
+    twin.ffn_norm1 = block.ffn_norm1
+    twin.ffn_norm2 = block.ffn_norm2
+    twin.adaLN_modulation = block.adaLN_modulation
     return twin
 
 
 def _forward_counting_glue(block, x, adaln_input, **rope):
     """The block's output and, per fused glue op, how many calls ran the kernel
     (a call that declines returns None and the caller falls to the eager chain)."""
-    engaged = {name: 0 for name in GLUE_OPS}
+    # Read here, not at import: the first access to an op imports Triton.
+    glue_ops = (
+        diffusion_ops.rmsnorm_scale,
+        diffusion_ops.rmsnorm_tanh_residual,
+        diffusion_ops.zimage_qk_rmsnorm_native,
+    )
+    engaged = {op: 0 for op in glue_ops}
 
-    def recording(name, op):
+    def recording(op):
         def call(*args, **kwargs):
             out = op(*args, **kwargs)
-            engaged[name] += out is not None
+            engaged[op] += out is not None
             return out
 
         return call
 
     with ExitStack() as stack, torch.no_grad():
-        for name in GLUE_OPS:
-            op = getattr(diffusion_ops, name)
+        for op in glue_ops:
             stack.enter_context(
-                patch.object(diffusion_ops, name, new=recording(name, op))
+                patch.object(diffusion_ops, op.__name__, new=recording(op))
             )
         out = block(x, None, adaln_input, **rope)
-    return out, tuple(engaged[name] for name in GLUE_OPS)
+    return out, tuple(engaged[op] for op in glue_ops)
 
 
 def _block_inputs(seed):
@@ -258,10 +261,11 @@ def test_convrot_fp8_block_projects_v_as_the_third_batch_of_the_qk_launch(
     def gates(v_gate=None):
         """Fresh first-sight gates for the three folds of the block."""
         stack = ExitStack()
+        folds = zimage_convrot
         for name in ("_NORM_SCALE_FOLD", "_QK_FOLD_FUSION"):
-            stack.enter_context(patch.object(zimage, name, BitExactFusionGate(name)))
+            stack.enter_context(patch.object(folds, name, BitExactFusionGate(name)))
         stack.enter_context(
-            patch.object(zimage, "_V_BATCH_FUSION", v_gate or BitExactFusionGate("v"))
+            patch.object(folds, "_V_BATCH_FUSION", v_gate or BitExactFusionGate("v"))
         )
         return stack
 
@@ -280,10 +284,11 @@ def test_convrot_fp8_block_projects_v_as_the_third_batch_of_the_qk_launch(
         # The q / k fold's first sight keeps v in its own GEMM.
         first, calls = forward()
         assert calls == (0, 1)
-        assert zimage._QK_FOLD_FUSION.verified and not zimage._V_BATCH_FUSION.verified
+        assert zimage_convrot._QK_FOLD_FUSION.verified
+        assert not zimage_convrot._V_BATCH_FUSION.verified
         # First sight of the third batch: it runs beside the two-batch fold.
         second, calls = forward()
-        assert calls == (1, 1) and zimage._V_BATCH_FUSION.verified
+        assert calls == (1, 1) and zimage_convrot._V_BATCH_FUSION.verified
         steady, calls = forward()
         assert calls == (1, 0)
         for out in (first, second, steady):

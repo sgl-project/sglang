@@ -644,7 +644,7 @@ register_kernel(
         capabilities=_CONVROT_INT8,
     )
 )
-# Mirrors SUPPORTED_CAPABILITIES in ops.gemm.convrot_fp8.
+# Mirrors SUPPORTED_CAPABILITIES in ops.gemm.convrot_fp8 (pinned by a test).
 _CONVROT_FP8 = frozenset(
     CapabilityRequirement.cuda(min_sm=sm, max_sm=sm) for sm in ((10, 0), (10, 3))
 )
@@ -700,6 +700,83 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_gemm_cutlass",
         capabilities=_CONVROT_FP8,
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_rotate_quantize_gated",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_rotate_quantize_gated",
+        # Built for CC 10.3 only (convrot_fp8_gated_prologue_supported).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_rotate_quantize_layernorm_scale",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_rotate_quantize_layernorm_scale",
+        # Built for CC 10.3 only (convrot_fp8_layernorm_scale_prologue_supported).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_rotate_quantize_rmsnorm_scale",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_rotate_quantize_rmsnorm_scale",
+        # Built for CC 10.3 only (convrot_fp8_rmsnorm_scale_prologue_supported).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_fused_linear_gated",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_fused_linear_gated",
+        # Built for CC 10.3 only (convrot_fp8_gated_prologue_supported).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_gemm_cutlass_residual",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_gemm_cutlass_residual",
+        # Built for CC 10.3 only (convrot_fp8_gemm_folds_residual).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_fused_linear_residual",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_fused_linear_residual",
+        # Built for CC 10.3 only (convrot_fp8_gemm_folds_residual).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="gemm.convrot_fp8_fused_linear_gated_residual",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.gemm.convrot_fp8:convrot_fp8_fused_linear_gated_residual",
+        # Built for CC 10.3 only (convrot_fp8_gemm_folds_residual).
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
     )
 )
 register_kernel(

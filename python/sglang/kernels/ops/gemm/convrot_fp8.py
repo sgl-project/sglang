@@ -5,13 +5,10 @@ and quantizes it per row to FP8 e4m3 (scale = row absmax / 448); the same op is
 the online transform for the [N, K] weight. The GEMM, with the per-row x
 per-column dequant and the bias fused into its epilogue, is a second JIT module:
 the convrot_int8 CUTLASS tcgen05 kernel with e4m3 operands (kind::f8f6f4, fp32
-accumulate) and a tile table keyed on (M, N). The fused linear is one entry
-of the GEMM module, which also holds the rotate kernels, so it crosses the FFI
-once; that, and the fused forms being stages of its prologue and epilogue, is
-why it is not the AOT gemm.fp8_scaled_mm, which has the same GEMM contract. A
-third module, built for CC 10.3 targets only, is that GEMM with
-Z-Image's q / k norm and RoPE in its epilogue. The modules compile once per
-machine on first use and are cached by the JIT.
+accumulate) and a tile table keyed on (M, N). It also holds the rotate kernels,
+so the fused linear crosses the FFI once. A third module, built for CC 10.3
+targets only, is that GEMM with Z-Image's q / k norm and RoPE in its epilogue.
+The modules compile once per machine on first use and are cached by the JIT.
 """
 
 from __future__ import annotations
@@ -40,10 +37,9 @@ E4M3 = torch.float8_e4m3fn
 
 TILE_AUTO = -1
 RASTER_HEURISTIC, RASTER_ALONG_M, RASTER_ALONG_N = 0, 1, 2
-# Gated prologues of the rotate kernel (Prologue in convrot_fp8_prologue.cuh),
-# pinned by the registered test. SILU_MUL is F.silu(gate) * up in BF16 (the SiLU
-# is rounded before the multiply); SILU_MUL_FAST is silu_and_mul of
-# ops/activation (fast-math sigmoid, one rounding).
+# Gated prologues of the rotate kernel (Prologue in convrot_fp8_prologue.cuh):
+# SILU_MUL is F.silu(gate) * up in BF16 (the SiLU is rounded before the multiply),
+# SILU_MUL_FAST is silu_and_mul of ops/activation (fast-math sigmoid, one rounding).
 PROLOGUE_SILU_MUL, PROLOGUE_SILU_MUL_FAST = 2, 3
 # The row prologue of convrot_fp8_rotate_quantize_layernorm_scale (same enum):
 # LayerNorm(x) * (1 + scale), at the one row width and group width it is built for.
@@ -105,9 +101,8 @@ def convrot_fp8_local_capability() -> tuple[int, int] | None:
 
 @cache_once
 def convrot_fp8_targets_cc103() -> bool:
-    """Whether the modules are built for a CC 10.3 target. Call sites whose
-    launch schedule is tuned for that target key on it, like the kernels that
-    exist only there; a CC 10.0 or family build keeps its own schedule."""
+    """Whether the modules are built for a CC 10.3 target: the kernels that
+    exist only there and the call sites tuned for it key on this."""
     arch = resolve_compile_arch(None, "convrot_fp8")
     return (arch.major, arch.minor) == (10, 3)
 
@@ -239,10 +234,8 @@ def convrot_fp8_rotate_quantize_gated(
 
     ``gate`` and ``up`` are BF16 [M, K] (K <= 16384) with rows at one stride:
     two contiguous tensors, or the two halves of a packed contiguous [M, 2K]
-    tensor passed as views (``packed.chunk(2, dim=-1)``). ``prologue`` is
-    ``PROLOGUE_SILU_MUL`` (``F.silu(gate) * up``) or ``PROLOGUE_SILU_MUL_FAST``
-    (``silu_and_mul`` of ops/activation on the packed tensor). CC 10.3 builds
-    only (``convrot_fp8_gated_prologue_supported``).
+    tensor. ``prologue`` is ``PROLOGUE_SILU_MUL`` or ``PROLOGUE_SILU_MUL_FAST``.
+    CC 10.3 builds only (``convrot_fp8_gated_prologue_supported``).
     """
     x_q = torch.empty(gate.shape, dtype=E4M3, device=gate.device)
     x_scale = torch.empty(gate.shape[0], dtype=torch.float32, device=gate.device)
@@ -278,8 +271,7 @@ def convrot_fp8_rotate_quantize_layernorm_scale(
     (B divides M; row m of ``x`` takes row ``m // (M // B)``), 32-byte aligned
     at a row stride that is a multiple of 16 elements. ``group_size`` is
     ``LAYERNORM_SCALE_GROUP_SIZE``. CC 10.3 builds only
-    (``convrot_fp8_layernorm_scale_prologue_supported``); there is no opaque op
-    for ``torch.compile``, whose callers keep the two-kernel chain.
+    (``convrot_fp8_layernorm_scale_prologue_supported``) and eager only.
     """
     x_q = torch.empty(x.shape, dtype=E4M3, device=x.device)
     x_scale = torch.empty(x.shape[0], dtype=torch.float32, device=x.device)
@@ -317,14 +309,10 @@ def convrot_fp8_rotate_quantize_rmsnorm_scale(
     ``m // (M // B)``), both 32-byte aligned, the rows at a stride that is a
     multiple of 16 elements. ``group_size`` is ``RMSNORM_SCALE_GROUP_SIZE``.
     The row reduction is the tree Triton generates for that kernel on operands
-    like these, so callers verify the first call against it. CC 10.3 builds
-    only (``convrot_fp8_rmsnorm_scale_prologue_supported``); there is no opaque
-    op for ``torch.compile``, whose callers keep the two-kernel chain.
-
-    With ``prologue`` = ``PROLOGUE_RMSNORM_ONE_PLUS_SCALE``, ``scale`` is the
-    raw modulation and the factor is the BF16 ``1.0 + scale`` formed inside the
-    kernel: bitwise the op on the tensor ``aten::add`` stores, which is then
-    never computed.
+    like these, so callers verify the first call against it. With
+    ``PROLOGUE_RMSNORM_ONE_PLUS_SCALE``, ``scale`` is the raw modulation and the
+    kernel forms the BF16 ``1.0 + scale``. CC 10.3 builds only
+    (``convrot_fp8_rmsnorm_scale_prologue_supported``) and eager only.
     """
     x_q = torch.empty(x.shape, dtype=E4M3, device=x.device)
     x_scale = torch.empty(x.shape[0], dtype=torch.float32, device=x.device)
@@ -494,8 +482,7 @@ def convrot_fp8_fused_linear(
     multiples of 16. ``out`` must be a contiguous BF16 [M, N] when given (a row
     slice of a larger buffer qualifies). ``gelu_input`` applies GELU(tanh) to x
     inside the rotate kernel, bitwise equal to the eager
-    ``F.gelu(x, approximate="tanh")`` first. The rotate and the GEMM launch from
-    one FFI entry.
+    ``F.gelu(x, approximate="tanh")`` first.
     """
     if out is None:
         out = torch.empty(
@@ -544,7 +531,6 @@ def convrot_fp8_fused_linear_gated(
     Bitwise equal to the eager gated activation followed by
     ``convrot_fp8_fused_linear``; ``gate``, ``up`` and ``prologue`` as
     ``convrot_fp8_rotate_quantize_gated``, the rest as ``convrot_fp8_fused_linear``.
-    The rotate and the GEMM launch from one FFI entry.
     """
     if out is None:
         out = torch.empty(
@@ -583,10 +569,7 @@ def convrot_fp8_linear_prequant(
 
 @cache_once
 def _jit_convrot_fp8_gemm_module() -> Module:
-    """Compile and cache the convrot_fp8_gemm module for the local GPU: the
-    convrot_int8 SM100 GEMM with e4m3 operands and the same dequant EVT
-    (gemm/convrot_fp8/convrot_fp8_gemm.cuh), a separate module from the rotate
-    kernel."""
+    """Compile and cache the convrot_fp8_gemm module for the local GPU."""
     _require_supported_capability("convrot_fp8_gemm")
     return load_jit(
         "convrot_fp8_gemm",
@@ -636,11 +619,9 @@ def convrot_fp8_gemm_cutlass(
     raster: int = RASTER_HEURISTIC,
 ) -> torch.Tensor:
     """The CUTLASS GEMM on (xq float8_e4m3fn [M, K], xs float32 [M]) from
-    convrot_fp8_rotate_quantize_activation, dequant and bias in the epilogue,
-    bf16 out written in place into ``out`` when given. ``tile`` pins one entry
-    of the header's tile table (the default is the table pick), ``raster`` the
-    scheduler's raster order, and either one also turns the scheduler swizzle
-    off; both exist for the tests."""
+    convrot_fp8_rotate_quantize_activation, dequant and bias in the epilogue.
+    ``tile`` pins one entry of the header's tile table and ``raster`` the
+    scheduler's raster order (for the tests); either turns the swizzle off."""
     m, n = _check_gemm_args(xq, xs, weight_q, weight_scale, bias, out)
     return _gemm_cutlass(m, n, xq, xs, weight_q, weight_scale, bias, out, tile, raster)
 
@@ -675,8 +656,7 @@ def convrot_fp8_zimage_qk_folds(m: int, n: int, k: int) -> bool:
     """Whether ``convrot_fp8_zimage_qk_norm_rope_prequant`` has a kernel for
     xq [m, k] and a q and a k projection of n columns each: on a CC 10.3 build,
     where the plain GEMM takes the packed [2n, k] weight on the fold's tile and
-    the plain raster. Elsewhere the caller keeps that GEMM followed by
-    ``zimage_qk_rmsnorm_native`` and the RoPE kernel."""
+    the plain raster."""
     if not convrot_fp8_zimage_qk_fold_supported() or n % ZIMAGE_QK_FOLD_HEAD_DIM:
         return False
     schedule = convrot_fp8_gemm_schedule(m, 2 * n, k, with_bias=False)
@@ -687,9 +667,8 @@ def convrot_fp8_zimage_qk_folds(m: int, n: int, k: int) -> bool:
 def convrot_fp8_zimage_qkv_folds(m: int, n: int, k: int) -> bool:
     """Whether ``convrot_fp8_zimage_qkv_norm_rope_prequant`` has a kernel for
     xq [m, k] and a q, a k and a v projection of n columns each: where the
-    q / k fold has one (``convrot_fp8_zimage_qk_folds``) and the plain GEMM
-    takes a v weight [n, k] alone on the fold's tile, the launch the third
-    batch stands for. Elsewhere the caller keeps v as that GEMM."""
+    q / k fold has one and the plain GEMM takes a v weight [n, k] alone on the
+    fold's tile."""
     if not convrot_fp8_zimage_qk_folds(m, n, k):
         return False
     tile, _ = convrot_fp8_gemm_schedule(m, n, k, with_bias=False)
@@ -698,10 +677,8 @@ def convrot_fp8_zimage_qkv_folds(m: int, n: int, k: int) -> bool:
 
 @cache_once
 def _jit_convrot_fp8_gemm_zimage_qk_module() -> Module:
-    """Compile and cache the convrot_fp8_gemm_zimage_qk module for the local
-    GPU: the GEMM with Z-Image's q / k RMSNorm + RoPE epilogue
-    (gemm/convrot_fp8/convrot_fp8_gemm_zimage_qk.cuh). A module of its own, so
-    the main GEMM build and every other model never pay for it."""
+    """Compile and cache the convrot_fp8_gemm_zimage_qk module for the local GPU;
+    a module of its own, so no other model pays for its build."""
     _require_supported_capability("convrot_fp8_gemm_zimage_qk")
     return load_jit(
         "convrot_fp8_gemm_zimage_qk",
@@ -741,18 +718,15 @@ def convrot_fp8_zimage_qk_norm_rope_prequant(
     """``convrot_fp8_linear_prequant`` (no bias) on a weight packing a q and a
     k projection ([2N, K], the q rows first) with Z-Image's per-head RMSNorm
     and interleaved RoPE applied in the GEMM epilogue: BF16 [2, M, N], q then
-    k, each dense. Bitwise equal to that GEMM's output with its q and its k
-    half viewed as [1, M, N / 128, 128], run through
-    ``zimage_qk_rmsnorm_native`` and then flashinfer's interleaved
-    ``apply_rope_with_cos_sin_cache_inplace``.
+    k. Bitwise equal to that GEMM's output with its q and its k half viewed as
+    [1, M, N / 128, 128], run through ``zimage_qk_rmsnorm_native`` and then
+    flashinfer's interleaved ``apply_rope_with_cos_sin_cache_inplace``.
 
-    ``q_norm_weight`` and ``k_norm_weight`` are the BF16 [128] RMSNorm weights
-    (one ``eps``); ``rope`` is the contiguous complex64 [M, 64] table whose row
-    m holds cos + i sin of the flashinfer cache row of output row m. ``out``
-    must be a contiguous BF16 [2, M, N] when given and must not overlap an
-    operand. One launch (q and k are its two batches); CC 10.3 builds only and
-    only where ``convrot_fp8_zimage_qk_folds`` holds. Eager only: there is no
-    opaque op for dynamo.
+    ``q_norm_weight`` and ``k_norm_weight`` are the BF16 [128] RMSNorm weights;
+    ``rope`` is the contiguous complex64 [M, 64] table whose row m holds
+    cos + i sin of the flashinfer cache row of output row m. ``out`` must be a
+    contiguous BF16 [2, M, N] when given and must not overlap an operand. CC
+    10.3 builds only, where ``convrot_fp8_zimage_qk_folds`` holds, and eager only.
     """
     return _zimage_qk_norm_rope(
         2, xq, xs, weight_q, weight_scale, q_norm_weight, k_norm_weight, rope, eps, out
@@ -774,13 +748,10 @@ def convrot_fp8_zimage_qkv_norm_rope_prequant(
 ) -> torch.Tensor:
     """``convrot_fp8_zimage_qk_norm_rope_prequant`` on a weight packing a q, a
     k and a v projection ([3N, K], in that order), with v the third batch of
-    the same launch: BF16 [3, M, N], each entry dense. ``out[:2]`` is bitwise
-    that op on the q and k rows and ``out[2]`` bitwise
-    ``convrot_fp8_linear_prequant`` (no bias) on the v rows.
-
-    Operands as that op, ``out`` a contiguous BF16 [3, M, N] when given. CC
-    10.3 builds only and only where ``convrot_fp8_zimage_qkv_folds`` holds.
-    Eager only: there is no opaque op for dynamo.
+    the same launch: BF16 [3, M, N]. ``out[:2]`` is bitwise that op on the q
+    and k rows and ``out[2]`` bitwise ``convrot_fp8_linear_prequant`` (no bias)
+    on the v rows. Operands as that op, ``out`` a contiguous BF16 [3, M, N]. CC
+    10.3 builds only, where ``convrot_fp8_zimage_qkv_folds`` holds, and eager only.
     """
     return _zimage_qk_norm_rope(
         3, xq, xs, weight_q, weight_scale, q_norm_weight, k_norm_weight, rope, eps, out
@@ -895,9 +866,8 @@ def _gemm_cutlass(
 @functools.lru_cache(maxsize=256)
 def convrot_fp8_gemm_folds_residual(m: int, n: int, k: int, *, with_bias: bool) -> bool:
     """Whether the residual ops take xq [m, k] and weight_q [n, k]: the tile the
-    GEMM picks for the shape carries the residual epilogue: tiles 2 and 5 (the
-    picks for M > 2048 and for most shapes of M in (256, 2048]) on a CC 10.3
-    build, none elsewhere."""
+    GEMM picks for the shape carries the residual epilogue (tiles 2 and 5 on a
+    CC 10.3 build, none elsewhere)."""
     return bool(
         _jit_convrot_fp8_gemm_module().convrot_fp8_gemm_folds_residual(
             m, n, k, with_bias
@@ -929,8 +899,7 @@ def convrot_fp8_gemm_cutlass_residual(
 ) -> torch.Tensor:
     """``convrot_fp8_gemm_cutlass`` with a gated residual add in the epilogue:
     ``residual + y * residual_gate`` in BF16 for ``y`` the BF16 output of the
-    plain GEMM, each product and sum rounded as ``residual_gate_add`` rounds
-    it, so bitwise that op on ``y``.
+    plain GEMM, bitwise ``residual_gate_add`` on ``y``.
 
     ``residual`` is a contiguous, 16-byte aligned BF16 [M, N] that ``out`` must
     not overlap; ``residual_gate`` is a contiguous BF16 [N] (one row for every
@@ -958,8 +927,7 @@ def convrot_fp8_fused_linear_residual(
     gelu_input: bool = False,
 ) -> torch.Tensor:
     """``residual_gate_add(residual, convrot_fp8_fused_linear(x, ...), gate)``
-    as one op, bitwise: the add runs in the GEMM epilogue and the linear's BF16
-    output is never stored. ``residual`` and ``residual_gate`` as
+    as one op, bitwise. ``residual`` and ``residual_gate`` as
     ``convrot_fp8_gemm_cutlass_residual``, the rest as ``convrot_fp8_fused_linear``.
     """
     out = _residual_out(x.shape[0], weight_q.shape[0], residual, out)
