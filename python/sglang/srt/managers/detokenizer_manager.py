@@ -380,7 +380,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             return None
         return [
             (
-                pybase64.b64encode(item.numpy().tobytes()).decode("utf-8")
+                pybase64.b64encode(
+                    item.numpy().astype("<i4", copy=False).tobytes()
+                ).decode("utf-8")
                 if item is not None
                 else None
             )

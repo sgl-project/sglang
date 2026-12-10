@@ -531,10 +531,10 @@ def _build_flat_top_logprobs_fields_from_arrays(
     fields: Dict[str, Any] = {}
     if return_b64:
         fields[f"{side}_top_logprobs_val_flat_b64"] = pybase64.b64encode(
-            val_arr.tobytes()
+            val_arr.astype("<f4", copy=False).tobytes()
         ).decode("utf-8")
         fields[f"{side}_top_logprobs_idx_flat_b64"] = pybase64.b64encode(
-            idx_arr.tobytes()
+            idx_arr.astype("<i4", copy=False).tobytes()
         ).decode("utf-8")
         fields[f"{side}_top_logprobs_val_flat_b64_dtype"] = "float32"
         fields[f"{side}_top_logprobs_idx_flat_b64_dtype"] = "int32"
@@ -562,7 +562,9 @@ def _build_flat_sampling_mask_fields(
             [np.empty(0, dtype)] + [getattr(c, attr) for c in chunks]
         )
         if return_b64:
-            fields[f"{name}_b64"] = pybase64.b64encode(values.tobytes()).decode("utf-8")
+            fields[f"{name}_b64"] = pybase64.b64encode(
+                values.astype(values.dtype.newbyteorder("<"), copy=False).tobytes()
+            ).decode("utf-8")
             fields[f"{name}_b64_dtype"] = values.dtype.name
         else:
             fields[name] = values.tolist()
@@ -617,7 +619,7 @@ def _build_top_logprobs_weights_fields(
     if return_b64:
         return {
             "input_top_logprobs_weights_flat_b64": pybase64.b64encode(
-                weights.tobytes()
+                weights.astype("<f4", copy=False).tobytes()
             ).decode("utf-8"),
             "input_top_logprobs_weights_flat_b64_dtype": "float32",
         }
@@ -3843,13 +3845,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # BatchStrOutput is pre-encoded by the detokenizer;
                     # BatchTokenIDOutput (skip_tokenizer_init) bypasses it.
                     if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                        val = pybase64.b64encode(
+                            val.numpy().astype("<i4", copy=False).tobytes()
+                        ).decode("utf-8")
                     meta_info["routed_experts"] = val
             if getattr(recv_obj, "indexer_topk", None):
                 val = recv_obj.indexer_topk[i]
                 if val is not None:
                     if isinstance(val, torch.Tensor):
-                        val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                        val = pybase64.b64encode(
+                            val.numpy().astype("<i4", copy=False).tobytes()
+                        ).decode("utf-8")
                     meta_info["indexer_topk"] = val
             if getattr(recv_obj, "dp_ranks", None):
                 meta_info["dp_rank"] = recv_obj.dp_ranks[i]

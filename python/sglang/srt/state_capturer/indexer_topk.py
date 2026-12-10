@@ -84,7 +84,7 @@ def extract_indexer_topk_from_meta_info(data):
     # index_topk).
     indexer_topk_base64 = data["meta_info"].get("indexer_topk", None)
     indexer_topk = np.frombuffer(
-        pybase64.b64decode(indexer_topk_base64.encode("utf-8")), dtype=np.int32
+        pybase64.b64decode(indexer_topk_base64.encode("utf-8")), dtype="<i4"
     )
     return indexer_topk
 
