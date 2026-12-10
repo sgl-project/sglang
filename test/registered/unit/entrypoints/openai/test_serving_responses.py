@@ -1165,6 +1165,25 @@ def _back_tokenizer_with_tml(tokenizer):
     tokenizer.encode = _encode
 
 
+def _deepseek_fast_tokenizer():
+    from huggingface_hub import hf_hub_download
+    from transformers import PreTrainedTokenizerFast
+
+    from sglang.test.test_utils import is_in_ci
+
+    try:
+        tokenizer_file = hf_hub_download(
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "tokenizer.json",
+            revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
+        )
+    except Exception as error:
+        if is_in_ci():
+            raise
+        pytest.skip(f"the DeepSeek V4.1 tokenizer is not available: {error}")
+    return PreTrainedTokenizerFast(tokenizer_file=tokenizer_file)
+
+
 @pytest.mark.parametrize(
     "encoding_spec, chat_template_name, jinja_template, preserve",
     [
@@ -1187,9 +1206,13 @@ def test_inline_instruction_keeps_history_prefix(
     inline system; hoisting it rewrites the prompt prefix and defeats KV reuse."""
     publish(ServerArgs(model_path="dummy"), role="tokenizer")
     tokenizer_manager = MockTokenizerManager()
-    tokenizer_manager.tokenizer.chat_template = jinja_template
-    if encoding_spec == "inkling":
+    if encoding_spec in ("dsv4", "dsv41"):
+        tokenizer_manager.tokenizer = _deepseek_fast_tokenizer()
+    elif encoding_spec == "ernie5_5":
+        tokenizer_manager.tokenizer.convert_tokens_to_ids.return_value = [1, 2, 3]
+    elif encoding_spec == "inkling":
         _back_tokenizer_with_tml(tokenizer_manager.tokenizer)
+    tokenizer_manager.tokenizer.chat_template = jinja_template
     template_manager = MockTemplateManager()
     template_manager.chat_template_name = chat_template_name
     with patch.object(
