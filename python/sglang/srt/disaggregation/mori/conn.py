@@ -212,6 +212,8 @@ class KVArgsRegisterInfo:
     dst_kv_layer_ids: List[int] = dataclasses.field(default_factory=list)
     requires_dcp_relayout: bool = False
     dcp_token_item_lens: Optional[List[int]] = None
+    dst_aux_item_lens: Optional[List[int]] = None
+    aux_layout_error: Optional[str] = None
 
     @property
     def engine_key(self) -> str:
@@ -255,6 +257,12 @@ class KVArgsRegisterInfo:
             if len(payload) > 16 and payload[16]
             else []
         )
+        # Absent from a decode built before the frame existed.
+        dst_aux_item_lens = (
+            list(struct.unpack(f"<{len(payload[17]) // 8}Q", payload[17]))
+            if len(payload) > 17 and payload[17]
+            else None
+        )
         return cls(
             endpoint=endpoint,
             dst_port=dst_port,
@@ -272,6 +280,7 @@ class KVArgsRegisterInfo:
             dst_dcp_rank=dst_dcp_rank,
             dst_state_layer_ids=dst_state_layer_ids,
             dst_kv_layer_ids=dst_kv_layer_ids,
+            dst_aux_item_lens=dst_aux_item_lens,
         )
 
 
@@ -1057,6 +1066,12 @@ class MoriKVManager(CommonKVManager):
             self.check_peer_aux_buffer_count(
                 engine_key, len(register_info.dst_aux_mem_descs)
             )
+            try:
+                self.validate_aux_buffers(
+                    register_info.dst_aux_mem_descs, register_info.dst_aux_item_lens
+                )
+            except ValueError as exc:
+                register_info.aux_layout_error = str(exc)
         self.decode_kv_args_table[engine_key] = register_info
         logger.debug(
             "Registered decode peer %s (%s:%s)",
@@ -1487,6 +1502,9 @@ class MoriKVManager(CommonKVManager):
 
         peer = self._peers[peer_info.engine_key]
         copies = []
+        # validate_aux_buffers admits a decode whose hidden-states row is longer
+        # than ours.
+        dst_item_lens = peer_info.dst_aux_item_lens or self.kv_args.aux_item_lens
         for i in range(len(self._local_keys.aux)):
             item_len = self.kv_args.aux_item_lens[i]
             copies.append(
@@ -1497,7 +1515,7 @@ class MoriKVManager(CommonKVManager):
                         [
                             (
                                 prefill_aux_index * item_len,
-                                dst_aux_index * item_len,
+                                dst_aux_index * dst_item_lens[i],
                                 item_len,
                             )
                         ]
@@ -1933,8 +1951,8 @@ class MoriKVManager(CommonKVManager):
             logger.error(f"AUX_DATA length mismatch for bootstrap_room {room}")
             return
 
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, buffer_index, aux_index, data
+        self._store_aux_row(
+            room=room, buffer_index=buffer_index, aux_index=aux_index, data=data
         )
 
     def _submit_kv_transfer(
@@ -1974,6 +1992,8 @@ class MoriKVManager(CommonKVManager):
                     raise RuntimeError(
                         f"Peer info missing for engine {info.engine_key}"
                     )
+                if peer_info.aux_layout_error is not None:
+                    raise ValueError(peer_info.aux_layout_error)
                 targets.append(TransferTarget(info=info, peer_info=peer_info))
 
         result_statuses: List[MoriHandle] = []
@@ -2077,6 +2097,9 @@ class MoriKVManager(CommonKVManager):
             dcp_rank,
             packed_state_layer_ids,
             packed_kv_layer_ids,
+            struct.pack(
+                f"<{len(self.kv_args.aux_item_lens)}Q", *self.kv_args.aux_item_lens
+            ),
         ]
 
     def build_receiver_metadata_message(

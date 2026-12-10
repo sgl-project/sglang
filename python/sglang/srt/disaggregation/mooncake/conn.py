@@ -2494,12 +2494,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self._send_multipart_locked(na.to_tcp(), frames, is_ipv6=na.is_ipv6)
 
     def _on_aux_data(self, aux: AuxData) -> None:
-        AuxDataCodec.deserialize_data_to_buffer(
-            self.kv_args, aux.buffer_index, aux.aux_index, aux.data
-        )
-        logger.debug(
-            f"Received AUX_DATA for bootstrap_room {aux.room} "
-            f"with length:{len(aux.data)}"
+        self._store_aux_row(
+            room=aux.room,
+            buffer_index=aux.buffer_index,
+            aux_index=aux.aux_index,
+            data=aux.data,
         )
 
     def _get_dsa_cache_transfer_skip_flags(
