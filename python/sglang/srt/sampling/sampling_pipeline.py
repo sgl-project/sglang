@@ -369,15 +369,11 @@ def _adjust_after_watermark(
 def _without_request_filters(
     sampling_info: SamplingBatchInfo, rows: Optional[torch.Tensor]
 ) -> SamplingBatchInfo:
-    """The sampling info the sampler or the accept draws with when the watermark
-    already ran the request top-p and min-p of `rows` (None: no such rows). The
-    other rows keep their sampling path."""
     if rows is None:
         return sampling_info
     all_filtered = rows.numel() == sampling_info.top_ps.shape[0]
     return dataclasses.replace(
         sampling_info,
-        request_filters_applied=True,
         request_filtered_rows=rows,
         facts=(
             msgspec.structs.replace(

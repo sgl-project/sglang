@@ -116,8 +116,6 @@ class SamplingBatchInfo:
     penalties: Optional[PenaltyRows] = None
     # Per-row watermark policy, None unless some row is a watermark candidate.
     watermark: Optional[WatermarkRows] = None
-    # A watermark already ran the request filters on part of this forward batch.
-    request_filters_applied: bool = False
     request_filtered_rows: Optional[torch.Tensor] = None
     # The rows' logit_bias entries, None unless some row has a logit_bias.
     logit_bias: Optional[LogitBiasRows] = None
