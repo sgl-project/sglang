@@ -1,4 +1,5 @@
 import unittest
+import weakref
 
 from sglang.srt.mem_cache.eviction_heap import LazyEvictionHeap
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -7,6 +8,54 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 class LazyEvictionHeapTest(unittest.TestCase):
+    def test_pop_releases_nodes_without_compaction(self):
+        class Node:
+            pass
+
+        for candidate in (True, False):
+            with self.subTest(candidate=candidate):
+                node = Node()
+                ref = weakref.ref(node)
+                active = {node} if candidate else set()
+                heap = LazyEvictionHeap(
+                    priority=lambda _: 1,
+                    candidate=active.__contains__,
+                    active_count=active.__len__,
+                )
+                heap.add(node)
+                self.assertIs(heap.pop(), node if candidate else None)
+                active.clear()
+                del node
+                self.assertEqual(len(heap), 0)
+                self.assertIsNone(ref())
+
+    def test_readd_does_not_revalidate_an_obsolete_entry(self):
+        priorities = {"a": 4, "b": 5}
+        checked = []
+
+        def candidate(node):
+            checked.append(node)
+            return node in priorities
+
+        heap = LazyEvictionHeap(
+            priority=priorities.__getitem__,
+            candidate=candidate,
+            active_count=lambda: len(priorities),
+        )
+        heap.add("a")
+        priorities["a"] = 1
+        heap.refresh("a")
+        self.assertEqual(heap.pop(), "a")
+
+        priorities["a"] = 10
+        heap.add("a")
+        heap.add("b")
+        checked.clear()
+        self.assertEqual(heap.pop(), "b")
+        self.assertEqual(checked, ["b"])
+        self.assertEqual(heap.pop(), "a")
+        self.assertIsNone(heap.pop())
+
     def test_pop_refreshes_priority_and_skips_removed_nodes(self):
         active = {"a", "b", "c"}
         priorities = {"a": 1, "b": 2, "c": 3}
