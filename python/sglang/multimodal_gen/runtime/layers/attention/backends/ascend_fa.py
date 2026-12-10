@@ -5,6 +5,7 @@ from numbers import Integral
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+import torch.distributed as dist
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
@@ -12,6 +13,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionImpl,
     AttentionMetadata,
     AttentionMetadataBuilder,
+    UlyssesQKVFormat,
     trailing_padding_used_len,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import (
@@ -290,6 +292,163 @@ class AscendFABackend(AttentionBackend):
         return True
 
 
+class _AscendMXFP8UlyssesFormat(UlyssesQKVFormat):
+    """Pre-A2A MXFP8 Q/K/V exchange format for Ascend 950 native FIA v2.
+
+    Each (token, head) record packs contiguous uint8 slices:
+      [q_fp8 (D) | k_fp8 (D) | v_fp8 (D) | q_scale (D/32) | k_scale (D/32) | v_scale (D/32)]
+    where ``record_bytes = 3 * D + 3 * (D // 32)`` (396 B at D=128, ~51.56% of BF16).
+    """
+
+    def __init__(
+        self,
+        impl: "AscendFAImpl",
+        *,
+        head_dim: int,
+        out_dtype: torch.dtype,
+        world: int,
+    ) -> None:
+        self._impl = impl
+        self._head_dim = head_dim
+        self._scale_bytes = head_dim // 32
+        self._out_dtype = out_dtype
+        self._world = world
+        self.record_bytes = 3 * head_dim + 3 * self._scale_bytes
+
+    def encode(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        batch, s_local, heads, head_dim = q.shape
+        h_local = heads // self._world
+        t_local = batch * s_local
+        scale_bytes = self._scale_bytes
+        quant_dtype = torch.float8_e4m3fn
+
+        if not self._impl.use_offline_qk_rotation:
+            rotation = self._impl._get_rotation(q.device, q.dtype)
+            q = torch.matmul(q, rotation)
+            k = torch.matmul(k, rotation)
+
+        q_tnd = q.reshape(t_local, heads, head_dim).contiguous()
+        k_tnd = k.reshape(t_local, heads, head_dim).contiguous()
+        v_tnd = v.reshape(t_local, heads, head_dim).contiguous()
+
+        q_fp8, q_scale = dynamic_mx_quant(
+            q_tnd, dst_type=quant_dtype, axis=self._impl._MXFP8_QK_QUANT_AXIS
+        )
+        k_fp8, k_scale = dynamic_mx_quant(
+            k_tnd, dst_type=quant_dtype, axis=self._impl._MXFP8_QK_QUANT_AXIS
+        )
+        v_fp8, v_scale = dynamic_mx_quant(
+            v_tnd, dst_type=quant_dtype, axis=self._impl._MXFP8_V_QUANT_AXIS
+        )
+
+        def _pack_dest_major(tensor: torch.Tensor, width: int) -> torch.Tensor:
+            return (
+                tensor.view(torch.uint8)
+                .reshape(t_local, self._world, h_local, width)
+                .permute(1, 0, 2, 3)
+            )
+
+        v_scale_packed = (
+            v_scale.view(torch.uint8)
+            .reshape(batch, s_local // 64, heads, head_dim, 2)
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(batch, heads, s_local, scale_bytes)
+            .transpose(1, 2)
+            .reshape(t_local, self._world, h_local, scale_bytes)
+            .permute(1, 0, 2, 3)
+        )
+
+        out[..., :head_dim].copy_(_pack_dest_major(q_fp8, head_dim))
+        out[..., head_dim : 2 * head_dim].copy_(_pack_dest_major(k_fp8, head_dim))
+        out[..., 2 * head_dim : 3 * head_dim].copy_(_pack_dest_major(v_fp8, head_dim))
+        offset = 3 * head_dim
+        out[..., offset : offset + scale_bytes].copy_(
+            _pack_dest_major(q_scale, scale_bytes)
+        )
+        offset += scale_bytes
+        out[..., offset : offset + scale_bytes].copy_(
+            _pack_dest_major(k_scale, scale_bytes)
+        )
+        offset += scale_bytes
+        out[..., offset : offset + scale_bytes].copy_(v_scale_packed)
+
+    def attend(self, received: torch.Tensor) -> torch.Tensor:
+        batch, s_global, h_local, _ = received.shape
+        t_global = batch * s_global
+        head_dim = self._head_dim
+        scale_bytes = self._scale_bytes
+        quant_dtype = torch.float8_e4m3fn
+        scale_dtype = torch.float8_e8m0fnu
+
+        q_fp8 = (
+            received[..., :head_dim]
+            .contiguous()
+            .view(quant_dtype)
+            .reshape(t_global, h_local, head_dim)
+        )
+        k_fp8 = (
+            received[..., head_dim : 2 * head_dim]
+            .contiguous()
+            .view(quant_dtype)
+            .reshape(t_global, h_local, head_dim)
+        )
+        v_fp8 = (
+            received[..., 2 * head_dim : 3 * head_dim]
+            .contiguous()
+            .view(quant_dtype)
+            .reshape(t_global, h_local, head_dim)
+        )
+        offset = 3 * head_dim
+        q_scale = (
+            received[..., offset : offset + scale_bytes]
+            .contiguous()
+            .view(scale_dtype)
+            .reshape(t_global, h_local, head_dim // 64, 2)
+        )
+        offset += scale_bytes
+        k_scale = (
+            received[..., offset : offset + scale_bytes]
+            .contiguous()
+            .view(scale_dtype)
+            .reshape(t_global, h_local, head_dim // 64, 2)
+        )
+        offset += scale_bytes
+        v_scale = (
+            received[..., offset : offset + scale_bytes]
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(batch, h_local, s_global // 64, head_dim, 2)
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(batch * (s_global // 64), h_local, head_dim, 2)
+            .view(scale_dtype)
+        )
+
+        actual_seq_len = [s_global * i for i in range(1, batch + 1)]
+        logger.info_once(
+            "Using zero-dequantization MXFP8 Ulysses Ascend Flash Attention."
+        )
+        output = self._impl._run_mxfp8_attention_quantized(
+            q_fp8,
+            k_fp8,
+            v_fp8,
+            q_scale,
+            k_scale,
+            v_scale,
+            actual_seq_qlen=actual_seq_len,
+            actual_seq_kvlen=actual_seq_len,
+            out_dtype=self._out_dtype,
+        )
+        return output.reshape(batch, s_global, h_local, head_dim)
+
+
 class AscendFAImpl(AttentionImpl):
     """Ascend FA with an optional MindIE-SD quantized attention delegate."""
 
@@ -325,6 +484,11 @@ class AscendFAImpl(AttentionImpl):
         self._sd_metadata = None
         self._sd_executor = None
         quant_config = extra_impl_args.get("quant_config")
+        self._mxfp8_requested = (
+            quant_config is not None
+            and envs.SGLANG_DIFFUSION_ENABLE_MXFP8_ATTENTION
+            and type(quant_config).__name__ in ("MXFP8Config", "ModelSlimConfig")
+        )
         self._quant_scheme = resolve_mx_fa_scheme(quant_config)
         self.use_offline_qk_rotation = (
             quant_config.use_offline_qk_rotation
@@ -603,6 +767,53 @@ class AscendFAImpl(AttentionImpl):
             actual_seq_kvlen=actual_seq_kvlen,
         )
 
+    def ulysses_qkv_format(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        group,
+    ) -> UlyssesQKVFormat | None:
+        from sglang.multimodal_gen.runtime.layers.usp import (
+            _is_stream_capturing,
+            ulysses_group_agrees,
+        )
+
+        if not self._mxfp8_requested and self._quant_scheme != "MXFP8":
+            return None
+        if self.causal or self._is_cross_attention:
+            return None
+        metadata = self._resolve_metadata(None)
+        if metadata is not None and metadata.precision is not None:
+            return None
+        if query.ndim != 4 or query.shape != key.shape or key.shape != value.shape:
+            return None
+        if query.dtype not in (torch.bfloat16, torch.float16) or not (
+            query.dtype == key.dtype == value.dtype
+        ):
+            return None
+        world = dist.get_world_size(group)
+        batch, s_local, heads, head_dim = query.shape
+        if (
+            world <= 1
+            or batch <= 0
+            or s_local <= 0
+            or heads <= 0
+            or head_dim <= 0
+            or heads % world != 0
+            or s_local % 64 != 0
+            or head_dim % 64 != 0
+            or _is_stream_capturing(query.device)
+        ):
+            return None
+        if not ulysses_group_agrees(
+            "ascend_fa_mxfp8", self._quant_scheme == "MXFP8", query.device
+        ):
+            return None
+        return _AscendMXFP8UlyssesFormat(
+            self, head_dim=head_dim, out_dtype=query.dtype, world=world
+        )
+
     def _run_mxfp8_attention(
         self,
         query: torch.Tensor,
@@ -613,7 +824,6 @@ class AscendFAImpl(AttentionImpl):
         actual_seq_kvlen: Sequence[int],
     ) -> torch.Tensor:
         quant_dtype = torch.float8_e4m3fn
-        scale_dtype = torch.float8_e8m0fnu
         query = query.contiguous()
         key = key.contiguous()
         value = value.contiguous()
@@ -626,13 +836,99 @@ class AscendFAImpl(AttentionImpl):
         value_fp8, value_scale = dynamic_mx_quant(
             value, dst_type=quant_dtype, axis=self._MXFP8_V_QUANT_AXIS
         )
+        return self._run_mxfp8_attention_quantized(
+            query_fp8,
+            key_fp8,
+            value_fp8,
+            query_scale,
+            key_scale,
+            value_scale,
+            actual_seq_qlen=actual_seq_qlen,
+            actual_seq_kvlen=actual_seq_kvlen,
+            out_dtype=query.dtype,
+        )
+
+    def _run_mxfp8_attention_quantized(
+        self,
+        query_fp8: torch.Tensor,
+        key_fp8: torch.Tensor,
+        value_fp8: torch.Tensor,
+        query_scale: torch.Tensor,
+        key_scale: torch.Tensor,
+        value_scale: torch.Tensor,
+        *,
+        actual_seq_qlen: Sequence[int],
+        actual_seq_kvlen: Sequence[int],
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        num_heads = query_fp8.shape[1]
+        num_kv_heads = key_fp8.shape[1]
+        if num_heads != num_kv_heads:
+            raise NotImplementedError("MXFP8 attention currently requires MHA")
+
+        head_chunk_size = self._mxfp8_head_chunk_size
+        if head_chunk_size > 0 and num_heads > head_chunk_size:
+            num_groups, remainder = divmod(num_heads, head_chunk_size)
+            head_groups = [head_chunk_size] * num_groups
+            if remainder:
+                head_groups.append(remainder)
+            outputs = [
+                self._invoke_mxfp8_fia_v2(
+                    q_c.contiguous(),
+                    k_c.contiguous(),
+                    v_c.contiguous(),
+                    qs_c.contiguous(),
+                    ks_c.contiguous(),
+                    vs_c.contiguous(),
+                    actual_seq_qlen=actual_seq_qlen,
+                    actual_seq_kvlen=actual_seq_kvlen,
+                    out_dtype=out_dtype,
+                )
+                for q_c, k_c, v_c, qs_c, ks_c, vs_c in zip(
+                    query_fp8.split(head_groups, dim=1),
+                    key_fp8.split(head_groups, dim=1),
+                    value_fp8.split(head_groups, dim=1),
+                    query_scale.split(head_groups, dim=1),
+                    key_scale.split(head_groups, dim=1),
+                    value_scale.split(head_groups, dim=1),
+                )
+            ]
+            return torch.cat(outputs, dim=1)
+
+        return self._invoke_mxfp8_fia_v2(
+            query_fp8,
+            key_fp8,
+            value_fp8,
+            query_scale,
+            key_scale,
+            value_scale,
+            actual_seq_qlen=actual_seq_qlen,
+            actual_seq_kvlen=actual_seq_kvlen,
+            out_dtype=out_dtype,
+        )
+
+    def _invoke_mxfp8_fia_v2(
+        self,
+        query_fp8: torch.Tensor,
+        key_fp8: torch.Tensor,
+        value_fp8: torch.Tensor,
+        query_scale: torch.Tensor,
+        key_scale: torch.Tensor,
+        value_scale: torch.Tensor,
+        *,
+        actual_seq_qlen: Sequence[int],
+        actual_seq_kvlen: Sequence[int],
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        quant_dtype = torch.float8_e4m3fn
+        scale_dtype = torch.float8_e8m0fnu
         return fused_infer_attention_score_v2(
             query_fp8,
             key_fp8,
             value_fp8,
             input_layout=self._MXFP8_LAYOUT,
-            num_query_heads=query.shape[1],
-            num_key_value_heads=key.shape[1],
+            num_query_heads=query_fp8.shape[1],
+            num_key_value_heads=key_fp8.shape[1],
             softmax_scale=self.softmax_scale,
             dequant_scale_query=query_scale,
             dequant_scale_key=key_scale,
@@ -649,7 +945,7 @@ class AscendFAImpl(AttentionImpl):
             dequant_scale_query_dtype=scale_dtype,
             dequant_scale_key_dtype=scale_dtype,
             dequant_scale_value_dtype=scale_dtype,
-            out_dtype=query.dtype,
+            out_dtype=out_dtype,
         )[0]
 
     def forward_ring_kv_chunk(

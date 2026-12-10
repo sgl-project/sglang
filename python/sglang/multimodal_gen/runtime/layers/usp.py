@@ -58,9 +58,25 @@ def uncached_a2a_staging():
         _UNCACHED_STAGING -= 1
 
 
-# Accelerators whose device module exposes is_current_stream_capturing() and can
-# run the packed-QKV relayout kernel. "cuda" also covers ROCm, where is_cuda is True.
+# Accelerators that can run the packed-QKV relayout kernel. "cuda" also covers
+# ROCm, where is_cuda is True.
 _A2A_DEVICE_TYPES = ("cuda", "xpu")
+
+# Accelerators whose device module supports reusable all-to-all staging buffers
+# guarded by stream capture status.
+_A2A_STAGING_DEVICE_TYPES = ("cuda", "xpu", "npu")
+
+
+def _is_stream_capturing(device: torch.device) -> bool:
+    """Return True when ``device`` is currently recording a device graph."""
+    if device.type == "cpu":
+        return False
+    try:
+        device_module = torch.get_device_module(device)
+    except (RuntimeError, AttributeError):
+        return False
+    fn = getattr(device_module, "is_current_stream_capturing", None)
+    return bool(fn()) if callable(fn) else False
 
 
 def drop_a2a_staging_buffers() -> None:
@@ -96,8 +112,8 @@ def _a2a_staging_buffer(
         _UNCACHED_STAGING
         or torch.is_grad_enabled()
         or torch.compiler.is_compiling()
-        or device.type not in _A2A_DEVICE_TYPES
-        or torch.get_device_module(device).is_current_stream_capturing()
+        or device.type not in _A2A_STAGING_DEVICE_TYPES
+        or _is_stream_capturing(device)
     ):
         return torch.empty(shape, dtype=dtype, device=device)
     device_index = device.index
