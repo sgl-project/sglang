@@ -830,7 +830,7 @@ class DiffusionCPUCompileRunner:
 
             ctx = get_forward_context_or_none()
             req = None if ctx is None else ctx.forward_batch
-        except Exception:
+        except (ImportError, AttributeError):
             req = None
 
         eligible, _ = can_run_cpu_compile(self.transformer, batch=req)
