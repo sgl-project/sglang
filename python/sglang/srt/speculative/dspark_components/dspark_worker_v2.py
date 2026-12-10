@@ -10,6 +10,7 @@ from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -176,6 +177,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -547,9 +549,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 ),
             )
-            self.model_runner.capture_tail_hooks.append(
-                self._verify_epilogue.capture_hook
-            )
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
                 and static_epilogue_supported
@@ -614,8 +613,33 @@ class DSparkWorkerV2(BaseSpecWorker):
             with draft_model_scope():
                 self.draft_model.prune_to_ctx_kv_injection()
 
+        self._bind_runtime()
+
+    def _bind_runtime(self) -> None:
+        """Before either graph captures: a megakernel runtime's graph runners replace
+        SGLang's, and its target runner records its own epilogue."""
+        self._runtime = bind_dspark_runtime(self, self.model_runner.model)
+        if self._runtime is not None:
+            self.model_runner.decode_graph_runner_cls = (
+                self._runtime.target_graph_runner
+            )
+            self.draft_model_runner.decode_graph_runner_cls = (
+                self._runtime.draft_graph_runner
+            )
+        if (
+            self._verify_epilogue is not None
+            and self.model_runner.decode_graph_runner_cls is None
+        ):
+            self.model_runner.capture_tail_hooks.append(
+                self._verify_epilogue.capture_hook
+            )
+
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
+
+    @property
+    def _simulated_acc_len_rng(self) -> Optional[torch.Generator]:
+        return self._verify_executor._simulated_acc_len_rng
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         pass
@@ -793,6 +817,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
+        if self._runtime is not None:
+            self._runtime.reset_cache()
         # The staged rows' slots were just freed.
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
@@ -854,6 +880,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
+        if self._runtime is not None:
+            # The bound runtime runs the whole round, or returns None for the stock one.
+            result = self._runtime.decode_round(batch, on_publish=on_publish)
+            if result is not None:
+                return result
         return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
@@ -1310,6 +1341,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulate_bonus_sampling_info=simulate_bonus_sampling_info,
             )
         accept = verify.commit(accept, logits_output=logits_output)
+        if batch.hisparse_coordinator is not None:
+            batch.hisparse_coordinator.commit_spec_accept_lens(
+                batch, accept.accept_lens
+            )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
                 features=proposal.acceptance_features,
@@ -1583,6 +1618,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             mamba_steps_to_track=mamba_steps_to_track,
             model=self.target_worker.model_runner.model,
             req_pool_indices=batch.req_pool_indices,
+            # Views of the verify's metadata: no forward has run since.
+            state_slots=attn_backend.forward_state_slots(
+                accept_lens.shape[0], mamba_track_indices
+            ),
         )
 
     def get_confidence_budget_prepare(self):

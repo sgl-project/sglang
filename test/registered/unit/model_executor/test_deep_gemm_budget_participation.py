@@ -52,14 +52,8 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
         target_quantization=None,
         draft_quantization=None,
     ):
-        """WORLD reductions one rank issues across startup, and the budget the
-        draft's graph setup sees: the scheduler captures the target's graphs
-        (setting the budget before its capture), then the draft's when this
-        pipeline stage owns the draft, then refreshes the budget after startup.
-        The target's capture takes most of the free memory.
-
-        The config is a DFlash launch, whose draft keeps the target's MoE
-        backends, so its resolved draft entry runs ``moe_runner_backend`` too.
+        """Record WORLD reductions and draft budgets across target capture, optional
+        draft capture, and final refresh; the DFlash draft inherits target MoE choices.
         """
         reductions = []
         free_gb = [_FREE_BEFORE_TARGET_CAPTURE_GB]
@@ -120,7 +114,7 @@ class TestDeepGemmBudgetParticipation(CustomTestCase):
                 )
             )
 
-            def set_budget(available_bytes):
+            def set_budget(available_bytes, all_rank=False):
                 budgets.append(available_bytes)
                 return available_bytes
 

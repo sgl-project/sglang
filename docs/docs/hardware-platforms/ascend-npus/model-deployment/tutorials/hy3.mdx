@@ -127,9 +127,21 @@ Single-node deployment completes both prefill and decode within the same node (P
 parameters requires all 16 logical NPUs on an A3 Series server (8 physical NPUs × 2 logical cores each, 64 GB HBM
 per logical NPU).
 
-Set the following environment variables before launching the server:
+Run the following script inside the container:
+
+<Note>
+The script keeps the 40-request limits and captures decode graphs up to batch size 40. If the server reports an
+out-of-memory error during graph capture (for example, an `HcclAllreduce` allocation failure at `bs=40`), apply the
+workaround in the [FAQ](#out-of-memory-error-during-graph-capture): cap
+`--prefill-max-requests` and `--max-running-requests` at 20 and set `--cuda-graph-bs-decode 4 8 16 20`.
+</Note>
 
 ```bash
+# ============================================================
+# Before running, update the following variable:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
 # Performance tuning
 export SGLANG_SET_CPU_AFFINITY=1
 echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
@@ -151,11 +163,7 @@ export GLOO_SOCKET_IFNAME=lo
 # SGLang settings
 export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
-```
 
-Launch the server:
-
-```bash
 MODEL_PATH="/path/to/Hy3"
 
 python3 -m sglang.launch_server \
@@ -181,52 +189,96 @@ python3 -m sglang.launch_server \
 
 ## Functional verification
 
-After the service is started, you can invoke the model by sending a prompt:
+The launch command runs the server in the foreground. Loading the weights and capturing graphs takes a few minutes.
+Once the logs print `The server is fired up and ready to roll!`, open another terminal (or another
+`docker exec -it ${NAME} bash` session) and invoke the model:
 
 ```shell
-# ============================================================
-# Before running, update the following variables:
-#   HOST: the server host address (e.g., localhost)
-#   PORT: the server port number (e.g., 9999)
-# ============================================================
-
-curl http://${HOST}:${PORT}/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-        "model": "Hy3",
-        "messages": [{"role": "user", "content": "What is the capital of France?"}],
-        "max_tokens": 64,
-        "temperature": 0.9,
-        "extra_body": {"chat_template_kwargs": {"reasoning_effort": "no_think"}}
-    }'
+curl http://127.0.0.1:9999/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
 ```
 
-Expected result: an HTTP 200 response with `"Paris"` in the content field.
+Expected result: an HTTP 200 response with the generated text containing "Paris".
 
-To enable chain-of-thought reasoning for math or coding tasks, set `reasoning_effort` to `"high"`:
+For a direct response without a thinking chain, set `reasoning_effort` to `"no_think"` in `chat_template_kwargs`:
 
 ```shell
-curl http://${HOST}:${PORT}/v1/chat/completions \
-    -H "Content-Type: application/json" \
-    -d '{
-        "model": "Hy3",
-        "messages": [{"role": "user", "content": "Solve: if 3x + 7 = 22, what is x?"}],
-        "max_tokens": 8192,
-        "temperature": 0.9,
-        "extra_body": {"chat_template_kwargs": {"reasoning_effort": "high"}}
-    }'
+curl http://127.0.0.1:9999/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the capital of France?"}],
+    "max_tokens": 64,
+    "temperature": 0.9,
+    "chat_template_kwargs": {"reasoning_effort": "no_think"}
+  }'
+```
+
+To enable chain-of-thought reasoning for math or coding tasks, set `reasoning_effort` to `"high"` in
+`chat_template_kwargs`:
+
+```shell
+curl http://127.0.0.1:9999/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [{"role": "user", "content": "Solve: if 3x + 7 = 22, what is x?"}],
+    "max_tokens": 8192,
+    "temperature": 0.9,
+    "chat_template_kwargs": {"reasoning_effort": "high"}
+  }'
 ```
 
 The response will contain a `reasoning_content` field with the thinking process and a `content` field with the final
 answer.
 
-Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance), see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
+<Tip>
+The commands on this page assume the default service address `127.0.0.1:9999` from the launch command above. If you
+started the service with a different `--host` or `--port`, replace the address in these commands accordingly.
+</Tip>
+
+For more testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+see [Testing the Service](/docs/hardware-platforms/ascend-npus/getting-started/installation#testing-the-service).
 
 ## Accuracy evaluation
+
+A quick accuracy check on GSM8K with `sgl-eval`:
+
+```shell
+sgl-eval run gsm8k \
+  --base-url http://127.0.0.1:9999/v1 \
+  --num-examples 10 --max-tokens 16384
+```
+
+If the shell reports `sgl-eval: command not found`, install it with `pip install sgl-eval==0.1.3` and run the command
+again. If you do not want to change the server's Python environment, install it in an isolated venv instead; see
+[How to install sgl-eval in an isolated venv](/docs/hardware-platforms/ascend-npus/faq#10-how-to-install-sgl-eval-in-an-isolated-venv)
+in the FAQ.
 
 For accuracy evaluation methods and datasets, see [Accuracy Evaluation on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/accuracy_evaluation).
 
 ## Performance
+
+A quick performance benchmark with random input/output lengths:
+
+```shell
+python -m sglang.benchmark.serving \
+    --dataset-name random \
+    --backend sglang \
+    --host 127.0.0.1 \
+    --port 9999 \
+    --max-concurrency 64 \
+    --num-prompts 64 \
+    --random-input-len 1000 \
+    --random-output-len 100 \
+    --random-range-ratio 1 \
+    --seed 1
+```
+
+<Note>
+`--backend sglang` targets `/generate`, so this measures raw text throughput without the chat template or reasoning parser. To benchmark the `/v1/chat/completions` path verified above, use `--backend sglang-oai-chat`.
+</Note>
 
 For performance data and benchmark commands, see [Performance Testing on Ascend NPU](/docs/hardware-platforms/ascend-npus/evaluation/performance_testing).
 
@@ -261,3 +313,27 @@ Use `no_think` for interactive or latency-sensitive applications to reduce outpu
 
 For common environment, installation, and general parameter issues, please refer to the [Ascend NPU FAQ](/docs/hardware-platforms/ascend-npus/faq).
 This section only covers model-specific issues.
+
+### Out-of-memory error during graph capture
+
+On an A3 Series node, each logical NPU has 64GB of HBM. With `--prefill-max-requests 40`, `--max-running-requests 40`,
+and decode graphs captured up to batch size 40, graph capture can exhaust the available memory at the largest batch
+size:
+
+```text
+Capture target verify NPU graph begin. backend=full, num_tokens_per_req=3, avail mem=6.14 GB
+Capturing batches (bs=40 avail_mem=5.73 GB):   0%| ...
+torch.OutOfMemoryError: ... current working operator name is HcclAllreduce.
+[PID: 4237] ... Resource_Error_Insufficient_Device_Memory(EL0019): Failed to allocate 6292504576 bytes device memory
+requested by the HCCL module.
+```
+
+In that case, cap both request limits and the decode-graph batch sizes at 20:
+
+```shell
+    --prefill-max-requests 20 \
+    --max-running-requests 20 \
+    --cuda-graph-bs-decode 4 8 16 20
+```
+
+Raise them again only after confirming the model still fits for your sequence lengths and concurrency.
