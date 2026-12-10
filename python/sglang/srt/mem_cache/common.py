@@ -340,14 +340,18 @@ def _evict_until_allocatable(
 def retraction_needs_rebootstrap(
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
 ) -> bool:
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
-    # Neither a DeepSeek-V4 pool nor a HiSparse allocator can take a host copy of a
-    # retracted request's KV, so the prefill recomputes it.
-    return isinstance(
-        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
-    ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+    if isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator):
+        return True
+    pool = token_to_kv_pool_allocator.get_kvcache()
+    # Ascend split KV stores main KV at the indexer's physical token IDs.
+    # Freeing those pages also releases the host KV for reuse.
+    return isinstance(pool, DeepSeekV4TokenToKVPool) or (
+        isinstance(pool, NPUMLATokenToKVPool) and pool.pd_host_pool is not None
+    )
 
 
 def backup_kv_cache(
