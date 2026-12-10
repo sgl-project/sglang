@@ -264,7 +264,6 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_event_groups: Optional[list] = None
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
-    tp_world_size: int = 1
 
     def __init__(
         self,
