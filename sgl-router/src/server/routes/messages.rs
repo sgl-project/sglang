@@ -28,6 +28,7 @@ use crate::server::routes::reply::{
     is_sse, model_supports_inline_system, rebuild, MAX_REPLY_BYTES,
 };
 use crate::server::routes::tokenize::served_tokenizer;
+use crate::server::spans::{self, ANTHROPIC_MESSAGES as FROM, CHAT_COMPLETIONS};
 
 pub(crate) async fn messages(
     State(ctx): State<Arc<AppContext>>,
@@ -36,7 +37,7 @@ pub(crate) async fn messages(
 ) -> Response<Body> {
     let inline_system = model_supports_inline_system(&ctx);
     let prepared = off_worker::run_for_body(body.len(), || {
-        let converted = parse(&body, false, inline_system)?;
+        let converted = convert(&body, false, inline_system)?;
         let chat_body = Bytes::from(serde_json::to_vec(&converted.chat).expect("serialize chat"));
         Ok::<_, ApiError>((converted, chat_body))
     });
@@ -63,7 +64,7 @@ pub(crate) async fn count_tokens(
 ) -> Response<Body> {
     let inline_system = model_supports_inline_system(&ctx);
     let mut converted =
-        match off_worker::run_for_body(body.len(), || parse(&body, true, inline_system)) {
+        match off_worker::run_for_body(body.len(), || convert(&body, true, inline_system)) {
             Ok(c) => c,
             Err(e) => return adapt(e.into_response(), None).await,
         };
@@ -95,6 +96,18 @@ pub(crate) async fn count_tokens(
     }
 }
 
+fn convert(
+    body: &Bytes,
+    count_only: bool,
+    inline_system: bool,
+) -> Result<anthropic::Converted, ApiError> {
+    let span = spans::convert_span(FROM, CHAT_COMPLETIONS);
+    let _entered = span.enter();
+    let converted = parse(body, count_only, inline_system);
+    spans::set_stage_error(&span, converted.as_ref().err());
+    converted
+}
+
 fn parse(
     body: &Bytes,
     count_only: bool,
@@ -111,10 +124,10 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
     if let Some((echo, true)) = &echo {
         if parts.status.is_success() && is_sse(&parts) {
             parts.headers.remove(header::CONTENT_LENGTH);
-            return Response::from_parts(
-                parts,
-                transduce_body(body, MessagesStream::new(echo.clone())),
-            );
+            // Every chunk is converted as it passes; the span lasts as long as the stream.
+            let span = spans::convert_span(CHAT_COMPLETIONS, FROM);
+            let stream = transduce_body(body, MessagesStream::new(echo.clone()));
+            return Response::from_parts(parts, spans::trace_body(stream, span));
         }
     }
 
@@ -138,6 +151,8 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
     };
     // A non-streaming reply can be as large as a request body.
     off_worker::run_for_body(bytes.len(), || {
+        let span = spans::convert_span(CHAT_COMPLETIONS, FROM);
+        let _entered = span.enter();
         match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(chat) => {
                 let body = serde_json::to_vec(&chat_to_message(&chat, &echo)).expect("serialize");
@@ -145,6 +160,7 @@ async fn adapt(resp: Response<Body>, echo: Option<(EchoContext, bool)>) -> Respo
             }
             Err(e) => {
                 tracing::warn!(error = %e, "messages: upstream reply is not JSON");
+                spans::set_response_status(&span, "http.response.status_code", 502);
                 parts.status = StatusCode::BAD_GATEWAY;
                 rebuild(
                     parts,

@@ -17,10 +17,10 @@ use crate::config::{
     CacheAwareConfig, CachePrefixProvider, ChatRoutingKind, CircuitBreakerConfig, Config,
     DecodePolicyKind, DiscoveryBackend, DpRankPolicy, EligibilityConfig, FilterKind, FusedTerm,
     InflightLoadConfig, K8sDiscoveryConfig, K8sDiscoveryMode, KvIndexerEndpointConfig, LogFormat,
-    ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig, SessionAffinityMode,
-    StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind, TokenizerBackend, TokenizerConfig,
-    TraceConfig, DEFAULT_FUSE, DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS,
-    DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
+    ModelConfig, ObservabilityConfig, OtlpProtocol, PolicyKind, ProxyConfig, ServerConfig,
+    SessionAffinityMode, StaticUrlsDiscoveryConfig, StickyConfig, StickyFallbackKind,
+    TokenizerBackend, TokenizerConfig, TraceConfig, TraceLevel, DEFAULT_FUSE,
+    DEFAULT_KV_BOOTSTRAP_FETCH_TIMEOUT_CAP_MS, DEFAULT_KV_BOOTSTRAP_TIMEOUT_MS,
 };
 use crate::policies_reorg::admission::AdmissionLimits;
 use crate::policies_reorg::factory::AffinitySpec;
@@ -217,13 +217,17 @@ pub struct ServerArgs {
     pub log_format: LogFormat,
 
     /// Export the router's request spans to an OpenTelemetry collector over
-    /// OTLP gRPC, continuing the W3C trace context of inbound requests.
+    /// OTLP gRPC or OTLP/HTTP, continuing the W3C trace context of inbound
+    /// requests.
     #[arg(long)]
     pub enable_trace: bool,
 
-    /// OTLP gRPC endpoint for exported spans, e.g. `http://otel-collector:4317`.
-    /// Unset, the exporter reads `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then
-    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, then defaults to `http://localhost:4317`.
+    /// OTLP endpoint for exported spans, e.g. `http://otel-collector:4317` for
+    /// gRPC or `http://otel-collector:4318/v1/traces` for OTLP/HTTP. An
+    /// `https://` endpoint is TLS. Unset, the exporter reads
+    /// `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`,
+    /// then defaults to `http://localhost:4317` for gRPC and
+    /// `http://localhost:4318/v1/traces` for OTLP/HTTP.
     #[arg(long)]
     pub otlp_traces_endpoint: Option<String>,
 
@@ -232,6 +236,26 @@ pub struct ServerArgs {
     /// sampler comes from `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`.
     #[arg(long)]
     pub trace_sampler_ratio: Option<f64>,
+
+    /// How much of a request's handling is traced, from 0 to 3: 0 traces
+    /// nothing; 1 the request and its calls to the workers; 2 the routing stages
+    /// as well, which are preparing the request, selecting the workers, looking
+    /// up the cached prefix and aborting a request; 3 the conversions between
+    /// API formats as well. Unset, the level comes from `SGLANG_TRACE_LEVEL`
+    /// and then defaults to 3.
+    #[arg(long, env = TraceLevel::ENV, value_parser = parse_trace_level)]
+    pub trace_level: Option<TraceLevel>,
+
+    /// Transport for exported spans. Unset, it comes from
+    /// `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`, then
+    /// `OTEL_EXPORTER_OTLP_PROTOCOL`, and defaults to `grpc`.
+    #[arg(long, value_enum)]
+    pub otlp_traces_protocol: Option<OtlpProtocol>,
+}
+
+fn parse_trace_level(raw: &str) -> Result<TraceLevel, String> {
+    TraceLevel::parse(raw)
+        .ok_or_else(|| format!("invalid trace level '{raw}': expected 0, 1, 2 or 3"))
 }
 
 impl ServerArgs {
@@ -240,6 +264,8 @@ impl ServerArgs {
             enable_trace: self.enable_trace,
             otlp_traces_endpoint: self.otlp_traces_endpoint.clone(),
             trace_sampler_ratio: self.trace_sampler_ratio,
+            trace_level: self.trace_level,
+            otlp_traces_protocol: self.otlp_traces_protocol,
         }
     }
 }
@@ -2498,6 +2524,35 @@ mod tests {
             Some("http://otel-collector:4317")
         );
         assert_eq!(trace.trace_sampler_ratio, Some(0.25));
+    }
+
+    #[test]
+    fn trace_level_and_protocol_flags_land_in_the_observability_config() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-level",
+            "1",
+            "--otlp-traces-protocol",
+            "http/protobuf",
+        ]))
+        .unwrap();
+        let trace = &c.observability.trace;
+        assert_eq!(trace.trace_level, Some(TraceLevel::WorkerCalls));
+        assert_eq!(trace.otlp_traces_protocol, Some(OtlpProtocol::HttpProtobuf));
+    }
+
+    #[test]
+    fn trace_level_out_of_range_is_rejected() {
+        let err = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--trace-level",
+            "4",
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--trace-level"), "got: {err}");
     }
 
     #[test]

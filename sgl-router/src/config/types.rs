@@ -375,17 +375,84 @@ pub struct ObservabilityConfig {
     pub trace: TraceConfig,
 }
 
-/// Export of the router's `tracing` spans as OpenTelemetry spans over OTLP
-/// gRPC. Off unless `--enable-trace` is passed.
+/// Export of the router's `tracing` spans as OpenTelemetry spans over OTLP.
+/// Off unless `--enable-trace` is passed.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TraceConfig {
     pub enable_trace: bool,
-    /// OTLP gRPC endpoint. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
-    /// and then `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4317`).
+    /// OTLP endpoint. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+    /// and then `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://localhost:4317`
+    /// for gRPC, `http://localhost:4318/v1/traces` for HTTP).
     pub otlp_traces_endpoint: Option<String>,
     /// Fraction of root spans to sample. `None` defers to `OTEL_TRACES_SAMPLER`
     /// and `OTEL_TRACES_SAMPLER_ARG`, which sample every span when unset.
     pub trace_sampler_ratio: Option<f64>,
+    /// How much of a request's handling becomes spans; see [`TraceLevel`].
+    /// `None` defers to `SGLANG_TRACE_LEVEL`, then [`TraceLevel::DEFAULT`].
+    pub trace_level: Option<TraceLevel>,
+    /// The OTLP transport. `None` defers to `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`
+    /// and then `OTEL_EXPORTER_OTLP_PROTOCOL` (default gRPC).
+    pub otlp_traces_protocol: Option<OtlpProtocol>,
+}
+
+/// How much of a request's handling is traced. Each stage of the handling has
+/// a level and is traced when the configured level is at least as high, so a
+/// higher level traces more of the handling. The numbers mean what they mean
+/// for the engine's `SGLANG_TRACE_LEVEL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[repr(u8)]
+pub enum TraceLevel {
+    /// Nothing.
+    Off,
+    /// The request's root span, and the calls and waits that reach a worker:
+    /// `router.dispatch`, `router.prefill` and `router.decode_admit`.
+    WorkerCalls,
+    /// Level 1, plus the stages around them: `router.prepare`,
+    /// `router.select`, `router.prefix_lookup` and `router.abort`.
+    Stages,
+    /// Level 2, plus the router's own conversions between API formats:
+    /// `router.convert`.
+    #[default]
+    All,
+}
+
+impl TraceLevel {
+    /// `SGLANG_TRACE_LEVEL`, as the engine reads it.
+    pub const ENV: &str = "SGLANG_TRACE_LEVEL";
+    pub const DEFAULT: Self = Self::All;
+
+    /// The level `raw` names: `0` to `3`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "0" => Some(Self::Off),
+            "1" => Some(Self::WorkerCalls),
+            "2" => Some(Self::Stages),
+            "3" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
+/// The transport the spans leave on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum OtlpProtocol {
+    /// OTLP over gRPC.
+    #[default]
+    Grpc,
+    /// OTLP over HTTP with a protobuf body.
+    #[clap(name = "http/protobuf")]
+    HttpProtobuf,
+}
+
+impl OtlpProtocol {
+    /// The name the flag and the `OTEL_EXPORTER_OTLP_PROTOCOL` variables use.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "grpc" => Some(Self::Grpc),
+            "http/protobuf" => Some(Self::HttpProtobuf),
+            _ => None,
+        }
+    }
 }
 
 /// `text` for human-readable dev output, `json` for one-line-per-record

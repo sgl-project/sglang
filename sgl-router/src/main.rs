@@ -62,12 +62,22 @@ async fn main() -> Result<()> {
     // Before the telemetry's export client, a TLS client, is built.
     #[cfg(feature = "fips")]
     install_fips_crypto_provider()?;
-    let routing = cli.routing.chat_routing;
     let telemetry = sgl_router::telemetry::Telemetry::init(
         &cli.server.log_level,
         cli.server.log_format,
         &cli.server.trace_config(),
     )?;
+    #[cfg(feature = "fips")]
+    tracing::info!("FIPS mode: aws-lc-rs FIPS module is the rustls crypto provider");
+    // Exported spans are flushed whether startup succeeded or failed.
+    let outcome = start(cli).await;
+    telemetry.shutdown().await;
+    outcome
+}
+
+/// Everything that runs after telemetry is installed.
+async fn start(cli: Cli) -> Result<()> {
+    let routing = cli.routing.chat_routing;
     let config = cli
         .into_config()
         .context("resolve configuration from CLI flags")?;
@@ -197,7 +207,6 @@ async fn main() -> Result<()> {
         cleanup.shutdown().await;
     }
     log_shutdown(&outcome.result, outcome.inflight_drain_secs);
-    telemetry.shutdown().await;
     outcome.result
 }
 

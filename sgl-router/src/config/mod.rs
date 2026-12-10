@@ -54,12 +54,7 @@ impl Config {
             validate_bucket_config(bucket_config)?;
         }
         self.model.sampling_overrides.validate()?;
-        if let Some(ratio) = self.observability.trace.trace_sampler_ratio {
-            ensure!(
-                (0.0..=1.0).contains(&ratio),
-                "--trace-sampler-ratio must be between 0.0 and 1.0 (got {ratio})"
-            );
-        }
+        validate_trace_sampler_ratio(self.observability.trace.trace_sampler_ratio)?;
         ensure!(
             self.proxy.request_timeout_secs > 0,
             "request_timeout_secs must be greater than zero"
@@ -136,6 +131,18 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Shared with `Telemetry::init`, which runs before the rest of the
+/// configuration is validated.
+pub fn validate_trace_sampler_ratio(ratio: Option<f64>) -> Result<()> {
+    if let Some(ratio) = ratio {
+        ensure!(
+            (0.0..=1.0).contains(&ratio),
+            "--trace-sampler-ratio must be between 0.0 and 1.0 (got {ratio})"
+        );
+    }
+    Ok(())
 }
 
 fn validate_bucket_config(bucket_config: &BucketConfig) -> Result<()> {

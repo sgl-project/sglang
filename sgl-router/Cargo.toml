@@ -76,13 +76,19 @@ clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Distributed tracing: an `OpenTelemetry` span exporter for the `tracing`
-# spans the router already emits, over OTLP gRPC. Kept opt-in
+# spans the router already emits, over OTLP gRPC or OTLP/HTTP. Kept opt-in
 # (`--enable-trace`); nothing is initialized or exported without it.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "rt-tokio"] }
-# `grpc-tonic` rather than the default HTTP exporter: the router already links
-# tonic, and so does every engine, so this adds no second HTTP stack.
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "trace"] }
+# Both transports reuse what the router already links: tonic for gRPC, and for
+# OTLP/HTTP the reqwest client below, which is why no built-in HTTP client
+# feature is enabled (it would bring a second reqwest). An `https://` endpoint
+# is TLS on either transport: gRPC through `tls-ring` with webpki roots, HTTP
+# through reqwest's `rustls-tls`.
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["grpc-tonic", "http-proto", "trace", "tls-ring", "tls-webpki-roots"] }
+opentelemetry-http = { version = "0.33.1", default-features = false }
+# `opentelemetry_http::HttpClient`, which the OTLP/HTTP client below implements, is an `async` trait.
+async-trait = "0.1"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 futures = "0.3"
 bytes = "1"
