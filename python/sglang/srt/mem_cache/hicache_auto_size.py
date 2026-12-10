@@ -136,7 +136,8 @@ def _estimate_hicache_bytes(
 
         state_pool = params.token_to_kv_pool_allocator.state.pool
         state_bytes = _leaf_bytes(state_pool) + sum(
-            _packed_draft_bytes(state_pool, d) for d in params.mtp_draft_mamba_pools
+            _packed_draft_bytes(state_pool, d)
+            for d in getattr(params, "mtp_draft_mamba_pools", ())
         )
         mamba_ratio = _effective_hicache_mamba_ratio(ratio_mode=True)
         if mamba_ratio is not None:

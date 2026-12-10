@@ -4259,10 +4259,6 @@ class KVCacheConfigurator:
         # (disagg / is_pd_decode / decode_pre_alloc_size are computed above,
         # where the ReplaySSM ring charge needs the pre-allocation rows.)
         if is_pd_decode:
-            from sglang.srt.mem_cache.allocation_sizing import (
-                get_mamba_tracking_slots,
-            )
-
             decode_slots_per_req = 1 + get_mamba_tracking_slots(
                 extra_buffer=get_exec().mamba.enable_mamba_extra_buffer,
                 overlap=not get_schedule().disable_overlap_schedule,
