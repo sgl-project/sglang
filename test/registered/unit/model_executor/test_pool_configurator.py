@@ -1198,6 +1198,9 @@ class TestEagleConfigurator(CustomTestCase):
             # and its own full 132-byte quantized Indexer-K row.
             target_indexer_bytes = 2 * (128 + torch.float32.itemsize)
             draft_bytes = packed_row_bytes + 128 + torch.float32.itemsize
+            self.assertEqual(
+                cfg._compute_cell_size(mr, num_layers=4), target_indexer_bytes
+            )
             self.assertEqual(cfg._cell_size, target_indexer_bytes + draft_bytes)
             self.assertEqual(
                 cfg._fixed_overhead_bytes,

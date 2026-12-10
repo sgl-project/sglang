@@ -193,14 +193,12 @@ def get_sparsity_driven_kv_offload_cell_size(
     start_layer: int = 0,
     is_draft_worker: bool = False,
 ) -> Optional[int]:
-    if (
-        get_sparse_kv_offload_mode(
-            model_config=model_config,
-            use_mla_backend=use_mla_backend,
-            is_draft_worker=is_draft_worker,
-        )
-        is None
-    ):
+    mode = get_sparse_kv_offload_mode(
+        model_config=model_config,
+        use_mla_backend=use_mla_backend,
+        is_draft_worker=is_draft_worker,
+    )
+    if mode is None:
         return None
 
     index_head_dim = get_sparsity_driven_kv_offload_index_head_dim(
@@ -213,7 +211,10 @@ def get_sparsity_driven_kv_offload_cell_size(
         is_draft_worker=is_draft_worker,
         kv_cache_dtype=kv_cache_dtype,
     )
-    return index_head_dim * num_indexer_layers * element_size
+    indexer_row_bytes = index_head_dim * element_size
+    if mode == "fused" and kv_cache_dtype == torch.float8_e4m3fn:
+        indexer_row_bytes += torch.float32.itemsize
+    return indexer_row_bytes * num_indexer_layers
 
 
 def get_sparsity_driven_kv_offload_indexer_layer_count(
@@ -241,22 +242,18 @@ def get_sparsity_driven_kv_offload_indexer_layer_count(
     return num_indexer_layers
 
 
-def get_fp8_indexer_overhead(
+def get_fp8_indexer_fixed_bytes(
     *, model_config: ModelConfig, num_layers: int, start_layer: int, page_size: int
-) -> tuple[int, int]:
-    """Return extra bytes per token and fixed bytes for the fused FP8 indexer."""
+) -> int:
+    """Reserve one shared Hadamard matrix and one padding page of FP32 scales."""
     indexer_layers = get_sparsity_driven_kv_offload_indexer_layer_count(
         model_config=model_config,
         num_layers=num_layers,
         start_layer=start_layer,
         kv_cache_dtype=torch.float8_e4m3fn,
     )
-    scale_bytes_per_token = indexer_layers * torch.float32.itemsize
-    # One shared Hadamard matrix and one padding page of per-token scales.
-    fixed_bytes = (
-        128 * 128 * torch.bfloat16.itemsize + page_size * scale_bytes_per_token
-    )
-    return scale_bytes_per_token, fixed_bytes
+    hadamard_bytes = 128 * 128 * torch.bfloat16.itemsize
+    return hadamard_bytes + page_size * indexer_layers * torch.float32.itemsize
 
 
 def build_sparse_kv_budget_options(
