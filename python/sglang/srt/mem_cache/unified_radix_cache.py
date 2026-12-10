@@ -8,7 +8,7 @@ import time
 import zlib
 from array import array
 from collections import deque
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from http import HTTPStatus
 from queue import Queue
@@ -251,6 +251,8 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # Set by defer_device_frees: device frees collect here instead.
+    _deferred_free_sink: Optional[list] = None
     # Joins the per-shard residency of a backend that publishes KV events;
     # set by _init_storage_kv_events for a backend configured at launch.
     _storage_event_reducer: Optional[StorageEventReducer] = None
@@ -915,10 +917,13 @@ class UnifiedRadixCache(BasePrefixCache):
             step = self.tree_core.begin_insert(params)
             while True:
                 self._apply_cache_actions(step.actions)
-                if step.result is not None:
+                result = step.result
+                if result is not None:
                     # Walk actions flow through the steps; the result is action-free.
-                    assert not step.result.cache_actions
-                    return step.result
+                    assert not result.cache_actions
+                    if self.linker is not None and not result.rotation_tail_declined:
+                        self.linker.publish_inserted_kv(result.last_device_node)
+                    return result
                 step = self.tree_core.resume_insert()
         finally:
             # Drain still-pending actions so frees reach the allocator on abort.
@@ -1179,6 +1184,14 @@ class UnifiedRadixCache(BasePrefixCache):
         demand: Optional[dict[ComponentType, int]] = None,
         satisfied: Optional[Callable[[], bool]] = None,
     ) -> EvictResult:
+        if self._deferred_free_sink is not None:
+            # Eviction frees only unlocked nodes, never a transfer's pages: apply
+            # its frees now, or an allocation that evicts to make room fails.
+            sink, self._deferred_free_sink = self._deferred_free_sink, None
+            try:
+                return self._evict(params, demand=demand, satisfied=satisfied)
+            finally:
+                self._deferred_free_sink = sink
         if self.disable:
             return EvictResult()
         start_time = time.perf_counter()
@@ -1355,15 +1368,13 @@ class UnifiedRadixCache(BasePrefixCache):
 
         for ct in self.tree_components:
             request_cnt = request_by_type[ct]
-            # An allocation-driven FULL request names the allocator's
-            # shortfall, not what the walk must free: an allocator can hide
-            # headroom behind a clamp (a reserve it refills before raw
-            # allocation sees a page again) or page rounding, so freeing
-            # exactly the shortfall can leave its target unmet. Such a walk
-            # runs to the target; the check after every victim still stops it
-            # at the first sufficient one.
+            # FULL reserves and peer-pinned state can delay reuse after an
+            # eviction. For allocation requests, stop once the pool has room.
             to_target = (
-                ct == self.slot_id(TREE_TOKEN)
+                (
+                    ct == self.slot_id(TREE_TOKEN)
+                    or (ct == self.slot_id(TREE_STATE) and self.has_pinned_device_slots)
+                )
                 and request_cnt > 0
                 and demand is not None
                 and ct in demand
@@ -1375,7 +1386,8 @@ class UnifiedRadixCache(BasePrefixCache):
             walk_quota = request_cnt
             if to_target:
                 walk_quota = max(
-                    request_cnt, tracker[ct] + self.tree_core.full_evictable_size()
+                    request_cnt,
+                    tracker[ct] + self.tree_core.component_evictable_size(ct),
                 )
             self._evict_device_walk(
                 ct,
@@ -1723,14 +1735,21 @@ class UnifiedRadixCache(BasePrefixCache):
     def maybe_hand_to_session(self, req: Req) -> None:
         self.session.take(req)
 
-    def free_kv_row(self, kv: ReqKvInfo, ranges: list[tuple[int, int]]) -> None:
+    def free_kv_row(
+        self,
+        kv: ReqKvInfo,
+        ranges: list[tuple[int, int]],
+        *,
+        rotation_base: Optional[int] = None,
+    ) -> None:
         # A restore's host-to-device copy may still be writing this row's
         # pages; they must not return to the allocator before it finishes.
         self._finish_restore(kv)
         if len(self.window_slots()) > 1:
+            # Window pools never run under logical-page KV sharding.
             self.kv_storage().free_row(kv, ranges)
         else:
-            super().free_kv_row(kv, ranges)
+            super().free_kv_row(kv, ranges, rotation_base=rotation_base)
 
     def claim_kv_row(self, req: Req) -> bool:
         if (
@@ -1788,40 +1807,16 @@ class UnifiedRadixCache(BasePrefixCache):
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
         is_finished = req.finished()
-        previous_prefix_len = req.kv.cache_protected_len
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
-            if previous_prefix_len and self.is_swa_enabled and self.is_mamba_enabled:
-                self._touch_prompt_checkpoint(req, previous_prefix_len)
             self._release_request_mamba(req)
-
-    def _touch_prompt_checkpoint(self, req: Req, checkpoint_len: int) -> None:
-        # A follow-up needs the window at the prefill checkpoint, even when
-        # decode finishes before it has another state to insert.
-        prompt = RadixKey(
-            req.origin_input_ids,
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
-        )
-        prompt_len = len(prompt)
-        if checkpoint_len < req.kv.cache_protected_len <= prompt_len:
-            # The final insert already refreshed a later checkpoint in the prompt.
-            return
-        if checkpoint_len > prompt_len:
-            # Re-prefill after retraction can include output. Walk back to an
-            # existing boundary so touching the prompt cannot split a node.
-            (path,) = self.tree_core.collect_path_info([req.last_node])
-            checkpoint_len = max(
-                (n.path_end for n in path if n.path_end <= prompt_len), default=0
-            )
-        if checkpoint_len:
-            self.touch_prefix(prompt[:checkpoint_len])
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
+        if req.bidir_prefix_len >= 0:
+            up_to = min(up_to, req.bidir_prefix_len)
         token_ids = req.full_untruncated_fill_ids[:up_to]
 
         if self.disable:
@@ -1856,6 +1851,16 @@ class UnifiedRadixCache(BasePrefixCache):
         for comp in self._components_tuple:
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
+        cleanup_params = insert_params
+        if req.bidir_prefix_len > 0:
+            effective_cache_len, insert_params = self._bidir_state_block_fallback(
+                req=req,
+                token_ids_len=len(token_ids),
+                is_finished=is_finished,
+                effective_cache_len=effective_cache_len,
+                insert_params=insert_params,
+            )
+
         radix_key = RadixKey.from_req(
             req,
             token_ids[:effective_cache_len],
@@ -1871,8 +1876,13 @@ class UnifiedRadixCache(BasePrefixCache):
             # sliding window of live SWA and the match after the insert rejects it.
             # The insert stops at page_floor(len(radix_key)), and a bigram key is
             # one shorter than the tokens it spans, so measure the key.
+            frontier = len(radix_key) - 1
+            if insert_params.mamba_checkpoint_dropped:
+                # Nothing is inserted, so no leaf needs a window behind the key:
+                # retire behind the request's own frontier, as decode does.
+                frontier = len(token_ids) - 1
             for comp in self._components_tuple:
-                comp.free_out_of_window_slots(req, len(radix_key) - 1, insert_params)
+                comp.free_out_of_window_slots(req, frontier, insert_params)
 
         if effective_cache_len <= 0:
             for comp in self._components_tuple:
@@ -1917,10 +1927,23 @@ class UnifiedRadixCache(BasePrefixCache):
             # prefix.
             for comp in self._components_tuple:
                 comp.cleanup_after_caching_req(
-                    req, is_finished=is_finished, insert_params=insert_params
+                    req=req, is_finished=is_finished, insert_params=cleanup_params
                 )
             return
         req.kv.record_insert(page_aligned_len)
+        last_node = result.last_device_node
+
+        if is_finished and page_aligned_len < req.bidir_prefix_len <= len(token_ids):
+            # A bidir request reuses a state block only when all of it matched,
+            # so keep the state KV past the component checkpoint.
+            page_aligned_len, last_node = self._keep_bidir_state_block(
+                req=req,
+                token_ids=token_ids,
+                kv_indices=kv_indices_orig,
+                insert_params=insert_params,
+                page_aligned_len=page_aligned_len,
+                last_node=last_node,
+            )
 
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
@@ -1950,7 +1973,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
-        new_last_node = result.last_device_node
+        new_last_node = last_node
         new_indices = self.path_device_indices(new_last_node)
         new_prefix_len = result.prefix_len
         assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
@@ -1988,10 +2011,10 @@ class UnifiedRadixCache(BasePrefixCache):
         # cleanup
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(
-                req,
+                req=req,
                 is_finished=is_finished,
                 insert_result=result,
-                insert_params=insert_params,
+                insert_params=cleanup_params,
             )
 
         if (
@@ -2007,9 +2030,7 @@ class UnifiedRadixCache(BasePrefixCache):
             from sglang.srt.managers.req_types import FINISH_ABORT
 
             if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(
-                    req, leaf=result.last_device_node
-                )
+                self.session_refs.register_session_ref(req=req, leaf=last_node)
 
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.
@@ -2020,6 +2041,66 @@ class UnifiedRadixCache(BasePrefixCache):
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def _bidir_state_block_fallback(
+        self,
+        *,
+        req: Req,
+        token_ids_len: int,
+        is_finished: bool,
+        effective_cache_len: int,
+        insert_params: InsertParams,
+    ) -> tuple[int, InsertParams]:
+        if not (
+            is_finished
+            and effective_cache_len <= 0 < req.bidir_prefix_len <= token_ids_len
+            and req.kv.cache_protected_len < req.bidir_prefix_len
+        ):
+            return effective_cache_len, insert_params
+        # No component checkpoint, as the state ran past the key while decoding;
+        # keep the state block via a copy, so cleanup still frees the staged state.
+        state_params = replace(
+            insert_params,
+            mamba_value=None,
+            mamba_host_value=None,
+            mamba_host_src=None,
+            allow_missing_mamba=True,
+        )
+        return req.bidir_prefix_len, state_params
+
+    def _keep_bidir_state_block(
+        self,
+        *,
+        req: Req,
+        token_ids,
+        kv_indices: torch.Tensor,
+        insert_params: InsertParams,
+        page_aligned_len: int,
+        last_node: Any,
+    ) -> tuple[int, Any]:
+        state_key = RadixKey.from_req(
+            req,
+            token_ids[: req.bidir_prefix_len],
+            is_bigram=self.tree_core.is_eagle,
+        ).page_aligned(self.page_size)
+        with self._linker_offload_skip_prefix(req=req, token_ids=token_ids):
+            state_result = self.insert(
+                replace(
+                    insert_params,
+                    key=state_key,
+                    value=kv_indices[: len(state_key)].to(dtype=torch.int64, copy=True),
+                    mamba_value=None,
+                    mamba_host_value=None,
+                    mamba_host_src=None,
+                    allow_missing_mamba=True,
+                    prev_prefix_len=page_aligned_len,
+                    inserted_len=page_aligned_len,
+                )
+            )
+        if state_result.rotation_tail_declined:
+            return page_aligned_len, last_node
+        req.kv.record_insert(len(state_key))
+        return len(state_key), state_result.last_device_node
 
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
@@ -2078,7 +2159,26 @@ class UnifiedRadixCache(BasePrefixCache):
         finally:
             actions.reverse()
 
+    @contextmanager
+    def defer_device_frees(self, sink: list):
+        """Collect device KV and state-slot frees into ``sink`` instead of
+        applying them; ``apply_deferred_frees`` applies them once nothing reads
+        those pages (e.g. a PD transfer of the same request has ended)."""
+        prev, self._deferred_free_sink = self._deferred_free_sink, sink
+        try:
+            yield sink
+        finally:
+            self._deferred_free_sink = prev
+
+    def apply_deferred_frees(self, sink: list) -> None:
+        self._apply_cache_actions(sink)
+
     def _apply_cache_action(self, action: CacheAction | ComponentAction) -> None:
+        if self._deferred_free_sink is not None and isinstance(
+            action, (FreeDeviceKV, FreeDeviceKVFullOnly, FreeComponentDeviceSlot)
+        ):
+            self._deferred_free_sink.append(action)
+            return
         # Component actions route to their component class; the rest are
         # cache-owned and handled here by type.
         if isinstance(action, ComponentAction):
@@ -5030,6 +5130,14 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
         return comp._mamba_host_only_checkpoint()
 
+    def _anchor_lacks_mamba_state(self, node_id: NodeId) -> bool:
+        return (
+            self._mamba_host_only_checkpoint()
+            and not self.tree_core.is_root(node_id)
+            and self.tree_core.get_component_device_value(node_id, ComponentType.MAMBA)
+            is None
+        )
+
     def _init_mamba_path_cap_counts_host(self) -> None:
         """Let the per-path Mamba state cap count and free host copies; a no-op
         without a cap (checkpoints level 3) or a Mamba host pool in cache mode."""
@@ -5052,7 +5160,8 @@ class UnifiedRadixCache(BasePrefixCache):
         params: InitLoadBackParams,
     ) -> Optional[tuple[int, NodeId]]:
         """None means admission retries without committing a load: buffer
-        mode, or a host-only anchor whose previous load-back is still in flight."""
+        mode, a host-only anchor whose previous load-back is still in flight,
+        or a refused load-back whose device anchor has no state to extend from."""
         if self.buffer_pipeline is not None:
             return self.buffer_pipeline.init_load_back(params)
         best_match_node_id = params.best_match_node
@@ -5083,6 +5192,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ):
                 return None
             if self.load_back(best_match_node_id, mem_quota, req=req):
+                req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id
                 )
@@ -5095,6 +5205,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     best_match_node_id,
                 )
                 return len(new_indices), best_match_node_id
+            # A refused load-back falls back to the device anchor and extends from
+            # its device Mamba state. A non-root anchor without one (host-only
+            # checkpoints) would extend from zeros, so admission retries instead;
+            # past LOAD_BACK_REFUSAL_LIMIT the request matches from root.
+            if self._anchor_lacks_mamba_state(last_best_match_device_node_id):
+                req.load_back_refusals += 1
+                return None
 
         return 0, last_best_match_device_node_id
 
@@ -5148,7 +5265,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.linker is not None:
             if self.pp_size > 1:
                 self._commit_pp_linker_offloads()
-            else:
+            # Every rank queues the same offloads in the same step, so all ranks
+            # skip this per-step CPU all-reduce together when none is in flight.
+            elif self.linker.pending_offloads:
                 self._commit_linker_offloads()
             self.linker.check_prefetch_events()
             return
@@ -5303,6 +5422,8 @@ class UnifiedRadixCache(BasePrefixCache):
         writes late-layer window KV only for an extend's tail rows, so a matched
         prefix may lack it; a streaming turn borrowing its own record has it.
         """
+        if not self.supports_prefix_sharing():
+            return 0
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
         )
@@ -5497,8 +5618,21 @@ class UnifiedRadixCache(BasePrefixCache):
             return 0
         return self.tree_core.component_evictable_size(component)
 
-    def mamba_evictable_size(self) -> int:
-        return self.tree_core.mamba_evictable_size()
+    @property
+    def has_pinned_device_slots(self) -> bool:
+        """Whether an attached external linker may pin resident device slots."""
+        linker = getattr(self, "linker", None)
+        cache_linker = getattr(linker, "cache_linker", None)
+        return getattr(cache_linker, "publishes_inserted_kv", False) is True
+
+    def mamba_evictable_size(self, include_pinned: bool = True) -> int:
+        evictable = self.tree_core.mamba_evictable_size()
+        if not include_pinned:
+            linker = getattr(self, "linker", None)
+            cache_linker = getattr(linker, "cache_linker", None)
+            if cache_linker is not None:
+                evictable -= cache_linker.pinned_slots(PoolName.MAMBA)
+        return max(0, evictable)
 
     def window_protected_size(self, sub_pool: str) -> int:
         try:

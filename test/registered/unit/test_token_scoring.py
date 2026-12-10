@@ -17,6 +17,7 @@ from sglang.srt.managers.tokenizer_manager_score_mixin import TokenizerManagerSc
 from sglang.srt.runtime_context import publish, restore_context, snapshot_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -113,16 +114,8 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.token_logprobs)
 
     async def test_mis_text_items_do_not_add_special_tokens(self):
-        vocab = {"[UNK]": 0, "[BOS]": 1, "Rate": 2, ":": 3, "Option": 4, "A": 5, "B": 6}
-        tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
-        tokenizer.pre_tokenizer = Whitespace()
-        tokenizer.post_processor = TemplateProcessing(
-            single="[BOS] $A", special_tokens=[("[BOS]", vocab["[BOS]"])]
-        )
         manager = ScoringManager(enable_mis=True)
-        manager.tokenizer = PreTrainedTokenizerFast(
-            tokenizer_object=tokenizer, bos_token="[BOS]", unk_token="[UNK]"
-        )
+        manager.tokenizer = _make_word_tokenizer()
         items = [" Option A", " Option B"]
         for query in ("Rate:", ""):
             with self.subTest(query=query):
@@ -188,6 +181,15 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "requires apply_softmax"):
             await manager.score_request(
                 query=[], items=[[4]], label_token_ids=[1], temperature=2.0
+            )
+        self.assertEqual(manager.requests, [])
+
+    async def test_text_query_with_token_items_is_rejected(self):
+        """A text query with token-ID items must not score the items' list repr as text."""
+        manager = ScoringManager()
+        with self.assertRaisesRegex(ValueError, "Invalid combination"):
+            await manager.score_request(
+                query="Rate:", items=[[4], [5]], label_token_ids=[7, 4]
             )
         self.assertEqual(manager.requests, [])
 
@@ -260,6 +262,126 @@ class TestSyncTokenScoring(unittest.TestCase):
         finally:
             engine.loop.run_until_complete(engine.loop.shutdown_asyncgens())
             engine.loop.close()
+
+
+class TestMisEmptyItemRejection(CustomTestCase):
+    def setUp(self):
+        self.addCleanup(restore_context, snapshot_context())
+
+    def test_mis_rejects_empty_items(self):
+        asyncio.run(self._check_mis_rejects_empty_items())
+
+    async def _check_mis_rejects_empty_items(self):
+        for bad_items in ([[]], [[4], []]):
+            with self.subTest(bad_items=bad_items):
+                manager = ScoringManager(enable_mis=True)
+                with self.assertRaisesRegex(ValueError, "empty items"):
+                    await manager.score_request(
+                        query=[4], items=bad_items, label_token_ids=[1, 3]
+                    )
+                self.assertEqual(manager.requests, [])
+
+        for bad_text_items in ("", [""], [" Option A", ""]):
+            with self.subTest(bad_text_items=bad_text_items):
+                manager = ScoringManager(enable_mis=True)
+                manager.tokenizer = _make_word_tokenizer()
+                with self.assertRaisesRegex(ValueError, "empty items"):
+                    await manager.score_request(
+                        query="Rate:", items=bad_text_items, label_token_ids=[5, 6]
+                    )
+                self.assertEqual(manager.requests, [])
+
+        for bad_request in (
+            ScoringRequest(
+                query=[4],
+                items=[[]],
+                label_token_ids=[1, 3],
+                apply_softmax=True,
+            ),
+            ScoringRequest(
+                query="Rate:",
+                items="",
+                label_token_ids=[5, 6],
+                apply_softmax=True,
+            ),
+        ):
+            with self.subTest(bad_http_items=bad_request.items):
+                manager = ScoringManager(enable_mis=True)
+                if isinstance(bad_request.items, str):
+                    manager.tokenizer = _make_word_tokenizer()
+                response = await OpenAIServingScore(
+                    manager
+                )._handle_non_streaming_request(
+                    adapted_request=bad_request,
+                    request=bad_request,
+                    raw_request=None,
+                )
+                self.assertEqual(response.status_code, 400)
+                body = json.loads(response.body)
+                self.assertEqual(body["type"], "BadRequestError")
+                self.assertIn("empty items", body["message"])
+                self.assertEqual(manager.requests, [])
+
+        manager = ScoringManager(enable_mis=True)
+        empty_batch_req = ScoringRequest(
+            query="Rate:",
+            items=[],
+            label_token_ids=[5, 6],
+            apply_softmax=True,
+        )
+        empty_http_resp = await OpenAIServingScore(
+            manager
+        )._handle_non_streaming_request(
+            adapted_request=empty_batch_req,
+            request=empty_batch_req,
+            raw_request=None,
+        )
+        self.assertEqual(empty_http_resp.status_code, 200)
+        self.assertEqual(json.loads(empty_http_resp.body)["scores"], [])
+        self.assertEqual(manager.requests, [])
+
+        empty_result = await manager.score_request(
+            query=[4], items=[], label_token_ids=[1, 3]
+        )
+        self.assertEqual(empty_result.scores, [])
+        self.assertEqual(manager.requests, [])
+
+        default_manager = ScoringManager(enable_mis=False)
+        default_manager.tokenizer = _make_word_tokenizer()
+        default_scalar_empty_req = ScoringRequest(
+            query="Rate:",
+            items="",
+            label_token_ids=[5, 6],
+            apply_softmax=True,
+        )
+        default_http_resp = await OpenAIServingScore(
+            default_manager
+        )._handle_non_streaming_request(
+            adapted_request=default_scalar_empty_req,
+            request=default_scalar_empty_req,
+            raw_request=None,
+        )
+        self.assertEqual(default_http_resp.status_code, 200)
+        self.assertEqual(json.loads(default_http_resp.body)["scores"], [])
+        self.assertEqual(default_manager.requests, [])
+
+        default_scalar_result = await default_manager.score_request(
+            query="Rate:", items="", label_token_ids=[5, 6]
+        )
+        self.assertEqual(default_scalar_result.scores, [])
+        self.assertEqual(default_manager.requests, [])
+
+
+def _make_word_tokenizer() -> PreTrainedTokenizerFast:
+    vocab = {"[UNK]": 0, "[BOS]": 1, "Rate": 2, ":": 3, "Option": 4, "A": 5, "B": 6}
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="[UNK]"))
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer.post_processor = TemplateProcessing(
+        single="[BOS] $A", special_tokens=[("[BOS]", vocab["[BOS]"])]
+    )
+    return PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, bos_token="[BOS]", unk_token="[UNK]"
+    )
 
 
 if __name__ == "__main__":
