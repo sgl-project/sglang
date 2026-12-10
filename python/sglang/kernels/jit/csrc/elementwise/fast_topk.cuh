@@ -6,6 +6,7 @@
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
+#include <sgl_kernel/warp.cuh>
 
 #include <tvm/ffi/container/tensor.h>
 
@@ -299,28 +300,19 @@ SGL_DEVICE void radix_select_threshold(
   }
 }
 
-// Exclusive block scan of `value` over threads; `total` gets the block sum.
+// Exclusive block scan of `value` over threads; `total` gets the block sum. Scans run in
+// 32-lane segments, so a 64-lane HIP wave holds two of the 32 warps.
 SGL_DEVICE int block_exclusive_sum(int value, int* __restrict__ s_warp_sums, int& total) {
-  const int lane = threadIdx.x & 31;
-  const int warp = threadIdx.x >> 5;
-  int inclusive = value;
-#pragma unroll
-  for (int offset = 1; offset < 32; offset <<= 1) {
-    const int v = __shfl_up_sync(0xffffffffu, inclusive, offset);
-    if (lane >= offset) inclusive += v;
-  }
+  const uint32_t lane = threadIdx.x % 32;
+  const uint32_t warp = threadIdx.x / 32;
+  const int inclusive = device::warp::inclusive_sum<32>(value, lane);
   if (lane == 31) s_warp_sums[warp] = inclusive;
   __syncthreads();
   // Every warp scans the warp sums, one per lane.
   const int warp_sum = s_warp_sums[lane];
-  int warp_inclusive = warp_sum;
-#pragma unroll
-  for (int offset = 1; offset < 32; offset <<= 1) {
-    const int v = __shfl_up_sync(0xffffffffu, warp_inclusive, offset);
-    if (lane >= offset) warp_inclusive += v;
-  }
-  const int warp_exclusive = __shfl_sync(0xffffffffu, warp_inclusive - warp_sum, warp);
-  total = __shfl_sync(0xffffffffu, warp_inclusive, 31);
+  const int warp_inclusive = device::warp::inclusive_sum<32>(warp_sum, lane);
+  const int warp_exclusive = device::warp::broadcast<32>(warp_inclusive - warp_sum, warp);
+  total = device::warp::broadcast<32>(warp_inclusive, 31);
   __syncthreads();
   return inclusive - value + warp_exclusive;
 }
