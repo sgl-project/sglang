@@ -153,6 +153,16 @@ class TestStep5MTPConfig(CustomTestCase):
         self.assertEqual(config.mtp_local_layer_ids, [0, 2])
         self.assertEqual(Step5Config(num_hidden_layers=2).mtp_local_layer_ids, [])
 
+    def test_target_only_layer_types_still_load(self):
+        config = Step5Config(
+            num_hidden_layers=2,
+            layer_types=["full_attention", "sliding_attention"],
+            num_nextn_predict_layers=3,
+        )
+        self.assertEqual(config.mtp_local_layer_ids, [])
+        config.layer_types = config.layer_types + ["sliding_attention"] * 3
+        self.assertEqual(config.mtp_local_layer_ids, [0, 1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()

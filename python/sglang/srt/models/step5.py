@@ -64,7 +64,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_spec
 
 
 class Step5RMSNorm(GemmaRMSNorm):
@@ -728,6 +728,7 @@ class Step5Model(nn.Module):
         self.norm = Step5RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, weight_dtype=torch.float32
         )
+        self.feeds_mtp_draft = get_spec().speculative_algorithm is not None
 
     def get_input_embeddings(self) -> VocabParallelEmbedding:
         return self.embed_tokens
@@ -745,13 +746,11 @@ class Step5Model(nn.Module):
         residual_batch.start(forward_batch)
         for layer in self.layers[self.start_layer : self.end_layer]:
             hidden_states = layer(positions, hidden_states, forward_batch)
-        spec_algorithm = forward_batch.spec_algorithm
         return final_norm_with_pre_norm(
             hidden_states,
             forward_batch,
             self.norm,
-            keep_pre_norm=spec_algorithm is not None
-            and spec_algorithm.is_speculative(),
+            keep_pre_norm=self.feeds_mtp_draft,
         )
 
 

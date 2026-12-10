@@ -71,13 +71,17 @@ class Step5Config(PretrainedConfig):
         self.swiglu_limits_shared = swiglu_limits_shared
         self.sparse_config = sparse_config or {}
         self.num_nextn_predict_layers = num_nextn_predict_layers
-        self.mtp_local_layer_ids = [
-            depth
-            for depth in range(num_nextn_predict_layers)
-            if self.layer_types is not None
-            and self.layer_types[num_hidden_layers + depth] == "sliding_attention"
-        ]
         super().__init__(**kwargs)
+
+    @property
+    def mtp_local_layer_ids(self) -> list[int]:
+        layer_types = self.layer_types or []
+        return [
+            depth
+            for depth in range(self.num_nextn_predict_layers)
+            if self.num_hidden_layers + depth < len(layer_types)
+            and layer_types[self.num_hidden_layers + depth] == "sliding_attention"
+        ]
 
     def wrap_attention_backend(self, runner, full_attn_backend):
         from sglang.srt.layers.attention.step5_backend import (
