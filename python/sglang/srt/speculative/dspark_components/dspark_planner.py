@@ -881,22 +881,19 @@ def alloc_verify_window(
     bs: int,
     device: str,
     verify_num_draft_tokens: int,
-    block_pos_offsets: torch.Tensor,
     model_runner,
     seq_lens_cpu: Optional[torch.Tensor],
-    bonus: Optional[torch.Tensor] = None,
-    anchor_ids: Optional[torch.Tensor] = None,
+    bonus: torch.Tensor,
+    anchor_ids: torch.Tensor,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
-    plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
-    by the same launch."""
+    plan's read table. ``anchor_ids`` gets ``bonus`` in column 0 by the same
+    launch."""
     prefix_lens = batch.seq_lens
     verify_w = verify_num_draft_tokens
-    positions_2d = None
-    if anchor_ids is not None:
-        positions_2d = torch.empty(
-            (bs, verify_w), dtype=torch.int64, device=prefix_lens.device
-        )
+    positions_2d = torch.empty(
+        (bs, verify_w), dtype=torch.int64, device=prefix_lens.device
+    )
     plan = model_runner.runner_ids.plan_uniform_extend(
         req_pool_indices=batch.req_pool_indices,
         seq_lens=prefix_lens,
@@ -906,8 +903,6 @@ def alloc_verify_window(
         anchor_src=bonus,
         anchor_out=anchor_ids,
     )
-    if positions_2d is None:
-        positions_2d = prefix_lens.unsqueeze(1) + block_pos_offsets
     verify_cache_loc = plan.write_virtual
     return VerifyWindow(
         positions_2d=positions_2d,

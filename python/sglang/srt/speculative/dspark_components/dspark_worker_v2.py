@@ -1130,7 +1130,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             bs=bs,
             device=device,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
-            block_pos_offsets=self._block_pos_offsets,
             model_runner=self.model_runner,
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1),
