@@ -104,6 +104,21 @@ for _fn in (
             capabilities=CUDA_ONLY,
         )
     )
+for _fn in (
+    "corrector_norm_gemm",
+    "corrector_residual",
+    "corrector_head_correction",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"speculative.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.speculative.domino_rollout_fused:{_fn}",
+            capabilities=frozenset(
+                {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
+            ),
+        )
+    )
 del _fn
 
 # Exactly SM90: an int8 wgmma kernel launched as a cooperative grid, tuned on

@@ -287,6 +287,7 @@ def test_reclassified_public_entry_points_are_inventoried():
         "kv_canary.scatter_req_token_ids",
         "mm.process.resize",
         "speculative.row_argmax",
+        "speculative.domino_rollout_fused",
         "sampling.topk",
     )
     for module in modules:
@@ -296,9 +297,9 @@ def test_reclassified_public_entry_points_are_inventoried():
         for node in tree.body:
             if not isinstance(node, ast.FunctionDef):
                 continue
-            if (
-                node.name.startswith(("_", "can_", "is_", "use_"))
-                or node.name == "make_name"
+            if node.name.startswith(("_", "can_", "is_", "use_")) or node.name in (
+                "make_name",
+                "max_width",
             ):
                 continue
             assert f"sglang.kernels.ops.{module}:{node.name}" in targets
