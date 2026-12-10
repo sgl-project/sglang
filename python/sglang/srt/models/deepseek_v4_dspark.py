@@ -195,7 +195,7 @@ class DSparkAttention(MqaAttentionBase):
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
         _, q_for_wqb = self._normalize_q_lora(q)
-        q, _ = self.wq_b(q_for_wqb)
+        q, _ = self._project_q_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if _model_ops is not None:
             return _model_ops.rope.draft_query_rope(
@@ -411,6 +411,7 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         self.vocab_size = int(vocab_size)
         self.markov_rank = int(markov_rank)
         self._is_dsv41 = bool(is_dsv41)
+        self._use_npu_bf16_lm_head = False
         if self.markov_rank <= 0:
             raise ValueError(
                 f"DSparkV4MarkovHead requires markov_rank > 0, got {self.markov_rank}."
@@ -494,6 +495,14 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     ) -> torch.Tensor:
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
+            if self._use_npu_bf16_lm_head:
+                from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
+
+                latent_bf16 = latent_states.to(weight.dtype)
+                if can_use_bf16_head(latent_bf16, weight):
+                    from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
+
+                    return npu_bf16_gemm(latent_bf16, weight)
             return F.linear(latent_states.to(weight.dtype), weight).float()
         return F.linear(latent_states.float(), weight)
 
@@ -513,6 +522,8 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             shard.org_vocab_start : shard.org_vocab_end
         ]
         if self._opt_markov_w2_bf16:
+            if self._use_npu_bf16_lm_head:
+                return self.project_bias(latent, weight=weight_local), state
             # Keep the bias in BF16; the step add upcasts it to FP32.
             return F.linear(latent.to(weight_local.dtype), weight_local), state
         return F.linear(latent.float(), weight_local), state
@@ -823,6 +834,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.embed_tokens: Optional[nn.Module] = None
             self.lm_head: Optional[nn.Module] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
+        self._use_npu_bf16_lm_head = False
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
+
+            self._use_npu_bf16_lm_head = projection_enabled(config, lm_head=True)
+        self.markov_head._use_npu_bf16_lm_head = self._use_npu_bf16_lm_head
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         if self.lm_head is not None:
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -1055,7 +1072,14 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
         else:
-            local_logits = project_through_lm_head(x, self.lm_head)
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
+
+            if self._use_npu_bf16_lm_head and can_use_bf16_head(x, weight):
+                from sglang.kernels.ops.gemm.npu_deep_gemm import npu_bf16_gemm
+
+                local_logits = npu_bf16_gemm(x, weight)
+            else:
+                local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
             return local_logits
         vp_group = lm_head_vp_group()
@@ -1177,6 +1201,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
+            if _is_npu:
+                stage.self_attn.setup_npu_wq_b()
             stage.refresh_mhc_norm_weight_cache()
 
     def _assert_confidence_head_loaded(

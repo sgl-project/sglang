@@ -1041,6 +1041,11 @@ class MqaAttentionBase(nn.Module):
     ) -> None:
         super().__init__()
         self.is_dsv41 = getattr(config, "model_type", None) == "deepseek_v41"
+        self._npu_fp8_wq_b = False
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
+
+            self._npu_fp8_wq_b = projection_enabled(config, lm_head=False)
         self.attn_tp_rank: int = get_parallel().attn_tp_rank
         self.attn_tp_size: int = get_parallel().attn_tp_size
         self.enable_decode_dp_for_prefill_cp = (
@@ -1371,6 +1376,33 @@ class MqaAttentionBase(nn.Module):
             return
         src = self.attn_sink.data[self._attn_sink_local_slice]
         self._attn_sink_local[: src.numel()].copy_(src)
+
+    def setup_npu_wq_b(self) -> None:
+        from sglang.srt.hardware_backend.npu.dsv4.gemm import prepare_wq_b
+
+        projections = [(self.wq_b, self.n_local_heads * self.head_dim)]
+        indexer = getattr(self, "indexer", None)
+        if indexer is not None:
+            projections.append((indexer.wq_b, indexer.wq_b.output_size_per_partition))
+        for linear, width in projections:
+            linear._npu_deepgemm_weight = (
+                prepare_wq_b(linear, input_size=self.q_lora_rank, output_size=width)
+                if self._npu_fp8_wq_b
+                else None
+            )
+            if self._npu_fp8_wq_b and linear._npu_deepgemm_weight is None:
+                logger.warning(
+                    "WQ-B DeepGEMM unsupported weight layout: layer=%s shape=%s",
+                    self.layer_id,
+                    tuple(linear.weight.shape),
+                )
+
+    def _project_q_b(self, x):
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.dsv4.gemm import project_wq_b
+
+            return project_wq_b(self.wq_b, x)
+        return self.wq_b(x)
 
     def _q_lora_quant_e8m0(self, with_indexer: bool) -> bool:
         """Whether the fused q_norm quant feeds wq_b (and the indexer's wq_b, which
@@ -2007,7 +2039,7 @@ class MQALayer(MqaAttentionBase):
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self.wq_b(q)
+        q, _ = self._project_q_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
             return q
@@ -2327,7 +2359,7 @@ class MQALayer(MqaAttentionBase):
         # Q block on stream_q (needs only q_lora).
         with torch.npu.stream(stream_q):
             stream_q.wait_event(q_lora_ready)
-            q, _ = self.wq_b(q_lora)
+            q, _ = self._project_q_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             q = npu_norm_ops.rms_norm(q, self.q_rms_norm_ones, self.eps)[0]
             cos4_q, sin4_q = self._get_npu_rope_position_cache(
@@ -2423,10 +2455,10 @@ class MQALayer(MqaAttentionBase):
                     self.q_norm.variance_epsilon,
                     e8m0=q_lora_e8m0,
                 )
-                q, _ = self.wq_b(q_for_wqb)
+                q, _ = self._project_q_b(q_for_wqb)
             else:
                 q_lora = self.q_norm(q_lora)
-                q, _ = self.wq_b(q_lora)
+                q, _ = self._project_q_b(q_lora)
 
             kv = (
                 qkv_a[..., self.q_lora_rank :]
@@ -2570,11 +2602,11 @@ class MQALayer(MqaAttentionBase):
                     self.q_norm.variance_epsilon,
                     e8m0=q_lora_e8m0,
                 )
-                q, _ = self.wq_b(q_for_wqb)
+                q, _ = self._project_q_b(q_for_wqb)
                 q_lora_quant = q_for_wqb
             else:
                 q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
-                q, _ = self.wq_b(q_for_wqb)
+                q, _ = self._project_q_b(q_for_wqb)
 
             kv = (
                 qkv_a[..., self.q_lora_rank :]
@@ -2695,7 +2727,7 @@ class MQALayer(MqaAttentionBase):
                 kv = None
         elif _is_npu:
             q_lora = self.q_norm(q_lora)
-            q, _ = self.wq_b(q_lora)
+            q, _ = self._project_q_b(q_lora)
             q = q.view(-1, self.n_local_heads, self.head_dim)
             # V4 normalizes each query head before RoPE; V4.1 (q_head_norm
             # False) does not -- its only q norm is the q_lora one above.
@@ -5960,6 +5992,8 @@ class DeepseekV4ForCausalLM(
             self._setup_fp8_wo_a_scales(is_nextn)
 
         for module in self.modules():
+            if _is_npu and isinstance(module, MqaAttentionBase):
+                module.setup_npu_wq_b()
             if isinstance(module, MQALayer):
                 module.setup_mega_attention()
                 module.setup_v41f_wv_o_proj()

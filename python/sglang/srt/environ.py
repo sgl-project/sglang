@@ -1496,6 +1496,10 @@ class Envs:
     # DeepGEMM experimental.v41f_wv_o_proj kernel when the geometry, FP8
     # weights and 32-core budget all match. Set to 0 to keep the two-step path.
     SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(True)
+    # DSV4.1-Flash on Ascend 950: BF16 -> FP32 vocabulary projections and
+    # standalone MXFP8 WQ-B GEMMs. Set before loading; 0 restores CANN matmul.
+    SGLANG_NPU_DSV41_BF16_LM_HEAD = EnvBool(True)
+    SGLANG_NPU_DSV41_FP8_WQ_B = EnvBool(True)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

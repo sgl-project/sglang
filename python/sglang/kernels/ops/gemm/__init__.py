@@ -66,6 +66,18 @@ for _name in ("npu_w8a8_block_fp8_linear", "npu_w8a8_block_fp8_grouped_matmul"):
 del _name
 
 
+for _name in ("npu_bf16_gemm", "npu_fp8_gemm"):
+    register_kernel(
+        KernelSpec(
+            op=f"gemm.{_name}",
+            backend=KernelBackend.DEEPGEMM,
+            target=f"sglang.kernels.ops.gemm.npu_deep_gemm:{_name}",
+            capabilities=frozenset({CapabilityRequirement.NPU}),
+        )
+    )
+del _name
+
+
 def npu_w8a8_block_fp8_linear(
     input: torch.Tensor,
     weight: torch.Tensor,
