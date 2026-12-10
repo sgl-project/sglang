@@ -96,13 +96,22 @@ def _unsupported_derived_weight_cache_error(
     return None
 
 
-def _direct_weight_update_error(model: torch.nn.Module) -> Optional[str]:
+def _direct_weight_update_error(
+    model: torch.nn.Module, names: Optional[set[str]] = None
+) -> Optional[str]:
     """Direct updates skip the model's ``load_weights`` and ``post_load_weights``,
     so buffers those hooks rebuild in place would keep serving the old weights."""
     for module in model.modules():
         reason = getattr(module, "_direct_weight_update_error", None)
         if reason is not None:
             return reason
+    # Parameter-owned transforms constrain only tensors actually requested.
+    # Preserve module-wide guards for caches whose scope is the whole model.
+    for name, param in model.named_parameters(remove_duplicate=False):
+        if names is None or name in names:
+            reason = getattr(param, "_direct_weight_update_error", None)
+            if reason is not None:
+                return reason
     return None
 
 
@@ -403,7 +412,9 @@ class WeightUpdater:
     ):
         error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is None and load_format == "direct":
-            error = _direct_weight_update_error(self.get_model())
+            error = _direct_weight_update_error(
+                self.get_model(), {name for name, _ in named_tensors}
+            )
         if error is not None:
             return False, error
 

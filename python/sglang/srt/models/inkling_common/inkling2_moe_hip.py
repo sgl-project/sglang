@@ -22,9 +22,14 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
 from sglang.srt.runtime_context import get_parallel
 
 
-def mfma_reorders(shape):
+def mfma_reorders(shape, nvfp4=None):
     """(weight, scale) reorders that load quantized experts of this shape in
-    experts_gluon's MFMA order, or (None, None) where Gluon does not take them."""
+    experts_gluon's MFMA order, or off gfx950 NVFP4 ones in experts_hip.encode_nvfp4's
+    encoding; (None, None) where neither takes them."""
+    if experts_hip.ENCODED:
+        if nvfp4 and shape[-1] % 32 == 0:
+            return experts_hip.encode_nvfp4, experts_hip.keep_scales
+        return None, None
     if not (experts_hip.MFMA_ORDER and experts_hip.experts_gluon.fits(*shape[1:])):
         return None, None
     gluon = experts_hip.experts_gluon
@@ -179,7 +184,9 @@ def gate_and_route(gate, experts, x):
     num_local = experts.w13_weight.shape[0]
     block_m = experts_hip.default_config(8 * x.shape[0], experts.num_global_experts).bm
     x = x.contiguous()
-    partials = linear_k_group_partials(x, gate.weight)
+    partials = linear_k_group_partials(
+        x, gate.weight, native_stages=gate._native_k_group_stages
+    )
     nvfp4 = experts.w13_weight.dtype == torch.uint8
     weights, ids, meta, quantized = route_topk_metadata(
         partials,

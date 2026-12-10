@@ -29,7 +29,7 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     aiter_q_indexer_fp4,
     logits_rows_per_chunk,
 )
-from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype_for_device
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
@@ -71,7 +71,8 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
-FP8_DTYPE = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
+# Compatibility alias for callers; raw KV readers select the cache device.
+FP8_DTYPE = fp8_dtype_for_device()
 
 
 IndexerQuery: TypeAlias = Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
@@ -126,7 +127,9 @@ def fp8_paged_mqa_logits_torch(
     kvcache_gathered = kvcache_flat[pages_clamped]
 
     kv_values_raw = kvcache_gathered[..., :SCALE_OFFSET].contiguous()
-    kv_values_fp8 = kv_values_raw.view(dtype=FP8_DTYPE)
+    kv_values_fp8 = kv_values_raw.view(
+        dtype=fp8_dtype_for_device(kvcache_fp8.device.index)
+    )
     kv_values = kv_values_fp8.to(torch.bfloat16)
     kv_values = kv_values.reshape(batch_size, max_num_pages * block_size, head_dim)
 
@@ -254,7 +257,11 @@ def fp8_paged_mqa_logits_torch_sm120(
     kv_value_raw = kvcache_gathered[..., :SCALE_OFFSET]
     kv_scale_raw = kvcache_gathered[..., SCALE_OFFSET:]
 
-    kv_value = kv_value_raw.contiguous().view(dtype=FP8_DTYPE).to(torch.bfloat16)
+    kv_value = (
+        kv_value_raw.contiguous()
+        .view(dtype=fp8_dtype_for_device(kvcache_fp8.device.index))
+        .to(torch.bfloat16)
+    )
     kv_value = kv_value.view(batch_size, max_padded_seq, head_dim)
 
     kv_scale = kv_scale_raw.contiguous().view(dtype=torch.float32)
@@ -694,7 +701,9 @@ class C4IndexerBackendMixin:
             seq_len_sum=plan.seq_len_sum,
             max_seq_len=plan.max_seq_len,
         )
-        return k_u8.view(FP8_DTYPE), scale_u8.view(torch.float32).squeeze(-1)
+        return k_u8.view(fp8_dtype_for_device(k_u8.device.index)), scale_u8.view(
+            torch.float32
+        ).squeeze(-1)
 
     @staticmethod
     def _nonpaged_mqa_logits(

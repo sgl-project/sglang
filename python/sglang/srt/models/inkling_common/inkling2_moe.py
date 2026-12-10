@@ -28,6 +28,7 @@ from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import (
     linear,
     linear_k_group_partials,
+    use_native_k_group_stages,
     uses_k_groups,
 )
 from sglang.kernels.ops.gemm.inkling2_moe_gemm_lowm_sm120 import (
@@ -134,11 +135,21 @@ class Inkling2Gate(nn.Module):
         self.register_buffer(
             "_one", torch.ones((), dtype=torch.float32), persistent=False
         )
+        self._native_k_group_stages = use_native_k_group_stages(self.weight.device)
+
+    def _apply(self, fn, recurse=True):
+        result = super()._apply(fn, recurse)
+        self._native_k_group_stages = use_native_k_group_stages(self.weight.device)
+        return result
 
     def partials(self, x):
         """FP32 router split-K partials, [groups, tokens, experts]."""
         if uses_k_groups(x, self.weight):
-            return linear_k_group_partials(x.contiguous(), self.weight)
+            return linear_k_group_partials(
+                x.contiguous(),
+                self.weight,
+                native_stages=self._native_k_group_stages,
+            )
         return linear(x, self.weight, out_dtype=torch.float32)[None]
 
     def forward(self, x):
@@ -205,7 +216,9 @@ class Inkling2Experts(nn.Module):
             if quantized and hip_path:
                 from sglang.srt.models.inkling_common import inkling2_moe_hip
 
-                weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(shape)
+                weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(
+                    shape, nvfp4
+                )
                 loader = partial(loader, reorder=weight_reorder)
             if nvfp4 and self.tp_size != 1:
                 raise ValueError(
@@ -247,7 +260,14 @@ class Inkling2Experts(nn.Module):
                         self._load_shard, dim=dim, checkpoint_shape=tuple(scale.shape)
                     )
                 if scale_reorder is not None:
-                    loader = partial(loader, reorder=scale_reorder)
+                    loader = partial(
+                        loader,
+                        reorder=scale_reorder,
+                        reorder_changes_layout=(
+                            scale_reorder
+                            is not inkling2_moe_hip.experts_hip.keep_scales
+                        ),
+                    )
                 set_weight_attrs(scale, {"weight_loader": loader})
             else:
                 self.register_buffer(name + "_scale", None, persistent=False)
@@ -336,7 +356,14 @@ class Inkling2Experts(nn.Module):
         return torch.empty(shape, dtype=dtype)
 
     def _load_shard(
-        self, param, loaded, dim, expert_axis=True, checkpoint_shape=None, reorder=None
+        self,
+        param,
+        loaded,
+        dim,
+        expert_axis=True,
+        checkpoint_shape=None,
+        reorder=None,
+        reorder_changes_layout=True,
     ):
         # Reload in place: captured CUDA graphs hold the swizzled buffer address.
         swizzled = (
@@ -368,6 +395,15 @@ class Inkling2Experts(nn.Module):
             for expert in param.data:
                 expert.copy_(reorder(expert[None])[0])
             param.mfma_order = True
+            # load_weights reloads go through this hook again; load_format="direct"
+            # would copy checkpoint bytes into the reordered/re-encoded buffer.
+            if not reorder_changes_layout and not swizzled:
+                return
+            param._direct_weight_update_error = (
+                "Inkling2 experts are stored reordered (MFMA order or ROCm NVFP4 "
+                "re-encoding) at load; update them with load_weights "
+                "(load_format=None), not load_format='direct'"
+            )
 
     def in_mfma_order(self, name):
         """Whether name's quantized weights and scales were loaded in MFMA order."""

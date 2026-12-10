@@ -21,6 +21,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_grouped_gemm_metadata,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
 
 
@@ -58,6 +59,80 @@ def _nvfp4_weight_tile(
     # zeroes the low result in lanes 48-63 (seen at BN = BK = 128).
     w = tl.reshape(values, (BN, BK // 16, 16)) * scales[:, :, None]
     return tl.reshape(w, (BN, BK)).to(tl.bfloat16)
+
+
+def encode_nvfp4(weight):
+    """(..., k // 2) packed NVFP4 bytes -> the same bytes re-encoded (same shape and
+    dtype) for _nvfp4_encoded_tile. Each 32-bit word holds k = 8j .. 8j + 7 as 4 pairs
+    (2q, 2q + 1): the first value of each pair in bits 0-15, the second in 16-31; per
+    16-bit half, pair 0's magnitude in bits 9-11 and sign in 15 (the FP16 bits of the
+    e2m1 value times 2^-14), pair 1 in bits 0-3, pair 2 in bits 4-7, pair 3's magnitude
+    in bits 12-14 and sign in 8."""
+    b = weight.reshape(-1, 4).to(torch.int32)
+    lo, hi = b & 0xF, b >> 4
+
+    def half(c):
+        m, s = c & 7, c >> 3
+        return (
+            (m[:, 0] << 9) | (s[:, 0] << 15) | c[:, 1] | (c[:, 2] << 4)
+            | (m[:, 3] << 12) | (s[:, 3] << 8)
+        )  # fmt: skip
+
+    words = (half(lo) | (half(hi) << 16)).to(torch.int32)
+    return words.view(torch.uint8).view(weight.shape)
+
+
+def keep_scales(scales):
+    """encode_nvfp4's weights keep their scales' layout."""
+    return scales
+
+
+@triton.jit
+def _nvfp4_encoded_tile(
+    W,
+    WS,
+    expert,
+    cols,
+    col_mask,
+    k0,
+    N,
+    K: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """_nvfp4_weight_tile on encode_nvfp4's weights, in FP16 and times 2^-14 (exact:
+    the smallest product with an e4m3 scale is 2^-24); each word's integer ops
+    place its 8 values straight in FP16 bit positions."""
+    rows = expert * N + cols
+    words = k0 // 8 + tl.arange(0, BK // 8)
+    d = tl.load(
+        W.to(tl.pointer_type(tl.int32)) + rows[:, None] * (K // 8) + words[None, :],
+        col_mask[:, None],
+        other=0,
+    )
+    v0 = d & -1912566272  # 0x8E008E00
+    v1 = ((d << 9) & 0x0E000E00) | ((d << 12) & -2147450880)  # 0x80008000
+    v2 = ((d << 5) & 0x0E000E00) | ((d << 8) & -2147450880)
+    v3 = ((d >> 3) & 0x0E000E00) | ((d << 7) & -2147450880)
+    v = tl.join(
+        tl.join(
+            tl.join((v0 & 0xFFFF).to(tl.int16), (v0 >> 16).to(tl.int16)),
+            tl.join((v1 & 0xFFFF).to(tl.int16), (v1 >> 16).to(tl.int16)),
+        ),
+        tl.join(
+            tl.join((v2 & 0xFFFF).to(tl.int16), (v2 >> 16).to(tl.int16)),
+            tl.join((v3 & 0xFFFF).to(tl.int16), (v3 >> 16).to(tl.int16)),
+        ),
+    )
+    # [n, word, value, pair bit 0, pair bit 1] -> k = 8 word + 4 bit1 + 2 bit0 + value
+    values = tl.reshape(tl.permute(v, (0, 1, 4, 3, 2)), (BN, BK))
+    values = values.to(tl.float16, bitcast=True)
+    scale_cols = k0 // 16 + tl.arange(0, BK // 16)
+    scales = tl.load(
+        WS + rows[:, None] * (K // 16) + scale_cols[None, :], col_mask[:, None]
+    ).to(tl.float16)
+    w = tl.reshape(values, (BN, BK // 16, 16)) * scales[:, :, None]
+    return tl.reshape(w, (BN, BK))
 
 
 @triton.jit
@@ -102,6 +177,9 @@ else:
     experts_gluon = None
 # Whether experts can take the MFMA order of experts_gluon (mfma_order_*).
 MFMA_ORDER = experts_gluon is not None
+# Read once: off gfx950 NVFP4 experts load in encode_nvfp4's encoding (as "MFMA
+# order": the loader's reorder hook) and take FP16 activations.
+ENCODED = not NATIVE_CVT and envs.SGLANG_OPT_INKLING2_ROCM_ENCODED_EXPERTS.get()
 
 
 @triton.jit
@@ -296,6 +374,7 @@ def _grouped_dequant_gemm(
     BN: tl.constexpr,
     BK: tl.constexpr,
     K_SPLIT: tl.constexpr,
+    ENCODED: tl.constexpr,
 ):
     entry = tl.load(Schedule + tl.program_id(0))
     if entry == -1:
@@ -315,7 +394,9 @@ def _grouped_dequant_gemm(
     for k0 in range(split * K_SPLIT, (split + 1) * K_SPLIT, BK):
         k = k0 + tl.arange(0, BK)
         x = tl.load(X + x_rows[:, None] * K + k[None, :], row_mask[:, None], other=0)
-        if NVFP4 and MFMA_ORDER:
+        if NVFP4 and ENCODED:
+            w = _nvfp4_encoded_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
+        elif NVFP4 and MFMA_ORDER:
             w = _nvfp4_mfma_order_tile(W, WS, expert, k0, N, K, BN, BK)
         elif MFMA_ORDER:
             w = _mxfp8_mfma_order_tile(W, WS, expert, cols, k0, N, K, BN, BK)
@@ -329,6 +410,8 @@ def _grouped_dequant_gemm(
             w = _mxfp8_weight_tile(W, WS, expert, cols, col_mask, k0, N, K, BN, BK)
         w = w.to(x.dtype)
         acc = tl.dot(x, tl.trans(w), acc)
+    if NVFP4 and ENCODED:
+        acc = acc * 16384.0  # exact: the encoded tile is 2^-14 times the weights
     # With a split K the partials go to slab `split` of Y, reduced in split order.
     tl.store(
         Y + (split * rows + src[:, None]) * N + cols[None, :],
@@ -355,6 +438,7 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
     if is_batch_invariant_mode_enabled():
         # one tile and K order for every batch
         return GemmConfig(16, 64, 256, 1, 4, 1)
+    mfma_order = mfma_order and MFMA_ORDER  # encoded weights take the plain tiles
     # MTP verify at c1 is 64 rows (8 draft tokens x top-8); above 64 rows the
     # consumers' reads of the FP32 partials cost more than splitting K saves
     if rows <= 64:
@@ -379,10 +463,38 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
     return GemmConfig(128, 128, 128, 1, 4, 1)
 
 
+# MI300X sweep of _nvfp4_encoded_tile at Inkling-2-Small's shapes (EP4 / EP8, 1-8192
+# tokens): default_config tile -> (bn, bk, warps, stages). Block height and K split
+# stay default_config's (shared routing schedule, unchanged summation order).
+ENCODED_TILES = {
+    GemmConfig(16, 64, 256, 6, 4, 1): (64, 128, 4, 1),
+    GemmConfig(16, 64, 256, 1, 4, 1): (64, 128, 4, 1),
+    GemmConfig(16, 64, 256, 2, 4, 1): (64, 128, 4, 1),
+    # no entry for the 64-row tile (1.5K-3K tokens): none beat the default there
+    # 49152 B LDS on gfx942 (bk128: exactly the 64 KB limit, no faster)
+    GemmConfig(128, 128, 128, 1, 4, 1): (256, 64, 8, 2),
+}
+
+
+def encoded_tile(default, cfg, width, out_size):
+    """cfg (default_config's tile `default` with the K split expert_gemm runs) in
+    ENCODED_TILES' shape, keeping its block height and K split; cfg where there is no
+    entry or the tile does not divide the problem."""
+    tile = ENCODED_TILES.get(default)
+    if tile is None:
+        return cfg
+    bn, bk, warps, stages = tile
+    if out_size % bn or (width // cfg.split_k) % bk:
+        return cfg
+    return cfg._replace(bn=bn, bk=bk, warps=warps, stages=stages)
+
+
 def activation_dtype(weight_dtype):
     """The dtype expert_gemm takes the fake-quantized activations in."""
     return (
-        torch.float16 if weight_dtype == torch.uint8 and NATIVE_CVT else torch.bfloat16
+        torch.float16
+        if weight_dtype == torch.uint8 and (NATIVE_CVT or ENCODED)
+        else torch.bfloat16
     )
 
 
@@ -442,13 +554,16 @@ def expert_gemm(
     dst2src, counts, offsets = route_info.dst2src, route_info.counts, route_info.offsets
     nvfp4 = weight.dtype == torch.uint8
     assert x.dtype == activation_dtype(weight.dtype), x.dtype
-    assert not mfma_order or MFMA_ORDER
+    # off gfx950 "MFMA-order" weights are NVFP4 ones in encode_nvfp4's encoding
+    encoded = mfma_order and ENCODED
+    assert not encoded or nvfp4
+    assert not mfma_order or MFMA_ORDER or encoded
     num_local = weight.shape[0]
     width = x.shape[1]
     out = torch.empty((rows, out_size), dtype=out_dtype, device=x.device)
     if not rows:
         return out.unsqueeze(0)
-    cfg = config or default_config(rows, num_experts, nvfp4, mfma_order)
+    cfg = config or default_config(rows, num_experts, nvfp4, mfma_order and not encoded)
     if config is None:
         # Inkling-2-Mini's w2 is 1152 wide (9 x 128): halve BK until it divides K
         while width % cfg.bk and cfg.bk > 64:
@@ -457,7 +572,12 @@ def expert_gemm(
     # The largest split of at most cfg.split_k that divides the K tiles evenly.
     tiles = width // cfg.bk
     split_k = max(s for s in range(1, cfg.split_k + 1) if tiles % s == 0)
-    cfg = cfg._replace(split_k=split_k)
+    default, cfg = cfg, cfg._replace(split_k=split_k)
+    if encoded and config is None:
+        cfg = encoded_tile(default, cfg, width, out_size)
+    # Cleared only after the tile choice, so tables keyed on the caller's mfma_order
+    # (plain-weight tiles) skip encoded weights.
+    mfma_order = mfma_order and not encoded
     k_split = width // split_k
     if route_info.block_m == cfg.bm:
         schedule = route_info.schedule
@@ -504,6 +624,7 @@ def expert_gemm(
             cfg.bn,
             cfg.bk,
             k_split,
+            encoded,
             num_warps=cfg.warps,
             num_stages=cfg.stages,
         )
