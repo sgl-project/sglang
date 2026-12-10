@@ -128,6 +128,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
     uses_joint_lru,
 )
+from sglang.srt.mem_cache.utils import storage_uses_event_hashes
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 from sglang.srt.observability.metrics_collector import (
     StorageMetrics,
@@ -135,6 +136,7 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_flags,
     get_memory,
     get_model,
     get_observability,
@@ -547,6 +549,10 @@ class UnifiedRadixCache(BasePrefixCache):
         self.linker = UnifiedCacheLinkerWrapper(
             self, cache_linker, pp_offload_store=pp_offload_store
         )
+
+    def sync_storage_weight_epoch(self) -> None:
+        """Hand the served weights' epoch to the tree's storage chains."""
+        self.tree_core.set_storage_weight_epoch(get_flags().storage.weight_epoch)
 
     def reset(self) -> None:
         if self.linker is not None:
@@ -3046,7 +3052,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if not self.forwards_kv_hint_actions(kv_hints):
             return None
         metadata: dict[str, Any] = {"kv_hints": kv_hints}
-        if key.extra_key is not None or key.cache_salt is not None:
+        if not storage_uses_event_hashes(key):
             metadata["storage_key_to_event_hash"] = storage_key_to_event_hashes(
                 key,
                 self.page_size,

@@ -117,9 +117,9 @@ class HiCacheStorageExtraInfo:
     # batch_get_v2) for a request whose kv_hints has actions also carry:
     #   "kv_hints": the request's KvHintsEnvelope (a msgspec Struct). It is
     #       caller-supplied and unauthenticated; validate it before acting on it.
-    #   "storage_key_to_event_hash": only for a request with cache_salt or
-    #       extra_key. Maps each storage key to its KV event block ID, as
-    #       unsigned 64-bit (events carry the same value as signed int64), in
+    #   "storage_key_to_event_hash": when cache_salt, extra_key or the weight epoch
+    #       separates storage keys from event hashes. Maps each storage key to
+    #       its unsigned 64-bit event block ID (signed int64 in KV events), in
     #       this rank's event format whether or not it publishes events. An
     #       empty map means the prefix could not be verified, so treat those
     #       pages as unbound. Without the map, the ID is int(storage_key[:16], 16).
@@ -346,6 +346,15 @@ def disabled_l3_layout(
         "hicache_object_layout": {"pools": []},
         "reason": reason,
     }
+
+
+def scheduler_info_with_live_layout(
+    scheduler_info: dict, internal_states: list
+) -> dict:
+    for state in internal_states:
+        if layout := state.get("hicache_object_layout"):
+            return {**scheduler_info, "hicache_object_layout": layout}
+    return scheduler_info
 
 
 def _l3_layout_pp_rank(layout: dict) -> Optional[int]:

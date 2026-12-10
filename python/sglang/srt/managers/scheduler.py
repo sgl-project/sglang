@@ -45,6 +45,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_flags,
     get_lora,
     get_memory,
     get_mm,
@@ -7171,6 +7172,11 @@ class Scheduler(
     def _hicache_l3_layout(self) -> dict:
         from sglang.srt.mem_cache.hicache_storage import disabled_l3_layout
 
+        if get_flags().storage.weight_epoch is not None:
+            return disabled_l3_layout(
+                "External L3 lookup cannot reproduce weight-versioned storage keys",
+                page_size=self.page_size,
+            )
         if self.enable_unified_cache_external_linker:
             return self._linker_l3_layout()
         if not self.enable_hierarchical_cache:

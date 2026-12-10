@@ -544,6 +544,7 @@ class TokenizerControlMixin:
         self: TokenizerManager, communicator, obj
     ) -> list:
         self.auto_create_handle_loop()
+        obj.rid = uuid.uuid4().hex
         async with self.is_pause_cond:
             is_paused = self.is_pause
             # whoever paused the engine holds the writer lock; taking it again deadlocks
@@ -661,6 +662,7 @@ class TokenizerControlMixin:
         if obj.abort_all_requests:
             self.abort_request(abort_all=True)
 
+        obj.rid = uuid.uuid4().hex
         obj.serialized_named_tensors = normalize_serialized_named_tensor_payloads(
             obj.serialized_named_tensors
         )
@@ -699,6 +701,7 @@ class TokenizerControlMixin:
             assert get_parallel().dp_size == 1, (
                 "data-parallel replicas are not supported for update weights from IPC"
             )
+            obj.rid = uuid.uuid4().hex
             logger.info("Starting IPC weight update")
 
             async with self.is_pause_cond:

@@ -3968,6 +3968,11 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.enable_storage = value;
     }
 
+    /// Seed new storage chains with the served weights' epoch; None keeps the keys.
+    pub fn set_storage_weight_epoch(&mut self, epoch: Option<String>) {
+        self.arena.set_storage_weight_epoch(epoch);
+    }
+
     /// Enable or disable the direct external-cache linker.
     pub fn set_enable_external_cache_linker(
         &mut self,
@@ -4127,8 +4132,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let has_request_cache_salt = self.dynamo_kv_event_format
             && namespace.as_ref().request_cache_salt() != namespace.cache_salt();
         let session_id: Option<Arc<str>> = session_id.map(Arc::from);
-        let namespaced = self.arena.node(node_id).namespace != KeyNamespace::default();
-        if namespaced {
+        let separate_event_hashes = !self
+            .arena
+            .storage_uses_event_hashes(&self.arena.node(node_id).namespace);
+        if separate_event_hashes {
             self.ensure_namespaced_event_hashes_(node_id);
         }
         let namespace_seed = self.namespace_seed_(node_id);
@@ -4138,7 +4145,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 .parent
                 .and_then(|parent_id| {
                     let parent = self.arena.node(parent_id);
-                    if namespaced {
+                    if separate_event_hashes {
                         self.namespaced_event_hashes
                             .get(&parent.id)
                             .and_then(|hashes| hashes.last())
@@ -4166,7 +4173,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 });
                 parent_block_hash = Some(block_hash);
             };
-            if namespaced {
+            if separate_event_hashes {
                 let hashes = &self.namespaced_event_hashes[&node.id];
                 assert!(
                     hashes.len() >= num_pages,
@@ -4200,13 +4207,15 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             let hash_values = self.arena.compute_node_hash_values(node_id, self.page_size);
             self.arena.node_mut(node_id).hash_value = Some(hash_values);
         }
-        let namespaced = self.arena.node(node_id).namespace != KeyNamespace::default();
-        if namespaced {
+        let separate_event_hashes = !self
+            .arena
+            .storage_uses_event_hashes(&self.arena.node(node_id).namespace);
+        if separate_event_hashes {
             self.ensure_namespaced_event_hashes_(node_id);
         }
         let node = self.arena.node(node_id);
         let num_pages = node.key.atom_len().div_ceil(self.page_size);
-        let block_hashes: Vec<i64> = if namespaced {
+        let block_hashes: Vec<i64> = if separate_event_hashes {
             self.namespaced_event_hashes[&node.id][..num_pages]
                 .iter()
                 .map(crate::node::hash_digest_to_int64)
@@ -5681,9 +5690,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 continue;
             };
             let node = self.arena.node(node_id);
-            if node.namespace == KeyNamespace::default() {
+            if self.arena.storage_uses_event_hashes(&node.namespace) {
                 errors.push(format!(
-                    "[Events] default-namespace node {node_handle} carries event hashes"
+                    "[Events] shared-hash node {node_handle} carries event hashes"
                 ));
             }
             let expected_pages = node.key.atom_len().div_ceil(self.page_size);

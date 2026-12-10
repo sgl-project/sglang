@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.evict_policy import (
     StateCostStrategy,
     TLRUStrategy,
 )
+from sglang.srt.runtime_context import get_flags
 
 _EVICTION_POLICY_FACTORIES: dict[str, Callable[..., EvictionStrategy]] = {
     "lru": LRUStrategy,
@@ -102,11 +103,20 @@ def get_hash_str(
     return get_native_hash(token_ids, prior_digest, page_size)
 
 
+def storage_uses_event_hashes(key: Any) -> bool:
+    return (
+        key.extra_key is None
+        and key.cache_salt is None
+        and get_flags().storage.weight_epoch is None
+    )
+
+
 def storage_namespace_seed(
     extra_key: Optional[str], cache_salt: Optional[str]
 ) -> Optional[str]:
     """Seed storage chains; preserve unnamespaced keys and Rust byte parity."""
-    if extra_key is None and cache_salt is None:
+    weight_epoch = get_flags().storage.weight_epoch
+    if extra_key is None and cache_salt is None and weight_epoch is None:
         return None
     is_bidir, raw_extra_key = _external_extra_key_namespace(extra_key)
     digest = hashlib.sha256(
@@ -119,6 +129,10 @@ def storage_namespace_seed(
             continue
         encoded = part.encode("utf-8")
         digest.update(b"\x01" + len(encoded).to_bytes(8, "little") + encoded)
+    # KV computed by other weights must not answer the same storage keys.
+    if weight_epoch is not None:
+        encoded = weight_epoch.encode("utf-8")
+        digest.update(b"\x02" + len(encoded).to_bytes(8, "little") + encoded)
     return digest.hexdigest()
 
 
@@ -174,7 +188,7 @@ def compute_node_hash_values(node: Any, page_size: int) -> List[str]:
 def compute_node_event_hash_values(node: Any, page_size: int) -> List[str]:
     """Hash tokens with the legacy salt seed; omit extra_key."""
     namespace = (node.key.extra_key, node.key.cache_salt)
-    if namespace == (None, None):
+    if storage_uses_event_hashes(node.key):
         return compute_node_hash_values(node, page_size)
 
     if node.event_hash_value is not None:

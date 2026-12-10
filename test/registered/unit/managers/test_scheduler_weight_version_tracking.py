@@ -36,7 +36,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import (
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
@@ -262,6 +262,7 @@ def _request(**fields):
     return SimpleNamespace(
         **{
             "weight_version": "v2",
+            "rid": "update-request",
             "flush_cache": True,
             "torch_empty_cache": False,
             "model_path": "m",
@@ -301,6 +302,9 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         override = get_parallel().override(tp_rank=0, tp_size=1)
         override.__enter__()
         self.addCleanup(override.__exit__, None, None, None)
+        epoch = get_flags().storage.override(weight_epoch=None)
+        epoch.__enter__()
+        self.addCleanup(epoch.__exit__, None, None, None)
         self.recorded = []
 
     def _build_manager(self, target, draft):
@@ -323,6 +327,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
                     new_version
                 ),
                 wait_for_launched_forward=lambda: None,
+                tree_cache=None,
             ),
         )
 
@@ -344,6 +349,51 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
         self.assertTrue(output.success)
         self.assertEqual(self.recorded, ["v2"])
+
+    def test_each_successful_update_moves_the_storage_epoch(self):
+        """Storage written before a weight update must not be read back after it."""
+        manager = self._manager(_runner(), session=False)
+        epochs = []
+        for _ in range(2):
+            self.assertTrue(manager.update_weights_from_disk(_request()).success)
+            epochs.append(get_flags().storage.weight_epoch)
+        self.assertNotIn(None, epochs)
+        self.assertEqual(len(set(epochs)), 2)
+
+    def test_unversioned_updates_separate_restarted_workers(self):
+        """Two workers can both perform update number one against the same L3."""
+        epochs = []
+        for rid in ("first-update", "other-update", "first-update"):
+            manager = self._manager(_runner(), session=False)
+            self.assertTrue(
+                manager.update_weights_from_disk(
+                    _request(rid=rid, weight_version=None)
+                ).success
+            )
+            epochs.append(get_flags().storage.weight_epoch)
+        self.assertNotEqual(epochs[0], epochs[1])
+        self.assertEqual(epochs[0], epochs[2])
+
+    def test_failed_update_keeps_the_storage_epoch(self):
+        """A failed weight update must keep the current storage keys readable."""
+        manager = self._manager(_runner((False, "boom")), session=False)
+        self.assertFalse(manager.update_weights_from_disk(_request()).success)
+        self.assertIsNone(get_flags().storage.weight_epoch)
+
+    def test_target_update_with_failed_draft_moves_the_storage_epoch(self):
+        """A target weight update must move the storage keys even if the draft update fails."""
+        manager = self._manager(_runner(), _runner((False, "boom")), session=False)
+        self.assertFalse(manager.update_weights_from_disk(_request()).success)
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
+        self.assertEqual(self.recorded, [])
+
+    def test_session_without_loads_moves_the_storage_epoch(self):
+        """Storage written before a P2P weight write must not be read back after it."""
+        manager = self._manager(_runner())
+        self.assertTrue(
+            manager.end_weight_update(EndWeightUpdateReqInput(rid="end")).success
+        )
+        self.assertIsNotNone(get_flags().storage.weight_epoch)
 
     def test_failed_update_does_not_record_the_version(self):
         """A refit that fails must leave the version alone, or later tokens are mislabelled."""
@@ -415,7 +465,7 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         target, draft = _runner(), _runner()
         manager = self._manager(target, draft)
 
-        output = manager.end_weight_update(EndWeightUpdateReqInput())
+        output = manager.end_weight_update(EndWeightUpdateReqInput(rid="end"))
 
         self.assertTrue(output.success)
         for runner in (target, draft):
@@ -457,7 +507,7 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         manager = self._manager(target, draft, session=False)
 
         manager.begin_weight_update(BeginWeightUpdateReqInput(selector="draft"))
-        manager.end_weight_update(EndWeightUpdateReqInput())
+        manager.end_weight_update(EndWeightUpdateReqInput(rid="end"))
 
         target.weight_updater.begin_weight_update.assert_not_called()
         target.weight_updater.end_weight_update.assert_not_called()
@@ -536,9 +586,13 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
                 manager = self._manager_serving(
                     {"ici": lambda *, context, payload: received}, target=target
                 )
-                manager.plugin_weight_update(PluginWeightUpdateReqInput(handler="ici"))
+                manager.plugin_weight_update(
+                    PluginWeightUpdateReqInput(handler="ici", weight_version="v2")
+                )
+                published_epoch = get_flags().storage.weight_epoch
                 manager.end_weight_update(EndWeightUpdateReqInput())
 
+                self.assertEqual(get_flags().storage.weight_epoch, published_epoch)
                 target.weight_updater.end_weight_update.assert_called_once_with(
                     run_post_load=run_post_load
                 )
@@ -618,8 +672,10 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
             return []
 
         manager = self._manager_serving({"ici": receive})
-        for _ in range(2):
-            manager.plugin_weight_update(PluginWeightUpdateReqInput(handler="ici"))
+        for rid in ("first", "second"):
+            manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(handler="ici", rid=rid)
+            )
 
         self.assertEqual(manager._plugin_state["calls"], 2)
 
@@ -784,6 +840,7 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
         scheduler.schedule_stream = _RecordingStream("schedule", self.log)
         scheduler.forward_stream = _RecordingStream("forward", self.log)
         scheduler.record_weight_version_change = lambda new_version: None
+        scheduler.tree_cache = None
         manager.scheduler = scheduler
         return manager
 
@@ -795,7 +852,10 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
                 False,
                 lambda m: m.begin_weight_update(BeginWeightUpdateReqInput()),
             ),
-            "end": (True, lambda m: m.end_weight_update(EndWeightUpdateReqInput())),
+            "end": (
+                True,
+                lambda m: m.end_weight_update(EndWeightUpdateReqInput(rid="end")),
+            ),
             "disk": (False, lambda m: m.update_weights_from_disk(_request())),
             "ipc": (False, lambda m: m.update_weights_from_ipc(_request())),
             "tensor": (True, lambda m: m.update_weights_from_tensor(_request())),
@@ -806,7 +866,7 @@ class TestWeightWritesWaitForLaunchedForward(_WeightUpdaterManagerTestBase):
             "plugin": (
                 True,
                 lambda m: m.plugin_weight_update(
-                    PluginWeightUpdateReqInput(handler="ici")
+                    PluginWeightUpdateReqInput(handler="ici", rid="plugin")
                 ),
             ),
         }
