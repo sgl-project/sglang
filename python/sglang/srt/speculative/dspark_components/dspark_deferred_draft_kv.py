@@ -14,7 +14,6 @@ disarms the staging (commit lengths 0), so a staging is written once.
 
 from __future__ import annotations
 
-import inspect
 import logging
 from typing import List, Optional
 
@@ -73,7 +72,6 @@ class DeferredDraftKVStore:
         # Backing [max_rows, sum of widths] buffer when project_commit_kv returns
         # column-adjacent views of one tensor; enables zero-copy ``out`` projection.
         self._kvs_joint: Optional[torch.Tensor] = None
-        self._project_accepts_out: Optional[bool] = None
         rows = self._max_rows
         self.cache_loc = torch.zeros((rows,), dtype=torch.int64, device=device)
         self.positions = torch.zeros((rows,), dtype=torch.int64, device=device)
@@ -116,28 +114,12 @@ class DeferredDraftKVStore:
 
     def _project_into_kvs(self, main_hidden: torch.Tensor) -> None:
         """The projection of the DSpark hidden into ``kvs``, on the current stream."""
-        if self._project_accepts_out is None:
-            self._project_accepts_out = (
-                "out"
-                in inspect.signature(
-                    self._kv_injector.draft_model.project_commit_kv
-                ).parameters
-            )
         n_rows = main_hidden.shape[0]
-        out_buf = (
-            self._kvs_joint[:n_rows]
-            if self._kvs_joint is not None and self._project_accepts_out
-            else None
-        )
+        out = self._kvs_joint[:n_rows] if self._kvs_joint is not None else None
         with draft_model_scope():
-            if out_buf is not None:
-                kvs = self._kv_injector.draft_model.project_commit_kv(
-                    main_hidden=main_hidden, pool=self._pool(), out=out_buf
-                )
-            else:
-                kvs = self._kv_injector.draft_model.project_commit_kv(
-                    main_hidden=main_hidden, pool=self._pool()
-                )
+            kvs = self._kv_injector.draft_model.project_commit_kv(
+                main_hidden=main_hidden, pool=self._pool(), out=out
+            )
         joint = _joint_columns(kvs)
         if self.kvs is None:
             assert not _capturing(), "the commit KV buffers are made at a warmup"

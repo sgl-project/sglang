@@ -243,19 +243,22 @@ def test_rmsnorm_hidden_size_support(hidden_size: int, expected: bool) -> None:
     assert jit_norm.is_supported_rmsnorm_hidden_size(hidden_size) is expected
 
 
-@pytest.mark.skipif(is_hip(), reason="MXFP8 RMSNorm JIT is CUDA-only")
+@pytest.mark.skipif(is_hip(), reason="MXFP8 RMSNorm requires CUDA")
 @pytest.mark.parametrize("num_tokens", [1, 6, 8, 128, 129])
 @pytest.mark.parametrize("cast_x", [False, True])
-def test_rmsnorm_mxfp8_jit_bit_exact(num_tokens: int, cast_x: bool) -> None:
+def test_rmsnorm_mxfp8_bit_exact(num_tokens: int, cast_x: bool) -> None:
     hidden_size = 5120
-    if not jit_norm.can_use_rmsnorm_mxfp8_jit(hidden_size, torch.bfloat16):
-        pytest.skip("MXFP8 RMSNorm JIT not supported on this arch")
+    from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+
     torch.manual_seed(0)
     x = torch.randn(num_tokens, hidden_size, device=DEVICE, dtype=torch.bfloat16) * 3.0
     w = torch.randn(hidden_size, device=DEVICE, dtype=torch.bfloat16)
     y_ref = torch.empty_like(x)
     jit_norm.rmsnorm(x, w, y_ref, EPS, cast_x_before_out_mul=cast_x)
-    q_got, sf_got = jit_norm.rmsnorm_mxfp8_jit(x, w, EPS, cast_x_before_out_mul=cast_x)
+    y, q_got, sf_got = rmsnorm_mxfp8(
+        x, w, EPS, cast_x_before_out_mul=cast_x, return_bf16=False
+    )
+    assert y is None
 
     from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
         mxfp8_quantize_swizzled,

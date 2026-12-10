@@ -19,6 +19,7 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
 )
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     CommitKvProj,
+    can_fuse_commit_kv_norm_mxfp8,
     low_latency_mxfp8_linear,
 )
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
@@ -925,41 +926,53 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     ) -> List[torch.Tensor]:
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
+        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+        from sglang.srt.layers.quantization.mxfp8_input import (
+            accepts_mxfp8_swizzled_input,
+            batch_invariant_or_deterministic,
+        )
+
         stage0 = self.stages[0]
         proj = stage0.main_proj
-        proj_scale = proj._parameters.get("weight_scale_inv_swizzled")
-        projected = low_latency_mxfp8_linear(main_hidden, proj.weight, proj_scale)
-        wkv_linears = [stage.self_attn.wkv for stage in self.stages]
-        main_x_mxfp8 = None
+        use_low_latency = (
+            megakernel_enabled() and not batch_invariant_or_deterministic()
+        )
+        projected = None
+        method = proj.quant_method
+        if (
+            use_low_latency
+            and isinstance(method, Fp8LinearMethod)
+            and accepts_mxfp8_swizzled_input(proj, method)
+            and method.mxfp8_dense_backend.is_flashinfer_cutedsl()
+        ):
+            projected = low_latency_mxfp8_linear(
+                main_hidden, proj.weight, proj.weight_scale_inv_swizzled
+            )
         if projected is None:
-            main_x = self.project_target_hidden(main_hidden)
-        else:
-            from sglang.kernels.ops.layernorm.norm import (
-                can_use_rmsnorm_mxfp8_jit,
-                rmsnorm_mxfp8_jit,
+            projected, _ = proj(main_hidden)
+        wkv_linears = [stage.self_attn.wkv for stage in self.stages]
+        norm = stage0.main_norm
+        if (
+            use_low_latency
+            and isinstance(norm, RMSNorm)
+            and norm.weight.dtype == torch.bfloat16
+            and can_fuse_commit_kv_norm_mxfp8(
+                projected=projected, wkv_linears=wkv_linears
             )
-            from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
-                can_fuse_commit_kv_norm_mxfp8,
-            )
+        ):
+            from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
 
-            norm = stage0.main_norm
-            if (
-                isinstance(norm, RMSNorm)
-                and norm.weight.data.dtype == torch.bfloat16
-                and can_use_rmsnorm_mxfp8_jit(projected.shape[1], projected.dtype)
-                and can_fuse_commit_kv_norm_mxfp8(
-                    projected=projected, wkv_linears=wkv_linears
-                )
-            ):
-                main_x_mxfp8 = rmsnorm_mxfp8_jit(
-                    projected,
-                    norm.weight.data,
-                    norm.variance_epsilon,
-                    cast_x_before_out_mul=norm.cast_x_before_out_mul,
-                )
-                main_x = projected
-            else:
-                main_x = norm(projected)
+            _, q, scales = rmsnorm_mxfp8(
+                projected,
+                norm.weight,
+                norm.variance_epsilon,
+                cast_x_before_out_mul=norm.cast_x_before_out_mul,
+                return_bf16=False,
+            )
+            main_x = Mxfp8SwizzledInput(q, scales)
+        else:
+            main_x = norm(projected)
         return CommitKvProj.execute(
             main_x=main_x,
             wkv_linears=wkv_linears,
@@ -970,7 +983,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 and not pool.uniform_fp8
             ),
             out=out,
-            main_x_mxfp8=main_x_mxfp8,
+            use_low_latency=use_low_latency,
         )
 
     def store_commit_kv(

@@ -54,9 +54,6 @@ class RMSNormMode(enum.Enum):
     FUSED_ADD = enum.auto()  # residual = T(x + residual); x = norm(residual) * w
     QUANT = enum.auto()  # out (fp8 e4m3) = norm(x) * w / scale
     FUSED_ADD_QUANT = enum.auto()
-    MXFP8 = (
-        enum.auto()
-    )  # out (fp8 e4m3) + 128x4 swizzled UE8M0 scales of T(norm(x) * w)
 
     @property
     def cpp_name(self) -> str:
@@ -280,52 +277,3 @@ def fused_add_rmsnorm_quant(
         input.size(-1), input.dtype, RMSNormMode.FUSED_ADD_QUANT, False
     )
     dispatch(input.size(0)).rmsnorm(input, weight, out, residual, scale, eps)
-
-
-@cache_once
-def can_use_rmsnorm_mxfp8_jit(hidden_size: int, dtype: torch.dtype) -> bool:
-    if (
-        is_hip_runtime()
-        or is_musa_runtime()
-        or dtype != torch.bfloat16
-        or hidden_size % 128 != 0
-        or not is_supported_rmsnorm_hidden_size(hidden_size)
-    ):
-        return False
-    decode, prefill, _ = _schedule_rmsnorm(hidden_size, dtype.itemsize, False)
-    for sched in (decode, prefill):
-        vec_elems = sched.vec_bytes // dtype.itemsize
-        if vec_elems == 0 or 32 % vec_elems != 0:
-            return False
-        num_vecs = hidden_size // vec_elems
-        if num_vecs % sched.threads_per_row != 0:
-            return False
-        if sched.threads_per_row % (32 // vec_elems) != 0:
-            return False
-    return True
-
-
-@debug_kernel_api
-def rmsnorm_mxfp8_jit(
-    input: torch.Tensor,
-    weight: torch.Tensor,
-    eps: float = 1e-6,
-    *,
-    cast_x_before_out_mul: bool = False,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fused RMSNorm + MXFP8 (e4m3 + 128x4-swizzled UE8M0 scales) with PDL.
-
-    Bit-exact against ``rmsnorm(input, weight, eps)`` followed by FlashInfer's
-    cute-dsl ``mxfp8_quantize(..., is_sf_swizzled_layout=True, layout_128x4)``.
-    """
-    m, dim = input.shape
-    q = torch.empty((m, dim), dtype=torch.float8_e4m3fn, device=input.device)
-    scale_bytes = _div_ceil(m, 128) * 128 * _div_ceil(dim // 32, 4) * 4
-    scale = torch.empty((scale_bytes,), dtype=torch.uint8, device=input.device)
-    if m == 0:
-        return q, scale
-    dispatch = precompile_rmsnorm(
-        dim, input.dtype, RMSNormMode.MXFP8, cast_x_before_out_mul
-    )
-    dispatch(m).rmsnorm(input, weight, q, None, scale, eps)
-    return q, scale

@@ -305,7 +305,6 @@ class TestProjectIntoKvsZeroCopy(CustomTestCase):
         )
         x0 = torch.randn(STRIDE, KV_WIDTH)
         store._project_into_kvs(x0)
-        self.assertTrue(store._project_accepts_out)
         self.assertIsNone(received_outs[0])
         self.assertIsNotNone(store._kvs_joint)
 

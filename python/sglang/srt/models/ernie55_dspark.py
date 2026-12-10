@@ -270,13 +270,18 @@ class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
         self.store_commit_kv(kvs=kvs, swa_loc=swa_loc, positions=positions, pool=pool)
 
     def project_commit_kv(
-        self, *, main_hidden: torch.Tensor, pool: DeepSeekV4TokenToKVPool
+        self,
+        *,
+        main_hidden: torch.Tensor,
+        pool: DeepSeekV4TokenToKVPool,
+        out: Optional[torch.Tensor] = None,
     ) -> List[torch.Tensor]:
         """The context rows' per-stage KV before norm / rope / store, computed
         before the accept decides which rows are committed."""
         main_x = self.project_target_hidden(main_hidden)
         return CommitKvProj.execute(
             main_x=main_x,
+            out=out,
             wkv_linears=[stage.self_attn.wkv for stage in self.stages],
             # The FlashMLA writer reads an explicit KV row stride, so views are fine.
             allow_strided_output=(

@@ -13,6 +13,7 @@ import unittest
 import torch
 
 from sglang.kernels.ops.attention.dsv4 import attn_metadata_kernels
+from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.kernels.ops.speculative import ragged_verify_kernels
 from sglang.kernels.ops.speculative.dspark import (
     dspark_accept,
@@ -248,6 +249,13 @@ def _case_commit_kv_proj(tc):
     )
     cls = dspark_draft_model.CommitKvProj
     ref = cls.torch(main_x=main_x, wkv_linears=linears)
+    # A BF16 projection cannot consume swizzled scales or recover a dense input.
+    quantized = Mxfp8SwizzledInput(
+        main_x.to(torch.float8_e4m3fn),
+        torch.zeros(128 * (hidden // 32), device=DEVICE, dtype=torch.uint8),
+    )
+    with tc.assertRaisesRegex(ValueError, "Prequantized commit KV input"):
+        cls.execute(main_x=quantized, wkv_linears=linears)
     got = cls.triton(main_x=main_x, wkv_linears=linears)
     tc.assertEqual(len(got), num_stages)
     for kv_got, kv_ref in zip(got, ref):

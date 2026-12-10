@@ -8,6 +8,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
@@ -212,16 +213,15 @@ _COMMIT_LL_TACTICS = {
 
 
 def low_latency_mxfp8_linear(
-    x: torch.Tensor,
+    x: torch.Tensor | Mxfp8SwizzledInput,
     weight: torch.Tensor,
     weight_scale: Optional[torch.Tensor],
     *,
     out: Optional[torch.Tensor] = None,
-    x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> Optional[torch.Tensor]:
     """``x @ weight.T`` on FlashInfer's cutedsl low-latency MXFP8 GEMM for 1-8 rows,
     or None where it does not apply."""
-    rows = x.shape[0]
+    rows = (x.data if isinstance(x, Mxfp8SwizzledInput) else x).shape[0]
     if (
         weight_scale is None
         or not 0 < rows <= 8
@@ -237,10 +237,10 @@ def low_latency_mxfp8_linear(
         return None
     if not mxfp8_ll.supported():
         return None
-    if x_mxfp8 is None:
+    if isinstance(x, torch.Tensor):
         q, sf = mxfp8_ll.quantize(x.contiguous())
     else:
-        q, sf = x_mxfp8
+        q, sf = x
     tactic = _COMMIT_LL_TACTICS.get(tuple(weight.shape)) if rows > 4 else None
     valid_out = (
         out
@@ -263,19 +263,23 @@ class CommitKvProj:
     def execute(
         cls,
         *,
-        main_x: torch.Tensor,
+        main_x: torch.Tensor | Mxfp8SwizzledInput,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
         out: Optional[torch.Tensor] = None,
-        main_x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        use_low_latency: bool = False,
     ) -> list[torch.Tensor]:
-        if main_x.is_cuda and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears):
+        if (
+            isinstance(main_x, Mxfp8SwizzledInput)
+            or main_x.is_cuda
+            and _fused_commit_kv_proj_supported(wkv_linears=wkv_linears)
+        ):
             return cls.triton(
                 main_x=main_x,
                 wkv_linears=wkv_linears,
                 allow_strided_output=allow_strided_output,
                 out=out,
-                main_x_mxfp8=main_x_mxfp8,
+                use_low_latency=use_low_latency,
             )
         return cls.torch(main_x=main_x, wkv_linears=wkv_linears)
 
@@ -292,18 +296,18 @@ class CommitKvProj:
     def triton(
         cls,
         *,
-        main_x: torch.Tensor,
+        main_x: torch.Tensor | Mxfp8SwizzledInput,
         wkv_linears: list[torch.nn.Module],
         allow_strided_output: bool = False,
         out: Optional[torch.Tensor] = None,
-        main_x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        use_low_latency: bool = False,
     ) -> list[torch.Tensor]:
         return commit_kv_proj_fused(
             main_x=main_x,
             wkv_linears=wkv_linears,
             allow_strided_output=allow_strided_output,
             out=out,
-            main_x_mxfp8=main_x_mxfp8,
+            use_low_latency=use_low_latency,
         )
 
 
@@ -341,7 +345,7 @@ def can_fuse_commit_kv_norm_mxfp8(
     ):
         return False
     quant_method = wkv_linears[0].quant_method
-    if quant_method.mxfp8_dense_backend.is_gfx95_mxfp8_aiter():
+    if not quant_method.mxfp8_dense_backend.is_flashinfer_cutedsl():
         return False
     try:
         from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
@@ -352,14 +356,28 @@ def can_fuse_commit_kv_norm_mxfp8(
 
 def commit_kv_proj_fused(
     *,
-    main_x: torch.Tensor,
+    main_x: torch.Tensor | Mxfp8SwizzledInput,
     wkv_linears: list[torch.nn.Module],
     allow_strided_output: bool = False,
     out: Optional[torch.Tensor] = None,
-    main_x_mxfp8: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+    use_low_latency: bool = False,
 ) -> list[torch.Tensor]:
     num_stages = len(wkv_linears)
     stacked = _stacked_wkv_weight(wkv_linears=wkv_linears)
+
+    kv_all = None
+    if use_low_latency and stacked.mxfp8_scale is not None:
+        backend = wkv_linears[0].quant_method.mxfp8_dense_backend
+        if backend.is_flashinfer_cutedsl():
+            kv_all = low_latency_mxfp8_linear(
+                main_x, stacked.weight, stacked.mxfp8_scale, out=out
+            )
+    if kv_all is not None:
+        return _split_commit_kv(kv_all, num_stages, allow_strided_output)
+    if isinstance(main_x, Mxfp8SwizzledInput):
+        raise ValueError(
+            "Prequantized commit KV input requires a low-latency MXFP8 GEMM"
+        )
 
     if stacked.mxfp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
@@ -376,21 +394,13 @@ def commit_kv_proj_fused(
                 ),
             )
         else:
-            kv_all = low_latency_mxfp8_linear(
-                main_x,
-                stacked.weight,
-                stacked.mxfp8_scale,
-                out=out,
-                x_mxfp8=main_x_mxfp8,
+            kv_all = quant_method.w8a8_mxfp8_linear(
+                input=main_x,
+                weight=stacked.weight,
+                weight_scale=stacked.mxfp8_scale,
+                input_scale=None,
+                bias=None,
             )
-            if kv_all is None:
-                kv_all = quant_method.w8a8_mxfp8_linear(
-                    input=main_x,
-                    weight=stacked.weight,
-                    weight_scale=stacked.mxfp8_scale,
-                    input_scale=None,
-                    bias=None,
-                )
     elif stacked.fp8_scale is not None:
         quant_method = wkv_linears[0].quant_method
         kv_all = quant_method.w8a8_block_fp8_linear(
@@ -404,6 +414,12 @@ def commit_kv_proj_fused(
     else:
         kv_all = torch.nn.functional.linear(main_x, stacked.weight)
 
+    return _split_commit_kv(kv_all, num_stages, allow_strided_output)
+
+
+def _split_commit_kv(
+    kv_all: torch.Tensor, num_stages: int, allow_strided_output: bool
+) -> list[torch.Tensor]:
     head_dim = kv_all.shape[-1] // num_stages
     slices = list(kv_all.split(head_dim, dim=-1))
     return slices if allow_strided_output else [kv.contiguous() for kv in slices]
