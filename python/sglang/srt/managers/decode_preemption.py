@@ -136,6 +136,7 @@ def plan_decode_preemption(
     max_per_req: int,
     preferred_rid: Optional[str] = None,
     chunked_req: Optional[Req] = None,
+    num_mixed_decode_tokens: int = 0,
 ) -> Optional[DecodePreemptionPlan]:
     """The fewest longest-attained decodes whose release lets the first
     starving waiter fit, or None when it already fits (its wait has another
@@ -164,7 +165,12 @@ def plan_decode_preemption(
             + min(chunked_req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
             + page_size
         )
-    deficit = need + chunked_charge - (have_tokens - sum(reserves))
+    # With mixed chunks, PrefillBudget also charges one token per running
+    # decode, so each released decode returns one more token.
+    mixed_credit = 1 if num_mixed_decode_tokens > 0 else 0
+    deficit = (
+        need + chunked_charge + num_mixed_decode_tokens - (have_tokens - sum(reserves))
+    )
     # PrefillBudget requires its charge to be strictly below the budget.
     if deficit < 0:
         return None
@@ -183,7 +189,10 @@ def plan_decode_preemption(
         ),
     )
     if (
-        sum(reserves[i] + running_reqs[i].kv.kv_allocated_len for i in candidates)
+        sum(
+            reserves[i] + running_reqs[i].kv.kv_allocated_len + mixed_credit
+            for i in candidates
+        )
         <= deficit
     ):
         return None
@@ -192,7 +201,7 @@ def plan_decode_preemption(
     freed = 0.0
     for i in candidates:
         chosen.append(i)
-        freed += reserves[i] + budget.release(running_reqs[i])
+        freed += reserves[i] + budget.release(running_reqs[i]) + mixed_credit
         if freed > deficit:
             return DecodePreemptionPlan(
                 target_rid=target.rid,

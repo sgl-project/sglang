@@ -13,8 +13,10 @@ from sglang.srt.managers.decode_preemption import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.scheduler_components.prefill_admission import CLIP_MAX_NEW_TOKENS
 from sglang.srt.managers.scheduler_components import request_retirer
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    CLIP_MAX_NEW_TOKENS,
+)
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -101,6 +103,19 @@ class TestPlanDecodePreemption(CustomTestCase):
         self.assertIsNotNone(plan)
         self.assertEqual(plan.target_rid, "w")
         self.assertEqual(plan.deficit_tokens, 0)
+
+    def test_mixed_chunk_decode_tokens_are_charged(self):
+        # With --enable-mixed-chunk, PrefillBudget subtracts one token per
+        # running decode, so a waiter with less headroom than that still waits.
+        waiter = _req("w", input_len=100_000, queued_at=50.0)
+        need = 100_000 + CLIP_MAX_NEW_TOKENS + PAGE
+        running = [_running("r", input_len=90_000, output_len=4_000)]
+        reserve = min(MAX_NEW - 4_000, CLIP_MAX_NEW_TOKENS) * 0.5
+        have = int(need + reserve) + 10
+        self.assertIsNone(_plan([waiter], running, have=have))
+        plan = _plan([waiter], running, have=have, num_mixed_decode_tokens=64)
+        self.assertEqual(plan.victim_indices, (0,))
+        self.assertEqual(plan.deficit_tokens, 54)
 
     def test_ignore_eos_decodes_reserve_their_full_remainder(self):
         # PrefillAdder reserves ratio 1.0 for ignore_eos requests; a planner
