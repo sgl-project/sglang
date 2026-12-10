@@ -14,13 +14,13 @@
 
 import logging
 
-from sglang.srt.models.deepseek_common.utils import _use_aiter_gfx95
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import (
     Glm5NextForConditionalGeneration,
     _dsa_qproj_to_bf16,
+    _use_aiter_gfx95,
 )
-from sglang.srt.models.utils import WeightsMapper
 
 logger = logging.getLogger(__name__)
 
