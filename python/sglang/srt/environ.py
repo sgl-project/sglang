@@ -2058,6 +2058,9 @@ class Envs:
     # Defer the TP gather of an unsoftcapped target-verify vocab shard. The DFLASH
     # sampled and megakernel accept paths defer it unless this is set to 0.
     SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER = EnvBool(False)
+    # Row-shard DFLASH target-verify sampling across the attention-TP group
+    # (--enable-dp-lm-head); replaces the vocab all-gather with a row all-to-all.
+    SGLANG_OPT_DFLASH_VERIFY_ROW_SHARD = EnvBool(False)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get

@@ -377,6 +377,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
     def __init__(self, config, output_dtype=torch.bfloat16):
         super().__init__(config)
         self.vocab_size = config.padded_vocab_size
+        self.valid_vocab_size = config.vocab_size
         self.input_logprob_processor.vocab_size = self.vocab_size
         # SM120 has no NVLink multicast: gather over NCCL, never rendezvous symm mem.
         if get_platform().is_sm120:
@@ -408,20 +409,6 @@ class Inkling2LogitsProcessor(LogitsProcessor):
                 fused_softcap(logits, self.shard_softcap)
             else:
                 logits = self.shard_softcap * torch.tanh(logits / self.shard_softcap)
-        return logits
-
-    def _get_logits(
-        self,
-        hidden_states,
-        lm_head,
-        logits_metadata,
-        embedding_bias=None,
-        use_logits_buffer=True,
-    ):
-        logits = super()._get_logits(
-            hidden_states, lm_head, logits_metadata, embedding_bias, use_logits_buffer
-        )
-        logits[..., self.config.vocab_size :] = float("-inf")
         return logits
 
 
