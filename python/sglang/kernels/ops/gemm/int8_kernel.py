@@ -21,7 +21,6 @@ def _w8a8_block_int8_matmul(
     C,
     As,
     Bs,
-    bias_ptr,
     # Shape for matmul
     M,
     N,
@@ -40,6 +39,7 @@ def _w8a8_block_int8_matmul(
     stride_As_k,
     stride_Bs_k,
     stride_Bs_n,
+    bias_ptr,
     # Meta-parameters
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -229,7 +229,6 @@ def w8a8_block_int8_matmul(
         C,
         As,
         Bs,
-        bias if has_bias else C,
         M,
         N,
         K,
@@ -245,6 +244,7 @@ def w8a8_block_int8_matmul(
         As.stride(-1),
         Bs.stride(1),
         Bs.stride(0),
+        bias_ptr=bias if has_bias else C,
         **config,
         HAS_BIAS=has_bias,
         USE_INT64_OFFSETS=max(A.numel(), C.numel()) >= 2**31,

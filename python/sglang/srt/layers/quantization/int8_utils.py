@@ -31,11 +31,10 @@ def apply_w8a8_block_int8_linear(
     if (
         _is_cuda
         and input_2d.is_cuda
-        and input_2d.is_contiguous()
         and input_2d.numel() > 0
         and input_2d.dtype in _FAST_GROUP_QUANT_DTYPES
         and group_size in _FAST_GROUP_QUANT_SIZES
-        and input_2d.shape[-1] % group_size == 0
+        and not torch.compiler.is_compiling()
         and input_2d.data_ptr() % 32 == 0
     ):
         q_input, x_scale = sglang_per_token_group_quant_int8(input_2d, group_size)
