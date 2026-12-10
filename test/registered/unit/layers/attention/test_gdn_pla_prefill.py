@@ -439,6 +439,80 @@ class TestPLAPrefillContract(CustomTestCase):
         backend._prefill_gates.assert_not_called()
         backend.state_layer_cache.assert_called_once_with(layer.layer_id)
 
+    def test_missing_packed_kernel_skips_shape_checks_on_cuda_and_hip(self):
+        class HeadCount(int):
+            def __eq__(self, other):
+                raise AssertionError("unnecessary packed shape check")
+
+        layer = SimpleNamespace(
+            layer_id=0,
+            q_dim=2,
+            k_dim=2,
+            v_dim=2,
+            num_q_heads=HeadCount(1),
+            num_k_heads=1,
+            num_v_heads=1,
+            head_q_dim=2,
+            head_k_dim=2,
+            head_v_dim=2,
+            A_log=torch.zeros(1),
+            dt_bias=torch.zeros(1),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            extend_seq_lens_cpu=[2],
+            extend_prefix_lens=torch.tensor([0]),
+        )
+        qkv = torch.arange(12, dtype=torch.float32).view(2, 6)
+        q, k, v = [part.view(1, 2, 1, 2) for part in qkv.split(2, dim=-1)]
+        for cuda in (False, True):
+            with self.subTest(cuda=cuda, hip=not cuda):
+                backend = object.__new__(GDNAttnBackend)
+                backend.forward_metadata = ForwardMetadata(
+                    query_start_loc=torch.tensor([0, 2]),
+                    mamba_cache_indices=torch.tensor([1]),
+                )
+                backend.mis_metadata = None
+                backend.kernel_prefill_metadata = None
+                backend.requires_contiguous_prefill_state = False
+                backend._use_strided_target_verify_qkv = False
+                backend.state_layer_cache = Mock(
+                    return_value=SimpleNamespace(
+                        conv=[torch.zeros(2, 6, 2)], temporal=torch.zeros(2, 1, 2, 2)
+                    )
+                )
+                backend._convolve_prefill = Mock(return_value=qkv)
+                backend._prefill_gates = Mock(return_value=(None, None))
+                extend = Mock(return_value=(v, None, None))
+                backend.kernel_dispatcher = object.__new__(GDNKernelDispatcher)
+                backend.kernel_dispatcher.extend_kernel = SimpleNamespace(
+                    defers_prefill_gates=False, extend=extend
+                )
+                with (
+                    patch.object(gdn_backend, "is_cuda", return_value=cuda),
+                    patch.object(gdn_backend, "is_hip", return_value=not cuda),
+                    patch.object(gdn_backend, "is_xpu", return_value=False),
+                    patch.object(gdn_backend, "is_npu", return_value=False),
+                    patch.object(
+                        GDNKernelDispatcher,
+                        "packed_prefill",
+                        new_callable=PropertyMock,
+                        return_value=None,
+                    ) as lookup,
+                    patch.object(
+                        gdn_backend,
+                        "fused_qkv_split_gdn_prefill",
+                        return_value=(q, k, v),
+                    ) as split,
+                ):
+                    self.assertIs(
+                        backend.forward_extend(layer, batch, qkv, None, None), v
+                    )
+                lookup.assert_called_once_with()
+                split.assert_called_once()
+                extend.assert_called_once()
+                backend._prefill_gates.assert_called_once_with(layer, None, None)
+
     def test_packed_prefill_capability_follows_the_selected_kernel(self):
         from sglang.srt.hardware_backend.sail.attention.gdn_triton import (
             SailTritonGDNKernel,

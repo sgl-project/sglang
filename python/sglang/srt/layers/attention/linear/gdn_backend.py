@@ -1612,9 +1612,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
         packed_prefill_result = None
         if (
             not is_target_verify
+            and (packed_prefill := self.kernel_dispatcher.packed_prefill) is not None
             and layer.num_q_heads == layer.num_k_heads
             and (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128)
-            and (packed_prefill := self.kernel_dispatcher.packed_prefill) is not None
         ):
             packed_prefill_result = packed_prefill(
                 mixed_qkv,

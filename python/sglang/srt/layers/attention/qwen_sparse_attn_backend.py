@@ -1679,6 +1679,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if getattr(forward_batch, "_original_forward_mode", None) == ForwardMode.IDLE:
+            # DP padding keeps the draft's physical rows, but no sparse state is live.
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
         if getattr(
@@ -2238,6 +2241,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if getattr(forward_batch, "_original_forward_mode", None) == ForwardMode.IDLE:
+            # DP padding keeps the draft's physical rows, but no sparse state is live.
+            return q.new_zeros(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         if topk_indices is None:
             raise ValueError("QSA sparse attention requires topk_indices")
         if save_kv_cache:
