@@ -741,6 +741,30 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(())
     }
 
+    /// Snapshot (node id, FULL device tokens, FULL lock count) up to the root.
+    pub fn full_lock_path(
+        &self,
+        node_id: NodeId,
+    ) -> Result<Vec<(NodeId, usize, u32)>, TreeCoreRuntimeError> {
+        let mut current = self.arena.resolve(node_id)?;
+        let mut path = Vec::new();
+        loop {
+            let node = self.arena.node(current);
+            if node.is_root() {
+                break;
+            }
+            if node.has_device_value(FULL) {
+                path.push((
+                    node.id,
+                    node.device_value_len(FULL),
+                    node.device_lock_ref(FULL),
+                ));
+            }
+            current = node.parent();
+        }
+        Ok(path)
+    }
+
     /// Copy root-to-node paths in input order, keeping duplicates and excluding roots.
     /// An invalid node id fails the whole call.
     pub fn collect_path_info(

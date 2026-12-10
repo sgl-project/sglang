@@ -157,6 +157,26 @@ fn component_size_adjustment_ignores_valid_roots_and_device_tombstones() {
     core.sanity_check(&[], &[]);
 }
 
+#[test]
+fn full_lock_path_snapshots_device_lengths_and_lock_counts() {
+    let mut core = core();
+    let root = core.arena.root();
+    let key = vec![1, 2, 3, 4];
+    let tail = add_leaf(&mut core, root, key);
+    let (head, action) = core.split_node_(tail, 2);
+    assert!(action.is_none());
+    let head_id = core.arena.node(head).id;
+    let tail_id = core.arena.node(tail).id;
+    let root_id = core.arena.node(root).id;
+    core.inc_lock_ref(tail_id, ComponentSet::EMPTY).unwrap();
+    core.inc_lock_ref(head_id, ComponentSet::EMPTY).unwrap();
+    assert_eq!(
+        core.full_lock_path(tail_id).unwrap(),
+        vec![(tail_id, 2, 1), (head_id, 2, 2)]
+    );
+    assert!(core.full_lock_path(root_id).unwrap().is_empty());
+}
+
 fn assert_path_info<K: ChildKeyType>() {
     let mut core = UnifiedTreeCore::<K>::new(CacheInitParams::default(), vec![FULL]);
     core.set_hicache_enabled();

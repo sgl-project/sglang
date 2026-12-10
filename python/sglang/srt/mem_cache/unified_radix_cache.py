@@ -35,9 +35,7 @@ from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
     fold_u64,
     get_shm_exchange,
 )
-from sglang.srt.mem_cache.allocator.page_interleave import (
-    page_interleave_shard_size,
-)
+from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     CacheRequestHandle,
@@ -79,12 +77,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.mem_cache.kv.plan import (
-    TREE_BLOCK,
-    TREE_STATE,
-    TREE_TOKEN,
-    TREE_WINDOW,
-)
+from sglang.srt.mem_cache.kv.plan import TREE_BLOCK, TREE_STATE, TREE_TOKEN, TREE_WINDOW
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_key_binding import storage_key_to_event_hashes
@@ -5220,6 +5213,12 @@ class UnifiedRadixCache(BasePrefixCache):
             return self.tree_core.node_by_id(node_handle)
         # Internal callers (and the session sentinel / None) pass a non-int through.
         return node_handle
+
+    def full_lock_path(self, node_handle: NodeId | None) -> list[tuple[int, int, int]]:
+        # Virtual handles borrow session-owned KV without taking a tree lock.
+        if node_handle is None or is_virtual_node(node_handle):
+            return []
+        return self.tree_core.full_lock_path(node_handle)
 
     def prefix_device_indices(self, req: Req) -> torch.Tensor:
         if self.uocr_doc_reuse is not None:

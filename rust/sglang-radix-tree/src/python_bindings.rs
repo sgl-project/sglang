@@ -1330,6 +1330,15 @@ macro_rules! tree_core_methods {
                 .map_err(tree_core_runtime_error)
             }
 
+            fn full_lock_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<Vec<(NodeId, usize, u32)>> {
+                py.detach(|| self.core().full_lock_path(node_id))
+                    .map_err(tree_core_runtime_error)
+            }
+
             /// Collect paths under one tree lock.
             fn collect_path_info(
                 &self,
@@ -2927,6 +2936,14 @@ macro_rules! tree_core_binding {
                 catch_native_panic(|| {
                     self.inner.adjust_component_size(py, node_id, component_type, delta)
                 })
+            }
+
+            fn full_lock_path(
+                &self,
+                py: Python<'_>,
+                node_id: NodeId,
+            ) -> PyResult<Vec<(NodeId, usize, u32)>> {
+                catch_native_panic(|| self.inner.full_lock_path(py, node_id))
             }
 
             /// Collect paths under one tree lock.
