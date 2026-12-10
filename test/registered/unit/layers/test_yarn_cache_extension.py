@@ -46,5 +46,39 @@ def test_cache_extension(monkeypatch, kind, factor, dtype):
             assert_close(rope.sin_cached_total, expected[:, 32:].repeat(1, 2))
 
 
+def test_lerope_reload_refreshes_the_reserved_rows_in_place(monkeypatch):
+    """A weight reload refreshes LeRoPE on a cache the startup reserve extended."""
+    monkeypatch.setattr(base, "_is_cpu", True)
+    monkeypatch.setattr(base, "publish_role", lambda: None)
+    monkeypatch.setattr(rope_variant, "get_device", lambda: "cpu")
+    monkeypatch.setattr(factory, "_ROPE_DICT", {})
+
+    def startup(alpha):
+        factory._ROPE_DICT.clear()
+        rope = factory.get_rope(
+            head_size=64,
+            rotary_dim=64,
+            max_position=4096,
+            base=10000,
+            dtype=torch.float32,
+            rope_scaling={
+                "rope_type": "deepseek_yarn",
+                "factor": 2.0,
+                "attn_factor": 1.3,
+            },
+        )
+        rope.set_lerope_alpha(alpha)
+        rope._ensure_cos_sin_cache_length(len(rope.cos_sin_cache) + 256)
+        return rope
+
+    alphas = torch.rand(2, 32, generator=torch.Generator().manual_seed(0)) / 4
+    rope = startup(alphas[0])
+    cache = rope.cos_sin_cache
+    rope.set_lerope_alpha(alphas[1])
+    # Captured CUDA graphs keep reading the same tensor.
+    assert rope.cos_sin_cache.data_ptr() == cache.data_ptr()
+    assert torch.equal(rope.cos_sin_cache, startup(alphas[1]).cos_sin_cache)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

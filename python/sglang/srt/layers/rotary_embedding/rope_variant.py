@@ -408,12 +408,15 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             device=self.cos_sin_cache.device, dtype=torch.float32
         )
         with torch.no_grad():
-            cache = self._compute_cos_sin_cache()
-            assert cache.shape == self.cos_sin_cache.shape, (
-                cache.shape,
-                self.cos_sin_cache.shape,
+            # A weight reload finds the cache extended past max_position_embeddings.
+            num_rows = self.cos_sin_cache.shape[0]
+            cache, _ = _extend_yarn_cache(
+                cache=self._compute_cos_sin_cache(),
+                compute_inv_freq=lambda: self._compute_inv_freq(self.scaling_factor),
+                mscale=self.mscale,
+                needed_max_pos=num_rows - 1,
             )
-            self.cos_sin_cache.copy_(cache)
+            self.cos_sin_cache.copy_(cache[:num_rows])
         self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
