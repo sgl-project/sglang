@@ -925,12 +925,6 @@ class TestFusedDraftDecision(CustomTestCase):
                 "--speculative-draft-window-size=64",
                 False,
             ),
-            (
-                "block-scaled KV",
-                dict(kv_cache_dtype_flag="mxfp8"),
-                "--kv-cache-dtype=mxfp8",
-                False,
-            ),
             ("MLA draft", dict(draft_mla=True), "MLA", False),
             ("attention DP", dict(tp_size=2, attn_dp_size=2), "attention DP", False),
             (
@@ -944,12 +938,6 @@ class TestFusedDraftDecision(CustomTestCase):
                 "draft window memory off",
                 dict(draft_overrides={"disable_hybrid_swa_memory": True}),
                 "hybrid SWA memory is disabled",
-                False,
-            ),
-            (
-                "block-scaled draft KV",
-                dict(draft_kv_dtype="mxfp8"),
-                "--speculative-draft-kv-cache-dtype=mxfp8",
                 False,
             ),
             (
@@ -978,6 +966,28 @@ class TestFusedDraftDecision(CustomTestCase):
                 self.assertEqual(
                     "Use an all-sliding-window" in declined, fixable_by_draft
                 )
+
+    def test_a_draft_resolving_mxfp8_kv_is_declined(self):
+        """A draft region stores no block scales, so a draft whose KV resolves
+        to mxfp8, inherited or explicit, does not fuse."""
+        for name, kwargs in (
+            ("inherited", dict(kv_cache_dtype_flag="mxfp8")),
+            ("explicit", dict(draft_kv_dtype="mxfp8")),
+        ):
+            with self.subTest(name):
+                decision = self._all_window_dflash_decision(**kwargs)
+                self.assertIsNone(decision.placement)
+                self.assertIn("mxfp8", decision.declined)
+                self.assertIn("--speculative-draft-kv-cache-dtype", decision.declined)
+
+    def test_an_fa4_dflash_draft_over_mxfp8_keeps_a_plain_region(self):
+        """fa4 resolves the draft's KV to the model dtype, so it still fuses."""
+        placement = self._all_window_dflash(
+            draft_backend="fa4", kv_cache_dtype_flag="mxfp8"
+        )
+        self.assertIsNotNone(placement)
+        (host,) = placement.hosts()
+        self.assertEqual(placement.region(host).resolved_kv_dtype(), torch.bfloat16)
 
     def test_pd_admits_only_a_draft_in_the_target_window_sub_pools(self):
         for mode in ("prefill", "decode"):
