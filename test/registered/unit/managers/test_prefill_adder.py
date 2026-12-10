@@ -1,4 +1,5 @@
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -33,7 +34,7 @@ from sglang.srt.mem_cache.prefill_budget import (
     PrefillBudget,
     SWAPrefillBudget,
 )
-from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.runtime_context import get_context
@@ -337,6 +338,179 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertIsNone(adder.new_chunked_req)
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
+
+    def test_hicache_hot_reservation_keeps_request_slot_charge(self):
+        """Admission must fit both hot KV and the allocator's request-slot reserve."""
+        self.mock_token_allocator.request_slot_reserve.return_value = 4
+        backend = SimpleNamespace(
+            temp_tokens_required=lambda req, *, max_new_tokens: 8,
+            reserve_prefill=lambda req, **kwargs: True,
+            release_prefill=lambda rid: None,
+            pending={},
+        )
+        for capacity, fits in ((28, False), (30, True)):
+            with self.subTest(capacity=capacity):
+                self.mock_token_allocator.available_size.return_value = capacity
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    hisparse_hicache_backend=backend,
+                )
+                req = self.create_shared_req("hot")
+                result = adder.add_one_req(
+                    req, has_chunked_req=True, truncation_align_size=None
+                )
+                if fits:
+                    self.assertIn(req, adder.can_run_list)
+                    self.assertEqual(req.extend_len, 12)
+                else:
+                    self.assertIs(result, AddReqResult.NO_TOKEN)
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertIsNone(req.extend_end)
+
+    def test_hicache_rejected_candidate_does_not_queue_host_load(self):
+        self.mock_token_allocator.available_size.return_value = 256
+        backend = MagicMock()
+        backend.pending = {}
+        backend.temp_tokens_required.return_value = 8
+        backend.reserve_prefill.return_value = False
+        adder = self.create_adder(
+            self.create_running_batch(), hisparse_hicache_backend=backend
+        )
+        req = self.create_shared_req("rejected-load")
+        req.host_hit_length = 4
+        req.best_match_node = req.last_node
+        req.needs_host_load_back.return_value = True
+        queued = []
+
+        def load_back(params):
+            queued.append(params.req)
+            return req.host_hit_length, req.last_node
+
+        self.mock_tree_cache.init_load_back.side_effect = load_back
+        verdict = adder.add_one_req(
+            req, has_chunked_req=True, truncation_align_size=None
+        )
+        self.assertEqual(verdict, AddReqResult.NO_TOKEN)
+        self.assertEqual(queued, [])
+        self.assertEqual(adder.can_run_list, [])
+
+    def test_hicache_releases_hot_slots_when_load_back_defers(self):
+        self.mock_token_allocator.available_size.return_value = 256
+        backend = MagicMock()
+        backend.pending = {}
+        backend.temp_tokens_required.return_value = 8
+
+        def reserve(req, **kwargs):
+            backend.pending[req.rid] = 8
+            return True
+
+        backend.reserve_prefill.side_effect = reserve
+        backend.release_prefill.side_effect = backend.pending.pop
+        adder = self.create_adder(
+            self.create_running_batch(), hisparse_hicache_backend=backend
+        )
+        req = self.create_shared_req("deferred-load")
+        req.host_hit_length = 4
+        req.best_match_node = req.last_node
+        req.needs_host_load_back.return_value = True
+
+        def defer_load(params):
+            self.assertEqual(backend.pending, {params.req.rid: 8})
+            return None
+
+        self.mock_tree_cache.init_load_back.side_effect = defer_load
+        verdict = adder.add_one_req(
+            req, has_chunked_req=True, truncation_align_size=None
+        )
+        self.assertEqual(verdict, AddReqResult.OTHER)
+        self.assertEqual(backend.pending, {})
+        self.assertEqual(adder.can_run_list, [])
+
+    def test_hicache_idle_admission_falls_back_or_finishes(self):
+        from sglang.srt.managers.hisparse_coordinator import HiSparseHiCacheBackend
+
+        self.mock_token_allocator.available_size.return_value = 128
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.tree_core._walk_span.return_value = ()
+        backend = HiSparseHiCacheBackend(
+            cache=SimpleNamespace(
+                pool=SimpleNamespace(size=128),
+                host_pool=SimpleNamespace(size=0),
+                page_size=1,
+                reserved_buffer_tokens=8,
+            ),
+            allocator=self.mock_token_allocator,
+        )
+        backend.tree_cache = self.mock_tree_cache
+        for length, fits in ((116, True), (129, False)):
+            with self.subTest(length=length):
+                adder = self.create_adder(
+                    self.create_running_batch(), hisparse_hicache_backend=backend
+                )
+                req = self.create_mock_req("idle", priority=0, max_new_tokens=1)
+                req.full_untruncated_fill_ids = array("q", range(length))
+                req.cache_salt = req.extra_key = None
+                verdict = adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                if fits:
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(backend.reserved_temp_tokens(), 0)
+                    backend.release_prefill(req.rid)
+                else:
+                    self.assertEqual(verdict, AddReqResult.UNSCHEDULABLE)
+                    self.assertEqual(adder.can_run_list, [])
+
+    def test_hicache_pending_overlap_is_incremental(self):
+        from sglang.srt.managers.hisparse_coordinator import HiSparseHiCacheBackend
+
+        backend = HiSparseHiCacheBackend(
+            cache=SimpleNamespace(
+                pool=SimpleNamespace(size=80),
+                host_pool=SimpleNamespace(size=16),
+                page_size=4,
+                reserved_buffer_tokens=4,
+            ),
+            allocator=self.mock_token_allocator,
+        )
+        backend.tree_cache = self.mock_tree_cache
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+
+        def request(rid, suffix, salt=None):
+            return SimpleNamespace(
+                rid=str(rid),
+                full_untruncated_fill_ids=array("q", [0] * 28 + [suffix] * 4),
+                extra_key=None,
+                cache_salt=salt,
+            )
+
+        def reserve(req, **kwargs):
+            return backend.reserve_prefill(req, max_new_tokens=1, **kwargs)
+
+        original_match = RadixKey.match
+        with patch.object(
+            RadixKey, "match", autospec=True, side_effect=original_match
+        ) as match:
+            for i in range(8):
+                self.assertTrue(reserve(request(i, i)))
+            # Each pair is compared at most once during an uninterrupted admission pass.
+            self.assertLessEqual(match.call_count, 8 * 7 // 2)
+
+        backend.release_prefill("0")
+        candidate = request(8, 8)
+        # Seven reservations own 28 shared + 28 unique tokens and 28 hot slots.
+        # Four new tokens and four more hot slots fit exactly at 92 tokens.
+        backend.cache.host_pool.size = 15
+        self.assertFalse(reserve(candidate))
+        self.assertTrue(reserve(request(9, 9), force_resident=True))
+        backend.release_prefill("9")
+        backend.cache.host_pool.size = 16
+        self.assertFalse(reserve(request(10, 8, salt="other")))
+        self.mock_token_allocator.alloc.return_value = None
+        self.assertFalse(reserve(candidate))
+        self.mock_token_allocator.alloc.return_value = range(4)
+        self.assertTrue(reserve(candidate))
+        self.assertTrue(reserve(candidate))
 
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
