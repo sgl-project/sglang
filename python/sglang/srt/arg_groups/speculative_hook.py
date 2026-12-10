@@ -1467,7 +1467,16 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             cfg.speculative_algorithm,
         )
 
-    model_arch = model_config_of(server_args).hf_config.architectures[0]
+    from sglang.srt.configs.model_config import is_mistral_large_4
+
+    hf_config = model_config_of(server_args).hf_config
+    if cfg.speculative_draft_model_path is None and is_mistral_large_4(hf_config):
+        raise ValueError(
+            "Mistral Large 4 checkpoints bundle only a DSpark draft head; "
+            f"--speculative-algorithm {cfg.speculative_algorithm} requires "
+            "--speculative-draft-model-path."
+        )
+    model_arch = hf_config.architectures[0]
     if model_arch in [
         "DeepseekV32ForCausalLM",
         "DeepseekV3ForCausalLM",
@@ -1481,7 +1490,6 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         "BailingMoeV2ForCausalLM",
         "BailingMoeV2_5ForCausalLM",
         "MistralLarge3ForCausalLM",
-        "MistralLarge4ForCausalLM",
         "PixtralForConditionalGeneration",
         "HYV3ForCausalLM",
         "Xing4_0ForCausalLM",
@@ -1505,7 +1513,6 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         else:
             if model_arch not in [
                 "MistralLarge3ForCausalLM",
-                "MistralLarge4ForCausalLM",
                 "PixtralForConditionalGeneration",
             ]:
                 logger.warning(
