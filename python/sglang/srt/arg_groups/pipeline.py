@@ -120,6 +120,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.muse_spark_hook import apply_muse_spark_env_defaults
 
     apply_muse_spark_env_defaults(server_args)
+    from sglang.srt.arg_groups.qwen4_exp_gb300_hook import (
+        apply_qwen4_exp_gb300_env_defaults,
+    )
+
+    apply_qwen4_exp_gb300_env_defaults(server_args)
 
     run_hook(handle_multimodal, server_args)
     run_hook(handle_ssl_validation, server_args)
