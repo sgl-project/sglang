@@ -57,6 +57,8 @@ The video VAE runs its neighborhood attention on [NATTEN](https://natten.org) wh
 
 ## 3. Model Deployment
 
+This section provides deployment configurations for NVIDIA GPUs, Intel Xeon CPUs, and Intel Arc Pro B-Series GPUs (Battlemage, BMG).
+
 Serve the DROID policy:
 
 ```bash Command
@@ -83,6 +85,12 @@ sglang serve black-forest-labs/flux-3-action-droid \
   --model-type diffusion \
   --model-variant gd \
   --port 30000
+```
+
+Serve the DROID policy on Intel Arc Pro B-Series GPUs (BMG):
+
+```bash Command
+sglang serve black-forest-labs/flux-3-action-droid
 ```
 
 A local policy export (a directory containing `manifest.json`, `config.native.json` and `model.safetensors`) is detected automatically when passed as the model path. Pass `--revision` to pin a Hub revision. At startup the policy config and weights are checked against the SHA-256 hashes in `manifest.json`.
