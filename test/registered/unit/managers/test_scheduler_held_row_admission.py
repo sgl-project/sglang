@@ -1,6 +1,6 @@
 """A request that already holds a req_to_token row is not counted twice at admission (#38118, #35537),
-a parked chunked request lets no one be admitted ahead of it, and the shortest-prefill-first
-load scaling reaches admission."""
+a parked chunked request lets no one be admitted ahead of it, and one prefill batch never mixes
+bidirectional and input-embeds requests."""
 
 import unittest
 from types import SimpleNamespace
@@ -13,12 +13,12 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
-    SchedulePolicy,
 )
-from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -73,6 +73,7 @@ class _Adder(PrefillAdder):
     """Admits whatever the gate lets through; the final chunk joins first."""
 
     def __init__(self, *args, **kwargs):
+        self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None
@@ -157,8 +158,8 @@ class TestHeldRowAdmission(CustomTestCase):
         move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
-        s.policy = Mock(
-            _bounded_active=False,
+        s.schedule_planner = Mock(
+            bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )
@@ -309,7 +310,7 @@ class TestHeldRowAdmission(CustomTestCase):
         """Case 3 end-to-end in Scheduler._get_new_batch_prefill_raw:
         ahead A runs first, L finishes and clears self.chunked_req, then behind D
         starts chunking with has_chunked_req=False — each candidate visited once."""
-        policy = SchedulePolicy(
+        policy = SchedulePlanner(
             policy="shortest-prefill-first",
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
@@ -323,7 +324,7 @@ class TestHeldRowAdmission(CustomTestCase):
         long_behind.init_next_round_input = lambda *a, **kw: d_inits.append(1)
 
         s = self._scheduler([], chunk, [long_behind, short])
-        s.policy = policy
+        s.schedule_planner = policy
         adders = []
 
         def make_adder(*args, **kwargs):
@@ -363,7 +364,7 @@ class TestHeldRowAdmission(CustomTestCase):
     def test_spf_hold_first_skips_behind_when_ahead_hits_no_token(self):
         """Case 3c: when ahead A hits NO_TOKEN, L still commits and finishes,
         and behind D is not admitted over A."""
-        policy = SchedulePolicy(
+        policy = SchedulePlanner(
             policy="shortest-prefill-first",
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
@@ -375,7 +376,7 @@ class TestHeldRowAdmission(CustomTestCase):
         long_behind = _Req(holds_row=False, rid="D", input_len=60000)
 
         s = self._scheduler([], chunk, [long_behind, short])
-        s.policy = policy
+        s.schedule_planner = policy
         adders = []
 
         def make_adder(*args, **kwargs):
@@ -419,7 +420,7 @@ class TestHeldRowAdmission(CustomTestCase):
         ahead waiter stopped at OTHER (e.g. prefill_max_requests), PD prefill
         still marks prefill_admission_no_token and omits the parked chunk from
         the batch."""
-        policy = SchedulePolicy(
+        policy = SchedulePlanner(
             policy="shortest-prefill-first",
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
@@ -442,7 +443,7 @@ class TestHeldRowAdmission(CustomTestCase):
                 return req
 
         s = self._scheduler([], chunk, [long_behind, short])
-        s.policy = policy
+        s.schedule_planner = policy
         s.prefill_admission_no_token = False
         s.has_bootstrapped_parked_chunk = lambda: True
         adders = []
@@ -489,7 +490,7 @@ class TestHeldRowAdmission(CustomTestCase):
     def test_spf_hold_first_resumes_unvisited_ahead_waiter_before_behind(self):
         """If the first ahead waiter returns OTHER without joining (e.g. lost
         host hit), remaining unvisited ahead waiters run before behind_candidates."""
-        policy = SchedulePolicy(
+        policy = SchedulePlanner(
             policy="shortest-prefill-first",
             tree_cache=RadixCache.create_simulated(),
             enable_hierarchical_cache=True,
@@ -513,7 +514,7 @@ class TestHeldRowAdmission(CustomTestCase):
                 return AddReqResult.CONTINUE
 
         s = self._scheduler([], chunk, [long_behind, ahead_tiny, ahead_lost])
-        s.policy = policy
+        s.schedule_planner = policy
         s._drop_unadmitted_match = Mock()
         adders = []
 
@@ -559,8 +560,8 @@ class TestHeldRowAdmission(CustomTestCase):
         s = self._scheduler([], _Req(holds_row=True, rid="C"), [first, second])
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         s.req_to_token_pool = SimpleNamespace(available_size=lambda: NUM_ROWS)
-        s.policy = Mock(
-            _bounded_active=True,
+        s.schedule_planner = Mock(
+            bounded_lpm_active=True,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: (req for req in list(waiting)),
             allows_admission=lambda req: True,
