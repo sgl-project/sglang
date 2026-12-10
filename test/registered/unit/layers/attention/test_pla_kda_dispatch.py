@@ -9,7 +9,7 @@ import builtins
 import inspect
 import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch, sentinel
 
 import torch
@@ -72,6 +72,9 @@ def _fused_decode_attention(num_heads):
             weight=torch.empty(head_dim, dtype=torch.float32), eps=1e-5
         ),
         _kda_fused_decode_ready=False,
+    )
+    attention._prepare_fused_decode_cuda = MethodType(
+        kimi_k3.KimiK3DeltaAttention._prepare_fused_decode_cuda, attention
     )
     return attention, layer
 

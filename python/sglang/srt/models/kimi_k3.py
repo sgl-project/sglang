@@ -2705,25 +2705,26 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 self._kda_hip_fused_decode_ready = not replayssm_ring
             return
-        layer = self.attn
-        w = layer.conv_weights
         # The kernel is JIT-compiled CUDA, and covered() only checks shapes.
         if not get_platform().is_cuda:
             return
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.kernels.kda import (
+                prepare_kimi_fused_decode,
+            )
+
+            prepare_kimi_fused_decode(self)
+            return
         from sglang.kernels.ops.attention import kda_fused_decode
 
+        self._prepare_fused_decode_cuda(kda_fused_decode.SUPPORTED_HEADS)
+
+    def _prepare_fused_decode_cuda(self, supported_heads) -> bool:
+        """Build graph-stable shared inputs for the selected kernel's head set."""
+        layer = self.attn
+        w = layer.conv_weights
         heads = self.local_num_heads
         seg = heads * 128
-        # SAIL serves the same path through PLA, which covers a wider head set.
-        sail_kda = None
-        if is_sail():
-            from sglang.srt.hardware_backend.sail.kernels import kda as sail_kda
-
-        supported_heads = (
-            sail_kda.supported_fused_decode_heads(kda_fused_decode.SUPPORTED_HEADS)
-            if sail_kda is not None
-            else kda_fused_decode.SUPPORTED_HEADS
-        )
         if (
             heads not in supported_heads
             or w is None
@@ -2745,7 +2746,7 @@ class KimiK3DeltaAttention(nn.Module):
                 f"A_log {None if layer.A_log is None else tuple(layer.A_log.shape)}, "
                 f"dt_bias {None if layer.dt_bias is None else tuple(layer.dt_bias.shape)})"
             )
-            return
+            return False
         # Conv weights/bias stay fp32 (checkpoint dtype; the kernel loads
         # them as fp32, matching the triton chain's precision exactly).
         wt = w.t().contiguous()  # [4, 3*seg]
@@ -2771,9 +2772,8 @@ class KimiK3DeltaAttention(nn.Module):
                 target.copy_(source)
         else:
             layer._k3_fused_decode_args = fused_decode_args
-        if sail_kda is not None:
-            sail_kda.bind_fused_decode_weight(layer)
         self._kda_fused_decode_ready = True
+        return True
 
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, defer_f_b: bool = False

@@ -28,6 +28,72 @@ from sglang.srt.utils import get_device_sm, is_sail
 _is_sail = is_sail()
 
 
+def make_mixed_mxfp4_config(config_cls, config, serialized):
+    """Keep SAIL's mixed checkpoint policy out of the shared format parser."""
+    return config_cls(
+        ignored_layers=config_cls.get_from_keys_or(
+            config, ["ignore", "ignored_layers", "modules_to_not_convert"], None
+        ),
+        is_checkpoint_mxfp4_serialized=serialized,
+        fp8_channelwise_layers=config_cls.get_from_keys_or(
+            config, ["fp8_channelwise_layers"], None
+        ),
+        packed_modules_mapping=config_cls.get_from_keys_or(
+            config, ["packed_modules_mapping"], None
+        ),
+    )
+
+
+def resolve_mixed_mxfp4_method(config, layer, prefix):
+    """Select SAIL's BF16, FP8 and MXFP4 methods without changing other platforms."""
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+    from sglang.srt.layers.quantization.compressed_tensors.utils import (
+        should_ignore_layer,
+    )
+    from sglang.srt.layers.quantization.mxfp4 import (
+        Mxfp4DynamicQuantMoEMethod,
+        Mxfp4MoEMethod,
+    )
+    from sglang.srt.layers.quantization.unquant import (
+        UnquantizedFusedMoEMethod,
+        UnquantizedLinearMethod,
+    )
+    from sglang.srt.layers.quantization.utils import is_layer_skipped
+
+    if not isinstance(layer, (LinearBase, FusedMoE)):
+        return None
+    if config.fp8_channelwise_layers and is_layer_skipped(
+        prefix=prefix,
+        ignored_layers=config.fp8_channelwise_layers,
+        fused_mapping=config.packed_modules_mapping,
+    ):
+        from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config
+
+        return W8A8Fp8Config(is_checkpoint_fp8_serialized=True).get_quant_method(
+            layer, prefix
+        )
+    if isinstance(layer, LinearBase):
+        if config.ignored_layers and is_layer_skipped(
+            prefix=prefix,
+            ignored_layers=config.ignored_layers,
+            fused_mapping=config.packed_modules_mapping,
+        ):
+            return UnquantizedLinearMethod()
+        if config.is_checkpoint_mxfp4_serialized:
+            return Mxfp4LinearMethod(prefix=prefix)
+        raise NotImplementedError
+    if config.ignored_layers and should_ignore_layer(
+        prefix,
+        ignore=config.ignored_layers,
+        fused_mapping=config.packed_modules_mapping,
+    ):
+        return UnquantizedFusedMoEMethod()
+    if config.is_checkpoint_mxfp4_serialized:
+        return Mxfp4MoEMethod(prefix=prefix)
+    return Mxfp4DynamicQuantMoEMethod()
+
+
 def preprocess_sail_mxfp4_scales(scales: torch.Tensor) -> torch.Tensor:
     from deep_gemm import preprocess_mxfp4_scales
 

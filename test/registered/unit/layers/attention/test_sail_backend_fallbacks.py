@@ -360,6 +360,7 @@ class TestSailBackendFallbacks(CustomTestCase):
                     extra.assert_not_called()
 
     def test_fp8_channelwise_dense_requires_unpadded_row_scales(self):
+        from sglang.srt.hardware_backend.sail.quantization import fp8 as sail_fp8
         from sglang.srt.layers.quantization import fp8_utils as fp8
 
         weight = torch.ones(4, 8).to(torch.float8_e4m3fn)
@@ -374,7 +375,7 @@ class TestSailBackendFallbacks(CustomTestCase):
                 patch.object(fp8, "_is_sail", True),
                 patch.object(fp8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
                 envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
-                patch.object(fp8, "get_device_sm", return_value=90),
+                patch.object(sail_fp8, "get_device_sm", return_value=90),
                 patch.object(fp8, "gemm_nt_f8f8bf16") as gemm,
                 patch.object(fp8, "_apply_fallback_scaled_mm") as fallback,
             ):
@@ -404,7 +405,7 @@ class TestSailBackendFallbacks(CustomTestCase):
             patch.object(fp8, "_is_sail", True),
             patch.object(fp8.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
             envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(True),
-            patch.object(fp8, "get_device_sm", return_value=90),
+            patch.object(sail_fp8, "get_device_sm", return_value=90),
             patch.object(
                 fp8,
                 "scaled_fp8_quant",
@@ -490,6 +491,77 @@ class TestSailBackendFallbacks(CustomTestCase):
 
 
 class TestSailStartupContracts(CustomTestCase):
+    def test_sail_defaults_preserve_explicit_opt_outs(self):
+        from sglang.srt.arg_groups import platform_hook
+        from sglang.srt.hardware_backend.sail.kernels import kda
+
+        for explicitly_set in (False, True):
+            with (
+                self.subTest(explicitly_set=explicitly_set),
+                override_platform(is_sail=True),
+                envs.SGLANG_SAIL_DEEPGEMM_DENSE.override(
+                    False if explicitly_set else ""
+                ),
+                envs.SGLANG_SAIL_DEEPGEMM_MOE.override(False if explicitly_set else ""),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.override(False),
+                envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.override(False),
+                envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.override(True),
+                envs.SGLANG_OPT_USE_FLASHINFER_MHC.override(True),
+                patch.object(platform_hook, "use_mla_backend", return_value=False),
+                patch.object(platform_hook.logger, "warning") as warn,
+                patch.object(kda, "configure_pla") as configure,
+                patch.object(
+                    envs.SGLANG_SAIL_DEEPGEMM_DENSE,
+                    "set",
+                    wraps=envs.SGLANG_SAIL_DEEPGEMM_DENSE.set,
+                ) as dense_set,
+                patch.object(
+                    envs.SGLANG_SAIL_DEEPGEMM_MOE,
+                    "set",
+                    wraps=envs.SGLANG_SAIL_DEEPGEMM_MOE.set,
+                ) as moe_set,
+            ):
+                platform_hook.handle_sail_backends(
+                    SimpleNamespace(moe_runner_backend="auto", moe_a2a_backend="none")
+                )
+                configure.assert_called_once_with()
+                for setter in (dense_set, moe_set):
+                    if explicitly_set:
+                        setter.assert_not_called()
+                    else:
+                        setter.assert_called_once_with(True)
+                self.assertEqual(
+                    envs.SGLANG_SAIL_DEEPGEMM_DENSE.get(), not explicitly_set
+                )
+                self.assertEqual(
+                    envs.SGLANG_SAIL_DEEPGEMM_MOE.get(), not explicitly_set
+                )
+                self.assertFalse(envs.SGLANG_OPT_DEEPGEMM_HC_PRENORM.get())
+                self.assertFalse(envs.SGLANG_OPT_USE_FLASHINFER_MHC.get())
+                self.assertEqual(warn.call_count, 2)
+
+    def test_non_sail_mxfp4_never_calls_the_platform_policy(self):
+        from sglang.srt.hardware_backend.sail.quantization import mxfp4 as sail_mxfp4
+        from sglang.srt.layers.quantization import mxfp4
+
+        with (
+            patch.object(mxfp4, "_is_sail", False),
+            patch.object(mxfp4, "_is_hip", False),
+            patch.object(
+                sail_mxfp4,
+                "make_mixed_mxfp4_config",
+                side_effect=AssertionError("SAIL parser"),
+            ),
+            patch.object(
+                sail_mxfp4,
+                "resolve_mixed_mxfp4_method",
+                side_effect=AssertionError("SAIL method"),
+            ),
+        ):
+            config = mxfp4.Mxfp4Config.from_config({"quant_method": "mxfp4"})
+            with self.assertRaises(NotImplementedError):
+                config.get_quant_method(torch.nn.Module(), "self_attn")
+
     def test_mixed_mxfp4_config_keeps_sail_mapping_only(self):
         from sglang.srt.layers.quantization import mxfp4
 
