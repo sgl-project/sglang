@@ -38,6 +38,8 @@ class PythonicDetector(BaseFormatDetector):
             r"\[([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s)?\),\s*)*([a-zA-Z]+\w*\(([a-zA-Z]+\w*=.*,\s*)*([a-zA-Z]+\w*=.*\s*)?\)\s*)+\]",
             re.DOTALL,
         )
+        # tool_call_regex accepts only empty or keyword arguments.
+        self._call_start = re.compile(r"\[[a-zA-Z]\w*\((?:\)|[a-zA-Z]\w*=)")
 
     @staticmethod
     def _text_strip(text: str) -> str:
@@ -129,7 +131,7 @@ class PythonicDetector(BaseFormatDetector):
     def _find_matching_bracket(self, buffer: str, start: int) -> int:
         """
         Find the matching closing bracket for the opening bracket at start position.
-        Properly handles nested brackets and brackets inside strings.
+        Ignore brackets in Python strings and comments only inside a call list.
 
         Args:
             buffer: The text buffer to search in
@@ -139,6 +141,8 @@ class PythonicDetector(BaseFormatDetector):
             Position of the matching closing bracket ']', or -1 if not found
         """
         bracket_count = 0
+        # A call list can itself be nested in bracketed prose.
+        call_list_depth = 0
         quote = ""
         i = start
         while i < len(buffer):
@@ -153,17 +157,21 @@ class PythonicDetector(BaseFormatDetector):
                     continue
                 i += 1
                 continue
-            if char in ("'", '"'):
+            if call_list_depth and char in ("'", '"'):
                 quote = char * 3 if buffer.startswith(char * 3, i) else char
                 i += len(quote)
                 continue
-            elif char == "#":
+            elif call_list_depth and char == "#":
                 while i < len(buffer) and buffer[i] not in "\r\n":
                     i += 1
                 continue
             elif char == "[":
                 bracket_count += 1
+                if not call_list_depth and self._call_start.match(buffer, i):
+                    call_list_depth = bracket_count
             elif char == "]":
+                if bracket_count == call_list_depth:
+                    call_list_depth = 0
                 bracket_count -= 1
                 if bracket_count == 0:
                     return i
@@ -207,40 +215,25 @@ class PythonicDetector(BaseFormatDetector):
         # Strip special tokens from entire buffer and handle partial tokens
         stripped_buffer, held_back = self._strip_and_split_buffer(self._buffer)
 
-        start = stripped_buffer.find("[")
+        pos = 0
+        normal_text = ""
+        while (start := stripped_buffer.find("[", pos)) != -1:
+            normal_text += stripped_buffer[pos:start]
+            end = self._find_matching_bracket(stripped_buffer, start)
+            if end == -1:
+                self._buffer = stripped_buffer[start:] + held_back
+                return StreamingParseResult(normal_text=normal_text)
 
-        if start == -1:
-            # No tool call bracket found
-            self._buffer = held_back
-            return StreamingParseResult(normal_text=stripped_buffer)
+            pos = end + 1
+            result = self.detect_and_parse(stripped_buffer[start:pos], tools)
+            normal_text += result.normal_text
+            if result.calls:
+                self._buffer = stripped_buffer[pos:] + held_back
+                result.normal_text = normal_text
+                return result
 
-        normal_text = stripped_buffer[:start] if start > 0 else ""
-
-        end = self._find_matching_bracket(stripped_buffer, start)
-        if end != -1:
-            # Found complete tool call
-            call_text = stripped_buffer[start : end + 1]
-            result = self.detect_and_parse(call_text, tools)
-
-            # Update buffer with remaining text after tool call plus any held back text
-            remaining_text = stripped_buffer[end + 1 :] + held_back
-            self._buffer = remaining_text
-
-            # If we had normal text before the tool call, add it to the result
-            if normal_text:
-                result.normal_text = normal_text + (result.normal_text or "")
-
-            return result
-
-        # We have an opening bracket but no closing bracket yet
-        # Put back everything from the bracket onwards plus held back text
-        self._buffer = stripped_buffer[start:] + held_back
-
-        if normal_text:
-            return StreamingParseResult(normal_text=normal_text)
-
-        # Otherwise, we're still accumulating a potential tool call
-        return StreamingParseResult(normal_text="")
+        self._buffer = held_back
+        return StreamingParseResult(normal_text=normal_text + stripped_buffer[pos:])
 
     def _get_parameter_value(self, val):
         if isinstance(val, ast.Constant):

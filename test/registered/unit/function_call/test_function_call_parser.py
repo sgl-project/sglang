@@ -11,6 +11,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.core_types import StreamingParseResult
 from sglang.srt.function_call.deepseekv3_detector import DeepSeekV3Detector
@@ -553,6 +554,29 @@ class TestPythonicDetector(unittest.TestCase):
         self.assertEqual(result.calls[0].name, "search")
         self.assertEqual(json.loads(result.calls[0].parameters), {"query": "]"})
 
+    def _assert_streaming_call_across_chunks(self, text, expected_text, name, params):
+        partitions = [
+            [text],
+            list(text),
+            [text[i : i + 4] for i in range(0, len(text), 4)],
+        ] + [[text[:cut], text[cut:]] for cut in range(1, len(text))]
+        for chunks in partitions:
+            with self.subTest(chunks=chunks):
+                parser = FunctionCallParser(self.tools, "pythonic")
+                normal_text = ""
+                calls = []
+                for chunk in chunks:
+                    content, new_calls = parser.parse_stream_chunk(chunk)
+                    normal_text += content
+                    calls.extend(new_calls)
+                self.assertEqual(normal_text, expected_text)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].tool_index, 0)
+                self.assertEqual(calls[0].name, name)
+                self.assertEqual(json.loads(calls[0].parameters), params)
+                self.assertEqual(parser.detector._buffer, "")
+                self.assertEqual(parser.parse_stream_end(), ("", []))
+
     def test_parse_streaming_quoted_brackets_across_chunks(self):
         cases = [
             ('"["', "["),
@@ -565,25 +589,41 @@ class TestPythonicDetector(unittest.TestCase):
             ("'''a' [ b'''", "a' [ b"),
         ]
         for literal, expected in cases:
-            text = f"[search(query={literal})]"
-            partitions = [[text], list(text)] + [
-                [text[:cut], text[cut:]] for cut in range(1, len(text))
-            ]
-            for chunks in partitions:
-                with self.subTest(literal=literal, chunks=chunks):
-                    parser = FunctionCallParser(self.tools, "pythonic")
-                    calls = []
-                    for chunk in chunks:
-                        normal_text, current_calls = parser.parse_stream_chunk(chunk)
-                        self.assertEqual(normal_text, "")
-                        calls.extend(current_calls)
-                    self.assertEqual(parser.parse_stream_end(), ("", []))
-                    self.assertEqual(len(calls), 1)
-                    self.assertEqual(calls[0].tool_index, 0)
-                    self.assertEqual(calls[0].name, "search")
-                    self.assertEqual(
-                        json.loads(calls[0].parameters), {"query": expected}
-                    )
+            self._assert_streaming_call_across_chunks(
+                f"[search(query={literal})]", "", "search", {"query": expected}
+            )
+
+    def test_parse_streaming_bracketed_prose_before_tool_call(self):
+        for prefix in (
+            "See [Bob's notes](https://x.io) first. ",
+            "Step [#1] done. ",
+            "[note(it's fine)] [see(x)] ",
+            "[[Bob's]] [a[b'c]] ",
+        ):
+            for location in ("Tokyo", "a]b"):
+                self._assert_streaming_call_across_chunks(
+                    f"{prefix}[get_weather(location='{location}')]",
+                    prefix,
+                    "get_weather",
+                    {"location": location},
+                )
+
+    def test_parse_streaming_tool_call_inside_bracketed_prose(self):
+        self._assert_streaming_call_across_chunks(
+            "[Forecast [get_weather(location='a[b')] for Bob's trip]",
+            "[Forecast  for Bob's trip]",
+            "get_weather",
+            {"location": "a[b"},
+        )
+
+    def test_parse_streaming_unknown_tool_before_quoted_argument(self):
+        for forward, names in ((False, ["search"]), (True, ["unknown", "search"])):
+            with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
+                result = self.detector.parse_streaming_increment(
+                    "[unknown(), search(query='a]b')]", self.tools
+                )
+            self.assertEqual([call.name for call in result.calls], names)
+            self.assertEqual(json.loads(result.calls[-1].parameters), {"query": "a]b"})
 
     def test_parse_streaming_quoted_brackets_in_nested_arguments(self):
         text = '[search(query={"]": ["[", "a]b"]}), get_weather(location="]")]'
