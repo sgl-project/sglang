@@ -407,7 +407,7 @@ class NPUQSAIndexerMetadata:
     """NPU inputs for writing index keys and selecting blocks."""
 
     def __init__(self, is_graph, mode, spec_info):
-        # Multi-token verify relies on QSATokenToKVPool sizing the ring for verify_width.
+        # Multi-token verify relies on the pool sizing the ring for the whole verify window.
         # With the old 4-slot ring, writing token 104 overwrote key 100 before
         # keys 100..103 were pooled. Verifying 4 tokens now needs 8 slots per request.
         self.direct_ring_store = is_graph and (
