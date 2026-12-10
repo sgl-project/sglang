@@ -467,6 +467,7 @@ class DeepseekMLAForwardMixin:
         # True between the alt-stream fork and its consumption in the born
         # block; also suppresses the duplicate split/rope on that path.
         self._q8kv8_qprep_overlap_pending = False
+        self._kv_cache_saved_early = False
         attention_output_gate = (
             self.prepare_attention_output_gate(hidden_states)
             if hasattr(self, "prepare_attention_output_gate")
@@ -937,6 +938,9 @@ class DeepseekMLAForwardMixin:
         if getattr(self, "_qprep_side_stored", False):
             self._qprep_side_stored = False
             save_kv_cache = False
+        if getattr(self, "_kv_cache_saved_early", False):
+            self._kv_cache_saved_early = False
+            save_kv_cache = False
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             extra_args = {}
@@ -1335,9 +1339,10 @@ class DeepseekMLAForwardMixin:
                     backend.kv_lora_rank,
                     backend.qk_rope_head_dim,
                 )
-                backend.kv_layers.layer(self.attn_mqa.layer_id).store_mla(
-                    self.attn_mqa, forward_batch.out_cache_loc, k_fp8, k_rope_fp8
-                )
+                if not getattr(self, "_kv_cache_saved_early", False):
+                    backend.kv_layers.layer(self.attn_mqa.layer_id).store_mla(
+                        self.attn_mqa, forward_batch.out_cache_loc, k_fp8, k_rope_fp8
+                    )
         return side, q_fp8, k_fp8, k_rope_fp8
 
     def _fuse_rope_for_trtllm_mla(

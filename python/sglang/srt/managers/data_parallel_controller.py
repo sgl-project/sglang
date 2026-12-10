@@ -16,6 +16,7 @@
 import faulthandler
 import logging
 import multiprocessing as mp
+import os
 import signal
 import threading
 import time
@@ -118,12 +119,26 @@ class LoadBalanceMethod(Enum):
             raise ValueError(f"Invalid load balance method: {method}") from exc
 
 
+def _dp_dominant_resource_enabled() -> bool:
+    return os.environ.get("SGLANG_DP_DOMINANT_RESOURCE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
 class DPBudget:
-    def __init__(self, num_dp_ranks: int):
+    def __init__(self, num_dp_ranks: int, dominant=None):
         self.num_dp_ranks = num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
+        self.max_tokens = [0] * num_dp_ranks
+        self.max_running = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        self._tie_cursor = 0
+        self.dominant = (
+            _dp_dominant_resource_enabled() if dominant is None else bool(dominant)
+        )
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -135,19 +150,42 @@ class DPBudget:
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
+            self.max_tokens[load.dp_rank] = getattr(load, "max_total_num_tokens", 0)
+            self.max_running[load.dp_rank] = getattr(load, "max_running_requests", 0)
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
-        if method == LoadBalanceMethod.TOTAL_REQUESTS:
-            target_rank = self.total_requests.index(min(self.total_requests))
+        order = tuple(
+            (self._tie_cursor + off) % self.num_dp_ranks
+            for off in range(self.num_dp_ranks)
+        )
+        if (
+            method == LoadBalanceMethod.TOTAL_REQUESTS
+            and self.dominant
+            and min(self.max_tokens) > 0
+            and min(self.max_running) > 0
+        ):
+            target_rank = min(
+                order,
+                key=lambda i: (
+                    max(
+                        (self.total_requests[i] + 1) / self.max_running[i],
+                        (self.total_tokens[i] + estimated_tokens) / self.max_tokens[i],
+                    ),
+                    self.total_requests[i],
+                ),
+            )
+        elif method == LoadBalanceMethod.TOTAL_REQUESTS:
+            target_rank = min(order, key=lambda i: self.total_requests[i])
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
             # Use total_requests as a tie-breaker when total_tokens are equal
             target_rank = min(
-                range(self.num_dp_ranks),
+                order,
                 key=lambda i: (self.total_tokens[i], self.total_requests[i]),
             )
         else:
             return None
 
+        self._tie_cursor = (target_rank + 1) % self.num_dp_ranks
         # Increment the load of that worker by one as a heuristic
         self.total_requests[target_rank] += 1
         self.total_tokens[target_rank] += estimated_tokens
@@ -221,6 +259,11 @@ class DataParallelController:
         )
 
         self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        logger.info(
+            "Wave2A DPBudget active: num_dp_ranks=%d rotating_tie_break=True dominant=%s",
+            self.dp_budget.num_dp_ranks,
+            self.dp_budget.dominant,
+        )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -892,7 +935,13 @@ class DataParallelController:
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
+        estimated_tokens = 0
+        if self.dp_budget.dominant:
+            ids = req.input_ids if req.input_ids is not None else req.input_embeds
+            estimated_tokens = len(ids) if ids is not None else 0
+        target_worker = self.dp_budget.dispatch(
+            LoadBalanceMethod.TOTAL_REQUESTS, estimated_tokens=estimated_tokens
+        )
         sock_send(self.workers[target_worker], req)
 
     def total_tokens_scheduler(self, req: Req):

@@ -2124,12 +2124,18 @@ class DeepseekSparseAttnBackend(
         # (needs page_size=1 loc translation), and spec decoding (MTP precompute
         # fast-path + target-verify/draft-extend still consume the wide table).
         # Computed once from stable config; the graph is captured once per process.
+        self._ep32_drop_wide_pt_eagle = (
+            os.environ.get("SGLANG_EP32_DROP_WIDE_PT_EAGLE", "0") == "1"
+        )
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
+            and (
+                not self.speculative_num_draft_tokens
+                or self._ep32_drop_wide_pt_eagle
+            )
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
@@ -2137,6 +2143,15 @@ class DeepseekSparseAttnBackend(
             and self.dsa_index_topk is not None
             and 0 < self.dsa_index_topk <= 2048
         )
+        if self._ep32_drop_wide_pt_eagle and self.speculative_num_draft_tokens:
+            logger.info(
+                "EP32_DROP_WIDE_PT_EAGLE enabled: dsa_drop_wide_page_table=%s "
+                "(page_size=%d, use_fused_topk=%s, topk=%s)",
+                self.dsa_drop_wide_page_table,
+                self.physical_page_size,
+                self.use_fused_topk,
+                self.dsa_index_topk,
+            )
 
         max_ctx_len = self.req_to_token.shape[1]
         # rewritten in full before every replay; the init-once metadata below would resume zeroed
@@ -5826,7 +5841,7 @@ class DeepseekSparseAttnMultiStepBackend:
 
         # Use multi-backend fused copy when we have 3 or more backends
         # This is 3x faster than calling the single-backend copy 3 times
-        if self.speculative_num_steps > 3:
+        if self.speculative_num_steps > 3 and not self.attn_backends[0].dsa_drop_wide_page_table:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
                     fused_metadata_copy_multi_cuda,
