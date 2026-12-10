@@ -186,6 +186,18 @@ def _jit_module(world_size: int, wait_timeout_ns: int = 0) -> Module:
 _COMMS = CommRegistry("sp_collective")
 
 
+def precompile(world_size: int, *, wait_timeout_ns: int = 0) -> None:
+    """Build the module these ops launch for ``world_size`` (and
+    ``wait_timeout_ns``) now, so no launch compiles, e.g. inside CUDA-graph capture."""
+    _jit_module(world_size, wait_timeout_ns)
+
+
+def try_register_comm(provider: Callable[[], Communicator], *, world_size: int) -> bool:
+    """``register_comm`` for a caller that declines when another communicator
+    already holds ``world_size``: whether ``provider`` holds it afterwards."""
+    return _COMMS.try_register(provider, world_size=world_size)
+
+
 def register_comm(provider: Callable[[], Communicator], *, world_size: int) -> None:
     """Register the provider of the communicator these ops launch over; it runs on
     first launch (see ``CommRegistry``).
