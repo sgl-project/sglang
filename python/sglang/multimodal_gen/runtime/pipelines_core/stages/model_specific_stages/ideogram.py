@@ -22,6 +22,9 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    use_vae_decode_quality,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
@@ -740,7 +743,10 @@ class Ideogram4DecodingStage(PipelineStage):
         z = z.permute(0, 5, 1, 3, 2, 4).contiguous()
         z = z.view(batch_size, ae_channels, grid_h * patch, grid_w * patch)
         vae_dtype = PRECISION_TO_TYPE[server_args.pipeline_config.vae_precision]
-        with self.use_declared_component(component_name="vae", module=self.vae) as vae:
+        with (
+            self.use_declared_component(component_name="vae", module=self.vae) as vae,
+            use_vae_decode_quality(vae, batch.sampling_params.quality),
+        ):
             z = z.to(vae_dtype)
             decoded = vae.decode(z)
             frames = _ensure_tensor_decode_output(decoded)
