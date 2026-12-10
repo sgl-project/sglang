@@ -21,8 +21,9 @@ from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
-from sglang.srt.utils.device import is_gfx1250_supported, is_npu
+from sglang.srt.utils.device import is_cpu, is_gfx1250_supported, is_npu
 
+_is_cpu = is_cpu()
 _is_hip = is_hip()
 if _is_hip:
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
@@ -443,6 +444,10 @@ def hc_split_sinkhorn(
     sinkhorn_iters: int = 20,
     eps: float = 1e-6,
 ):
+    if mixes.device.type == "cpu":
+        return torch.ops.sgl_kernel.hc_split_sinkhorn_cpu(
+            mixes.contiguous(), hc_scale, hc_base, hc_mult, sinkhorn_iters, eps
+        )
     b, s, _ = mixes.size()
     if b * s == 0:
         # DP attention's idle forward carries no tokens, and every backend below
@@ -2510,6 +2515,17 @@ def hc_mix_stats_sinkhorn(
     The split-K kernel fixes the reduction order; sinkhorn uses the Triton port's
     transcendental lowering, which differs from TileLang.
     """
+    if x_flat.device.type == "cpu":
+        return torch.ops.sgl_kernel.hc_mix_stats_sinkhorn_cpu(
+            x_flat.contiguous(),
+            hc_fn.contiguous(),
+            hc_scale,
+            hc_base,
+            hc_mult,
+            sinkhorn_iters,
+            rms_eps,
+            hc_eps,
+        )
     assert x_flat.dim() == 2 and hc_fn.dim() == 2
     assert x_flat.stride(1) == 1 and hc_fn.stride(1) == 1
     assert hc_fn.dtype == torch.float32
@@ -2802,6 +2818,10 @@ def mhc_combine(
     x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
 ) -> torch.Tensor:
     """Fused y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h]."""
+    if _is_cpu:
+        return torch.ops.sgl_kernel.hc_combine_cpu(
+            x_flat.contiguous(), pre.contiguous(), hc
+        ).to(out_dtype)
     assert x_flat.stride(1) == 1
     m = x_flat.shape[0]
     h = x_flat.shape[1] // hc
