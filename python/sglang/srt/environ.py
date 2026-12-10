@@ -2379,8 +2379,10 @@ class Envs:
     SGLANG_OPT_DSV41_BF16_INDEX_LOGITS = EnvBool(None)
     # Use the shared FP8 scorer and ragged top-k for Hopper prefill candidates.
     SGLANG_OPT_DSV41_SM90_DEEPGEMM_PREFILL = EnvBool(False)
-    # Prefill index top-k by the sampled-threshold indexers of kernels/ops/attention/dsa/litetopk_prefill
-    # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100.
+    # Prefill index top-k by a sampled-threshold indexer of kernels/ops/attention/dsa/litetopk_prefill
+    # (after LiteTopK, https://arxiv.org/abs/2607.11976) instead of dense logits + top-k, on SM100. DSA
+    # layers run the in-repo FP8 kernel at 32 or 64 heads and top-k 512/1024/2048, else the optional HALOps
+    # wheel where it serves (FlashIndexer's 8 heads, MXFP4 index K); DSv4.1 runs the in-repo FP4 kernel.
     SGLANG_OPT_USE_PREFILL_LITE_TOPK = EnvBool(False)
     SGLANG_OPT_DSV41_TRITON_PREFILL_SELECTION = EnvBool(False)
     # Raise the per-rank prefill Indexer score tile limit to 2 GiB.
@@ -2606,10 +2608,6 @@ class Envs:
     SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION = EnvFloat(0.2)
     # Prefill indexer: bf16 instead of fp32 MQA logits, read by a bf16 top-k.
     SGLANG_DSA_INDEXER_BF16_LOGITS = EnvBool(False)
-    # Opt-in SM100 HALOps chain for ragged DSA prefill. The operator is warmed
-    # during indexer construction and falls back per layer/batch when its
-    # hardware or bounded-work contract is not satisfied.
-    SGLANG_DSA_MQA_LOGITS_FUSED_TOPK = EnvBool(False)
     SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM = EnvBool(False)
     SGLANG_DSA_TOPK_BROADCAST = EnvBool(False)
     # DCP8 decode: the indexer's local top-k, candidate exchange, merge and

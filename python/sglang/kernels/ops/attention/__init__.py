@@ -708,19 +708,24 @@ register_kernel(
         capabilities=CUDA_ONLY,
     )
 )
-# DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only.
+# DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The
+# HALOps wheel also takes 8 or 16 heads, top-k 128 through 2048 and MXFP4 with fp32 weights.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
-    register_kernel(
-        KernelSpec(
-            op=f"attention.{_fn}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.attention.dsa.litetopk_prefill.indexer_topk:{_fn}",
-            capabilities=frozenset(
-                {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
-            ),
+    for _backend, _target in (
+        (KernelBackend.JIT, f"indexer_topk:{_fn}"),
+        (KernelBackend.HALOPS, f"halops_indexer_topk:halops_{_fn}"),
+    ):
+        register_kernel(
+            KernelSpec(
+                op=f"attention.{_fn}",
+                backend=_backend,
+                target=f"sglang.kernels.ops.attention.dsa.litetopk_prefill.{_target}",
+                capabilities=frozenset(
+                    {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+                ),
+            )
         )
-    )
-del _fn
+del _fn, _backend, _target
 
 # Muse Spark on Hopper: NVRTC verify (8-token chain / tree) and extend / mixed attention with fused
 # QK-norm, RoPE, FP8 KV write and norm gate (sm_90a).

@@ -31,10 +31,12 @@ def _indexer(n_heads=64, hidden_size=128, cls=Indexer):
 class TestEnableFlashIndexer(CustomTestCase):
     def test_builds_the_checkpoint_params(self):
         indexer = _indexer()
-        with mock.patch.object(Indexer, "init_mqa_logits_fused_topk") as rechoose:
+        # The prefill top-k kernel is chosen again for the selected head count.
+        with mock.patch.object(
+            Indexer, "_choose_sampled_prefill_topk", return_value="rechosen"
+        ):
             indexer.enable_flashindexer()
-        rechoose.assert_called_once_with()
-        self.assertFalse(indexer.use_prefill_lite_topk)
+        self.assertEqual(indexer.sampled_prefill_topk, "rechosen")
         # The checkpoint names these tensors.
         params = dict(indexer.named_parameters())
         gate, bias = params["linear_gate.weight"], params["flashindexer_bias"]
