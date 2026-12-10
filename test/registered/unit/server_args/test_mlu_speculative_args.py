@@ -36,6 +36,11 @@ def _graph_config(decode="full"):
 class TestMLUSpeculativeArgs(CustomTestCase):
     """Native speculative graphs and eager fallbacks on MLU."""
 
+    def setUp(self):
+        super().setUp()
+        # CPU CI sets SGLANG_ENABLE_ASYNC_ASSERT=true, which disables MLU graphs.
+        self.enterContext(envs.SGLANG_ENABLE_ASYNC_ASSERT.override(False))
+
     @staticmethod
     def _make_args(model_arch="Qwen2ForCausalLM", **fields):
         fields.setdefault("cuda_graph_config", CudaGraphConfig())
@@ -170,6 +175,16 @@ class TestMLUSpeculativeArgs(CustomTestCase):
             ("triton", {"speculative_num_steps": 0}, ValueError, "positive num_steps"),
             (
                 "triton",
+                {
+                    "prefill_attention_backend": "triton",
+                    "decode_attention_backend": "mlu",
+                    "speculative_eagle_topk": 2,
+                },
+                ValueError,
+                "topk=1",
+            ),
+            (
+                "triton",
                 {"speculative_adaptive": True},
                 NotImplementedError,
                 "adaptive drafting",
@@ -198,6 +213,29 @@ class TestMLUSpeculativeArgs(CustomTestCase):
         handle_mlu_backends(args)
         with self.assertRaisesRegex(ValueError, "positive num_steps"):
             handle_speculative_decoding(args)
+
+    def test_draft_window_size_warns_only_for_native_mlu_backend(self):
+        logger_name = "sglang.srt.hardware_backend.mlu.speculative.config"
+        args_mlu = self._make_args(
+            attention_backend="mlu",
+            speculative_algorithm="EAGLE",
+            speculative_draft_window_size=128,
+        )
+        handle_mlu_backends(args_mlu)
+        with self.assertLogs(logger_name, level="WARNING") as cm:
+            handle_speculative_decoding(args_mlu)
+        self.assertTrue(
+            any("speculative-draft-window-size=128" in msg for msg in cm.output)
+        )
+
+        args_triton = self._make_args(
+            attention_backend="triton",
+            speculative_algorithm="EAGLE",
+            speculative_draft_window_size=128,
+        )
+        handle_mlu_backends(args_triton)
+        with self.assertNoLogs(logger_name, level="WARNING"):
+            handle_speculative_decoding(args_triton)
 
     def test_dp_attention_follows_common_algorithm_constraints(self):
         from transformers import LlamaConfig

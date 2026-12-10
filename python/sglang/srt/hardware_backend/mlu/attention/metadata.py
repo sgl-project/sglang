@@ -185,6 +185,10 @@ def _build_prefill_metadata(
             or not 0 <= num_prefill_reqs <= forward_batch.batch_size
         ):
             raise ValueError("MLU mixed attention requires a valid mixed_prefill_reqs.")
+        if any(n != 1 for n in forward_batch.extend_seq_lens_cpu[num_prefill_reqs:]):
+            raise NotImplementedError(
+                "MLU mixed attention currently requires one query token per decode request."
+            )
     query_lens_cpu = forward_batch.extend_seq_lens_cpu[:num_prefill_reqs]
     prefix_lens_cpu = forward_batch.extend_prefix_lens_cpu[:num_prefill_reqs]
     metadata = metadata_cls(

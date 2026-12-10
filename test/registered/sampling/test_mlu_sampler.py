@@ -214,6 +214,30 @@ class TestMLUSampler(CustomTestCase):
                     murmur_hash32(seeds.view(dtype), positions, columns).tolist(),
                     expected,
                 )
+        # Non-contiguous 1D slices must produce the same hashes as contiguous inputs.
+        strided_seeds = torch.stack([seeds, torch.zeros_like(seeds)], dim=1).reshape(
+            -1
+        )[::2]
+        strided_positions = torch.stack(
+            [positions, torch.zeros_like(positions)], dim=1
+        ).reshape(-1)[::2]
+        strided_columns = torch.stack(
+            [columns, torch.zeros_like(columns)], dim=1
+        ).reshape(-1)[::2]
+        self.assertEqual(
+            murmur_hash32(strided_seeds, strided_positions, strided_columns).tolist(),
+            expected,
+        )
+        # Narrow integer seeds widen with the same sign-extension as non-MLU `.to(tl.uint64)`.
+        narrow_seeds = torch.tensor([1, -1, 42], dtype=torch.int32, device="mlu")
+        self.assertEqual(
+            murmur_hash32(narrow_seeds, positions, columns).tolist(),
+            murmur_hash32(narrow_seeds.to(torch.int64), positions, columns).tolist(),
+        )
+        with self.assertRaises(TypeError):
+            murmur_hash32(
+                torch.ones(3, dtype=torch.float32, device="mlu"), positions, columns
+            )
 
     def test_public_renorm_scalar_and_per_row(self):
         """Scalar cutoffs preserve ties and each row honors its own cutoff."""
@@ -288,12 +312,12 @@ class TestMLUSampler(CustomTestCase):
                     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
     def test_bounded_top_k_at_top_p_boundary(self):
-        # Reordering the omitted tail sum can move the cutoff by one token.
+        """Bounded descending top-k/top-p must match full sort at exact CDF boundaries."""
         g = torch.Generator().manual_seed(42)
         probs = torch.randn(32, 97, generator=g).softmax(1).to("mlu")
-        asc = probs.sort(1).values
+        desc = probs.sort(1, descending=True).values
         ranks = torch.arange(32, device="mlu").reshape(-1, 1)
-        boundary = (1 - asc.cumsum(1).gather(1, 96 - ranks)).flatten().cpu()
+        boundary = desc.cumsum(1).gather(1, ranks).flatten().cpu()
         ks = torch.full((32,), 40, dtype=torch.int32, device="mlu")
         for ps in (
             boundary,
@@ -304,6 +328,9 @@ class TestMLUSampler(CustomTestCase):
             full = top_k_top_p_renorm_prob(probs, ks, ps)
             bounded = top_k_top_p_renorm_prob(probs, ks, ps, max_top_k=40)
             torch.testing.assert_close(bounded, full, atol=0, rtol=0)
+        from sglang.srt.hardware_backend.mlu.sampling.renorm import top_k_top_p_weights
+
+        self.assertIs(top_k_top_p_weights(probs, None, None, min_p=None), probs)
 
     def test_bounded_top_k_top_p_graph_replay(self):
         row = (
@@ -361,6 +388,12 @@ class TestMLUSampler(CustomTestCase):
         expected = (logprobs.cpu().double() - (-log_u).log()).argmax(1, keepdim=True)
         actual = multinomial_with_seed(logprobs, seeds, positions)
         torch.testing.assert_close(actual.cpu(), expected)
+        # 32-bit seeds must widen cleanly instead of reading adjacent words.
+        narrow_seeds = torch.tensor([1, -1, 42], dtype=torch.int32, device="mlu")
+        torch.testing.assert_close(
+            multinomial_with_seed(logprobs, narrow_seeds, positions),
+            multinomial_with_seed(logprobs, narrow_seeds.to(torch.int64), positions),
+        )
 
     def test_seeded_sampler_tiled_graph_replay(self):
         """Preserve close Gumbel winners, cross-block ties and updated graph inputs."""
@@ -395,6 +428,46 @@ class TestMLUSampler(CustomTestCase):
             expected = expected.roll(1, dims=0)
             graph.replay()
             torch.testing.assert_close(output, expected)
+
+    def test_deterministic_prepare_sampling_is_batch_invariant(self):
+        """Deterministic log_softmax and unseeded softmax must not drift with batch size."""
+        from sglang.srt.hardware_backend.mlu.sampling.sampler import prepare_sampling
+
+        # (vocab=1000, bs=128) drifts in raw F.log_softmax; (vocab=4096, bs=32) drifts in raw torch.softmax.
+        for vocab_size, bs, seeded in ((1000, 128, True), (4096, 32, False)):
+            with self.subTest(vocab_size=vocab_size, bs=bs, seeded=seeded):
+                row = torch.randn(
+                    1, vocab_size, generator=torch.Generator().manual_seed(7)
+                ).to("mlu")
+                results = []
+                for n in (1, bs):
+                    info = SamplingBatchInfo(
+                        vocab_size=vocab_size,
+                        device="mlu",
+                        temperatures=row.new_ones(n, 1),
+                        sampling_seeds=(
+                            torch.zeros(n, dtype=torch.int64, device="mlu")
+                            if seeded
+                            else None
+                        ),
+                    )
+                    probs, _, logprobs = prepare_sampling(
+                        row.repeat(n, 1),
+                        info,
+                        enable_deterministic=True,
+                        return_logprob=True,
+                    )
+                    results.append((probs, logprobs))
+                (ref_probs, ref_logprobs), (batched_probs, batched_logprobs) = results
+                torch.testing.assert_close(
+                    batched_probs, ref_probs.expand_as(batched_probs), rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    batched_logprobs,
+                    ref_logprobs.expand_as(batched_logprobs),
+                    rtol=0,
+                    atol=0,
+                )
 
 
 if __name__ == "__main__":

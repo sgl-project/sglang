@@ -22,6 +22,12 @@ def softmax(
         return torch.softmax(input, dim=-1, out=out)
 
 
+def log_softmax(input: torch.Tensor) -> torch.Tensor:
+    """Compute batch-invariant log-softmax along the last dimension."""
+    with set_batch_invariant_mode():
+        return torch.nn.functional.log_softmax(input, dim=-1)
+
+
 @triton.jit
 def _row_sums_kernel(
     input_ptr,

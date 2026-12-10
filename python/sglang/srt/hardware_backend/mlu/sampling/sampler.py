@@ -9,6 +9,9 @@ import torch
 from sglang.kernels.ops.sampling import argmax as sampler_argmax
 from sglang.kernels.ops.sampling import softmax as sampler_softmax
 from sglang.srt.hardware_backend.mlu.batch_invariant_ops import (
+    log_softmax as batch_invariant_log_softmax,
+)
+from sglang.srt.hardware_backend.mlu.batch_invariant_ops import (
     softmax as batch_invariant_softmax,
 )
 from sglang.srt.hardware_backend.mlu.sampling.gumbel import multinomial_with_seed
@@ -46,16 +49,14 @@ def prepare_sampling(
     if enable_deterministic:
         logits.div_(sampling_info.temperatures)
         if return_logprob and logprobs is None:
-            logprobs = torch.nn.functional.log_softmax(logits, dim=-1)
+            logprobs = batch_invariant_log_softmax(logits)
 
-    if sampling_info.sampling_seeds is not None:
+    if sampling_info.sampling_seeds is not None or enable_deterministic:
         sampling_softmax(
             logits,
             None if enable_deterministic else sampling_info.temperatures,
             out=logits,
         )
-    elif enable_deterministic:
-        logits[:] = torch.softmax(logits, dim=-1)
     else:
         sampler_softmax(logits, sampling_info.temperatures, out=logits)
     return logits, greedy_token_ids, logprobs
@@ -96,7 +97,7 @@ def _filter_sorted_probs(
     """Filter descending-sorted rows in place, keeping ties at the cutoff."""
     if need_top_p_sampling:
         pivot = top_k_top_p_pivot(
-            sorted_asc=probs_sort.flip([1]),
+            sorted_desc=probs_sort,
             top_k=top_ks,
             top_p=top_ps,
             max_top_k=max_top_k,

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Server-argument resolution for the attention backends."""
 
 from __future__ import annotations

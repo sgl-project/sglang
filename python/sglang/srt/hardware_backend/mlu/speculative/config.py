@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
     from sglang.srt.server_args import ServerArgs
+
+logger = logging.getLogger(__name__)
 
 
 def validate_speculative_config(cfg: ResolvingConfig) -> None:
@@ -26,14 +29,28 @@ def validate_speculative_config(cfg: ResolvingConfig) -> None:
         )
     if cfg.enable_multi_layer_eagle:
         raise NotImplementedError("MLU does not yet support multi-layer EAGLE.")
-    attention_backend, _ = attention_backends_of(cfg)
-    if attention_backend != "triton" and cfg.speculative_eagle_topk != 1:
+    attention_backends = attention_backends_of(cfg)
+    if attention_backends != ("triton", "triton") and cfg.speculative_eagle_topk != 1:
         raise ValueError(
             "MLU speculative decoding requires topk=1 unless both attention phases use Triton."
         )
-    if cfg.speculative_draft_attention_backend not in (None, attention_backend):
+    draft_backend = cfg.speculative_draft_attention_backend
+    if (
+        draft_backend is not None
+        and (draft_backend, draft_backend) != attention_backends
+    ):
         raise ValueError(
             "MLU speculative target and draft must use the same attention backend."
+        )
+    if (
+        cfg.speculative_draft_window_size is not None
+        and attention_backends != ("triton", "triton")
+    ):
+        logger.warning(
+            "--speculative-draft-window-size=%s is ignored by the native MLU "
+            "multi-step draft backend; use --attention-backend triton for "
+            "draft-decode windowing.",
+            cfg.speculative_draft_window_size,
         )
 
 
