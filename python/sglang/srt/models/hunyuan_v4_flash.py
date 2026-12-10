@@ -1012,7 +1012,7 @@ class FlashEngram(nn.Module):
                 torch.cat([p.bias for p in self.key_projs] + [self.value_proj.bias]),
             )
         kv = _maybe_all_reduce(F.linear(x, *self._fused_kv))
-        if hidden.is_cuda:
+        if hidden.is_cuda and hidden.dtype == torch.bfloat16:
             return hy4_flash_engram_combine(
                 kv,
                 hidden,
@@ -1039,32 +1039,30 @@ class FlashEngram(nn.Module):
 
     def _combine_eager(self, kv, hidden, hashes):
         eps = torch.finfo(torch.float32).eps
-        bf16_eps = torch.finfo(torch.bfloat16).eps
         keys = kv.view(-1, self.hc_mult + 1, self.hidden_size)
         gates = []
         for channel in range(self.hc_mult):
             key = keys[:, channel]
             gate = (
-                F.rms_norm(key, (self.hidden_size,), self.norm_key[channel], bf16_eps)
+                F.rms_norm(key, (self.hidden_size,), self.norm_key[channel], eps)
                 * F.rms_norm(
                     hidden[:, channel],
                     (self.hidden_size,),
                     self.norm_query[channel],
-                    bf16_eps,
+                    eps,
                 )
             ).sum(-1)
             gate = gate * self.hidden_size**-0.5
             gates.append((gate.abs().clamp_min(1e-6).sqrt() * gate.sign()).sigmoid())
         gate = torch.stack(gates, dim=1)
-        value = keys[:, self.hc_mult].float()
-        signal = (
-            self.unified_pre_gamma.float()
-            * value
-            * (value.square().mean(-1, keepdim=True) + eps).rsqrt()
+        value = keys[:, self.hc_mult]
+        signal = self.unified_pre_gamma.to(value.dtype) * F.rms_norm(
+            value, (self.hidden_size,), eps=eps
         )
+        scales = self.unified_per_hc_scales.to(signal.dtype)
         result = (
-            (gate.float().unsqueeze(-1) + self.unified_per_hc_scales.float())
-            * signal.unsqueeze(1)
+            gate.to(signal.dtype).unsqueeze(-1) * signal.unsqueeze(1)
+            + scales * signal.unsqueeze(1)
         ).to(hidden.dtype)
         return hidden + result.masked_fill((hashes < 0).all(-1)[:, None, None], 0)
 
