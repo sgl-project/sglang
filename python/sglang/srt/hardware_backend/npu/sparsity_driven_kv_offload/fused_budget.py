@@ -267,7 +267,7 @@ class BudgetPlan:
         self.host_token_capacity = host_token_capacity
         if self.uses_fp8_kv:
             self.host_kv_spec = BufferSpec(
-                (1, self.host_token_capacity, 1, FP8_KV_ROW_BYTES),
+                (self.host_token_capacity, self.kv_head_num, FP8_KV_ROW_BYTES),
                 torch.int8,
                 self.num_layers,
             )

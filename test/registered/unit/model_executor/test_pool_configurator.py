@@ -1185,7 +1185,7 @@ class TestEagleConfigurator(CustomTestCase):
             plan.bind_index_k_pool(index_pool)
             self.assertEqual(
                 plan.host_kv_spec.shape,
-                (1, index_pages * page_size, 1, FP8_KV_ROW_BYTES),
+                (index_pages * page_size, 1, FP8_KV_ROW_BYTES),
             )
             self.assertEqual(plan.host_kv_spec.dtype, torch.int8)
             self.assertEqual(
