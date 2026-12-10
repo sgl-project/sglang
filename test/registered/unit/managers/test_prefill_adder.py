@@ -1191,6 +1191,49 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(res, AddReqResult.NO_TOKEN)
         self.assertEqual(adder.can_run_list, [])
 
+    def test_ignore_eos_held_continuation_page_boundary_does_not_overcharge(self):
+        """A 16-token hold from 127 to 143 already covers page-aligned token 144,
+        so ignore_eos_decode_fits charges 0 extra rows for the final token."""
+        self.mock_tree_cache.disable = True
+        self.mock_tree_cache.supports_mamba.return_value = False
+        # page_size=16, IGNORE_EOS_RESERVE_TOKENS=20.
+        # Hold takes cont (127 -> 143): immediate current_offset = ceil(16) + 16 = 32.
+        # Waiter (64 tokens, max_new_tokens=16) has paged_input = 80, bs = 1, so
+        # min_free_tokens = (avail - 32) - (80 + held_unfinished) - 16 = avail - 128 - held_unfinished.
+        # With avail=152: 24 > 20 passes with 0 suffix rows, but 8 <= 20 fails if overcharged by +16.
+        self.mock_token_allocator.available_size.return_value = 152
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=16, rem_chunk_tokens=128
+        )
+
+        cont = self.create_mock_req("cont", priority=0, max_new_tokens=0)
+        cont.origin_input_ids = list(range(144))
+        cont.full_untruncated_fill_ids = list(range(144))
+        cont.prefix_len = 127
+        self.assertTrue(adder.hold_chunked_req(cont))
+        self.assertEqual(adder._held_chunked_unfinished_paged, 0)
+
+        waiter = self.create_mock_req("waiter", priority=0, max_new_tokens=16)
+        waiter.sampling_params.ignore_eos = True
+        waiter.origin_input_ids = list(range(64))
+        waiter.full_untruncated_fill_ids = list(range(64))
+
+        res = adder.add_one_req(
+            waiter, has_chunked_req=True, truncation_align_size=None
+        )
+        self.assertEqual(res, AddReqResult.CONTINUE)
+        self.assertEqual(adder.can_run_list, [waiter])
+
+    def test_hold_chunked_req_skips_unfinished_suffix_cache_on_hybrid_swa(self):
+        adder, cont = self._build_hybrid_swa_chunked_req(
+            page_size=16, rem_swa=4096, rem_chunk=128, extend_input_len=1024
+        )
+        cont.prefix_len = 128
+        self.assertTrue(adder.hold_chunked_req(cont))
+        self.assertEqual(adder._held_chunked_unfinished_paged, 0)
+        adder.release_chunked_req_hold()
+        self.assertEqual(adder._held_chunked_unfinished_paged, 0)
+
     def create_sharded_adder(
         self,
         *,
@@ -1406,6 +1449,31 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_tree_cache.init_load_back.assert_not_called()
         self.assertEqual(adder.can_run_list, [first])
         self.assertEqual(adder.kv_shard_block_bound_pages, 2)
+
+    def test_sharded_admission_restores_scratch_when_load_back_fails(self):
+        """A rejected ahead waiter must release its KV-shard scratch before
+        add_chunked_req sizes the continuing chunk."""
+        adder = self.create_sharded_adder(chunk_tokens=16, max_prefix_tokens=32)
+        cont = self.create_sharded_req("cont", prefix_len=0, extend_len=32)
+        self.assertTrue(adder.hold_chunked_req(cont))
+        self.assertEqual(adder.kv_shard_chunk_pages, 1)
+
+        waiter = self.create_sharded_req("waiter", prefix_len=0, extend_len=12)
+        waiter.host_hit_length = 4
+        waiter.needs_host_load_back = MagicMock(return_value=True)
+        waiter.best_match_node = waiter.last_node
+        self.mock_tree_cache.init_load_back.return_value = None
+
+        self.assertEqual(
+            adder.add_one_req(waiter, has_chunked_req=True, truncation_align_size=None),
+            AddReqResult.OTHER,
+        )
+        self.assertEqual(adder.kv_shard_chunk_pages, 1)
+        self.assertEqual(adder.kv_shard_block_bound_pages, 0)
+
+        adder.release_chunked_req_hold()
+        self.assertIs(adder.add_chunked_req(cont), cont)
+        self.assertEqual(cont.extend_end, 16)
 
     def _build_hybrid_swa_chunked_req(
         self,
