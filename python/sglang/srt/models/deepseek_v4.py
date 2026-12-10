@@ -978,7 +978,7 @@ bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_i
 
 def _engram_image_token_id(config) -> Optional[int]:
     """The image token Engram hashes as blocked and leaves ungated (V4.1 vision)."""
-    if has_dsv4_vision(config):
+    if has_dsv4_vision(config, respect_lm_only=False):
         return config.image_token_id
     return None
 
@@ -5167,8 +5167,11 @@ class DeepseekV4ForCausalLM(
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
 
+        if not items:
+            return []
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
+        prepared = []
         for item in items:
             item.reconstruct(device.index)
             h, w = int(item.n_vit_h), int(item.n_vit_w)
@@ -5185,7 +5188,21 @@ class DeepseekV4ForCausalLM(
                     patches = materialize_image_gpu(pixels, plan).to(dtype)
             else:
                 patches = pixels.to(dtype)
-            features = self.aligner(self.vision(patches, h, w), h, w)
+            prepared.append((patches, h, w))
+
+        if len(prepared) > 1:
+            packed_patches = torch.cat([p for p, _, _ in prepared], dim=0)
+            packed_vit = self.vision.forward_packed(
+                packed_patches, [(h, w) for _, h, w in prepared]
+            )
+            vit_outs = packed_vit.split([h * w for _, h, w in prepared], dim=0)
+        else:
+            vit_outs = [
+                self.vision(prepared[0][0], prepared[0][1], prepared[0][2])
+            ]
+
+        for (_, h, w), vit_out in zip(prepared, vit_outs):
+            features = self.aligner(vit_out, h, w)
             r = self.config.vision_downsample_ratio
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
             span = torch.empty(
@@ -5786,13 +5803,11 @@ class DeepseekV4ForCausalLM(
                     if (
                         has_dsv4_vision(self.config, respect_lm_only=False)
                         and self.vision is None
-                        and name.startswith(("vision.", "aligner.", "image_"))
                     ):
-                        skip_group = "vision"
-                    elif self.vision is None and name.endswith(
-                        ".gate.e_score_correction_bias_vl"
-                    ):
-                        skip_group = "gate.bias_vl"
+                        if name.startswith(("vision.", "aligner.", "image_")):
+                            skip_group = "vision"
+                        elif name.endswith(".gate.e_score_correction_bias_vl"):
+                            skip_group = "gate.bias_vl"
                     if skip_group is not None:
                         skipped_by_group[skip_group] = (
                             skipped_by_group.get(skip_group, 0) + 1
