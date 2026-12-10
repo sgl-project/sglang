@@ -1073,7 +1073,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     for req in batch.reqs
                 ]
                 bidir_state_group_ids = []
-                group_map: dict[tuple[object, object, int], int] = {}
+                group_map: dict[tuple[object, ...], int] = {}
                 for i, req in enumerate(batch.reqs):
                     state_end, question_end = bidir_blocks[i]
                     if state_end > 0 and question_end > state_end:
@@ -1088,13 +1088,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                                 if isinstance(last_node, int)
                                 else id(last_node)
                             )
-                            key: tuple[object, object, int] = (
+                            key: tuple[object, ...] = (
+                                "shared",
                                 getattr(req, "extra_key", None),
                                 node_key,
                                 state_end,
                             )
                         else:
-                            key = (None, i, state_end)
+                            key = ("solo", i)
                         gid = group_map.get(key)
                         if gid is None:
                             gid = len(group_map)
