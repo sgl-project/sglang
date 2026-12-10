@@ -280,6 +280,12 @@ def test_glm4v_encoder_disaggregated_prompt_skips_mrope_when_disabled(monkeypatc
     assert output.input_ids == [5, 97, 99, 99, 99, 99, 99, 99, 96, 7]
     assert output.mrope_positions is None
     assert output.mrope_position_delta is None
+    # Scheduler._maybe_compute_mrope_positions() must also stay a no-op when
+    # mrope_section is unset.
+    assert processor.compute_mrope_positions(output.input_ids, output.mm_items) == (
+        None,
+        None,
+    )
 
     # Nested text_config.rope_parameters with mrope_section enables M-RoPE.
     assert Glm4vImageProcessor._uses_mrope(
@@ -362,9 +368,12 @@ def test_glm4v_encoder_disaggregated_video_matches_ordinary_layout_and_mrope():
     ]
     assert epd_video_only.input_ids == ordinary_video_ids
     assert epd_video_only.video_token_id == 99
-    assert [item.offsets for item in epd_video_only.mm_items] == [[(3, 6)], [(10, 13)]]
-    assert torch.equal(epd_video_only.mm_items[0].precomputed_embeddings, video_emb[:4])
-    assert torch.equal(epd_video_only.mm_items[1].precomputed_embeddings, video_emb[4:])
+    assert len(epd_video_only.mm_items) == 1
+    assert epd_video_only.mm_items[0].offsets == [(3, 6), (10, 13)]
+    assert torch.equal(
+        epd_video_only.mm_items[0].model_specific_data["video_grid_thw"], video_grid
+    )
+    assert torch.equal(epd_video_only.mm_items[0].precomputed_embeddings, video_emb)
 
     ref_pos, ref_delta = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
         input_ids=torch.tensor(ordinary_video_ids, dtype=torch.long).unsqueeze(0),
@@ -403,6 +412,10 @@ def test_glm4v_encoder_disaggregated_video_matches_ordinary_layout_and_mrope():
         + [96, 62, 63, 102, 7]
     )
     assert epd_mixed.input_ids == ordinary_mixed_ids
+    assert len(epd_mixed.mm_items) == 2
+    assert epd_mixed.mm_items[0].modality == Modality.IMAGE
+    assert epd_mixed.mm_items[1].modality == Modality.VIDEO
+    assert epd_mixed.mm_items[1].offsets == [(12, 15), (20, 23)]
     ref_mixed_pos, ref_mixed_delta = glm4v_module.MRotaryEmbedding.get_rope_index_glm4v(
         input_ids=torch.tensor(ordinary_mixed_ids, dtype=torch.long).unsqueeze(0),
         hf_config=processor.hf_config,
@@ -412,6 +425,19 @@ def test_glm4v_encoder_disaggregated_video_matches_ordinary_layout_and_mrope():
     )
     assert torch.equal(epd_mixed.mrope_positions, ref_mixed_pos.squeeze(1))
     assert torch.equal(epd_mixed.mrope_position_delta, ref_mixed_delta)
+
+    # second_per_grid_ts fallback when video_timestamps is omitted.
+    epd_spg = processor.get_validated_mm_data(
+        [5, 101, 100, 102, 7],
+        {Modality.VIDEO: video_emb},
+        video_grid_thw=video_grid,
+        second_per_grid_ts=[torch.tensor(1.0)],
+    )
+    assert epd_spg.input_ids == (
+        [5, 101, 97] + [99] * 4 + [96, 60, 61, 97] + [99] * 4 + [96, 62, 63, 102, 7]
+    )
+    assert len(epd_spg.mm_items) == 1
+    assert epd_spg.mm_items[0].offsets == [(3, 6), (11, 14)]
 
 
 def test_glm4v_prefers_tokenized_epd_input_only():
