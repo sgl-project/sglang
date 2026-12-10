@@ -89,6 +89,10 @@ class ForwardMetadata:
     # h_track_buf snapshot (KDA path) with plain integer indexing, so the
     # copy into the track slots does not nonzero()-sync the stream.
     track_ssm_h_batch_src: Optional[torch.Tensor] = None
+    # Shared by KDA layers of this forward; padding ops are captured once on graphs.
+    flashinfer_kda_cu_seqlens: Optional[torch.Tensor] = None
+    flashinfer_kda_cache_indices: Optional[torch.Tensor] = None
+    flashinfer_kda_checkpoint_cu_starts: Optional[torch.Tensor] = None
     state_checkpoint_cu_starts: Optional[torch.Tensor] = None
     num_state_checkpoints: int = 0
     state_checkpoint_every_n_tokens: int = 0
