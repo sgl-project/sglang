@@ -795,6 +795,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Locked tokens of one window sub-pool."""
         return 0
 
+    def window_replay_held_size(self, sub_pool: str) -> int:
+        """Window rows an SWA recompute replay holds between its launch and result."""
+        return 0
+
     def total_size(self):
         raise NotImplementedError()
 

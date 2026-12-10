@@ -329,7 +329,8 @@ def validate_deepseek_v4_swa_recompute(server_args: ServerArgs) -> None:
             and str(cfg.speculative_algorithm).upper() != "DSPARK",
         ),
         ("DP attention", attn_dp_enabled_of(cfg)),
-        ("context parallelism", cfg.attn_cp_size > 1),
+        # --enable-prefill-cp sets attn_cp_size only after this check.
+        ("context parallelism", cfg.attn_cp_size > 1 or cfg.enable_prefill_cp),
         ("decode context parallelism", cfg.dcp_size > 1),
         ("pipeline parallelism", cfg.pp_size > 1),
         ("PD disaggregation", cfg.disaggregation_mode != "null"),
@@ -340,13 +341,19 @@ def validate_deepseek_v4_swa_recompute(server_args: ServerArgs) -> None:
         ("two-batch overlap", cfg.enable_two_batch_overlap),
         ("mixed prefill/decode", cfg.enable_mixed_chunk),
         ("HiSparse", cfg.enable_hisparse),
-        ("LoRA", cfg.enable_lora),
+        # --lora-paths turns on enable_lora only after this check.
+        (
+            "LoRA",
+            bool(cfg.enable_lora) or (cfg.enable_lora is None and bool(cfg.lora_paths)),
+        ),
         ("radix sessions", cfg.enable_session_radix_cache),
         ("external cache linker", cfg.enable_unified_cache_external_linker),
         ("HiCache", cfg.enable_hierarchical_cache),
         ("HiCache storage backends", cfg.hicache_storage_backend is not None),
         ("returning routed experts", cfg.enable_return_routed_experts),
         ("returning indexer top-k", cfg.enable_return_indexer_topk),
+        # The replay forward has no sampling info for the oracle to stamp.
+        ("the KV canary token oracle", envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get()),
     )
     for feature, enabled in incompatible:
         if enabled:

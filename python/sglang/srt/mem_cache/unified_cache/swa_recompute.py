@@ -40,6 +40,8 @@ class SWARecompute(msgspec.Struct):
     start: int
     # FULL ids from ``start`` whose SWA rows only the replay reads; freed after the forward.
     workspace: torch.Tensor
+    # The SWA rows allocated for ``workspace``, row for row.
+    workspace_swa: torch.Tensor
     # FULL-pinned until release: a retracted request's workspace rows stay mapped.
     pinned_node: NodeId
     # False once a batch took the replay.
@@ -138,36 +140,36 @@ def init_swa_recompute(
     window = ceil_align(cache.sliding_window_size, cache.page_size)
 
     cache.tree_core.inc_full_pin(node_id)
-    replayed = None
+    bound = None
     try:
-        replayed = _bind_replay_rows(
+        bound = _bind_replay_rows(
             cache, req=req, key=key, node_id=node_id, full_len=full_len
         )
     finally:
-        if replayed is None:
+        if bound is None:
             cache.tree_core.dec_full_pin(node_id)
-    if replayed is None:
+    if bound is None:
         return None
+    replayed, swa_indices = bound
 
     match = cache.match_prefix(MatchPrefixParams(key=key))
     assert match.device_prefix_len == full_len, (
         f"SWA recompute published [{full_len - window}, {full_len}) but the "
         f"prefix matches {match.device_prefix_len} tokens"
     )
-    return (
-        full_len - matched_len,
-        match.last_device_node,
-        SWARecompute(
-            start=full_len - cache.swa_recompute_len,
-            workspace=replayed[:-window],
-            pinned_node=node_id,
-        ),
+    recompute = SWARecompute(
+        start=full_len - cache.swa_recompute_len,
+        workspace=replayed[:-window],
+        workspace_swa=swa_indices[:-window],
+        pinned_node=node_id,
     )
+    cache.swa_recompute_held_tokens += recompute.workspace.numel()
+    return full_len - matched_len, match.last_device_node, recompute
 
 
 def _bind_replay_rows(
     cache: UnifiedRadixCache, *, req: Req, key: RadixKey, node_id: NodeId, full_len: int
-) -> Optional[torch.Tensor]:
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Map fresh SWA rows to the replayed FULL rows and publish the last window."""
     replay_len = cache.swa_recompute_len
     window = ceil_align(cache.sliding_window_size, cache.page_size)
@@ -178,7 +180,7 @@ def _bind_replay_rows(
     ]
     replayed = gained[-replay_len:]
     # Host sync, bind path only: another request's unreleased replay may map
-    # these rows, and a second mapping would free its rows on release.
+    # these rows, and re-pointing them would send its writes to our rows.
     if allocator.full_to_swa_index_mapping[replayed].any():
         return None
     if allocator.swa_available_size() < replay_len:
@@ -198,7 +200,7 @@ def _bind_replay_rows(
         component_type=cache.slot_id(TREE_WINDOW),
     ):
         cache._apply_cache_action(action)
-    return replayed
+    return replayed, swa_indices
 
 
 def release_swa_recompute_workspace(cache: UnifiedRadixCache, req: Req) -> None:
@@ -206,8 +208,10 @@ def release_swa_recompute_workspace(cache: UnifiedRadixCache, req: Req) -> None:
     if recompute is None:
         return
     req.swa_recompute = None
-    # Whole pages from a page-aligned start: the segment free needs no torch.unique.
-    cache.token_to_kv_pool_allocator.free_swa_segment(
-        recompute.workspace, start_pos=recompute.start
+    # An overlapped insert can re-point workspace rows at its own window, so
+    # free the replay's rows by their SWA ids, not through the mapping.
+    cache.token_to_kv_pool_allocator.free_swa_rows(
+        full_indices=recompute.workspace, swa_indices=recompute.workspace_swa
     )
+    cache.swa_recompute_held_tokens -= recompute.workspace.numel()
     cache.tree_core.dec_full_pin(recompute.pinned_node)

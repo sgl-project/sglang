@@ -945,8 +945,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         # read-done releases once the target forward's own reads end.
         placement = self._kv_injector.place_prefill(batch)
         replay = swa_recompute_batch(batch, self.target_worker.model_runner)
-        replay_placements = (
-            [] if replay is None else [self._kv_injector.place_prefill(replay)]
+        replay_placement = (
+            None if replay is None else self._kv_injector.place_prefill(replay)
         )
         batch_output = self.target_worker.forward_batch_generation(
             batch,
@@ -970,10 +970,9 @@ class DSparkWorkerV2(BaseSpecWorker):
         if on_publish is not None:
             on_publish(batch_output.new_seq_lens)
 
-        # Replayed positions first: they are older and may share draft ring slots.
-        for recompute, replay_placement in zip(
-            batch_output.swa_recompute_outputs or (), replay_placements, strict=True
-        ):
+        if replay is not None:
+            # Replayed positions first: they are older and may share draft ring slots.
+            (recompute,) = batch_output.swa_recompute_outputs
             self._inject_prefill_target_hidden(
                 recompute.batch,
                 recompute.logits_output,

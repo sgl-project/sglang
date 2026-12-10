@@ -339,6 +339,8 @@ class UnifiedRadixCache(BasePrefixCache):
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
         )
         self.swa_recompute_len = params.swa_recompute_len
+        # Window rows bound to replays that have not been released yet.
+        self.swa_recompute_held_tokens = 0
         if self.swa_recompute_len is not None:
             validate_swa_recompute(
                 params.token_to_kv_pool_allocator,
@@ -5667,6 +5669,13 @@ class UnifiedRadixCache(BasePrefixCache):
             if self.linker is not None
             else 0
         )
+
+    def window_replay_held_size(self, sub_pool: str) -> int:
+        if not self.swa_recompute_held_tokens or sub_pool != (
+            self.window_sub_pool_of_slot(self.slot_id(TREE_WINDOW))
+        ):
+            return 0
+        return self.swa_recompute_held_tokens
 
     def mamba_protected_size(self) -> int:
         return self.tree_core.mamba_protected_size() + (
