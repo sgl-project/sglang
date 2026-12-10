@@ -2,7 +2,8 @@
 
 Checks the split-K partials of _joint_fp8_partial against an FP32 reference at row counts that cover every launch
 bucket and both sides of every row-count rule (XCD map and M-tile thresholds), plus the routing outputs and the
-gfx950 gate of joint_router_pooler_fp8_applies.
+gfx950 gate of joint_router_pooler_fp8_applies. The shared epilogue (_joint_finish) against a torch reference for
+every split count it takes: ids exact, routing independent of the rows-per-program layout (bitwise).
 """
 
 import unittest
@@ -116,6 +117,44 @@ class TestMuseJointRouterPoolerFp8Gfx950(CustomTestCase):
                 self.assertTrue(bool(torch.isfinite(scores).all()))
                 self.assertTrue(bool(torch.isfinite(expert_input.float()).all()))
                 self.assertEqual(tuple(expert_input.shape), (m, 4096))
+
+    def test_epilogue_routing(self):
+        rp = self.rp
+        bias = torch.randn(256, device="cuda", generator=self.gen) * 0.05
+        for sk in (1, 2, 4, 8):
+            for m in (1, 5, 24, 96, 130):
+                with self.subTest(sk=sk, m=m):
+                    p = torch.randn(sk, m, 4608, device="cuda", generator=self.gen)
+                    q = (
+                        torch.zeros(m, 2048, device="cuda", dtype=torch.uint8),
+                        torch.zeros(m, 128, device="cuda", dtype=torch.uint8),
+                    )
+                    scores, ids, pooled = rp._joint_finish(
+                        p, sk, m, bias, self.norm, 2.5, 1.5, 1e-5, q
+                    )
+                    # Same routing bits with another rows-per-program layout.
+                    with patch.object(rp, "JOINT_EPILOGUE_WARPS", 8):
+                        scores8, ids8, _ = rp._joint_finish(
+                            p, sk, m, bias, self.norm, 2.5, 1.5, 1e-5, None
+                        )
+                    self.assertTrue(torch.equal(ids, ids8))
+                    self.assertTrue(torch.equal(scores, scores8))
+                    logits = p[:, :, 4096:4352].sum(0) + p[:, :, 4352:].sum(0)
+                    probs = torch.sigmoid(logits * 2.5)
+                    ref_ids = torch.topk(probs + bias, 8, dim=1).indices
+                    self.assertTrue(torch.equal(ids.long(), ref_ids))
+                    picked = probs.gather(1, ref_ids)
+                    torch.testing.assert_close(
+                        scores, picked * 1.5 / picked.sum(1, keepdim=True)
+                    )
+                    value = p[:, :, :4096].sum(0).to(torch.bfloat16).float()
+                    ref = value * torch.rsqrt(value.pow(2).mean(1, keepdim=True) + 1e-5)
+                    torch.testing.assert_close(
+                        pooled.float(),
+                        (ref * self.norm.float()).to(torch.bfloat16).float(),
+                        rtol=1e-2,
+                        atol=1e-2,
+                    )
 
     def test_gate_off_elsewhere(self):
         x = torch.randn(40, 8192, device="cuda").to(torch.bfloat16)

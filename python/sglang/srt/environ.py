@@ -2704,6 +2704,9 @@ class Envs:
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
+    # gfx950 weight-streaming BF16 GEMM (stream_gemm_gfx950) on those row-major shapes at the widths it is tuned
+    # for (TP4 attention O projection at 65..80 and 129..144 rows); =0 keeps the row-major Triton / hipBLASLt GEMM.
+    SGLANG_ROCM_MUSE_STREAM_GEMM = EnvBool(True)
     # FP8-weight small-M GEMMs (activations quantized in-kernel per row and K group) for the attention QKV / O
     # projections and the MoE unpooler at decode / verify widths; =0 keeps BF16 weights.
     SGLANG_ROCM_MUSE_DENSE_FP8 = EnvBool(True)

@@ -138,6 +138,11 @@ if _rowmajor_ok:
     from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
         quantize_weight as quantize_fp8w_weight,
     )
+    from sglang.kernels.ops.gemm.stream_gemm_gfx950 import (
+        stream_gemm,
+        stream_gemm_applies,
+    )
+_stream_gemm_ok = _rowmajor_ok and _is_gfx95 and envs.SGLANG_ROCM_MUSE_STREAM_GEMM.get()
 
 # gfx1250 (Muse Spark TP8): at verify widths of 129..512 rows hipBLASLt beats the untuned
 # default of aiter's tgemm on QKV [2304, 8192], attention O [8192, 1024], DFlash draft QKV
@@ -1116,6 +1121,13 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tlx_gemm.mm_supported(x, layer.weight)
         ):
             return tlx_gemm.linear(x, layer.weight)
+        if (
+            _stream_gemm_ok
+            and getattr(layer, "small_m_rowmajor", False)
+            and bias is None
+            and stream_gemm_applies(x, layer.weight)
+        ):
+            return stream_gemm(x, layer.weight)
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None
