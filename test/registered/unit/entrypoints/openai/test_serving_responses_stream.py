@@ -331,6 +331,58 @@ class NonHarmonyStreamTestCase(CustomTestCase):
         )
         self.assertEqual(streamed, "Answer<|e")
 
+    def test_glm_call_cut_by_length_is_incomplete(self):
+        # Of two GLM calls, the one the output cut off is "incomplete" with
+        # only the arguments generated; the closed one stays "completed".
+        calls = {
+            "glm": (
+                "<tool_call>getweather\n<arg_key>city</arg_key>\n<arg_value>Pa",
+                "ris</arg_value>\n</tool_call>",
+            ),
+            "glm47": (
+                "<tool_call>getweather<arg_key>city</arg_key><arg_value>Pa",
+                "ris</arg_value></tool_call>",
+            ),
+        }
+        for parser, (cut, rest) in calls.items():
+            with self.subTest(parser=parser):
+                serving = make_serving()
+                serving.reasoning_parser = None
+                serving.tool_call_parser = parser
+                request = ResponsesRequest(
+                    model="x",
+                    input="hi",
+                    stream=True,
+                    store=False,
+                    tools=[
+                        {
+                            "type": "function",
+                            "name": "getweather",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"city": {"type": "string"}},
+                            },
+                        }
+                    ],
+                )
+                text = cut + rest + cut
+                chunks = [engine_chunk(text[:i], i) for i in range(1, len(text) + 1)]
+                chunks[-1]["meta_info"]["finish_reason"] = {"type": "length"}
+
+                payloads = event_payloads(StreamFixture(serving, request).run(chunks))
+
+                self.assertEqual(payloads[-1]["type"], "response.incomplete")
+                self.assertEqual(
+                    [
+                        (item["arguments"], item["status"])
+                        for item in payloads[-1]["response"]["output"]
+                    ],
+                    [
+                        ('{"city": "Paris"}', "completed"),
+                        ('{"city": "Pa', "incomplete"),
+                    ],
+                )
+
 
 class HarmonyStreamLifecycleTestCase(CustomTestCase):
     def test_truncated_harmony_arguments_close_the_emitted_item(self):

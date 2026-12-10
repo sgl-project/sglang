@@ -4071,6 +4071,90 @@ class TestGlm47MoeDetector(unittest.TestCase):
             _glm47_native_structural_tag_available.cache_clear()
 
 
+class TestGlmIncompleteToolCalls(CustomTestCase):
+    """A GLM call the output cuts off before </tool_call> (max_tokens, abort)
+    must be reported in incomplete_tool_call_indices, or serving closes its
+    arguments and ends the turn as if the model had finished the call."""
+
+    _GLM4_CALL = (
+        "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Bei",
+        "jing</arg_value>\n</tool_call>",
+    )
+    # Each detector with one call, split where the output is cut off.
+    _CALLS = {
+        Glm4MoeDetector: _GLM4_CALL,
+        Ling3Detector: _GLM4_CALL,
+        Glm47MoeDetector: (
+            "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Bei",
+            "jing</arg_value></tool_call>",
+        ),
+    }
+    _CUT_ARGS = '{"city": "Bei'
+    _FULL_ARGS = '{"city": "Beijing"}'
+
+    def setUp(self):
+        self.tools = [
+            Tool(type="function", function=Function(name="get_time")),
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                ),
+            ),
+        ]
+
+    def _stream(self, detector, text, chunk, args):
+        for start in range(0, len(text), chunk):
+            result = detector.parse_streaming_increment(
+                text[start : start + chunk], self.tools
+            )
+            for call in result.calls:
+                args[call.tool_index] = args.get(call.tool_index, "") + call.parameters
+
+    def test_streamed_call_is_incomplete_until_it_closes(self):
+        for detector_cls, (cut, rest) in self._CALLS.items():
+            for chunk in (1, 3, 7):
+                with self.subTest(detector=detector_cls.__name__, chunk=chunk):
+                    detector, args = detector_cls(), {}
+                    self._stream(detector, cut, chunk, args)
+                    self.assertEqual(detector.incomplete_tool_call_indices, {0})
+                    self.assertEqual(args, {0: self._CUT_ARGS})
+
+                    self._stream(detector, rest, chunk, args)
+                    self.assertEqual(detector.incomplete_tool_call_indices, set())
+                    self.assertEqual(args, {0: self._FULL_ARGS})
+
+    def test_only_the_cut_call_of_several_is_incomplete(self):
+        for detector_cls, (cut, rest) in self._CALLS.items():
+            for chunk in (1, 3, 7):
+                with self.subTest(detector=detector_cls.__name__, chunk=chunk):
+                    detector, args = detector_cls(), {}
+                    self._stream(detector, 2 * (cut + rest) + cut, chunk, args)
+                    self.assertEqual(detector.incomplete_tool_call_indices, {2})
+                    self.assertEqual(
+                        args,
+                        {0: self._FULL_ARGS, 1: self._FULL_ARGS, 2: self._CUT_ARGS},
+                    )
+
+    def test_non_stream_parse_drops_the_cut_call_without_reporting_it(self):
+        # One-shot calls carry the tool's position in `tools` as tool_index
+        # (get_weather is 1 here), not the call ordinal, so reporting the cut
+        # call as ordinal 1 would mark the completed call incomplete.
+        for detector_cls, (cut, rest) in self._CALLS.items():
+            with self.subTest(detector=detector_cls.__name__):
+                detector = detector_cls()
+                result = detector.detect_and_parse(cut + rest + cut, self.tools)
+                self.assertEqual(
+                    [(call.tool_index, call.parameters) for call in result.calls],
+                    [(1, self._FULL_ARGS)],
+                )
+                self.assertEqual(detector.incomplete_tool_call_indices, set())
+
+
 class TestGlm47FullAssistantGrammar(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

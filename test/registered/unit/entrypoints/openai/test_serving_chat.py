@@ -2439,6 +2439,46 @@ class ServingChatTestCase(CustomTestCase):
 
         self.assertIsNone(result)
 
+    def test_unstreamed_tool_args_leave_a_cut_glm_call_open(self):
+        """A GLM stream that ends inside a call, named or not, gets no
+        flushed arguments: they would close a call the model never finished."""
+        tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                ),
+            )
+        ]
+        request = ChatCompletionRequest(
+            model="test",
+            messages=[{"role": "user", "content": "What's the weather?"}],
+            tools=tools,
+        )
+        for parser_name, text in (
+            ("glm", "<tool_call>get_weather\n"),
+            ("glm", "<tool_call>get_weather\n<arg_key>"),
+            ("glm47", "<tool_call>get_weather<arg_key>"),
+            ("glm47", "<tool_call>"),
+        ):
+            with self.subTest(parser=parser_name, text=text):
+                parser = FunctionCallParser(tools, parser_name)
+                parser.parse_stream_chunk(text)
+
+                result = self.chat._check_for_unstreamed_tool_args(
+                    parser=parser,
+                    content={"meta_info": {"id": "chatcmpl-test123"}},
+                    request=request,
+                    index=0,
+                    created=123,
+                )
+
+                self.assertIsNone(result)
+
     def test_unstreamed_tool_args_raw_string_completion(self):
         """Test remaining raw JSON string arguments are sent at finish."""
 
@@ -3280,6 +3320,71 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(arguments, "")
         self.assertEqual(finish["finish_reason"], "stop")
         self.assertEqual(finish["matched_stop"], "CUSTOM_STOP")
+
+    def test_glm_call_left_open_keeps_the_engine_finish_reason(self):
+        """A stream that ends inside a GLM call must not finish with
+        "tool_calls"; only a call that closed does."""
+        calls = {
+            "glm": (
+                "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Pa",
+                "ris</arg_value>\n</tool_call>",
+            ),
+            "glm47": (
+                "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Pa",
+                "ris</arg_value></tool_call>",
+            ),
+        }
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Weather in Paris?"}],
+            tools=[_WEATHER_TOOL],
+            stream=True,
+        )
+        for parser, (cut, rest) in calls.items():
+            for text, engine_finish, expected in (
+                (cut, "length", "length"),
+                (cut, "stop", "stop"),
+                (cut + rest, "stop", "tool_calls"),
+            ):
+                with self.subTest(parser=parser, text=text, finish=engine_finish):
+                    self.chat.tool_call_parser = parser
+
+                    async def generate(text=text, engine_finish=engine_finish):
+                        for i, char in enumerate(text):
+                            last = i == len(text) - 1
+                            yield {
+                                "text": char,
+                                "meta_info": {
+                                    "id": "chatcmpl-glm-cut",
+                                    "prompt_tokens": 5,
+                                    "completion_tokens": i + 1,
+                                    "cached_tokens": 0,
+                                    "finish_reason": (
+                                        {"type": engine_finish, "matched": None}
+                                        if last
+                                        else None
+                                    ),
+                                },
+                                "index": 0,
+                            }
+
+                    self.tm.generate_request = Mock(return_value=generate())
+                    with get_context().override_server_args(
+                        incremental_streaming_output=True
+                    ):
+                        parsed = self._parse_chunks(
+                            self._run_chat_stream(
+                                GenerateReqInput(text="", stream=True), request
+                            )
+                        )
+                    choices = [c for chunk in parsed for c in chunk.get("choices", [])]
+                    self.assertTrue(
+                        any((c.get("delta") or {}).get("tool_calls") for c in choices)
+                    )
+                    self.assertEqual(
+                        [c["finish_reason"] for c in choices if c.get("finish_reason")],
+                        [expected],
+                    )
 
     def _run_chat_stream(self, adapted_request, req):
         async def run_stream():

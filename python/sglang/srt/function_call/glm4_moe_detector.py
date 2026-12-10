@@ -337,6 +337,8 @@ class Glm4MoeDetector(BaseFormatDetector):
         self._streamed_raw_length = 0
         self._open_call: Optional[Tuple[str, int]] = None
         self._end_scan_pos = 0
+        # Calls whose name was sent but whose </tool_call> has not arrived.
+        self.incomplete_tool_call_indices: set[int] = set()
         self._reset_streaming_state()
 
     def _match_tool_call(self, text: str) -> Optional[Tuple[str, str, str, int]]:
@@ -716,6 +718,7 @@ class Glm4MoeDetector(BaseFormatDetector):
                         "name": func_name,
                         "arguments": {},
                     }
+                    self.incomplete_tool_call_indices.add(self.current_tool_id)
 
                 # The name and final tool-call marker can arrive in the same
                 # parse call, so continue into argument/finalization handling.
@@ -794,6 +797,7 @@ class Glm4MoeDetector(BaseFormatDetector):
                         self._buffer = current_text[match_end:]
 
                         result = StreamingParseResult(normal_text="", calls=calls)
+                        self.incomplete_tool_call_indices.discard(self.current_tool_id)
                         self.current_tool_id += 1
                         self.current_tool_name_sent = False
                         self._streamed_raw_length = 0
