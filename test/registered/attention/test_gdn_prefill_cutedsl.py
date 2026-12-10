@@ -283,6 +283,104 @@ def test_gdn_chunk_cutedsl_pool_mode_matches_dense(state_dtype: torch.dtype):
     assert torch.equal(pool[untouched], pool_before[untouched])
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_pool_readonly_skips_writeback(state_dtype: torch.dtype):
+    """Pool mode with inplace_update=False must produce bit-identical output
+    even when multiple sequences share one pinned source slot, while leaving
+    every pool row untouched."""
+    torch.manual_seed(17)
+    num_seqs = 6
+    seq_lens = torch.randint(1, 130, (num_seqs,), dtype=torch.int32)
+    cu_seqlens = torch.zeros(num_seqs + 1, device="cuda", dtype=torch.int32)
+    cu_seqlens[1:] = seq_lens.to(device="cuda").cumsum(0)
+    total_tokens = int(cu_seqlens[-1].item())
+
+    num_k_heads = 4
+    num_v_heads = 8
+    head_k_dim = 128
+    head_v_dim = 128
+    dtype = torch.bfloat16
+
+    q = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    k = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    v = torch.randn(
+        1, total_tokens, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+    )
+    a = torch.randn(1, total_tokens, num_v_heads, device="cuda", dtype=dtype)
+    b = torch.randn(1, total_tokens, num_v_heads, device="cuda", dtype=dtype)
+    A = torch.empty(num_v_heads, device="cuda", dtype=torch.float32).uniform_(0, 16)
+    A_log = torch.log(A)
+    dt = torch.exp(
+        torch.rand(num_v_heads, device="cuda", dtype=torch.float32)
+        * (math.log(0.1) - math.log(0.001))
+        + math.log(0.001)
+    ).clamp(min=1e-4)
+    dt_bias = dt + torch.log(-torch.expm1(-dt))
+    g = -A_log.exp().view(1, 1, num_v_heads) * F.softplus(
+        a.float() + dt_bias.view(1, 1, num_v_heads)
+    )
+    beta = torch.sigmoid(b.float())
+
+    num_slots = 32
+    pool = (
+        torch.randn(
+            num_slots,
+            num_v_heads,
+            head_v_dim,
+            head_k_dim,
+            device="cuda",
+            dtype=state_dtype,
+        )
+        * 0.05
+    )
+    pool_before = pool.clone()
+    shared_slot = 5
+    shared_slots = torch.full(
+        (num_seqs,), shared_slot, device="cuda", dtype=torch.int32
+    )
+    h0_dense = pool[shared_slots.long()].clone()
+
+    chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, total_tokens)
+
+    o_dense, _ = chunk_gated_delta_rule_cutedsl(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=h0_dense,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+    )
+    o_readonly, ht_readonly = chunk_gated_delta_rule_cutedsl(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        initial_state=pool,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        initial_state_indices=shared_slots,
+        inplace_update=False,
+    )
+    torch.cuda.synchronize()
+
+    assert ht_readonly is None
+    assert torch.equal(o_readonly, o_dense)
+    assert torch.equal(pool, pool_before)
+
+
 if __name__ == "__main__":
     import sys
 
