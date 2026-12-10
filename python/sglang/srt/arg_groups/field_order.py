@@ -609,5 +609,8 @@ POSITIONAL_FIELD_ORDER = (
     "enable_flashindexer",
     "training_free_loop",
     "shared_experts_dwdp_size",
+    "enable_pp_rma_proxy",
+    "pp_rma_proxy_num_slots",
+    "pp_rma_proxy_slot_mb",
 )
 # fmt: on
