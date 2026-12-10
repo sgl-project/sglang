@@ -417,6 +417,15 @@ class _TorchActivationModule:
         op_name: str,
         clamp_limit: float = 0.0,
     ):
+        if (
+            op_name == "silu"
+            and input.device.type == "musa"
+            and input.dtype in (torch.float16, torch.bfloat16)
+        ):
+            from .rounded_silu_mul_musa import rounded_silu_mul
+
+            rounded_silu_mul(input, out, clamp_limit)
+            return
         hidden = input.shape[-1] // 2
         gate = input[..., :hidden].float()
         up = input[..., hidden:].float()
