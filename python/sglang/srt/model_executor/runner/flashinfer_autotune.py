@@ -649,6 +649,16 @@ def run_flashinfer_autotune_forward(
         forward_fn()
 
 
+def should_run_speculative_draft_autotune(model_runner: ModelRunner) -> bool:
+    """Whether a speculative draft worker autotunes its own phases."""
+    mr = model_runner
+    return (
+        mr.spec_algorithm.is_speculative()
+        and mr.is_draft_worker
+        and should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+    )
+
+
 def maybe_flashinfer_autotune_speculative_draft(
     runner: BaseRunner,
     forward_fn: Callable[[], None],
@@ -665,11 +675,7 @@ def maybe_flashinfer_autotune_speculative_draft(
         mr._flashinfer_spec_draft_autotuned_phases = tuned_phases
     if phase_key in tuned_phases:
         return
-    if (
-        not mr.spec_algorithm.is_speculative()
-        or not mr.is_draft_worker
-        or not should_run_flashinfer_autotune(mr, for_speculative_draft=True)
-    ):
+    if not should_run_speculative_draft_autotune(mr):
         return
 
     def run_and_reset():

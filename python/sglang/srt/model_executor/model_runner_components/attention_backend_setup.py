@@ -8,7 +8,7 @@ import torch
 
 from sglang.srt.arg_groups.attention_hook import (
     check_fa4_mla_decode_gpus,
-    fa4_mla_decode_runs,
+    fa4_mla_decode_served,
 )
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
@@ -17,11 +17,10 @@ from sglang.srt.layers.attention.attention_registry import (
     attn_backend_wrapper,
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
-from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
-    Phase,
-    check_cuda_graph_backend,
+from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
+    decode_graph_capture_skipped,
 )
+from sglang.srt.model_executor.runner.base_runner import kernel_warmup_runs_decode
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import init_cublas
 
@@ -31,7 +30,6 @@ if TYPE_CHECKING:
 
 from sglang.srt.runtime_context import (
     attention_backends,
-    get_device,
     get_disagg,
     get_exec,
     get_memory,
@@ -90,6 +88,25 @@ def configure_aux_hidden_state_capture(
         configure_megakernel_aux(model, dflash_target_layer_ids)
 
 
+def fa4_mla_decode_executes(*, model_runner: ModelRunner, decode_backend: str) -> bool:
+    """Whether this worker runs fa4 MLA decode: it serves decode, or, as a PD
+    prefill worker, it captures the decode graph or its kernel warmup runs a
+    decode-shaped dummy forward. Uses the predicates those passes use."""
+    if decode_backend != "fa4" or not model_runner.use_mla_backend:
+        return False
+    disagg = get_disagg()
+    return (
+        fa4_mla_decode_served(
+            decode_backend=decode_backend,
+            is_mla=True,
+            disaggregation_mode=disagg.disaggregation_mode,
+            enable_pd_role_switch=disagg.enable_pd_role_switch,
+        )
+        or not decode_graph_capture_skipped(model_runner)
+        or kernel_warmup_runs_decode(model_runner)
+    )
+
+
 def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
     """Init attention kernel backend."""
     from sglang.srt.configs.model_config import AttentionArch
@@ -122,15 +139,8 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
         ),
     )
 
-    # Server-args resolution skipped this under Ray, before the GPU was known.
-    if get_device().use_ray and fa4_mla_decode_runs(
-        decode_backend=resolved.decode,
-        is_mla=model_runner.use_mla_backend,
-        disaggregation_mode=get_disagg().disaggregation_mode,
-        enable_pd_role_switch=get_disagg().enable_pd_role_switch,
-        decode_cuda_graph_disabled=check_cuda_graph_backend(
-            Phase.DECODE, Backend.DISABLED
-        ),
+    if fa4_mla_decode_executes(
+        model_runner=model_runner, decode_backend=resolved.decode
     ):
         check_fa4_mla_decode_gpus([torch.cuda.current_device()])
 

@@ -56,6 +56,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     maybe_flashinfer_autotune_extend,
     run_flashinfer_autotune_forward,
     should_run_flashinfer_autotune,
+    should_run_speculative_draft_autotune,
 )
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -231,6 +232,29 @@ def _allocate_decode_buffers(
     )
 
 
+def pp_parallel_deep_gemm_warmup_enabled(model_runner: ModelRunner) -> bool:
+    return bool(
+        envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_parallel().pp_size > 1
+        and not model_runner.spec_algorithm.is_speculative()
+    )
+
+
+def kernel_warmup_runs_decode(model_runner: ModelRunner) -> bool:
+    """Whether kernel warmup runs a decode-shaped dummy forward, even on a PD
+    prefill worker: the FlashInfer autotune of a generation model or of a
+    speculative draft's phases, or the PP-parallel DeepGEMM warmup."""
+    mr = model_runner
+    if mr.device != "cuda":
+        return False
+    return (
+        (mr.is_generation and should_run_flashinfer_autotune(mr))
+        or should_run_speculative_draft_autotune(mr)
+        or pp_parallel_deep_gemm_warmup_enabled(mr)
+    )
+
+
 class BaseRunner(ABC):
     def __init__(self, model_runner: ModelRunner) -> None:
         self.model_runner = model_runner
@@ -301,12 +325,7 @@ class BaseRunner(ABC):
                 self, decode_num_tokens=self._decode_autotune_num_tokens(batch_size)
             )
 
-        if (
-            envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
-            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and get_parallel().pp_size > 1
-            and not mr.spec_algorithm.is_speculative()
-        ):
+        if pp_parallel_deep_gemm_warmup_enabled(mr):
             from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
                 pp_parallel_deep_gemm_warmup,
             )

@@ -42,12 +42,7 @@ from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
-from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
-    CudaGraphConfig,
-    Phase,
-    with_phase,
-)
+from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.common import (
     parse_connector_type,
@@ -118,22 +113,18 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         )
 
 
-def fa4_mla_decode_runs(
+def fa4_mla_decode_served(
     *,
     decode_backend: str,
     is_mla: bool,
     disaggregation_mode: str,
     enable_pd_role_switch: bool,
-    decode_cuda_graph_disabled: bool,
 ) -> bool:
-    # A PD prefill worker never decodes unless a role switch can turn it into a
-    # decode one, but it still captures the decode graph if the user kept that on.
-    prefill_only = (
-        disaggregation_mode == "prefill"
-        and not enable_pd_role_switch
-        and decode_cuda_graph_disabled
-    )
-    return decode_backend == "fa4" and is_mla and not prefill_only
+    # A PD prefill worker serves no decode unless a role switch can turn it into a
+    # decode one. Whether its graph capture or kernel warmup still runs decode
+    # depends on the loaded model, so build_attention_backends decides that.
+    serves_decode = disaggregation_mode != "prefill" or enable_pd_role_switch
+    return decode_backend == "fa4" and is_mla and serves_decode
 
 
 def check_fa4_mla_decode_gpus(gpu_ids: Iterable[int]) -> None:
@@ -176,16 +167,6 @@ def _local_worker_gpu_ids(cfg: Any) -> set[int]:
         for pp_rank in range(pp_size_per_node)
         for tp_rank in range(tp_size_per_node)
     }
-
-
-def _decode_cuda_graph_disabled(cfg: Any) -> bool:
-    # handle_cuda_graph_config runs before this hook, so a prefill worker's decode
-    # graph is disabled here unless the user locked it on. Unparsed: assume capture.
-    config = cfg.cuda_graph_config
-    return (
-        isinstance(config, CudaGraphConfig)
-        and config.decode.backend == Backend.DISABLED
-    )
 
 
 def handle_attention_backend_compatibility(server_args: Any):
@@ -320,17 +301,18 @@ def handle_attention_backend_compatibility(server_args: Any):
                 "fmha_v2 prefill path does not implement CP shard masking."
             )
 
-    # Ray picks each scheduler's GPU later; build_attention_backends checks it there.
-    # An encoder-only server never builds the language model, so it never decodes.
+    # Fail fast, before any weights load, on the GPUs this node's ranks will use.
+    # Each worker checks its own GPU again in build_attention_backends, so this
+    # may skip what it cannot place or decide here: Ray picks the GPUs later, and
+    # the encoder server of --encoder-only runs no scheduler and no decode.
     if (
         not cfg.use_ray
         and not cfg.encoder_only
-        and fa4_mla_decode_runs(
+        and fa4_mla_decode_served(
             decode_backend=decode_backend,
             is_mla=use_mla_backend(server_args),
             disaggregation_mode=cfg.disaggregation_mode,
             enable_pd_role_switch=cfg.enable_pd_role_switch,
-            decode_cuda_graph_disabled=_decode_cuda_graph_disabled(cfg),
         )
     ):
         check_fa4_mla_decode_gpus(_local_worker_gpu_ids(cfg))

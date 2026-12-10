@@ -2622,17 +2622,20 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
             ):
                 self._handle(self._make_args("fa4", **fields), {0: 90})
 
-    def test_pd_prefill_worker_with_user_kept_decode_graph_rejected(self):
-        """The roles hook disables a prefill worker's decode graph unless the user
-        set that backend; a kept decode graph is captured with fa4 at startup."""
+    def test_pd_prefill_worker_left_to_its_worker(self):
+        """Whether a PD prefill worker runs fa4 decode -- in decode graph capture,
+        which skips a speculative target such as NGRAM, or in a FlashInfer
+        autotune warmup -- depends on the loaded model. Startup must not guess:
+        build_attention_backends checks the worker with the predicates those
+        passes use."""
         for fields in (
+            dict(),
             dict(cuda_graph_backend_decode="full"),
             dict(cuda_graph_config={"decode": {"backend": "full"}}),
+            dict(cuda_graph_backend_decode="full", speculative_algorithm="NGRAM"),
+            dict(moe_runner_backend="flashinfer_cutlass"),
         ):
-            with (
-                self.subTest(**fields),
-                self.assertRaisesRegex(ValueError, "absorbed MLA"),
-            ):
+            with self.subTest(**fields):
                 self._handle(
                     self._make_args("fa4", disaggregation_mode="prefill", **fields),
                     {0: 90},
@@ -2678,7 +2681,8 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
     def test_ray_engine_defers_to_the_worker(self):
         """RayEngine always places schedulers as Ray actors, so a plain TP1
         RayEngine(attention_backend="fa4") must resolve as a Ray launch and leave
-        the check to the actor, not reject the driver's SM90 GPU 0."""
+        the check to the actor's build_attention_backends, not reject the
+        driver's SM90 GPU 0."""
         import importlib.util
         import types
 
@@ -2699,28 +2703,26 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
                 "ray.util.scheduling_strategies": fake_sched,
             }
         captured = []
-        try:
-            with (
-                patch.dict(sys.modules, ray_stubs),
-                patch.object(
-                    Engine,
-                    "__init__",
-                    lambda _self, server_args: captured.append(server_args),
-                ),
-            ):
-                from sglang.srt.ray.engine import RayEngine
+        # patch.dict restores sys.modules on exit, dropping whatever the import
+        # below added, with or without the Ray stubs.
+        with (
+            patch.dict(sys.modules, ray_stubs),
+            patch.object(
+                Engine,
+                "__init__",
+                lambda _self, server_args: captured.append(server_args),
+            ),
+        ):
+            from sglang.srt.ray.engine import RayEngine
 
-                RayEngine(model_path="dummy", attention_backend="fa4")
-        finally:
-            if ray_stubs:
-                for name in list(sys.modules):
-                    if name == "sglang.srt.ray" or name.startswith("sglang.srt.ray."):
-                        sys.modules.pop(name, None)
-        (args,) = captured
-        self.assertTrue(args.use_ray)
-        args._model_config = MagicMock()
-        args._model_config.attention_arch = AttentionArch.MLA
-        self._handle(args, {0: 90})
+            RayEngine(model_path="dummy", attention_backend="fa4")
+            # An explicit use_ray=False would still launch Ray actors.
+            RayEngine(model_path="dummy", attention_backend="fa4", use_ray=False)
+        for args in captured:
+            self.assertTrue(args.use_ray)
+            args._model_config = MagicMock()
+            args._model_config.attention_arch = AttentionArch.MLA
+            self._handle(args, {0: 90})
 
 
 class TestContextParallelServerArgs(CustomTestCase):
