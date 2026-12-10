@@ -32,7 +32,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_exec, get_spec
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     key_splits,
@@ -41,6 +41,7 @@ from sglang.srt.speculative.sharded_verify import (
     sharded_target_tokens,
     spec_allows_vocab_shards,
 )
+from sglang.srt.speculative.spec_sampling_mask import build_ascend_tree_sampling_mask
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -1242,11 +1243,6 @@ def _tree_accept(
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
     if capture_mask:
-        from sglang.srt.runtime_context import get_exec
-        from sglang.srt.speculative.spec_sampling_mask import (
-            build_ascend_tree_sampling_mask,
-        )
-
         if not greedy and mask_target_probs is None:
             raise RuntimeError(
                 "Missing target probabilities for the Ascend EAGLE sampling mask."
