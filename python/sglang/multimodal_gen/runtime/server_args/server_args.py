@@ -726,6 +726,19 @@ class ServerArgs(DisaggServerArgsMixin):
         self._validate_minimax_h3_adaln()
         parse_request_time_limits(self.request_time_limit)
         self.pipeline_config.validate_server_args(self)
+        self._validate_light_decoder()
+
+    def _validate_light_decoder(self) -> None:
+        from sglang.multimodal_gen.runtime.models.vaes.light_decoder import (
+            validate_light_decoder_config,
+        )
+
+        if (
+            self.pipeline_config.light_decoder_path
+            and self.backend == Backend.DIFFUSERS
+        ):
+            raise ValueError("Light decoders require the native SGLang backend")
+        validate_light_decoder_config(self.pipeline_config)
 
     def _validate_minimax_h3_adaln(self) -> None:
         # Warn, not raise: config-file and from_kwargs construction mark every

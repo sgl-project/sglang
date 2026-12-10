@@ -400,6 +400,16 @@ def supported_fused_decode_heads(community_heads: set) -> set:
     return community_heads | SUPPORTED_FUSED_DECODE_HEADS
 
 
+def prepare_kimi_fused_decode(attention) -> None:
+    """Apply PLA head coverage and publish its weights after shared preparation."""
+    from sglang.kernels.ops.attention.kda_fused_decode import SUPPORTED_HEADS
+
+    if attention._prepare_fused_decode_cuda(
+        supported_fused_decode_heads(SUPPORTED_HEADS)
+    ):
+        bind_fused_decode_weight(attention.attn)
+
+
 def bind_fused_decode_weight(layer) -> None:
     """Publish the fused-decode conv weights the PLA operator consumes.
 

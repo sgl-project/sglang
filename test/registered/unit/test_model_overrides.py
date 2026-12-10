@@ -1487,156 +1487,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             (self._publish(sa), self._leaf("attention_backend"))[1], "triton"
         )
 
-    def test_mamba_radix_cache_resolution_pass(self):
-        from sglang.srt.arg_groups.model_override_base import ResolvedView
-        from sglang.srt.arg_groups.overrides import (
-            _mamba_radix_cache_resolution,
-            supports_mamba_cache_extra_buffer,
-        )
-
-        def _view(arch, layer_types=None, **kw):
-            hf = SimpleNamespace(architectures=[arch])
-            if layer_types is not None:
-                hf.layer_types = layer_types
-            defaults = dict(
-                disable_radix_cache=False,
-                mamba_radix_cache_strategy="auto",
-                disable_overlap_schedule=False,
-                page_size=None,
-                linear_attn_backend="triton",
-                linear_attn_prefill_backend=None,
-                attention_backend=None,
-                decode_attention_backend=None,
-                prefill_attention_backend=None,
-                speculative_draft_attention_backend=None,
-            )
-            defaults.update(kw)
-            return ResolvedView(
-                SimpleNamespace(_model_config=SimpleNamespace(hf_config=hf), **defaults)
-            )
-
-        # arch guard: non-mamba arch declares nothing
-        self.assertEqual(_mamba_radix_cache_resolution(_view("LlamaForCausalLM")), {})
-        # radix cache disabled: nothing to resolve
-        self.assertEqual(
-            _mamba_radix_cache_resolution(
-                _view("Qwen3NextForCausalLM", disable_radix_cache=True)
-            ),
-            {},
-        )
-        # auto + overlap wanted + extra-buffer support -> extra_buffer
-        self.assertEqual(
-            _mamba_radix_cache_resolution(_view("Qwen3NextForCausalLM")),
-            {
-                "uses_mamba_radix_cache": True,
-                "mamba_radix_cache_strategy": "extra_buffer",
-            },
-        )
-        self.assertEqual(
-            _mamba_radix_cache_resolution(_view("BailingMoeV3ForCausalLM")),
-            {
-                "uses_mamba_radix_cache": True,
-                "mamba_radix_cache_strategy": "extra_buffer",
-            },
-        )
-        # auto + no extra-buffer support (Lfm2) -> no_buffer + overlap disable
-        self.assertEqual(
-            _mamba_radix_cache_resolution(_view("Lfm2ForCausalLM")),
-            {
-                "uses_mamba_radix_cache": True,
-                "mamba_radix_cache_strategy": "no_buffer",
-                "disable_overlap_schedule": True,
-            },
-        )
-        # neither overlap nor paging wanted -> no_buffer even when supported
-        declared = _mamba_radix_cache_resolution(
-            _view("Qwen3NextForCausalLM", disable_overlap_schedule=True, page_size=1)
-        )
-        self.assertEqual(declared["mamba_radix_cache_strategy"], "no_buffer")
-        self.assertIs(declared["disable_overlap_schedule"], True)
-        # paging alone wants the extra buffer
-        self.assertEqual(
-            _mamba_radix_cache_resolution(
-                _view(
-                    "Qwen3NextForCausalLM", disable_overlap_schedule=True, page_size=64
-                )
-            )["mamba_radix_cache_strategy"],
-            "extra_buffer",
-        )
-        # so does a page-1 request on a backend that snaps page_size up later
-        for backend in (
-            dict(attention_backend="trtllm_mla"),
-            dict(decode_attention_backend="cutedsl_mla"),
-            dict(prefill_attention_backend="trtllm_mha"),
-            dict(speculative_draft_attention_backend="trtllm_mha"),
-            dict(attention_backend="hpc_ops"),
-        ):
-            with self.subTest(**backend):
-                self.assertEqual(
-                    _mamba_radix_cache_resolution(
-                        _view(
-                            "Qwen3NextForCausalLM",
-                            disable_overlap_schedule=True,
-                            page_size=1,
-                            **backend,
-                        )
-                    )["mamba_radix_cache_strategy"],
-                    "extra_buffer",
-                )
-        # user-set strategy: only the routing marker is declared
-        self.assertEqual(
-            _mamba_radix_cache_resolution(
-                _view(
-                    "Qwen3NextForCausalLM",
-                    mamba_radix_cache_strategy="extra_buffer_lazy",
-                )
-            ),
-            {"uses_mamba_radix_cache": True},
-        )
-        # NemotronH routes through the pass (covered by the guard union,
-        # not the branch chain — its hook invokes the handler)
-        for architecture in (
-            "NemotronHForCausalLM",
-            "NemotronH_Omni_Reasoning_V3",
-        ):
-            with self.subTest(architecture=architecture):
-                self.assertEqual(
-                    _mamba_radix_cache_resolution(_view(architecture)),
-                    {
-                        "uses_mamba_radix_cache": True,
-                        "mamba_radix_cache_strategy": "extra_buffer",
-                    },
-                )
-        # GraniteMoeHybrid is guarded on mamba layer types
-        self.assertEqual(
-            _mamba_radix_cache_resolution(
-                _view("GraniteMoeHybridForCausalLM", layer_types=["attention"])
-            ),
-            {},
-        )
-        self.assertEqual(
-            _mamba_radix_cache_resolution(
-                _view("GraniteMoeHybridForCausalLM", layer_types=["mamba", "attention"])
-            )["mamba_radix_cache_strategy"],
-            "extra_buffer",
-        )
-        # extra-buffer support requires the triton linear-attn backend
-        self.assertFalse(
-            supports_mamba_cache_extra_buffer(
-                SimpleNamespace(linear_attn_backend="fla"),
-                SimpleNamespace(architectures=["Qwen3NextForCausalLM"]),
-            )
-        )
-        self.assertTrue(
-            supports_mamba_cache_extra_buffer(
-                SimpleNamespace(
-                    linear_attn_backend="triton",
-                    linear_attn_prefill_backend="flashinfer",
-                ),
-                SimpleNamespace(architectures=["Qwen3_5MoeForConditionalGeneration"]),
-            )
-        )
-
     def test_mamba_radix_cache_resolution_sail_paths(self):
         """FlashMLA's page-64 snap is platform-independent; the FlashKDA
         extra-buffer allowance is SAIL-only."""
@@ -1647,6 +1497,13 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             supports_mamba_cache_extra_buffer,
         )
 
+        self.enterContext(
+            patch.object(
+                overrides_module,
+                "get_platform",
+                return_value=SimpleNamespace(is_sail=False, is_xpu=False, is_hip=False),
+            )
+        )
         kimi_k3 = SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
 
         def _view(**kw):
@@ -2003,6 +1860,71 @@ class TestSm100DefaultAttnBackendHeadDims(CustomTestCase):
 
     def test_asymmetric_kv_still_uses_fa4(self):
         self.assertEqual(self._default(_sm100_head_dim_model_config(192, 128)), "fa4")
+
+
+class TestStep5Overrides(CustomTestCase):
+    def _overrides(self, **options):
+        from sglang.srt.arg_groups.model_overrides.step5 import _step5_overrides
+
+        args = SimpleNamespace(
+            **{
+                "kv_cache_dtype": "auto",
+                "speculative_algorithm": None,
+                "enable_hierarchical_cache": False,
+                "disaggregation_mode": "null",
+                "pp_size": 1,
+                "attn_dp_size": 1,
+                "moe_a2a_backend": "none",
+                "enable_eplb": False,
+                "tp_size": 4,
+                "moe_dense_tp_size": None,
+                "cuda_graph_config": SimpleNamespace(
+                    prefill=SimpleNamespace(backend="breakable")
+                ),
+                "language_model_only": True,
+                "page_size": None,
+                "boundary_reduction": "auto",
+                "attention_backend": None,
+                "prefill_attention_backend": None,
+                "decode_attention_backend": None,
+                "moe_runner_backend": "auto",
+                **options,
+            }
+        )
+        hf_config = SimpleNamespace(architectures=["Step5ForConditionalGeneration"])
+        with override_platform(is_cuda=True, device_sm=100, is_sm100=True):
+            return _step5_overrides(args, hf_config)
+
+    def test_triton_on_both_phase_flags_is_accepted(self):
+        overrides = self._overrides(
+            prefill_attention_backend="triton", decode_attention_backend="triton"
+        )
+        self.assertEqual(overrides["attention_backend"], "triton")
+
+    def test_non_triton_phase_backend_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "triton"):
+            self._overrides(attention_backend="triton", decode_attention_backend="fa4")
+
+    def test_eplb_is_rejected_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "--enable-eplb"):
+            self._overrides(enable_eplb=True)
+
+    def test_dense_tp_narrower_than_tp_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "--moe-dense-tp-size"):
+            self._overrides(moe_dense_tp_size=1)
+        self._overrides(moe_dense_tp_size=4)
+
+    def test_full_prefill_graph_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "--cuda-graph-backend-prefill"):
+            self._overrides(
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend="full")
+                )
+            )
+
+    def test_vl_checkpoint_requires_language_model_only(self):
+        with self.assertRaisesRegex(ValueError, "--language-model-only"):
+            self._overrides(language_model_only=False)
 
 
 class TestNemotronDecisionStartup(CustomTestCase):

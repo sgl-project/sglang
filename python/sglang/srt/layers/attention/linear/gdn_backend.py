@@ -502,13 +502,10 @@ class GDNKernelDispatcher:
         return self.extend_kernel.extend_honors_slot_pitch
 
     @property
-    def supports_packed_prefill(self) -> bool:
-        return callable(getattr(self.extend_kernel, "packed_prefill", None))
-
-    def packed_prefill(self, mixed_qkv, a, b, **kwargs):
-        """Return None when the selected kernel needs the existing split path."""
+    def packed_prefill(self):
+        """Resolve the selected kernel's callable once, before collecting arguments."""
         packed = getattr(self.extend_kernel, "packed_prefill", None)
-        return None if packed is None else packed(mixed_qkv, a, b, **kwargs)
+        return packed if callable(packed) else None
 
     def packed_decode(
         self,
@@ -654,6 +651,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     requires_contiguous_prefill_state: bool = True
     kernel_prefill_metadata = None
     _kernel_dispatcher_cls = GDNKernelDispatcher
+    _packed_prefill = None
 
     # Set while a breakable prefill CUDA graph captures or replays a bucket:
     # forward_extend then runs the graph-safe chain on these static tables.
@@ -670,12 +668,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 False,
             )
         )
-        return self._kernel_dispatcher_cls(
+        dispatcher = self._kernel_dispatcher_cls(
             backends.decode,
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
         )
+        # Platform constructors have now installed their final extend kernel.
+        self._packed_prefill = dispatcher.packed_prefill
+        return dispatcher
 
     def __init__(self, model_runner: ModelRunner):
         backends = bound_linear_attn_backends()
@@ -1615,11 +1616,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         packed_prefill_result = None
         if (
             not is_target_verify
-            and self.kernel_dispatcher.supports_packed_prefill
+            and (packed_prefill := self._packed_prefill) is not None
             and layer.num_q_heads == layer.num_k_heads
             and (layer.head_q_dim == layer.head_k_dim == layer.head_v_dim == 128)
         ):
-            packed_prefill_result = self.kernel_dispatcher.packed_prefill(
+            packed_prefill_result = packed_prefill(
                 mixed_qkv,
                 a,
                 b,
@@ -1699,7 +1700,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mamba_pool=mamba_pool,
                     layer_cache=mamba_cache_params,
                     cache_indices=cache_indices,
-                    replay_indices=self.forward_metadata.replayssm_ring_indices,
+                    replay_indices=self.forward_metadata.request_units,
                     query_start_loc=query_start_loc,
                     draft_token_num=forward_batch.spec_info.draft_token_num,
                 )

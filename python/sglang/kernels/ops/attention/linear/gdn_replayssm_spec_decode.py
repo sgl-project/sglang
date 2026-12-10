@@ -1145,8 +1145,7 @@ def _launch_gdn_exact_fold(
 
 
 def _try_sail_replayssm(entry: str, args: dict) -> bool:
-    if not is_sail():
-        return False
+    """Dispatch after the public wrapper has checked the platform."""
     from sglang.srt.hardware_backend.sail.kernels.gdn_replayssm import try_dispatch
 
     return try_dispatch(entry, args)

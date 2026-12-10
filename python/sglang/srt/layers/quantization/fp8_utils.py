@@ -3478,30 +3478,23 @@ def apply_fp8_linear(
                     qinput, x_scale = per_token_group_quant_fp8(
                         input_2d, group_size=input_2d.shape[1]
                     )
-    # SAIL: use DeepGEMM for channelwise fp8 (no bias support)
-    if (
-        _is_sail
-        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-        and envs.SGLANG_SAIL_DEEPGEMM_DENSE.get()
-        and get_device_sm() >= 89
-        and weight_scale.numel() == weight.shape[1]
-        and bias is None
-        and x_scale.numel() == qinput.shape[0]
-        and qinput.shape[0] == input_2d.shape[0]
-    ):
-        out = torch.empty(
-            (input_2d.shape[0], weight.shape[1]),
-            dtype=torch.bfloat16,
-            device=qinput.device,
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.quantization.fp8 import (
+            try_channelwise_fp8_linear,
         )
-        gemm_nt_f8f8bf16(
+
+        out = try_channelwise_fp8_linear(
             qinput,
-            x_scale.reshape(-1, 1),
-            weight.t(),
+            x_scale,
+            weight,
             weight_scale,
-            out,
+            bias,
+            input_2d.shape[0],
+            output_shape,
+            output_dtype,
         )
-        return out.view(*output_shape).to(output_dtype)
+        if out is not None:
+            return out
 
     if channelwise_cutlass:
         # A tuned config exists only for shapes where tuned Triton beat the

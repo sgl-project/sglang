@@ -49,6 +49,20 @@ class TestNonSailArgumentCollection(CustomTestCase):
                 self.assertIsInstance(guard.op, ast.And)
                 self.assertEqual(ast.unparse(guard.values[0]), "is_sail()")
 
+    def test_dispatch_helper_does_not_repeat_the_platform_check(self):
+        with (
+            patch.object(
+                gdn_mod,
+                "is_sail",
+                side_effect=AssertionError("duplicate platform check"),
+            ),
+            patch.object(sail_mod, "try_dispatch", return_value=True) as dispatch,
+        ):
+            self.assertTrue(
+                gdn_mod._try_sail_replayssm("commit_gdn_replayssm_spec", {})
+            )
+        dispatch.assert_called_once_with("commit_gdn_replayssm_spec", {})
+
 
 class _FakeTritonKernel:
     def __init__(self, launcher):

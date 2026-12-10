@@ -56,6 +56,38 @@ def sail_deepgemm_moe_unsupported_reason(
     )
 
 
+def select_unquantized_deepgemm_routes(
+    config: MoeRunnerConfig,
+    *,
+    with_bias: bool,
+    explicit_deepgemm: bool,
+    runner_backend,
+    a2a_backend,
+    warn,
+) -> Tuple[bool, bool]:
+    """Validate SAIL's expert contract before selecting automatic or A2A engines."""
+    reason = (
+        "expert biases are not supported"
+        if with_bias
+        else sail_deepgemm_moe_unsupported_reason(config)
+    )
+    if reason is None:
+        return deepgemm_moe_selected_for_a2a(), deepgemm_moe_selected_for_auto()
+    message = f"SAIL DeepGEMM MoE cannot run this layer: {reason}"
+    if (
+        explicit_deepgemm
+        or runner_backend.is_deep_gemm()
+        or a2a_backend.is_deepep()
+        or a2a_backend.is_mooncake()
+    ):
+        raise ValueError(
+            f"{message}; use --moe-runner-backend triton or a "
+            "bias-free gated SiLU/SiTU checkpoint."
+        )
+    warn(f"{message}; using the triton MoE runner.")
+    return False, False
+
+
 def deepgemm_moe_selected_for_a2a() -> bool:
     """Whether a DeepEP-family dispatcher hands the layer to these engines.
 

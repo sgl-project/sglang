@@ -9,7 +9,7 @@ import builtins
 import inspect
 import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import MethodType, ModuleType, SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch, sentinel
 
 import torch
@@ -72,6 +72,9 @@ def _fused_decode_attention(num_heads):
             weight=torch.empty(head_dim, dtype=torch.float32), eps=1e-5
         ),
         _kda_fused_decode_ready=False,
+    )
+    attention._prepare_fused_decode_cuda = MethodType(
+        kimi_k3.KimiK3DeltaAttention._prepare_fused_decode_cuda, attention
     )
     return attention, layer
 
@@ -457,6 +460,7 @@ class TestPLAKDADispatch(CustomTestCase):
                 kimi_k3, "get_platform", return_value=SimpleNamespace(is_cuda=True)
             ),
             patch.object(kimi_k3, "_is_sail", True),
+            patch.object(kimi_k3, "is_sail", return_value=True),
             patch.object(kimi_k3, "_is_hip", False),
             patch.object(kimi_k3, "_is_npu", False),
             envs.SGLANG_SAIL_PLA.override(True),
@@ -639,6 +643,24 @@ class TestPLAKDADispatch(CustomTestCase):
             sail_kda.configure_pla()
             self.assertFalse(envs.SGLANG_SAIL_PLA.get())
 
+    def test_sail_scatter_imports_the_current_layout_validator(self):
+        from sglang.kernels.ops.mamba import mamba_state_scatter_sail
+
+        self.assertIs(
+            mamba_state_scatter_sail._require_entry_contiguous,
+            scatter._require_entry_contiguous,
+        )
+        for name in (
+            "fused_mamba_state_scatter_with_mask",
+            "fused_conv_window_scatter_with_mask",
+        ):
+            getattr(mamba_state_scatter_sail, name)(
+                None,
+                None,
+                torch.empty(0, dtype=torch.int32),
+                torch.empty(0, dtype=torch.int32),
+            )
+
     def test_scatter_dispatch_preserves_imported_consumers(self):
         for name in (
             "fused_mamba_state_scatter_with_mask",
@@ -816,10 +838,13 @@ class TestPLAKDADispatch(CustomTestCase):
 
     def test_both_commit_callers_keep_cuda_and_sail_separate(self):
         from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid
+        from sglang.srt.layers.attention.linear import utils as linear_utils
         from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
         from sglang.srt.speculative import spec_utils
 
         pool = SimpleNamespace(
+            verify_scratch_by_request_unit=False,
+            replayssm_is_mamba2=False,
             replayssm_is_kda=True,
             replayssm_spec_fold=True,
             replayssm_request_ring=True,
@@ -847,10 +872,7 @@ class TestPLAKDADispatch(CustomTestCase):
                     patch.object(hybrid, "is_sail", return_value=sail),
                     patch.object(spec_utils, "is_sail", return_value=sail),
                     patch.object(
-                        hybrid, "pp_spec_stable_rows_enabled", return_value=True
-                    ),
-                    patch.object(
-                        spec_utils, "pp_spec_stable_rows_enabled", return_value=True
+                        linear_utils, "pp_spec_stable_rows_enabled", return_value=True
                     ),
                     patch.object(spec_utils, "mambaish_config", return_value=True),
                     patch.object(spec_utils, "built_megakernel", return_value=None),
@@ -886,7 +908,7 @@ class TestPLAKDADispatch(CustomTestCase):
                 for name, expected in (
                     ("state_batch_indices", slots.working),
                     ("mamba_track_indices", slots.track),
-                    ("ring_indices", slots.ring),
+                    ("ring_indices", slots.request_units),
                     ("src_indices_raw", request_rows),
                     ("accept_lens", steps + 1),
                     ("mamba_steps_to_track", track_steps),

@@ -312,22 +312,11 @@ class Mxfp4Config(QuantizationConfig):
                 )
 
         if _is_sail:
-            # SAIL honors the mixed-precision checkpoint's skip lists and fused
-            # projection mapping; other platforms retain their native defaults.
-            return cls(
-                ignored_layers=cls.get_from_keys_or(
-                    config,
-                    ["ignore", "ignored_layers", "modules_to_not_convert"],
-                    None,
-                ),
-                is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
-                fp8_channelwise_layers=cls.get_from_keys_or(
-                    config, ["fp8_channelwise_layers"], None
-                ),
-                packed_modules_mapping=cls.get_from_keys_or(
-                    config, ["packed_modules_mapping"], None
-                ),
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                make_mixed_mxfp4_config,
             )
+
+            return make_mixed_mxfp4_config(cls, config, is_checkpoint_mxfp4_serialized)
         return cls(is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized)
 
     @classmethod
@@ -357,8 +346,12 @@ class Mxfp4Config(QuantizationConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-        if _is_sail and not isinstance(layer, (LinearBase, FusedMoE)):
-            return None
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
+                resolve_mixed_mxfp4_method,
+            )
+
+            return resolve_mixed_mxfp4_method(self, layer, prefix)
 
         # fp8 channelwise
         if self.fp8_channelwise_layers and is_layer_skipped(
@@ -381,30 +374,9 @@ class Mxfp4Config(QuantizationConfig):
                 return UnquantizedLinearMethod()
             elif _is_hip:
                 return UnquantizedLinearMethod()
-            # SAIL DeepGEMM supports serialized MXFP4 dense weights.
-            elif self.is_checkpoint_mxfp4_serialized and _is_sail:
-                from sglang.srt.hardware_backend.sail.quantization.mxfp4 import (
-                    Mxfp4LinearMethod,
-                )
-
-                return Mxfp4LinearMethod(prefix=prefix)
             else:
                 raise NotImplementedError
         elif isinstance(layer, FusedMoE):
-            if _is_sail and self.ignored_layers:
-                from sglang.srt.layers.quantization.compressed_tensors.utils import (
-                    should_ignore_layer,
-                )
-                from sglang.srt.layers.quantization.unquant import (
-                    UnquantizedFusedMoEMethod,
-                )
-
-                if should_ignore_layer(
-                    prefix,
-                    ignore=self.ignored_layers,
-                    fused_mapping=self.packed_modules_mapping,
-                ):
-                    return UnquantizedFusedMoEMethod()
             if self.is_checkpoint_mxfp4_serialized:
                 return Mxfp4MoEMethod(prefix=prefix)
             else:
@@ -924,7 +896,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 torch.tensor([_limit] * E, dtype=torch.float32).cuda(),
                 requires_grad=False,
             )
-            layer._situ_routing_bias_bf16 = None
             sf_block_size = 32  # mxfp4 block size
 
             assert (
@@ -1800,19 +1771,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             FlashInferTrtllmGenMxfp4MoeQuantInfo,
         )
-        from sglang.srt.layers.moe.topk import TopKOutputChecker
-
-        routing_bias = layer._situ_routing_bias_bf16
-        topk_output = dispatch_output.topk_output
-        if (
-            self.moe_runner_config.activation == "situ"
-            and routing_bias is None
-            and TopKOutputChecker.format_is_bypassed(topk_output)
-        ):
-            correction_bias = topk_output.topk_config.correction_bias
-            if correction_bias is not None:
-                routing_bias = correction_bias.to(torch.bfloat16)
-                layer._situ_routing_bias_bf16 = routing_bias
 
         quant_info = FlashInferTrtllmGenMxfp4MoeQuantInfo(
             w13_weight=layer.w13_weight,
@@ -1830,7 +1788,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             intermediate_size_per_partition=self.intermediate_size_per_partition,
             hidden_size=self.hidden_size,
             flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
-            routing_bias=routing_bias,
             use_cuda_mxfp4_decode_moe=layer.use_cuda_mxfp4_decode_moe,
         )
         return self.runner.run(dispatch_output, quant_info)
