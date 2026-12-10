@@ -32,6 +32,9 @@ from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
 )
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptNvFp4FusedMoEMethod
+from sglang.srt.layers.rotary_embedding.rope_variant import (
+    DeepseekScalingRotaryEmbedding,
+)
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 from sglang.srt.models.mistral_large_4 import MistralLarge4AttentionMLA
 from sglang.srt.runtime_context import get_context, get_model, override_platform
@@ -575,26 +578,40 @@ class TestMistralLarge4PipelineParallel(CustomTestCase):
             get_pp_indices(_ML4_NUM_LAYERS, 0, 37, kv_source_layers=_ML4_KV_SOURCES)
 
 
-class TestMistralLarge4DcpVWeights(CustomTestCase):
+def _post_load_model(attn, *, lerope_alpha=None):
+    """The smallest MistralLarge4ForCausalLM that runs post_load_weights over one layer."""
+    language_model = object.__new__(ml4_mod.MistralLarge4Model)
+    nn.Module.__init__(language_model)
+    language_model.layers = [SimpleNamespace(self_attn=attn)]
+    language_model.start_layer, language_model.end_layer = 0, 1
+    language_model.lerope_alpha = lerope_alpha
+    model = object.__new__(ml4_mod.MistralLarge4ForCausalLM)
+    nn.Module.__init__(model)
+    model.model = language_model
+    model.config = SimpleNamespace(max_position_embeddings=4096)
+    return model
+
+
+def _mla_stub(heads=2, qk_nope=3, v_dim=4, rank=5):
+    attn = object.__new__(MistralLarge4AttentionMLA)
+    nn.Module.__init__(attn)
+    attn.kv_b_proj = SimpleNamespace(
+        weight=torch.randn(heads * (qk_nope + v_dim), rank, dtype=torch.bfloat16),
+        quant_method=None,
+    )
+    attn.qk_nope_head_dim, attn.v_head_dim = qk_nope, v_dim
+    attn.w_kc = attn.w_vc = attn.w_scale = None
+    attn.indexer = None
+    return attn
+
+
+class TestMistralLarge4PostLoadRefresh(CustomTestCase):
     def test_post_load_hook_refreshes_gathered_w_vc_in_place(self):
         """A weight update that runs only post_load_weights (P2P/RDMA) must refresh the
         gathered DCP W_UV buffer in place, at the address a captured graph reads."""
-        heads, qk_nope, v_dim, rank = 2, 3, 4, 5
-        attn = object.__new__(MistralLarge4AttentionMLA)
-        nn.Module.__init__(attn)
-        attn.kv_b_proj = SimpleNamespace(
-            weight=torch.randn(heads * (qk_nope + v_dim), rank, dtype=torch.bfloat16),
-            quant_method=None,
-        )
-        attn.qk_nope_head_dim, attn.v_head_dim = qk_nope, v_dim
-        attn.w_kc = attn.w_vc = attn.w_scale = None
-        language_model = object.__new__(ml4_mod.MistralLarge4Model)
-        nn.Module.__init__(language_model)
-        language_model.layers = [SimpleNamespace(self_attn=attn)]
-        language_model.start_layer, language_model.end_layer = 0, 1
-        model = object.__new__(ml4_mod.MistralLarge4ForCausalLM)
-        nn.Module.__init__(model)
-        model.model = language_model
+        heads, qk_nope, v_dim = 2, 3, 4
+        attn = _mla_stub(heads=heads, qk_nope=qk_nope, v_dim=v_dim)
+        model = _post_load_model(attn)
         # DCP2: the peer rank's heads follow this rank's.
         dcp_group = SimpleNamespace(all_gather=lambda t, dim: torch.cat([t, -t], dim))
 
@@ -612,6 +629,27 @@ class TestMistralLarge4DcpVWeights(CustomTestCase):
         w_vc = w_vc.transpose(1, 2)
         self.assertEqual(attn._dcp_v_weights.data_ptr(), address)
         self.assertTrue(torch.equal(attn._dcp_v_weights, torch.cat([w_vc, -w_vc])))
+
+    def test_post_load_hook_refreshes_lerope(self):
+        """A weight update that runs only post_load_weights (P2P/RDMA) must rebuild the
+        LeRoPE frequencies from the new lerope.alpha."""
+        rope = object.__new__(DeepseekScalingRotaryEmbedding)
+        nn.Module.__init__(rope)
+        attn = _mla_stub()
+        attn.rotary_emb = rope
+        alpha = nn.Parameter(torch.zeros(4), requires_grad=False)
+        model = _post_load_model(attn, lerope_alpha=alpha)
+        seen = []
+        with patch.object(
+            DeepseekScalingRotaryEmbedding,
+            "set_lerope_alpha",
+            lambda self, a: seen.append(a.clone()),
+        ):
+            alpha.data.fill_(0.5)
+            model.post_load_weights()
+
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(torch.equal(seen[0], torch.full((4,), 0.5)))
 
 
 class TestMistralLarge4IndexerSSMax(CustomTestCase):
