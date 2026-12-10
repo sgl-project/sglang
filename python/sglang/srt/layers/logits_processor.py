@@ -1357,8 +1357,11 @@ class LogitsProcessor(nn.Module):
         max_rows = self._lm_head_vp_max_rows(local_rows, logits_metadata)
         if max_rows == 0:
             return hidden_states.new_empty((0, self.vocab_size), dtype=torch.float32)
-        if local_rows > max_rows:
-            # An idle rank padded to a dummy extend holds no real rows.
+        if logits_metadata.forward_mode.is_idle() and get_is_extend_in_batch():
+            # The dummy extend has no logits to return, but must join the exchange.
+            hidden_states = hidden_states[:0]
+            local_rows = 0
+        elif local_rows > max_rows:
             hidden_states = hidden_states[:max_rows]
             local_rows = max_rows
         padded = hidden_states
@@ -1391,17 +1394,32 @@ class LogitsProcessor(nn.Module):
             get_is_capture_mode,
         )
 
-        if get_is_capture_mode() or torch.cuda.is_current_stream_capturing():
+        group = self._lm_head_vp_group
+        if get_is_capture_mode() or (
+            group.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        ):
             # require_mlp_tp_gather gives every replica the same captured bucket.
             return local_rows
+        counts = logits_metadata.global_num_tokens_for_logprob_cpu
+        if counts is None:
+            # Eager forwards without scheduler counts still need a common shape.
+            if logits_metadata.forward_mode.is_idle() and get_is_extend_in_batch():
+                local_rows = 0
+            rows = torch.tensor(local_rows, dtype=torch.int64, device="cpu")
+            torch.distributed.all_reduce(
+                rows,
+                op=torch.distributed.ReduceOp.MAX,
+                group=group.cpu_group,
+            )
+            return int(rows.item())
         parallel = get_parallel()
-        replicas_per_group = self._lm_head_vp_group.world_size // (
+        replicas_per_group = group.world_size // (
             parallel.attn_tp_size * parallel.attn_cp_size
         )
         first = parallel.attn_dp_rank // replicas_per_group * replicas_per_group
         return lm_head_vp_max_rows_for_group(
             local_rows=local_rows,
-            counts=logits_metadata.global_num_tokens_for_logprob_cpu,
+            counts=counts,
             first_replica=first,
             replicas_per_group=replicas_per_group,
             attn_tp_size=parallel.attn_tp_size,
@@ -2273,12 +2291,14 @@ def should_apply_lm_head_quant_method(lm_head, quant_method) -> bool:
 def prebuild_lm_head_vp_gathers(model: nn.Module, *, dtype: torch.dtype) -> None:
     """Build the VP vocab gathers, whose workspaces must exist before finalize."""
     vp_group = lm_head_vp_group()
+    if vp_group is None:
+        return
     heads = [
         module
         for module in model.modules()
         if isinstance(module, ParallelLMHead) and module.tp_group is vp_group
     ]
-    if vp_group is None or not heads:
+    if not heads:
         return
     for module in model.modules():
         if isinstance(module, LogitsProcessor):
