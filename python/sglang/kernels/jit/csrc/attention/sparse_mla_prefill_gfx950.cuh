@@ -384,14 +384,13 @@ struct SparseMlaPrefillGfx950Kernel {
   }
 
   static void
-  run(const tvm::ffi::TensorView q_nope,   // [T, H, 512] bf16, unit inner stride
-      const tvm::ffi::TensorView q_rope,   // [T, H, 64] bf16, unit inner stride
-      const tvm::ffi::TensorView kv,       // [N, 656] uint8 fp8_ds_mla rows
-      const tvm::ffi::TensorView indices,  // [T, topk] int32, -1 = no key
-      const tvm::ffi::TensorView out,      // [T, H, 512] bf16
-      const tvm::ffi::TensorView lse,      // [T, H] fp32, natural log
-      const double sm_scale,
-      const int64_t store_lse) {
+  run(const tvm::ffi::TensorView q_nope,                   // [T, H, 512] bf16, unit inner stride
+      const tvm::ffi::TensorView q_rope,                   // [T, H, 64] bf16, unit inner stride
+      const tvm::ffi::TensorView kv,                       // [N, 656] uint8 fp8_ds_mla rows
+      const tvm::ffi::TensorView indices,                  // [T, topk] int32, -1 = no key
+      const tvm::ffi::TensorView out,                      // [T, H, 512] bf16
+      const tvm::ffi::Optional<tvm::ffi::TensorView> lse,  // [T, H] fp32, natural log
+      const double sm_scale) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
     const int64_t T = q_nope.size(0);
@@ -407,7 +406,8 @@ struct SparseMlaPrefillGfx950Kernel {
     RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
     // the index prefetch reads idx_row[topk - 1] before the tile loop
     RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
-    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512, "out dense");
+    RuntimeCheck(!lse.has_value() || lse.value().stride(0) == H, "lse dense");
     if (T == 0) return;
     k::Params p{};
     p.q_nope = static_cast<const __bf16*>(q_nope.data_ptr());
@@ -416,7 +416,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
     p.kv_rows = kv.size(0);
     p.out = static_cast<__bf16*>(out.data_ptr());
-    p.lse = static_cast<float*>(lse.data_ptr());
+    p.lse = lse.has_value() ? static_cast<float*>(lse.value().data_ptr()) : nullptr;
     p.sqn_t = q_nope.stride(0);
     p.sqn_h = q_nope.stride(1);
     p.sqr_t = q_rope.stride(0);
@@ -424,7 +424,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.H = static_cast<int>(H);
     p.topk = static_cast<int>(indices.size(1));
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
-    p.store_lse = static_cast<int>(store_lse);
+    p.store_lse = lse.has_value();
     const auto kernel =
         wide_rows(kv) ? k::sparse_mla_prefill_kernel<false, true> : k::sparse_mla_prefill_kernel<false, false>;
     LaunchKernel(static_cast<uint32_t>(T), k::kThreads, q_nope.device())(kernel, p);
@@ -438,11 +438,10 @@ struct SparseMlaPrefillGfx950Kernel {
       const tvm::ffi::TensorView kv,
       const tvm::ffi::TensorView indices,
       const tvm::ffi::TensorView out,
-      const tvm::ffi::TensorView lse,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> lse,
       const tvm::ffi::TensorView part_acc,
       const tvm::ffi::TensorView part_ml,
       const double sm_scale,
-      const int64_t store_lse,
       const int64_t splits) {
     using namespace host;
     namespace k = sparse_mla_prefill_gfx950;
@@ -458,7 +457,8 @@ struct SparseMlaPrefillGfx950Kernel {
     RuntimeCheck(kv.size(-1) == k::kRow && kv.stride(0) == k::kRow, "kv [N, 656] bytes");
     RuntimeCheck(indices.size(0) == T && indices.stride(1) == 1 && indices.stride(0) == indices.size(1), "indices");
     RuntimeCheck(indices.size(1) >= 1, "topk must be at least 1");
-    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512 && lse.stride(0) == H, "out / lse dense");
+    RuntimeCheck(out.stride(1) == 512 && out.stride(0) == H * 512, "out dense");
+    RuntimeCheck(!lse.has_value() || lse.value().stride(0) == H, "lse dense");
     RuntimeCheck(splits >= 1, "at least one split");
     RuntimeCheck(part_acc.numel() >= T * splits * H * 512 && part_ml.numel() >= 2 * T * splits * H, "workspace");
     if (T == 0) return;
@@ -469,7 +469,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.idx = static_cast<const int32_t*>(indices.data_ptr());
     p.kv_rows = kv.size(0);
     p.out = static_cast<__bf16*>(out.data_ptr());
-    p.lse = static_cast<float*>(lse.data_ptr());
+    p.lse = lse.has_value() ? static_cast<float*>(lse.value().data_ptr()) : nullptr;
     p.sqn_t = q_nope.stride(0);
     p.sqn_h = q_nope.stride(1);
     p.sqr_t = q_rope.stride(0);
@@ -477,7 +477,7 @@ struct SparseMlaPrefillGfx950Kernel {
     p.H = static_cast<int>(H);
     p.topk = static_cast<int>(indices.size(1));
     p.qk_scale = static_cast<float>(sm_scale * 1.4426950408889634);
-    p.store_lse = static_cast<int>(store_lse);
+    p.store_lse = lse.has_value();
     const int ntiles = (p.topk + k::kKeys - 1) / k::kKeys;
     p.tiles_per_split = (ntiles + static_cast<int>(splits) - 1) / static_cast<int>(splits);
     p.part_acc = static_cast<float*>(part_acc.data_ptr());
