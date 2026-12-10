@@ -756,10 +756,11 @@ def test_dense_silu_extended():
                 _check_dense_silu(x, ue8m0, column)
 
 
-def test_dense_silu_graph_replay():
+@pytest.mark.parametrize("scale_ue8m0", [False, True])
+def test_dense_silu_graph_replay(scale_ue8m0):
     """Replays must use new input values and retain the allocated output buffers."""
     x = torch.randn(3, 1536, device="cuda", dtype=torch.bfloat16)
-    kwargs = dict(scale_ue8m0=True, column_major_scales=True)
+    kwargs = dict(scale_ue8m0=scale_ue8m0, column_major_scales=True)
     q, s = per_token_group_quant(
         x, fuse_silu_and_mul=True, silu_and_mul_mode="dense", **kwargs
     )
@@ -774,6 +775,101 @@ def test_dense_silu_graph_replay():
         expected_q, expected_s = per_token_group_quant(silu_and_mul(x), **kwargs)
         assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
         assert torch.equal(s, expected_s)
+
+
+@pytest.mark.parametrize(
+    "rows,hidden",
+    [
+        (4, 256),
+        (17, 512),
+        (1, 640),
+        (17, 640),
+        (128, 2560),
+        (8192, 1536),
+        (32768, 2560),
+        (17, 8192),
+    ],
+)
+@pytest.mark.parametrize("negative_inf_gate", [False, True])
+def test_dense_silu_deepgemm_scale_layout(rows, hidden, negative_inf_gate):
+    """Direct scale stores match the separate activation/quant/layout pipeline."""
+    from sglang.kernels.ops.moe.ep_moe_kernels import tma_align_input_scale
+
+    torch.manual_seed(42)
+    x = torch.randn(rows, 2 * hidden, device="cuda", dtype=torch.bfloat16)
+    if negative_inf_gate:
+        x[0, 0] = -float("inf")
+        x[0, hidden] = 1.0
+    # Match the runner's separate activation and public quantization path.
+    expected_q, row_scales = sglang_per_token_group_quant_fp8(
+        silu_and_mul(x),
+        group_size=G,
+        column_major_scales=False,
+        scale_tma_aligned=False,
+        scale_ue8m0=False,
+    )
+    expected_s = tma_align_input_scale(row_scales)
+    q, s = per_token_group_quant(
+        x,
+        group_size=G,
+        fuse_silu_and_mul=True,
+        silu_and_mul_mode="dense",
+        column_major_scales=True,
+    )
+    assert q.dtype == torch.float8_e4m3fn
+    assert s.dtype == torch.float32
+    assert s.shape == expected_s.shape
+    assert s.stride() == expected_s.stride()
+    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(s.view(torch.int32), expected_s.view(torch.int32))
+    if negative_inf_gate:
+        assert torch.isnan(q[0, 0].float())
+
+
+def test_dense_silu_deepgemm_env_override():
+    from sglang.srt.environ import envs
+
+    flag = envs.SGLANG_DEEPGEMM_FUSE_DENSE_ACTIVATION_QUANT
+    original = flag.get()
+    with flag.override(False):
+        assert flag.get() is False
+        with flag.override(True):
+            assert flag.get() is True
+        assert flag.get() is False
+    assert flag.get() == original
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("column_major", [False, True])
+def test_dense_silu_scale_view(fused, column_major):
+    """Singleton scale views retain legal strides and leave neighbors intact."""
+    x = torch.randn(1, 1024, device="cuda", dtype=torch.bfloat16)
+    storage = torch.full((2, 8), -123.0, device="cuda")
+    scales = storage[1:2, :4] if not column_major else storage[1:2, :4].t()
+    if column_major:
+        x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    activation = silu_and_mul(x)
+    # Isolate caller-owned view handling from the public API's dedicated
+    # per-token dispatch for width=128 (not eligible for the MoE fusion).
+    expected_q, expected_s = per_token_group_quant(
+        x if fused else activation,
+        group_size=G,
+        fuse_silu_and_mul=fused,
+        silu_and_mul_mode="dense" if fused else "legacy",
+    )
+    q = torch.empty_like(expected_q)
+    per_token_group_quant(
+        x if fused else activation,
+        output_q=q,
+        output_s=scales,
+        group_size=G,
+        fuse_silu_and_mul=fused,
+        silu_and_mul_mode="dense" if fused else "legacy",
+    )
+    assert torch.equal(q.view(torch.uint8), expected_q.view(torch.uint8))
+    assert torch.equal(scales.view(torch.int32), expected_s.view(torch.int32))
+    assert torch.all(storage[0] == -123.0)
+    assert torch.all(storage[1, 4:] == -123.0)
 
 
 @pytest.mark.parametrize("scale_ue8m0,hidden", [(False, 1408), (True, 1536)])
