@@ -496,6 +496,55 @@ def _usp_input_all_to_all_packed_qkv(
     return q, k, v
 
 
+_GROUP_AGREEMENT: dict[tuple, bool] = {}
+
+
+def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
+    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
+
+    For a rank-local answer (device capability in a mixed group) that decides
+    whether the ranks enter a collective together.
+    """
+    group = get_sp_group().ulysses_group
+    cache_key = (key, group, device)
+    agreed = _GROUP_AGREEMENT.get(cache_key)
+    if agreed is None:
+        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
+    return agreed
+
+
+def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
+    """Ulysses attention over [B, S_local, H, D] shards, exchanged in ``fmt``.
+
+    One all-to-all carries ``fmt.encode``'s records (a UlyssesQKVFormat);
+    ``fmt.attend`` runs over the gathered sequence and the output exchange
+    restores the sequence shards.
+    """
+    world = get_ulysses_parallel_world_size()
+    batch, rows, heads, _ = q.shape
+    record = (heads // world, fmt.record_bytes)
+    send = _a2a_staging_buffer(
+        "usp_format_src", (world, batch * rows, *record), torch.uint8, q.device
+    )
+    fmt.encode(q, k, v, send)
+    received = _usp_all_to_all_single(send, role="usp_format_recv")
+    if batch == 1:
+        received = received.view(1, world * rows, *record)
+    else:
+        received = (
+            received.view(world, batch, rows, *record)
+            .permute(1, 0, 2, 3, 4)
+            .reshape(batch, world * rows, *record)
+        )
+    out = fmt.attend(received)
+    exchanged = fmt.exchange_output(out)
+    if exchanged is None:
+        exchanged = _usp_output_all_to_all(out, head_dim=2)
+    return exchanged
+
+
 def ulysses_head_group_pipelined_attention(
     q: torch.Tensor,
     k: torch.Tensor,
