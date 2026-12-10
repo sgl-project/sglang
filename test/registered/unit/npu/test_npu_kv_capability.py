@@ -933,7 +933,7 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
                 self.assertEqual(key.shape[-1], PACKED_KV_CACHE_DIM)
                 self.assertIs(quant_attn.call_args.kwargs["block_table"], block_table)
 
-    def test_prefill_reader_uses_plan_pages_and_crops_padded_query_heads(self):
+    def test_prefill_reader_uses_plan_pages_and_native_query_heads(self):
         backend = object.__new__(AscendAttnBackend)
         backend.qk_rope_head_dim = QK_ROPE_HEAD_DIM
         backend.token_to_kv_pool = SimpleNamespace(quant_block_size=64)
@@ -941,15 +941,11 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
             block_tables=torch.tensor([[7], [8]], dtype=torch.int32)
         )
         plan_table = torch.tensor([[0], [1]], dtype=torch.int32)
-        query = torch.ones(2, 2, KV_LORA_RANK, dtype=torch.bfloat16)
-        query_rope = torch.full((2, 2, QK_ROPE_HEAD_DIM), 2, dtype=torch.bfloat16)
+        query = torch.ones(2, 4, KV_LORA_RANK, dtype=torch.bfloat16)
+        query_rope = torch.full((2, 4, QK_ROPE_HEAD_DIM), 2, dtype=torch.bfloat16)
         packed_kv = torch.empty((2, 128, 1, PACKED_KV_CACHE_DIM), dtype=FP8)
         indices = torch.zeros((2, 1, 8), dtype=torch.int32)
-        kernel_output = (
-            torch.arange(8, dtype=torch.bfloat16)
-            .reshape(2, 4, 1)
-            .repeat(1, 1, KV_LORA_RANK)
-        )
+        kernel_output = torch.empty_like(query)
         with patch(
             "sglang.srt.hardware_backend.npu.attention.ascend_backend."
             "kv_quant_sparse_flash_attention_torch_npu",
@@ -964,7 +960,6 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
                 torch.tensor([1, 2]),
                 torch.tensor([5, 6]),
                 block_table=plan_table,
-                padded_heads=4,
                 tile_size=128,
             )
 
@@ -975,18 +970,15 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         self.assertIs(kwargs["sparse_indices"], indices)
         self.assertEqual(kwargs["tile_size"], 128)
         torch.testing.assert_close(
-            kwargs["query"][:, :2], torch.cat((query, query_rope), dim=-1)
+            kwargs["query"], torch.cat((query, query_rope), dim=-1)
         )
-        self.assertEqual(kwargs["query"].shape, (2, 4, KV_LORA_RANK + QK_ROPE_HEAD_DIM))
-        self.assertEqual(kwargs["query"][:, 2:].count_nonzero().item(), 0)
         torch.testing.assert_close(
             kwargs["actual_seq_lengths_query"], torch.tensor([1, 2], dtype=torch.int32)
         )
         torch.testing.assert_close(
             kwargs["actual_seq_lengths_kv"], torch.tensor([5, 6], dtype=torch.int32)
         )
-        torch.testing.assert_close(output, kernel_output[:, :2])
-        self.assertTrue(output.is_contiguous())
+        self.assertIs(output, kernel_output)
 
     def test_the_packed_record_is_read_through_the_hybrid_wrapper(self):
         """HybridLinearKVPool forwards the packed flag and the K buffer but
