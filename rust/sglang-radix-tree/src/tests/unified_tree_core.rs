@@ -10351,3 +10351,100 @@ fn overlap_context_reaches_swa_before_it_replaces_unlocked_full_ids() {
     assert!(step.actions.is_empty());
     tc.sanity_check(&[], &[]);
 }
+
+fn match_summary(result: &MatchResult) -> (usize, NodeId, NodeId, Option<NodeId>, usize, usize) {
+    (
+        result.device_prefix_len,
+        result.last_device_node_id,
+        result.best_match_node_id,
+        result.last_visited_node_id,
+        result.host_hit_length,
+        result.full_kv_hit_length,
+    )
+}
+
+/// Resume from where `prev` ended; asserts it equals a full match of `key`.
+fn assert_resume_matches_full(
+    tc: &mut UnifiedTreeCore<Vec<i64>>,
+    key: &Vec<i64>,
+    prev: (Option<NodeId>, usize),
+) -> MatchResult {
+    let resumed = tc
+        .match_prefix_resume(&match_params(key), prev.0.unwrap(), prev.1)
+        .expect("the earlier match's node still proves the prefix");
+    let full = tc.match_prefix(&match_params(key));
+    assert_eq!(match_summary(&resumed), match_summary(&full));
+    assert!(matched_device_indices(tc, &resumed).equal(&matched_device_indices(tc, &full)));
+    resumed
+}
+
+fn resume_point(result: &MatchResult) -> (Option<NodeId>, usize) {
+    (result.last_visited_node_id, result.full_kv_hit_length)
+}
+
+#[test]
+fn match_prefix_resume_equals_a_full_match_as_the_key_and_tree_grow() {
+    let mut tc = core();
+    let prompt = vec![1, 2, 3, 4, 5, 6];
+    tc.insert(&insert_params(&prompt, &[10, 11, 12, 13, 14, 15]));
+    let mut key = prompt.clone();
+    key.extend([7, 8]);
+    let first = tc.match_prefix(&match_params(&key));
+    assert_eq!(resume_point(&first).1, 6);
+
+    // The key grows; the tree gains the new tail.
+    key.extend([9]);
+    tc.insert(&insert_params(&key, &[10, 11, 12, 13, 14, 15, 16, 17, 18]));
+    let second = assert_resume_matches_full(&mut tc, &key, resume_point(&first));
+    assert_eq!(second.device_prefix_len, 9);
+
+    // Another request splits the path above and inside the resume node: the
+    // lower half keeps its id, so the earlier point still holds.
+    tc.insert(&insert_params(&vec![1, 2, 30], &[10, 11, 40]));
+    tc.insert(&insert_params(&vec![1, 2, 3, 4, 50], &[10, 11, 12, 13, 41]));
+    assert_resume_matches_full(&mut tc, &key, resume_point(&first));
+    assert_resume_matches_full(&mut tc, &key, resume_point(&second));
+}
+
+#[test]
+fn match_prefix_resume_refuses_a_point_the_key_does_not_reach() {
+    let mut tc = core();
+    let prompt = vec![1, 2, 3, 4];
+    tc.insert(&insert_params(&prompt, &[10, 11, 12, 13]));
+    let point = resume_point(&tc.match_prefix(&match_params(&prompt)));
+    let node = point.0.unwrap();
+
+    // A shorter key, a wrong length, a key on another edge, another namespace.
+    assert!(
+        tc.match_prefix_resume(&match_params(&vec![1, 2]), node, 4)
+            .is_none()
+    );
+    assert!(
+        tc.match_prefix_resume(&match_params(&prompt), node, 3)
+            .is_none()
+    );
+    assert!(
+        tc.match_prefix_resume(&match_params(&prompt), node, 0)
+            .is_none()
+    );
+    assert!(
+        tc.match_prefix_resume(&match_params(&vec![9, 2, 3, 4]), node, 4)
+            .is_none()
+    );
+    assert!(
+        tc.match_prefix_resume(
+            &match_params_in_namespace(&prompt, Some("lora-a"), None),
+            node,
+            4
+        )
+        .is_none()
+    );
+
+    // A node that no longer exists: ids are never reused.
+    tc.reset();
+    tc.insert(&insert_params(&prompt, &[10, 11, 12, 13]));
+    assert!(
+        tc.match_prefix_resume(&match_params(&prompt), node, 4)
+            .is_none()
+    );
+}

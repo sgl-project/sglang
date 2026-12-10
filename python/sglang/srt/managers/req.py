@@ -568,6 +568,9 @@ class Req(ReqDllmMixin):
         self.num_matched_prefix_tokens = 0
         # Prefix end restorable from the external store, looked up once for ranking.
         self.external_hit_end: Optional[int] = None
+        # (origin_input_ids, node id, matched length) of the last ranking match:
+        # the next ranking match resumes there while the prompt is the same object.
+        self.ranking_match_resume: Optional[Tuple[array, int, int]] = None
         # gamma-Ada step clock when a sort pass first saw it (tp or pp > 1); kept on retraction.
         self.uniboost_first_seen_step: Optional[int] = None
         # Tokens loaded from storage backend (L3) during prefetch for this request
@@ -1537,6 +1540,7 @@ class Req(ReqDllmMixin):
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.external_hit_end = None
+        self.ranking_match_resume = None
         self.lock = None
         self.swa_branching_seqlen = None
         self.extend_end = None

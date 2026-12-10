@@ -1,5 +1,6 @@
 import itertools
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -56,6 +57,7 @@ class FakeReq:
         self.last_node = None
         self.uniboost_first_seen_step = None
         self.external_hit_end = None
+        self.ranking_match_resume = None
         self.finished_reason = None
         self.extra_key = None
         self.cache_salt = None
@@ -204,6 +206,7 @@ class TestUniboostMatching(UniboostTestBase):
         def fake_match(req, tree_cache, token_ids=None, **kwargs):
             matched.append(req.rid)
             req.last_node = object()
+            return SimpleNamespace(last_visited_node_id=None, tree_full_kv_hit_length=0)
 
         with patch.object(planner_module, "match_kv_cache", side_effect=fake_match):
             queue[:] = planner.calc_priority(queue)

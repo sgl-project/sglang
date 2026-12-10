@@ -323,6 +323,75 @@ def test_uncapped_match_hands_the_binding_its_token_array(monkeypatch, limit):
     assert keys == [(array, True, [1, 2, 3])]
 
 
+def _match_summary(result: MatchResult) -> tuple:
+    return (
+        result.device_prefix_len,
+        result.last_device_node,
+        result.best_match_node,
+        result.last_visited_node_id,
+        result.full_kv_hit_length,
+        result.tree_full_kv_hit_length,
+    )
+
+
+def test_resumed_match_equals_a_full_match():
+    """Fails when a match resumed from an earlier one differs from a full match."""
+    core = _tree_core()
+    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
+    first = core.match_prefix(MatchPrefixParams(key=_key([1, 2, 3, 4, 5])))
+    point = (first.last_visited_node_id, first.tree_full_kv_hit_length)
+    assert point[1] == 4
+    _insert(core, [1, 2, 3, 4, 5, 6], [10, 11, 12, 13, 14, 15])
+    _insert(core, [1, 2, 9], [10, 11, 16])  # splits the path above the point
+    key = _key([1, 2, 3, 4, 5, 6, 7])
+    resumed = core.match_prefix(MatchPrefixParams(key=key, resume_from=point))
+    full = core.match_prefix(MatchPrefixParams(key=key))
+    assert _match_summary(resumed) == _match_summary(full)
+    assert resumed.device_prefix_len == 6
+    assert _path_indices(core, resumed.last_device_node).tolist() == [
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+    ]
+
+
+def test_resume_from_a_point_the_key_does_not_reach_falls_back_to_a_full_match(
+    monkeypatch,
+):
+    """Fails when a resume point the key cannot reach changes the match, or its
+    fallback takes a second binding call."""
+    core = _tree_core()
+    _insert(core, [1, 2, 3, 4], [10, 11, 12, 13])
+    first = core.match_prefix(MatchPrefixParams(key=_key([1, 2, 3, 4])))
+    point = (first.last_visited_node_id, first.tree_full_kv_hit_length)
+    calls = []
+    binding = core._binding
+
+    class RecordingBinding:
+        def __getattr__(self, name):
+            real = getattr(binding, name)
+            if name not in ("match_prefix", "match_prefix_resume"):
+                return real
+
+            def record(*args):
+                calls.append(name)
+                return real(*args)
+
+            return record
+
+    monkeypatch.setattr(core, "_binding", RecordingBinding())
+    # Shorter than the earlier match: the point is past the key's end.
+    other = _key([1, 2, 3])
+    resumed = core.match_prefix(MatchPrefixParams(key=other, resume_from=point))
+    full = core.match_prefix(MatchPrefixParams(key=other))
+    assert _match_summary(resumed) == _match_summary(full)
+    assert resumed.device_prefix_len == 3
+    assert calls == ["match_prefix_resume", "match_prefix"]
+
+
 def test_failed_capped_insert_leaves_its_ids_resizable():
     """Fails when begin_insert holds a capped key's view in a frame a kept exception keeps."""
     core = _tree_core()
