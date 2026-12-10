@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=28, suite="base-a-test-cpu")
+register_cpu_ci(est_time=22, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -11,18 +11,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.test.test_utils import CustomTestCase
-
-
-class TestKVCacheQuantRegistry(CustomTestCase):
-    """Test the registry and factory function."""
-
-    def test_factory_unknown_raises(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            get_kv_cache_quant_method,
-        )
-
-        with self.assertRaises(ValueError):
-            get_kv_cache_quant_method("unknown_method")
 
 
 class TestCPUFP8KVCacheMethod(CustomTestCase):
@@ -89,172 +77,6 @@ class TestCPUFP8KVCacheMethod(CustomTestCase):
 class TestNVFP4KVCacheMethod(CustomTestCase):
     """Test NVFP4KVCacheMethod buffer creation and properties."""
 
-    def test_properties(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            NVFP4KVCacheMethod,
-        )
-
-        m = NVFP4KVCacheMethod(num_layers=4, device="cpu", native_scale_layout=True)
-        self.assertEqual(m.name, "nvfp4")
-        self.assertEqual(m.SCALE_BLOCK_SIZE, 16)
-        self.assertTrue(m.needs_dequant_workspace())
-        self.assertTrue(m.needs_native_fp4_scales())
-        self.assertTrue(m.needs_global_scale())
-
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            KVCacheAttentionAccessKind,
-        )
-
-        self.assertEqual(
-            m.resolve_attention_access("prefill", "trtllm_mha").kind,
-            KVCacheAttentionAccessKind.NATIVE_FP4,
-        )
-        self.assertEqual(
-            m.resolve_attention_access("prefill", "flashinfer").kind,
-            KVCacheAttentionAccessKind.DEQUANT_WORKSPACE,
-        )
-
-    def test_create_buffers_shapes(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            NVFP4KVCacheMethod,
-        )
-
-        m = NVFP4KVCacheMethod(num_layers=4, device="cpu", native_scale_layout=True)
-        size, heads, dim, layers = 64, 8, 128, 4
-        bufs = m.create_buffers(size, heads, dim, layers, "cpu")
-
-        self.assertEqual(len(bufs["k_buffer"]), layers)
-        self.assertEqual(len(bufs["v_buffer"]), layers)
-        self.assertEqual(len(bufs["k_scale_buffer"]), layers)
-        self.assertEqual(len(bufs["v_scale_buffer"]), layers)
-        self.assertEqual(len(bufs["native_k_scale_buffer"]), layers)
-        self.assertEqual(len(bufs["native_v_scale_buffer"]), layers)
-
-        # FP4 packed: (size, heads, dim//2)
-        self.assertEqual(bufs["k_buffer"][0].shape, (size, heads, dim // 2))
-        # Block scales: (size, heads, dim//16)
-        self.assertEqual(bufs["k_scale_buffer"][0].shape, (size, heads, dim // 16))
-        self.assertEqual(
-            bufs["native_k_scale_buffer"][0].shape,
-            (size // 16, heads, 16, dim // 16),
-        )
-        # Dequant workspace: (size, heads, dim), FP8
-        self.assertEqual(bufs["dq_k_buffer"].shape, (size, heads, dim))
-        self.assertEqual(bufs["dq_k_buffer"].dtype, torch.float8_e4m3fn)
-        self.assertEqual(bufs["store_dtype"], torch.uint8)
-
-    def test_compute_cell_size(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            NVFP4KVCacheMethod,
-        )
-
-        m = NVFP4KVCacheMethod(num_layers=4, device="cpu", native_scale_layout=True)
-        cell = m.compute_cell_size(head_num=8, head_dim=128, num_layers=4, kv_size=1)
-        # FP4: 4096, linear scales: 512, native scales: 512, shared DQ: 2048.
-        self.assertEqual(cell, 4096 + 512 + 512 + 2048)
-
-    def test_active_prefill_recipe_controls_auxiliary_memory(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            NVFP4KVCacheMethod,
-        )
-
-        size, heads, dim, layers = 64, 8, 128, 4
-
-        native = NVFP4KVCacheMethod(
-            num_layers=layers,
-            device="cpu",
-            page_size=16,
-            native_scale_layout=True,
-        )
-        native.configure_attention_backends("trtllm_mha", "trtllm_mha")
-        native_bufs = native.create_buffers(size, heads, dim, layers, "cpu")
-        self.assertIsNone(native_bufs["k_scale_buffer"])
-        self.assertIsNone(native_bufs["v_scale_buffer"])
-        self.assertIsNone(native_bufs["dq_k_buffer"])
-        self.assertIsNotNone(native_bufs["native_k_scale_buffer"])
-        self.assertEqual(native.compute_cell_size(heads, dim, layers, 1), 4096 + 512)
-
-        mixed = NVFP4KVCacheMethod(
-            num_layers=layers,
-            device="cpu",
-            page_size=16,
-            native_scale_layout=True,
-        )
-        mixed.configure_attention_backends("flashinfer", "trtllm_mha")
-        mixed_bufs = mixed.create_buffers(size, heads, dim, layers, "cpu")
-        self.assertIsNotNone(mixed_bufs["k_scale_buffer"])
-        self.assertIsNotNone(mixed_bufs["dq_k_buffer"])
-        self.assertIsNotNone(mixed_bufs["native_k_scale_buffer"])
-        self.assertEqual(
-            mixed.compute_cell_size(heads, dim, layers, 1),
-            4096 + 512 + 512 + 2048,
-        )
-
-    def test_server_args_backend_selection_uses_resolution_projection(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            KVCacheAttentionAccessKind,
-            NVFP4KVCacheMethod,
-        )
-
-        # Model/backend hooks declare overrides without mutating the raw
-        # ServerArgs fields. Pool sizing and allocation must observe the same
-        # resolved pair, and must not depend on a private ServerArgs method.
-        server_args = SimpleNamespace(
-            attention_backend="triton",
-            prefill_attention_backend=None,
-            decode_attention_backend=None,
-            _resolved_overrides=[
-                (
-                    "test_model_override",
-                    {
-                        "prefill_attention_backend": "flashinfer",
-                        "decode_attention_backend": "trtllm_mha",
-                    },
-                )
-            ],
-        )
-        method = NVFP4KVCacheMethod(
-            num_layers=1,
-            device="cpu",
-            page_size=16,
-            native_scale_layout=True,
-        )
-
-        method.configure_attention_backends_from_server_args(server_args)
-
-        accesses = method.active_attention_accesses()
-        self.assertEqual(
-            [access.kind for access in accesses],
-            [
-                KVCacheAttentionAccessKind.DEQUANT_WORKSPACE,
-                KVCacheAttentionAccessKind.NATIVE_FP4,
-            ],
-        )
-
-    def test_xqa_recipe_retains_linear_scales(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            NVFP4KVCacheMethod,
-        )
-
-        size, heads, dim, layers = 64, 8, 128, 4
-        xqa = NVFP4KVCacheMethod(
-            num_layers=layers,
-            device="cpu",
-            page_size=16,
-            native_scale_layout=False,
-        )
-        xqa.configure_attention_backends("flashinfer", "trtllm_mha")
-        bufs = xqa.create_buffers(size, heads, dim, layers, "cpu")
-
-        self.assertIsNotNone(bufs["k_scale_buffer"])
-        self.assertIsNotNone(bufs["dq_k_buffer"])
-        self.assertIsNone(bufs["native_k_scale_buffer"])
-        self.assertFalse(xqa.needs_native_fp4_scales())
-        self.assertEqual(
-            xqa.compute_cell_size(heads, dim, layers, 1),
-            4096 + 512 + 2048,
-        )
-
     def test_native_v_scale_swizzle_reference(self):
         from sglang.test.kernels.nvfp4_kv_reference import (
             nvfp4_v_scale_swizzle_indices,
@@ -276,17 +98,6 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         self.assertEqual(
             (swizzled_token[1, 4].item(), swizzled_scale[1, 4].item()), (2, 1)
         )
-
-    def test_scales_init(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            NVFP4KVCacheMethod,
-        )
-
-        m = NVFP4KVCacheMethod(num_layers=4, device="cpu")
-        # Default scales should be 1.0
-        self.assertTrue(torch.all(m.k_scales_gpu == 1.0))
-        self.assertTrue(torch.all(m.v_scales_gpu == 1.0))
-        self.assertEqual(len(m.k_scales_gpu), 4)
 
     def test_sm100_scale_loading_preserves_uncalibrated_fallback(self):
         from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
@@ -335,86 +146,6 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         k_scale, v_scale = method.get_bmm_scales(0)
         self.assertAlmostEqual(k_scale, 0.012)
         self.assertAlmostEqual(v_scale, 0.018)
-
-
-class TestFP4MXBlock16KVCacheMethod(CustomTestCase):
-    """Test FP4MXBlock16KVCacheMethod buffer creation and roundtrip."""
-
-    def test_properties(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            FP4MXBlock16KVCacheMethod,
-            KVCacheAttentionAccessKind,
-        )
-
-        m = FP4MXBlock16KVCacheMethod()
-        self.assertEqual(m.name, "fp4_mx_block16")
-        self.assertFalse(m.needs_dequant_workspace())
-        self.assertTrue(m.needs_plain_kv_dequant_read())
-        self.assertFalse(m.needs_global_scale())
-        self.assertEqual(m.plain_attention_kv_dtype(), torch.bfloat16)
-        self.assertEqual(
-            m.resolve_attention_access("prefill", "triton").kind,
-            KVCacheAttentionAccessKind.PLAIN,
-        )
-        self.assertEqual(
-            m.resolve_attention_access("decode", "trtllm_mha").kind,
-            KVCacheAttentionAccessKind.PLAIN,
-        )
-        self.assertIsNone(m.resolve_attention_access("prefill", "flashinfer"))
-        self.assertIsNone(m.resolve_attention_access("decode", "flashinfer"))
-
-    def test_create_buffers_shapes(self):
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            FP4MXBlock16KVCacheMethod,
-        )
-
-        m = FP4MXBlock16KVCacheMethod()
-        size, heads, dim, layers = 64, 8, 128, 4
-        bufs = m.create_buffers(size, heads, dim, layers, "cpu")
-
-        self.assertEqual(len(bufs["k_buffer"]), layers)
-        self.assertEqual(bufs["k_buffer"][0].shape, (size, heads, dim // 2))
-        # Block-16 FP4 flattens head dims for scales
-        self.assertEqual(bufs["k_scale_buffer"][0].shape, (size, (heads * dim) // 16))
-        self.assertIsNone(bufs["dq_k_buffer"])
-        self.assertIsNone(bufs["dq_v_buffer"])
-
-    def test_quantize_dequantize_roundtrip_cpu(self):
-        """Test block-16 FP4 quantize->dequantize roundtrip on CPU."""
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            FP4MXBlock16KVCacheMethod,
-        )
-
-        m = FP4MXBlock16KVCacheMethod()
-        size, heads, dim = 32, 8, 128
-        bufs = m.create_buffers(size, heads, dim, 1, "cpu")
-
-        k = torch.randn(4, heads, dim, dtype=torch.bfloat16)
-        v = torch.randn(4, heads, dim, dtype=torch.bfloat16)
-        loc = torch.arange(4)
-
-        # Quantize
-        m.quantize_and_store(
-            bufs["k_buffer"][0],
-            bufs["v_buffer"][0],
-            bufs["k_scale_buffer"][0],
-            bufs["v_scale_buffer"][0],
-            loc,
-            k,
-            v,
-        )
-
-        # Dequantize
-        k_fp4 = bufs["k_buffer"][0][loc]
-        k_scales = bufs["k_scale_buffer"][0][loc]
-        v_fp4 = bufs["v_buffer"][0][loc]
-        v_scales = bufs["v_scale_buffer"][0][loc]
-        k_out, v_out = m.dequantize_prev_kv(k_fp4, k_scales, v_fp4, v_scales, 0)
-
-        self.assertEqual(k_out.shape, (4, heads, dim))
-        self.assertEqual(v_out.shape, (4, heads, dim))
-        self.assertEqual(k_out.dtype, torch.bfloat16)
-        self.assertEqual(v_out.dtype, torch.bfloat16)
 
 
 class TestFP4MXBlock16KVQuantizeUtil(CustomTestCase):

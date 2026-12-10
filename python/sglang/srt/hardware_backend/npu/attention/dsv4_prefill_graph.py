@@ -40,15 +40,6 @@ if TYPE_CHECKING:
 # metadata operators to accept zero-length request slots (unverified).
 MAX_PREFILL_GRAPH_REQS = 1
 
-_KERNEL_METADATA_KEYS = (
-    "c1a_metadata",
-    "c4a_metadata",
-    "c128a_metadata",
-    "li_quant_metadata",
-)
-# Placeholder capacity for operators absent from this model.
-_DEFAULT_KERNEL_METADATA_INTS = 1024
-
 
 def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:
     """Output rows the fused compressor reserves for one token bucket."""
@@ -142,7 +133,9 @@ class Dsv4PrefillGraphMetadata:
 
         page_size = backend.page_size
         context_len = (
-            backend.max_context_len if max_context_len is None else max_context_len
+            backend.req_to_token_pool.row_width
+            if max_context_len is None
+            else max_context_len
         )
         swa_cols = max(1, (context_len + page_size - 1) // page_size)
         state.swa_page_table = torch.zeros((max_reqs, swa_cols), **int32)
@@ -155,19 +148,17 @@ class Dsv4PrefillGraphMetadata:
         if backend._dsv4_has_c128:
             c128_page_size = backend.req_to_token_pool.c128_page_size
             groups = max(
-                1, ((context_len // 128) + c128_page_size - 1) // c128_page_size
+                1,
+                ((context_len // 128) + c128_page_size - 1) // c128_page_size,
             )
             state.c128_page_table = torch.zeros((max_reqs, groups), **int32)
 
-        # Each kernel requires its own exact metadata ABI size.
+        # Every producer has its own fixed ABI width; on CANN 9.2 the sparse
+        # attention metadata is 2048 int32 while the lightning indexer rejects
+        # anything but 1024.
         state.kernel_metadata = {
-            key: torch.zeros(
-                seed.kernel_metadata[key].numel()
-                if key in seed.kernel_metadata
-                else _DEFAULT_KERNEL_METADATA_INTS,
-                **int32,
-            )
-            for key in _KERNEL_METADATA_KEYS
+            key: torch.zeros(tensor.numel(), **int32)
+            for key, tensor in seed.kernel_metadata.items()
         }
 
         for ratio in state.ratios:

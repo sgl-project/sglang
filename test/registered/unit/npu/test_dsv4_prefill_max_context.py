@@ -6,15 +6,19 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
+from sglang.test.ascend.test_ascend_utils import maybe_stub_npu
+from sglang.test.ci.ci_register import register_npu_ci
+
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
+
+maybe_stub_npu()
+
 from sglang.srt.hardware_backend.npu.attention.ascend_backend import AscendAttnBackend
 from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     DeepseekV4AscendAttnBackend,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel
-from sglang.test.ci.ci_register import register_npu_ci
-
-register_npu_ci(est_time=2, suite="stage-a-unit-test-npu")
 
 
 class TestDsv4PrefillMaxContext(unittest.TestCase):
@@ -27,6 +31,7 @@ class TestDsv4PrefillMaxContext(unittest.TestCase):
         backend.req_to_token = (torch.arange(8192) + 128).repeat(2, 1)
         backend.req_to_token_pool = SimpleNamespace(
             size=2,
+            row_width=8192,
             req_to_token=backend.req_to_token,
             c128_page_size=16,
             req_to_c128_sidecar=torch.tensor([[0, 0, 0, 0], [7, 12, 17, 22]]),
