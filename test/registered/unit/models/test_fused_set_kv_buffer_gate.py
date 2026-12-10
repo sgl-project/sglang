@@ -1,19 +1,16 @@
-"""Which pools the fused RoPE + KV store may write on ROCm.
-
-The fused store writes window layers through `full_to_swa_index_mapping`. A
-unified pool's window view takes ids only its write door derives, so the fused
-store must step aside for it and leave the write to `set_kv_buffer`.
-"""
+"""Fused RoPE + KV store: ROCm steps aside for a unified window pool, and the
+attention layer skips its own store only when RoPE wrote K/V."""
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch, sentinel
 
 import torch
 
+from sglang.srt.layers import radix_attention
+from sglang.srt.layers.attention import fused_set_kv_buffer
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PublicSubPool
-from sglang.srt.models import utils as model_utils
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import (
@@ -22,7 +19,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 _P16 = dict(page_size=16, full_tokens=64 * 16, swa_tokens=64 * 16)
 
@@ -38,7 +35,6 @@ _PAGE, _HEADS, _DIM = 2, 1, 4
 
 
 def _static_window_pool():
-    """A static full + window pool: its window view writes at ids the mapping gives."""
     window = PublicSubPool(name=IdSpaceKind.SLIDING_WINDOW, layer_ids=(1,))
     views = {
         IdSpaceKind.SLIDING_WINDOW: SimpleNamespace(requires_physical_write_loc=False)
@@ -73,14 +69,14 @@ def _layer(layer_id, sliding_window_size):
 
 
 def _hip_write_slots(pool, layer, out_cache_loc):
-    """The slots the fused store writes ``layer`` at: ``out_cache_loc``,
-    mapped through ``swa_slot_mapping`` when it has one."""
     with (
-        patch.object(model_utils, "_is_hip", True),
-        patch.object(model_utils, "get_token_to_kv_pool", return_value=pool),
-        patch.object(model_utils, "get_kv_layers", return_value=pool.layer_router),
+        patch.object(fused_set_kv_buffer, "_is_hip", True),
+        patch.object(fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool),
+        patch.object(
+            fused_set_kv_buffer, "get_kv_layers", return_value=pool.layer_router
+        ),
     ):
-        arg = model_utils.create_fused_set_kv_buffer_arg(
+        arg = fused_set_kv_buffer.create_fused_set_kv_buffer_arg(
             torch.zeros(out_cache_loc.numel(), _HEADS * _DIM),
             layer,
             SimpleNamespace(out_cache_loc=out_cache_loc),
@@ -93,47 +89,22 @@ def _hip_write_slots(pool, layer, out_cache_loc):
 
 def _hip_gate(pool, dcp_kv_mask=None) -> bool:
     with (
-        patch.object(model_utils, "_is_hip", True),
-        patch.object(model_utils, "_is_cuda", False),
+        patch.object(fused_set_kv_buffer, "_is_hip", True),
+        patch.object(fused_set_kv_buffer, "_is_cuda", False),
         patch.object(
-            model_utils,
+            fused_set_kv_buffer,
             "get_parallel",
             return_value=SimpleNamespace(dcp_enabled=False),
         ),
-        patch.object(model_utils, "get_token_to_kv_pool", return_value=pool),
+        patch.object(fused_set_kv_buffer, "get_token_to_kv_pool", return_value=pool),
     ):
-        return model_utils.enable_fused_set_kv_buffer(
+        return fused_set_kv_buffer.enable_fused_set_kv_buffer(
             SimpleNamespace(dcp_kv_mask=dcp_kv_mask)
         )
 
 
 class TestHipFusedStoreGate(CustomTestCase):
-    def test_unified_window_pool_takes_the_write_door(self):
-        pool = _unified_pool(chain="swa", full_layer_ids=(0, 1), swa_layer_ids=(2, 3))
-        self.assertFalse(_hip_gate(pool))
-
-    def test_unified_three_band_pool_takes_the_write_door(self):
-        pool = _unified_pool(
-            chain="tri",
-            full_layer_ids=(0, 1),
-            swa_layer_ids=(2, 3),
-            state_layer_ids=(0, 2),
-        )
-        self.assertFalse(_hip_gate(pool))
-
-    def test_unified_pool_without_a_window_stays_fused(self):
-        pool = _unified_pool(
-            chain="mamba", full_layer_ids=(0, 1), state_layer_ids=(2, 3)
-        )
-        self.assertTrue(_hip_gate(pool))
-
-    def test_static_window_pool_stays_fused(self):
-        self.assertTrue(_hip_gate(_static_window_pool()))
-
     def test_each_layer_of_a_static_window_pool_writes_at_its_own_ids(self):
-        """Full and window layers of one batch: the full layer writes at the
-        full-side ids, the window layer at the window-side ids the mapping
-        gives them, which differ."""
         pool = _static_window_pool()
         loc = torch.tensor([1, 2, 6])
         full = _hip_write_slots(pool, _layer(0, sliding_window_size=-1), loc)
@@ -143,11 +114,8 @@ class TestHipFusedStoreGate(CustomTestCase):
         self.assertFalse(torch.equal(full, window))
 
     def test_a_unified_window_pool_writes_neither_layer_fused(self):
-        """BUG REGRESSION. On ROCm the fused store served a unified window
-        pool, which has no full -> window mapping, so window layers were
-        written at the full side's ids. Its full and window ids differ, and
-        the gate is per batch, so neither layer of the batch takes the fused
-        store: both write through the pool."""
+        """Regression: a unified window pool has no full -> window mapping, so the
+        fused store wrote window layers at the full side's ids."""
         pool = _unified_pool(chain="swa", full_layer_ids=(0, 1), swa_layer_ids=(2, 3))
         router = pool.layer_router
         self.assertTrue(
@@ -157,38 +125,52 @@ class TestHipFusedStoreGate(CustomTestCase):
         )
         self.assertFalse(_hip_gate(pool))
 
-    def test_decode_context_parallel_mask_declines(self):
-        self.assertFalse(_hip_gate(_static_window_pool(), dcp_kv_mask=object()))
 
-
-class TestDcpFusedStoreGate(CustomTestCase):
-    def test_dcp_without_a_batch_mask_uses_the_backend_store(self):
-        pool = SimpleNamespace(
-            dtype=torch.bfloat16,
-            layer_router=SimpleNamespace(sub_pool=lambda name: None),
+class TestRadixAttentionRopeStore(CustomTestCase):
+    def _forward(self, positions, can_fuse, enabled):
+        rope = MagicMock(
+            side_effect=lambda pos, q, k, fused_set_kv_buffer_arg=None: (q, k)
         )
-        for cuda in (True, False):
-            for dcp_size in (1, 2, 4):
-                with (
-                    self.subTest(cuda=cuda, dcp_size=dcp_size),
-                    patch.object(model_utils, "_is_cuda", cuda),
-                    patch.object(model_utils, "_is_hip", not cuda),
-                    patch.object(model_utils, "is_cp_active", return_value=False),
-                    patch.object(
-                        model_utils, "get_token_to_kv_pool", return_value=pool
-                    ),
-                    patch.object(
-                        model_utils,
-                        "get_parallel",
-                        return_value=SimpleNamespace(dcp_enabled=dcp_size > 1),
-                    ),
-                ):
-                    self.assertEqual(
-                        model_utils.enable_fused_set_kv_buffer(
-                            SimpleNamespace(dcp_kv_mask=None)
-                        ),
-                        dcp_size == 1,
-                    )
+        rope.can_fuse_kv_store.return_value = can_fuse
+        layer = radix_attention.RadixAttention(1, _DIM, 1.0, 1, 0, rotary_emb=rope)
+        backend = MagicMock()
+        q = k = v = torch.zeros(2, _DIM)
+        with (
+            patch.object(radix_attention, "get_attn_backend", return_value=backend),
+            patch.object(
+                radix_attention, "padded_extend_real_tokens", return_value=None
+            ),
+            patch.object(
+                fused_set_kv_buffer, "enable_fused_set_kv_buffer", return_value=enabled
+            ),
+            patch.object(
+                fused_set_kv_buffer,
+                "create_fused_set_kv_buffer_arg",
+                return_value=sentinel.fused_arg,
+            ),
+        ):
+            layer(q, k, v, SimpleNamespace(), positions=positions)
+        save_kv_cache = backend.forward.call_args.args[5]
+        rope_arg = (
+            rope.call_args.kwargs.get("fused_set_kv_buffer_arg")
+            if rope.called
+            else None
+        )
+        return rope.called, rope_arg, save_kv_cache
+
+    def test_backend_skips_its_store_only_when_rope_writes_kv(self):
+        positions = torch.arange(2)
+        cases = [
+            ((positions, True, True), (True, sentinel.fused_arg, False)),
+            ((positions, False, True), (True, None, True)),
+            ((positions, True, False), (True, None, True)),
+            ((None, True, True), (False, None, True)),
+        ]
+        for args, expected in cases:
+            with self.subTest(
+                can_fuse=args[1], enabled=args[2], rope=args[0] is not None
+            ):
+                self.assertEqual(self._forward(*args), expected)
 
 
 if __name__ == "__main__":

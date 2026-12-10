@@ -61,7 +61,7 @@ if _is_cuda or _is_xpu:
     from sgl_kernel import fused_add_rmsnorm, rmsnorm
 
 if _is_npu:
-    import torch_npu
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
     from sgl_kernel_npu.operators.norm import fused_rmsnorm_without_weight
 
     try:
@@ -166,6 +166,16 @@ class RMSNorm(CustomOp):
                 return out.view(shape)
             return self.forward_native(x)
 
+        # The small-head kernel can consume a view of a packed QKV projection.
+        # Flattening the token and head axes here would first copy all those rows.
+        if (
+            residual is None
+            and self.variance_size_override is None
+            and x.dtype != torch.float32
+            and shape[-1] <= 128
+        ):
+            return triton_one_pass_rms_norm(x, self.weight.data, self.variance_epsilon)
+
         x = x.reshape(-1, shape[-1])
         if residual is not None:
             residual_shape = residual.shape
@@ -185,12 +195,7 @@ class RMSNorm(CustomOp):
             fused_add_rmsnorm(x, residual, self.weight.data, self.variance_epsilon)
             return x.view(shape), residual.view(residual_shape)
         else:
-            if x.shape[-1] <= 128:
-                out = triton_one_pass_rms_norm(
-                    x, self.weight.data, self.variance_epsilon
-                )
-            else:
-                out = rmsnorm(x, self.weight.data, self.variance_epsilon)
+            out = rmsnorm(x, self.weight.data, self.variance_epsilon)
         out = out.view(shape)
 
         return out
@@ -265,11 +270,11 @@ class RMSNorm(CustomOp):
         residual: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         if residual is not None:
-            out, _, residual_out = torch_npu.npu_add_rms_norm(
+            out, _, residual_out = npu_norm_ops.add_rms_norm(
                 residual, x, self.weight.data, self.variance_epsilon
             )
             return out, residual_out
-        return torch_npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
 
     def forward_hip(
         self,
@@ -397,7 +402,26 @@ class RMSNormNoWeight(CustomOp):
             return self.forward_native(x, eps=eps)
 
     def forward_npu(self, x: torch.Tensor, eps: float) -> torch.Tensor:
+        # fused_rmsnorm_without_weight serves 3-D [B, L, C]; callers also feed
+        # other ranks (1-D, 2-D, 4-D). Normalization runs over the last dim, so
+        # reshaping to [N, 1, C] and back is equivalent.
+        if x.dim() != 3:
+            shape = x.shape
+            return fused_rmsnorm_without_weight(
+                x.reshape(-1, 1, shape[-1]), eps
+            ).reshape(shape)
         return fused_rmsnorm_without_weight(x, eps)
+
+
+class BoundRMSNormNoWeight(RMSNormNoWeight):
+    """RMSNormNoWeight with eps bound at construction; called as ``norm(x)``."""
+
+    def __init__(self, eps: float) -> None:
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._forward_method(x, self.eps)
 
 
 # Copied and adapted from sglang
@@ -722,13 +746,13 @@ class _ScaleResidualNormScaleShift(CustomOp):
 
         try:
             from sglang.kernels.ops.diffusion import (
-                FLYDSL_NORM_MIN_ALIGNED_DIM,
                 flydsl_fused_residual_norm_scale_shift,
+                flydsl_norm_supports,
             )
         except ImportError:
             return self.forward_native(residual, x, gate, shift, scale)
 
-        if x.shape[-1] % FLYDSL_NORM_MIN_ALIGNED_DIM != 0:
+        if not flydsl_norm_supports(x.shape[-1]):
             return self.forward_native(residual, x, gate, shift, scale)
 
         return flydsl_fused_residual_norm_scale_shift(
@@ -974,13 +998,13 @@ class _NormScaleShift(CustomOp):
 
         try:
             from sglang.kernels.ops.diffusion import (
-                FLYDSL_NORM_MIN_ALIGNED_DIM,
                 flydsl_norm_scale_shift,
+                flydsl_norm_supports,
             )
         except ImportError:
             return self.forward_native(x, shift, scale)
 
-        if x.shape[-1] % FLYDSL_NORM_MIN_ALIGNED_DIM != 0:
+        if not flydsl_norm_supports(x.shape[-1]):
             return self.forward_native(x, shift, scale)
 
         result = flydsl_norm_scale_shift(
