@@ -517,7 +517,7 @@ def test_hip_pure_cpp_module_needs_no_gpu_probe(monkeypatch):
     for module in (arch, toolchain, cache):
         monkeypatch.setattr(module, "is_hip_runtime", lambda: True)
         monkeypatch.setattr(module, "is_sail_runtime", lambda: False)
-    monkeypatch.setattr(arch, "rocm_gcn_arch_name", probe_fails)
+    monkeypatch.setattr(arch, "rocm_uses_fp8_fnuz", probe_fails)
     monkeypatch.setattr(toolchain, "gpu_arch_name", probe_fails)
     monkeypatch.setattr(
         toolchain, "device_compiler_path", lambda: "/opt/rocm/bin/hipcc"
