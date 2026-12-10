@@ -856,7 +856,7 @@ impl DispatchFinishTime {
 
 /// Python's `SessionParams`: where a turn sits in its session. Positional on
 /// the wire (`array_like=True`): `[id, rid, offset, replace,
-/// drop_previous_output]`.
+/// drop_previous_output, share_history]`.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionParams {
@@ -870,6 +870,9 @@ pub struct SessionParams {
     pub replace: Option<bool>,
     /// Drop the previous turn's generated tokens from the context.
     pub drop_previous_output: Option<bool>,
+    /// Every turn of a streaming session puts the session's history into the
+    /// prefix cache; otherwise only its first prompt is shared.
+    pub share_history: Option<bool>,
 }
 
 impl SessionParams {
@@ -890,12 +893,13 @@ impl SessionParams {
 impl serde::Serialize for SessionParams {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut tuple = serializer.serialize_tuple(5)?;
+        let mut tuple = serializer.serialize_tuple(6)?;
         tuple.serialize_element(&self.id)?;
         tuple.serialize_element(&self.rid)?;
         tuple.serialize_element(&self.offset)?;
         tuple.serialize_element(&self.replace)?;
         tuple.serialize_element(&self.drop_previous_output)?;
+        tuple.serialize_element(&self.share_history)?;
         tuple.end()
     }
 }
@@ -1621,7 +1625,7 @@ mod tests {
     /// top-level `session_id`; an unknown key or a non-object is a 400.
     #[test]
     fn session_params_are_parsed_and_keep_the_clients_rid() {
-        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true}}"#;
+        let body = r#"{"rid": "turn-2", "input_ids": [], "session_params": {"id": "s", "rid": "turn-1", "offset": -1, "drop_previous_output": true, "share_history": true}}"#;
         let (ps, _) = requests(body).unwrap();
         assert_eq!(
             ps[0].rid.as_str(),
@@ -1636,6 +1640,7 @@ mod tests {
                 offset: Some(-1),
                 replace: None,
                 drop_previous_output: Some(true),
+                share_history: Some(true),
             })
         );
         assert_eq!(ps[0].input_ids.as_deref(), Some([].as_slice()));
