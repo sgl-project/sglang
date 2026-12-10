@@ -282,6 +282,84 @@ class TestDeepGemmUE8M0Requant(CustomTestCase):
         self.assertEqual(out_s.shape, (6, 2, 2))
         self.assertTrue(bool((base.view(torch.uint8) == 9).all()))
 
+    def test_grouped_requant_keeps_weights_and_scales_consistent_on_failure(self):
+        n = k = 256
+        num_groups = 40
+        step = max(1, min(32, (64 << 20) // (n * k * 14)))
+        gen = torch.Generator().manual_seed(0)
+        raw_bf16 = (torch.rand((num_groups, n, k), generator=gen) - 0.5).to(
+            torch.bfloat16
+        ) * 3.0
+        # Build non-power-of-two FP32 block scales so requant visibly changes scales.
+        orig_scales = torch.full((num_groups, 2, 2), 0.015, dtype=torch.float32)
+        orig_w = (raw_bf16.float() / 0.015).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        weight = torch.nn.Parameter(orig_w.clone(), requires_grad=False)
+        scales = torch.nn.Parameter(orig_scales.clone(), requires_grad=False)
+        scales.format_ue8m0 = False
+
+        real_quant = fp8_utils.quant_weight_ue8m0
+        with patch.object(
+            fp8_utils, "transform_scale_ue8m0", side_effect=_identity_scale
+        ):
+            ref_w, ref_s = fp8_utils.requant_weight_ue8m0(
+                orig_w, orig_scales, BLOCK_SIZE
+            )
+        calls = 0
+
+        def fail_on_second_batch(weight_dequant, weight_block_size):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected batch failure")
+            return real_quant(weight_dequant, weight_block_size)
+
+        with (
+            patch.object(
+                fp8_utils, "quant_weight_ue8m0", side_effect=fail_on_second_batch
+            ),
+            patch.object(
+                fp8_utils, "transform_scale_ue8m0", side_effect=_identity_scale
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "injected batch failure"):
+                fp8_utils.requant_weight_ue8m0_inplace(weight, scales, BLOCK_SIZE)
+
+        self.assertFalse(scales.format_ue8m0)
+        self.assertEqual(scales.data.dtype, torch.float32)
+        self.assertEqual(scales.data.shape, (num_groups, 2, 2))
+        # Completed batch updated both weights and unpacked FP32 scales together.
+        self.assertTrue(
+            bool(
+                (
+                    weight.data[:step].view(torch.uint8)
+                    == ref_w[:step].view(torch.uint8)
+                ).all()
+            )
+        )
+        self.assertTrue(bool(torch.equal(scales.data[:step], ref_s[:step])))
+        self.assertFalse(bool(torch.equal(scales.data[:step], orig_scales[:step])))
+        # Untouched batches kept their original weights and scales.
+        self.assertTrue(
+            bool(
+                (
+                    weight.data[step:].view(torch.uint8)
+                    == orig_w[step:].view(torch.uint8)
+                ).all()
+            )
+        )
+        self.assertTrue(bool(torch.equal(scales.data[step:], orig_scales[step:])))
+
+        # Retrying after the transient failure succeeds and matches a clean run.
+        with patch.object(
+            fp8_utils, "transform_scale_ue8m0", side_effect=_identity_scale
+        ):
+            fp8_utils.requant_weight_ue8m0_inplace(weight, scales, BLOCK_SIZE)
+
+        self.assertTrue(
+            bool((weight.data.view(torch.uint8) == ref_w.view(torch.uint8)).all())
+        )
+        self.assertTrue(bool(torch.equal(scales.data, ref_s)))
+
     def test_per_block_cast_padding_free_path_is_bit_identical(self):
         x = (torch.rand((256, 256), dtype=torch.bfloat16) - 0.5) * 6.0
         out, sf = fp8_utils.per_block_cast_to_fp8(x)

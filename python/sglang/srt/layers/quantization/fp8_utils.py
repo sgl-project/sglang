@@ -2899,11 +2899,12 @@ def requant_weight_ue8m0_inplace(weight, weight_scale_inv, weight_block_size):
     assert isinstance(weight_scale_inv, torch.nn.Parameter)
 
     same_device = weight.device == weight_scale_inv.device
-    # `weight.to(...)` below is a private staging buffer, so requantizing either
-    # source in place never writes through to storage owned by another device.
-    src = weight.data if same_device else weight.to(weight_scale_inv.device)
+    # When weights are offloaded to another device, clone scales alongside the
+    # staged weight copy so a mid-requant failure leaves both parameters intact.
+    src_w = weight.data if same_device else weight.to(weight_scale_inv.device)
+    src_s = weight_scale_inv.data if same_device else weight_scale_inv.data.clone()
     new_weight, new_weight_scale_inv = requant_weight_ue8m0(
-        src, weight_scale_inv, weight_block_size, inplace=True
+        src_w, src_s, weight_block_size, inplace=True
     )
 
     if not same_device or new_weight.data_ptr() != weight.data.data_ptr():
@@ -3004,12 +3005,26 @@ def _requant_weight_ue8m0_grouped(
         # Empty expert-parallel shard: nothing to requantize, nothing to pack.
         return weight, weight_scale_inv
 
+    expected_scale_shape = (
+        num_groups,
+        ceil_div(n, weight_block_size[0]),
+        ceil_div(k, weight_block_size[1]),
+    )
     # The UE8M0 packed-scale layout is a Blackwell (SM100 / SM120 / SM121)
     # DeepGEMM path; SM90 keeps FP32 block scales. Reuse the caller's storage
-    # only for genuine C-contiguous e4m3fn weights, so ROCm's e4m3fnuz and
-    # strided views keep the allocating path.
+    # only for contiguous e4m3fn weights paired with matching contiguous FP32
+    # scales so each batch commits both in lockstep; if a later batch fails,
+    # completed and untouched experts both stay consistent in the unpacked FP32
+    # layout.
     reuse_inplace = (
-        inplace and w_groups.is_contiguous() and w_groups.dtype == torch.float8_e4m3fn
+        inplace
+        and weight.is_contiguous()
+        and not weight.requires_grad
+        and weight.dtype == torch.float8_e4m3fn
+        and weight_scale_inv.is_contiguous()
+        and not weight_scale_inv.requires_grad
+        and weight_scale_inv.dtype == torch.float32
+        and s_groups.shape == expected_scale_shape
     )
 
     # `block_quant_dequant` peaks at 14 B/elem, so batching experts into a
@@ -3021,7 +3036,7 @@ def _requant_weight_ue8m0_grouped(
         step = 1
 
     out_w = w_groups if reuse_inplace else None
-    out_s = None
+    out_s = s_groups if reuse_inplace else None
     for start in range(0, num_groups, step):
         stop = min(start + step, num_groups)
         weight_dequant = block_quant_dequant(
@@ -3038,10 +3053,9 @@ def _requant_weight_ue8m0_grouped(
             out_s = torch.empty(
                 (num_groups, *s_g.shape[1:]), dtype=s_g.dtype, device=s_g.device
             )
-            if out_w is None:
-                out_w = torch.empty(
-                    (num_groups, *w_g.shape[1:]), dtype=w_g.dtype, device=w_g.device
-                )
+            out_w = torch.empty(
+                (num_groups, *w_g.shape[1:]), dtype=w_g.dtype, device=w_g.device
+            )
         out_w[start:stop] = w_g
         out_s[start:stop] = s_g
 
