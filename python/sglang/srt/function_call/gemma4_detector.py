@@ -280,8 +280,11 @@ class Gemma4Detector(BaseFormatDetector):
                     func_name = inner[5:brace]
                     args_content = inner[brace + 1 :]
                     match_idx = _find_matching_brace(args_content)
+                    # An unbalanced call still ends with its own closing brace.
                     args_str = (
-                        args_content[:match_idx] if match_idx != -1 else args_content
+                        args_content[:match_idx]
+                        if match_idx != -1
+                        else args_content.rstrip().removesuffix("}")
                     )
                     results.append((func_name, args_str))
             search_from = end + len(TOOL_CALL_END)

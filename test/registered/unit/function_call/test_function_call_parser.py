@@ -6140,6 +6140,16 @@ class TestGemma4Detector(CustomTestCase):
                 parsed = self.detector.detect_and_parse(text, self.tools)
                 self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
 
+    def test_unbalanced_call_drops_its_closing_brace(self):
+        for args, expected in (
+            ("location:foo{bar,unit:5", {"location": "foo{bar", "unit": 5}),
+            ('location:Enter name:<|"|>', {"location": "Enter name:"}),
+        ):
+            with self.subTest(args=args):
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|>"
+                parsed = Gemma4Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
     def test_parse_streaming_increment(self):
         chunks = [
             "Some text ",
