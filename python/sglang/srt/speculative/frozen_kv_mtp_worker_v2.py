@@ -35,7 +35,7 @@ from sglang.srt.configs.model_execution import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
@@ -377,9 +377,9 @@ class FrozenKVMTPDraftWorker(EagleDraftWorkerBase, TpModelWorker):
         # Even a one-step frozen draft runs the assistant seed forward.
         if cuda_graph_fully_disabled() or self.speculative_num_steps <= 0:
             return
-        if self.target_worker.device != "cuda":
+        if self.target_worker.device not in ("cuda", "xpu"):
             logger.info(
-                "Frozen-KV MTP draft CUDA graph is only supported on CUDA; "
+                "Frozen-KV MTP draft graph is only supported on CUDA and XPU; "
                 "running the draft loop eagerly on %s.",
                 self.target_worker.device,
             )
@@ -749,14 +749,21 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
             self._draft_worker.draft_attn_backend,
         )
 
-    def forward_batch_generation(self, batch: ScheduleBatch, on_publish=None):
+    def forward_batch_generation(
+        self,
+        batch: ScheduleBatch,
+        on_publish=None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ):
         # Mirrors EAGLEWorkerV2.forward_batch_generation; the only frozen-specific
         # change is the idle draft-input (FrozenKVMTPDraftInput + recurrent hidden
         # size). The draft / seed-based draft-extend hooks are FrozenKVMTPDraftWorker's.
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             # Target prefill (frozen is never standalone -> capture FULL hidden).
             batch_output = self.target_worker.forward_batch_generation(
-                batch, capture_hidden_mode=CaptureHiddenMode.FULL
+                batch,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                pp_proxy_tensors=pp_proxy_tensors,
             )
 
             # Spec_v2 convention: batch.seq_lens = length BEFORE this iter's tokens.
@@ -793,7 +800,10 @@ class FrozenKVMTPWorkerV2(EAGLEWorkerV2):
                 verify_input = self.draft_worker.draft(batch)
             assert verify_input.is_verify_input()
             batch.spec_info = verify_input
-            batch_output = self.verify(batch)
+            batch_output = self.verify(
+                batch,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
             # Publish before draft-extend so the fence is at verify-end.
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
