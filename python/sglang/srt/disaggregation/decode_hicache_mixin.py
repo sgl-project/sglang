@@ -256,6 +256,7 @@ class DecodeHiCacheTransferMixin:
                     best_match_node=rematch.best_match_node,
                     host_hit_length=rematch.host_hit_length,
                     req=dr.req,
+                    min_load_back_tokens=1,
                 )
             )
         finally:

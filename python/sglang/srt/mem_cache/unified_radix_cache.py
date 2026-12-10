@@ -2776,6 +2776,7 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         mem_quota: Optional[int] = None,
         req=None,
+        min_tokens: Optional[int] = None,
     ) -> bool:
         """Load evicted KV data from host back to device (H→D)."""
         if self.cache_controller is None:
@@ -2802,6 +2803,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 result=result,
                 ancestor_lock_params=ancestor_lock_params,
                 host_anchor_params=host_anchor_params,
+                min_tokens=min_tokens,
             )
             return success
         finally:
@@ -2817,6 +2819,7 @@ class UnifiedRadixCache(BasePrefixCache):
         result: IncLockRefResult,
         ancestor_lock_params: DecLockRefParams,
         host_anchor_params: DecLockRefParams,
+        min_tokens: Optional[int] = None,
     ) -> bool:
         # Build the KV + per-component aux transfers.
         kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
@@ -2827,10 +2830,14 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Skip if there is nothing to load, or if the Full-KV transfer is too
         # small / exceeds memory quota. Aux transfers should still run even
-        # when the Full-KV load is skipped by thresholding. max(1, ...): an
-        # entirely empty spec (e.g. foreign-pin rejection) must never report
-        # success, even at load_back_threshold <= 0.
-        if (kv_tokens < max(1, self.load_back_threshold) and not comp_xfers) or (
+        # when the Full-KV load is skipped by thresholding. Promised PD decode
+        # restores pass min_tokens=1 so short L2 hits (< load_back_threshold)
+        # still load instead of failing prefill/decode coordination. max(1, ...):
+        # an entirely empty spec must never report success.
+        threshold = max(
+            1, self.load_back_threshold if min_tokens is None else min_tokens
+        )
+        if (kv_tokens < threshold and not comp_xfers) or (
             mem_quota is not None and kv_tokens + result.delta > mem_quota
         ):
             self.dec_lock_ref(node_id, ancestor_lock_params)
@@ -5188,7 +5195,12 @@ class UnifiedRadixCache(BasePrefixCache):
                 and best_match_node_id in self.ongoing_load_back
             ):
                 return None
-            if self.load_back(best_match_node_id, mem_quota, req=req):
+            if self.load_back(
+                best_match_node_id,
+                mem_quota,
+                req=req,
+                min_tokens=params.min_load_back_tokens,
+            ):
                 req.load_back_refusals = 0
                 new_indices = self.tree_core.collect_full_device_indices(
                     best_match_node_id, last_best_match_device_node_id

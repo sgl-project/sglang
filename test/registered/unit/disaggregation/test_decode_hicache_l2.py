@@ -25,6 +25,7 @@ from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
+    InitLoadBackParams,
     InsertParams,
     MatchPrefixParams,
 )
@@ -354,6 +355,192 @@ def _tp_restore_worker(rank, store):
     finally:
         case.doCleanups()
         dist.destroy_process_group()
+
+
+class TestDecodeHiCacheShortLoadBack(CustomTestCase):
+    """Promised 1..9-token L2 restores in PD Decode must succeed below load_back_threshold."""
+
+    def _make_setup(self, page_size: int):
+        allocator = TokenToKVPoolAllocator(
+            size=256, dtype=torch.float32, device="cpu", kvcache=None, need_sort=False
+        )
+        pool = ReqToTokenPool(
+            size=8, row_width=256, device="cpu", enable_memory_saver=False
+        )
+        cache = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                tree_core_backend="python",
+                req_to_token_pool=pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=page_size,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+        controller = _CPUController(allocator)
+        cache.cache_controller = controller
+        cache.components[
+            ComponentType.FULL
+        ]._full_kv_pool_host = controller.mem_pool_host
+        cache.tree_core.set_hicache_enabled()
+        cache.load_back_threshold = 10
+        queue = _Queue(cache)
+        return allocator, pool, cache, controller, queue
+
+    @staticmethod
+    def _insert_node(cache, allocator, tokens, length):
+        key = RadixKey(tokens[:length])
+        slots = allocator.alloc(length)
+        res = cache.insert(InsertParams(key=key, value=slots))
+        allocator.free(slots[: res.prefix_len])
+        return cache.match_prefix(MatchPrefixParams(key=key)).last_device_node
+
+    @staticmethod
+    def _complete_loads(cache, controller):
+        for ack in controller.ack_load_queue:
+            ack.finish_event.done = True
+        cache.loading_check()
+
+    def test_short_promised_l2_restore_succeeds_for_small_page_sizes(self):
+        for page_size, l1_len, l2_len in ((1, 4, 5), (1, 0, 8), (4, 0, 8), (4, 4, 8)):
+            with self.subTest(page_size=page_size, l1_len=l1_len, l2_len=l2_len):
+                allocator, _, cache, controller, queue = self._make_setup(page_size)
+                tokens = array("q", range(64))
+                total_prefix = l1_len + l2_len
+                holder = (
+                    cache.lock(self._insert_node(cache, allocator, tokens, l1_len))
+                    if l1_len > 0
+                    else None
+                )
+                full_node = self._insert_node(cache, allocator, tokens, total_prefix)
+                cache._execute_and_commit_kv_backup(
+                    cache.tree_core.build_backup_kv_action(full_node)
+                )
+                cache.writing_check()
+                cache.evict(EvictParams(num_tokens=64))
+
+                req = Req(
+                    rid=f"short-{page_size}-{l1_len}-{l2_len}",
+                    origin_input_text="",
+                    origin_input_ids=tokens[: total_prefix + 8],
+                    sampling_params=SamplingParams(max_new_tokens=4),
+                )
+                req.kv.req_pool_idx = 0
+                res = match_kv_cache(req, cache, req.origin_input_ids)
+                req.lock = cache.lock(res.last_device_node)
+                pm = queue._build_decode_prefix_match(req, res)
+                self.assertEqual(pm.l1_prefix_len, l1_len)
+                self.assertEqual(pm.l2_host_hit_length, l2_len)
+
+                dr = DecodeRequest(
+                    req=req,
+                    kv_receiver=SimpleNamespace(poll=lambda: KVPoll.Success),
+                    prefix_match=pm,
+                )
+                queue._process_hicache_local_restores([dr])
+                self.assertEqual(
+                    HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Transferring
+                )
+                self._complete_loads(cache, controller)
+                queue._process_hicache_local_restores([dr])
+                self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.READY)
+                self.assertEqual(
+                    HiCacheRestoreGatedKVReceiver(dr).poll(), KVPoll.Success
+                )
+                queue._commit_hicache_local_restore_to_req(dr)
+                self.assertEqual(req.prefix_len, total_prefix)
+                cache.unlock(req.lock)
+                if holder is not None:
+                    cache.unlock(holder)
+                cache.sanity_check()
+
+    def test_opportunistic_prefill_still_skips_below_threshold_while_promised_shrink_succeeds(
+        self,
+    ):
+        allocator, _, cache, controller, queue = self._make_setup(1)
+        tokens = array("q", range(64))
+
+        node20 = self._insert_node(cache, allocator, tokens, 20)
+        cache._execute_and_commit_kv_backup(
+            cache.tree_core.build_backup_kv_action(node20)
+        )
+        cache.writing_check()
+        cache.evict(EvictParams(num_tokens=64))
+
+        req_pd = Req(
+            rid="pd-shrink",
+            origin_input_text="",
+            origin_input_ids=tokens[:32],
+            sampling_params=SamplingParams(max_new_tokens=4),
+        )
+        req_pd.kv.req_pool_idx = 0
+        m_pd = match_kv_cache(req_pd, cache, req_pd.origin_input_ids)
+        req_pd.lock = cache.lock(m_pd.last_device_node)
+        pm_pd = queue._build_decode_prefix_match(req_pd, m_pd)
+        self.assertEqual(pm_pd.l2_host_hit_length, 20)
+        dr_pd = DecodeRequest(
+            req=req_pd,
+            kv_receiver=SimpleNamespace(poll=lambda: KVPoll.Success),
+            prefix_match=pm_pd,
+        )
+
+        # Populate 15 L1 tokens first so remaining promised L2 gap shrinks to 5 (< 10).
+        hold15 = cache.lock(self._insert_node(cache, allocator, tokens, 15))
+        queue._process_hicache_local_restores([dr_pd])
+        self.assertEqual(
+            HiCacheRestoreGatedKVReceiver(dr_pd).poll(), KVPoll.Transferring
+        )
+        self._complete_loads(cache, controller)
+        queue._process_hicache_local_restores([dr_pd])
+        self.assertEqual(dr_pd.hicache_restore_status, HiCacheRestoreResult.READY)
+        self.assertEqual(HiCacheRestoreGatedKVReceiver(dr_pd).poll(), KVPoll.Success)
+        queue._commit_hicache_local_restore_to_req(dr_pd)
+        self.assertEqual(req_pd.prefix_len, 20)
+
+        cache.unlock(req_pd.lock)
+        cache.unlock(hold15)
+        cache.evict(EvictParams(num_tokens=64))
+        distinct_tokens = array("q", range(1000, 1064))
+        n8 = self._insert_node(cache, allocator, distinct_tokens, 8)
+        cache._execute_and_commit_kv_backup(cache.tree_core.build_backup_kv_action(n8))
+        cache.writing_check()
+        cache.evict(EvictParams(num_tokens=64))
+
+        req_prefill = Req(
+            rid="prefill-short",
+            origin_input_text="",
+            origin_input_ids=distinct_tokens[:16],
+            sampling_params=SamplingParams(max_new_tokens=4),
+        )
+        mp = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(distinct_tokens[:16]), req=req_prefill)
+        )
+        self.assertEqual(mp.device_prefix_len, 0)
+        self.assertEqual(mp.host_hit_length, 8)
+        req_prefill.last_node = mp.last_device_node
+        loaded_prefill, _ = cache.init_load_back(
+            InitLoadBackParams(
+                best_match_node=mp.best_match_node,
+                host_hit_length=mp.host_hit_length,
+                req=req_prefill,
+            )
+        )
+        self.assertEqual(loaded_prefill, 0)
+
+        # Explicit min_load_back_tokens=1 loads the exact 8-token span and drains cleanly.
+        loaded_promised, _ = cache.init_load_back(
+            InitLoadBackParams(
+                best_match_node=mp.best_match_node,
+                host_hit_length=mp.host_hit_length,
+                req=req_prefill,
+                min_load_back_tokens=1,
+            )
+        )
+        self.assertEqual(loaded_promised, 8)
+        self.assertGreaterEqual(cache.ready_to_load_host_cache(), 0)
+        self._complete_loads(cache, controller)
+        self.assertFalse(cache.ongoing_load_back)
+        cache.sanity_check()
 
 
 if __name__ == "__main__":
