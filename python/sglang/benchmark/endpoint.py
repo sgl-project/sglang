@@ -2,6 +2,7 @@
 
 Owns the launch-vs-connect decision in one place: a benchmark only needs a base
 URL, which comes either from a server we launch or one already running.
+Launched servers are cleaned up if startup fails or is interrupted.
 """
 
 import dataclasses
@@ -74,23 +75,27 @@ def launch_or_reuse_server(launch_server_func: Callable, server_args: ServerArgs
             server_args,
         ),
     )
-    proc.start()
-
-    start_time = time.time()
-    while time.time() - start_time < DEFAULT_TIMEOUT:
-        # Fail fast if the server died during startup (e.g. OOM).
-        if not proc.is_alive():
-            raise RuntimeError(
-                f"Server process exited during startup (exit code "
-                f"{proc.exitcode}); see the traceback above for the cause."
-            )
-        if server_is_up(base_url):
-            return proc, base_url
-        time.sleep(10)
-
-    # Timed out: kill the half-started server so it does not linger as an orphan.
-    kill_process_tree(proc.pid)
-    raise TimeoutError("Server failed to start within the timeout period.")
+    try:
+        proc.start()
+        deadline = time.monotonic() + DEFAULT_TIMEOUT
+        while True:
+            # Fail fast if the server died during startup (e.g. OOM).
+            if not proc.is_alive():
+                raise RuntimeError(
+                    f"Server process exited during startup (exit code "
+                    f"{proc.exitcode}); see the traceback above for the cause."
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Server failed to start within the timeout period.")
+            if server_is_up(base_url, timeout=min(5, remaining)):
+                return proc, base_url
+            time.sleep(min(10, max(0, deadline - time.monotonic())))
+    except BaseException:
+        # Ownership transfers to the caller only after readiness succeeds.
+        if proc.pid is not None:
+            kill_process_tree(proc.pid)
+        raise
 
 
 @dataclasses.dataclass
