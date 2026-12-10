@@ -6,6 +6,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
     get_schedule,
+    get_spec,
     mamba_cache_chunk_size,
     mamba_checkpoint_grid,
     mamba_track_grid,
@@ -1251,10 +1252,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         cow_src_tensors = []
         cow_dst_tensors = []
         clear_tensors = []
-        # A pure prefill-only block-bidirectional question batch that hit every
-        # state block never decodes and never caches past bidir_prefix_len, so
-        # kernels supporting inplace_update=False can read the pinned source
-        # SSM slot directly instead of copying and discarding a working slot.
+        # A pure single-step (max_new_tokens <= 1) block-bidirectional question
+        # batch that hit every state block never decodes and never caches past
+        # bidir_prefix_len, so kernels supporting inplace_update=False can read
+        # the pinned source SSM slot directly instead of copying and discarding
+        # a working slot. Skip under PD disaggregation (prefill transfers the
+        # working slot) and speculative decoding.
         has_mamba_tracking = (
             any(self.mamba_prefill_track_mask_cpu)
             if self.mamba_prefill_track_mask_cpu is not None
@@ -1267,18 +1270,33 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.forward_mode == ForwardMode.EXTEND
             and self.has_bidir_reqs
             and not has_mamba_tracking
+            and get_disagg().disaggregation_mode == "null"
+            and get_spec().speculative_algorithm is None
             and len(reqs) > 0
         )
         for req in reqs:
             if req.kv.mamba_cow_src_index is not None:
-                if all_readonly_ssm and not (
-                    req.bidir_prefix_len > 0
-                    and len(req.origin_input_ids) > req.bidir_prefix_len
-                    and not req.output_ids
-                    and req.is_prefill_only
-                    and req.prefix_len == req.bidir_prefix_len
-                ):
-                    all_readonly_ssm = False
+                if all_readonly_ssm:
+                    max_new_tokens = (
+                        0
+                        if req.is_prefill_only
+                        else getattr(
+                            getattr(req, "sampling_params", None),
+                            "max_new_tokens",
+                            None,
+                        )
+                    )
+                    if not (
+                        req.bidir_prefix_len > 0
+                        and len(req.origin_input_ids) > req.bidir_prefix_len
+                        and not req.output_ids
+                        and max_new_tokens is not None
+                        and max_new_tokens <= 1
+                        and getattr(req, "beam_group", None) is None
+                        and getattr(req, "session", None) is None
+                        and req.prefix_len == req.bidir_prefix_len
+                    ):
+                        all_readonly_ssm = False
                 cow_src_tensors.append(req.kv.mamba_cow_src_index)
                 cow_dst_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
                 req.kv.mamba_cow_src_index = None

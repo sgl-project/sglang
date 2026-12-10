@@ -2219,7 +2219,7 @@ class ModelRunner:
         ).reset_new_rows()
 
     def _maybe_execute_deferred_mamba_cow_and_clear(
-        self, forward_batch: ForwardBatch
+        self, forward_batch: ForwardBatch, *, allow_readonly_ssm: bool = True
     ) -> None:
         """Run deferred clear/COW on the forward stream, before the mamba layers
         read the pool, so the copies don't race the scheduler copy stream.
@@ -2268,7 +2268,8 @@ class ModelRunner:
                 src_ids = state_ids.ids(forward_batch.mamba_cow_src_indices)
                 dst_ids = state_ids.ids(forward_batch.mamba_cow_dst_indices)
                 if (
-                    forward_batch.mamba_readonly_ssm_indices is not None
+                    allow_readonly_ssm
+                    and forward_batch.mamba_readonly_ssm_indices is not None
                     and state.supports_copy_conv
                     and getattr(self.attn_backend, "supports_readonly_ssm_extend", None)
                     is not None
@@ -2356,15 +2357,7 @@ class ModelRunner:
             # depend on.
             self._prepare_eager_forward_batch(forward_batch)
 
-            # Deferred mamba COW/clear on the forward stream, before the extend
-            # dispatch below reads the pool.
-            self._maybe_execute_deferred_mamba_cow_and_clear(forward_batch)
-
-            dwdp_mgr = get_global_dwdp_manager()
-            if dwdp_mgr is not None:
-                dwdp_mgr.prefetch_first_layers()
-
-            if (
+            use_prefill_graph = (
                 forward_batch.forward_mode.is_extend(include_draft_extend_v2=True)
                 and not isinstance(self.prefill_cuda_graph_runner, EagerRunner)
                 and self.prefill_cuda_graph_runner is not None
@@ -2373,7 +2366,20 @@ class ModelRunner:
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )
-            ):
+            )
+
+            # Deferred mamba COW/clear on the forward stream, before the extend
+            # dispatch below reads the pool. Captured prefill graphs execute
+            # GDN against working slots, so disable read-only SSM borrow there.
+            self._maybe_execute_deferred_mamba_cow_and_clear(
+                forward_batch, allow_readonly_ssm=not use_prefill_graph
+            )
+
+            dwdp_mgr = get_global_dwdp_manager()
+            if dwdp_mgr is not None:
+                dwdp_mgr.prefetch_first_layers()
+
+            if use_prefill_graph:
                 # Prefill cuda graph (piecewise).
                 kwargs = self._extend_forward_kwargs(forward_batch, pp_proxy_tensors)
                 category = (

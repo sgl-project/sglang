@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -12,6 +13,9 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.server_args import ServerArgs
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -24,14 +28,22 @@ def _req(
     input_len=80,
     prefix_len=64,
     is_prefill_only=True,
+    max_new_tokens=None,
     output_ids=(),
+    beam_group=None,
+    session=None,
 ):
+    if max_new_tokens is None:
+        max_new_tokens = 0 if is_prefill_only else 2
     return SimpleNamespace(
         bidir_prefix_len=bidir_prefix_len,
         origin_input_ids=list(range(input_len)),
         prefix_len=prefix_len,
         is_prefill_only=is_prefill_only,
+        sampling_params=SimpleNamespace(max_new_tokens=max_new_tokens),
         output_ids=list(output_ids),
+        beam_group=beam_group,
+        session=session,
         kv=SimpleNamespace(
             mamba_cow_src_index=(
                 torch.tensor([src_slot], dtype=torch.int32)
@@ -64,21 +76,43 @@ def _batch(
 
 
 class TestBidirReadonlyMambaSSM(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
     def test_pure_cached_question_batch_enables_readonly_ssm(self):
-        # Both no_buffer (track_mask=None) and extra_buffer (all-False track mask)
+        # Both no_buffer (track_mask=None) and extra_buffer (all-False track mask),
+        # and both max_new_tokens=0 and single-step max_new_tokens=1 scoring,
         # must enable read-only SSM borrow on pure cached-state question batches.
-        for name, extra in (
-            ("no_buffer", {}),
+        for name, extra, req_kwargs in (
+            ("no_buffer_mnt0", {}, {}),
             (
-                "extra_buffer_all_false",
+                "no_buffer_mnt1",
+                {},
+                {"is_prefill_only": False, "max_new_tokens": 1},
+            ),
+            (
+                "extra_buffer_all_false_mnt0",
                 {
                     "track_mask": torch.zeros(4, dtype=torch.bool),
                     "track_mask_cpu": [False, False, False, False],
                 },
+                {},
+            ),
+            (
+                "extra_buffer_all_false_mnt1",
+                {
+                    "track_mask": torch.zeros(4, dtype=torch.bool),
+                    "track_mask_cpu": [False, False, False, False],
+                },
+                {"is_prefill_only": False, "max_new_tokens": 1},
             ),
         ):
             with self.subTest(name):
-                reqs = [_req(src_slot=5, dst_slot=10 + i) for i in range(4)]
+                reqs = [
+                    _req(src_slot=5, dst_slot=10 + i, **req_kwargs) for i in range(4)
+                ]
                 b = _batch(**extra)
                 b._collect_deferred_mamba_cow_and_clear(reqs)
                 self.assertIsNotNone(b.mamba_readonly_ssm_indices)
@@ -111,7 +145,18 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
     def test_ineligible_batches_fall_back_to_full_cow(self):
         cases = {
             "state_only_prefill": (_batch(), [_req(input_len=64)]),
-            "generates_tokens": (_batch(), [_req(is_prefill_only=False)]),
+            "generates_two_tokens": (
+                _batch(),
+                [_req(is_prefill_only=False, max_new_tokens=2)],
+            ),
+            "beam_group": (
+                _batch(),
+                [_req(is_prefill_only=False, max_new_tokens=1, beam_group=object())],
+            ),
+            "session": (
+                _batch(),
+                [_req(is_prefill_only=False, max_new_tokens=1, session=object())],
+            ),
             "partial_state_hit": (_batch(), [_req(prefix_len=32)]),
             "causal_req": (_batch(), [_req(bidir_prefix_len=-1)]),
             "has_output_ids": (_batch(), [_req(output_ids=[1])]),
@@ -139,6 +184,104 @@ class TestBidirReadonlyMambaSSM(CustomTestCase):
             with self.subTest(name):
                 b._collect_deferred_mamba_cow_and_clear(reqs)
                 self.assertIsNone(b.mamba_readonly_ssm_indices)
+
+        for mode in ("prefill", "decode"):
+            with (
+                self.subTest(disagg=mode),
+                patch(
+                    "sglang.srt.managers.schedule_batch.get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=mode),
+                ),
+            ):
+                b = _batch()
+                b._collect_deferred_mamba_cow_and_clear([_req()])
+                self.assertIsNone(b.mamba_readonly_ssm_indices)
+
+        with patch(
+            "sglang.srt.managers.schedule_batch.get_spec",
+            return_value=SimpleNamespace(speculative_algorithm="DFLASH"),
+        ):
+            b = _batch()
+            b._collect_deferred_mamba_cow_and_clear(
+                [_req(is_prefill_only=False, max_new_tokens=1)]
+            )
+            self.assertIsNone(b.mamba_readonly_ssm_indices)
+
+    def test_model_runner_disables_readonly_ssm_when_prefill_graph_replays(self):
+        for can_run_graph in (True, False):
+            with self.subTest(can_run_graph=can_run_graph):
+                mr = ModelRunner.__new__(ModelRunner)
+                mr.device = "cpu"
+                mr.is_draft_worker = False
+                mr.model = SimpleNamespace()
+                mr.decode_cuda_graph_runner = None
+                mr.hisparse_coordinator = None
+                mr.uocr_greedy_graph = None
+                mr.device_timer = None
+                mr.pp_group = SimpleNamespace(is_last_rank=True)
+                mr._prepare_eager_forward_batch = MagicMock()
+                mr._extend_forward_kwargs = MagicMock(return_value={})
+                state = SimpleNamespace(
+                    ckpt_pool=None,
+                    supports_copy_conv=True,
+                    own_state=None,
+                    copy=MagicMock(),
+                    copy_conv=MagicMock(),
+                )
+                mr.token_to_kv_pool_allocator = SimpleNamespace(state=state)
+                mr.req_to_token_pool = SimpleNamespace(
+                    holds_state_slots=True, state_sub_pool="mamba"
+                )
+                mr.runner_ids = SimpleNamespace(
+                    state_ids=lambda _sub: SimpleNamespace(ids=lambda x: x)
+                )
+                mr.token_to_kv_pool = SimpleNamespace(
+                    layer_router=SimpleNamespace(wait_for_part=MagicMock())
+                )
+                mr.attn_backend = SimpleNamespace(
+                    supports_readonly_ssm_extend=lambda _fb: True
+                )
+                mr.prefill_cuda_graph_runner = SimpleNamespace(
+                    can_run_graph=lambda _fb: can_run_graph,
+                    execute=MagicMock(return_value="graph_out"),
+                )
+                mr.eager_runner = SimpleNamespace(
+                    execute=MagicMock(return_value="eager_out")
+                )
+
+                fb = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    mamba_clear_indices=None,
+                    mamba_cow_src_indices=torch.tensor([5], dtype=torch.int32),
+                    mamba_cow_dst_indices=torch.tensor([10], dtype=torch.int32),
+                    mamba_readonly_ssm_indices=torch.tensor([5], dtype=torch.int32),
+                    token_indices_to_pool=None,
+                    global_num_tokens_cpu=None,
+                    moe_num_token_non_padded=None,
+                    moe_dp_real_rows=None,
+                )
+                with (
+                    patch(
+                        "sglang.srt.model_executor.model_runner.get_global_dwdp_manager",
+                        return_value=None,
+                    ),
+                    patch(
+                        "sglang.srt.model_executor.model_runner._prefill_cuda_graph_allows_context_parallel",
+                        return_value=True,
+                    ),
+                ):
+                    out = mr._forward_raw(fb, pp_proxy_tensors=None)
+
+                if can_run_graph:
+                    self.assertTrue(out.can_run_graph)
+                    self.assertIsNone(fb.mamba_readonly_ssm_indices)
+                    state.copy.assert_called_once()
+                    state.copy_conv.assert_not_called()
+                else:
+                    self.assertFalse(out.can_run_graph)
+                    self.assertIsNotNone(fb.mamba_readonly_ssm_indices)
+                    state.copy_conv.assert_called_once()
+                    state.copy.assert_not_called()
 
 
 if __name__ == "__main__":
