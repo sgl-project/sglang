@@ -22,7 +22,6 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update as causal_conv1d_update_triton,
 )
 from sglang.srt.configs.lfm2 import Lfm2Config
-from sglang.srt.distributed import get_pp_group
 from sglang.srt.layers.attention.mamba.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -39,6 +38,8 @@ from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
+from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -51,7 +52,6 @@ from sglang.srt.model_loader.weight_utils import (
     sharded_weight_loader,
 )
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import add_prefix, make_layers, set_weight_attrs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.linear.short_conv_backend import (
@@ -240,10 +240,13 @@ def shortconv_target_verify(
     )
     bs = meta.cache_indices.shape[0]
     Bx_reshaped = Bx.view(bs, draft_token_num, -1).transpose(1, 2)
-    if conv._intermediate_state_indices.shape[0] < bs:
-        conv._intermediate_state_indices = torch.arange(
-            bs, dtype=torch.int32, device=Bx.device
-        )
+    scratch_rows = meta.verify_scratch_rows
+    if scratch_rows is None:
+        if conv._intermediate_state_indices.shape[0] < bs:
+            conv._intermediate_state_indices = torch.arange(
+                bs, dtype=torch.int32, device=Bx.device
+            )
+        scratch_rows = conv._intermediate_state_indices[:bs]
     conv_out = causal_conv1d_update_triton(
         Bx_reshaped,
         meta.layer_cache.conv[0],
@@ -252,7 +255,7 @@ def shortconv_target_verify(
         activation=None,
         conv_state_indices=meta.cache_indices,
         intermediate_conv_window=meta.layer_cache.intermediate_conv_window[0],
-        intermediate_state_indices=conv._intermediate_state_indices[:bs],
+        intermediate_state_indices=scratch_rows,
     )
     return conv_out.transpose(1, 2).reshape(bs * draft_token_num, -1)
 
@@ -305,11 +308,15 @@ class Lfm2ShortConv(nn.Module):
         self.conv_weight = nn.Parameter(
             torch.empty(self.hidden_size_per_partition, self.conv_kernel)
         )
-        set_weight_attrs(self.conv_weight, {"weight_loader": sharded_weight_loader(0)})
+        set_weight_attrs(
+            self.conv_weight,
+            {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
+        )
         if self.use_bias:
             self.conv_bias = nn.Parameter(torch.empty(self.hidden_size_per_partition))
             set_weight_attrs(
-                self.conv_bias, {"weight_loader": sharded_weight_loader(0)}
+                self.conv_bias,
+                {"weight_loader": sharded_weight_loader(0, parallel_group="tp")},
             )
         else:
             self.register_parameter("conv_bias", None)
@@ -688,7 +695,7 @@ class Lfm2ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
-        self.pp_group = get_pp_group()
+        self.pp_group = get_parallel().pp_group
         assert self.pp_group.is_first_rank and self.pp_group.is_last_rank
 
         self.quant_config = quant_config

@@ -14,8 +14,8 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_npu_ci(est_time=400, suite="base-b-test-8-npu-a3")
-register_npu_ci(est_time=400, suite="nightly-8-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="extra-b-test-8-npu-a3", nightly=True)
+register_npu_ci(est_time=400, suite="nightly-test-8-npu-a3", nightly=True)
 
 
 class TestEplbMinRebalancingUtilizationThresholdBase(CustomTestCase):
@@ -32,7 +32,8 @@ class TestEplbMinRebalancingUtilizationThresholdBase(CustomTestCase):
     common_args = [
         "--attention-backend",
         "ascend",
-        "--disable-cuda-graph",
+        "--disable-decode-cuda-graph",
+        "--disable-prefill-cuda-graph",
         "--trust-remote-code",
         "--chunked-prefill-size",
         "1024",
@@ -41,9 +42,9 @@ class TestEplbMinRebalancingUtilizationThresholdBase(CustomTestCase):
         "--quantization",
         "modelslim",
         "--moe-a2a-backend",
-        "deepep",
-        "--deepep-mode",
-        "normal",
+        "ascend_ops",
+        "--moe-ascend-ops-config",
+        '{"prefill": "alltoallv", "decode": "low_latency"}',
         "--enable-eplb",
         "--ep-num-redundant-experts",
         16,
@@ -79,11 +80,10 @@ class TestEplbMinRebalancingUtilizationThresholdBase(CustomTestCase):
                 "SGLANG_ENABLE_JIT_DEEPGEMM": "0",
                 "SGLANG_EXPERT_LOCATION_UPDATER_CANARY": "1",
                 "HCCL_BUFFSIZE": "1024",
-                "SGLANG_DEEPEP_BF16_DISPATCH": "1",
-                "DEEPEP_HYBRID_DEPLOYMENT": "1",
+                "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1",
                 "TRANSFORMERS_VERBOSITY": "error",
-                "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
                 **os.environ,
+                "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             },
             return_stdout_stderr=(cls.out_file, cls.err_file),
         )
@@ -156,10 +156,9 @@ class TestEplbMinRebalancingUtilizationThreshold095(
                 "SGLANG_EXPERT_LOCATION_UPDATER_CANARY": "1",
                 "HCCL_BUFFSIZE": "1024",
                 "SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT": "1",
-                "DEEPEP_HYBRID_DEPLOYMENT": "1",
                 "TRANSFORMERS_VERBOSITY": "error",
-                "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
                 **os.environ,
+                "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             },
             return_stdout_stderr=(cls.out_file, cls.err_file),
         )

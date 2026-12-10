@@ -18,17 +18,36 @@
 
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
+if TYPE_CHECKING:
+    from sglang.srt.layers.attention.linear.kernels.state_pool_io import PoolStaging
+
+
+class ForwardStateSlots(NamedTuple):
+    """A forward's per-request state slots, resolved during its metadata preparation.
+    Work past its shared-read end uses these: the scheduler may rewrite the tables."""
+
+    working: torch.Tensor  # one slot per request
+    track: Optional[torch.Tensor] = None  # prefix-cache checkpoint slots
+    # Each request's unit of request-scoped payload (a ReplaySSM ring row, verify
+    # scratch): the request row, or its request sub-pool unit under unified memory.
+    # -1 marks a padded request.
+    request_units: Optional[torch.Tensor] = None
+
 
 @dataclass(kw_only=True)
 class ForwardMetadata:
     query_start_loc: torch.Tensor
+    # int64 copy of query_start_loc for extend kernels that need it; None otherwise.
+    query_start_loc_i64: Optional[torch.Tensor] = None
     mamba_cache_indices: torch.Tensor
+    conv_block_table: Optional[torch.Tensor] = None
+    logical_num_tokens: Optional[int] = None
     mamba_cache_indices_gdn: Optional[torch.Tensor] = None
     # Mamba track DESTINATION slots (PHYSICAL, length == batch). Like
     # mamba_cache_indices: a backend-owned static buffer under cuda-graph (translated
@@ -45,6 +64,16 @@ class ForwardMetadata:
     # state. Fires on EXACTLY the rows the radix track snapshots, i.e. the same
     # condition the track uses: seq_lens_cpu % mamba_track_interval == 0.
     replayssm_force_flush: Optional[torch.Tensor] = None
+    # Request-table rows (0 for padding); None unless the backend holds verify
+    # scratch or fused-accept lengths.
+    request_rows: Optional[torch.Tensor] = None
+    # int32 units of request-scoped payload (ReplaySSM rings, verify scratch) per
+    # request; padded graph rows hold -1, which ring kernels skip. None unless a
+    # request-scoped ring or verify scratch exists.
+    request_units: Optional[torch.Tensor] = None
+    # request_units with padding sent to the sink unit 0, as request-scoped
+    # verify scratch is indexed. None without verify scratch.
+    verify_scratch_rows: Optional[torch.Tensor] = None
     # For topk > 1 eagle
     retrieve_next_token: Optional[torch.Tensor] = None
     retrieve_next_sibling: Optional[torch.Tensor] = None
@@ -63,6 +92,7 @@ class ForwardMetadata:
     state_checkpoint_cu_starts: Optional[torch.Tensor] = None
     num_state_checkpoints: int = 0
     state_checkpoint_every_n_tokens: int = 0
+    state_checkpoint_indices: Optional[torch.Tensor] = None
     track_ssm_seq_idx: Optional[torch.Tensor] = None
     track_ssm_end_locs: Optional[torch.Tensor] = None
     track_ssm_recompute_dst: Optional[torch.Tensor] = None
@@ -76,6 +106,9 @@ class ForwardMetadata:
     # a cuda-graph capture then holds one build instead of one per layer.
     fused_accept_state_indices: Optional[torch.Tensor] = None
     fused_accept_num_accepted: Optional[torch.Tensor] = None
+    # GDN prefill on packed copies of a strided state pool: built by the first
+    # layer that stages and shared by the rest of the forward.
+    prefill_state_staging: Optional["PoolStaging"] = None
 
     has_mamba_track_mask: bool = False
     mamba_track_mask_indices: Optional[torch.Tensor] = None
@@ -195,7 +228,6 @@ class Mamba2Metadata(ForwardMetadata):
         *,
         is_target_verify: bool,
         draft_token_num: int,
-        num_decodes: Optional[int] = None,
     ) -> "Mamba2Metadata":
         """This path is run during CUDA graph capture, i.e. decode only, so `num_prefills` is 0"""
         return Mamba2Metadata(
@@ -214,7 +246,10 @@ class Mamba2Metadata(ForwardMetadata):
             track_ssm_end_locs=forward_metadata.track_ssm_end_locs,
             track_ssm_recompute_dst=forward_metadata.track_ssm_recompute_dst,
             has_mamba_track_mask=forward_metadata.has_mamba_track_mask,
-            num_decodes=len(seq_lens) if num_decodes is None else num_decodes,
+            request_rows=forward_metadata.request_rows,
+            request_units=forward_metadata.request_units,
+            verify_scratch_rows=forward_metadata.verify_scratch_rows,
+            num_decodes=len(seq_lens),
             num_prefills=0,
             num_prefill_tokens=0,
             is_target_verify=is_target_verify,
@@ -229,21 +264,20 @@ class Mamba2Metadata(ForwardMetadata):
         forward_batch: ForwardBatch,
     ) -> "Mamba2Metadata":
         """This path cannot run with CUDA graph, as it contains extend requests."""
-        if forward_batch.extend_num_tokens is None:
+        if (
+            forward_batch.extend_num_tokens is None
+            or forward_batch.logical_forward_mode.is_decode()
+        ):
             draft_token_num = (
                 forward_batch.spec_info.draft_token_num
                 if forward_batch.spec_info is not None
                 else 1
             )
-            num_decodes = getattr(forward_batch, "_original_batch_size", None)
-            if num_decodes is None:
-                num_decodes = len(forward_batch.seq_lens)
             return cls.prepare_decode(
                 forward_metadata,
                 forward_batch.seq_lens,
                 is_target_verify=forward_batch.forward_mode.is_target_verify(),
                 draft_token_num=draft_token_num,
-                num_decodes=num_decodes,
             )
         extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
         if extend_seq_lens_cpu is None:
@@ -254,10 +288,7 @@ class Mamba2Metadata(ForwardMetadata):
             num_prefill_tokens = int(sum(extend_seq_lens_cpu))
         else:
             num_prefill_tokens = int(forward_batch.extend_num_tokens)
-        batch_size = getattr(forward_batch, "_original_batch_size", None)
-        if batch_size is None:
-            batch_size = len(forward_batch.seq_lens)
-        num_decodes = max(0, batch_size - num_prefills)
+        num_decodes = len(forward_batch.seq_lens) - num_prefills
         context_lens_tensor = forward_batch.extend_prefix_lens
         assert context_lens_tensor is not None
         has_initial_states = context_lens_tensor > 0
@@ -320,6 +351,9 @@ class Mamba2Metadata(ForwardMetadata):
             has_mamba_track_mask=forward_metadata.has_mamba_track_mask,
             mamba_track_mask_indices=mamba_track_mask_indices,
             conv_states_mask_indices=conv_states_mask_indices,
+            request_rows=forward_metadata.request_rows,
+            request_units=forward_metadata.request_units,
+            verify_scratch_rows=forward_metadata.verify_scratch_rows,
             num_prefills=num_prefills,
             num_prefill_tokens=num_prefill_tokens,
             num_decodes=num_decodes,

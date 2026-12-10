@@ -14,8 +14,9 @@ from sglang.srt.layers.attention.dsa.utils import (
     INDEXER_K_CACHE_PRESHUFFLE_TILE,
     aiter_can_use_preshuffle_paged_mqa,
 )
-from sglang.srt.utils import is_hip, is_xpu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_xpu
 
+from .kv_layout import KVLayout
 from .utils import make_name
 
 _is_xpu = is_xpu()
@@ -27,9 +28,7 @@ if _is_xpu:
         flash_compress128_decode,
         flash_compress128_prefill,
         plan_compress_decode,
-        plan_compress_decode_legacy,
         plan_compress_prefill,
-        plan_compress_prefill_legacy,
     )
 
     _XPU_COMPRESS_FNS = {
@@ -48,21 +47,31 @@ def _jit_compress_norm_rope_module(
     head_dim: int,
     rope_dim: int,
     page_size: int,
-    bf16_store: bool = False,
+    bf16_store: bool,
+    layout: KVLayout,
+    fp8_2buff: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
         head_dim,
         rope_dim,
         page_size,
-        is_arch_support_pdl(),
         INDEXER_K_CACHE_PRESHUFFLE_TILE if aiter_can_use_preshuffle_paged_mqa() else 0,
         bf16_store,
+        layout.cpp_name,
+        is_arch_support_pdl(),
     )
     cuda_wrappers = [("forward", f"FusedNormRopeKernel<{args}>::forward")]
     if head_dim == 128:
         cuda_wrappers.append(
             ("forward_fp4", f"FusedNormRopeKernel<{args}>::forward_fp4")
+        )
+    # elif because forward_fp8_2buff cannot even instantiate at head_dim 128 -- the kernel
+    # static_asserts the two-pool store is latent-only. The default latent arm skips it as
+    # well, so it doesn't carry a symbol nothing calls.
+    elif fp8_2buff:
+        cuda_wrappers.append(
+            ("forward_fp8_2buff", f"FusedNormRopeKernel<{args}>::forward_fp8_2buff")
         )
     return load_jit(
         make_name(f"fused_norm_rope_v2"),
@@ -125,21 +134,20 @@ def _jit_compress_plan_module() -> Module:
         cuda_wrappers=[
             ("plan_prefill", "plan_compress_prefill"),
             ("plan_decode", "plan_compress_decode"),
-            ("plan_prefill_legacy", "plan_compress_prefill_legacy"),
-            ("plan_decode_legacy", "plan_compress_decode_legacy"),
         ],
     )
 
 
 # ----------------------------------------------------------------------------
-# Plan tensor sizes (must match the C++ structs in compress.cuh).
+# Pinned staging bytes per query token: one CompressPlan (16 B) and one
+# WritePlan (8 B); must match the C++ structs in compress_v2.cuh.
 # ----------------------------------------------------------------------------
 _PREFILL_PLAN_BYTES = 24
 
 
 # ----------------------------------------------------------------------------
 # Plan dataclasses. The element at index 1 is the consumer for
-# `compress_fused_norm_rope_inplace` (which reads ragged_id / seq_len from a
+# `compress_norm_rope_store` (which reads ragged_id / seq_len from a
 # 16-byte plan tensor --- both DecodePlan and CompressPlan satisfy that layout).
 # ----------------------------------------------------------------------------
 
@@ -183,21 +191,6 @@ class CompressorDecodePlan(NamedTuple):
             "use_req_ring is not supported by the XPU compress plan builder"
         )
         plan_d = fn(*args) if _is_xpu else fn(*args, bool(use_req_ring))
-        return CompressorDecodePlan(compress_ratio, torch.from_dlpack(plan_d))
-
-    @staticmethod
-    def generate_legacy(
-        compress_ratio: Literal[4, 128],
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-    ) -> CompressorDecodePlan:
-        if _is_xpu:
-            fn = plan_compress_decode_legacy
-        else:
-            module = _jit_compress_plan_module()
-            fn = module.plan_decode_legacy
-
-        plan_d = fn(req_pool_indices, seq_lens, compress_ratio)
         return CompressorDecodePlan(compress_ratio, torch.from_dlpack(plan_d))
 
     @staticmethod
@@ -299,43 +292,6 @@ class CompressorPrefillPlan(NamedTuple):
             fn(*args, bool(use_cuda_graph))
             if _is_xpu
             else fn(*args, bool(use_req_ring), bool(use_cuda_graph))
-        )
-        return CompressorPrefillPlan(
-            compress_ratio,
-            torch.from_dlpack(plan_c) if not _is_xpu else plan_c,
-            torch.from_dlpack(plan_w) if not _is_xpu else plan_w,
-            pin_buffer,
-        )
-
-    @staticmethod
-    def generate_legacy(
-        compress_ratio: Literal[4, 128],
-        req_pool_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
-        extend_lens: torch.Tensor,
-        num_q_tokens: int,
-        device: torch.device,
-        use_cuda_graph: bool = False,
-    ) -> CompressorPrefillPlan:
-        pin_buffer = torch.empty(
-            num_q_tokens * _PREFILL_PLAN_BYTES,
-            dtype=torch.uint8,
-            pin_memory=True,
-        )
-        if _is_xpu:
-            fn = plan_compress_prefill_legacy
-        else:
-            module = _jit_compress_plan_module()
-            fn = module.plan_prefill_legacy
-
-        plan_c, plan_w = fn(
-            req_pool_indices,
-            seq_lens,
-            extend_lens,
-            pin_buffer,
-            int(num_q_tokens),
-            int(compress_ratio),
-            bool(use_cuda_graph),
         )
         return CompressorPrefillPlan(
             compress_ratio,
@@ -447,7 +403,19 @@ def compress_norm_rope_store(
     kvcache_scale: Optional[torch.Tensor] = None,
     rope_cache: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     fp4_k_write_metadata=None,
+    layout: Union[KVLayout, str] = KVLayout.V4,
+    fp8_2buff: bool = False,
+    kvcache_rope: Optional[torch.Tensor] = None,
 ) -> None:
+    layout = KVLayout.parse(layout)
+    if layout is not KVLayout.V4:
+        assert kv.shape[-1] == 512 and not use_fp4 and not bf16_store, (
+            "the V4.1 layouts are paged FlashMLA main-KV caches"
+        )
+        assert not _is_xpu, "the V4.1 KV layouts are not supported on XPU"
+        assert not is_hip() or is_gfx95_supported(), (
+            "V4.1 KV stores on HIP require gfx950"
+        )
     if use_fp4:
         assert kv.shape[-1] == 128
     if is_hip() and use_fp4:
@@ -470,6 +438,12 @@ def compress_norm_rope_store(
         )
         return
 
+    if fp8_2buff:
+        assert not (use_fp4 or bf16_store), "fp8 two-pool store is its own layout"
+        assert layout is KVLayout.V4, "fp8 two-pool store is a V4 (584 B page) cache"
+        assert kv.shape[-1] != 128, "fp8 two-pool store is the latent, not the indexer"
+        assert kvcache_rope is not None, "fp8 two-pool store needs the rope pool"
+        assert not _is_xpu, "fp8 two-pool store is only wired for the CUDA/HIP kernel"
     freq_cis = torch.view_as_real(freq_cis).flatten(-2)
     if _is_xpu:
         compress_norm_rope_store_xpu(
@@ -487,9 +461,20 @@ def compress_norm_rope_store(
         )
     else:
         module = _jit_compress_norm_rope_module(
-            kv.dtype, kv.shape[-1], freq_cis.shape[-1], page_size, bf16_store
+            kv.dtype,
+            kv.shape[-1],
+            freq_cis.shape[-1],
+            page_size,
+            bf16_store,
+            layout,
+            fp8_2buff,
         )
-        fn = module.forward_fp4 if use_fp4 else module.forward
+        if use_fp4:
+            fn, extra = module.forward_fp4, ()
+        elif fp8_2buff:
+            fn, extra = module.forward_fp8_2buff, (kvcache_rope,)
+        else:
+            fn, extra = module.forward, ()
         if norm_weight.dtype != kv.dtype:
             norm_weight = norm_weight.to(dtype=kv.dtype)
         fn(
@@ -500,6 +485,7 @@ def compress_norm_rope_store(
             freq_cis,
             out_loc,
             kvcache,
+            *extra,
             plan.is_decode,
             plan.compress_ratio,
         )

@@ -7,18 +7,24 @@ the reference two-step implementation:
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from sglang.srt.utils import is_gfx95_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
-    from sglang.kernels.ops.attention.fla.fused_gdn_gating import fused_gdn_gating
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule_update,
     )
-    from sglang.kernels.ops.attention.fla.fused_sigmoid_gating_recurrent import (
+    from sglang.kernels.ops.attention.linear import (
+        fused_sigmoid_gating_recurrent as recurrent_module,
+    )
+    from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
+    from sglang.kernels.ops.attention.linear.fused_sigmoid_gating_recurrent import (
+        _select_recurrent_launch_config,
         fused_sigmoid_gating_delta_rule_update,
     )
 
@@ -27,7 +33,9 @@ except ImportError:
     KERNELS_AVAILABLE = False
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=10, suite="nightly-amd-kernel-1-gpu", nightly=True)
+register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
+# backend-specific: the gfx95 TP4 launch config only applies on MI35x.
+register_amd_ci(est_time=10, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
 
 
 def _make_tensors(N, T, H, HV, K, V, device="cuda", seed=2025):
@@ -180,6 +188,125 @@ def test_fused_gdn_mtp_precision(N: int, T: int):
     torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+@pytest.mark.parametrize("N", [1, 3, 16])
+def test_qwen35_tp4_fused_gdn_mtp_precision(N: int):
+    """Exercise the gfx950 TP4 launch shape against the reference path."""
+    T, H, HV, K, V = 4, 4, 16, 128, 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+
+    out_ref = run_reference(
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        state.clone(),
+        indices,
+        cu_seqlens,
+        disable_state_update=True,
+    )
+    out_fused = run_fused_mtp(
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        state.clone(),
+        indices,
+        cu_seqlens,
+        disable_state_update=True,
+    )
+
+    torch.testing.assert_close(out_ref, out_fused, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    not (torch.version.hip and is_gfx95_supported()), reason="requires AMD gfx95"
+)
+def test_qwen35_tp4_launch_config_is_narrow():
+    assert _select_recurrent_launch_config(1, 4, 16, 128, 128, False) == (8, 4)
+    assert _select_recurrent_launch_config(3, 4, 16, 128, 128, False) == (16, 2)
+    assert _select_recurrent_launch_config(32, 4, 16, 128, 128, False) == (16, 2)
+    assert _select_recurrent_launch_config(33, 4, 16, 128, 128, False) == (32, 1)
+    assert _select_recurrent_launch_config(3, 8, 32, 128, 128, False) == (32, 1)
+    assert _select_recurrent_launch_config(3, 4, 16, 128, 128, True) == (32, 1)
+
+
+_requires_sm90 = pytest.mark.skipif(
+    torch.version.hip is not None or not is_sm90_supported(), reason="requires SM90"
+)
+
+
+@_requires_sm90
+def test_sm90_verify_launch_config_is_narrow():
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, True) == (4, 1)
+    assert _select_recurrent_launch_config(64, 4, 8, 128, 128, False, True) == (4, 1)
+    assert _select_recurrent_launch_config(65, 16, 32, 128, 128, False, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, False, False) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
+
+
+@_requires_sm90
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("N", [1, 3, 16, 64])
+@pytest.mark.parametrize("T", [4, 16])
+@pytest.mark.parametrize("H,HV", [(16, 32), (4, 16)])
+@pytest.mark.parametrize("tree", [False, True])
+def test_sm90_verify_launch_is_bit_exact(
+    N: int, T: int, H: int, HV: int, tree: bool, monkeypatch
+):
+    """The tuned SM90 verify launch matches the BV=32 launch bit for bit."""
+    K = V = 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    retrieve_parent_token = None
+    if tree:
+        # Random draft tree: token i > 0 reads the cached state of an earlier token.
+        steps = torch.arange(T, device="cuda")
+        retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
+        retrieve_parent_token[:, 0] = -1
+
+    def run(launch_config):
+        monkeypatch.setattr(
+            recurrent_module, "_select_recurrent_launch_config", launch_config
+        )
+        buffer = torch.zeros(N, T, HV, V, K, dtype=torch.float32, device="cuda")
+        out = run_fused_mtp(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            state.clone(),
+            indices,
+            cu_seqlens,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=indices,
+            cache_steps=T,
+            retrieve_parent_token=retrieve_parent_token,
+        )
+        return out, buffer
+
+    out_tuned, states_tuned = run(_select_recurrent_launch_config)
+    out_default, states_default = run(lambda *args, **kwargs: (32, 1))
+
+    assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (4, 1)
+    assert torch.equal(out_tuned, out_default)
+    assert torch.equal(states_tuned, states_default)
+
+
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
 @pytest.mark.parametrize("N", [1, 16, 128])
 def test_mtp_single_step_decode(N: int):
@@ -267,6 +394,277 @@ def test_verify_scratch_pitch_uses_allocated_steps():
     assert not torch.isnan(buffer[:N, :T]).any()
     assert torch.isnan(buffer[N:]).all()
     assert torch.isnan(buffer[:N, T:]).all()
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_pp_spec_padded_entry_writes_no_request_row():
+    """A padded verify entry must not write a scratch row a request holds."""
+    from sglang.srt.layers.attention.linear import utils as linear_utils
+
+    pool_size, T = 3, 4
+    H, HV, K, V = 16, 32, 128, 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        2, T, H, HV, K, V
+    )
+    indices[1] = -1  # the second entry pads the batch
+    req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
+    # one scratch row per request row (1..pool_size) plus row 0
+    buffer = torch.full(
+        (pool_size + 1, T, HV, V, K), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    with patch.object(linear_utils, "pp_spec_stable_rows_enabled", return_value=True):
+        scratch = linear_utils.select_verify_intermediate_state_indices(
+            None, req_pool_indices, indices >= 0, pool_size
+        )
+
+    run_fused_mtp(
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        state,
+        indices,
+        cu_seqlens,
+        disable_state_update=True,
+        intermediate_states_buffer=buffer,
+        intermediate_state_indices=scratch,
+        cache_steps=T,
+    )
+
+    assert not torch.isnan(buffer[1]).any()
+    assert torch.isnan(buffer[2:]).all()
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_verify_scratch_in_padded_request_entry():
+    """Verify scratch that is one part of a multi-layer request entry, whose
+    pitch is padded to whole states, is written at arbitrary rows exactly as a
+    contiguous scratch; a pitch that is not whole states is refused."""
+    from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+    from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+
+    N, T, ALLOCATED, units, layer = 3, 4, 5, 6, 1
+    H, HV, K, V = 4, 8, 128, 128
+    state_bytes = HV * V * K * 4
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    indices[1] = -1  # a padded entry, whose scratch row is the row-0 sink
+    rows = torch.tensor([4, 0, 2], dtype=torch.int32, device="cuda")
+
+    def layout(pitch_multiple):
+        return TensorEntryLayout(
+            (
+                TensorPartDecl(
+                    name="ssm",
+                    shape=(ALLOCATED, HV, V, K),
+                    dtype=torch.float32,
+                    layer_ids=(0, 1),
+                ),
+                TensorPartDecl(
+                    name="conv",
+                    shape=(T, 3, 40),
+                    dtype=torch.bfloat16,
+                    layer_ids=(0, 1),
+                ),
+            ),
+            pitch_multiple=pitch_multiple,
+        )
+
+    def verify(buffer):
+        run_fused_mtp(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            state,
+            indices,
+            cu_seqlens,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=rows,
+            cache_steps=T,
+        )
+
+    padded = layout(state_bytes)
+    raw = torch.zeros(units * padded.entry_bytes, dtype=torch.uint8, device="cuda")
+    scratch = padded.views(raw, units)["ssm"][layer]
+    assert scratch.stride(0) > ALLOCATED * HV * V * K
+    contiguous = torch.zeros(units, ALLOCATED, HV, V, K, device="cuda")
+    raw_before = raw.clone()
+
+    verify(scratch)
+    verify(contiguous)
+
+    live = [0, 2]
+    assert torch.equal(scratch[rows[live].long()], contiguous[rows[live].long()])
+    written = torch.zeros_like(raw, dtype=torch.bool)
+    base = scratch.storage_offset() * 4
+    for row in (0, *rows[live].tolist()):
+        start = base + row * scratch.stride(0) * 4
+        written[start : start + T * state_bytes] = True
+    assert torch.equal(raw[~written], raw_before[~written])
+
+    unpadded = layout(1)
+    assert unpadded.entry_bytes % state_bytes
+    raw = torch.zeros(units * unpadded.entry_bytes, dtype=torch.uint8, device="cuda")
+    with pytest.raises(AssertionError, match="whole number"):
+        verify(unpadded.views(raw, units)["ssm"][layer])
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_fused_recurrent_update_strided_state_pool():
+    """A strided state pool is updated in place and matches a contiguous pool."""
+    from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+    from sglang.srt.mem_cache.kv.layout.state import state_entry_layout
+
+    # Jet-Nemotron-2B, as JetNemotronConfig.mamba2_cache_params builds it.
+    H, K = 12, 96
+    V = 2 * K
+    conv_shape = (H * V + 2 * H * K, 4 - 1)
+    temporal_shape = (H, V, K)  # (num_heads, head_dim, state_size)
+    num_layers, layer = 4, 2
+    num_slots = 9  # slot 0 reserved
+    slots = torch.tensor([3, 6, 8], dtype=torch.int32, device="cuda")
+
+    layers = tuple(range(num_layers))
+    layout = state_entry_layout(
+        (
+            TensorPartDecl(
+                name="conv.0",
+                shape=conv_shape,
+                dtype=torch.bfloat16,
+                layer_ids=layers,
+                slice_axis=0,
+            ),
+            TensorPartDecl(
+                name="temporal",
+                shape=temporal_shape,
+                dtype=torch.float32,
+                layer_ids=layers,
+                slice_axis=0,
+            ),
+        )
+    )
+    raw = torch.zeros(num_slots * layout.entry_bytes, dtype=torch.uint8, device="cuda")
+    views = layout.views(raw, num_slots, entry_bytes=layout.entry_bytes)
+    strided_pool = views["temporal"][layer]
+    contiguous_pool = torch.zeros(
+        num_slots, *temporal_shape, dtype=torch.float32, device="cuda"
+    )
+
+    # Slots strided apart, each slot's block contiguous.
+    assert not strided_pool.is_contiguous()
+    assert strided_pool.stride(0) > H * V * K
+    assert strided_pool[0].is_contiguous()
+
+    # A non-zero initial state, so the kernel must also read the pool.
+    torch.manual_seed(20261127)
+    init_state = torch.randn(
+        len(slots), *temporal_shape, dtype=torch.float32, device="cuda"
+    )
+    strided_pool[slots] = init_state
+    contiguous_pool[slots] = init_state
+
+    A_log = torch.rand(H, device="cuda") * 1.5
+    dt_bias = torch.randn(H, device="cuda") * 0.5
+    scale = K**-0.5
+
+    def run_step(pool, lens):
+        cu = torch.tensor(
+            [0, *torch.tensor(lens).cumsum(0).tolist()],
+            dtype=torch.int64,
+            device="cuda",
+        )
+        total = int(cu[-1])
+        q = torch.nn.functional.silu(
+            torch.randn(total, H, K, device="cuda", dtype=torch.bfloat16)
+        )
+        k = torch.nn.functional.silu(
+            torch.randn(total, H, K, device="cuda", dtype=torch.bfloat16)
+        )
+        v = torch.randn(total, H, V, device="cuda", dtype=torch.bfloat16)
+        a = torch.randn(total, H, device="cuda", dtype=torch.bfloat16)
+        g = -A_log.float().exp() * torch.nn.functional.softplus(a.float() + dt_bias)
+        beta = torch.sigmoid(torch.randn(total, H, device="cuda", dtype=torch.bfloat16))
+        return fused_recurrent_gated_delta_rule_update(
+            q=q.unsqueeze(0),
+            k=k.unsqueeze(0),
+            v=v.unsqueeze(0),
+            g=g.unsqueeze(0),
+            beta=beta.unsqueeze(0),
+            scale=scale,
+            initial_state_source=pool,
+            initial_state_indices=slots,
+            # Jet passes int64 query_start_loc as cu_seqlens.
+            cu_seqlens=cu,
+            use_qk_l2norm_in_kernel=True,
+        )
+
+    for step, lens in enumerate(((5, 3, 7), (1, 1, 1))):
+        raw_before = raw.clone()
+        strided_before = strided_pool.clone()
+        contiguous_before = contiguous_pool.clone()
+        other_layers_before = {
+            other: views["temporal"][other].clone()
+            for other in range(num_layers)
+            if other != layer
+        }
+        other_slots = [s for s in range(num_slots) if s not in slots.tolist()]
+
+        torch.manual_seed(100 + step)
+        out_strided = run_step(strided_pool, lens)
+        torch.manual_seed(100 + step)
+        out_contiguous = run_step(contiguous_pool, lens)
+
+        torch.testing.assert_close(out_strided, out_contiguous, rtol=1e-2, atol=1e-2)
+        # Updated in place, not in a copy.
+        assert not torch.equal(strided_pool[slots], strided_before[slots])
+        torch.testing.assert_close(
+            strided_pool[slots],
+            contiguous_pool[slots],
+            rtol=1e-5,
+            atol=1e-5,
+        )
+        # Nothing else in the arena changes.
+        assert torch.equal(strided_pool[other_slots], strided_before[other_slots])
+        assert torch.equal(contiguous_pool[other_slots], contiguous_before[other_slots])
+        for other, before in other_layers_before.items():
+            assert torch.equal(views["temporal"][other], before)
+        mask = torch.ones_like(raw, dtype=torch.bool)
+        base = strided_pool.storage_offset() * 4
+        for s in slots.tolist():
+            start = base + s * strided_pool.stride(0) * 4
+            mask[start : start + H * V * K * 4] = False
+        assert torch.equal(raw[mask], raw_before[mask])
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_fused_recurrent_update_rejects_unpacked_state_slots():
+    """A slot whose state is not contiguous cannot be updated in place."""
+    H, K, V = 2, 4, 8
+    pool = torch.zeros(3, H, K, V, dtype=torch.float32, device="cuda")
+    unpacked = pool.transpose(2, 3)
+    assert not unpacked[0].is_contiguous()
+    kwargs = dict(
+        q=torch.zeros(1, 1, H, K, device="cuda", dtype=torch.bfloat16),
+        k=torch.zeros(1, 1, H, K, device="cuda", dtype=torch.bfloat16),
+        v=torch.zeros(1, 1, H, V, device="cuda", dtype=torch.bfloat16),
+        g=torch.zeros(1, 1, H, device="cuda", dtype=torch.float32),
+        beta=torch.zeros(1, 1, H, device="cuda", dtype=torch.bfloat16),
+        initial_state_source=unpacked,
+        initial_state_indices=torch.tensor([1], dtype=torch.int32, device="cuda"),
+        cu_seqlens=torch.tensor([0, 1], dtype=torch.int64, device="cuda"),
+    )
+    with pytest.raises(ValueError, match="updated in place"):
+        fused_recurrent_gated_delta_rule_update(**kwargs)
+    assert torch.count_nonzero(pool) == 0
 
 
 if __name__ == "__main__":

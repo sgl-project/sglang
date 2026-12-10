@@ -6,14 +6,34 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sglang.srt.arg_groups.overrides import (
-    declare_resolution,
-    resolving_view,
-)
+from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
+from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
 from sglang.srt.environ import envs
+from sglang.srt.lora.lora_config import (
+    get_normalized_target_modules,
+    load_adapter_config,
+)
 from sglang.srt.lora.lora_registry import LoRARef
+from sglang.srt.lora.moe.families import (
+    CONFIG_QUANTIZATIONS,
+    default_vendor,
+    family_of_config,
+)
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
+
+
+def _check_v2_lora_modes(cfg: Any, option: str):
+    for unsupported, mode in (
+        (cfg.attn_dp_size > 1, "DP-attention with --attn-dp-size > 1"),
+        (cfg.enable_two_batch_overlap, "two-batch overlap"),
+        # Both reach the legacy kv_b correction kernels with V2 batch metadata.
+        (envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get(), "SGLANG_EXPERIMENTAL_LORA_OPTI"),
+        (get_platform().is_hip, "ROCm"),
+    ):
+        if unsupported:
+            raise ValueError(f"{option} does not yet support {mode}")
 
 
 def check_lora_server_args(server_args: Any):
@@ -34,6 +54,11 @@ def check_lora_server_args(server_args: Any):
             )
 
     if cfg.enable_lora:
+        if cfg.lora_backend == "triton_v2" and not cfg.moe_runner_backend.startswith(
+            "lora"
+        ):
+            _check_v2_lora_modes(cfg, "--lora-backend triton_v2")
+
         if cfg.enable_lora_overlap_loading is None:
             declare_resolution(
                 server_args, "check_lora_server_args", enable_lora_overlap_loading=False
@@ -156,6 +181,147 @@ def check_lora_server_args(server_args: Any):
 
         assert cfg.lora_drain_wait_threshold >= 0.0, (
             "--lora-drain-wait-threshold must be non-negative."
+        )
+
+    check_lora_moe_runner_args(server_args)
+
+
+def _adapter_paths(lora_paths: Any) -> list[str]:
+    if isinstance(lora_paths, dict):
+        return list(lora_paths.values())
+    paths = []
+    for entry in lora_paths or ():
+        if isinstance(entry, str):
+            paths.append(entry.split("=", 1)[-1])
+        elif isinstance(entry, dict):
+            paths.append(entry.get("lora_path"))
+        elif isinstance(entry, LoRARef):
+            # Python callers (bench_one_batch resolves without check_server_args).
+            paths.append(entry.lora_path)
+    return [path for path in paths if path]
+
+
+def _targets_routed_experts(cfg: Any) -> bool:
+    if cfg.lora_target_modules:
+        names = get_normalized_target_modules(cfg.lora_target_modules)
+    else:
+        names = set()
+        for path in _adapter_paths(cfg.lora_paths):
+            # The LoRA manager reports an adapter without a target list.
+            names |= get_normalized_target_modules(
+                load_adapter_config(path).get("target_modules") or []
+            )
+    return "all" in names or {"gate_up_proj", "down_proj"} <= names
+
+
+# Text model types treated as dense regardless of expert-count fields.
+_DENSE_TEXT_MODEL_TYPES = frozenset({"qwen3_5_text"})
+
+
+def _has_routed_experts(model_config: Any) -> bool:
+    text_config = model_config.hf_text_config
+    text_model_type = getattr(text_config, "model_type", None)
+    if text_model_type in _DENSE_TEXT_MODEL_TYPES:
+        return False
+    # Dense configs of these models still carry an expert count.
+    if text_model_type in ("nemotron_h", "nemotron_h_puzzle"):
+        return "moe" in text_config.layers_block_type
+    if text_model_type in ("gemma4", "gemma4_text"):
+        return bool(getattr(text_config, "enable_moe_block", False))
+    for config in (text_config, model_config.hf_config):
+        for field in (
+            "num_experts",
+            "num_local_experts",
+            "n_routed_experts",
+            "moe_num_experts",
+        ):
+            value = getattr(config, field, None)
+            if isinstance(value, int) and value > 0:
+                return True
+    return False
+
+
+@register_post_process
+def resolve_lora_moe_runner_backend(view: Any) -> dict:
+    """Pick the family's default lora_* runner for expert-targeted v2 LoRA."""
+    if (
+        view.moe_runner_backend != "auto"
+        or view.lora_backend != "triton_v2"
+        or not (view.enable_lora or (view.enable_lora is None and view.lora_paths))
+    ):
+        return {}
+    model_config = model_config_of(view)
+    if not _has_routed_experts(model_config) or not _targets_routed_experts(view):
+        return {}
+    family = family_of_config(model_config)
+    if family is None:
+        logger.info(
+            "--moe-runner-backend stays auto: MoE LoRA has no base-GEMM provider "
+            "for quantization %r",
+            model_config.quantization,
+        )
+        return {}
+    backend = f"lora_{default_vendor(family)}"
+    logger.info(
+        "--moe-runner-backend auto -> %s: --lora-backend triton_v2 serves the %s "
+        "MoE experts through the LoRA runner",
+        backend,
+        family,
+    )
+    return {"moe_runner_backend": backend}
+
+
+def check_lora_moe_runner_args(server_args: Any):
+    """Reject unsupported LoRA MoE configurations before layer attachment."""
+    cfg = resolving_view(server_args)
+    if (
+        cfg.speculative_algorithm is not None
+        and cfg.speculative_moe_runner_backend is not None
+        and cfg.speculative_moe_runner_backend.startswith("lora")
+    ):
+        # Draft models have no LoRA adapters.
+        raise ValueError(
+            f"--speculative-moe-runner-backend {cfg.speculative_moe_runner_backend} "
+            "is not supported: the LoRA MoE runner serves adapter traffic on the "
+            "target model"
+        )
+    backend = cfg.moe_runner_backend
+    if not backend.startswith("lora"):
+        return
+    if not cfg.enable_lora:
+        raise ValueError(
+            f"--moe-runner-backend {backend} requires --enable-lora (or --lora-paths)"
+        )
+    if cfg.lora_backend != "triton_v2":
+        raise ValueError(
+            f"--moe-runner-backend {backend} requires --lora-backend triton_v2"
+        )
+    _check_v2_lora_modes(cfg, f"--moe-runner-backend {backend}")
+    # The checkpoint's resolved method, not the flag (often unset or an alias).
+    quantization = model_config_of(cfg).quantization
+    if quantization not in CONFIG_QUANTIZATIONS:
+        supported = ", ".join(q or "unquantized" for q in CONFIG_QUANTIZATIONS)
+        raise ValueError(
+            f"--moe-runner-backend {backend} cannot serve {quantization} MoE "
+            f"weights. Checkpoint methods accepted at startup are {supported}."
+        )
+    if cfg.moe_a2a_backend != "none":
+        raise ValueError(
+            f"--moe-runner-backend {backend} requires Standard dispatch, "
+            f"got --moe-a2a-backend {cfg.moe_a2a_backend}"
+        )
+    if cfg.ep_join_mode is not None:
+        raise ValueError(
+            f"--moe-runner-backend {backend} does not yet support elastic EP"
+        )
+    if (
+        cfg.enable_eplb
+        or cfg.init_expert_location != "trivial"
+        or cfg.ep_num_redundant_experts > 0
+    ):
+        raise ValueError(
+            f"--moe-runner-backend {backend} currently requires trivial expert placement "
+            "without EPLB or redundant experts"
         )
 
 

@@ -1,14 +1,15 @@
 export const config = {
   modelName: "Muse Glimmer",
 
-  supportedHardware: ["b200", "h200", "rtx5090", "rtx6000", "dgx-spark", "mac"],
+  supportedHardware: ["b200", "h200", "rtx5090", "rtxpro6000", "dgx-spark", "mac", "xeon"],
 
   hardware: [
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
     // RTX 5090 and RTX PRO 6000 are Blackwell-generation but not in the shared
     // HARDWARE_CATALOG (consumer/workstation cards, not the datacenter SKUs
     // that catalog covers), so they need a local vendor override here.
     { id: "rtx5090",   label: "RTX 5090",     vram: "32GB",  vendor: "blackwell" },
-    { id: "rtx6000",   label: "RTX PRO 6000", vram: "96GB",  vendor: "blackwell" },
+    { id: "rtxpro6000",   label: "RTX PRO 6000", vram: "96GB",  vendor: "blackwell" },
     // dgx-spark is NOT listed here -- it's already in the shared
     // HARDWARE_CATALOG under blackwell (with its multi-node docker flags),
     // so this model just inherits that entry.
@@ -32,7 +33,7 @@ export const config = {
   ],
 
   // No Docker path on Apple Silicon — the MLX backend runs native-only.
-  runModes: (s) => (s.hw === "mac" ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (s.hw === "mac" || s.hw === "xeon" ? ["python"] : ["python", "docker"]),
 
   strategies: [
     { id: "standard", label: "Standard" },
@@ -47,7 +48,7 @@ export const config = {
       title: "Modality",
       default: "text",
       // GGUF and every MLX artifact are text-only; no modality choice there.
-      showWhen: (s) => s.quant !== "gguf" && !(s.quant || "").startsWith("mlx-"),
+      showWhen: (s) => s.hw !== "xeon" && s.quant !== "gguf" && !(s.quant || "").startsWith("mlx-"),
       options: [
         // NVFP4 ships with no vision weights despite config.json declaring
         // vision_config, so "Image + text" only shows for bf16.
@@ -86,7 +87,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.serving \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -105,7 +106,7 @@ export const config = {
     b200:    "lmsysorg/sglang:dev-muse-glimmer",
     h200:    "lmsysorg/sglang:dev-muse-glimmer",
     rtx5090: "lmsysorg/sglang:dev-muse-glimmer",
-    rtx6000: "lmsysorg/sglang:dev-muse-glimmer",
+    rtxpro6000: "lmsysorg/sglang:dev-muse-glimmer",
     // GB10 needs an aarch64 manifest under this tag to resolve natively
     "dgx-spark": "lmsysorg/sglang:dev-muse-glimmer",
   },
@@ -116,12 +117,14 @@ export const config = {
 
   playgroundFeatures: {
     attention: {
+      showWhen: (base) => base.hw !== "xeon",
       knobs: [
         { id: "tp", label: "TP", values: [null, 1, 2] },
       ],
     },
 
     speculative: {
+      showWhen: (base) => base.hw !== "xeon",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off" },
@@ -221,7 +224,7 @@ export const config = {
     },
 
     {
-      match: { hw: "rtx6000", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
       verified: true,
       env: [],
       flags: [
@@ -234,7 +237,7 @@ export const config = {
       ],
     },
     {
-      match: { hw: "rtx6000", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "bf16", strategy: "dflash", nodes: "single" },
       verified: true,
       env: [],
       flags: [
@@ -249,7 +252,7 @@ export const config = {
       ],
     },
     {
-      match: { hw: "rtx6000", variant: "default", quant: "nvfp4", strategy: "standard", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "standard", nodes: "single" },
       verified: true,
       env: [],
       flags: [
@@ -273,7 +276,7 @@ export const config = {
     // re-benchmarked on this SKU, but the mechanism (dynamically quantizing
     // the draft's bf16 linears to fp8 at load time) is hardware-independent.
     {
-      match: { hw: "rtx6000", variant: "default", quant: "nvfp4", strategy: "dflash", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", strategy: "dflash", nodes: "single" },
       verified: true,
       env: [],
       flags: [
@@ -504,6 +507,22 @@ export const config = {
         "--speculative-draft-model-quantization fp8",
         "--kv-cache-dtype fp8_e4m3",
         "--mem-fraction-static 0.85",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "xeon", variant: "default", quant: "bf16", strategy: "standard", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device cpu",
+        "--disable-overlap-schedule",
+        "--reasoning-parser muse",
+        "--tool-call-parser muse",
+        "--mem-fraction-static 0.85",
+        "--tp 6",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

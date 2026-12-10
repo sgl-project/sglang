@@ -11,7 +11,8 @@ export const Llama31Deployment = () => {
         { id: 'mi300x', label: 'MI300X', default: false },
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
-        { id: 'xeon', label: 'XEON', default: false }
+        { id: 'xeon', label: 'XEON', default: false },
+        { id: 'arc_b', label: 'BMG', default: false },
       ]
     },
     modelsize: {
@@ -65,21 +66,28 @@ export const Llama31Deployment = () => {
         ...options.modelsize,
         items: options.modelsize.items.map(item => ({
           ...item,
-          disabled: values.hardware === 'xeon' && item.id !== '8b'
+          disabled: values.hardware === 'arc_b' && item.id !== '8b'
+        }))
+      },
+      category: {
+        ...options.category,
+        items: options.category.items.map(item => ({
+          ...item,
+          disabled: values.hardware === 'arc_b' && item.id !== 'instruct'
         }))
       },
       quantization: {
         ...options.quantization,
         items: options.quantization.items.map(item => ({
           ...item,
-          disabled: values.hardware === 'xeon' && item.id === 'fp8'
+          disabled: (values.hardware === 'xeon' && item.id === 'fp8') || (values.hardware === 'arc_b' && item.id !== 'bf16')
         }))
       },
       optimization: {
         ...options.optimization,
         items: options.optimization.items.map(item => ({
           ...item,
-          disabled: values.hardware === 'xeon' && item.id !== 'basic'
+          disabled: (values.hardware === 'xeon' || values.hardware === 'arc_b') && item.id !== 'basic'
         }))
       }
     };
@@ -118,7 +126,12 @@ export const Llama31Deployment = () => {
     setValues(prev => {
       const next = { ...prev, [optionName]: value };
       if (optionName === 'hardware' && value === 'xeon') {
+        next.quantization = 'bf16';
+        next.optimization = 'basic';
+      }
+      if (optionName === 'hardware' && value === 'arc_b') {
         next.modelsize = '8b';
+        next.category = 'instruct';
         next.quantization = 'bf16';
         next.optimization = 'basic';
       }
@@ -131,8 +144,9 @@ export const Llama31Deployment = () => {
     const { hardware, optimization, modelsize, category, toolcall, quantization } = values;
 
     const isAMD = hardware === 'mi300x' || hardware === 'mi325x' || hardware === 'mi355x';
+
     const isXeon = hardware === 'xeon';
-    const effectiveModelSize = isXeon ? '8b' : modelsize;
+    const effectiveModelSize = modelsize;
 
     // Model size mapping
     const sizeMap = {
@@ -145,7 +159,7 @@ export const Llama31Deployment = () => {
 
     // Determine model path
     let modelPath;
-    if (quantization === 'fp8' && category === 'instruct' && !isXeon) {
+    if (quantization === 'fp8' && category === 'instruct' && !isXeon && hardware !== 'arc_b') {
       if (effectiveModelSize === '405b') {
         // Meta official FP8 for 405B
         modelPath = `meta-llama/Llama-3.1-${sizeToken}${categorySuffix}-FP8`;
@@ -185,7 +199,9 @@ export const Llama31Deployment = () => {
         : amdTpConfig[hardware][effectiveModelSize].bf16;
     } else if (isXeon) {
       // Intel Xeon CPU TP configuration
-      tpSize = 3;
+      tpSize = effectiveModelSize === '8b' ? 3 : 6;
+    } else if (hardware === 'arc_b') {
+      tpSize = 1;
     } else {
       // NVIDIA GPU TP configuration
       if (effectiveModelSize === '405b') {
@@ -202,6 +218,9 @@ export const Llama31Deployment = () => {
     if (isXeon) {
       args.push(`--device cpu`);
       args.push(`--disable-overlap-schedule`);
+    } else if (hardware === 'arc_b') {
+      args.push(`--device xpu`);
+      args.push(`--attention-backend intel_xpu`);
     }
 
     if (tpSize) {
@@ -214,9 +233,8 @@ export const Llama31Deployment = () => {
     }
 
     // NVIDIA-specific optimizations
-    if (!isAMD && !isXeon) {
+    if (!isAMD && !isXeon && hardware !== 'arc_b') {
       if (optimization === 'throughput') {
-        args.push(`--enable-dp-attention`);
         args.push(`--mem-fraction-static 0.85`);
       } else if (optimization === 'latency') {
         args.push(`--speculative-algorithm EAGLE3`);

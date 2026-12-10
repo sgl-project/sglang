@@ -46,6 +46,9 @@ from typing import Any
 import torch
 from torch.distributed.tensor import DTensor, distribute_tensor
 
+from sglang.multimodal_gen.runtime.cache.conditioning import (
+    invalidate_conditioning_caches,
+)
 from sglang.multimodal_gen.runtime.cache.teacache import TeaCacheMixin
 from sglang.multimodal_gen.runtime.loader.utils import (
     _list_safetensors_files,
@@ -369,6 +372,7 @@ class WeightsUpdater:
         target_modules: list[str] | None = None,
     ) -> tuple[bool, str]:
         """Update model weights from disk without restarting the server."""
+        invalidate_conditioning_caches()
         logger.info(f"Updating weights from disk: {model_path}")
 
         try:
@@ -531,6 +535,7 @@ class WeightsUpdater:
         lora_alpha: int | None = None,
         lora_rank: int | None = None,
     ) -> tuple[bool, str]:
+        invalidate_conditioning_caches()
         if weight_update_mode == LORA_MERGE_WEIGHT_UPDATE_MODE:
             return self._update_lora_from_tensor(
                 named_tensors=named_tensors,
@@ -765,6 +770,32 @@ class WeightsUpdater:
                     lora_a, lora_b, merge_weights=merge_weights, clear_existing=True
                 )
                 updated += len(layer_sections)
+
+            # The synced adapter replaces whatever set_lora applied, so layers
+            # omitted from the payload must not keep a stale merged delta.
+            if updated:
+                synced = {id(layer) for _, _, layer in plain_pairs} | {
+                    id(layer) for layer in fused_sections
+                }
+                for layer in {id(v): v for v in layer_dict.values()}.values():
+                    if id(layer) in synced:
+                        continue
+                    if getattr(layer, "merged", False):
+                        layer.unmerge_lora_weights()
+                    if hasattr(layer, "disable_lora"):
+                        layer.disable_lora = True
+
+        if updated:
+            lora_pipeline.is_lora_merged[target_module] = any(
+                getattr(layer, "merged", False) for layer in layer_dict.values()
+            )
+            for state in (
+                lora_pipeline.cur_adapter_name,
+                lora_pipeline.cur_adapter_path,
+                lora_pipeline.cur_adapter_strength,
+                lora_pipeline.cur_adapter_config,
+            ):
+                state.pop(target_module, None)
 
         gc.collect()
         torch.cuda.empty_cache()

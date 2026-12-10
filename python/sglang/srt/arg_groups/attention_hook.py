@@ -7,28 +7,41 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
+    mamba_extra_buffer_of,
+    model_config_of,
+    resolved_view,
+    resolving_view,
+    use_mla_backend,
+)
 from sglang.srt.arg_groups.overrides import (
     _attention_backend_default,
     _attention_backend_fa3_fp8_fallback,
     _attention_backend_platform_fallbacks,
     _cutedsl_prefill_backend_fill,
+    _deterministic_aiter_prefill_page_size,
     _deterministic_allreduce_fusion_disable,
     _deterministic_attention_backend,
+    _deterministic_rocm_rccl_check,
     _deterministic_sampling_backend,
     _fa4_page_constraint,
+    _hybrid_swa_memory_backend_disable,
     _intel_xpu_page_constraint,
     _mla_backend_page_constraints,
     _mla_kv_cache_dtype_checks,
-    attention_backends_of,
     declare_resolution,
-    mamba_extra_buffer_of,
-    model_config_of,
-    resolved_view,
-    resolving_view,
+    max_speculative_num_draft_tokens,
     run_post_process_pass,
 )
+from sglang.srt.arg_groups.platform_hook import (
+    handle_mlu_attention_backend_compatibility,
+    handle_sail_attention_backend_compatibility,
+)
+from sglang.srt.configs.model_config import uses_kda_attention
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.common import (
@@ -36,6 +49,67 @@ from sglang.srt.utils.common import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Largest GQA group DISPATCH_DECODE instantiates in sgl-kernel-xpu flash_attention.cpp.
+XPU_DECODE_MAX_Q_GROUP_SIZE = 16
+
+
+def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
+    from sglang.srt.configs.model_config import is_qwen3_5
+
+    view = resolved_view(server_args)
+    tp_size, dcp_size = view.tp_size, view.dcp_size
+    if set(attention_backends_of(view)) != {"intel_xpu"}:
+        raise ValueError(
+            "--dcp-size > 1 on Intel XPU needs --attention-backend intel_xpu."
+        )
+    if use_mla_backend(server_args):
+        raise ValueError("--dcp-size > 1 is not supported for MLA models on Intel XPU.")
+    # Other ranks' rows are written at -1, which only store_cache_xpu skips; unequal
+    # K/V widths fall back to an indexed write that would hit the last slot.
+    if model_config.v_head_dim != model_config.head_dim:
+        raise ValueError("--dcp-size > 1 on Intel XPU needs equal K and V head dims.")
+    if tp_size % dcp_size != 0:
+        raise ValueError(f"--dcp-size {dcp_size} must divide --tp-size {tp_size}.")
+    # Every rank of a DCP group must hold the same KV heads: qwen3_5 shards qkv that
+    # way, other models only when kv_heads <= tp / dcp. Otherwise KV silently corrupts.
+    kv_head_layout_supported = is_qwen3_5(model_config.hf_config) or (
+        model_config.get_num_kv_heads(tp_size, dcp_size)
+        == model_config.get_num_kv_heads(tp_size)
+    )
+    if not kv_head_layout_supported:
+        raise ValueError(
+            f"--dcp-size {dcp_size} at --tp-size {tp_size} needs each rank to hold "
+            f"its DCP group's KV heads, which "
+            f"{model_config.hf_config.architectures[0]} does not. Use a smaller "
+            "--dcp-size."
+        )
+
+    attn_tp_size = tp_size // view.attn_cp_size
+    q_heads = max(1, model_config.get_max_num_attention_heads() // attn_tp_size)
+    kv_heads = max(1, model_config.get_num_kv_heads(attn_tp_size, dcp_size))
+    q_group = q_heads * dcp_size // kv_heads
+    if q_group > XPU_DECODE_MAX_Q_GROUP_SIZE:
+        raise ValueError(
+            f"--dcp-size {dcp_size} gives the intel_xpu decode kernel a GQA group of "
+            f"{q_group}, above the {XPU_DECODE_MAX_Q_GROUP_SIZE} it is built for. Use "
+            "a smaller --dcp-size or a larger --tp-size."
+        )
+
+    if view.speculative_algorithm is not None:
+        raise ValueError(
+            "--dcp-size > 1 with speculative decoding is not supported on Intel XPU."
+        )
+    if model_config.attention_chunk_size is not None:
+        raise ValueError(
+            "--dcp-size > 1 is not supported on Intel XPU for models with chunked "
+            "local attention."
+        )
+    if model_config.is_encoder_decoder:
+        raise ValueError(
+            "--dcp-size > 1 is not supported on Intel XPU for encoder-decoder models."
+        )
 
 
 def handle_attention_backend_compatibility(server_args: Any):
@@ -49,6 +123,9 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     # Split-backend override + default fill.
     run_post_process_pass(server_args, _attention_backend_default)
+
+    handle_mlu_attention_backend_compatibility(server_args)
+    handle_sail_attention_backend_compatibility(server_args)
 
     # Torch native and flex attention backends
     attention_backend = resolved_view(server_args).attention_backend
@@ -114,7 +191,7 @@ def handle_attention_backend_compatibility(server_args: Any):
     # fallback stay below.
     run_post_process_pass(server_args, _mla_backend_page_constraints)
 
-    # The TRT-LLM / tokenspeed MLA kv-dtype validations moved to the
+    # The TRT-LLM MLA kv-dtype validations moved to the
     # resolution pipeline (arg_groups/overrides.py:
     # _mla_kv_cache_dtype_checks), invoked here at their legacy slot.
 
@@ -174,11 +251,8 @@ def handle_attention_backend_compatibility(server_args: Any):
     # AMD platforms backends
     if resolved_view(server_args).attention_backend == "aiter":
         if model_config.context_len > 8192:
-            # The record, via the input snapshot rather than the field: a
-            # hook may not read a field off the record (the guard in
-            # `test_resolution_reads_the_declarations.py`), and what this
-            # needs is the input anyway -- whether the operator asked for a
-            # memory fraction, not the value in effect.
+            # Check whether the operator supplied a memory fraction using
+            # the raw input snapshot; resolution may have filled the value in.
             explicit_mem_fraction = (
                 getattr(server_args, "_raw_input", None) or {}
             ).get("mem_fraction_static") is not None
@@ -205,21 +279,64 @@ def handle_attention_backend_compatibility(server_args: Any):
     # Other platforms backends
     run_post_process_pass(server_args, _attention_backend_platform_fallbacks)
 
+    # Needs the final prefill and decode backends.
+    run_post_process_pass(server_args, _hybrid_swa_memory_backend_disable)
+
     # XPU platforms backends
+    if cfg.dcp_size > 1 and get_platform().is_xpu:
+        _check_xpu_dcp(server_args, model_config)
+
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
+
+    run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
+
+
+def ssm_state_dtype(server_args: Any) -> str:
+    """The SSM state dtype the model's linear-attention pool is built with:
+    ``--mamba-ssm-dtype``, else ``linear_state_dtype``.
+    """
+    import torch
+
+    from sglang.srt.configs.hybrid_arch import linear_state_dtype
+
+    cfg = resolving_view(server_args)
+    if cfg.mamba_ssm_dtype is not None:
+        return cfg.mamba_ssm_dtype
+    dtype = linear_state_dtype(model_config_of(server_args))
+    return {
+        torch.float32: "float32",
+        torch.bfloat16: "bfloat16",
+        torch.float16: "float16",
+    }[dtype]
 
 
 def handle_linear_attn_backend(server_args: Any):
     cfg = resolving_view(server_args)
     import torch
 
+    # ReplaySSM-spec builds a float32 state unless --mamba-ssm-dtype picks
+    # one; settle it before the defaults and checks below read the dtype.
+    if cfg.enable_linear_replayssm_spec and cfg.mamba_ssm_dtype is None:
+        logger.info(
+            "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
+            "float32 (cached replay uses compensated checkpoint "
+            "projection and materialization)."
+        )
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            mamba_ssm_dtype="float32",
+        )
+
     # SM100+: default to FlashInfer GDN decode (and MTP verify, via pool API)
     # when the user hasn't explicitly chosen a decode backend and
     # mamba-ssm-dtype is bf16 (required by FlashInfer GDN on SM100+).
+    # ReplaySSM decodes on Triton (or Helion), so no default overrides it.
     # Fixed in FlashInfer v0.6.7: flashinfer-ai/flashinfer#2810
     if (
         cfg.linear_attn_decode_backend is None
         and cfg.linear_attn_backend != "helion"
+        and not cfg.enable_linear_replayssm
         and get_platform().is_sm100
         and cfg.mamba_ssm_dtype == "bfloat16"
         # Stage 4: flashinfer's recurrent_kda compiles the state slot stride
@@ -263,31 +380,55 @@ def handle_linear_attn_backend(server_args: Any):
             "(FlashKDA stays on prefill)."
         )
 
+    # FlyDSL also shares the choice list but has only a GDN prefill kernel.
+    if decode == "flydsl" or cfg.linear_attn_verify_backend == "flydsl":
+        raise ValueError(
+            "FlyDSL supports linear-attention prefill only. Use "
+            "--linear-attn-prefill-backend flydsl and keep decode/verify on triton."
+        )
+
     if (
         decode == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-decode-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     verify = cfg.linear_attn_verify_backend
     if verify is None and decode == "flashinfer":
         verify = "flashinfer"
     if (
+        pp_spec_stable_rows_enabled()
+        and verify == "flashinfer"
+        and uses_kda_attention(model_config_of(server_args).hf_config)
+    ):
+        declare_resolution(
+            server_args,
+            "_handle_linear_attn_backend",
+            linear_attn_verify_backend="triton",
+        )
+        verify = "triton"
+        logger.warning(
+            "SGLANG_ENABLE_PP_SPEC with KDA does not support the FlashInfer "
+            "target-verify row layout; falling back "
+            "--linear-attn-verify-backend to triton. FlashInfer decode is "
+            "unchanged."
+        )
+    if (
         verify == "flashinfer"
-        and cfg.mamba_ssm_dtype != "bfloat16"
         and get_platform().is_cuda
         and torch.cuda.get_device_capability()[0] >= 10
+        and (state_dtype := ssm_state_dtype(server_args)) != "bfloat16"
     ):
         raise ValueError(
             "--linear-attn-verify-backend flashinfer on SM100+ requires "
             "--mamba-ssm-dtype bfloat16, "
-            f"got {cfg.mamba_ssm_dtype!r}"
+            f"got an SSM state dtype of {state_dtype!r}"
         )
 
     # SM100+ FlashInfer GDN prefill requires CUDA 13+ (CuTe DSL kernel)
@@ -358,10 +499,13 @@ def handle_linear_attn_backend(server_args: Any):
     # uses a strictly-lower causal mask, so it is valid ONLY for a linear
     # draft chain (speculative_eagle_topk in {None, 1}, i.e. NEXTN / MTP);
     # EAGLE tree verify (topk > 1) must fall back to the recurrent verify.
-    # GDN sizes the window to the draft maximum; KDA (kda_backend) keeps a
-    # --linear-replayssm-cache-len window and folds via its own fused
-    # verify ring-write + commit_kda_replayssm_after_verify.
-    if cfg.enable_linear_replayssm_spec:
+    # GDN keeps a --linear-replayssm-cache-len ring that must hold the draft
+    # window (MambaPool checks it); KDA (kda_backend) keeps a window of the
+    # same length and folds via its own fused verify ring-write +
+    # commit_kda_replayssm_after_verify.
+    if cfg.enable_linear_replayssm_spec and _is_mamba2_ssd_model(server_args):
+        _validate_mamba2_replayssm_spec(cfg, server_args)
+    elif cfg.enable_linear_replayssm_spec:
         if cfg.speculative_eagle_topk not in (None, 1):
             raise ValueError(
                 "--enable-linear-replayssm-spec requires a linear draft chain "
@@ -369,6 +513,12 @@ def handle_linear_attn_backend(server_args: Any):
                 "kernel uses a strictly-lower causal mask and is invalid for "
                 "EAGLE tree verify. Got "
                 f"--speculative-eagle-topk={cfg.speculative_eagle_topk!r}."
+            )
+        if verify == "aiter":
+            raise ValueError(
+                "--enable-linear-replayssm-spec verifies through its own "
+                "ReplaySSM kernels and cannot use "
+                "--linear-attn-verify-backend aiter."
             )
         if decode not in ("triton", "flashinfer"):
             raise ValueError(
@@ -417,24 +567,106 @@ def handle_linear_attn_backend(server_args: Any):
                 "with incompatible cursor protocols (per-decode-forward vs "
                 "per-verify-commit advance)."
             )
-        if cfg.mamba_ssm_dtype is None:
-            logger.info(
-                "--enable-linear-replayssm-spec: setting --mamba-ssm-dtype "
-                "float32 (cached replay uses compensated checkpoint "
-                "projection and materialization)."
-            )
-            declare_resolution(
-                server_args,
-                "_handle_linear_attn_backend",
-                mamba_ssm_dtype="float32",
-            )
-        elif cfg.mamba_ssm_dtype != "float32":
+        if cfg.mamba_ssm_dtype != "float32":
             logger.warning(
                 "--enable-linear-replayssm-spec with --mamba-ssm-dtype=%s: the "
                 "compact checkpoint is materialized after each accepted "
                 "verify window; validate long-sequence accuracy and throughput.",
                 cfg.mamba_ssm_dtype,
             )
+
+
+def _is_mamba2_ssd_model(server_args: Any) -> bool:
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+    return isinstance(mamba2_config(model_config_of(server_args)), NemotronHConfig)
+
+
+def _validate_mamba2_replayssm_spec(cfg: Any, server_args: Any) -> None:
+    import torch
+
+    from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+        MAX_DRAFT_TOKENS as MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS,
+    )
+    from sglang.srt.speculative.ragged_verify import (
+        RaggedVerifyMode,
+        read_ragged_verify_mode,
+    )
+
+    if cfg.speculative_algorithm is None:
+        raise ValueError(
+            "--enable-linear-replayssm-spec requires --speculative-algorithm."
+        )
+    if cfg.speculative_eagle_topk not in (None, 1):
+        raise ValueError(
+            "--enable-linear-replayssm-spec requires a linear draft chain "
+            "(--speculative-eagle-topk in {None, 1}), got "
+            f"{cfg.speculative_eagle_topk!r}."
+        )
+    if not get_platform().is_cuda:
+        raise ValueError("--enable-linear-replayssm-spec for Mamba2 requires CUDA.")
+    from sglang.srt.configs.hybrid_arch import mamba2_config
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    model_config = model_config_of(server_args)
+    config = mamba2_config(model_config)
+    conv_dtype = mamba2_state_dtype(config).conv
+    if model_config.dtype != torch.bfloat16 or conv_dtype != torch.bfloat16:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 requires BF16 activations "
+            f"and conv state, got --dtype {model_config.dtype} and "
+            f"SGLANG_MAMBA_CONV_DTYPE {conv_dtype}."
+        )
+    if getattr(config, "num_nextn_predict_layers", 0) and "mamba" in (
+        config.mtp_layers_block_type or []
+    ):
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support MTP "
+            "draft layers with Mamba mixers yet."
+        )
+    if pp_spec_stable_rows_enabled():
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "SGLANG_ENABLE_PP_SPEC yet."
+        )
+    if cfg.mamba_backend != "flashinfer":
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 runs FlashInfer's "
+            "checkpointing SSU; pass --mamba-backend flashinfer, got "
+            f"{cfg.mamba_backend!r}."
+        )
+    if cfg.enable_mamba_cache_stochastic_rounding:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "--enable-mamba-cache-stochastic-rounding yet."
+        )
+    max_draft_tokens = max_speculative_num_draft_tokens(server_args)
+    if (max_draft_tokens or 0) > MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 supports at most "
+            f"{MAMBA2_REPLAYSSM_MAX_DRAFT_TOKENS} draft tokens, got "
+            f"{max_draft_tokens}."
+        )
+    if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 requires "
+            "SGLANG_RAGGED_VERIFY_MODE=static."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(
+            "--enable-linear-replayssm-spec for Mamba2 does not support "
+            "--enable-unified-memory yet."
+        )
+    if cfg.disaggregation_mode == "prefill":
+        raise ValueError(
+            "--enable-linear-replayssm-spec is not supported on a PD prefill server."
+        )
+    if cfg.enable_linear_replayssm:
+        raise ValueError(
+            "--enable-linear-replayssm-spec and --enable-linear-replayssm are "
+            "mutually exclusive."
+        )
 
 
 def handle_multi_item_scoring(server_args: Any):
@@ -492,7 +724,7 @@ def handle_multi_item_scoring(server_args: Any):
 
 
 def handle_deterministic_inference(server_args: Any):
-    from sglang.srt.server_args import (
+    from sglang.srt.arg_groups.choices import (
         RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
     )
 
@@ -519,6 +751,18 @@ def handle_deterministic_inference(server_args: Any):
                 server_args,
                 "_handle_deterministic_inference",
                 enable_aiter_allreduce_fusion=False,
+            )
+
+        # A mixed batch runs its decode tokens through the prefill (extend) kernels,
+        # so a decode step's result would depend on whether a prefill shares the batch.
+        if cfg.enable_mixed_chunk:
+            logger.warning(
+                "Disable --enable-mixed-chunk because deterministic inference is enabled."
+            )
+            declare_resolution(
+                server_args,
+                "_handle_deterministic_inference",
+                enable_mixed_chunk=False,
             )
 
         # Moved to the resolution pipeline (arg_groups/overrides.py:
@@ -583,6 +827,7 @@ def handle_deterministic_inference(server_args: Any):
             if get_platform().is_hip:
                 # AMD: use 1-stage all-reduce kernel which is inherently deterministic
                 # (each GPU reads all data from all GPUs, reduces locally in fixed order)
+                run_post_process_pass(server_args, _deterministic_rocm_rccl_check)
                 logger.info("AMD/ROCm: Using 1-stage all-reduce kernel (deterministic)")
             else:
                 # CUDA: use NCCL tree algorithm

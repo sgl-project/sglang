@@ -13,14 +13,19 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.moe.utils import (
+    TRITON_PADDING_SIZE,
+    MoeRunnerBackend,
+    get_moe_padding_size,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.runtime_context import get_flags
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ACTIVATION_PARAMS = ("gemm1_alpha", "gemm1_beta", "gemm1_clamp_limit")
 
@@ -100,18 +105,56 @@ class TestFp8MoERunnerOwnership(CustomTestCase):
         # None stays None: a zero-filled tensor would not mean "no clamp".
         self.assertIsNone(layer._flashinfer_trtllm_gemm1_clamp_limit)
 
-    def test_owning_method_skips_params_on_non_trtllm_backend(self):
-        """Ownership alone must not materialize params no kernel consumes."""
-        get_flags().moe.runner_backend = MoeRunnerBackend.TRITON
-        method = self._make_block_fp8_method()
-        layer = self._make_layer()
-        method.create_moe_runner(
-            layer=layer, moe_runner_config=MoeRunnerConfig(gemm1_alpha=1.5)
+
+class TestMxfp4RoutedScale(CustomTestCase):
+    def test_mxfp4_merge_applies_routed_scale_once(self):
+        from sglang.srt.layers.moe.fused_moe_triton.layer import (
+            _fuses_routed_scaling_factor_in_topk,
         )
+        from sglang.srt.layers.quantization.expert_pack import ExpertPackMoEMethod
+        from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+            maybe_fuse_routed_scale_and_shared_add,
+        )
+        from sglang.srt.layers.quantization.mxfp4_marlin_moe import Mxfp4MarlinMoEMethod
 
-        self._run_post_load(method=method, layer=layer)
+        marlin = Mxfp4MarlinMoEMethod(None, "")
+        for method, backend, folded_in_topk, routed in (
+            (marlin, MoeRunnerBackend.LORA_MARLIN, False, 5.0),
+            (marlin, MoeRunnerBackend.LORA_CUTEDSL, False, 5.0),
+            (marlin, MoeRunnerBackend.LORA_TRITON, False, 5.0),
+            (marlin, MoeRunnerBackend.MARLIN, True, 5.0),
+            (ExpertPackMoEMethod(None, ""), None, False, 2.0),
+        ):
+            self.assertEqual(
+                _fuses_routed_scaling_factor_in_topk(method, backend), folded_in_topk
+            )
+            experts = SimpleNamespace(
+                quant_method=method,
+                moe_runner_config=MoeRunnerConfig(runner_backend=backend),
+                should_fuse_routed_scaling_factor_in_topk=folded_in_topk,
+            )
+            for has_shared in (False, True):
+                with self.subTest(backend=backend, has_shared=has_shared):
+                    shared = torch.tensor([1.0]) if has_shared else None
+                    actual = maybe_fuse_routed_scale_and_shared_add(
+                        experts, torch.tensor([routed]), shared, 2.5
+                    )
+                    torch.testing.assert_close(
+                        actual, torch.tensor([6.0 if has_shared else 5.0])
+                    )
 
-        self._assert_activation_params_absent(layer)
+
+class TestMoePaddingEnv(CustomTestCase):
+    def test_moe_padding_accepts_bool_spellings(self):
+        """`SGLANG_MOE_PADDING=true` crashed the import of the Triton MoE modules."""
+        for value, expected in (
+            ("true", TRITON_PADDING_SIZE),
+            ("1", TRITON_PADDING_SIZE),
+            ("false", 0),
+            ("0", 0),
+        ):
+            with self.subTest(value=value), envs.SGLANG_MOE_PADDING.override(value):
+                self.assertEqual(get_moe_padding_size(False), expected)
 
 
 if __name__ == "__main__":
