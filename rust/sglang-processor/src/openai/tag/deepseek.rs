@@ -57,7 +57,7 @@ pub(in crate::openai) enum Calls<'a> {
 }
 
 /// `(name, parameters, strict)` of a declared tool.
-pub(in crate::openai) type Function<'a> = (&'a str, &'a Value, bool);
+pub(in crate::openai) type Function<'a> = (&'a str, &'a Value, Option<bool>);
 
 /// `None` when the tag adds no constraint: `auto` without strict tools.
 ///
@@ -71,14 +71,17 @@ pub(in crate::openai) fn deepseek_tool_tag(
     functions: &[Function<'_>],
     parallel_tool_calls: bool,
 ) -> Result<Option<Value>, Unsupported> {
-    let strict = functions.iter().filter(|(_, _, strict)| *strict).count();
+    let strict = functions
+        .iter()
+        .filter(|(_, _, strict)| *strict == Some(true))
+        .count();
     if strict != 0 && strict != functions.len() {
         return Err(Unsupported("invalid_request"));
     }
     let any_calls = || -> Result<Value, Unsupported> {
         let tags = functions
             .iter()
-            .map(|&(name, parameters, _)| invoke(dsml, name, parameters))
+            .map(|&(name, parameters, strict)| invoke(dsml, name, parameters, strict))
             .collect::<Result<_, _>>()?;
         let mut calls = tags_with_separator(tags, "", true);
         calls["stop_after_first"] = (!parallel_tool_calls).into();
@@ -87,11 +90,11 @@ pub(in crate::openai) fn deepseek_tool_tag(
     let format = match calls {
         Calls::Required => calls_block(dsml, any_calls()?),
         Calls::Named(name) => {
-            let &(name, parameters, _) = functions
+            let &(name, parameters, strict) = functions
                 .iter()
                 .find(|(declared, _, _)| *declared == name)
                 .ok_or(Unsupported("invalid_request"))?;
-            calls_block(dsml, invoke(dsml, name, parameters)?)
+            calls_block(dsml, invoke(dsml, name, parameters, strict)?)
         }
         Calls::Auto if strict > 0 => {
             let open = format!("{}\n", dsml.calls_open);
@@ -113,9 +116,16 @@ fn calls_block(dsml: &Dsml, calls: Value) -> Value {
     ])
 }
 
-/// A tool without parameters takes any arguments.
-fn invoke(dsml: &Dsml, name: &str, parameters: &Value) -> Result<Value, Unsupported> {
+/// `_get_function_parameters`: a tool that is explicitly not strict, or has
+/// no parameters, takes any arguments.
+fn invoke(
+    dsml: &Dsml,
+    name: &str,
+    parameters: &Value,
+    strict: Option<bool>,
+) -> Result<Value, Unsupported> {
     let schema = match parameters {
+        _ if strict == Some(false) => Value::Bool(true),
         Value::Null => Value::Bool(true),
         Value::Object(_) if !has_root_structure_ref(parameters) => parameters.clone(),
         _ => return Err(Unsupported("tool_definition")),
@@ -175,7 +185,7 @@ mod tests {
     #[test]
     fn tags_follow_the_choice_as_xgrammar_builds_them() {
         let city = city();
-        let two = [("a", &city, false), ("b", &city, false)];
+        let two = [("a", &city, None), ("b", &city, None)];
         for parallel in [true, false] {
             let required = format(&V41, Calls::Required, &two, parallel).unwrap();
             assert_eq!(required["elements"][1]["stop_after_first"], !parallel);
@@ -186,15 +196,33 @@ mod tests {
                 "<｜DSML｜ invoke name=\"b\">\n"
             );
         }
-        let auto = format(&V41, Calls::Auto, &[("a", &city, true)], false).unwrap();
+        let auto = format(&V41, Calls::Auto, &[("a", &city, Some(true))], false).unwrap();
         assert_eq!(auto["stop_after_first"], true);
         assert_eq!(auto["tags"][0]["content"]["stop_after_first"], true);
         assert_eq!(format(&V41, Calls::Auto, &two, true), None);
     }
 
+    /// An explicit `strict: false` frees the arguments, as xgrammar's
+    /// `_get_function_parameters` does; an unset one keeps the schema.
+    #[test]
+    fn only_an_explicit_false_frees_the_arguments() {
+        let city = city();
+        let schema = |strict: Option<bool>, calls: Calls<'_>| {
+            let format = format(&V41, calls, &[("a", &city, strict)], true).unwrap();
+            let invoke = match format["elements"][1]["tags"].as_array() {
+                Some(tags) => tags[0].clone(),
+                None => format["elements"][1].clone(),
+            };
+            invoke["content"]["json_schema"].clone()
+        };
+        assert_eq!(schema(Some(false), Calls::Required), true);
+        assert_eq!(schema(Some(false), Calls::Named("a")), true);
+        assert_eq!(schema(None, Calls::Required), city);
+    }
+
     #[test]
     fn v4_spells_its_dsml() {
-        let format = format(&V4, Calls::Required, &[("a", &Value::Null, false)], true).unwrap();
+        let format = format(&V4, Calls::Required, &[("a", &Value::Null, None)], true).unwrap();
         assert_eq!(format["elements"][0]["value"], "\n\n<｜DSML｜tool_calls>\n");
         let invoke = &format["elements"][1]["tags"][0];
         assert_eq!(invoke["content"]["style"], "deepseek_xml");
@@ -218,17 +246,17 @@ mod tests {
             deepseek_tool_tag(&V41, Calls::Required, functions, true).err()
         };
         assert_eq!(
-            refused(&[("a", &city, true), ("b", &city, false)]),
+            refused(&[("a", &city, Some(true)), ("b", &city, None)]),
             Some(Unsupported("invalid_request"))
         );
         assert_eq!(
-            refused(&[("a", &json!(true), false)]),
+            refused(&[("a", &json!(true), None)]),
             Some(Unsupported("tool_definition"))
         );
         assert_eq!(
-            refused(&[("a", &root_ref, false)]),
+            refused(&[("a", &root_ref, None)]),
             Some(Unsupported("tool_definition"))
         );
-        assert_eq!(refused(&[("a", &pool_ref, false)]), None);
+        assert_eq!(refused(&[("a", &pool_ref, None)]), None);
     }
 }
