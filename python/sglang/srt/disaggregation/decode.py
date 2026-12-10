@@ -292,6 +292,8 @@ class DecodeReqToTokenPool:
         # here: HybridMambaDecodeReqToTokenPool borrows this __init__ while
         # inheriting ReqToTokenPool.alloc, which bumps it.
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
+        # Mirrors ReqToTokenPool.page_epoch; see its comment for the contract.
+        self.page_epoch = 0
         self._aux_cache: Any = None
 
     @property
@@ -299,7 +301,14 @@ class DecodeReqToTokenPool:
         """See ReqToTokenPool.row_width."""
         return self.req_to_token.shape[1]
 
-    def write(self, indices, values):
+    def bump_page_epoch(self) -> None:
+        """See ReqToTokenPool.bump_page_epoch."""
+        self.page_epoch = getattr(self, "page_epoch", 0) + 1
+
+    def write(self, indices, values, *, append: bool = False):
+        """See ReqToTokenPool.write: only `append` keeps the epoch still."""
+        if not append:
+            self.bump_page_epoch()
         self.req_to_token[indices] = values
 
     def available_size(self):
@@ -340,6 +349,10 @@ class DecodeReqToTokenPool:
                 r.kv.req_pool_idx = select_index[offset]
                 self.req_generation[r.kv.req_pool_idx] += 1
                 offset += 1
+        if offset:
+            # A rebound row carries a different request than a cached page
+            # table written for it describes.
+            self.bump_page_epoch()
         return [r.kv.req_pool_idx for r in reqs]
 
     def free(self, req: Req):
@@ -347,12 +360,14 @@ class DecodeReqToTokenPool:
         if self.resident_row_lifecycle is not None:
             self.resident_row_lifecycle.release(req.kv.req_pool_idx)
         self.free_slots.append(req.kv.req_pool_idx)
+        self.bump_page_epoch()
         req.kv.req_pool_idx = None
 
     def clear(self):
         if self.resident_row_lifecycle is not None:
             self.resident_row_lifecycle.clear()
         self.free_slots = list(range(1, self._alloc_size))
+        self.bump_page_epoch()
         # req_generation must stay monotonic; see ReqToTokenPool.clear().
 
     def register_on_alloc_rows(self, hook: Callable[[List[int]], None]) -> None:

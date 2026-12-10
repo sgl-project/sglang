@@ -2500,6 +2500,10 @@ def build_inner_fb_view(
         seq_lens=forward_batch.seq_lens,
         seq_lens_sum=forward_batch.seq_lens_sum,
         seq_lens_cpu=forward_batch.seq_lens_cpu,
+        # Host mirrors read by the NPU page-table fast path; views that do not
+        # carry them simply mean "unknown", which rewrites every column.
+        req_pool_indices_cpu=getattr(forward_batch, "req_pool_indices_cpu", None),
+        num_padding=getattr(forward_batch, "num_padding", 0),
         encoder_lens=encoder_lens,
         out_cache_loc=getattr(forward_batch, "out_cache_loc", None),
         # A caller may hand in another view that does not carry this field.

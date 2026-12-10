@@ -40,8 +40,12 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_mla_preprocess_enabled,
 )
 from sglang.srt.hardware_backend.npu.attention.page_table_utils import (
-    page_ids_from_token_table,
+    PageTableCursor,
+    host_rows,
     page_table_fastpath,
+    page_table_is_incremental,
+    reuse_from_column,
+    write_page_table,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
@@ -102,6 +106,28 @@ def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
         spec_info is not None
         and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
     )
+
+
+def _chain_draft() -> bool:
+    """Whether draft writes stay in one contiguous run after ``seq_lens``.
+
+    ``prepare_for_draft`` takes its contiguous branch when
+    ``page_size == 1 or topk == 1``; the paged tree branch needs an attention
+    backend that this one is never resolved for. NEXTN / MTP resolves to EAGLE.
+    Only that shape puts every draft write at a position in
+    ``[seq_len, seq_len + num_draft_tokens)``, which is the window the page-table
+    fast path may reuse columns outside of. DFLASH and the tree drafts are
+    excluded, so they rewrite every column. Anything unreadable answers False.
+    """
+    try:
+        spec = get_spec()
+        algorithm = spec.speculative_algorithm
+        topk = spec.speculative_eagle_topk
+    except AttributeError:
+        return False
+    if algorithm is None or str(algorithm).upper() not in ("EAGLE", "EAGLE3"):
+        return False
+    return topk is None or int(topk) == 1
 
 
 def _expand_dsa_sparse_indices(topk_indices: torch.Tensor) -> torch.Tensor:
@@ -370,6 +396,9 @@ class AscendAttnBackend(AttentionBackend):
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__()
         self.forward_metadata = None
+        # Per-bucket page-table cursors: what each captured buffer already holds
+        # and the slot-write epoch it matched. Only the fast path reads them.
+        self._page_cursors: dict = {}
         self.device = model_runner.device
         self.is_draft_worker = model_runner.is_draft_worker
         self.speculative_step_id = speculative_step_id
@@ -539,6 +568,8 @@ class AscendAttnBackend(AttentionBackend):
             self.paged_mtp_attention_decode = paged_mtp_attention_decode
         self.enable_torch_compile = get_flags().capture.enable_torch_compile
         self.speculative_num_draft_tokens = get_spec().speculative_num_draft_tokens
+        # Resolved once: the page-table window rule only holds for a chain draft.
+        self._page_chain_draft = _chain_draft()
         if (
             self.speculative_num_draft_tokens is not None
             and model_runner.is_draft_worker
@@ -698,6 +729,9 @@ class AscendAttnBackend(AttentionBackend):
         self._apply_cuda_graph_metadata(
             bs=bs,
             req_pool_indices=forward_batch.req_pool_indices,
+            req_pool_indices_cpu=getattr(forward_batch, "req_pool_indices_cpu", None),
+            num_padding=getattr(forward_batch, "num_padding", 0),
+            in_capture=in_capture,
             seq_lens=forward_batch.seq_lens,
             seq_lens_cpu=seq_lens_cpu,
             forward_mode=forward_batch.forward_mode,
@@ -1309,6 +1343,12 @@ class AscendAttnBackend(AttentionBackend):
         self.graph_metadata[bs] = metadata
         return metadata
 
+    def _page_cursor(self, name: str, bs: int) -> PageTableCursor:
+        cursor = self._page_cursors.get((name, bs))
+        if cursor is None:
+            cursor = self._page_cursors[(name, bs)] = PageTableCursor()
+        return cursor
+
     def _write_block_tables(
         self,
         metadata,
@@ -1316,35 +1356,73 @@ class AscendAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
         num_tokens: int,
         num_pages: int,
+        forward_mode,
+        req_pool_indices_cpu: torch.Tensor | None = None,
+        num_padding: int = 0,
+        in_capture: bool = False,
+        seq_lens_cpu: torch.Tensor | None = None,
     ) -> None:
         """Write this step's `num_pages` page-id columns for the first `bs` rows.
 
-        Both branches below write the same values: `num_pages ==
-        ceil(num_tokens / page_size)` page-leading slots divided by `page_size`.
-        The fast path samples the page-leading token inside the index instead of
-        materialising the whole token row, and shifts instead of dividing a
-        power-of-two page size. The tail clear is skipped when the slice is
-        empty, which leaves the buffer unchanged either way.
+        Every branch writes the same values: `num_pages` page-leading slots
+        divided by `page_size`. The fast path samples the page-leading token
+        inside the index instead of materialising the whole token row, shifts
+        instead of dividing a power-of-two page size, and keeps the columns it
+        already wrote while the pool's slot-write epoch and the batch's rows are
+        unchanged. The tail clear is skipped when the slice is empty, which
+        leaves the buffer unchanged either way.
         """
         dst = metadata.block_tables
-        if page_table_fastpath():
-            dst[:bs, :num_pages].copy_(
-                page_ids_from_token_table(
-                    self.req_to_token,
-                    req_pool_indices[:bs],
-                    num_tokens,
-                    self.page_size,
-                )
-            )
-        else:
+        if not page_table_fastpath():
             dst[:bs, :num_pages].copy_(
                 self.req_to_token[
                     req_pool_indices[:bs], 0 : num_tokens : self.page_size
                 ]
                 // self.page_size
             )
-        if num_pages < dst.shape[1]:
-            dst[:bs, num_pages:].fill_(0)
+            if num_pages < dst.shape[1]:
+                dst[:bs, num_pages:].fill_(0)
+            return
+        cursor = self._page_cursor("block", bs)
+        epoch = getattr(self.req_to_token_pool, "page_epoch", None)
+        rows = host_rows(req_pool_indices_cpu)
+        rows_key = None if rows is None else tuple(rows[:bs].tolist())
+        reuse_from = reuse_from_column(
+            speculative_chain=self._page_chain_draft,
+            seq_lens_cpu=seq_lens_cpu,
+            batch=bs,
+            page_size=self.page_size,
+            written=cursor.columns,
+        )
+        incremental = page_table_is_incremental(
+            # Capture writes the buffer the graph will read, so it always
+            # rewrites every column.
+            fastpath=not in_capture,
+            speculative_chain=self._page_chain_draft,
+            mode=forward_mode,
+            num_padding=num_padding,
+            actual_forward_mode=forward_mode,
+            rows_host=rows,
+            cursor=cursor,
+            epoch=epoch,
+            columns=num_pages,
+            batch=bs,
+            reuse_from=reuse_from,
+        )
+        write_page_table(
+            dst,
+            self.req_to_token,
+            req_pool_indices[:bs],
+            num_tokens,
+            num_pages,
+            self.page_size,
+            cursor,
+            epoch,
+            incremental,
+            rows_key,
+            clear_tail=True,
+            reuse_from=reuse_from,
+        )
 
     def _apply_cuda_graph_metadata(
         self,
@@ -1357,6 +1435,11 @@ class AscendAttnBackend(AttentionBackend):
         out_cache_loc: Optional[torch.Tensor] = None,
         origin_out_cache_loc: Optional[torch.Tensor] = None,
         max_seq_len_host: Optional[int] = None,
+        # Host mirror of `req_pool_indices` and the padded-row count; both are
+        # only consulted by the page-table fast path (see `_write_block_tables`).
+        req_pool_indices_cpu: torch.Tensor | None = None,
+        num_padding: int = 0,
+        in_capture: bool = False,
     ):
         """Shared capture+replay body for the cuda-graph init path.
 
@@ -1424,7 +1507,16 @@ class AscendAttnBackend(AttentionBackend):
 
             if not self.dense_mla_dcp_target:
                 self._write_block_tables(
-                    metadata, bs, req_pool_indices, max_len, max_seq_pages
+                    metadata,
+                    bs,
+                    req_pool_indices,
+                    max_len,
+                    max_seq_pages,
+                    forward_mode,
+                    req_pool_indices_cpu,
+                    num_padding,
+                    in_capture,
+                    seq_lens_cpu,
                 )
         elif max_seq_len_host is not None and not self.dense_mla_dcp_target:
             # Mirrorless replay (e.g. DSA models): the scheduler publishes the
@@ -1444,7 +1536,16 @@ class AscendAttnBackend(AttentionBackend):
             max_len = min(max_len, self.max_kv_len)
             max_seq_pages = (max_len + self.page_size - 1) // self.page_size
             self._write_block_tables(
-                metadata, bs, req_pool_indices, max_len, max_seq_pages
+                metadata,
+                bs,
+                req_pool_indices,
+                max_len,
+                max_seq_pages,
+                forward_mode,
+                req_pool_indices_cpu,
+                num_padding,
+                in_capture,
+                seq_lens_cpu,
             )
         elif not self.dense_mla_dcp_target:
             total_pages = min(
@@ -1457,6 +1558,11 @@ class AscendAttnBackend(AttentionBackend):
                 req_pool_indices,
                 total_pages * self.page_size,
                 total_pages,
+                forward_mode,
+                req_pool_indices_cpu,
+                num_padding,
+                in_capture,
+                seq_lens_cpu,
             )
 
         if self.dense_mla_dcp_target:

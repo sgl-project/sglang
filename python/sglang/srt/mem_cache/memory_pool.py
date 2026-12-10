@@ -535,6 +535,11 @@ class ReqToTokenPool:
             )
         self.free_slots = list(range(1, self._alloc_size))
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
+        # Host-side counter: bumped whenever a row is bound, unbound, or written
+        # in a way that may replace an already mapped slot. Readers that cache a
+        # row's page table compare it to decide whether those columns still
+        # hold; a reader that cannot see it treats the cache as stale.
+        self.page_epoch = 0
         self._aux_cache: Any = None
 
     @property
@@ -545,7 +550,20 @@ class ReqToTokenPool:
         position are sized to this width."""
         return self.req_to_token.shape[1]
 
-    def write(self, indices, values):
+    def bump_page_epoch(self) -> None:
+        """Record that some row's slot mapping may have changed."""
+        self.page_epoch = getattr(self, "page_epoch", 0) + 1
+
+    def write(self, indices, values, *, append: bool = False):
+        """Store slot ids at `indices`.
+
+        `append` marks the write of freshly allocated slots, which cannot
+        invalidate a position that is already mapped. Every other writer may
+        replace one, so the epoch moves and page tables built from this pool are
+        rebuilt from scratch.
+        """
+        if not append:
+            self.bump_page_epoch()
         self.req_to_token[indices] = values
 
     def available_size(self):
@@ -582,6 +600,9 @@ class ReqToTokenPool:
         select_index = self.free_slots[-need_size:]
         del self.free_slots[-need_size:]
         self.req_generation[select_index] += 1
+        # A rebound row carries a different request than a cached page table
+        # written for it describes.
+        self.bump_page_epoch()
         if self._on_alloc_rows is not None:
             self._on_alloc_rows(select_index)
         return select_index
@@ -593,6 +614,7 @@ class ReqToTokenPool:
             for index in indices:
                 self._aux_cache.free(index)
         self.free_slots.extend(indices)
+        self.bump_page_epoch()
 
     def free(self, req: Req):
         assert req.kv.holds_kv, "request must have req_pool_idx"
@@ -601,6 +623,7 @@ class ReqToTokenPool:
 
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))
+        self.bump_page_epoch()
         # req_generation must stay monotonic: readers detect row reuse by
         # equality with a generation they stored, so zeroing it here can give a
         # row's next request the same generation as its previous one.

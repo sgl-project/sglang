@@ -12,11 +12,14 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
 )
 from sglang.srt.hardware_backend.npu.attention.page_table_utils import (
     div_pow2,
+    host_rows,
     is_pow2,
     mod_pow2,
-    page_ids_from_token_table,
     page_table_fastpath,
+    page_table_is_incremental,
     query_lens_all_ones,
+    reuse_from_column,
+    write_page_table,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.kpool_plan import (
@@ -360,13 +363,47 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         mode = forward_batch.forward_mode
         fastpath = page_table_fastpath()
 
-        # prepare page table
+        metadata.cache_lens_int32.copy_(cache_lens)
+
+        # --- update real_page_table metadata ---
         if fastpath:
-            page_table = page_ids_from_token_table(
+            columns = (max(1, batch_max_kv_len) + self.page_size - 1) // self.page_size
+            cursor = self._page_cursor("dsa_real", batch)
+            epoch = getattr(self.req_to_token_pool, "page_epoch", None)
+            rows = host_rows(getattr(forward_batch, "req_pool_indices_cpu", None))
+            rows_key = None if rows is None else tuple(rows[:batch].tolist())
+            reuse_from = reuse_from_column(
+                speculative_chain=self._page_chain_draft,
+                seq_lens_cpu=getattr(forward_batch, "seq_lens_cpu", None),
+                batch=batch,
+                page_size=self.page_size,
+                written=cursor.columns,
+            )
+            incremental = page_table_is_incremental(
+                fastpath=True,
+                speculative_chain=self._page_chain_draft,
+                mode=mode,
+                num_padding=getattr(forward_batch, "num_padding", 0),
+                actual_forward_mode=getattr(forward_batch, "actual_forward_mode", None),
+                rows_host=rows,
+                cursor=cursor,
+                epoch=epoch,
+                columns=columns,
+                batch=batch,
+                reuse_from=reuse_from,
+            )
+            write_page_table(
+                metadata.real_page_table,
                 self.req_to_token_pool.req_to_token,
                 forward_batch.req_pool_indices[:batch],
                 max(1, batch_max_kv_len),
+                columns,
                 self.page_size,
+                cursor,
+                epoch,
+                incremental,
+                rows_key,
+                reuse_from=reuse_from,
             )
         else:
             token_table = self.req_to_token_pool.req_to_token[
@@ -375,10 +412,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             page_table = (token_table[:, :: self.page_size] // self.page_size).to(
                 torch.int32
             )
-
-        # --- update real_page_table metadata ---
-        metadata.cache_lens_int32.copy_(cache_lens)
-        metadata.real_page_table[:, : page_table.shape[1]].copy_(page_table)
+            metadata.real_page_table[:, : page_table.shape[1]].copy_(page_table)
 
         # --- update kpool metadata ---
         if self.dsa_index_kpool > 1:

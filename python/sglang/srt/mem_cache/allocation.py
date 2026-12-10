@@ -821,8 +821,12 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         else:
             locs = seq_lens_gpu.clone()
 
+        # Freshly allocated slots for the step's new token: an append, so a
+        # cached page table for these rows stays valid.
         batch.req_to_token_pool.write(
-            (batch.req_pool_indices, locs), out_cache_loc.to(torch.int32)
+            (batch.req_pool_indices, locs),
+            out_cache_loc.to(torch.int32),
+            append=True,
         )
 
     # DSV4-NPU hook: no-op on non-DSV4 paths.
