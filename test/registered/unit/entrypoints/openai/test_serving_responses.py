@@ -1302,6 +1302,157 @@ class Qwen4ThinkingTestCase(CustomTestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn(b"Conflicting thinking settings for Qwen4", response.body)
 
+    def test_reasoning_summary_only_keeps_server_default_effort(self):
+        """ResponseReasoningParam defaults effort='medium', so reasoning={'summary': 'auto'}
+        must not override the server's default reasoning_effort."""
+        self.serving.default_chat_template_kwargs = {"reasoning_effort": "low"}
+
+        summary_only = ResponsesRequest.model_validate(
+            {
+                "model": "x",
+                "input": "hi",
+                "store": False,
+                "reasoning": {"summary": "auto"},
+            }
+        )
+        asyncio.run(self.serving._make_request(summary_only, None, self.tokenizer))
+        self.assertEqual(
+            self.tokenizer.apply_chat_template.call_args.kwargs["reasoning_effort"],
+            "low",
+        )
+
+        explicit_medium = ResponsesRequest.model_validate(
+            {
+                "model": "x",
+                "input": "hi",
+                "store": False,
+                "reasoning": {"effort": "medium", "summary": "auto"},
+            }
+        )
+        asyncio.run(self.serving._make_request(explicit_medium, None, self.tokenizer))
+        self.assertEqual(
+            self.tokenizer.apply_chat_template.call_args.kwargs["reasoning_effort"],
+            "high",
+        )
+
+    def test_streamed_tool_call_parse_error_persists_failed_response_in_store(self):
+        """A streamed response.failed with store=True must be retrievable from response_store."""
+        self.serving.enable_response_store = True
+        self.serving.tool_call_parser = "qwen4"
+        self.serving.reasoning_parser = None
+        request = ResponsesRequest(
+            model="x",
+            input="weather?",
+            store=True,
+            stream=True,
+            tools=[
+                {
+                    "type": "function",
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                }
+            ],
+        )
+        unfinished = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+
+        async def result_gen():
+            yield {
+                "text": unfinished,
+                "meta_info": {
+                    "id": request.request_id,
+                    "prompt_tokens": 5,
+                    "completion_tokens": 10,
+                    "finish_reason": {"type": "stop", "matched": None},
+                },
+            }
+
+        async def run():
+            events = [
+                ev
+                async for ev in self.serving._responses_stream_generator_non_harmony(
+                    request,
+                    {},
+                    result_gen(),
+                    "x",
+                    self.tokenizer,
+                    RequestResponseMetadata(request_id=request.request_id),
+                    created_time=0,
+                    require_reasoning=False,
+                )
+            ]
+            stored = await self.serving.retrieve_responses(request.request_id)
+            return event_payloads(events), stored
+
+        payloads, stored = asyncio.run(run())
+        self.assertEqual(payloads[-1]["type"], "response.failed")
+        self.assertEqual(
+            payloads[-1]["response"]["error"]["code"], "incomplete_tool_call"
+        )
+        self.assertIsInstance(stored, ResponsesResponse)
+        self.assertEqual(stored.status, "failed")
+        self.assertEqual(stored.error["code"], "incomplete_tool_call")
+
+    def test_background_tool_call_parse_error_persists_typed_error(self):
+        """Background failure must keep the typed error and never clobber cancelled state."""
+        self.serving.enable_response_store = True
+        for initial_status, expected_status, expected_code in (
+            ("queued", "failed", "incomplete_tool_call"),
+            ("cancelled", "cancelled", None),
+        ):
+            with self.subTest(initial_status=initial_status):
+                request = ResponsesRequest(
+                    model="x", input="weather?", store=True, background=True
+                )
+                stored = ResponsesResponse.from_request(
+                    request,
+                    {},
+                    model_name="x",
+                    created_time=0,
+                    output=[],
+                    status=initial_status,
+                    usage=None,
+                )
+                self.serving.response_store[request.request_id] = stored
+
+                async def fake_full(*_args, **_kwargs):
+                    if initial_status == "cancelled":
+                        self.serving.response_store[
+                            request.request_id
+                        ].status = "cancelled"
+                    return self.serving.create_error_response(
+                        "Incomplete Qwen4 tool call",
+                        err_type="incomplete_tool_call",
+                        status_code=500,
+                    )
+
+                with patch.object(
+                    self.serving, "responses_full_generator", side_effect=fake_full
+                ):
+                    asyncio.run(
+                        self.serving._run_background_request(
+                            request,
+                            {},
+                            Mock(),
+                            SimpleContext(),
+                            "x",
+                            self.tokenizer,
+                            RequestResponseMetadata(request_id=request.request_id),
+                            created_time=0,
+                            require_reasoning=False,
+                        )
+                    )
+
+                final = self.serving.response_store[request.request_id]
+                self.assertEqual(final.status, expected_status)
+                if expected_code is None:
+                    self.assertIsNone(final.error)
+                else:
+                    self.assertEqual(final.error["code"], expected_code)
+                    self.assertIn("Incomplete Qwen4 tool call", final.error["message"])
+
 
 STORE_DISABLED_MESSAGE = (
     "Response store is disabled. Stateful Responses require "

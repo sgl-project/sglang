@@ -939,7 +939,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 else True
             ),
             stop=request.stop,
-            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
+            reasoning_effort=(
+                request.reasoning.effort
+                if request.reasoning and "effort" in request.reasoning.model_fields_set
+                else None
+            ),
             chat_template_kwargs=chat_template_kwargs,
             # Only for a frame whose template states the format: other renderers
             # and parsers read response_format, which /v1/responses never set.
@@ -2431,11 +2435,29 @@ class OpenAIServingResponses(OpenAIServingChat):
         if isinstance(response, ORJSONResponse):
             # If the request has failed, update the status to "failed"
             response_id = request.request_id
+            error_payload = self._error_from_json_response(response)
             async with self.response_store_lock:
                 stored_response = self.response_store.get(response_id)
                 assert stored_response is not None
                 if stored_response.status not in ("completed", "cancelled"):
                     stored_response.status = "failed"
+                    stored_response.error = error_payload
+
+    @staticmethod
+    def _error_from_json_response(response: ORJSONResponse) -> dict[str, str]:
+        try:
+            payload = orjson.loads(response.body)
+        except (orjson.JSONDecodeError, TypeError, ValueError):
+            return {"code": "server_error", "message": ""}
+        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+            payload = payload["error"]
+        if not isinstance(payload, dict):
+            return {"code": "server_error", "message": ""}
+        code = payload.get("type") or payload.get("code")
+        return {
+            "code": code if isinstance(code, str) and code else "server_error",
+            "message": str(payload.get("message") or ""),
+        }
 
     async def retrieve_responses(
         self,
@@ -3356,9 +3378,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 elif tool_parser is not None and not self._answer_started(
                     reasoning_parser_obj
                 ):
-                    segments = tool_parser.parse_stream_segments(delta, finished=flush)
-                    if flush:
-                        tool_parser.raise_for_unparsed_call(finish_reason)
+                    segments = tool_parser.parse_stream_segments(
+                        delta, finished=flush, finish_reason=finish_reason
+                    )
                 else:
                     segments = [(delta, [])]
 
@@ -3587,6 +3609,11 @@ class OpenAIServingResponses(OpenAIServingChat):
                 ),
                 "message": str(e),
             }
+            if self.enable_response_store and request.store:
+                async with self.response_store_lock:
+                    stored = self.response_store.get(failed.id)
+                    if stored is None or stored.status != "cancelled":
+                        self.response_store[failed.id] = failed
             yield _send_event(
                 ResponsesLifecycleEvent(type="response.failed", response=failed)
             )

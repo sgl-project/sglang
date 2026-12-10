@@ -524,18 +524,43 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assertEqual(rotated.mm_items[0].cache_key, appended.mm_items[2].cache_key)
 
     def test_legacy_processor_gives_the_qwen4_processor_the_request_ids(self):
-        """Qwen4VLProcessor expands placeholders in the ids it is given. Given only
-        the decoded prompt it re-encodes it, and control-token text quoted in a
-        message becomes control ids."""
+        """Qwen4VLProcessor expands placeholders in the ids it is given. Re-encoding
+        the decoded prompt would turn quoted <|im_end|> text into the EOS control id."""
         received = []
 
         class Qwen4VLProcessor(Qwen3VLProcessor):
-            # Named as the checkpoint's processor class; ids win over text there.
+            # Named as the checkpoint's processor class; expands IMAGE inside input_ids.
             def __call__(self, *args, input_ids=None, **kwargs):
-                received.append(input_ids)
-                return super().__call__(*args, **kwargs)
+                received.append(list(input_ids) if input_ids is not None else None)
+                out = super().__call__(*args, **kwargs)
+                if input_ids is not None and "image_grid_thw" in out:
+                    merge_sq = self.image_processor.merge_size**2
+                    expansions = [
+                        [self.image_token_id] * (int(grid.prod().item()) // merge_sq)
+                        for grid in out["image_grid_thw"]
+                    ]
+                    expanded = expand_token_placeholders(
+                        list(input_ids),
+                        {self.image_token_id: expansions},
+                    )
+                    out["input_ids"] = torch.tensor([expanded], dtype=torch.long)
+                return out
 
         qwen3_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        # Add literal pieces that fuse to "<|im_end|>" when decoded, so re-tokenizing
+        # the decoded text would collapse them into the EOS control token id.
+        qwen3_processor.tokenizer.add_tokens(["<|im_", "end|>"])
+        quoted_left, quoted_right = qwen3_processor.tokenizer.convert_tokens_to_ids(
+            ["<|im_", "end|>"]
+        )
+        self.assertEqual(
+            qwen3_processor.tokenizer.decode([quoted_left, quoted_right]), "<|im_end|>"
+        )
+        self.assertEqual(
+            qwen3_processor.tokenizer.encode("<|im_end|>", add_special_tokens=False),
+            [EOS],
+        )
+
         hf_processor = Qwen4VLProcessor(
             tokenizer=qwen3_processor.tokenizer,
             image_processor=qwen3_processor.image_processor,
@@ -558,12 +583,11 @@ class TestQwenTokenizedMedia(CustomTestCase):
         legacy_processor = QwenVLImageProcessor(config, server_args, hf_processor, None)
         self.addCleanup(legacy_processor.shutdown)
         images = [Image.new("RGB", (64, 64), (9, 99, 199))]
-        input_ids = hf_processor.tokenizer.encode(
-            "Describe <|vision_start|><|image_pad|><|vision_end|>",
-            add_special_tokens=False,
-        )
+        # Prompt contains an image placeholder AND quoted <|im_end|> as literal pieces.
+        describe_id = hf_processor.tokenizer.convert_tokens_to_ids("Describe")
+        input_ids = [describe_id, quoted_left, quoted_right, START, IMAGE, END]
 
-        asyncio.run(
+        result = asyncio.run(
             legacy_processor.process_mm_data_async(
                 image_data=images,
                 input_text=input_ids,
@@ -572,6 +596,18 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
 
         self.assertEqual(received, [input_ids])
+        final_ids = result.input_ids
+        # Quoted control text stays literal tokens (not turned into EOS control id).
+        self.assertEqual(final_ids[:3], [describe_id, quoted_left, quoted_right])
+        self.assertNotIn(EOS, final_ids)
+        # Image placeholder was expanded in place and mm_item offsets match its exact span.
+        self.assertEqual(final_ids[3], START)
+        self.assertEqual(final_ids[-1], END)
+        expanded_len = len(final_ids) - 5
+        self.assertGreater(expanded_len, 1)
+        self.assertEqual(final_ids[4:-1], [IMAGE] * expanded_len)
+        self.assertEqual(len(result.mm_items), 1)
+        self.assertEqual(result.mm_items[0].offsets, [(4, 4 + expanded_len - 1)])
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))
