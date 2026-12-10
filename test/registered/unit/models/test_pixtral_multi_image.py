@@ -195,9 +195,9 @@ def test_native_tower_rejects_an_image_past_its_rope_table(native_tower):
         native_tower([torch.randn(1, 3, 32, 72, device="cuda")])
 
 
-def test_rope_takes_a_model_dtype_table():
-    """RL on-policy mode rotates with a model-dtype table; RoPE must then run unfused,
-    from frequencies prepared once per forward, and match the fp32-table result."""
+def test_fallback_rope_matches_the_fused_kernel():
+    """Without the in-place kernel (fp32 model, ROCm, torch.compile), RoPE runs from
+    complex frequencies prepared once per forward and must match the fused result."""
     torch.manual_seed(0)
     tokens, heads, head_dim = 12, 4, 16
     table = torch.randn(64, head_dim, device="cuda")
@@ -205,14 +205,43 @@ def test_rope_takes_a_model_dtype_table():
     q = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
     k = torch.randn_like(q)
     fused = pixtral._prepare_pixtral_rope(table, ids, dtype=torch.bfloat16)
-    unfused = pixtral._prepare_pixtral_rope(
-        table.to(torch.bfloat16), ids, dtype=torch.bfloat16
-    )
-    assert not fused[0].is_complex() and unfused[0].is_complex()
+    fallback = pixtral._prepare_pixtral_rope(table, ids, dtype=torch.float32)
+    assert not fused[0].is_complex() and fallback[0].is_complex()
     want = pixtral._apply_pixtral_rotary_emb(q.clone(), k.clone(), fused, q.shape)
-    got = pixtral._apply_pixtral_rotary_emb(q.clone(), k.clone(), unfused, q.shape)
+    got = pixtral._apply_pixtral_rotary_emb(q.float(), k.float(), fallback, q.shape)
     for g, w in zip(got, want):
-        torch.testing.assert_close(g, w, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(g, w.float(), atol=3e-2, rtol=3e-2)
+
+
+def test_native_tower_keeps_its_rope_table_under_rl_on_policy(request, monkeypatch):
+    """RL on-policy mode must not cast the native tower's fp32 RoPE table or its integer
+    ids, so every block keeps the fused in-place RoPE."""
+    reset_context()
+    request.addfinalizer(reset_context)
+    publish(
+        ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            tp_size=1,
+            mm_attention_backend="sdpa",
+            rl_on_policy_target="fsdp",
+        ),
+        role="test",
+    )
+    torch.manual_seed(0)
+    with torch.device("cuda"):
+        tower = _randomize(pixtral.VisionTransformer(_native_args()))
+    seen = []
+
+    def spy(q, k, prepared):
+        seen.append((prepared[0].dtype, prepared[1].dtype))
+        return fused(q, k, prepared)
+
+    fused = pixtral.apply_fused_qk_complex_rope_inplace
+    monkeypatch.setattr(pixtral, "apply_fused_qk_complex_rope_inplace", spy)
+    with torch.inference_mode():
+        tower([torch.randn(1, 3, 16, 16, device="cuda")])
+    assert seen == [(torch.float32, torch.int64)] * len(tower.transformer.layers)
 
 
 def test_native_tower_keeps_sdpa_for_an_fp32_model(request, monkeypatch):

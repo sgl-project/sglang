@@ -585,12 +585,8 @@ class VisionTransformer(nn.Module):
         positions = position_meshgrid(
             patch_embeds_list, expand_batch=True, device=patch_embeds.device
         )
-        rope_cache = self._get_rope_cache(patch_embeds.device)
-        if get_exec().deterministic.rl_on_policy_target is not None:
-            # RL on-policy mode rotates with a model-dtype table, like the other towers' tables.
-            rope_cache = rope_cache.to(patch_embeds.dtype)
         position_embeddings = _prepare_pixtral_rope(
-            rope_cache,
+            self._get_rope_cache(patch_embeds.device),
             positions[:, 0] * self.max_patches_per_side + positions[:, 1],
             dtype=patch_embeds.dtype,
         )
@@ -972,6 +968,8 @@ class TransformerBlock(nn.Module):
             use_data_parallel=use_data_parallel,
             use_dp_attention_reduce=not use_data_parallel,
             customized_position_embedding_applier=_apply_pixtral_rotary_emb,
+            # The fused RoPE reads the fp32 table and int ids as prepared, RL mode included.
+            cast_position_embeddings_for_rl=False,
             prefix=f"transformer.layers.{layer_id}.attention",
         )
         self.feed_forward = FeedForward(

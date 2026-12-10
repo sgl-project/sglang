@@ -1207,6 +1207,7 @@ class VisionAttention(nn.Module):
         workspace_buffer: Optional[torch.Tensor] = None,
         use_sink: bool = False,
         window_size: Tuple[int, int] = (-1, -1),
+        cast_position_embeddings_for_rl: bool = True,
         **kwargs,
     ):
         super().__init__()
@@ -1257,6 +1258,7 @@ class VisionAttention(nn.Module):
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
+        self.cast_position_embeddings_for_rl = cast_position_embeddings_for_rl
         self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
             head_dim=self.head_size,
             num_heads=self.num_attention_heads_per_partition,
@@ -1471,16 +1473,13 @@ class VisionAttention(nn.Module):
         if (
             get_exec().deterministic.rl_on_policy_target is not None
             and position_embeddings is not None
+            and self.cast_position_embeddings_for_rl
         ):
             assert isinstance(position_embeddings, tuple), (
                 "expected position_embeddings to be a tuple of two tensors,\n"
                 f"but got {type(position_embeddings)}, change if needed"
             )
-            # Integer position ids (Pixtral's (table, ids) pair) must stay integers.
-            position_embeddings = tuple(
-                p.to(x.dtype) if p.is_floating_point() else p
-                for p in position_embeddings
-            )
+            position_embeddings = tuple(p.to(x.dtype) for p in position_embeddings)
         x_shape = x.shape
         bsz, s, _ = x_shape
         head = self.num_attention_heads_per_partition
