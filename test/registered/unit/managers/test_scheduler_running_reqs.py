@@ -379,6 +379,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+                self.memory_budget = SimpleNamespace(has_state_slots=False)
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
@@ -403,7 +404,6 @@ class TestRunningReqsHooks(CustomTestCase):
             _bounded_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
-            prefill_token_budget=lambda **kwargs: None,
         )
         s.disagg_prefill_bootstrap_queue = None
         s.chunked_prefill_size = 8192
