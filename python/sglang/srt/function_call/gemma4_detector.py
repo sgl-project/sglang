@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 TOOL_CALL_START = "<|tool_call>"
 TOOL_CALL_END = "<tool_call|>"
 STRING_DELIM = '<|"|>'
-_VALUE_BOUNDARY = re.compile(r"[:{}]|" + re.escape(STRING_DELIM))
+_VALUE_BOUNDARY = re.compile(r":|" + re.escape(STRING_DELIM))
 
 
 def _skip_delimited_string(text: str, pos: int) -> int:
@@ -212,8 +212,9 @@ def _parse_gemma4_args(args_str: str) -> dict:
         # Bare value (number, boolean, etc.)
         else:
             val_start = i
-            # A closing bracket here can be part of a bare string.
-            while i < n and args_str[i] not in (",", "}"):
+            # args_str never holds its own closing brace, so a bracket or brace
+            # here is part of a bare string.
+            while i < n and args_str[i] != ",":
                 i += 1
             if i < n and args_str[i] == ",":
                 # A lone closing delimiter can mark a string containing commas.

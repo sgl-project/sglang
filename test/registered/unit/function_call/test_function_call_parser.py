@@ -6111,6 +6111,14 @@ class TestGemma4Detector(CustomTestCase):
                 {"code": "print(x[0])", "lang": "py"},
             ),
             (
+                'code:function f() { return 1; }<|"|>',
+                {"code": "function f() { return 1; }"},
+            ),
+            (
+                'code:f(a, b) { return a; }<|"|>,lang:<|"|>js<|"|>',
+                {"code": "f(a, b) { return a; }", "lang": "js"},
+            ),
+            (
                 'location:42<|"|>,unit:<|"|>celsius<|"|>',
                 {"location": "42", "unit": "celsius"},
             ),
