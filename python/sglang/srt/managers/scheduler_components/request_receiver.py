@@ -416,8 +416,8 @@ def _draw_filler_seeds(recv_reqs: List) -> None:
 def _broadcast_via_exchange(
     recv_reqs: Optional[List], *, exchange: ShmTagExchange, tp_group
 ) -> List:
-    """Same result as broadcast_pyobj; the size travels through shared memory and
-    only a non-empty payload goes over the cpu group."""
+    """Same result as broadcast_pyobj for a request list; the size travels through
+    shared memory and only a non-empty payload goes over the cpu group."""
     is_src = tp_group.rank == tp_group.ranks[0]
     payload = pickle.dumps(recv_reqs) if is_src and recv_reqs else b""
     size = exchange.allgather([len(payload)])[0][0]
