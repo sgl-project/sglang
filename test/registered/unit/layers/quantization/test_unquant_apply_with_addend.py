@@ -171,6 +171,7 @@ class TestApplyWithAddend(CustomTestCase):
             elif route == "splitk":
                 enter(patch.object(unquant, "_enable_bf16_splitk_gemm", True))
                 enter(patch.object(unquant, "use_bf16_splitk_gemm", lambda *a: True))
+                enter(patch.object(unquant, "_prefer_direct", lambda *a: False))
                 enter(
                     patch.object(
                         unquant,
