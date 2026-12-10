@@ -378,7 +378,9 @@ class TestRetractionBackupGate(CustomTestCase):
 
         ordered = [("freeing stream waits", "write"), ("fence waits", "write")]
         self.assertEqual(calls_for(swa(SWATokenToKVPoolAllocator)), ordered)
-        self.assertEqual(calls_for(object.__new__(HiSparseTokenToKVPoolAllocator)), ordered)
+        self.assertEqual(
+            calls_for(object.__new__(HiSparseTokenToKVPoolAllocator)), ordered
+        )
         self.assertEqual(
             calls_for(swa(PureSWATokenToKVPoolAllocator)), [("fence waits", "write")]
         )
