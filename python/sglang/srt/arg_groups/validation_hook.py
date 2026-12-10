@@ -122,8 +122,6 @@ def check_watermark_server_args(server_args: Any) -> None:
 # Python frontend (with `--enable-trace`, its request spans; the scheduler's
 # own spans alone would be an incomplete trace).
 RUST_SERVER_UNSUPPORTED_ARGS = (
-    "ssl_keyfile",
-    "ssl_certfile",
     "ssl_ca_certs",
     "ssl_keyfile_password",
     "enable_ssl_refresh",
@@ -230,6 +228,18 @@ def validate_rust_server_unsupported_args(server_args: Any) -> None:
         _validate_external_encoder_handoff(resolving_view(server_args))
     if not envs.SGLANG_RUST_SERVER.get():
         return
+    cfg = resolving_view(server_args)
+    if cfg.ssl_certfile or cfg.ssl_keyfile:
+        if num_dp_ranks_of(cfg) > 1:
+            raise ValueError(
+                "Rust-server HTTPS currently requires one DP rank because "
+                "inter-rank control requests use plaintext HTTP."
+            )
+        if any(name.strip() for name in (cfg.warmups or "").split(",")):
+            raise ValueError(
+                "Rust-server HTTPS currently cannot be combined with --warmups "
+                "because custom warmups call the listener over plaintext HTTP."
+            )
     offending = rust_server_unsupported_args(server_args)
     if offending:
         raise rust_server_refusal(offending)

@@ -147,9 +147,12 @@ pub struct ServerArgs {
     /// HTTP bind address (see [`Self::bind`]).
     pub host: String,
     pub port: u16,
-    /// `--enable-http2`: the HTTP listener also serves HTTP/2 over cleartext
-    /// (h2c) on the same port; `None` serves HTTP/1.1 only.
+    /// `--enable-http2`: also serve HTTP/2 on the same port, using h2c for
+    /// plaintext or ALPN for TLS. `None` serves HTTP/1.1 only.
     pub http2: Option<Http2Config>,
+    /// PEM certificate chain and unencrypted private key for the HTTP listener.
+    pub ssl_certfile: Option<String>,
+    pub ssl_keyfile: Option<String>,
     /// Optional gRPC base port. The same per-rank offset as HTTP is applied at
     /// the Python→Rust startup boundary; `None` keeps gRPC disabled.
     pub grpc_port: Option<u16>,
@@ -368,8 +371,11 @@ impl ServerArgs {
         request_log,
         crash_dump,
         server_added_custom_params,
+        ssl_certfile=None,
+        ssl_keyfile=None,
     ))]
-    // The parameter list IS the schema; one keyword per field, all required.
+    // The parameter list is the schema. TLS paths may be omitted by callers
+    // using the plaintext listener.
     #[allow(clippy::too_many_arguments)]
     fn py_new(
         model_path: String,
@@ -445,6 +451,8 @@ impl ServerArgs {
         request_log: Option<RequestLogConfig>,
         crash_dump: bool,
         server_added_custom_params: Vec<String>,
+        ssl_certfile: Option<String>,
+        ssl_keyfile: Option<String>,
     ) -> Self {
         Self {
             model_path,
@@ -461,6 +469,8 @@ impl ServerArgs {
             host,
             port,
             http2,
+            ssl_certfile,
+            ssl_keyfile,
             grpc_port,
             grpc_response_timeout_secs,
             api_keys: ApiKeys::new(api_key, admin_api_key),
@@ -549,6 +559,8 @@ impl Default for ServerArgs {
             host: "127.0.0.1".into(),
             port: 30000,
             http2: None,
+            ssl_certfile: None,
+            ssl_keyfile: None,
             grpc_port: None,
             grpc_response_timeout_secs: DEFAULT_GRPC_RESPONSE_TIMEOUT_SECS,
             api_keys: ApiKeys::default(),

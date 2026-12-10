@@ -392,6 +392,7 @@ fn notify_drained(name: &str) {
 /// `Err` on a startup misconfiguration (e.g. no tokenizer for a non-skip server).
 pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtime, String> {
     crate::message::info::InternalState::check_registered_keys(&cfg.server_info_state_keys)?;
+    let http_tls = api_server::http::tls::load(&cfg.server_args)?;
     let (shutdown_tx, shutdown_rx) = flume::unbounded::<()>();
     let (fatal_failure_tx, fatal_failure_rx) = flume::bounded::<String>(1);
     let mut threads = Vec::new();
@@ -678,6 +679,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
+                        http_tls,
                         core.clone(),
                         cfg.server_args.clone(),
                         cfg.rust_server_args.metrics_listener,
