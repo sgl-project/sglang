@@ -99,29 +99,111 @@ def validate_dflash_quarot_draft_loader(
         )
 
 
-def _draft_checkpoint_uses_quarot(draft_model_config) -> bool:
+def _resolve_local_model_dir(model_config) -> Optional[Path]:
+    model_path_str = getattr(model_config, "model_path", None)
+    if not isinstance(model_path_str, str) or not model_path_str:
+        return None
+    raw_path = Path(model_path_str)
+    if raw_path.is_dir():
+        return raw_path.resolve(strict=True)
+    try:
+        from huggingface_hub import snapshot_download
+
+        resolved_snapshot = snapshot_download(
+            model_path_str,
+            revision=getattr(model_config, "revision", None),
+            local_files_only=True,
+        )
+        resolved_path = Path(resolved_snapshot)
+        if resolved_path.is_dir():
+            return resolved_path.resolve(strict=True)
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_safe_rotation_path(model_dir: Path, relative_path: str) -> Path:
+    rel_obj = Path(relative_path)
+    if rel_obj.is_absolute() or ".." in rel_obj.parts:
+        raise ValueError(
+            f"QuaRot global_rotation path escapes model directory: {relative_path!r}"
+        )
+    candidate_path = model_dir / rel_obj
+    rotation_path = candidate_path.resolve(strict=True)
+    # Allow Hugging Face Hub cache symlinks from snapshots/<rev>/... into
+    # sibling blobs/<hash>, while still rejecting arbitrary path escapes.
+    hf_blobs_dir = (model_dir.parent.parent / "blobs").resolve(strict=False)
+    allowed_roots = [model_dir]
+    if candidate_path.is_symlink() and hf_blobs_dir.is_dir():
+        allowed_roots.append(hf_blobs_dir)
+    if not any(
+        rotation_path == root or root in rotation_path.parents
+        for root in allowed_roots
+    ):
+        raise ValueError(
+            f"QuaRot global_rotation path escapes model directory: {relative_path!r}"
+        )
+    return rotation_path
+
+
+def _inspect_draft_quarot_state(
+    draft_model_config,
+    *,
+    target_rotation_path: Path,
+    hidden_size: int,
+) -> str:
+    """Classify draft QuaRot alignment against the target's global rotation.
+
+    Returns one of ``"unrotated"``, ``"aligned"``, ``"mismatched"``, or
+    ``"unverified"`` (when the draft declares ``is_rot_used=True`` without an
+    inspectable ``global_rotation`` artifact).
+    """
     if draft_model_config is None:
-        return False
-    draft_path_str = getattr(draft_model_config, "model_path", None)
-    if not isinstance(draft_path_str, str) or not draft_path_str:
-        return False
-    draft_path = Path(draft_path_str)
-    if not draft_path.is_dir():
-        return False
+        return "unrotated"
+    draft_path = _resolve_local_model_dir(draft_model_config)
+    if draft_path is None:
+        return "unrotated"
+
+    desc = None
     for filename in ("quant_model_description.json",):
         desc_path = draft_path / filename
         if not desc_path.is_file():
             continue
         try:
             with open(desc_path, "r", encoding="utf-8") as f:
-                desc = json.load(f)
-            if isinstance(desc, dict) and desc.get("is_rot_used") is True:
-                return True
+                loaded = json.load(f)
+            if isinstance(loaded, dict) and loaded.get("is_rot_used") is True:
+                desc = loaded
+                break
         except Exception:
             logger.debug(
                 "Ignoring unreadable draft quantization description: %s", desc_path
             )
-    return False
+    if desc is None:
+        return "unrotated"
+
+    draft_rel = _resolve_global_rotation_relpath(desc, draft_path)
+    if draft_rel is None:
+        return "unverified"
+
+    draft_rot_path = _resolve_safe_rotation_path(draft_path, draft_rel)
+    if draft_rot_path == target_rotation_path:
+        return "aligned"
+
+    with safe_open(str(draft_rot_path), framework="pt", device="cpu") as reader:
+        if "global_rotation" not in reader.keys():
+            return "unverified"
+        q_draft = reader.get_tensor("global_rotation")
+    if q_draft.shape != (hidden_size, hidden_size) or not q_draft.is_floating_point():
+        return "mismatched"
+    q_draft_fp32 = q_draft.to(dtype=torch.float32, device="cpu")
+    with safe_open(str(target_rotation_path), framework="pt", device="cpu") as reader:
+        q_target_fp32 = reader.get_tensor("global_rotation").to(
+            dtype=torch.float32, device="cpu"
+        )
+    if torch.allclose(q_draft_fp32, q_target_fp32, atol=1e-4, rtol=1e-4):
+        return "aligned"
+    return "mismatched"
 
 
 def _resolve_global_rotation_relpath(
@@ -179,13 +261,6 @@ def build_dflash_quarot_config(
             )
         return None
 
-    if parsed_mode == "auto" and _draft_checkpoint_uses_quarot(draft_model_config):
-        logger.info(
-            "DFlash QuaRot auto-detection skipped: draft checkpoint already "
-            "declares is_rot_used=True."
-        )
-        return None
-
     hf_config = getattr(target_model_config, "hf_text_config", None) or getattr(
         target_model_config, "hf_config", None
     )
@@ -193,30 +268,18 @@ def build_dflash_quarot_config(
     if type(width) is not int or width <= 0:
         raise ValueError("DFlash QuaRot target hidden_size must be a positive integer")
 
-    raw_target_path = Path(target_model_config.model_path)
-    if not raw_target_path.exists():
-        try:
-            from huggingface_hub import snapshot_download
-
-            resolved_snapshot = snapshot_download(
-                str(target_model_config.model_path),
-                revision=getattr(target_model_config, "revision", None),
-                local_files_only=True,
+    target_path = _resolve_local_model_dir(target_model_config)
+    if target_path is None:
+        if parsed_mode == "on":
+            raise FileNotFoundError(
+                f"Could not resolve QuaRot target model path {target_model_config.model_path!r}"
             )
-            raw_target_path = Path(resolved_snapshot)
-        except Exception as exc:
-            if parsed_mode == "on":
-                raise FileNotFoundError(
-                    f"Could not resolve QuaRot target model path {target_model_config.model_path!r}"
-                ) from exc
-            logger.warning(
-                "Could not resolve local snapshot for QuaRot target %s (%s); "
-                "DFlash QuaRot correction is disabled.",
-                target_model_config.model_path,
-                exc,
-            )
-            return None
-    target_path = raw_target_path.resolve(strict=True)
+        logger.warning(
+            "Could not resolve local snapshot for QuaRot target %s; "
+            "DFlash QuaRot correction is disabled.",
+            target_model_config.model_path,
+        )
+        return None
     relative_path = _resolve_global_rotation_relpath(description, target_path)
     if relative_path is None:
         if parsed_mode == "on":
@@ -233,26 +296,7 @@ def build_dflash_quarot_config(
         )
         return None
 
-    rel_obj = Path(relative_path)
-    if rel_obj.is_absolute() or ".." in rel_obj.parts:
-        raise ValueError(
-            f"QuaRot global_rotation path escapes target model directory: {relative_path!r}"
-        )
-    candidate_path = target_path / rel_obj
-    rotation_path = candidate_path.resolve(strict=True)
-    # Allow Hugging Face Hub cache symlinks from snapshots/<rev>/... into
-    # sibling blobs/<hash>, while still rejecting arbitrary path escapes.
-    hf_blobs_dir = (target_path.parent.parent / "blobs").resolve(strict=False)
-    allowed_roots = [target_path]
-    if candidate_path.is_symlink() and hf_blobs_dir.is_dir():
-        allowed_roots.append(hf_blobs_dir)
-    if not any(
-        rotation_path == root or root in rotation_path.parents
-        for root in allowed_roots
-    ):
-        raise ValueError(
-            f"QuaRot global_rotation path escapes target model directory: {relative_path!r}"
-        )
+    rotation_path = _resolve_safe_rotation_path(target_path, relative_path)
 
     with safe_open(str(rotation_path), framework="pt", device="cpu") as reader:
         if "global_rotation" not in reader.keys():
@@ -265,6 +309,33 @@ def build_dflash_quarot_config(
                 f"QuaRot global_rotation must have shape [{width}, {width}], "
                 f"got {shape}: {rotation_path}"
             )
+
+    draft_state = _inspect_draft_quarot_state(
+        draft_model_config,
+        target_rotation_path=rotation_path,
+        hidden_size=width,
+    )
+    if draft_state == "mismatched":
+        raise ValueError(
+            "Target and draft checkpoints both declare is_rot_used=True but use "
+            "different global_rotation bases. Use an unrotated draft or a draft "
+            "rotated with the target's global_rotation (or set "
+            "SGLANG_NPU_DFLASH_QUAROT=off to bypass)."
+        )
+    if parsed_mode == "auto" and draft_state == "aligned":
+        logger.info(
+            "DFlash QuaRot auto-detection skipped: draft checkpoint already "
+            "uses the same global_rotation basis as the target."
+        )
+        return None
+    if parsed_mode == "auto" and draft_state == "unverified":
+        logger.warning(
+            "Draft checkpoint declares is_rot_used=True without a global_rotation "
+            "artifact; skipping DFlash QuaRot auto-adaptation because basis "
+            "alignment with the target cannot be verified. Set "
+            "SGLANG_NPU_DFLASH_QUAROT=on/off to override explicitly."
+        )
+        return None
 
     return DFlashQuaRotConfig(
         rotation_path=str(rotation_path),

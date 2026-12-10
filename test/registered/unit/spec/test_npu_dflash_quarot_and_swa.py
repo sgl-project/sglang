@@ -140,7 +140,8 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                 )
             )
 
-            # Case 4: auto-skip when draft checkpoint already declares is_rot_used=True
+            # Case 4a: auto-skip (with warning) when draft declares is_rot_used=True
+            # without an inspectable global_rotation artifact
             draft_dir = Path(tmp) / "draft_rot"
             draft_dir.mkdir()
             (draft_dir / "quant_model_description.json").write_text(
@@ -156,6 +157,72 @@ class TestNpuDFlashQuaRot(CustomTestCase):
                     draft_model_config=draft_cfg,
                 )
             )
+
+            # Case 4b: auto-skip when draft has the same global_rotation matrix
+            draft_aligned_dir = Path(tmp) / "draft_rot_aligned"
+            (draft_aligned_dir / "optional").mkdir(parents=True)
+            (draft_aligned_dir / "quant_model_description.json").write_text(
+                json.dumps({"is_rot_used": True}), encoding="utf-8"
+            )
+            save_file(
+                {"global_rotation": q},
+                str(draft_aligned_dir / "optional" / "quarot.safetensors"),
+            )
+            self.assertIsNone(
+                build_dflash_quarot_config(
+                    device="npu:0",
+                    mode="auto",
+                    target_model_config=cfg2,
+                    target_model=model2,
+                    draft_model_config=SimpleNamespace(model_path=str(draft_aligned_dir)),
+                )
+            )
+
+            # Case 4c: raise when draft declares is_rot_used=True with a different
+            # global_rotation basis than the target
+            draft_mismatch_dir = Path(tmp) / "draft_rot_mismatch"
+            (draft_mismatch_dir / "optional").mkdir(parents=True)
+            (draft_mismatch_dir / "quant_model_description.json").write_text(
+                json.dumps({"is_rot_used": True}), encoding="utf-8"
+            )
+            q_other = _random_orthogonal(16, seed=99)
+            save_file(
+                {"global_rotation": q_other},
+                str(draft_mismatch_dir / "optional" / "quarot.safetensors"),
+            )
+            with self.assertRaises(ValueError):
+                build_dflash_quarot_config(
+                    device="npu:0",
+                    mode="auto",
+                    target_model_config=cfg2,
+                    target_model=model2,
+                    draft_model_config=SimpleNamespace(model_path=str(draft_mismatch_dir)),
+                )
+
+            # Case 4d: resolve HF Hub draft model ID via snapshot_download(local_files_only=True)
+            from unittest.mock import patch
+
+            with patch(
+                "huggingface_hub.snapshot_download",
+                return_value=str(draft_aligned_dir),
+            ) as mock_snap:
+                self.assertIsNone(
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="auto",
+                        target_model_config=cfg2,
+                        target_model=model2,
+                        draft_model_config=SimpleNamespace(
+                            model_path="org/rotated-draft-hub-id",
+                            revision="main",
+                        ),
+                    )
+                )
+                mock_snap.assert_called_once_with(
+                    "org/rotated-draft-hub-id",
+                    revision="main",
+                    local_files_only=True,
+                )
 
             # Case 5: reject path traversal
             desc_escape = {
