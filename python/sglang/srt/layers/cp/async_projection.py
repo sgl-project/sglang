@@ -1,9 +1,9 @@
-"""Opt-in CP input gather/projection overlap for GLM KDA.
+"""Automatic CP input gather/projection overlap for eligible GLM KDA inputs.
 
 The mixer keeps its inputs CP-sharded until the first projection. Output
 reduction, mHC residual placement and recurrent state ownership are unchanged.
 Small batches and unsupported layouts retain the original path. Graph support
-reserves its symmetric workspace before capture, using the same feature switch.
+reserves its symmetric workspace before capture only for eligible graph buckets.
 """
 
 import logging
@@ -36,8 +36,8 @@ def _compatible_group(reports):
 def _group_supported(device, projection_eligible=True):
     """Make one group-wide decision before any symmetric-memory rendezvous.
 
-    Keep this separate from the feature flag: unsupported groups still own
-    their input gather in the KDA forward, using the ordinary gather fallback.
+    Unsupported groups still own their input gather in the KDA forward,
+    using the ordinary gather fallback.
     """
     from sglang.srt.runtime_context import get_parallel
 
@@ -131,7 +131,12 @@ def _kda_cp_async_graph_projection_fake(shard, weight, group_name, cp_size):
 
 
 def kda_cp_async_tp_enabled() -> bool:
-    if not envs.SGLANG_ENABLE_KDA_CP_ASYNC_TP.get() or torch.version.cuda is None:
+    """Select compute-owned gathering for the supported parallel layout.
+
+    Actual overlap additionally requires an eligible projection/input and a
+    group-wide capability check. Unsupported cases retain the ordinary gather.
+    """
+    if torch.version.cuda is None:
         return False
     from sglang.srt.runtime_context import get_parallel
 

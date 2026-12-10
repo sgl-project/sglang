@@ -37,6 +37,50 @@ class TestKdaAsyncGuards(unittest.TestCase):
             patch("torch.cuda.is_current_stream_capturing", return_value=False)
         )
 
+    def test_supported_layout_is_automatic(self):
+        self.parallel.enable_prefill_cp = True
+        self.parallel.enable_cp_tp_group_sharing = True
+        self.parallel.cp_strategy = "interleave"
+        self.parallel.tp_size = 2
+        self.parallel.attn_dp_size = 1
+        with patch.object(torch.version, "cuda", "13.0"):
+            self.assertTrue(ap.kda_cp_async_tp_enabled())
+            for name, value in (
+                ("enable_prefill_cp", False),
+                ("enable_cp_tp_group_sharing", False),
+                ("cp_strategy", "zigzag"),
+                ("tp_size", 4),
+                ("attn_cp_size", 1),
+                ("attn_dp_size", 2),
+            ):
+                with self.subTest(name=name), patch.object(self.parallel, name, value):
+                    self.assertFalse(ap.kda_cp_async_tp_enabled())
+
+    def test_non_cuda_runtime_keeps_original_path(self):
+        with patch.object(torch.version, "cuda", None):
+            self.assertFalse(ap.kda_cp_async_tp_enabled())
+
+    def test_projection_eligibility_with_optional_bias_attribute(self):
+        from sglang.srt.models.glm5_next import Glm5NextLinearAttention
+
+        weight = Mock(is_cuda=True, dtype=torch.bfloat16, ndim=2, shape=(64, 128))
+        projection = SimpleNamespace(weight=weight)
+        layer = SimpleNamespace(
+            do_fuse_qkvbfg=True,
+            fused_qkvbfg_a_proj=projection,
+            hidden_size=128,
+        )
+        # MergedColumnParallelRepeatedLinear is bias-free and has no bias attr.
+        self.assertIs(
+            Glm5NextLinearAttention.kda_cp_async_projection_weight(layer), weight
+        )
+        projection.bias = None
+        self.assertIs(
+            Glm5NextLinearAttention.kda_cp_async_projection_weight(layer), weight
+        )
+        projection.bias = object()
+        self.assertIsNone(Glm5NextLinearAttention.kda_cp_async_projection_weight(layer))
+
     def test_uniform_capability_decision(self):
         good = [("host", "0,1", 0, {0, 1}, True), ("host", "0,1", 1, {0, 1}, True)]
         self.assertTrue(ap._compatible_group(good))

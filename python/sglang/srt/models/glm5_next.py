@@ -867,7 +867,7 @@ class Glm5NextLinearAttention(nn.Module):
         projection = self.fused_qkvbfg_a_proj
         weight = projection.weight
         if (
-            projection.bias is not None
+            getattr(projection, "bias", None) is not None
             or not weight.is_cuda
             or weight.dtype != torch.bfloat16
             or weight.ndim != 2

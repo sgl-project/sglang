@@ -21,7 +21,6 @@ def _worker(rank, store, isolated):
     if isolated:
         os.environ["CUDA_VISIBLE_DEVICES"] = visible[rank]
     os.environ["SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"] = "1" if isolated else "0"
-    os.environ["SGLANG_ENABLE_KDA_CP_ASYNC_TP"] = "1"
     device = 0 if isolated else rank
     torch.cuda.set_device(device)
     dist.init_process_group(
@@ -50,12 +49,32 @@ def _worker(rank, store, isolated):
     torch.manual_seed(124 + rank)
     shard = torch.randn(4096, 128, device="cuda", dtype=torch.bfloat16) * 0.1
 
+    from sglang.srt.layers.linear import MergedColumnParallelRepeatedLinear
+    from sglang.srt.models.glm5_next import Glm5NextLinearAttention
+
+    # Exercise the real bias-free wrapper's attribute contract without needing
+    # a model checkpoint or its linear-layer parallel context in this unit test.
+    projection = MergedColumnParallelRepeatedLinear.__new__(
+        MergedColumnParallelRepeatedLinear
+    )
+    torch.nn.Module.__init__(projection)
+    projection.register_parameter("weight", torch.nn.Parameter(weight))
+    layer = SimpleNamespace(
+        do_fuse_qkvbfg=True, fused_qkvbfg_a_proj=projection, hidden_size=128
+    )
+    assert not hasattr(projection, "bias")
+    assert (
+        Glm5NextLinearAttention.kda_cp_async_projection_weight(layer)
+        is projection.weight
+    )
+
     def reference():
         gathered = [torch.empty_like(shard) for _ in range(2)]
         dist.all_gather(gathered, shard)
         return torch.cat(gathered) @ weight.t()
 
     with patch("sglang.srt.runtime_context.get_parallel", return_value=parallel):
+        assert ap.kda_cp_async_tp_enabled(), "eligible layout must work by default"
         expected = reference()  # NCCL works even with rank-local cuda:0.
         if isolated:
             with patch(
