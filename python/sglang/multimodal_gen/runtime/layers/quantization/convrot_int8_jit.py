@@ -62,7 +62,6 @@ __all__ = [
     "apply_convrot_int8_shared_input_out",
     "convrot_int8_fuses_gelu_input",
     "convrot_int8_shares_input",
-    "jit_convrot_available",
     "jit_convrot_unavailable_reason",
 ]
 
@@ -132,11 +131,6 @@ def jit_convrot_unavailable_reason() -> str | None:
             elapsed,
         )
     return None
-
-
-def jit_convrot_available() -> bool:
-    """Whether the JIT convrot ops run (and built) on the current GPU."""
-    return jit_convrot_unavailable_reason() is None
 
 
 def _load_jit_kernel() -> None:

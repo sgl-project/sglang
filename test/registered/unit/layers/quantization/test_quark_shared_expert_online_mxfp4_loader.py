@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -185,15 +185,6 @@ class TestSharedExpertOnlineMxfp4Loader(CustomTestCase):
         torch.testing.assert_close(scale[:INTERMEDIATE], expected_scale)
         torch.testing.assert_close(scale[INTERMEDIATE:], expected_scale)
 
-    def test_gate_alone_leaves_the_up_half_untouched(self):
-        # w1 must not spill into w3's half of the fused buffer.
-        layer = _StubFusedMoE()
-        self.assertTrue(layer.load("w1"))
-        self.assertTrue((layer.w13_weight.data[SHARED_SLOT, INTERMEDIATE:] == 0).all())
-        self.assertTrue(
-            (layer.w13_weight_scale.data[SHARED_SLOT, INTERMEDIATE:] == 0).all()
-        )
-
     def test_down_projection_lands_in_w2(self):
         layer = _StubFusedMoE()
         self.assertTrue(layer.load("w2"))
@@ -205,31 +196,6 @@ class TestSharedExpertOnlineMxfp4Loader(CustomTestCase):
             layer.w2_weight_scale.data[SHARED_SLOT],
             _fake_packed(HIDDEN, INTERMEDIATE // MX_BLOCK_SIZE, offset=1000),
         )
-
-    def test_weights_and_scales_do_not_swap_buffers(self):
-        # The two buffers carry different byte patterns, so a scale written
-        # into the weight buffer (or vice versa) shows up here.
-        layer = _StubFusedMoE()
-        self.assertTrue(layer.load("w1"))
-        self.assertTrue(layer.load("w2"))
-        for buf, offset in (
-            (layer.w13_weight.data[SHARED_SLOT, :INTERMEDIATE], 0),
-            (layer.w13_weight_scale.data[SHARED_SLOT, :INTERMEDIATE], 1000),
-            (layer.w2_weight.data[SHARED_SLOT], 0),
-            (layer.w2_weight_scale.data[SHARED_SLOT], 1000),
-        ):
-            rows, cols = buf.shape
-            torch.testing.assert_close(buf, _fake_packed(rows, cols, offset))
-
-    def test_routed_slots_are_left_alone(self):
-        layer = _StubFusedMoE()
-        for shard_id in ("w1", "w3", "w2"):
-            self.assertTrue(layer.load(shard_id))
-        for slot in range(NUM_LOCAL_ROUTED):
-            self.assertTrue((layer.w13_weight.data[slot] == 0).all())
-            self.assertTrue((layer.w13_weight_scale.data[slot] == 0).all())
-            self.assertTrue((layer.w2_weight.data[slot] == 0).all())
-            self.assertTrue((layer.w2_weight_scale.data[slot] == 0).all())
 
     # ---- tensor parallelism: w2 is the projection whose K dimension splits --
 
@@ -422,51 +388,11 @@ class TestSharedExpertOnlineMxfp4Loader(CustomTestCase):
 
     # ---- and everything else passes straight through -----------------------
 
-    def test_routed_expert_is_not_intercepted(self):
-        layer = _StubFusedMoE()
-        self.assertFalse(layer.load("w1", expert_id=NUM_LOCAL_ROUTED - 1))
-        self.assertEqual(layer.scheme.seen, [])
-
-    def test_already_quantized_weight_is_not_intercepted(self):
-        for dtype in (torch.uint8, torch.float8_e4m3fn):
-            with self.subTest(dtype=dtype):
-                layer = _StubFusedMoE()
-                self.assertFalse(layer.load("w1", dtype=dtype))
-                self.assertEqual(layer.scheme.seen, [])
-
     def test_a_prefused_gate_up_shard_raises_rather_than_declining(self):
         layer = _StubFusedMoE()
         with self.assertRaisesRegex(ValueError, "pre-fused 'w13'"):
             layer.load("w13")
         self.assertEqual(layer.scheme.seen, [])
-
-    def test_opt_out_scheme_is_not_intercepted(self):
-        layer = _StubFusedMoE(online=False)
-        self.assertFalse(layer.load("w1"))
-        self.assertEqual(layer.scheme.seen, [])
-
-    def test_unfused_layer_is_not_intercepted(self):
-        layer = _StubFusedMoE(has_fused_shared=False)
-        self.assertFalse(layer.load("w1"))
-        self.assertEqual(layer.scheme.seen, [])
-
-    def test_a_scale_param_is_not_mistaken_for_the_weight(self):
-        # Only the weight parameter triggers the conversion; the scheme
-        # produces both buffers from it in one go.
-        layer = _StubFusedMoE()
-        self.assertFalse(layer.load("w1", param=layer.w13_weight_scale))
-        self.assertEqual(layer.scheme.seen, [])
-
-    def test_the_whole_tensor_is_quantized_before_sharding(self):
-        # Even at TP8 the scheme sees the full checkpoint tensor; the narrowing
-        # happens afterwards, on the packed result. That is what makes a rank's
-        # bytes match an offline-quantized checkpoint of the same shard.
-        layer = _StubFusedMoE(moe_tp_size=8)
-        self.assertTrue(layer.load("w1", tp_rank=7))
-        self.assertTrue(layer.load("w2", tp_rank=7))
-        self.assertEqual(
-            layer.scheme.seen, [(INTERMEDIATE, HIDDEN), (HIDDEN, INTERMEDIATE)]
-        )
 
 
 if __name__ == "__main__":

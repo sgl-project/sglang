@@ -114,11 +114,6 @@ class MuseSpark1xRMSNormWithInputScale(MuseSpark1xRMSNorm):
         return F.rms_norm(x, (self.hidden_size,), None, self.eps).to(dtype)
 
 
-class MuseSpark1xResidualConnection(nn.Module):
-    def forward(self, stream: torch.Tensor, branch: torch.Tensor) -> torch.Tensor:
-        return stream + branch.to(stream.dtype)
-
-
 class MuseSpark1xNormPreservingResidualConnection(nn.Module):
     """Training-compatible gated residual implemented only with torch ops."""
 
