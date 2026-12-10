@@ -160,6 +160,58 @@ class TestLinearMonitor(CustomTestCase):
                         self.assertTrue(step.out_valid.all())
                         self.assertEqual(monitor._projected.data_ptr(), storage)
 
+    def test_direct_standardization_keeps_small_differences_and_flags_overflow(self):
+        tap = TapSpec(
+            "layer.1.input", 1, "layer_input", "residual", (2,), torch.bfloat16
+        )
+        config = {
+            "format_version": 1,
+            "architecture": "standardized_linear",
+            "base_model": {"id": "test/model"},
+            "weights": "model.safetensors",
+            "tap_ids": [tap.tap_id],
+            "outputs": [{"name": "score", "score_type": "probability"}],
+            "hidden_size": 2,
+            "activation_dtype": "bfloat16",
+            "temperature": 2.0,
+            "output_transform": "sigmoid",
+        }
+        tensors = {
+            "mu": torch.tensor([2**24 - 1.0, 0.0]),
+            "sd": torch.tensor([2.0, 1.0]),
+            "weight": torch.tensor([1.0, 0.125]),
+            "bias": torch.tensor(0.125),
+        }
+        (self.path / "config.json").write_text(json.dumps(config))
+        save_file(tensors, self.path / "model.safetensors")
+        (monitor,) = load_monitors(
+            [
+                {
+                    "name": "probe",
+                    "factory": "sglang.srt.activation_monitors.standardized_linear:create_standardized_linear_monitor",
+                    "config": {"checkpoint": str(self.path)},
+                }
+            ]
+        )
+        rows = 1026
+        hidden = torch.full((rows, 2), 2**24, dtype=torch.bfloat16)
+        hidden[:, 1] = torch.arange(rows) % 4
+        hidden[-1, 0] = float("inf")
+        monitor.allocate(
+            MonitorAllocation(rows, torch.device("cpu"), {tap.tap_id: tap})
+        )
+        valid = torch.ones(rows, dtype=torch.bool)
+        step = MonitorStep(valid, torch.empty(rows, 1), torch.zeros_like(valid))
+        monitor.on_tap(tap.tap_id, hidden)
+        monitor.run(step)
+
+        # Subtracting the large mean after projection would lose the scalar bias.
+        features = (hidden[:-1].float() - tensors["mu"]) / tensors["sd"]
+        expected = torch.sigmoid((features @ tensors["weight"] + tensors["bias"]) / 2.0)
+        torch.testing.assert_close(step.out[:-1, 0], expected)
+        self.assertTrue(step.out_valid[:-1].all())
+        self.assertFalse(step.out_valid[-1])
+
     def test_invalid_artifact_contract(self):
         cases = (
             ("format_version", 2),

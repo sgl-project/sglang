@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     Mamba2AttnBackend,
 )
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList, ResidualCaptureModel
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -849,6 +850,7 @@ class NemotronHModel(nn.Module):
         else:
             self.norm_f = PPMissingLayer(return_tuple=True)
         self.layers_to_capture: set[int] = set()
+        self.aux_hidden_state_consumer = None
 
     @property
     def supports_hybrid_prefill_graph(self) -> bool:
@@ -881,13 +883,17 @@ class NemotronHModel(nn.Module):
                 pp_proxy_tensors, forward_batch
             )
 
-        aux_hidden_states = []
+        aux_hidden_states = AuxHiddenStateList(
+            capture_layers=self.layers_to_capture,
+            consumer=self.aux_hidden_state_consumer,
+        )
         for i in range(self.start_layer, self.end_layer):
-            if i in self.layers_to_capture:
+            capture = aux_hidden_states.layer_callback(i)
+            if capture is not None:
                 hidden_states, snapshot = self.layers[i].boundary.capture_output(
                     hidden_states, forward_batch
                 )
-                aux_hidden_states.append(snapshot)
+                capture(snapshot, owned=True)
             layer = self.layers[i]
             if not isinstance(layer, Layers):
                 raise ValueError(f"Unknown layer type: {type(layer)}")
@@ -899,20 +905,19 @@ class NemotronHModel(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
-        hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
-        if self.end_layer in self.layers_to_capture:
-            aux_hidden_states.append(
-                residual_batch.snapshot(hidden_states, forward_batch)
-            )
         hidden_states = residual_batch.final_norm(
-            hidden_states, forward_batch, self.norm_f
+            hidden_states,
+            forward_batch,
+            self.norm_f,
+            capture=aux_hidden_states.layer_callback(self.end_layer),
         )
+        aux_hidden_states.finish(hidden_states.shape[0])
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
 
 
-class NemotronHForCausalLM(nn.Module):
+class NemotronHForCausalLM(ResidualCaptureModel, nn.Module):
     stacked_params_mapping = [
         # (param_name, shard_name, shard_id)
         ("qkv_proj", "q_proj", "q"),

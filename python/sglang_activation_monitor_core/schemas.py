@@ -87,3 +87,37 @@ class LinearCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
             raise ValueError(f"Unsupported linear normalization: {normalization!r}")
         if Path(self.weights).is_absolute():
             raise ValueError("Monitor weights must be relative to the checkpoint")
+
+
+class StandardizedLinearCheckpoint(msgspec.Struct, forbid_unknown_fields=True):
+    """Direct FP32 standardization and a scalar linear readout from one tap."""
+
+    format_version: Literal[1]
+    architecture: Literal["standardized_linear"]
+    base_model: ModelIdentity
+    weights: str
+    tap_ids: tuple[str, ...]
+    outputs: tuple[OutputSpec, ...]
+    hidden_size: int
+    activation_dtype: Literal["float32", "bfloat16"]
+    compute_dtype: Literal["float32"] = "float32"
+    weights_dtype: Literal["float32"] = "float32"
+    weights_sha256: str | None = None
+    temperature: float | None = None
+    output_transform: Literal["identity", "sigmoid"] = "identity"
+
+    def __post_init__(self):
+        validate_monitor_specs(self.tap_ids, self.outputs)
+        if len(self.tap_ids) != 1 or len(self.outputs) != 1 or self.hidden_size <= 0:
+            raise ValueError(
+                "Standardized linear monitor needs one tap, one output and positive width"
+            )
+        score_type = "probability" if self.output_transform == "sigmoid" else "logit"
+        if self.outputs[0].score_type != score_type:
+            raise ValueError(
+                f"{self.output_transform} output requires score_type {score_type!r}"
+            )
+        if self.temperature is not None and (
+            not math.isfinite(self.temperature) or self.temperature <= 0
+        ):
+            raise ValueError("Monitor temperature must be finite and positive")
