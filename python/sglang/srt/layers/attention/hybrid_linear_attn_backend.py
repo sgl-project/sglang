@@ -55,7 +55,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_exec, get_memory, get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import is_pin_memory_available
+from sglang.srt.utils import is_hip, is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
@@ -1590,6 +1590,11 @@ class HybridLinearAttnBackend(AttentionBackend):
         self.full_attn_layers = full_attn_layers
         self.full_attn_backend = full_attn_backend
         self.linear_attn_backend = linear_attn_backend
+        # The accept commit's conv-window scatters read their indices uncast:
+        # verified on ROCm, and taken under the Kimi-K3.1 MI35x master only.
+        self.conv_scatter_raw_indices = (
+            is_hip() and envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get()
+        )
         self.attn_backend_list = [full_attn_backend, linear_attn_backend]
         self.token_to_kv_pool = full_attn_backend.token_to_kv_pool
         self.req_to_token_pool = full_attn_backend.req_to_token_pool
@@ -2009,6 +2014,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 ring_indices=ring_indices,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             return
 
@@ -2041,6 +2047,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 mamba_steps_to_track=mamba_steps_to_track,
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
+                conv_raw_indices=self.conv_scatter_raw_indices,
             )
             self._update_ple_state_after_mtp_verify(
                 state_indices_tensor,
@@ -2072,6 +2079,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                     state_indices_tensor,
                     last_correct_step_indices,
                     src_indices_raw,
+                    raw_indices=self.conv_scatter_raw_indices,
                 )
             accept_lens_pool[req_pool_indices[:request_number].to(torch.int64)] = (
                 last_correct_step_indices.to(torch.int32) + 1
@@ -2143,6 +2151,7 @@ class HybridLinearAttnBackend(AttentionBackend):
             mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
             skip_ssm=u_tuple_cache is not None,
+            conv_raw_indices=self.conv_scatter_raw_indices,
         )
 
         self._update_ple_state_after_mtp_verify(

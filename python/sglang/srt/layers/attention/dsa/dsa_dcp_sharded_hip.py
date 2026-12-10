@@ -7,15 +7,19 @@ from typing import Optional
 import torch
 import triton
 
+from sglang.kernels.ops.attention.dsa.dcp_ll_topk_hip import dcp_ll_topk_localized_hip
 from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
     _candidates_to_slots_kernel,
     _gather_candidates_kernel,
     _pack_candidates_kernel,
     dcp_global_slots_hip,
+    dcp_global_slots_localized_hip,
     dcp_local_candidates_hip,
     supports_dcp_topk_hip,
 )
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import print_info_once
 
 
 def _local_candidates(
@@ -51,8 +55,14 @@ class DcpTopKHip:
     exchange and exact merge, then this rank's slots compacted with their counts,
     as ``DcpFusedTopK`` returns them. Any row count and context length."""
 
-    def __init__(self, page_size: int):
+    def __init__(self, page_size: int, max_rows: int = 0):
         self.page_size = page_size
+        self._ll_comm = None
+        # The LL top-k selects the same top-2048 scores, but tied positions and the
+        # slot order can differ from the all-gather path's, so sparse attention is
+        # not bitwise the same: it follows the Kimi-K3.1 runtime master.
+        if envs.SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION.get():
+            self._ll_comm = _create_ll_topk_comm(page_size, max_rows)
 
     def usable(self, rows: int) -> bool:
         return True
@@ -70,10 +80,82 @@ class DcpTopKHip:
             dcp_localize_compact,
         )
 
-        span = self.page_size * get_parallel().attn_dcp_size
+        parallel = get_parallel()
+        world = parallel.attn_dcp_size
+        span = self.page_size * world
         global_lens = global_lens.to(torch.int32)
+        if (
+            supports_dcp_topk_hip(slots.shape[1], world)
+            and out_len.dtype == torch.int32
+        ):
+            if (
+                self._ll_comm is not None
+                and local_lens.shape[0] <= self._ll_comm.max_rows
+                and logits.stride(1) == 1
+                and page_table.stride(1) == 1
+            ):
+                return dcp_ll_topk_localized_hip(
+                    self._ll_comm,
+                    logits,
+                    local_lens,
+                    global_lens,
+                    page_table,
+                    out_len,
+                    span=span,
+                    local_out=slots,
+                )
+            # dcp_global_topk and dcp_localize_compact with the compaction in the
+            # global select's launch (bitwise)
+            scores, positions = dcp_local_candidates_hip(
+                logits, local_lens, world=world, rank=parallel.attn_dcp_rank
+            )
+            return dcp_global_slots_localized_hip(
+                parallel.dcp_group.all_gather(scores, dim=0),
+                positions,
+                global_lens,
+                page_table,
+                slots,
+                out_len,
+                span=span,
+                world=world,
+                rank=parallel.attn_dcp_rank,
+            )
         dcp_global_topk(logits, local_lens, global_lens, page_table, slots, span)
         return dcp_localize_compact(slots, out_len)[0]
+
+
+def _create_ll_topk_comm(page_size: int, max_rows: int):
+    """The LL top-k scratch over the DCP group (a collective), or None where it
+    cannot run; warmed up so graph capture finds it compiled and touched."""
+    from sglang.kernels.ops.attention.dsa import dcp_ll_topk_hip as ll
+    from sglang.srt.runtime_context import get_device, get_exec
+
+    parallel = get_parallel()
+    if (
+        max_rows <= 0
+        or parallel.attn_dcp_size not in ll.WORLD_SIZES
+        or get_exec().comm.disable_custom_all_reduce
+    ):
+        print_info_once("DSA DCP LL top-k off: needs DCP 2/4/8 and custom all-reduce")
+        return None
+    device = torch.device("cuda", torch.cuda.current_device())
+    # every row's block waits on its peers, so all of them must be resident at once
+    rows = min(max_rows, torch.cuda.get_device_properties(device).multi_processor_count)
+    comm = ll.create_dcp_ll_topk_comm(
+        parallel.dcp_group.cpu_group,
+        device,
+        rows,
+        # below the server's watchdog, as the LL push-combine's waits
+        deadline_s=min(60.0, 0.5 * get_device().watchdog_timeout),
+    )
+    if comm is None:
+        print_info_once(
+            "DSA DCP LL top-k off: no aiter custom all-reduce on the DCP group"
+        )
+        return None
+    ll.warm_dcp_ll_topk(comm, device, page_size)
+    print_info_once(f"DSA DCP LL top-k on: up to {comm.max_rows} rows a launch")
+    return comm
 
 
 def dcp_global_topk(

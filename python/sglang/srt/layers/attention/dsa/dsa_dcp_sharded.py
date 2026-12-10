@@ -680,9 +680,13 @@ def init_dcp_fused_topk(
     capture. Returns whether decode rows select and merge in one kernel."""
     global _FUSED_TOPK, _FUSED_TOPK_CREATED
     if get_platform().is_gfx95:  # gfx950's only DCP top-k, for any context length
-        from sglang.srt.layers.attention.dsa.dsa_dcp_sharded_hip import DcpTopKHip
+        if not _FUSED_TOPK_CREATED:  # its LL scratch is a collective, built once
+            _FUSED_TOPK_CREATED = True
+            from sglang.srt.layers.attention.dsa.dsa_dcp_sharded_hip import (
+                DcpTopKHip,
+            )
 
-        _FUSED_TOPK = DcpTopKHip(page_size)
+            _FUSED_TOPK = DcpTopKHip(page_size, max_rows)
         return True
     if max_kv_len > DCP_FUSED_TOPK_MAX_CONTEXT:
         print_info_once("DSA DCP fused top-k off: it needs KV length <= 1M")

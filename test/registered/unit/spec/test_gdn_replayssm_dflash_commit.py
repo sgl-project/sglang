@@ -93,6 +93,7 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
         )
 
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
+    hybrid.conv_scatter_raw_indices = False
     hybrid.linear_attn_backend = SimpleNamespace(
         state_pool=mamba_pool,
         forward_state_slots=forward_state_slots,
