@@ -54,6 +54,7 @@ def _deep_ep_nccl_compatible() -> bool:
 
 class _ReadbackMixin:
     backend_args: list
+    backend_env: dict[str, str] = {}
 
     @classmethod
     def setUpClass(cls):
@@ -97,7 +98,7 @@ class _ReadbackMixin:
                 **_DUMMY_WEIGHT_ENV,
                 "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
                 "SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
-                "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
+                **cls.backend_env,
             },
         )
 
@@ -194,6 +195,13 @@ class TestRoutedExpertsReadbackDeepEPv2(_ReadbackMixin, CustomTestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("nixl_ep"), "NIXL EP not installed")
 class TestRoutedExpertsReadbackNixl(_ReadbackMixin, CustomTestCase):
+    backend_env = {
+        "SGLANG_NIXL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "256",
+        # Both ranks share a host. Use loopback for UCX connections and CUDA IPC
+        # for GPU transfers so NIXL does not probe the runner's RDMA devices.
+        "UCX_NET_DEVICES": "lo",
+        "UCX_TLS": "tcp,sm,self,cuda_copy,cuda_ipc",
+    }
     backend_args = [
         "--moe-a2a-backend",
         "nixl",
