@@ -39,6 +39,7 @@ from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.observability.req_time_stats import RequestStage
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -2466,6 +2467,57 @@ class TestPrefillAdder(CustomTestCase):
                 size_swa=4096, sliding_window=128
             ).memory_budget.swa_never_fits(**req)
         )
+
+    def test_storage_admission_trace_records_fetched_and_used_tokens(self):
+        cases = (
+            (10, 8, 8, None),
+            (6, 4, 4, "device_capacity"),
+            (2, 8, 0, "cache_admission_shortfall"),
+        )
+        for prefix_len, host_loaded, used, reason in cases:
+            with self.subTest(prefix_len=prefix_len, reason=reason):
+                adder = self.create_adder(self.create_running_batch())
+                req = Req("storage-trace", "", array("q", range(16)), SamplingParams())
+                req.storage_hit_start = 2
+                req.storage_hit_length = 8
+                req.host_hit_length = 8
+                req.host_loaded_length = host_loaded
+                trace = MagicMock(tracing_enable=True)
+                req.time_stats.trace_ctx = trace
+
+                adder._account_prefill_cache_admission(req, prefix_len)
+
+                self.mock_tree_cache.finish_storage_prefetch_admission.assert_called_with(
+                    req.cache_request_handle, fulfilled_tokens=used, reason=reason
+                )
+                event = RequestStage.HICACHE_STORAGE_ADMISSION
+                trace.trace_event.assert_called_once_with(
+                    event.stage_name,
+                    level=event.level,
+                    attrs={
+                        "storage_hit_tokens": 8,
+                        "admitted_storage_tokens": used,
+                        "device_prefix_tokens": prefix_len,
+                        "outcome": reason or "fulfilled",
+                    },
+                )
+
+    def test_storage_admission_trace_skips_requests_without_attribution(self):
+        cases = ((True, 0, False), (False, 8, False), (True, 8, True))
+        for tracing, storage_hit, retracted in cases:
+            with self.subTest(
+                tracing=tracing, storage_hit=storage_hit, retracted=retracted
+            ):
+                adder = self.create_adder(self.create_running_batch())
+                req = Req("storage-trace", "", array("q", range(16)), SamplingParams())
+                req.storage_hit_length = storage_hit
+                req.retracted_stain = retracted
+                trace = MagicMock(tracing_enable=tracing)
+                req.time_stats.trace_ctx = trace
+
+                adder._account_prefill_cache_admission(req, 10)
+
+                trace.trace_event.assert_not_called()
 
 
 if __name__ == "__main__":
