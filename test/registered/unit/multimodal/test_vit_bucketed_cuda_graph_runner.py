@@ -7,6 +7,7 @@ from torch import nn
 
 from sglang.srt.layers.attention.vision import (
     VisionFlash3Attention,
+    VisionFlash4Attention,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.multimodal.vit_bucketed_cuda_graph_runner import (
@@ -50,13 +51,13 @@ def test_padded_layout_isolates_padding_and_fits(cu_seqlens):
 class _Tower(nn.Module):
     """Two varlen-attention blocks and a spatial merger, like Qwen3-VL."""
 
-    def __init__(self, hidden=64, heads=2, out=32):
+    def __init__(self, attn_cls=VisionFlash3Attention, hidden=64, heads=2, out=32):
         super().__init__()
         self.heads = heads
         self.qkv = nn.ModuleList(nn.Linear(hidden, 3 * hidden) for _ in range(2))
         self.proj = nn.ModuleList(nn.Linear(hidden, hidden) for _ in range(2))
         self.merger = nn.Linear(hidden * MERGE_UNIT, out)
-        self.attn = VisionFlash3Attention()
+        self.attn = attn_cls()
         self.use_data_parallel = True
 
     def blocks(self, x, cu_seqlens, cos, sin, metadata):
@@ -90,14 +91,21 @@ def _eager(tower, x, cu, cos, sin):
     ).float()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
-    reason="FA3 varlen attention needs SM90",
+def _sm_major():
+    return torch.cuda.get_device_capability()[0] if torch.cuda.is_available() else 0
+
+
+@pytest.mark.parametrize(
+    "backend, attn_cls, sm_major",
+    [("fa3", VisionFlash3Attention, 9), ("fa4", VisionFlash4Attention, 12)],
 )
-def test_bucketed_graph_matches_eager_for_mixed_layouts():
+def test_bucketed_graph_matches_eager_for_mixed_layouts(backend, attn_cls, sm_major):
+    if _sm_major() != sm_major:
+        pytest.skip(f"{backend} bucketed graphs are verified on SM{sm_major}0")
+    assert ViTBucketedCudaGraphRunner.supports_backend(backend)
     torch.manual_seed(0)
     device = torch.device("cuda")
-    tower = _Tower().to(device=device, dtype=torch.bfloat16)
+    tower = _Tower(attn_cls).to(device=device, dtype=torch.bfloat16)
     runner = ViTBucketedCudaGraphRunner(tower, tower.blocks, MERGE_UNIT, [256, 1024])
 
     layouts = [
@@ -124,6 +132,12 @@ def test_bucketed_graph_matches_eager_for_mixed_layouts():
         # Over budget: the caller falls back to eager.
         x, cu, cos, sin = _inputs([(32, 34)], device)
         assert runner.run(x, cu, cos, sin) is None
+
+
+def test_fa4_is_gated_to_sm120():
+    assert ViTBucketedCudaGraphRunner.supports_backend("fa3")
+    assert ViTBucketedCudaGraphRunner.supports_backend("fa4") == (_sm_major() == 12)
+    assert not ViTBucketedCudaGraphRunner.supports_backend("triton_attn")
 
 
 if __name__ == "__main__":

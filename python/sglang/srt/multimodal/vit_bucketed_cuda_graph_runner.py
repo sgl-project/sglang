@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 # FA3's varlen kernel schedules tiles from the device-side cu_seqlens, so empty
 # padding sequences and an upper-bound max_seqlen cost almost nothing.
 SUPPORTED_ATTENTION_BACKENDS = ("fa3",)
+# FA4 is verified bit-identical to eager on SM120 only; SM100 runs a different
+# FA4 kernel that has not been checked with padded buckets.
+SM120_ATTENTION_BACKENDS = ("fa4",)
 
 # Above ~4K tokens the encoder is GPU-bound on H100, so launch savings no
 # longer pay for the padding; those batches run eagerly.
@@ -104,7 +107,13 @@ class ViTBucketedCudaGraphRunner:
 
     @staticmethod
     def supports_backend(backend: Optional[str]) -> bool:
-        return backend in SUPPORTED_ATTENTION_BACKENDS
+        if backend in SUPPORTED_ATTENTION_BACKENDS:
+            return True
+        return (
+            backend in SM120_ATTENTION_BACKENDS
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] == 12
+        )
 
     def _bucket_for(self, num_tokens: int) -> Optional[int]:
         for bucket in self.token_buckets:
