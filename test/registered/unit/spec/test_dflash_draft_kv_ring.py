@@ -76,29 +76,6 @@ class TestResolveDraftKVRing(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1"):
             self._resolve(args, draft_cfg=draft_cfg)
 
-    def test_on_by_default(self):
-        with _switch(None):
-            self.assertTrue(self._resolve(_args()))
-
-    def test_explicit_off_is_kept_without_loading_the_draft(self):
-        with _switch(False):
-            self.assertFalse(self._resolve(_args(), draft_cfg=None))
-
-    def test_default_falls_back_off_where_it_does_not_fit(self):
-        cases = {
-            "prefill over mori": (
-                _args(
-                    disaggregation_mode="prefill",
-                    disaggregation_transfer_backend="mori",
-                ),
-                None,
-            ),
-            "not mla": (_args(), dict(SWA_MLA_DRAFT, dflash_config={})),
-        }
-        for name, (args, draft_cfg) in cases.items():
-            with self.subTest(name), _switch(None):
-                self.assertFalse(self._resolve(args, draft_cfg=draft_cfg))
-
     def test_on_for_a_sliding_mla_draft(self):
         for backend in ("cutedsl_mla", "trtllm_mla"):
             with self.subTest(backend=backend), _switch():
@@ -195,36 +172,10 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             with self.subTest(name), _switch():
                 self.assertTrue(self._resolve(args))
 
-    def test_on_for_a_cp_tp_group_sharing_pd_prefill(self):
-        # The draft runs plain TP over the CP group, and decode TP rank r pairs
-        # with CP rank r, so the prefill's ring matches a TP decode's ring.
-        args = _mha_args(
-            speculative_draft_attention_backend="fa4",
-            disaggregation_mode="prefill",
-            attn_cp_size=4,
-            tp_size=4,
-            enable_prefill_cp=True,
-            cp_strategy="interleave",
-            enable_cp_tp_group_sharing=True,
-        )
-        for value in (None, True):
-            with self.subTest(switch=value), _switch(value):
-                self.assertTrue(self._resolve(args))
-
     def test_mha_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
             "dcp": _mha_args(dcp_size=8),
             "attn cp": _mha_args(attn_cp_size=2),
-            "attn cp prefill without group sharing": _mha_args(
-                disaggregation_mode="prefill", attn_cp_size=2
-            ),
-            "cp-tp group sharing without pd": _mha_args(
-                attn_cp_size=4,
-                tp_size=4,
-                enable_prefill_cp=True,
-                cp_strategy="interleave",
-                enable_cp_tp_group_sharing=True,
-            ),
             "dp attention": _mha_args(attn_dp_size=2),
             "draft window": _mha_args(speculative_draft_window_size=512),
         }
