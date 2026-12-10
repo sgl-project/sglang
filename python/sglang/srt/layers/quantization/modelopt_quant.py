@@ -1823,8 +1823,10 @@ class HybridFp8NvFp4Config(Fp8Config):
 
                 from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
 
-                # TRT-LLM's MXFP4 MoE ships SM100 cubins only.
-                if platform.is_sm90 or platform.is_sm120:
+                # TRT-LLM's MXFP4 MoE ships SM100 cubins only. Ask this worker's
+                # GPU; the platform flags describe device 0.
+                capability = _worker_device_capability() if is_cuda() else (0, 0)
+                if capability[0] in (9, 12):
                     from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
                         Mxfp4FlashinferCutlassMoEMethod,
                     )

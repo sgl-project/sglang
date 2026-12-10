@@ -89,7 +89,8 @@ class TestNvFp4MoeDispatch(CustomTestCase):
     def test_hybrid_nvfp4_draft_experts_skip_trtllm_off_sm100(self):
         """With a non-Marlin MoE runner, the MXFP4 draft experts of an NVFP4 checkpoint
         on SM90/SM120 must not take the TRT-LLM method, whose cubins are SM100-only;
-        the server then failed at draft graph capture."""
+        the server then failed at draft graph capture. The worker's own GPU decides,
+        not device 0 (a Hopper GPU here)."""
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.moe.utils import initialize_moe_config
         from sglang.srt.layers.quantization import (
@@ -116,10 +117,19 @@ class TestNvFp4MoeDispatch(CustomTestCase):
         layer = FusedMoE.__new__(FusedMoE)
         layer.intermediate_size_per_partition = 256
         layer.use_flashinfer_trtllm_moe = False
+        capabilities = {"sm90": (9, 0), "sm100": (10, 0), "sm120": (12, 0)}
         # The CUTLASS method needs FlashInfer at construction, so it is stubbed on CPU.
         with (
             published_topology(moe_runner_backend="flashinfer_cutlass"),
-            mock.patch.object(modelopt_quant, "get_platform") as get_platform,
+            mock.patch.object(
+                modelopt_quant,
+                "get_platform",
+                return_value=SimpleNamespace(is_sm90=True, is_sm120=False),
+            ),
+            mock.patch.object(modelopt_quant, "is_cuda", return_value=True),
+            mock.patch.object(
+                modelopt_quant, "_worker_device_capability"
+            ) as worker_capability,
             mock.patch.object(
                 mxfp4_flashinfer_cutlass_moe, "Mxfp4FlashinferCutlassMoEMethod"
             ) as cutlass,
@@ -127,9 +137,7 @@ class TestNvFp4MoeDispatch(CustomTestCase):
             initialize_moe_config()
             for arch in ("sm90", "sm120", "sm100"):
                 with self.subTest(arch=arch):
-                    get_platform.return_value = SimpleNamespace(
-                        is_sm90=arch == "sm90", is_sm120=arch == "sm120"
-                    )
+                    worker_capability.return_value = capabilities[arch]
                     method = config.get_quant_method(layer, "stages.0.mlp.experts")
                     if arch == "sm100":
                         self.assertIsInstance(method, Mxfp4FlashinferTrtllmMoEMethod)
@@ -139,16 +147,14 @@ class TestNvFp4MoeDispatch(CustomTestCase):
             layer.intermediate_size_per_partition = 576
             for arch in ("sm90", "sm120"):
                 with self.subTest(arch=arch, width=576):
-                    get_platform.return_value = SimpleNamespace(
-                        is_sm90=arch == "sm90", is_sm120=arch == "sm120"
-                    )
+                    worker_capability.return_value = capabilities[arch]
                     method = config.get_quant_method(layer, "stages.0.mlp.experts")
                     self.assertIsInstance(method, Mxfp4MarlinMoEMethod)
             # A TRT-LLM-configured FusedMoE pads 192 to 256 before create_weights,
             # which CUTLASS accepts.
             layer.intermediate_size_per_partition = 192
             layer.use_flashinfer_trtllm_moe = True
-            get_platform.return_value = SimpleNamespace(is_sm90=False, is_sm120=True)
+            worker_capability.return_value = capabilities["sm120"]
             method = config.get_quant_method(layer, "stages.0.mlp.experts")
             self.assertIs(method, cutlass.return_value)
 
