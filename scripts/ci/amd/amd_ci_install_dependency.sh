@@ -154,13 +154,11 @@ ensure_httpx() {
   install_with_retry docker exec "$CI_CONTAINER_NAME" pip install --cache-dir=/sgl-data/pip-cache --upgrade 'httpx>=0.25.0'
 }
 
-# What this job runs on: the image and its pinned components (commits for the
-# ones built from source), then every pip package. Never fails the job.
+# What this job runs on: every pip package, with the commit of the ones
+# installed from git. Never fails the job.
 print_env() {
-  docker exec -e CI_IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CI_CONTAINER_NAME")" "$CI_CONTAINER_NAME" \
-    python3 /sglang-checkout/python/sglang/test/amd/env_probe.py || true
-  echo "::group::pip list"
-  docker exec "$CI_CONTAINER_NAME" pip list || true
+  echo "::group::pip freeze"
+  docker exec "$CI_CONTAINER_NAME" pip freeze || true
   echo "::endgroup::"
 }
 
