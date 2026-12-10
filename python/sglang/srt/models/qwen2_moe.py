@@ -120,13 +120,13 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    get_bool_env_var,
     is_cpu,
     is_cuda,
     is_hip,
     is_npu,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -137,7 +137,7 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 
 def get_num_shared_experts(config: PretrainedConfig) -> int:
@@ -820,13 +820,19 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return router_output, shared_output
 
         self.alt_stream.wait_stream(current_stream)
-        shared_output = (
-            self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
+        if self.shared_expert is not None:
+            shared_input = (
+                hidden_states.clone()
+                if getattr(
+                    getattr(self.experts, "moe_runner_config", None), "inplace", True
+                )
+                else hidden_states
             )
-            if self.shared_expert is not None
-            else None
-        )
+            shared_output = self._forward_shared_experts(
+                shared_input, apply_gate=not use_fused_gate
+            )
+        else:
+            shared_output = None
 
         # ===== TO BE REFACTORED ====
         # Shared-add overlap (SGLANG_OPT_LORA_SHARED_ADD_OVERLAP): hand the add to the LoRA

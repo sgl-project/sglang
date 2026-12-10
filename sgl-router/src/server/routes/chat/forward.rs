@@ -13,7 +13,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
-use crate::proxy::Proxy;
+use crate::proxy::{ClosedConnection, Proxy};
 use crate::server::app_context::AppContext;
 use crate::server::error::ApiError;
 use crate::server::metrics::{
@@ -28,11 +28,13 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use axum::response::IntoResponse;
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use sglang_api_types::api::v1::GenerateRequest;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -43,6 +45,7 @@ const X_DATA_PARALLEL_RANK: HeaderName = HeaderName::from_static("x-data-paralle
 type LoadGuards = (LoadGuard, RouterInflightLoadGuard, Option<DpRankGuard>);
 
 /// A plain worker, or a prefill worker paired with a decode worker for PD.
+#[derive(Clone)]
 pub(super) struct SelectedWorkers {
     pub(super) prefill: Arc<Worker>,
     pub(super) decode: Option<Arc<Worker>>,
@@ -164,7 +167,58 @@ struct Dispatched<R> {
     retry_excluding: Vec<WorkerId>,
 }
 
+/// One attempt on `workers`, sent again once if a PD leg's connection was
+/// closed before it was answered: the engine may have taken the first copy in,
+/// so the pair goes out with a new room and rid rather than as is. Not with a
+/// caller's rid, which the other side may still hold with no abort to clear
+/// it and an engine refuses twice: that close is an ordinary failure, and the
+/// retry loop avoids the whole pair.
 async fn dispatch<T: Transport>(
+    transport: T,
+    ctx: &AppContext,
+    request: &mut PreparedRequest,
+    workers: SelectedWorkers,
+    headers: HeaderMap,
+    request_started_at: Instant,
+    duration: &Arc<RequestDurationGuard>,
+) -> Result<Dispatched<T::Response>, ApiError> {
+    let pd_closed = if request.caller_set_rid {
+        ClosedConnection::Fail
+    } else {
+        ClosedConnection::Redispatch
+    };
+    let first = dispatch_once(
+        transport.clone(),
+        ctx,
+        request,
+        workers.clone(),
+        headers.clone(),
+        request_started_at,
+        duration,
+        pd_closed,
+    )
+    .await?;
+    if !matches!(first.result, Err(ApiError::UpstreamClosed { .. })) {
+        return Ok(first);
+    }
+    // A second closed connection is an ordinary failure for the retry loop.
+    dispatch_once(
+        transport,
+        ctx,
+        request,
+        workers,
+        headers,
+        request_started_at,
+        duration,
+        ClosedConnection::Fail,
+    )
+    .await
+}
+
+/// `pd_closed` is what a PD leg does when its connection is closed before an
+/// answer; a plain request is resent as is.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_once<T: Transport>(
     transport: T,
     ctx: &AppContext,
     request: &mut PreparedRequest,
@@ -172,6 +226,7 @@ async fn dispatch<T: Transport>(
     mut headers: HeaderMap,
     request_started_at: Instant,
     duration: &Arc<RequestDurationGuard>,
+    pd_closed: ClosedConnection,
 ) -> Result<Dispatched<T::Response>, ApiError> {
     let SelectedWorkers {
         prefill,
@@ -250,6 +305,7 @@ async fn dispatch<T: Transport>(
         &additions,
         prefill_rank,
         None,
+        pd_closed,
     );
     let prefill_load_guards = (
         worker_load_guard,
@@ -316,6 +372,7 @@ async fn dispatch<T: Transport>(
                 &additions,
                 decode_rank,
                 prefill_rank,
+                pd_closed,
             );
             (
                 decode,
@@ -348,7 +405,7 @@ async fn dispatch<T: Transport>(
     let dispatch = async {
         match prefill_task {
             Some((task, prefill)) => {
-                forward_pd::<T>(task, prefill, response, wait_for_prefill).await
+                forward_pd::<T>(task, prefill, response, wait_for_prefill, metrics.streaming).await
             }
             None => (response.await, None, None),
         }
@@ -480,6 +537,15 @@ trait Transport: Clone + Send + Sync + 'static {
         decode_slot: Option<DecodeSlot>,
     ) -> impl Future<Output = Result<Self::Response, ApiError>> + Send;
 
+    /// Attach prefill's task to decode's 2xx `response`: detached once the
+    /// response proves decode consumed the KV transfer, dropped (aborting
+    /// prefill) if the response ends before that.
+    fn hold_prefill(
+        response: Self::Response,
+        task: PrefillTask<Self::Response>,
+        streaming: bool,
+    ) -> Self::Response;
+
     /// Run a PD prefill to completion and judge it.
     fn prefill(
         self,
@@ -496,6 +562,7 @@ struct Leg {
     headers: HeaderMap,
     body: Bytes,
     additions: Additions,
+    on_closed: ClosedConnection,
 }
 
 impl Leg {
@@ -506,6 +573,7 @@ impl Leg {
         additions: &Additions,
         rank: Option<u32>,
         prefill_rank: Option<u32>,
+        pd_closed: ClosedConnection,
     ) -> Self {
         let (headers, body) = with_dp_rank(dp_aware, headers, body, rank, prefill_rank);
         let routed_dp_rank = dp_aware.then_some(rank);
@@ -514,10 +582,17 @@ impl Leg {
             disagg_prefill_dp_rank: prefill_rank,
             ..additions.clone()
         };
+        // A PD leg is never sent twice as is: a second receiver for the same
+        // bootstrap room crashes the decode scheduler.
+        let on_closed = match additions.bootstrap {
+            Some(_) => pd_closed,
+            None => ClosedConnection::Resend,
+        };
         Self {
             headers,
             body,
             additions,
+            on_closed,
         }
     }
 }
@@ -566,6 +641,7 @@ impl Transport for Http {
             ctx,
             worker,
             path,
+            leg.on_closed,
             &leg.headers,
             leg.body,
             engine_rid,
@@ -576,6 +652,25 @@ impl Transport for Http {
             decode_slot,
         )
         .await
+    }
+
+    fn hold_prefill(
+        response: Response<Body>,
+        mut task: PrefillTask<Self::Response>,
+        streaming: bool,
+    ) -> Response<Body> {
+        // A buffered body is decode's whole answer, which needed the KV transfer.
+        if !streaming {
+            task.detach();
+            return response;
+        }
+        response.map(|body| {
+            Body::from_stream(HoldPrefill {
+                body: body.into_data_stream(),
+                task: Some(task),
+                scanner: ErrorEventScanner::default(),
+            })
+        })
     }
 
     async fn prefill(
@@ -590,6 +685,7 @@ impl Transport for Http {
             .forward_json_to(
                 &worker.url,
                 worker.protocol(),
+                leg.on_closed,
                 &worker.breaker,
                 path,
                 &leg.headers,
@@ -685,6 +781,16 @@ impl Transport for Grpc {
                 Some(stream_abort),
             )
             .await
+    }
+
+    fn hold_prefill(
+        response: Self::Response,
+        mut task: PrefillTask<Self::Response>,
+        _streaming: bool,
+    ) -> Self::Response {
+        // `forward_grpc` returns on decode's first reply, which needed the KV transfer.
+        task.detach();
+        response
     }
 
     async fn prefill(
@@ -845,7 +951,8 @@ enum PrefillOutcome<R = Response<Body>> {
     Failed(Result<R, ApiError>),
 }
 
-/// Aborts the prefill task on drop unless detached once decode commits a 2xx.
+/// Aborts the prefill task on drop unless detached once decode's response
+/// proves it consumed the KV transfer.
 struct PrefillTask<R>(Option<tokio::task::JoinHandle<PrefillOutcome<R>>>);
 
 impl<R> PrefillTask<R> {
@@ -863,6 +970,37 @@ impl<R> Drop for PrefillTask<R> {
         if let Some(handle) = self.0.take() {
             handle.abort();
         }
+    }
+}
+
+/// Decode's streamed 2xx body holding prefill's task. A stream may carry only an
+/// error event, and native `/generate` sends its headers before bootstrap,
+/// so only a first non-error line proves the KV transfer was consumed;
+/// ending or dropping before one aborts prefill.
+struct HoldPrefill<S> {
+    body: S,
+    task: Option<PrefillTask<Response<Body>>>,
+    scanner: ErrorEventScanner,
+}
+
+impl<S: Stream<Item = Result<Bytes, axum::Error>> + Unpin> Stream for HoldPrefill<S> {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = std::task::ready!(self.body.poll_next_unpin(cx));
+        let this = &mut *self;
+        if let (Some(Ok(chunk)), true) = (&item, this.task.is_some()) {
+            if chunk.is_error_event(&mut this.scanner) {
+                // Decode gave up; its trailing `[DONE]` must not count as proof.
+                this.task = None;
+            } else if chunk.contains(&b'\n') {
+                // Only a complete line is judged; a partial one may still be an error.
+                if let Some(mut task) = this.task.take() {
+                    task.detach();
+                }
+            }
+        }
+        Poll::Ready(item)
     }
 }
 
@@ -1003,12 +1141,14 @@ struct Blame {
 
 /// Returns decode's response as soon as decode answers (or with
 /// `wait_for_prefill` once prefill also finishes on 2xx), unless prefill fails
-/// first. Non-2xx or transport failures from decode abort prefill immediately.
+/// first. Non-2xx or transport failures from decode abort prefill immediately;
+/// a 2xx hands prefill's task to the response, see `Transport::hold_prefill`.
 async fn forward_pd<T: Transport>(
     mut task: PrefillTask<T::Response>,
     prefill: Arc<Worker>,
     decode: impl Future<Output = Result<T::Response, ApiError>>,
     wait_for_prefill: bool,
+    streaming: bool,
 ) -> (Result<T::Response, ApiError>, Option<Blame>, Option<Bytes>) {
     // Set on decode's first poll, which is where `forward_to_response_worker`
     // begins and the request reaches the worker. Read from the same task, so
@@ -1046,8 +1186,8 @@ async fn forward_pd<T: Transport>(
                     return (response, None, None);
                 }
                 if !wait_for_prefill {
-                    // Leave prefill running detached to finish KV transfer drain.
-                    task.detach();
+                    let response =
+                        response.map(|response| T::hold_prefill(response, task, streaming));
                     return (response, None, None);
                 }
                 held = Some(response);
@@ -1061,6 +1201,7 @@ async fn forward_to_response_worker(
     ctx: &AppContext,
     worker: &Worker,
     path: &str,
+    on_closed: ClosedConnection,
     headers: &HeaderMap,
     body: Bytes,
     engine_rid: Option<&str>,
@@ -1079,6 +1220,7 @@ async fn forward_to_response_worker(
             .forward_streaming_to(
                 &worker.url,
                 worker.protocol(),
+                on_closed,
                 &worker.breaker,
                 path,
                 headers,
@@ -1098,6 +1240,7 @@ async fn forward_to_response_worker(
             .forward_json_to(
                 &worker.url,
                 worker.protocol(),
+                on_closed,
                 &worker.breaker,
                 path,
                 headers,
@@ -1323,9 +1466,14 @@ mod tests {
                 PrefillOutcome::Completed(Some(Bytes::from_static(b"p")))
             });
             let decode = async { Ok(Response::new(Body::empty())) };
-            let (response, blame, body) =
-                forward_pd::<Http>(PrefillTask(Some(task)), Arc::clone(&prefill), decode, wait)
-                    .await;
+            let (response, blame, body) = forward_pd::<Http>(
+                PrefillTask(Some(task)),
+                Arc::clone(&prefill),
+                decode,
+                wait,
+                false,
+            )
+            .await;
             assert!(response.is_ok() && blame.is_none());
             assert_eq!(done.load(Ordering::SeqCst), wait);
             assert_eq!(body, wait.then(|| Bytes::from_static(b"p")));

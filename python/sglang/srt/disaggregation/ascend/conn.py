@@ -7,6 +7,7 @@ import numpy.typing as npt
 
 from sglang.srt.disaggregation.ascend.transfer_engine import AscendTransferEngine
 from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.common.negotiation import LEGACY_VERSIONS
 from sglang.srt.disaggregation.common.utils import group_concurrent_contiguous
 from sglang.srt.disaggregation.mooncake.buffers import group_units
 from sglang.srt.disaggregation.mooncake.conn import (
@@ -26,6 +27,9 @@ _DSV4_KVCACHE_STATE_TYPES = (StateType.DSV4_C128,)
 
 
 class AscendKVManager(MooncakeKVManager):
+    # Reuses Mooncake's messages but has no export codec of its own yet.
+    supported_versions = LEGACY_VERSIONS
+
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
         return (
             super()._requires_exact_state_index_match(st)

@@ -121,6 +121,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -135,7 +136,6 @@ from sglang.srt.models.qwen2_moe import (
 
 # Models
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import (
     get_forward,
     get_lora,
@@ -158,6 +158,7 @@ from sglang.srt.utils import (
     is_xpu,
     use_intel_amx_backend,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -166,16 +167,20 @@ _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
-# qwen4_exp shares these classes; on ROCm it packs only the Quark FP8 projections.
+# qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
     "qwen4_exp_text",
 )
 _is_xpu = is_xpu()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
 
+    from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+        rowmajor_gemm,
+        rowmajor_gemm_applies,
+    )
     from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import (
         smallm_fp8_gemm_config,
         smallm_fp8_gemm_enabled,
@@ -239,7 +244,15 @@ def _layer_fusions(config: Qwen3_5TextConfig, is_nextn: bool):
 def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
     """Whether the model's layers run sparse MoE blocks rather than dense MLPs:
     every layer of either kind alike."""
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is not None
     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+
+
+def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is None
+    return config.model_type == "qwen3_5_text"
 
 
 def _qwen3_5_stage_facts(
@@ -743,11 +756,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
         if _use_aiter and self._finalize_fused_fp8_in_proj():
             return
-        if (
-            _use_aiter
-            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
-        ):
-            return
         if not (
             isinstance(qkvz.quant_method, UnquantizedLinearMethod)
             and isinstance(ba.quant_method, UnquantizedLinearMethod)
@@ -878,9 +886,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                             fused_out[:, split : split + self._fused_in_proj_ba_width],
                         )
                 else:
-                    fused_out = tgemm.mm(
-                        x, self._fused_in_proj_weight, None, otype=x.dtype
-                    )
+                    if _is_gfx95 and rowmajor_gemm_applies(
+                        x, self._fused_in_proj_weight
+                    ):
+                        fused_out = rowmajor_gemm(x, self._fused_in_proj_weight)
+                    else:
+                        fused_out = tgemm.mm(
+                            x, self._fused_in_proj_weight, None, otype=x.dtype
+                        )
                     return (
                         fused_out[:, : self._fused_in_proj_qkvz_width],
                         fused_out[:, self._fused_in_proj_qkvz_width :],
@@ -1150,7 +1163,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
-        elif config.model_type == "qwen3_5_text":
+        elif _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1364,7 +1377,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
 
         # Dense MLP for non-MoE variant
-        if config.model_type == "qwen3_5_text":
+        if _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1742,14 +1755,14 @@ class Qwen3_5ForCausalLM(nn.Module):
         elif module_name == "gate_up_proj":
             # MoE: shared expert uses shared_expert_intermediate_size
             # Dense: regular MLP uses intermediate_size
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
                 inter = config.intermediate_size
             return config.hidden_size, inter * 2
         elif module_name == "down_proj":
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
@@ -2812,9 +2825,9 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     )
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
-                if name.endswith("experts.gate_up_proj") or name.endswith(
-                    "experts.down_proj"
-                ):
+                # Substring match: fused expert scales carry a suffix
+                # (e.g. `experts.gate_up_proj_scale_inv`).
+                if "experts.gate_up_proj" in name or "experts.down_proj" in name:
                     is_fused_expert = True
                     expert_params_mapping = fused_expert_params_mapping
 
@@ -2995,11 +3008,10 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 
 def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
-    """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
-    ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
+    """ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
     Accepts either the entry config or its text config."""
     text_config = getattr(hf_config, "text_config", hf_config)
-    if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
+    if not _qwen3_5_is_moe(text_config):
         return None
     if _is_hip and not can_fuse_shared_expert(text_config, quant_config):
         return (

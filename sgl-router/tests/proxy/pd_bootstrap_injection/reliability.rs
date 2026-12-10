@@ -346,6 +346,79 @@ async fn decode_success_leaves_prefill_running() {
     }
 }
 
+/// A decode that answers a streaming request with 200 once `release` is notified,
+/// sending `body` as one chunk per element with a pause between them.
+async fn start_gated_sse(
+    release: Arc<tokio::sync::Notify>,
+    body: &'static [&'static str],
+) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move || {
+            let release = release.clone();
+            async move {
+                release.notified().await;
+                let chunks = futures::stream::iter(body).then(|chunk| async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok::<_, std::convert::Infallible>(*chunk)
+                });
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(chunks),
+                )
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+/// A streaming decode answers its headers before bootstrap, so a 200 stream
+/// that ends on an error event with no token must still abort prefill, while
+/// one that delivers a token leaves prefill to finish the KV transfer.
+#[tokio::test]
+async fn decode_stream_without_a_token_aborts_prefill() {
+    const ERROR: &[&str] =
+        &["data: {\"error\": {\"message\": \"too long\", \"code\": 400}}\n\ndata: [DONE]\n\n"];
+    const SPLIT_ERROR: &[&str] = &[
+        "data: {\"err",
+        "or\": {\"message\": \"too long\", \"code\": 400}}\n\ndata: [DONE]\n\n",
+    ];
+    const TOKEN: &[&str] =
+        &["data: {\"choices\": [{\"delta\": {\"content\": \"hi\"}}]}\n\ndata: [DONE]\n\n"];
+    for (body, aborted) in [(ERROR, true), (SPLIT_ERROR, true), (TOKEN, false)] {
+        let prefill = MockWorker::start_hanging(Duration::from_secs(10)).await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let decode_url = start_gated_sse(release.clone(), body).await;
+        let ctx = pd_ctx(&prefill.url, &decode_url, false);
+        let request = tokio::spawn(build_router(ctx.clone()).oneshot(chat(true)));
+        wait_until(|| prefill.captured.lock().unwrap().last_body.is_some()).await;
+        release.notify_one();
+        let response = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(received, body.concat().as_bytes());
+        let worker = ctx.registry.get(&WorkerId("p".into())).unwrap();
+        if aborted {
+            wait_until(|| {
+                !prefill.abort_log.lock().unwrap().is_empty() && worker.router_inflight_load() == 0
+            })
+            .await;
+            assert_eq!(outcomes(&ctx, &prefill.url, "prefill"), ["cancelled"]);
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(prefill.abort_log.lock().unwrap().is_empty());
+            assert_eq!(worker.router_inflight_load(), 1);
+        }
+    }
+}
+
 /// When the stale-request timeout expires a PD request in flight, prefill is
 /// aborted alongside decode and releases its load guards immediately.
 #[tokio::test]
