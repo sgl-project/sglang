@@ -31,6 +31,12 @@ import math
 import torch
 import triton
 import triton.language as tl
+try:
+    from triton.tools.tensor_descriptor import TensorDescriptor
+except ImportError:  # Triton < 3.3 (e.g. MUSA 3.2.0) has no descriptor helper.
+    # The descriptor path below is only taken on Hopper and newer; MUSA reports
+    # capability 3.1 and always uses the raw-pointer kernel.
+    TensorDescriptor = None
 
 # BLOCK_M / BLOCK_N are structural, not tunable: the kernel indexes the top-k
 # list per BLOCK_M q-tile and addresses keys as kv_idx * BLOCK_N, so both must
@@ -276,8 +282,6 @@ def vsa_h3_block_sparse_attn_forward(
             num_stages=_ATTN_NUM_STAGES_PTR,
         )
         return out
-    from triton.tools.tensor_descriptor import TensorDescriptor
-
     block = [1, 1, VSA_H3_KERNEL_BLOCK, head_dim]
     desc_q, desc_k, desc_v, desc_o = (
         TensorDescriptor.from_tensor(t, block_shape=block) for t in (q, k, v, out)
