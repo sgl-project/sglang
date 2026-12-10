@@ -36,7 +36,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
-    is_cpu,
     is_cuda,
     is_flashinfer_available,
     is_hip,
@@ -46,6 +45,7 @@ from sglang.srt.utils import (
     is_sm100_supported,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
@@ -53,9 +53,9 @@ _is_hip = is_hip()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_mlu = is_mlu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_cpu_amx_available = cpu_has_amx_support()
-_is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _flashinfer_layernorm_available = False
 _flashinfer_rmsnorm_quant_available = False
@@ -172,6 +172,7 @@ logger = logging.getLogger(__name__)
 
 if _is_npu:
     import torch_npu
+    from sgl_kernel_npu.operators import norm as npu_norm_ops
 
     try:
         from sgl_kernel_npu.operators.norm import gemma_rmsnorm as npu_gemma_rms_norm
@@ -309,12 +310,10 @@ def _forward_with_allreduce_fusion_quant_per_group(
         tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_group,
     )
     from sglang.srt.layers.quantization.fp8_utils import (
-        _use_aiter_bpreshuffle_gfx95 as use_bpreshuffle,
-    )
-    from sglang.srt.layers.quantization.fp8_utils import (
         materialize_bpreshuffle_fp8_scale,
     )
 
+    use_bpreshuffle = _use_aiter_bpreshuffle_gfx95
     if use_attn_tp_group:
         world_size = get_parallel().attn_tp_size
     else:
@@ -699,11 +698,11 @@ class RMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            out, _, residual_out = torch_npu.npu_add_rms_norm(
+            out, _, residual_out = npu_norm_ops.add_rms_norm(
                 residual, x, self.weight.data, self.variance_epsilon
             )
             return out, residual_out
-        return torch_npu.npu_rms_norm(x, self.weight.data, self.variance_epsilon)[0]
+        return npu_norm_ops.rms_norm(x, self.weight.data, self.variance_epsilon)[0]
 
     def forward_mlu(
         self,
@@ -1447,7 +1446,7 @@ class GemmaRMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
-            norm_out, _, residual = torch_npu.npu_add_rms_norm(
+            norm_out, _, residual = npu_norm_ops.add_rms_norm(
                 residual, x, self.gemma_weight.to(x.dtype), self.variance_epsilon
             )
             return norm_out, residual

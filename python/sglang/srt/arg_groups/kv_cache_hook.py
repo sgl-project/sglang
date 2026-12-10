@@ -15,7 +15,9 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
@@ -46,6 +48,17 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
                 "--kv-cache-dtype=nvfp4."
             )
         return
+
+    # NVFP4 decode runs only on trtllm_mha, which is not batch-invariant. This
+    # runs after the deterministic backend check, so reject the combination here
+    # rather than silently switching decode to trtllm_mha.
+    if cfg.enable_deterministic_inference:
+        raise ValueError(
+            "--kv-cache-dtype=nvfp4 does not support deterministic inference "
+            "(--enable-deterministic-inference or --rl-on-policy-target): NVFP4 "
+            "decode requires trtllm_mha, which is not batch-invariant. Use "
+            "--kv-cache-dtype fp8_e4m3 or auto."
+        )
 
     if requested_dtype == "auto":
         explicit_backend = cfg.prefill_attention_backend or cfg.attention_backend
@@ -101,20 +114,31 @@ def handle_nvfp4_prefill_kv_dequant_dtype(server_args: Any) -> None:
 
 
 def handle_mxfp8_kv_cache_compatibility(server_args: Any) -> None:
-    """MXFP8 KV cache uses operands available only on SM100+ (Blackwell)."""
+    """MXFP8 KV cache runs on SM100+ (Blackwell) and, for Inkling 2, on SM90
+    through a BF16 copy of the cache for prefill."""
     cfg = resolving_view(server_args)
     if cfg.kv_cache_dtype != "mxfp8":
         return
-    if not get_platform().is_blackwell:
+    platform = get_platform()
+    if not (platform.is_blackwell or platform.is_sm90):
         raise ValueError(
-            "--kv-cache-dtype mxfp8 requires an SM100+ (Blackwell) GPU for the "
-            "block-scaled operands used by the FA4 MXFP8 attention path."
+            "--kv-cache-dtype mxfp8 requires an SM90 (Hopper) or SM100+ "
+            "(Blackwell) GPU."
         )
-    # SM120 kernels read the per-layer pools' interleaved scales; the unified
-    # pool stores them token-major.
-    if get_platform().is_sm120 and cfg.enable_unified_memory:
+    # On SM90 only Inkling 2's relative-bias decode kernel reads MXFP8 pages.
+    if platform.is_sm90:
+        architectures = model_config_of(server_args).hf_config.architectures or ()
+        if not any(arch in INKLING2_ARCHS for arch in architectures):
+            raise ValueError(
+                "--kv-cache-dtype mxfp8 on SM90 (Hopper) supports only Inkling 2 "
+                "models."
+            )
+    # The SM90 / SM120 kernels read the per-layer pools' interleaved scales; the
+    # unified pool stores them token-major.
+    if mxfp8_kv_via_bf16(platform=platform) and cfg.enable_unified_memory:
         raise ValueError(
-            "--kv-cache-dtype mxfp8 on SM120 does not support --enable-unified-memory."
+            f"--kv-cache-dtype mxfp8 on SM{platform.device_sm} does not support "
+            "--enable-unified-memory."
         )
 
 
@@ -426,13 +450,6 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
     if cfg.indexer_kv_cache_dtype is None:
         return
 
-    if cfg.enable_hierarchical_cache:
-        raise ValueError(
-            f"--indexer-kv-cache-dtype={cfg.indexer_kv_cache_dtype} is not "
-            "supported with --enable-hierarchical-cache. Disable hierarchical "
-            "cache or use the default BF16 indexer cache."
-        )
-
     if not get_platform().is_npu:
         raise RuntimeError(
             "--indexer-kv-cache-dtype is only supported on Ascend NPU "
@@ -689,9 +706,17 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             "pipeline parallelism (whole-envelope transfer has no per-layer "
             "entries to subset)."
         )
-        assert cfg.speculative_algorithm is None, (
-            "--enable-unified-memory with PD disaggregation does not support "
-            "speculative decoding."
+        assert cfg.speculative_algorithm is None or (
+            cfg.disaggregation_transfer_backend == "mooncake"
+            and get_platform().is_cuda
+            and cfg.speculative_algorithm == "DFLASH"
+            and cfg.speculative_draft_attention_backend in ("trtllm_mha", "fa4")
+        ), (
+            "--enable-unified-memory with PD disaggregation supports speculative "
+            "decoding only for DFLASH on CUDA with the Mooncake transfer backend "
+            "and --speculative-draft-attention-backend trtllm_mha or fa4; every "
+            "draft layer must also share the target's sliding-window sub-pools, "
+            "which KV pool planning checks."
         )
         # This flag also selects decode's non-blocking metadata readback, which
         # records a receive as in flight before its destination is published.
@@ -1042,8 +1067,8 @@ def handle_page_major_kv_layout(server_args: Any):
     # runner is configured (`draft_rows_refusal`), not here.
     # The Mamba/KDA state is stored in envelope-strided views; only
     # stride-audited kernels may read it (Stage 4 audit, per slot):
-    # - decode: triton; flashinfer (recurrent_kda compiles the state slot
-    #   stride as a free int64); helion (specializes KDA state strides 0-3
+    # - decode: triton; flashinfer (KDA's recurrent_kda uses 32-bit slot
+    #   offsets, so KDAAttnBackend rejects a pool past 2**31 elements); helion (specializes KDA state strides 0-3
     #   and rejects a non-unit innermost stride); cutedsl (KDA fused sigmoid-
     #   gating update is stride-safe) on KDA-hybrid models only.
     # - prefill: triton; flashinfer (GDN gathers/scatters contiguous state);

@@ -30,6 +30,7 @@ from sglang.srt.managers.overlap_utils import (
     resolve_forward_inputs,
 )
 from sglang.srt.managers.req import Req
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative import ngram_disaggregation
 from sglang.srt.speculative.cpp_ngram.ngram_corpus import NgramCorpus
@@ -51,7 +52,7 @@ def _future_map():
     )
 
 
-def _prebuilt_batch(pool_indices, enable_overlap):
+def _prebuilt_batch(pool_indices):
     return SimpleNamespace(
         reqs=[
             SimpleNamespace(output_ids=[7], swa_branching_seqlen=None, grammar=None)
@@ -59,7 +60,6 @@ def _prebuilt_batch(pool_indices, enable_overlap):
         ],
         tree_cache=None,
         device=CPU,
-        enable_overlap=enable_overlap,
         spec_algorithm=SpeculativeAlgorithm.NGRAM,
         req_pool_indices=torch.tensor(pool_indices, dtype=torch.int64),
         seq_lens=torch.full((len(pool_indices),), 10, dtype=torch.int64),
@@ -101,10 +101,11 @@ class TestPdNgramDraftInput(CustomTestCase):
                 accept_lens=torch.tensor([2], dtype=torch.int32),
             ),
         )
-        batch = _prebuilt_batch([3, 5], enable_overlap=True)
+        batch = _prebuilt_batch([3, 5])
 
-        self.prebuild(batch, future_map)
-        resolve_forward_inputs(batch, future_map)
+        with get_context().override_server_args(disable_overlap_schedule=False):
+            self.prebuild(batch, future_map)
+            resolve_forward_inputs(batch, future_map)
 
         self.assertIsInstance(batch.spec_info, NgramVerifyInput)
         self.assertEqual(batch.spec_info.accept_lens.tolist(), [0, 0])
@@ -113,17 +114,22 @@ class TestPdNgramDraftInput(CustomTestCase):
         )
 
     def test_prebuilt_input_merges_into_a_running_batch(self):
-        for enable_overlap in (True, False):
-            with self.subTest(enable_overlap=enable_overlap):
-                batch = _prebuilt_batch([3, 5], enable_overlap=enable_overlap)
+        for overlap in (True, False):
+            with (
+                self.subTest(overlap=overlap),
+                get_context().override_server_args(
+                    disable_overlap_schedule=not overlap
+                ),
+            ):
+                batch = _prebuilt_batch([3, 5])
                 self.prebuild(batch, _future_map())
                 running = _running_input([1])
-                if not enable_overlap:
+                if not overlap:
                     running.future_indices = None
 
                 running.merge_batch(batch.spec_info)
 
-                if enable_overlap:
+                if overlap:
                     self.assertEqual(running.future_indices.tolist(), [1, 3, 5])
                 else:
                     self.assertEqual(running.accept_lens.tolist(), [1, 0, 0])
@@ -154,7 +160,6 @@ class TestPdNgramPromptSeeding(CustomTestCase):
         scheduler = SimpleNamespace(
             spec_algorithm=spec_algorithm,
             draft_worker=draft_worker,
-            enable_overlap=False,
             chunked_req=None,
             future_map=None,
             ngram_embedding_manager=MagicMock(),
@@ -163,7 +168,8 @@ class TestPdNgramPromptSeeding(CustomTestCase):
             _verify_kv_checksums=lambda batch: None,
         )
         batch.is_empty = lambda: False
-        SchedulerDisaggregationDecodeMixin.get_new_prebuilt_batch(scheduler, None)
+        with get_context().override_server_args(disable_overlap_schedule=True):
+            SchedulerDisaggregationDecodeMixin.get_new_prebuilt_batch(scheduler, None)
         return batch
 
     def test_prebuilt_prompt_reaches_the_decode_corpus(self):

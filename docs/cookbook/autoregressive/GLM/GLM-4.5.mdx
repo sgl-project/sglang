@@ -2,6 +2,7 @@
 title: GLM-4.5
 metatags:
     description: "Deploy GLM-4.5 with SGLang on AMD GPUs - advanced reasoning, function calling, BF16/FP8 quantization options."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

@@ -36,6 +36,12 @@ _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE = {
 }
 
 
+def mxfp8_kv_via_bf16(*, platform) -> bool:
+    """SM90 and SM120 lack the tcgen05 block-scaled operands of the FA4 MXFP8
+    path: prefill reads a BF16 copy of an MXFP8 cache, decode dequantizes inline."""
+    return platform.is_sm90 or platform.is_sm120
+
+
 def configure_kv_cache_dtype(
     *,
     server_args_kv_cache_dtype: str,
@@ -169,12 +175,10 @@ def resolve_indexer_quant_mode(
     """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
     NPU DSA indexer cache.
 
-    None leaves the quantized indexer at its default: an FP8 main KV cache
-    keeps the existing FP8 indexer (the DSA FP8 packed store), any other
-    main dtype leaves the quantized indexer disabled (the DSA indexer then
-    runs the legacy bf16 npu_lightning_indexer path). The INT8 recipe only
-    exists on top of a non-FP8 main KV cache; the FP8 main cache already
-    stores the indexer cache quantized.
+    None leaves the pool to select the default: an FP8 main KV uses an FP8
+    indexer, an INT8 main KV uses an INT8 indexer, and a BF16 main KV uses
+    an unquantized BF16 indexer. The explicit INT8 recipe requires a non-FP8
+    main KV; the FP8 main cache already stores the indexer quantized.
     """
     if indexer_kv_cache_dtype is None:
         return None

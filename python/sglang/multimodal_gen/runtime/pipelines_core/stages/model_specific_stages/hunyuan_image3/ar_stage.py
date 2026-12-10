@@ -271,7 +271,6 @@ class HunyuanImage3AR(PipelineStage):
         self._custom_tokenizer = HunyuanImage3TokenizerWrapper(tokenizer)
         self._gen_config_cache: dict | None = None
         self._cache_dit_adapter = None
-        self._cache_dit_num_steps: int | None = None
 
     def _generation_config(self) -> dict:
         if self._gen_config_cache is None:
@@ -351,7 +350,6 @@ class HunyuanImage3AR(PipelineStage):
             )
         # Refresh every batch: a new generation resets cache-dit's step counter.
         refresh_context_on_transformer(self._cache_dit_adapter, num_inference_steps)
-        self._cache_dit_num_steps = num_inference_steps
 
     def _backbone_forward(
         self,
