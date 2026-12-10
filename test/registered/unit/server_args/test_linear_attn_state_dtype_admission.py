@@ -137,6 +137,29 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
                         resolution_result(server_args, "linear_attn_verify_backend")
                     )
 
+    def test_kda_gets_no_flashinfer_decode_default_under_unified_memory(self):
+        """FlashInfer KDA cannot address a large unified-memory state view, so
+        KDA keeps Triton decode by default; GDN keeps the FlashInfer default."""
+        for name, hf_config, expected in (
+            ("kimi kda", KimiLinearConfig(), None),
+            (
+                "bailing kda",
+                BailingHybridConfig(short_conv_kernel_size=4),
+                None,
+            ),
+            ("gdn", Qwen3NextConfig(), "flashinfer"),
+        ):
+            with self.subTest(model=name):
+                server_args = self._handle(
+                    hf_config=hf_config,
+                    mamba_ssm_dtype="bfloat16",
+                    enable_unified_memory=True,
+                )
+                self.assertEqual(
+                    resolution_result(server_args, "linear_attn_decode_backend"),
+                    expected,
+                )
+
     def test_no_decode_default_under_replayssm(self):
         """ReplaySSM decodes on Triton or Helion; a bf16 state keeps it accepted."""
         for name, hf_config in (
