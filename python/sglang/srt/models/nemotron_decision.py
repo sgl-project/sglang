@@ -55,6 +55,14 @@ class PackedDecisionAttention:
         self.needs_plan = False
         self.use_fa4 = use_fa4
         self.deterministic = deterministic
+        self.fa4_num_splits = 1 if deterministic else 0
+        if use_fa4 and deterministic:
+            from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+                set_batch_invariant,
+            )
+
+            # Set this before FA4 compiles the packed attention kernel.
+            set_batch_invariant(True)
         self.fa4_kernel = None
         self.fa4_keys = None
         self.fa4_values = None
@@ -249,7 +257,7 @@ class PackedDecisionAttention:
                 max_seqlen_k=call.max_key_length,
                 softmax_scale=layer.scaling,
                 causal=False,
-                num_splits=0,
+                num_splits=self.fa4_num_splits,
             )
         return output.reshape(self.num_tokens, -1)
 
@@ -317,7 +325,6 @@ class NemotronDecisionModel(Ministral3Model):
                 )
                 and torch.get_default_dtype() == torch.bfloat16
                 and is_sm100_supported()
-                and not deterministic
             ),
         )
 

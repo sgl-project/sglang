@@ -36,8 +36,11 @@ class TestPackedDecisionAttention(CustomTestCase):
     )
     def test_packed_attention_keeps_existing_questions_exact(self):
         """Adding a question can change KV splits for earlier questions."""
-        packed = PackedDecisionAttention()
-        layout = [80, 194, 73, 77, 84, 74]
+        self._check_existing_questions_exact(
+            PackedDecisionAttention(), [80, 194, 73, 77, 84, 74]
+        )
+
+    def _check_existing_questions_exact(self, packed, layout):
         positions = torch.arange(sum(layout), device="cuda")
         generator = torch.Generator(device="cuda").manual_seed(17)
         q, k, v = (
@@ -195,6 +198,47 @@ class TestPackedDecisionAttention(CustomTestCase):
     @unittest.skipUnless(is_sm100_supported(), "FA4 packed reads require SM100/SM103")
     def test_fa4_matches_independent_mask_after_layout_changes(self):
         self._check_independent_mask(PackedDecisionAttention(use_fa4=True))
+
+    @unittest.skipUnless(is_sm100_supported(), "FA4 packed reads require SM100/SM103")
+    def test_deterministic_fa4_keeps_existing_questions_exact(self):
+        from sglang.kernels.ops.attention.flash_attention_v4 import (
+            flash_attn_varlen_func,
+        )
+        from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+            is_batch_invariant,
+            set_batch_invariant,
+        )
+        from sglang.srt.model_loader.utils import set_default_torch_dtype
+
+        def init_without_weights(model, **kwargs):
+            torch.nn.Module.__init__(model)
+            model.layers = torch.nn.ModuleList()
+            model.start_layer = model.end_layer = 0
+
+        self.addCleanup(set_batch_invariant, is_batch_invariant())
+        set_batch_invariant(False)
+        execution = SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=True)
+        )
+        with (
+            patch.object(Ministral3Model, "__init__", init_without_weights),
+            patch(
+                "sglang.srt.models.nemotron_decision.get_exec", return_value=execution
+            ),
+            set_default_torch_dtype(torch.bfloat16),
+        ):
+            packed = NemotronDecisionModel(config=None).packed_attention
+
+        with patch(
+            "sglang.kernels.ops.attention.flash_attention_v4.flash_attn_varlen_func",
+            wraps=flash_attn_varlen_func,
+        ) as fa4:
+            self._check_existing_questions_exact(packed, [4096, 64, 80, 96, 112, 144])
+
+        self.assertTrue(is_batch_invariant())
+        self.assertEqual(
+            [call.kwargs["num_splits"] for call in fa4.call_args_list], [1, 1]
+        )
 
     def _check_independent_mask(self, packed):
         # Keep the total token count equal so a stale plan produces wrong attention.
