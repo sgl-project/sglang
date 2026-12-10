@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
 )
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP8,
     QUANT_MODE_TOKEN_INT8,
     resolve_indexer_quant_mode,
 )
@@ -284,7 +285,11 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
 
     def test_resolve_indexer_quant_mode(self):
         self.assertIsNone(resolve_indexer_quant_mode(None, torch.bfloat16))
-        self.assertIsNone(resolve_indexer_quant_mode(None, torch.float8_e4m3fn))
+        # An FP8 DSA main inherits the MXFP8 quantized-indexer recipe when no
+        # explicit --indexer-kv-cache-dtype is given.
+        self.assertEqual(
+            resolve_indexer_quant_mode(None, torch.float8_e4m3fn), QUANT_MODE_MXFP8
+        )
         self.assertEqual(
             resolve_indexer_quant_mode("int8", torch.bfloat16), QUANT_MODE_TOKEN_INT8
         )
@@ -297,7 +302,9 @@ class TestNPUIndexerInt8Cache(CustomTestCase):
         """A batch with no tokens still writes its (empty) scale to the pool,
         whose INT8 scale buffer rejects anything but FP16."""
         x = torch.empty(0, 128, dtype=torch.bfloat16)
-        k, scale = _quantize_npu_indexer_activation(x, None, torch.int8, torch.float16)
+        k, scale = _quantize_npu_indexer_activation(
+            x, None, torch.int8, torch.float16, quant_mode=QUANT_MODE_TOKEN_INT8
+        )
         self.assertEqual((k.dtype, scale.dtype), (torch.int8, torch.float16))
 
 

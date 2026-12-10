@@ -2766,6 +2766,7 @@ class KVCacheConfigurator:
             end_layer=self.layer_info.end_layer,
             use_combined_kv_buffer=self.use_combined_kv_buffer,
             modelslim_cache_layout=self.modelslim_cache_layout,
+            fake_quant_kv_dtype=getattr(self.server_args, "fake_quant_kv_dtype", None),
             **dsa_pool_kwargs,
             **pool_kwargs,
         )

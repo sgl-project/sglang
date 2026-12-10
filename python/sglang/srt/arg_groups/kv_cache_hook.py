@@ -438,11 +438,12 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
 
 def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
-    """Check the DSA lightning-indexer INT8 cache recipe.
+    """Check the DSA lightning-indexer quantization recipes (INT8 / v2).
 
-    npu_quant_lightning_indexer is a CANN op, so an explicitly requested
-    indexer recipe only makes sense on Ascend NPU and on a model that
-    actually has a DSA lightning indexer. The recipe itself is resolved
+    Both the INT8 recipe (v1 npu_quant_lightning_indexer) and the
+    quant_lightning_indexer (v2) recipes are CANN ops, so an explicitly
+    requested indexer recipe only makes sense on Ascend NPU and on a model
+    that actually has a DSA lightning indexer. The recipe itself is resolved
     against the resolved KV cache dtype later, at pool-build time.
     """
     cfg = resolving_view(server_args)
@@ -453,13 +454,47 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
     if not get_platform().is_npu:
         raise RuntimeError(
             "--indexer-kv-cache-dtype is only supported on Ascend NPU "
-            "(npu_quant_lightning_indexer is a CANN op)."
+            "(the quantized lightning indexer is a CANN op)."
         )
 
     if getattr(model_config_of(server_args), "index_head_dim", None) is None:
         raise ValueError(
             "--indexer-kv-cache-dtype requires a DSA model with a lightning "
             "indexer; this model has none."
+        )
+
+
+def handle_fake_quant_kv_compatibility(server_args: Any) -> None:
+    """Check the custom-dtype KV fake-quantization experiment flag.
+
+    Fake quantization only affects the BF16 DSA KV write path on Ascend NPU,
+    so an explicitly requested recipe only makes sense there and on a model
+    that has a DSA lightning indexer (the indexer K goes through the QDQ as
+    well). The FP8 DSA packed cache has no BF16 write path, so it is
+    rejected.
+    """
+    cfg = resolving_view(server_args)
+
+    if cfg.fake_quant_kv_dtype is None:
+        return
+
+    if not get_platform().is_npu:
+        raise RuntimeError(
+            "--fake-quant-kv-dtype is only supported on Ascend NPU "
+            "(the fake-quantized write path lives in the NPU DSA KV pool)."
+        )
+
+    if getattr(model_config_of(server_args), "index_head_dim", None) is None:
+        raise ValueError(
+            "--fake-quant-kv-dtype requires a DSA model with a lightning "
+            "indexer; this model has none."
+        )
+
+    if cfg.kv_cache_dtype in ("fp8_e4m3", "mxfp8"):
+        raise ValueError(
+            "--fake-quant-kv-dtype fake-quantizes the BF16 KV write path, "
+            "which does not exist for the FP8 DSA packed cache; use "
+            "--kv-cache-dtype auto/bf16/int8."
         )
 
 
