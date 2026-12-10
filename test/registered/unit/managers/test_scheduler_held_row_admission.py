@@ -443,7 +443,6 @@ class TestHeldRowAdmission(CustomTestCase):
 
         s = self._scheduler([], chunk, [long_behind, short])
         s.policy = policy
-        s.disaggregation_mode = DisaggregationMode.PREFILL
         s.prefill_admission_no_token = False
         s.has_bootstrapped_parked_chunk = lambda: True
         adders = []

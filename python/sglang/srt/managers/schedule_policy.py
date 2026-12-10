@@ -2483,8 +2483,7 @@ class PrefillAdder:
                                 len(req.full_untruncated_fill_ids) - prefix_len,
                             )
                         is_chunked = admission.is_chunked and (
-                            prefix_len + extend_len
-                            < len(req.full_untruncated_fill_ids)
+                            prefix_len + extend_len < len(req.full_untruncated_fill_ids)
                         )
                         max_new_tokens = admission.max_new_tokens
                         if admission.is_chunked and not is_chunked:
