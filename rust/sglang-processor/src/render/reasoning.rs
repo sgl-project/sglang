@@ -22,11 +22,11 @@ pub fn requested_effort(request: &Value) -> Option<&Value> {
     ]
     .into_iter()
     .find(|effort| !effort.is_null())
-    .map(alias_off)
+    .map(alias_off_effort)
 }
 
-/// `_alias_off`: `"off"` names the `"none"` tier.
-pub(crate) fn alias_off(effort: &Value) -> &Value {
+/// `_alias_off_effort`: `"off"` names the `"none"` tier.
+pub(crate) fn alias_off_effort(effort: &Value) -> &Value {
     static NONE: LazyLock<Value> = LazyLock::new(|| Value::from("none"));
     if effort == "off" { &NONE } else { effort }
 }

@@ -24,7 +24,7 @@ use super::wire::{
 };
 use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupported};
 use crate::py::python_json;
-use crate::render::reasoning::alias_off;
+use crate::render::reasoning::alias_off_effort;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
 use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
@@ -792,7 +792,7 @@ fn valid_effort(effort: &Value) -> bool {
 }
 
 fn apply_effort_field(raw: &mut Map<String, Value>, effort: &Value) -> Result<(), Unsupported> {
-    let effort = alias_off(effort);
+    let effort = alias_off_effort(effort);
     match effort {
         Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => {
             raw.insert("reasoning_effort".into(), effort.clone());
@@ -834,7 +834,7 @@ fn normalize_reasoning_object(
 /// `ChatCompletionRequest.normalize_reasoning_inputs`.
 fn normalize_reasoning_inputs(raw: &mut Map<String, Value>) -> Result<Option<Value>, Unsupported> {
     if let Some(effort) = raw.get_mut("reasoning_effort") {
-        *effort = alias_off(effort).clone();
+        *effort = alias_off_effort(effort).clone();
     }
     let mut thinking = match raw.get("reasoning").cloned() {
         Some(Value::Object(reasoning)) => normalize_reasoning_object(raw, &reasoning)?,
