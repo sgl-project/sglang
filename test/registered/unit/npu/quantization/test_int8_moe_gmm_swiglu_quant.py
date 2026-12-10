@@ -14,8 +14,13 @@ import sglang.srt.layers.quantization  # noqa: F401
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu import utils
 from sglang.srt.hardware_backend.npu.quantization import moe_methods
-from sglang.srt.layers.moe.moe_runner import ascend
-from sglang.srt.layers.moe.utils import MoeA2ABackend
+from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig, ascend
+from sglang.srt.layers.moe.utils import AscendOpsConfig, MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization.modelslim.modelslim import (
+    ModelSlimConfig,
+    ModelSlimFusedMoEMethod,
+)
+from sglang.srt.runtime_context import get_flags
 
 
 class TestInt8MoEFusion(unittest.TestCase):
@@ -106,7 +111,7 @@ class TestInt8MoEFusion(unittest.TestCase):
         )
         self.loader = self.enterContext(
             patch.object(
-                moe_methods,
+                ascend,
                 "get_grouped_matmul_swiglu_quant",
                 return_value=self.fused,
             )
@@ -150,6 +155,7 @@ class TestInt8MoEFusion(unittest.TestCase):
                 self.assertIs(kwargs["pertoken_scale"], self.qscale)
                 self.assertEqual(kwargs["group_list_type"], kind)
                 self.assertIs(out.hidden_states, self.w2.apply.return_value)
+        self.loader.assert_called_once_with(require_w4a8=True)
         self.w13.apply.assert_not_called()
         runner.activation._apply_activation.assert_not_called()
 
@@ -203,19 +209,137 @@ class TestInt8MoEFusion(unittest.TestCase):
                 runner.activation._apply_activation.assert_not_called()
         self.w13.apply.assert_not_called()
 
-    def test_w8a8_preserves_compensated_gmm(self):
+    def _assert_rejected_before_gmm2(self, runner_input, reason="(?i)swiglu_quant"):
+        with self.assertRaisesRegex(RuntimeError, reason):
+            runner = self._make_runner()
+            runner.run(runner_input, self.info, {})
+        self.fused.assert_not_called()
+        self.w13.apply.assert_not_called()
+        self.w2.apply.assert_not_called()
+
+    def test_empty_experts_return_output_for_combine(self):
+        """A rank can receive no tokens while its peers still need to combine."""
+        for w4a8 in (True, False):
+            with self.subTest(w4a8=w4a8):
+                if not w4a8:
+                    self._use_w8a8_weights()
+                x = self.x[:0]
+                runner_input = ascend.AscendRunnerInput(
+                    x, self.scale[:0], torch.zeros(3, dtype=torch.int64), 1
+                )
+                out = ascend.AscendRunnerCore(self.config).run(
+                    runner_input, self.info, {}
+                )
+                self.assertEqual(out.hidden_states.shape, x.shape)
+                self.assertEqual(out.hidden_states.dtype, torch.bfloat16)
+                self.assertEqual(out.hidden_states.device, x.device)
+                self.fused.assert_not_called()
+                self.w2.apply.assert_not_called()
+
+    def test_empty_receive_rejects_nonzero_expert_counts(self):
+        x, scale = self.x[:0], self.scale[:0]
+        counts = [2, 0, 1]
+        dispatch = SimpleNamespace(
+            exec_mode="alltoallv",
+            hidden_states=x,
+            hidden_states_scale=scale,
+            recv_counts=torch.tensor([counts]),
+            quant_mode=ascend.INT8_QUANT_MODE,
+            forward_state=SimpleNamespace(),
+            group_list_type=1,
+        )
+        self.config.num_local_experts = len(counts)
+        with self.assertRaisesRegex(RuntimeError, "all-zero expert counts"):
+            ascend.pre_permute_ascend_ops_to_ascend(
+                dispatch, self.info, self.config, {}
+            )
+        with self.assertRaisesRegex(RuntimeError, "all-zero expert counts"):
+            ascend.pre_permute_deepep_normal_to_ascend(
+                (x, scale, None, None, counts), self.info, self.config, {}
+            )
+
+    def test_missing_operator_rejects_both_quantization_formats_at_init(self):
+        self.loader.return_value = None
+        for w4a8 in (True, False):
+            with self.subTest(w4a8=w4a8):
+                if not w4a8:
+                    self._use_w8a8_weights()
+                with self.assertRaisesRegex(RuntimeError, "W4A8" if w4a8 else "W8A8"):
+                    ascend.AscendRunnerCore(self.config)
+                self.loader.assert_called_with(require_w4a8=w4a8)
+
+    def test_w8a8_rejects_compensated_weights(self):
         self._use_w8a8_weights()
         self.info.w13_scale_bias = torch.ones(3, 64)
-        runner = self._make_runner()
         runner_input = ascend.AscendRunnerInput(
             self.x, self.scale, torch.tensor([2, 0, 1]), 1
         )
-        runner.run(runner_input, self.info, {})
-        self.fused.assert_not_called()
-        self.w13.apply.assert_called_once()
-        runner.activation._apply_activation.assert_called_once_with(
-            self.w13.apply.return_value
+        self._assert_rejected_before_gmm2(runner_input)
+
+    def test_mega_moe_in_either_phase_rejects_required_fusion_at_init(self):
+        """A fused phase can release weights needed by the other phase."""
+        method = ModelSlimFusedMoEMethod(ModelSlimConfig())
+        for ops_config in (
+            AscendOpsConfig(decode="fused_op"),
+            AscendOpsConfig(prefill="fused_op"),
+            AscendOpsConfig(prefill="fused_op", decode="fused_op"),
+        ):
+            with (
+                self.subTest(ops_config=ops_config),
+                get_flags().moe.override(
+                    runner_backend=MoeRunnerBackend.ASCEND,
+                    a2a_backend=MoeA2ABackend.ASCEND_OPS,
+                    moe_ascend_ops_config=ops_config,
+                ),
+                self.assertRaisesRegex(RuntimeError, "MegaMoE"),
+            ):
+                method.create_moe_runner(
+                    self.config.layer, MoeRunnerConfig(swiglu_limit=10.0)
+                )
+
+    def test_fuseep_cannot_bypass_required_fusion(self):
+        self._use_w8a8_weights()
+        method = ModelSlimFusedMoEMethod(ModelSlimConfig())
+        with (
+            get_flags().moe.override(
+                runner_backend=MoeRunnerBackend.TRITON,
+                a2a_backend=MoeA2ABackend.ASCEND_FUSEEP,
+            ),
+            self.assertRaisesRegex(RuntimeError, "ascend_fuseep"),
+        ):
+            method.create_moe_runner(self.config.layer, MoeRunnerConfig())
+
+    def test_native_kernel_error_propagates(self):
+        self.fused.side_effect = RuntimeError("CANN execution failed")
+        runner_input = ascend.AscendRunnerInput(
+            self.x, self.scale, torch.tensor([2, 0, 1]), 1
         )
+        with self.assertRaisesRegex(RuntimeError, "CANN execution failed"):
+            self._make_runner().run(runner_input, self.info, {})
+        self.w13.apply.assert_not_called()
+        self.w2.apply.assert_not_called()
+
+    def test_bf16_experts_keep_separate_activation_with_flag_enabled(self):
+        unquant = moe_methods.NPUUnquantMoEMethod
+        self.config.layer.w13_kernel = unquant.__new__(unquant)
+        self.config.layer.w2_kernel = unquant.__new__(unquant)
+        self.config.layer.w13_kernel.apply = self.w13.apply
+        self.config.layer.w2_kernel.apply = self.w2.apply
+        runner = ascend.AscendRunnerCore(self.config)
+        self.assertIsInstance(runner.activation, ascend.NPUSwiglu)
+        runner_input = ascend.AscendRunnerInput(
+            self.x.bfloat16(), None, torch.tensor([2, 0, 1]), 1
+        )
+        with patch.object(
+            runner.activation,
+            "_apply_activation",
+            return_value=(self.x.bfloat16(), None),
+        ) as apply_activation:
+            out = runner.run(runner_input, self.info, {})
+        self.assertIs(out.hidden_states, self.w2.apply.return_value)
+        self.loader.assert_not_called()
+        self.w13.apply.assert_called_once()
+        apply_activation.assert_called_once_with(self.w13.apply.return_value)
 
     def test_default_off_skips_fused_operator_lookup(self):
         with envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.override(False):
@@ -227,8 +351,7 @@ class TestInt8MoEFusion(unittest.TestCase):
         self.loader.assert_not_called()
         self.w13.apply.assert_called_once()
 
-    def test_w4a8_falls_back_for_unsupported_bias(self):
-        runner = self._make_runner()
+    def test_w4a8_rejects_unsupported_bias(self):
         runner_input = ascend.AscendRunnerInput(
             self.x, self.scale, torch.tensor([2, 0, 1]), 1
         )
@@ -244,13 +367,9 @@ class TestInt8MoEFusion(unittest.TestCase):
             ):
                 self.info.w13_scale_bias = compensation
                 self.info.w13_weight_bias = bias
-                self.w13.apply.reset_mock()
-                runner.run(runner_input, self.info, {})
-                self.fused.assert_not_called()
-                self.w13.apply.assert_called_once()
+                self._assert_rejected_before_gmm2(runner_input)
 
-    def test_w4a8_falls_back_for_unaligned_k(self):
-        runner = self._make_runner()
+    def test_w4a8_rejects_unaligned_k(self):
         for k, groups in ((32, 1), (128, 4)):
             with self.subTest(k=k, groups=groups):
                 self.info.w13_weight = torch.empty(3, k, 8, dtype=torch.int32)
@@ -260,17 +379,13 @@ class TestInt8MoEFusion(unittest.TestCase):
                 runner_input = ascend.AscendRunnerInput(
                     self.x[:, :k].contiguous(), self.scale, torch.tensor([2, 0, 1]), 1
                 )
-                self.w13.apply.reset_mock()
-                runner.run(runner_input, self.info, {})
-                self.fused.assert_not_called()
-                self.w13.apply.assert_called_once()
+                self._assert_rejected_before_gmm2(runner_input)
 
-    def test_runner_preserves_unfused_path_for_incompatible_inputs(self):
+    def test_required_fusion_rejects_incompatible_layers_and_inputs(self):
         runner_input = ascend.AscendRunnerInput(
             self.x, self.scale, torch.tensor([2, 0, 1]), 1
         )
         for context in (
-            patch.object(self.loader, "return_value", None),
             patch.object(self.npu_format, "return_value", 2),
             patch.object(self.info, "w13_weight_scale", None),
             patch.object(runner_input, "hidden_states", self.x[:0]),
@@ -278,14 +393,7 @@ class TestInt8MoEFusion(unittest.TestCase):
             patch.object(self.config, "swiglu_limit", None),
         ):
             with self.subTest(context=context.attribute), context:
-                runner = self._make_runner()
-                self.w13.apply.reset_mock()
-                runner.run(runner_input, self.info, {})
-                self.w13.apply.assert_called_once()
-                runner.activation._apply_activation.assert_called_once_with(
-                    self.w13.apply.return_value
-                )
-        self.fused.assert_not_called()
+                self._assert_rejected_before_gmm2(runner_input)
 
 
 if __name__ == "__main__":

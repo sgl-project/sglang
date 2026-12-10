@@ -119,7 +119,7 @@ class PrefillBudget:
 
         self.allocator = allocator
         self.tree_cache = tree_cache
-        self._state = getattr(allocator, "state", None)
+        self._state = allocator.state
         # Fixed pools only need admission-time state-slot accounting when an
         # external linker can pin and defer releasing evicted state slots.
         self.has_state_slots = (
@@ -330,12 +330,14 @@ class PrefillBudget:
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
         commit_unfinished: bool = False,
+        raw_extend_input_len: int | None = None,
     ) -> None:
         """Charge one admitted chunk or request. ``unfinished_input_len`` and
         ``deferred_max_new_tokens`` describe the rest of a request this chunk
         does not finish; a budget that commits whole requests always charges
         them, at the chunk limit admission chose (``admitted_chunk_limit``),
-        and this one charges them only with ``commit_unfinished``."""
+        and this one charges them only with ``commit_unfinished``.
+        ``raw_extend_input_len`` is the chunk's length before page rounding."""
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
         immediate = (
             extend_input_len
@@ -571,6 +573,7 @@ class SWAPrefillBudget(PrefillBudget):
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
         commit_unfinished: bool = False,
+        raw_extend_input_len: int | None = None,
     ) -> None:
         # Charges only this chunk, already cut to the admitted limit; the
         # static estimate keeps ``chunk_limit`` (see `can_allocate_prefill`).
@@ -621,6 +624,7 @@ class ChainPrefillBudget(PrefillBudget):
     # between them (`_one_memory_state`), and the evictable credit it read.
     _one_state = False
     _held_evictable: Optional[Dict[str, int]] = None
+    reprefill_tail_tokens: int = 0
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
         super().__init__(
@@ -642,6 +646,9 @@ class ChainPrefillBudget(PrefillBudget):
         )
         # The window decode keeps behind the latest state checkpoint.
         self.checkpoint_interval = tree_cache.window_checkpoint_interval()
+        # Trailing tokens excluded from prefix matching that retirement keeps
+        # a full window behind (`retire_window_rows`).
+        self.reprefill_tail_tokens = tree_cache.window_reprefill_tail_tokens()
         # A mixed decode token writes one row in every window too.
         self.window_offsets = {
             name: num_mixed_decode_tokens for name, _ in self.windows
@@ -709,6 +716,7 @@ class ChainPrefillBudget(PrefillBudget):
                 decode_retire_lag=self.retirement.decode_retire_lag,
                 eviction_interval=self.retirement.eviction_interval,
                 checkpoint_interval=self.checkpoint_interval,
+                reprefill_tail_tokens=self.reprefill_tail_tokens,
                 state_slots=state_slots,
                 request_rows=request_rows if self.has_request_rows else 0,
                 cached_tokens=cached_tokens,
@@ -777,7 +785,7 @@ class ChainPrefillBudget(PrefillBudget):
             or self.pending_request_rows > 0
         ):
             return True
-        steps = getattr(self.allocator, "forward_steps", None)
+        steps = self.allocator.forward_steps
         if steps is not None and steps.in_flight():
             return True
         if self.tree_cache.transfers_in_flight():
@@ -1232,6 +1240,7 @@ class ChainPrefillBudget(PrefillBudget):
         admitted_chunk_limit: int | None = None,
         cached_tokens: int = 0,
         commit_unfinished: bool = False,
+        raw_extend_input_len: int | None = None,
     ) -> None:
         """Charge an admitted chunk now and commit its whole request (the rest of
         the prompt and its decode stay pending), priced as admission priced it;
@@ -1239,11 +1248,19 @@ class ChainPrefillBudget(PrefillBudget):
         if admitted_chunk_limit is not None:
             chunk_limit = admitted_chunk_limit
         extend_input_len = self.ceil_paged_tokens(extend_input_len)
+        if raw_extend_input_len is None:
+            raw_extend_input_len = extend_input_len
+        # Price on admission's unrounded length: a rounded one counts a prompt
+        # page the tree never locks. `extra_tokens` keeps the page-ceiled charge.
+        prompt_tokens = raw_extend_input_len + unfinished_input_len
         committed = self.request_demand(
-            extend_input_len + unfinished_input_len,
+            prompt_tokens,
             max_new_tokens + deferred_max_new_tokens,
             chunk_limit=chunk_limit,
-            extra_tokens=extra_tokens,
+            extra_tokens=extra_tokens
+            + extend_input_len
+            + self.ceil_paged_tokens(unfinished_input_len)
+            - self.ceil_paged_tokens(prompt_tokens),
             cached_tokens=cached_tokens,
         )
         now = self.request_demand(
@@ -1290,6 +1307,7 @@ class ChainPrefillBudget(PrefillBudget):
             eviction_interval=self.retirement.eviction_interval,
             checkpoint_interval=self.checkpoint_interval,
             decode_retire_lag=self.retirement.decode_retire_lag,
+            reprefill_tail_tokens=self.reprefill_tail_tokens,
             shares_prefixes=self.retirement.shares_prefixes,
         )
 

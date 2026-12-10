@@ -512,6 +512,9 @@ class TestDisaggregationWire(unittest.TestCase):
                 manager.pp_size = 1
                 manager.state_tp_size = 2
                 manager.attn_tp_size = 2
+                manager.attn_tp_rank = 0
+                manager.attn_cp_size = 1
+                manager.attn_cp_rank = 0
                 registration_info = SimpleNamespace(
                     mooncake_session_id="decode",
                     dst_attn_tp_size=dst_tp,
@@ -647,6 +650,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     page_size=64,
                     num_draft_entries=0,
                     prefill_start_layer=start,
+                    hidden_kv_layers=len(k_lens),
                     state_types=[],
                     aux_data_ptrs=[],
                 )
@@ -1496,10 +1500,11 @@ class TestQwen4StateWire(unittest.TestCase):
         pool.get_state_layer_ids = lambda: [2]
         pool.page_size = 4
         pool.qsa_compress_ratio = 2
+        pool.qsa_ring_size = 4
         pool.qsa_compressed_page_size = 2
         pool.full_attention_layer_id_mapping = {layer_id: 0}
-        pool.qsa_key_state_buffer_pool = [torch.zeros((6, 1, 8), dtype=torch.bfloat16)]
-        pool.qsa_rope_position_buffer = torch.zeros((6, 3), dtype=torch.int64)
+        pool.qsa_key_state_buffer_pool = [torch.zeros((12, 1, 8), dtype=torch.bfloat16)]
+        pool.qsa_rope_position_buffer = torch.zeros((12, 3), dtype=torch.int64)
         pool.qsa_compressed_k_buffer_pool = [
             torch.zeros((6, 1, 8), dtype=torch.bfloat16)
         ]
@@ -1512,6 +1517,61 @@ class TestQwen4StateWire(unittest.TestCase):
             get_qsa_pending_state_indices(req),
             np.array([7], dtype=np.int32),
         )
+
+    def test_mori_qsa_ring_transfer_preserves_request_rows(self):
+        """Peers size the pending ring from their own speculative width (4 rows
+        without drafts, 8 with 4 draft tokens at ratio 4). MORI uses the source
+        item length as the destination stride, so a mismatch must fail before
+        any write."""
+        from sglang.test.mori_stub import mori_stub
+
+        stub = mori_stub()
+        if stub is not None:
+            stub.start()
+            self.addCleanup(stub.stop)
+        from sglang.srt.disaggregation.mori.conn import MoriKVManager
+
+        for src_rows, dst_rows in ((4, 4), (8, 8), (12, 12), (4, 8), (8, 4)):
+            with self.subTest(src_rows=src_rows, dst_rows=dst_rows):
+                src_lens = [src_rows * 2, src_rows * 24]
+                dst_lens = [dst_rows * 2, dst_rows * 24]
+                sources = [bytearray((i % 251 for i in range(6 * n))) for n in src_lens]
+                destinations = [bytearray([255] * (6 * n)) for n in dst_lens]
+                expected = [bytearray(x) for x in destinations]
+                manager = object.__new__(MoriKVManager)
+                manager.pp_size = manager.state_tp_size = 1
+                manager._peers = {"decode": SimpleNamespace(remote=None)}
+
+                def write(*, remote, src, dst, plan):
+                    for begin, end, count in plan.tolist():
+                        memoryview(destinations[dst])[end : end + count] = sources[src][
+                            begin : begin + count
+                        ]
+                    return []
+
+                manager._submit_batch_transfer_plan = write
+                kwargs = dict(
+                    peer_info=SimpleNamespace(decode_tp_size=1, engine_key="decode"),
+                    src_state_indices=np.array([2], dtype=np.int32),
+                    dst_state_indices=np.array([3], dtype=np.int32),
+                    src_keys=[0, 1],
+                    dst_keys=[0, 1],
+                    src_state_item_lens=src_lens,
+                    dst_state_item_lens=dst_lens,
+                    state_type=StateType.QSA_PENDING,
+                    src_layer_ids=[24, QSA_ROPE_STATE_LAYER_ID],
+                    dst_layer_ids=[24, QSA_ROPE_STATE_LAYER_ID],
+                )
+                if src_rows != dst_rows:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "QSA_PENDING layout differs"
+                    ):
+                        manager._send_swa_dsa_state(**kwargs)
+                else:
+                    manager._send_swa_dsa_state(**kwargs)
+                    for i, n in enumerate(src_lens):
+                        expected[i][3 * n : 4 * n] = sources[i][2 * n : 3 * n]
+                self.assertEqual(destinations, expected)
 
     def test_elided_dsa_layers_are_not_registered(self):
         """A 0-row index-K buffer must not reach Mooncake's registration.
