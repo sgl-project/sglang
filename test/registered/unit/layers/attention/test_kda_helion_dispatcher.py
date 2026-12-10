@@ -128,8 +128,8 @@ class _StopInit(Exception):
 
 class TestKDABackendDeterministicWiring(unittest.TestCase):
     """KDAAttnBackend checks the runner's resolved backends and the pool's state dtype
-    at init in deterministic mode only, and the runner turns on the batch-invariant
-    flag the KDA kernels read."""
+    at init in deterministic (batch-invariant) mode only, and the runner turns on the
+    batch-invariant flag the KDA backend and kernels read."""
 
     def _init_backend(self, *, deterministic, check):
         from sglang.srt.layers.attention.linear import kda_backend
@@ -143,13 +143,17 @@ class TestKDABackendDeterministicWiring(unittest.TestCase):
             )
 
         exec_cfg = SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
             mamba=SimpleNamespace(enable_int8_mamba_checkpoint=True),
         )
         backends = _backends(prefill="triton", decode="flashinfer", verify="triton")
         with (
             patch.object(kda_backend.MambaAttnBackendBase, "__init__", base_init),
             patch.object(kda_backend, "get_exec", return_value=exec_cfg),
+            patch.object(
+                kda_backend,
+                "is_batch_invariant_mode_enabled",
+                return_value=deterministic,
+            ),
             patch.object(
                 kda_backend, "bound_linear_attn_backends", return_value=backends
             ),

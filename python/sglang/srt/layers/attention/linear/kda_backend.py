@@ -50,6 +50,7 @@ elif is_cpu():
 
     causal_conv1d_update = causal_conv1d_update_cpu
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -630,7 +631,9 @@ class KDAAttnBackend(MambaAttnBackendBase):
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         verify_backend = backends.verify
-        if get_exec().deterministic.enable_deterministic_inference:
+        # Deterministic inference turns batch-invariant mode on before the backends
+        # are built (ModelRunner.maybe_enable_batch_invariant_mode).
+        if is_batch_invariant_mode_enabled():
             check_deterministic_kda(
                 state_dtype=self.state_pool.mamba_cache.temporal.dtype,
                 backends=backends,
