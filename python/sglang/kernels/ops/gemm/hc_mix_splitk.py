@@ -82,8 +82,11 @@ def _get_tactic(m: int, n: int, k: int):
             default_tactic,
             validate_tactic,
         )
+        from sglang.srt.layers.dp_attention import is_sm103_tep
 
-        if _TUNED_TACTICS and get_parallel().tp_size == 1:
+        # GB300 TEP takes the row-tuned down tactic only: there the tuned 64-wide up tactic is
+        # slower than the default 128-wide one at 16-32 rows.
+        if _TUNED_TACTICS and (get_parallel().tp_size == 1 or (n <= 512 and is_sm103_tep())):
             tactic = _tuned_tactic(m, n, k, SplitKTactic, validate_tactic)
             if tactic is not None:
                 _tactic_cache[key] = tactic
