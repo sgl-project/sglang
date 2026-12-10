@@ -873,7 +873,7 @@ class MuseSpark1xMoE(nn.Module):
             and not self.experts.use_marlin
             and not self.experts.quant_config.use_per_token_activation
             and self.experts._pre_norm_weight(self.pre_expert_norm) is not None
-            # FlashInfer's rule: H = 1024 * k, k <= 8.
+            # FlashInfer's restriction: H = 1024 * k, k <= 8.
             and self.pre_expert_proj.weight.shape[0] in (1024 * k for k in range(1, 9))
         )
 

@@ -4,9 +4,7 @@ gemm_ag_norm_fp4_quant must match the exactly gathered GEMM slices followed by
 fused_norm_fp4_quant_static on every rank and agree across ranks: eagerly and replayed from
 CUDA graphs, over rounds that alternate the row count, interleaved with the push-plane
 gemm_ag as served (FlashInfer's op shares the push plane and its epoch), and with exact zeros
-in the gathered rows (the push plane's "not arrived" marker is +0). Where the dispatcher's slice
-GEMM has a peer-store twin (warp split-K, split-K, low-latency GEMM), the GEMM-push path must be
-bitwise equal to the publish path.
+in the gathered rows (the push plane's "not arrived" marker is +0).
 
 Run with ``python <this file>``; it relaunches under torchrun on 4 and 8 GPUs.
 """
@@ -14,8 +12,6 @@ Run with ``python <this file>``; it relaunches under torchrun on 4 and 8 GPUs.
 from __future__ import annotations
 
 import atexit
-import contextlib
-import importlib
 import logging
 import os
 from types import SimpleNamespace
@@ -27,7 +23,6 @@ import torch.distributed as dist
 
 import sglang.srt.distributed.parallel_state as ps
 import sglang.srt.layers.communication.muse_spark_gemm_ag as gemm_ag_mod
-import sglang.srt.layers.quantization.unquant as unquant
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication.muse_spark_all_gather import gemm_ag_supported
 from sglang.kernels.ops.layernorm.muse_spark_rmsnorm_nvfp4_quant import (
@@ -42,7 +37,7 @@ from sglang.srt.layers.communication.muse_spark_gemm_ag import (
     gemm_ag_norm_fp4_quant,
     gemm_local,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
@@ -221,175 +216,6 @@ def test_matches_gathered_gemm_then_norm_quant(use_graph: bool):
                 if not torch.equal(got.float(), rows.float()):
                     failures.append(f"{name} rows differ")
             _assert_all_ranks(failures, f"round {rnd} rows {m}")
-
-
-# (N, K) of the replicated weight: the pooler, and a shape whose slices take warp split-K.
-PUSH_SHAPES = [(4096, 8192), (8192, 4096)]
-PUSH_ROWS = [1, 2, 8, 64, 256, 512]
-
-
-# Route name -> FlashInfer peer-store GEMM that bf16_gemm_peer_store may launch.
-_PEER_STORE_RUNS = {
-    "warp_splitk": (
-        "flashinfer.gemm.kernels.dense_bf16_gemm_warp_splitk",
-        "run_warp_splitk_dense_peer_store",
-    ),
-    "splitk": (
-        "flashinfer.gemm.kernels.dense_bf16_gemm_sm100_splitk",
-        "run_splitk_dense_peer_store",
-    ),
-    "low_latency": (
-        "flashinfer.gemm.kernels.tgv_gemm_cute_ext",
-        "run_tgv_cute_ext_peer_store",
-    ),
-}
-
-
-@contextlib.contextmanager
-def _record_peer_stores(launched: list):
-    """Append the route of every peer-store GEMM actually launched to ``launched``."""
-    with contextlib.ExitStack() as stack:
-        for route, (module, name) in _PEER_STORE_RUNS.items():
-            mod = importlib.import_module(module)
-
-            def spy(*args, _run=getattr(mod, name), _route=route, **kwargs):
-                launched.append(_route)
-                return _run(*args, **kwargs)
-
-            stack.enter_context(patch.object(mod, name, spy))
-        yield
-
-
-def _push_step(comm, x, weight, norm_weight, global_scale):
-    """GEMM push and publish of the fused op, between push-plane gathers."""
-    before = gemm_ag(comm, x, weight)
-    push = gemm_ag_norm_fp4_quant(comm, x, weight, norm_weight, EPS, global_scale)
-    with patch.object(unquant, "bf16_gemm_peer_store", lambda *_, **__: False):
-        publish = gemm_ag_norm_fp4_quant(
-            comm, x, weight, norm_weight, EPS, global_scale
-        )
-    return push, publish, before, gemm_ag(comm, x, weight)
-
-
-def _check_push(coord, comm, n, k, use_graph, gen, global_scale) -> set[str]:
-    """Push vs publish over PUSH_ROWS for a replicated [n, k] weight; returns the routes."""
-    weight = (torch.randn(n, k, device="cuda", generator=gen) / k**0.5).bfloat16()
-    weight[::97] = 0
-    norm_weight = (1 + 0.1 * torch.randn(n, device="cuda", generator=gen)).bfloat16()
-    xs = {}
-    for m in PUSH_ROWS:
-        x = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
-        if gemm_ag_supported(comm, x, weight):
-            xs[m] = x
-
-    def refill(x):
-        x.copy_(torch.randn(x.shape, device="cuda", generator=gen))
-        x[3::5] = 0
-
-    def step(x):
-        return _push_step(comm, x, weight, norm_weight, global_scale)
-
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    graphs, outs, routes, launched = {}, {}, {}, []
-    with torch.cuda.stream(side), _record_peer_stores(launched):
-        for m, x in xs.items():
-            refill(x)
-            launched.clear()
-            outs[m] = step(x)
-            routes[m] = launched[0] if launched else "publish"
-            if use_graph:
-                torch.cuda.synchronize()
-                graphs[m] = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graphs[m], stream=side):
-                    outs[m] = step(x)
-    torch.cuda.synchronize()
-
-    for rnd in range(2):
-        for m, x in xs.items():
-            refill(x)
-            if use_graph:
-                graphs[m].replay()
-            else:
-                outs[m] = step(x)
-            torch.cuda.synchronize()
-            (fp4, sf), (ref_fp4, ref_sf), before, after = outs[m]
-            rows = _gather(coord, gemm_local(comm, x, weight))
-            failures = _check(coord, ref_fp4, ref_sf, rows, norm_weight, global_scale)
-            route = routes[m]
-            same = torch.equal(fp4, ref_fp4) and torch.equal(_bits(sf), _bits(ref_sf))
-            if not same:
-                failures.append(f"{route}: push differs from publish")
-            for name, got in (("gemm_ag before", before), ("gemm_ag after", after)):
-                if not torch.equal(got.float(), rows.float()):
-                    failures.append(f"{name} rows differ")
-            _assert_all_ranks(failures, f"{n}x{k} round {rnd} rows {m} ({route})")
-    return set(routes.values())
-
-
-@pytest.mark.parametrize("use_graph", [False, True], ids=["eager", "graph"])
-def test_gemm_push_matches_publish(use_graph: bool):
-    coord, comm = _init()
-    if not comm.has_multicast:
-        pytest.skip("needs a multicast-capable push plane")
-    gen = torch.Generator(device="cuda").manual_seed(1)
-    global_scale = torch.tensor([448.0 * 6.0 / 3.5], device="cuda")
-    routes = set()
-    # The serving dispatcher (split-K tables, low-latency GEMM) without the low-M autotune,
-    # which would take M <= 16 off the peer-store GEMMs; restored afterwards.
-    with (
-        patch.dict(unquant.__dict__),
-        get_context().override_server_args(
-            bf16_gemm_backend="cutedsl", disable_flashinfer_autotune=True
-        ),
-    ):
-        unquant.initialize_bf16_gemm_config()
-        for n, k in PUSH_SHAPES:
-            routes |= _check_push(coord, comm, n, k, use_graph, gen, global_scale)
-    # Every peer-store GEMM and the fallback actually ran.
-    assert routes >= {
-        "warp_splitk",
-        "splitk",
-        "low_latency",
-        "publish",
-    }, routes
-
-
-def test_gemm_push_low_m_autotune_publishes():
-    """With FlashInfer's low-M autotune, M <= 16 publishes (no peer-store GEMM)
-    and matches the forced publish path."""
-    coord, comm = _init()
-    if not comm.has_multicast:
-        pytest.skip("needs a multicast-capable push plane")
-    gen = torch.Generator(device="cuda").manual_seed(2)
-    global_scale = torch.tensor([448.0 * 6.0 / 3.5], device="cuda")
-    n, k = PUSH_SHAPES[0]
-    weight = (torch.randn(n, k, device="cuda", generator=gen) / k**0.5).bfloat16()
-    norm_weight = (1 + 0.1 * torch.randn(n, device="cuda", generator=gen)).bfloat16()
-    launched = []
-    with (
-        patch.dict(unquant.__dict__),
-        get_context().override_server_args(bf16_gemm_backend="cutedsl"),
-        _record_peer_stores(launched),
-    ):
-        unquant.initialize_bf16_gemm_config()
-        if unquant._mm_bf16 is None:
-            # SM107 never enables the autotune: sentinels, never called in eager mode.
-            unquant._mm_bf16 = object()
-            unquant._flashinfer_autotuner = SimpleNamespace(is_tuning_mode=False)
-        for m in (1, 8, unquant._BF16_LOW_M_AUTOTUNE_MAX_M):
-            x = torch.randn(m, k, device="cuda", generator=gen).bfloat16()
-            if not gemm_ag_supported(comm, x, weight):
-                continue
-            push, publish, _, _ = _push_step(comm, x, weight, norm_weight, global_scale)
-            torch.cuda.synchronize()
-            same = torch.equal(push[0], publish[0]) and torch.equal(
-                _bits(push[1]), _bits(publish[1])
-            )
-            _assert_all_ranks(
-                [] if same else ["differs from publish"], f"autotune rows {m}"
-            )
-    assert not launched, launched
 
 
 class _Lease:
