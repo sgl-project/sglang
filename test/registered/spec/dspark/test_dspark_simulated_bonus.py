@@ -83,5 +83,71 @@ class TestSimulatedBonus(unittest.TestCase):
         self.assertLess((freq - want).abs().max().item(), 5e-3)
 
 
+class TestSimulatedBonusPartialsOut(unittest.TestCase):
+    """out=: caller-owned partial buffers (for a launch that must not allocate) get
+    the same partials, bit for bit, in their first bs rows; rows past them stay
+    untouched."""
+
+    def test_out_buffers_get_the_same_partials(self):
+        from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
+            simulated_bonus_partials_graph,
+            simulated_bonus_partials_width,
+        )
+
+        g = torch.Generator(device="cuda").manual_seed(0)
+        for bs, rows, vocab in ((1, 4, 1000), (5, 6, 129280), (3, 1, 4096 * 3 + 7)):
+            with self.subTest(bs=bs, rows=rows, vocab=vocab):
+                logits = torch.randn(
+                    bs * rows, vocab, generator=g, device="cuda", dtype=torch.float32
+                )
+                kw = dict(
+                    target_logits=logits,
+                    correct_len=torch.randint(
+                        0, rows, (bs,), generator=g, device="cuda"
+                    ),
+                    temperatures=torch.tensor(
+                        [0.0, 0.7, 1.3, 1.0, 0.0][:bs], device="cuda"
+                    ),
+                    seed=torch.tensor([1234], device="cuda"),
+                    bs=bs,
+                    rows_per_request=rows,
+                )
+                want_val, want_idx = simulated_bonus_partials_graph(**kw)
+                nsplit = simulated_bonus_partials_width(vocab)
+                self.assertEqual(want_val.shape, (bs, nsplit))
+                # max_bs rows, poisoned past bs
+                val = torch.full((bs + 2, nsplit), -7.0, device="cuda")
+                idx = torch.full((bs + 2, nsplit), -7, dtype=torch.int32, device="cuda")
+                got_val, got_idx = simulated_bonus_partials_graph(**kw, out=(val, idx))
+                self.assertEqual(got_val.data_ptr(), val.data_ptr())
+                self.assertEqual(got_idx.data_ptr(), idx.data_ptr())
+                self.assertTrue(torch.equal(got_val, want_val))
+                self.assertTrue(torch.equal(got_idx, want_idx))
+                self.assertTrue(bool((val[bs:] == -7.0).all()))
+                self.assertTrue(bool((idx[bs:] == -7).all()))
+
+    def test_out_buffers_of_the_wrong_width_are_refused(self):
+        from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
+            simulated_bonus_partials_graph,
+            simulated_bonus_partials_width,
+        )
+
+        vocab, bs = 10000, 2
+        nsplit = simulated_bonus_partials_width(vocab)
+        with self.assertRaises(AssertionError):
+            simulated_bonus_partials_graph(
+                target_logits=torch.randn(bs, vocab, device="cuda"),
+                correct_len=torch.zeros(bs, dtype=torch.int64, device="cuda"),
+                temperatures=torch.ones(bs, device="cuda"),
+                seed=torch.tensor([1], device="cuda"),
+                bs=bs,
+                rows_per_request=1,
+                out=(
+                    torch.empty(bs, nsplit + 1, device="cuda"),
+                    torch.empty(bs, nsplit + 1, dtype=torch.int32, device="cuda"),
+                ),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
