@@ -52,9 +52,10 @@ def _layer(linear, n: int, k: int) -> SimpleNamespace:
         weight_scale=torch.nn.Parameter(scale.contiguous(), requires_grad=False),
         scheme=scheme,
         output_size=n,
+        orig_dtype=torch.bfloat16,
     )
-    # Blackwell DeepGEMM traps on fp32 weight scales that are not powers of two;
-    # loading requantizes them to UE8M0.
+    # SM100 DeepGEMM traps on fp32 weight scales that are not powers of two;
+    # loading requantizes them to UE8M0 for the DeepGEMM linear.
     scheme.process_weights_after_loading(layer)
     return layer
 
