@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 import torch
 from torch.nn.parameter import Parameter
 
+from sglang.kernels.ops.gemm.int8_kernel import int8_scaled_mm_via_int_mm
 from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -31,6 +32,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_host_cpu_arm64,
     is_sail,
+    is_xpu,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.patch_torch import register_fake_if_exists
@@ -40,6 +42,7 @@ if TYPE_CHECKING:
 
 _is_cuda = is_cuda()
 _is_sail = is_sail()
+_is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_cpu_arm64 = is_host_cpu_arm64()
@@ -212,7 +215,9 @@ class W8A8Int8LinearMethod(LinearMethodBase):
             )
             return out.to(x.dtype).view(output_shape)
 
-        output = int8_scaled_mm(
+        # sgl-kernel-xpu has no int8_scaled_mm op.
+        int8_mm = int8_scaled_mm_via_int_mm if _is_xpu else int8_scaled_mm
+        output = int8_mm(
             x_q_2d,
             layer.weight,
             x_scale_2d,
