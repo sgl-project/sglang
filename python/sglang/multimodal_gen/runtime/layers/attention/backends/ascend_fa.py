@@ -292,12 +292,60 @@ class AscendFABackend(AttentionBackend):
         return True
 
 
+def _mxfp8_v_straddle_layout(
+    rank: int, world: int, s_local: int
+) -> tuple[int, int, int, int]:
+    """Return ``(lead_len, mid_len, trail_len, mid_blocks)`` for rank ``rank``.
+
+    Global tokens owned by ``rank`` are ``[rank * s_local, (rank + 1) * s_local)``.
+    Tokens belonging to a 64-token V-quantization block that straddles a rank
+    boundary are carried in ``lead`` (rank > 0) or ``trail`` (rank < world - 1);
+    all remaining interior tokens ``mid`` start on a 64-token boundary and
+    either end on a 64-token boundary or at the true end of the global sequence.
+    """
+    g_start = rank * s_local
+    g_end = g_start + s_local
+    lead_len = (-g_start) % 64 if rank > 0 else 0
+    trail_len = g_end % 64 if rank < world - 1 else 0
+    mid_len = s_local - lead_len - trail_len
+    mid_blocks = (mid_len + 63) // 64
+    return lead_len, mid_len, trail_len, mid_blocks
+
+
+def _mxfp8_straddle_record_bytes(
+    world: int, s_local: int, head_dim: int, elem_bytes: int
+) -> int:
+    """Minimum per-token record width to carry Q/K MXFP8 + V interior/boundary."""
+    scale_bytes = head_dim // 32
+    qk_bytes = 2 * s_local * (head_dim + scale_bytes)
+    max_v_bytes = 0
+    for src_rank in range(world):
+        lead_len, mid_len, trail_len, mid_blocks = _mxfp8_v_straddle_layout(
+            src_rank, world, s_local
+        )
+        v_bytes = (
+            mid_len * head_dim
+            + mid_blocks * head_dim * 2
+            + (lead_len + trail_len) * head_dim * elem_bytes
+        )
+        if v_bytes > max_v_bytes:
+            max_v_bytes = v_bytes
+    return (qk_bytes + max_v_bytes + s_local - 1) // s_local
+
+
 class _AscendMXFP8UlyssesFormat(UlyssesQKVFormat):
     """Pre-A2A MXFP8 Q/K/V exchange format for Ascend 950 native FIA v2.
 
-    Each (token, head) record packs contiguous uint8 slices:
+    When ``s_local % 64 == 0`` (fast path, any batch size), each (token, head)
+    record packs contiguous uint8 slices:
       [q_fp8 (D) | k_fp8 (D) | v_fp8 (D) | q_scale (D/32) | k_scale (D/32) | v_scale (D/32)]
     where ``record_bytes = 3 * D + 3 * (D // 32)`` (396 B at D=128, ~51.56% of BF16).
+
+    When ``s_local % 64 != 0`` (``B == 1``, ``s_local >= 128``), interior
+    64-token V blocks still travel pre-quantized in MXFP8 while only the tiny
+    boundary-straddling tokens (<= 63 per rank boundary) travel in 16-bit
+    inside the same single ``all_to_all`` and are quantized once on the
+    receiver so results remain bit-identical to post-gather MXFP8 quantization.
     """
 
     def __init__(
@@ -307,13 +355,23 @@ class _AscendMXFP8UlyssesFormat(UlyssesQKVFormat):
         head_dim: int,
         out_dtype: torch.dtype,
         world: int,
+        rank: int = 0,
+        s_local: int = 0,
     ) -> None:
         self._impl = impl
         self._head_dim = head_dim
         self._scale_bytes = head_dim // 32
         self._out_dtype = out_dtype
         self._world = world
-        self.record_bytes = 3 * head_dim + 3 * self._scale_bytes
+        self._rank = rank
+        self._s_local = s_local
+        self._straddle = s_local % 64 != 0
+        if self._straddle:
+            self.record_bytes = _mxfp8_straddle_record_bytes(
+                world, s_local, head_dim, out_dtype.itemsize
+            )
+        else:
+            self.record_bytes = 3 * head_dim + 3 * self._scale_bytes
 
     def encode(
         self,
@@ -322,6 +380,10 @@ class _AscendMXFP8UlyssesFormat(UlyssesQKVFormat):
         v: torch.Tensor,
         out: torch.Tensor,
     ) -> None:
+        if self._straddle:
+            self._encode_straddle(q, k, v, out)
+            return
+
         batch, s_local, heads, head_dim = q.shape
         h_local = heads // self._world
         t_local = batch * s_local
@@ -379,7 +441,81 @@ class _AscendMXFP8UlyssesFormat(UlyssesQKVFormat):
         offset += scale_bytes
         out[..., offset : offset + scale_bytes].copy_(v_scale_packed)
 
+    def _encode_straddle(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        _, s_local, heads, head_dim = q.shape
+        world = self._world
+        h_local = heads // world
+        elem_bytes = self._out_dtype.itemsize
+        quant_dtype = torch.float8_e4m3fn
+
+        if not self._impl.use_offline_qk_rotation:
+            rotation = self._impl._get_rotation(q.device, q.dtype)
+            q = torch.matmul(q, rotation)
+            k = torch.matmul(k, rotation)
+
+        q_tnd = q[0].contiguous()
+        k_tnd = k[0].contiguous()
+        v_tnd = v[0]
+
+        q_fp8, q_scale = dynamic_mx_quant(
+            q_tnd, dst_type=quant_dtype, axis=self._impl._MXFP8_QK_QUANT_AXIS
+        )
+        k_fp8, k_scale = dynamic_mx_quant(
+            k_tnd, dst_type=quant_dtype, axis=self._impl._MXFP8_QK_QUANT_AXIS
+        )
+
+        lead_len, mid_len, trail_len, _ = _mxfp8_v_straddle_layout(
+            self._rank, world, s_local
+        )
+        v_mid = v_tnd[lead_len : s_local - trail_len].contiguous()
+        v_mid_fp8, v_mid_scale = dynamic_mx_quant(
+            v_mid, dst_type=quant_dtype, axis=self._impl._MXFP8_V_QUANT_AXIS
+        )
+
+        def _pack_head_major(t_u8: torch.Tensor) -> torch.Tensor:
+            t_part = t_u8.shape[0]
+            return (
+                t_u8.reshape(t_part, world, h_local, -1)
+                .permute(1, 2, 0, 3)
+                .reshape(world, h_local, -1)
+            )
+
+        out_flat = out.view(world, h_local, s_local * self.record_bytes)
+        pos = 0
+        for chunk in (
+            _pack_head_major(q_fp8.view(torch.uint8)),
+            _pack_head_major(k_fp8.view(torch.uint8)),
+            _pack_head_major(q_scale.view(torch.uint8)),
+            _pack_head_major(k_scale.view(torch.uint8)),
+            _pack_head_major(v_mid_fp8.view(torch.uint8)),
+            _pack_head_major(v_mid_scale.view(torch.uint8)),
+        ):
+            n = chunk.shape[-1]
+            out_flat[..., pos : pos + n].copy_(chunk)
+            pos += n
+
+        if lead_len > 0:
+            v_lead_u8 = v_tnd[:lead_len].contiguous().view(torch.uint8)
+            chunk = _pack_head_major(v_lead_u8)
+            n = lead_len * head_dim * elem_bytes
+            out_flat[..., pos : pos + n].copy_(chunk)
+            pos += n
+        if trail_len > 0:
+            v_trail_u8 = v_tnd[s_local - trail_len :].contiguous().view(torch.uint8)
+            chunk = _pack_head_major(v_trail_u8)
+            n = trail_len * head_dim * elem_bytes
+            out_flat[..., pos : pos + n].copy_(chunk)
+
     def attend(self, received: torch.Tensor) -> torch.Tensor:
+        if self._straddle:
+            return self._attend_straddle(received)
+
         batch, s_global, h_local, _ = received.shape
         t_global = batch * s_global
         head_dim = self._head_dim
@@ -447,6 +583,156 @@ class _AscendMXFP8UlyssesFormat(UlyssesQKVFormat):
             out_dtype=self._out_dtype,
         )
         return output.reshape(batch, s_global, h_local, head_dim)
+
+    def _attend_straddle(self, received: torch.Tensor) -> torch.Tensor:
+        _, s_global, h_local, _ = received.shape
+        world = self._world
+        s_local = s_global // world
+        head_dim = self._head_dim
+        scale_bytes = self._scale_bytes
+        elem_bytes = self._out_dtype.itemsize
+        quant_dtype = torch.float8_e4m3fn
+        scale_dtype = torch.float8_e8m0fnu
+
+        recv_flat = received.view(world, h_local, s_local * self.record_bytes)
+        pos = 0
+        n_qk = s_local * head_dim
+        q_fp8 = (
+            recv_flat[..., pos : pos + n_qk]
+            .reshape(world, h_local, s_local, head_dim)
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(s_global, h_local, head_dim)
+            .view(quant_dtype)
+        )
+        pos += n_qk
+        k_fp8 = (
+            recv_flat[..., pos : pos + n_qk]
+            .reshape(world, h_local, s_local, head_dim)
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(s_global, h_local, head_dim)
+            .view(quant_dtype)
+        )
+        pos += n_qk
+        n_qks = s_local * scale_bytes
+        q_scale = (
+            recv_flat[..., pos : pos + n_qks]
+            .reshape(world, h_local, s_local, head_dim // 64, 2)
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(s_global, h_local, head_dim // 64, 2)
+            .view(scale_dtype)
+        )
+        pos += n_qks
+        k_scale = (
+            recv_flat[..., pos : pos + n_qks]
+            .reshape(world, h_local, s_local, head_dim // 64, 2)
+            .transpose(1, 2)
+            .contiguous()
+            .reshape(s_global, h_local, head_dim // 64, 2)
+            .view(scale_dtype)
+        )
+        pos += n_qks
+
+        total_v_blocks = (s_global + 63) // 64
+        v_fp8_u8 = torch.empty(
+            (s_global, h_local, head_dim), dtype=torch.uint8, device=received.device
+        )
+        v_scale_u8 = torch.empty(
+            (total_v_blocks, h_local, head_dim, 2),
+            dtype=torch.uint8,
+            device=received.device,
+        )
+        leads: dict[int, torch.Tensor] = {}
+        trails: dict[int, torch.Tensor] = {}
+
+        for src_rank in range(world):
+            lead_len, mid_len, trail_len, mid_blocks = _mxfp8_v_straddle_layout(
+                src_rank, world, s_local
+            )
+            g_start = src_rank * s_local
+            g_end = g_start + s_local
+            p = pos
+
+            n_vmid = mid_len * head_dim
+            v_mid_fp8 = (
+                recv_flat[src_rank, :, p : p + n_vmid]
+                .reshape(h_local, mid_len, head_dim)
+                .transpose(0, 1)
+            )
+            v_fp8_u8[g_start + lead_len : g_end - trail_len].copy_(v_mid_fp8)
+            p += n_vmid
+
+            n_vscale = mid_blocks * head_dim * 2
+            v_mid_scale = (
+                recv_flat[src_rank, :, p : p + n_vscale]
+                .reshape(h_local, mid_blocks, head_dim, 2)
+                .transpose(0, 1)
+            )
+            blk_start = (g_start + lead_len) // 64
+            v_scale_u8[blk_start : blk_start + mid_blocks].copy_(v_mid_scale)
+            p += n_vscale
+
+            if lead_len > 0:
+                n_lead = lead_len * head_dim * elem_bytes
+                leads[src_rank] = (
+                    recv_flat[src_rank, :, p : p + n_lead]
+                    .reshape(h_local, lead_len, head_dim * elem_bytes)
+                    .transpose(0, 1)
+                    .contiguous()
+                    .view(self._out_dtype)
+                    .reshape(lead_len, h_local, head_dim)
+                )
+                p += n_lead
+            if trail_len > 0:
+                n_trail = trail_len * head_dim * elem_bytes
+                trails[src_rank] = (
+                    recv_flat[src_rank, :, p : p + n_trail]
+                    .reshape(h_local, trail_len, head_dim * elem_bytes)
+                    .transpose(0, 1)
+                    .contiguous()
+                    .view(self._out_dtype)
+                    .reshape(trail_len, h_local, head_dim)
+                )
+
+        boundary_blocks: list[tuple[int, torch.Tensor]] = []
+        for b in range(1, world):
+            if (b - 1) in trails and b in leads:
+                blk_idx = (b * s_local) // 64
+                boundary_blocks.append(
+                    (blk_idx, torch.cat((trails[b - 1], leads[b]), dim=0))
+                )
+
+        if boundary_blocks:
+            stacked = torch.cat([t for _, t in boundary_blocks], dim=0).contiguous()
+            b_fp8, b_scale = dynamic_mx_quant(
+                stacked, dst_type=quant_dtype, axis=self._impl._MXFP8_V_QUANT_AXIS
+            )
+            b_fp8_u8 = b_fp8.view(torch.uint8)
+            b_scale_u8 = b_scale.view(torch.uint8)
+            for idx, (blk_idx, _) in enumerate(boundary_blocks):
+                tok_start = blk_idx * 64
+                v_fp8_u8[tok_start : tok_start + 64].copy_(
+                    b_fp8_u8[idx * 64 : (idx + 1) * 64]
+                )
+                v_scale_u8[blk_idx : blk_idx + 1].copy_(b_scale_u8[idx : idx + 1])
+
+        logger.info_once(
+            "Using zero-dequantization MXFP8 Ulysses Ascend Flash Attention."
+        )
+        output = self._impl._run_mxfp8_attention_quantized(
+            q_fp8,
+            k_fp8,
+            v_fp8_u8.view(quant_dtype),
+            q_scale,
+            k_scale,
+            v_scale_u8.view(scale_dtype),
+            actual_seq_qlen=[s_global],
+            actual_seq_kvlen=[s_global],
+            out_dtype=self._out_dtype,
+        )
+        return output.reshape(1, s_global, h_local, head_dim)
 
 
 class AscendFAImpl(AttentionImpl):
@@ -585,7 +871,8 @@ class AscendFAImpl(AttentionImpl):
             and not self._is_cross_attention
             and query.shape[1:3] == key.shape[1:3]
             and key.shape == value.shape
-            and (query.shape[0] * query.shape[1]) % 64 == 0
+            and query.shape[1] > 0
+            and (query.shape[0] == 1 or query.shape[1] % 64 == 0)
         ):
             batch_size, query_length, num_heads, head_size = query.shape
             key_length = key.shape[1]
@@ -663,23 +950,27 @@ class AscendFAImpl(AttentionImpl):
             and not self._is_cross_attention
             and query.shape == key.shape
             and key.shape == value.shape
-            and query.shape[0] % 64 == 0
+            and query.shape[0] > 0
         ):
             boundaries = _packed_boundaries(
                 cu_seqlens, cu_seqlens_host, query.shape[0], "cu_seqlens"
             )
-            actual_seq_lengths = [
-                stop for start, stop in pairwise(boundaries) if stop > start
+            nonempty_segments = [
+                (start, stop) for start, stop in pairwise(boundaries) if stop > start
             ]
-            if not actual_seq_lengths:
+            if not nonempty_segments:
                 return torch.empty_like(query)
-            return self._forward_mxfp8_tnd(
-                query,
-                key,
-                value,
-                actual_seq_qlen=actual_seq_lengths,
-                actual_seq_kvlen=actual_seq_lengths,
-            )
+            if len(nonempty_segments) == 1 or all(
+                (stop - start) % 64 == 0 for start, stop in nonempty_segments
+            ):
+                actual_seq_lengths = [stop for _, stop in nonempty_segments]
+                return self._forward_mxfp8_tnd(
+                    query,
+                    key,
+                    value,
+                    actual_seq_qlen=actual_seq_lengths,
+                    actual_seq_kvlen=actual_seq_lengths,
+                )
 
         if self.causal:
             bounds = (
@@ -801,17 +1092,24 @@ class AscendFAImpl(AttentionImpl):
             or heads <= 0
             or head_dim <= 0
             or heads % world != 0
-            or s_local % 64 != 0
             or head_dim % 64 != 0
             or _is_stream_capturing(query.device)
         ):
+            return None
+        if s_local % 64 != 0 and (batch != 1 or s_local < 128):
             return None
         if not ulysses_group_agrees(
             "ascend_fa_mxfp8", self._quant_scheme == "MXFP8", query.device
         ):
             return None
+        rank = dist.get_rank(group) if s_local % 64 != 0 else 0
         return _AscendMXFP8UlyssesFormat(
-            self, head_dim=head_dim, out_dtype=query.dtype, world=world
+            self,
+            head_dim=head_dim,
+            out_dtype=query.dtype,
+            world=world,
+            rank=rank,
+            s_local=s_local,
         )
 
     def _run_mxfp8_attention(

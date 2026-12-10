@@ -674,7 +674,7 @@ def test_sd_execution_failure_never_retries_native(legacy_native, precision, err
 
 
 @pytest.mark.parametrize(
-    "case", ["disabled", "unquantized", "causal", "cross", "unaligned"]
+    "case", ["disabled", "unquantized", "causal", "cross", "unaligned_multi_batch"]
 )
 def test_legacy_nonquantized_calls_remain_native_float(
     monkeypatch, legacy_native, case
@@ -686,12 +686,42 @@ def test_legacy_nonquantized_calls_remain_native_float(
     impl = build(
         quant_config=qc, causal=case == "causal", is_cross_attention=case == "cross"
     )
-    query = torch.randn(1, 65 if case == "unaligned" else 64, 4, 64)
+    query = (
+        torch.randn(2, 65, 4, 64)
+        if case == "unaligned_multi_batch"
+        else torch.randn(1, 64, 4, 64)
+    )
     impl.forward(query, query, query, None)
     sd.assert_not_called()
     quant.assert_not_called()
     native_mx.assert_not_called()
     native_float.assert_called_once()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_legacy_mxfp8_supports_unaligned_single_sequence(legacy_native, packed):
+    _, sd, build, quant, native_mx, native_float = legacy_native
+    impl = build(quant_config=type("MXFP8Config", (), {})())
+    if packed:
+        query = torch.randn(65, 4, 64)
+        out = impl.forward_varlen(
+            query,
+            query,
+            query,
+            cu_seqlens=torch.tensor([0, 65], dtype=torch.int32),
+            cu_seqlens_host=(0, 65),
+            max_seqlen=65,
+        )
+    else:
+        query = torch.randn(1, 65, 4, 64)
+        out = impl.forward(query, query, query, None)
+    assert out.shape == query.shape
+    sd.assert_not_called()
+    native_float.assert_not_called()
+    assert quant.call_count == 3
+    native_mx.assert_called_once()
+    assert native_mx.call_args.kwargs["actual_seq_qlen"] == [65]
+    assert native_mx.call_args.kwargs["actual_seq_kvlen"] == [65]
 
 
 @pytest.mark.parametrize(

@@ -259,13 +259,24 @@ def _mock_dynamic_mx_quant(
         scale = exp.reshape(t_len, heads, head_dim // 64, 2)
         return q, scale
     if axis == 0:
-        assert t_len % 64 == 0
-        # [T // 32, 32, H, D] -> [T // 32, H, D, 32]
-        blocks = tensor.reshape(t_len // 32, 32, heads, head_dim).permute(0, 2, 3, 1)
+        pad = (-t_len) % 64
+        padded = F.pad(tensor, (0, 0, 0, 0, 0, pad)) if pad else tensor
+        t_pad = padded.shape[0]
+        # [T_pad // 32, 32, H, D] -> [T_pad // 32, H, D, 32]
+        blocks = padded.reshape(t_pad // 32, 32, heads, head_dim).permute(0, 2, 3, 1)
         q_blocks, exp = _e8m0_quantize_blocks(blocks)
-        q = q_blocks.permute(0, 3, 1, 2).contiguous().reshape(t_len, heads, head_dim)
-        # exp: [T // 32, H, D] -> [T // 64, 2, H, D] -> [T // 64, H, D, 2]
-        scale = exp.reshape(t_len // 64, 2, heads, head_dim).permute(0, 2, 3, 1).contiguous()
+        q = (
+            q_blocks.permute(0, 3, 1, 2)
+            .contiguous()
+            .reshape(t_pad, heads, head_dim)[:t_len]
+            .contiguous()
+        )
+        # exp: [T_pad // 32, H, D] -> [T_pad // 64, 2, H, D] -> [T_pad // 64, H, D, 2]
+        scale = (
+            exp.reshape(t_pad // 64, 2, heads, head_dim)
+            .permute(0, 2, 3, 1)
+            .contiguous()
+        )
         return q, scale
     raise AssertionError(f"Unexpected axis={axis}")
 
@@ -282,17 +293,24 @@ def _dequant_qk(fp8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 def _dequant_v(fp8: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     t_len, heads, head_dim = fp8.shape
-    assert scale.shape == (t_len // 64, heads, head_dim, 2)
+    n_blocks = (t_len + 63) // 64
+    assert scale.shape == (n_blocks, heads, head_dim, 2)
+    pad = n_blocks * 64 - t_len
+    fp8_f = fp8.float()
+    if pad:
+        fp8_f = F.pad(fp8_f, (0, 0, 0, 0, 0, pad))
     exp = (
         scale.view(torch.uint8)
         .permute(0, 3, 1, 2)
         .contiguous()
-        .reshape(t_len // 32, heads, head_dim)
+        .reshape(n_blocks * 2, heads, head_dim)
         .to(torch.int32)
     )
     s = torch.pow(2.0, (exp - 127).float()).unsqueeze(1)
-    return (fp8.float().reshape(t_len // 32, 32, heads, head_dim) * s).reshape(
-        t_len, heads, head_dim
+    return (
+        (fp8_f.reshape(n_blocks * 2, 32, heads, head_dim) * s)
+        .reshape(n_blocks * 64, heads, head_dim)[:t_len]
+        .contiguous()
     )
 
 
@@ -650,3 +668,101 @@ def test_heterogeneous_ranks_vote_and_fallback_to_bf16(monkeypatch, mxfp8_env):
     assert res0 is None
     assert res1 is None
     assert votes == [1, 0]
+
+
+@pytest.mark.parametrize(
+    "world,s_local,heads,head_dim,offline_rotation",
+    [
+        # Wan2.2-TI2V 17f (S_global=4400, s_local=2200 -> 24+40 straddle)
+        (2, 2200, 4, 128, False),
+        # Minimal unaligned edge (trail=1, lead=63)
+        (2, 129, 4, 128, True),
+        # 4-rank mixed aligned + unaligned boundaries (0->1 & 2->3 straddle, 1->2 aligned)
+        (4, 160, 8, 128, False),
+        # 4-rank all-unaligned boundaries (ranks 1 & 2 have BOTH lead > 0 and trail > 0)
+        (4, 150, 8, 128, False),
+    ],
+)
+def test_mxfp8_ulysses_straddle_path_is_bit_exact_and_single_collective(
+    monkeypatch, mxfp8_env, world, s_local, heads, head_dim, offline_rotation
+):
+    """Non-64 s_local (e.g. Wan 17f/81f) stays bit-exact to eager MXFP8 FA in 1 A2A."""
+    s_global = world * s_local
+    monkeypatch.setenv("SGLANG_DIFFUSION_MXFP8_FA_HEAD_CHUNK_SIZE", "2")
+
+    fia_calls: list[dict] = []
+    monkeypatch.setattr(
+        ascend_fa, "dynamic_mx_quant", _mock_dynamic_mx_quant, raising=False
+    )
+    monkeypatch.setattr(
+        ascend_fa,
+        "fused_infer_attention_score_v2",
+        _make_mock_fia_v2(fia_calls),
+        raising=False,
+    )
+    monkeypatch.setattr(dist, "get_world_size", lambda g=None: world)
+    monkeypatch.setattr(usp_mod, "ulysses_group_agrees", lambda k, ok, dev: bool(ok))
+
+    impl = mxfp8_env(
+        num_heads=heads, head_size=head_dim, offline_rotation=offline_rotation
+    )
+
+    torch.manual_seed(2026 + s_local)
+    q_full = torch.randn(1, s_global, heads, head_dim, dtype=torch.bfloat16)
+    k_full = torch.randn(1, s_global, heads, head_dim, dtype=torch.bfloat16)
+    v_full = torch.randn(1, s_global, heads, head_dim, dtype=torch.bfloat16)
+
+    h_local = heads // world
+    expected_full = torch.cat(
+        [
+            impl.forward(
+                q_full[:, :, r * h_local : (r + 1) * h_local, :].contiguous(),
+                k_full[:, :, r * h_local : (r + 1) * h_local, :].contiguous(),
+                v_full[:, :, r * h_local : (r + 1) * h_local, :].contiguous(),
+                None,
+            )
+            for r in range(world)
+        ],
+        dim=2,
+    )
+
+    q_shards = q_full.chunk(world, dim=1)
+    k_shards = k_full.chunk(world, dim=1)
+    v_shards = v_full.chunk(world, dim=1)
+    group = object()
+    recorded_record_bytes: list[int] = []
+
+    def run_rank(rank: int) -> torch.Tensor:
+        with patch.object(dist, "get_rank", return_value=rank):
+            fmt = impl.ulysses_qkv_format(
+                q_shards[rank], k_shards[rank], v_shards[rank], group
+            )
+            assert fmt is not None
+            if rank == 0:
+                recorded_record_bytes.append(fmt.record_bytes)
+            return usp_mod.ulysses_attention_in_format(
+                fmt, q_shards[rank], k_shards[rank], v_shards[rank]
+            )
+
+    fia_calls.clear()
+    rank_outs, wire_bytes = _emulate_ulysses_all_ranks(world, run_rank)
+    actual_full = torch.cat(rank_outs, dim=1)
+
+    assert torch.equal(actual_full, expected_full)
+    # Single input QKV collective (step 0) + BF16 output collective (step 1)
+    bf16_qkv_bytes = 3 * s_local * heads * head_dim * 2
+    assert wire_bytes[0] == s_local * heads * recorded_record_bytes[0]
+    assert wire_bytes[0] < bf16_qkv_bytes * (0.53 if s_local >= 1000 else 0.65)
+    if s_local == 2200 and world == 2:
+        # Wan 17f: 399 B vs 768 B = 51.95%
+        assert recorded_record_bytes[0] == 399
+    assert all(c["v_scale_shape"][0] == (s_global + 63) // 64 for c in fia_calls)
+
+
+def test_mxfp8_ulysses_unaligned_multibatch_falls_back(monkeypatch, mxfp8_env):
+    group = object()
+    monkeypatch.setattr(dist, "get_world_size", lambda g=None: 2)
+    monkeypatch.setattr(usp_mod, "ulysses_group_agrees", lambda k, ok, dev: bool(ok))
+    impl = mxfp8_env(num_heads=8, head_size=128)
+    q = torch.randn(2, 130, 8, 128, dtype=torch.bfloat16)
+    assert impl.ulysses_qkv_format(q, q, q, group) is None
