@@ -219,6 +219,8 @@ def _amx_process_weight_after_loading(
                 f"{weight_names[0]}_shift",
                 torch.nn.Parameter(packed_sh.detach(), requires_grad=False),
             )
+        else:
+            setattr(module, f"{weight_names[0]}_shift", None)
     else:
         assert qweight_packed_method in ["awq", "gptq"]
         qweight_tensor = getattr(module, weight_names[0])

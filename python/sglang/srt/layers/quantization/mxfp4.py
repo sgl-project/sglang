@@ -80,7 +80,6 @@ def _is_sm107_supported() -> bool:
     return get_device_capability() == (10, 7)
 
 
-@lru_cache(maxsize=1)
 def _get_cpu_mxfp4_quant_method() -> CPUQuantMethod:
     return (
         CPUQuantMethod.MXFP4_W4A8_INT8
@@ -1219,6 +1218,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 quant_method,
             )
             if use_intel_amx_backend(layer):
+                layer.cpu_mxfp4_quant_method = int(quant_method)
                 if hasattr(layer, "w13_weight_bias"):
                     layer.w13_weight_bias = Parameter(
                         layer.w13_weight_bias.float(), requires_grad=False
@@ -1880,11 +1880,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                     topk_weights,
                     topk_ids,
                     False,  # inplace See [Note] inplace should be False in fused_experts.
-                    _get_cpu_mxfp4_quant_method(),
+                    layer.cpu_mxfp4_quant_method,
                     layer.w13_weight_scale,  # w1_scale
                     layer.w2_weight_scale,  # w2_scale
-                    getattr(layer, "w13_weight_shift", None),  # w1_zp / group_shifts
-                    getattr(layer, "w2_weight_shift", None),  # w2_zp / group_shifts
+                    layer.w13_weight_shift,  # w1_zp / group_shifts
+                    layer.w2_weight_shift,  # w2_zp / group_shifts
                     None,  # block_size
                     getattr(layer, "w13_weight_bias", None),
                     getattr(layer, "w2_weight_bias", None),
