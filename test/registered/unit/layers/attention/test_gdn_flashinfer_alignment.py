@@ -440,6 +440,36 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         torch.testing.assert_close(first_pool, torch.ones_like(first_pool))
         torch.testing.assert_close(second_pool, torch.full_like(second_pool, 2))
 
+    def test_fp32_mtp_verify_takes_a_long_enough_workspace_as_is(self):
+        """The fp32 MTP kernel needs only >= B workspace rows, so verify on an fp32
+        pool hands it the pool-scoped buffer itself, not a view or a scratch."""
+        kernel = _make_kernel_with_fake_mtp(9, [])
+        workspace = torch.zeros((3, 2, 8, 4, 4), dtype=torch.float32)
+        with mock.patch.object(
+            kernel, "_mtp_fp32_fn", wraps=kernel._mtp_fp32_fn
+        ) as fp32_mtp:
+            kernel.target_verify(
+                torch.zeros(8),
+                torch.zeros(8, dtype=torch.bfloat16),
+                torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
+                torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
+                torch.empty(1, 4, 8, 4, dtype=torch.bfloat16),
+                torch.empty(1, 4, 8, dtype=torch.bfloat16),
+                torch.empty(1, 4, 8, dtype=torch.bfloat16),
+                ssm_states=torch.zeros(2, 8, 4, 4, dtype=torch.float32),
+                cache_indices=torch.tensor([1, -1], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+                intermediate_states_buffer=workspace,
+                intermediate_state_indices=torch.arange(3, dtype=torch.int32),
+                cache_steps=2,
+                retrieve_parent_token=None,
+            )
+
+        self.assertIs(
+            fp32_mtp.call_args.kwargs["intermediate_states_buffer"], workspace
+        )
+        self.assertEqual(len(kernel._verify_intermediate_buffers), 0)
+
     def test_mtp_verify_runs_the_kernel_for_the_pool_state_dtype(self):
         """FlashInfer verify must run the MTP kernel matching the state pool
         dtype on SM90 as on SM100; a bf16 pool on SM90 used to reach the

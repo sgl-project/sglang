@@ -863,9 +863,13 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         mtp_fn = self._select_mtp_fn(ssm_states.dtype)
         intermediate_states_buffer_mtp = intermediate_states_buffer
         copy_verify_intermediate_back = False
-        # FlashInfer writes positional rows; the bf16 kernel asserts an exact-B
-        # workspace and the fp32 one >= B, so a padded batch needs scratch.
-        if intermediate_states_buffer is not None:
+        # FlashInfer writes positional rows: the bf16 kernel needs exactly B,
+        # the fp32 kernel at least B and so takes a long enough buffer as is.
+        if intermediate_states_buffer is not None and (
+            stable_rows
+            or mtp_fn is not self._mtp_fp32_fn
+            or intermediate_states_buffer.shape[0] < batch_size
+        ):
             (
                 intermediate_states_buffer_mtp,
                 copy_verify_intermediate_back,
