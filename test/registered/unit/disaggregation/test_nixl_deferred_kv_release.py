@@ -365,7 +365,7 @@ class TestNixlAbortNotification(
         for room, port in ((ROOM, DECODE_PORT), (ROOM + 1, DECODE_PORT + 1)):
             endpoint = f"tcp://{DECODE_IP}:{port}"
             manager._socket_send_locks[endpoint] = threading.Lock()
-            manager._socket_cache[endpoint] = SimpleNamespace(
+            manager._socket_cache[endpoint] = MagicMock(
                 send_multipart=blocked_send
                 if room == ROOM
                 else lambda parts, flags=0: received.append(
@@ -417,6 +417,14 @@ class TestNixlAbortNotification(
             self.assertFalse(manager._local_shm_pending_drains)
 
             endpoint = f"tcp://{DECODE_IP}:{DECODE_PORT}"
+            # Queue a disconnect while the worker owns the endpoint. A retry
+            # must leave the event and old socket alone until the lock is free.
+            old_socket = manager._socket_cache[endpoint]
+            monitor = manager._monitor_cache[endpoint] = MagicMock()
+            monitor.recv_multipart.return_value = [b"disconnected"]
+            manager._zmq_ctx = MagicMock()
+            replacement = manager._zmq_ctx.socket.return_value
+            replacement.send_multipart.side_effect = blocked_send
             for lock in (manager._socket_lock, manager._socket_send_locks[endpoint]):
                 with lock:
                     thread = threading.Thread(target=reap)
@@ -425,10 +433,14 @@ class TestNixlAbortNotification(
                     waiting = thread.is_alive()
                 thread.join(5)
                 self.assertFalse(waiting, "ACK waited for a busy socket lock")
+                monitor.recv_multipart.assert_not_called()
+                old_socket.close.assert_not_called()
                 self.assertIn(ROOM, manager._deferred_ack_targets)
             accepting = True
             reap()
             reap()
+            old_socket.close.assert_called_once_with(linger=0)
+            replacement.send_multipart.assert_called_once()
         self.assertEqual(errors, [])
         self.assertEqual([ack.room for ack in received], [ROOM + 1, ROOM])
         self.assertEqual(manager._deferred_ack_targets, {})

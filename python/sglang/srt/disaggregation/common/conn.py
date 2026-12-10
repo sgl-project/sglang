@@ -2334,7 +2334,6 @@ class CommonKVManager(BaseKVManager):
             self._monitor_cache[endpoint] = sock.get_monitor_socket(
                 zmq.EVENT_DISCONNECTED
             )
-            self._socket_send_locks.setdefault(endpoint, threading.Lock())
             return sock
         finally:
             self._socket_lock.release()
@@ -2347,19 +2346,22 @@ class CommonKVManager(BaseKVManager):
         *,
         nonblocking: bool = False,
     ) -> bool:
-        # Cached sockets are shared across sender threads and zmq sockets are
-        # not thread-safe; serialize sends per endpoint.
-        sock = (
-            self._connect(endpoint, is_ipv6=is_ipv6, nonblocking=True)
-            if nonblocking
-            else self._connect(endpoint, is_ipv6=is_ipv6)
-        )
-        if sock is None:
+        if not self._socket_lock.acquire(blocking=not nonblocking):
             return False
-        lock = self._socket_send_locks[endpoint]
+        try:
+            lock = self._socket_send_locks.get(endpoint)
+            if lock is None:
+                lock = self._socket_send_locks[endpoint] = threading.Lock()
+        finally:
+            self._socket_lock.release()
+        # A disconnect can replace the socket in _connect. Hold the same
+        # endpoint lock from lookup through send, including across reconnects.
         if not lock.acquire(blocking=not nonblocking):
             return False
         try:
+            sock = self._connect(endpoint, is_ipv6=is_ipv6, nonblocking=nonblocking)
+            if sock is None:
+                return False
             if nonblocking:
                 sock.send_multipart(parts, flags=zmq.DONTWAIT)
             else:
