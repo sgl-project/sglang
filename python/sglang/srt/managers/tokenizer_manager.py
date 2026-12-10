@@ -1471,6 +1471,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "differ, a corrupted draft KV cache otherwise). Launch the "
                     "server without --speculative-algorithm to use input_embeds."
                 )
+            hidden_size = self.model_config.hidden_size
+            if any(len(row) != hidden_size for row in obj.input_embeds):
+                raise ValueError(
+                    f"Each input_embeds row must have hidden size {hidden_size}."
+                )
             input_embeds = obj.input_embeds
             input_ids = obj.input_ids
         elif obj.input_ids is not None:
