@@ -92,11 +92,18 @@ def get_request_trace_level(external_trace_header: Optional[Dict[str, str]]) -> 
     """One request's level: the caller's `tracestate: sglang-trace-level=<level>`,
     else the global.
 
+    Callers can pick only on servers started with
+    SGLANG_ENABLE_REQUEST_TRACE_LEVEL=1, and never while the global level is 0,
+    which keeps tracing off for everyone.
     The value travels in the request's W3C trace context, so every server that
     handles the request (prefill and decode in PD mode) uses the same level.
     """
     level = None
-    if external_trace_header:
+    if (
+        external_trace_header
+        and envs.SGLANG_ENABLE_REQUEST_TRACE_LEVEL.get()
+        and get_global_trace_level() > 0
+    ):
         caller = trace.get_current_span(
             _trace_context_propagator.extract(external_trace_header)
         ).get_span_context()

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import sglang.srt.observability.trace as mod
+from sglang.srt.environ import envs
 from sglang.srt.observability.trace import (
     TraceReqContext,
     TraceSliceContext,
@@ -50,6 +51,7 @@ class TestTraceFunctions(unittest.TestCase):
 
 @unittest.skipUnless(_has_otel, "opentelemetry not installed")
 class TestRequestTraceLevel(unittest.TestCase):
+    @envs.SGLANG_ENABLE_REQUEST_TRACE_LEVEL.override(True)
     def test_caller_tracestate_sets_the_level_else_the_global(self):
         from sglang.srt.runtime_context import get_resources
 
@@ -70,6 +72,11 @@ class TestRequestTraceLevel(unittest.TestCase):
             tracestate = f"sglang-trace-level={value}"
             header = {"traceparent": traceparent, "tracestate": tracestate}
             self.assertEqual(get_request_trace_level(header), 1)
+        wants_3 = {"traceparent": traceparent, "tracestate": "sglang-trace-level=3"}
+        with envs.SGLANG_ENABLE_REQUEST_TRACE_LEVEL.override(False):
+            self.assertEqual(get_request_trace_level(wants_3), 1)
+        set_global_trace_level(0)
+        self.assertEqual(get_request_trace_level(wants_3), 0)
 
 
 @unittest.skipUnless(_has_otel, "opentelemetry not installed")
