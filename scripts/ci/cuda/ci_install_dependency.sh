@@ -47,17 +47,10 @@ mark_step_done() {
 # ---------------------------------------------------------------------------
 
 configure_environment() {
-    local default_cu=cu134 venv_parent=/tmp
-    # pull_request_target uses the base workflow with the PR checkout. An old
-    # runner image can still export cu130, where there is no torch 2.15 wheel.
-    # Keep the upgraded stack out of its shared venv. RUNNER_TEMP is cleaned
-    # by Actions even when the base workflow has no per-job cleanup step.
-    if [[ "${GITHUB_EVENT_NAME:-}" == pull_request_target && "${CU_VERSION:-cu130}" == cu130 ]]; then
-        CU_VERSION="$default_cu"
-        USE_VENV=1
-        venv_parent="${RUNNER_TEMP:?missing Actions runner temp directory}"
-    fi
-    CU_VERSION="${CU_VERSION:-$default_cu}"
+    # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
+    # the sglang wheel index. Only CUDA 13 lanes exist; PyTorch 2.15 publishes
+    # its CUDA 13.4 wheels on the cu134 index and none on cu130.
+    CU_VERSION="${CU_VERSION:-cu134}"
     CU_STRIP="${CU_VERSION#cu}"
     case "${CU_STRIP}" in
         13*) ;;
@@ -105,7 +98,7 @@ configure_environment() {
 
     UV_VENV_COMPLETE_MARKER=""
     if [ "$USE_VENV" = "1" ]; then
-        UV_VENV="$venv_parent/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
+        UV_VENV="/tmp/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
         uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
     else
         # Kept across jobs so installs stay incremental and path-keyed JIT caches hit.
@@ -863,18 +856,6 @@ stabilize_flashinfer_jit_paths() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
-preinstall_diffusion_unit_qvg() {
-    [[ "$OPTIONAL_DEPS" == diffusion && "${GITHUB_EVENT_NAME:-}" == pull_request_target &&
-       "${SUITE:-}" == base-b-diffusion-unit-test-1-gpu-large ]] || return 0
-    # The base workflow will request QVG 0.1.0 from PyPI. Satisfy that pin
-    # with the corrected build in this job's venv, never in a shared install.
-    [[ "$USE_VENV" == 1 && "$VIRTUAL_ENV" == "$UV_VENV" ]] || {
-        echo "QVG preinstall requires the isolated CI venv" >&2
-        return 1
-    }
-    UV_NO_CACHE=1 "$UV_VENV/bin/python3" "$REPO_ROOT/scripts/install_quant_videogen.py"
-}
-
 install_extra_deps() {
     MOONCAKE_VERSION="0.3.14"
     NIXL_VERSION="1.5.0"
@@ -909,7 +890,6 @@ install_extra_deps() {
     fi
 
     if [ "$OPTIONAL_DEPS" = "diffusion" ]; then
-        preinstall_diffusion_unit_qvg
         # The media client uses httpcore's sni_hostname when dialing a validated IP.
         # Resolve both packages for runners that retained the older evaluation stack.
         $PIP_CMD install httpx "httpcore>=0.17.2" $PIP_INSTALL_SUFFIX
