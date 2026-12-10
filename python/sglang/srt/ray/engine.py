@@ -233,10 +233,8 @@ class RayEngine(Engine):
         # Set before super().__init__(): it launches the subprocesses, which need
         # the group to schedule the scheduler actors onto.
         self._placement_group = kwargs.pop("placement_group", None)
-        # Schedulers always run as Ray actors here, so resolve the args as a Ray
-        # launch, like --use-ray: the driver then skips checks that need a
-        # scheduler's GPU, and Ray-only restrictions apply.
-        kwargs["use_ray"] = True
+        if kwargs.get("dllm_algorithm") == "NemotronFastDiffuser":
+            kwargs.setdefault("use_ray", True)
         if "log_level" not in kwargs:
             kwargs["log_level"] = "error"
         # Schedulers are separate Ray actors; default to the Ray-backed
@@ -245,7 +243,12 @@ class RayEngine(Engine):
             from sglang.srt.observability.ray_wrappers import build_ray_stat_loggers
 
             kwargs["stat_loggers"] = build_ray_stat_loggers()
-        super().__init__(server_args=ServerArgs(**kwargs))
+        server_args = ServerArgs(**kwargs)
+        # Ray places the scheduler actors, whatever use_ray says, so the driver's
+        # GPUs are not theirs: startup checks that probe the workers' GPUs leave
+        # that to each actor.
+        server_args._worker_gpus_placed_by_ray = True
+        super().__init__(server_args=server_args)
 
     def shutdown(self):
         """Shutdown the engine — kill Ray scheduler actors then local processes."""

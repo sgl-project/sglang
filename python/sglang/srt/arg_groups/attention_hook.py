@@ -303,10 +303,12 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     # Fail fast, before any weights load, on the GPUs this node's ranks will use.
     # Each worker checks its own GPU again in build_attention_backends, so this
-    # may skip what it cannot place or decide here: Ray picks the GPUs later, and
-    # the encoder server of --encoder-only runs no scheduler and no decode.
+    # may skip what it cannot place or decide here: Ray picks the GPUs later
+    # (--use-ray, or a RayEngine), and the encoder server of --encoder-only runs
+    # no scheduler and no decode.
     if (
         not cfg.use_ray
+        and not getattr(server_args, "_worker_gpus_placed_by_ray", False)
         and not cfg.encoder_only
         and fa4_mla_decode_served(
             decode_backend=decode_backend,

@@ -29,6 +29,9 @@ from sglang.srt.configs.hybrid_arch import hybrid_gdn_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import prepare_megakernel
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
+    pp_parallel_deep_gemm_warmup_runs_decode,
+)
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
@@ -243,14 +246,15 @@ def pp_parallel_deep_gemm_warmup_enabled(model_runner: ModelRunner) -> bool:
 def kernel_warmup_runs_decode(model_runner: ModelRunner) -> bool:
     """Whether warmup runs a decode-shaped dummy forward, even on a PD prefill
     worker: the FlashInfer autotune of a generation model, or the PP-parallel
-    DeepGEMM warmup. A speculative draft autotunes only inside its own decode
-    graph capture, so it runs no decode here."""
+    DeepGEMM warmup when it sweeps decode. A speculative draft autotunes only
+    inside its own decode graph capture, so it runs no decode here."""
     mr = model_runner
     if mr.device != "cuda":
         return False
-    return (
-        mr.is_generation and should_run_flashinfer_autotune(mr)
-    ) or pp_parallel_deep_gemm_warmup_enabled(mr)
+    return (mr.is_generation and should_run_flashinfer_autotune(mr)) or (
+        pp_parallel_deep_gemm_warmup_enabled(mr)
+        and pp_parallel_deep_gemm_warmup_runs_decode(mr)
+    )
 
 
 class BaseRunner(ABC):

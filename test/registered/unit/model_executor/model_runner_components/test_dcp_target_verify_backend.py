@@ -1,6 +1,7 @@
 """Attention backend setup refuses what the selected backend cannot run: DCP
 target verify, and fa4 MLA decode on the worker's own GPU."""
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,6 +14,8 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.configs.model_config import AttentionArch  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.layers import deep_gemm_wrapper  # noqa: E402
 from sglang.srt.layers.attention.cutedsl_mla_backend import (  # noqa: E402
     CuteDslMLABackend,
     CuteDslMLAPrefillBackend,
@@ -23,6 +26,7 @@ from sglang.srt.layers.attention.hybrid_attn_backend import (  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mla_backend import (  # noqa: E402
     TRTLLMMLABackend,
 )
+from sglang.srt.layers.deep_gemm_wrapper import compile_utils  # noqa: E402
 from sglang.srt.model_executor.cuda_graph_config import (  # noqa: E402
     Backend,
     Phase,
@@ -32,6 +36,7 @@ from sglang.srt.model_executor.cuda_graph_config import (  # noqa: E402
 from sglang.srt.model_executor.model_runner_components import (  # noqa: E402
     attention_backend_setup as setup,
 )
+from sglang.srt.model_executor.runner import base_runner  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -108,6 +113,7 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
         spec_algorithm=SpeculativeAlgorithm.NONE,
         moe_runner_backend="auto",
         is_draft_worker=False,
+        pp_deep_gemm_warmup=False,
     ):
         graph_config = with_phase(
             default_cuda_graph_config(), Phase.DECODE, backend=decode_graph_backend
@@ -140,6 +146,7 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
         )
         autotune = "sglang.srt.model_executor.runner.flashinfer_autotune"
         with (
+            _pp_deep_gemm_warmup(disagg, enabled=pp_deep_gemm_warmup),
             patch.object(setup, "init_cublas"),
             patch.object(setup, "get_disagg", return_value=disagg),
             patch.object(setup, "get_exec", return_value=exec_),
@@ -227,6 +234,44 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
         )
         self._assert_allowed(**draft)
         self._assert_refused(decode_graph_backend=Backend.FULL, **draft)
+
+    def test_pp_deep_gemm_warmup_counts_only_when_it_sweeps_decode(self):
+        """With PP=2 and SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP=1 the warmup sweeps
+        only EXTEND on a PD prefill worker, and DECODE elsewhere."""
+        self._assert_allowed(disaggregation_mode="prefill", pp_deep_gemm_warmup=True)
+        for mode, runs_decode in (("prefill", False), ("null", True), ("decode", True)):
+            disagg = SimpleNamespace(
+                disaggregation_mode=mode, enable_pd_role_switch=False
+            )
+            runner = SimpleNamespace(
+                device="cuda",
+                is_generation=True,
+                spec_algorithm=SpeculativeAlgorithm.NONE,
+            )
+            with (
+                self.subTest(disaggregation_mode=mode),
+                _pp_deep_gemm_warmup(disagg, enabled=True),
+                patch.object(
+                    base_runner, "should_run_flashinfer_autotune", return_value=False
+                ),
+            ):
+                self.assertEqual(
+                    base_runner.kernel_warmup_runs_decode(runner), runs_decode
+                )
+
+
+@contextlib.contextmanager
+def _pp_deep_gemm_warmup(disagg, *, enabled):
+    """The PP-parallel DeepGEMM warmup gate, on or off, at PP=2."""
+    with (
+        envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.override(enabled),
+        patch.object(deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
+        patch.object(
+            base_runner, "get_parallel", return_value=SimpleNamespace(pp_size=2)
+        ),
+        patch.object(compile_utils, "get_disagg", return_value=disagg),
+    ):
+        yield
 
 
 class _BackendBuilt(Exception):

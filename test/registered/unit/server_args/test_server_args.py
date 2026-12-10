@@ -2680,9 +2680,10 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
 
     def test_ray_engine_defers_to_the_worker(self):
         """RayEngine always places schedulers as Ray actors, so a plain TP1
-        RayEngine(attention_backend="fa4") must resolve as a Ray launch and leave
-        the check to the actor's build_attention_backends, not reject the
-        driver's SM90 GPU 0."""
+        RayEngine(attention_backend="fa4") must leave the check to the actor's
+        build_attention_backends, not reject the driver's SM90 GPU 0. It must do
+        so without changing use_ray, which other readers (multimodal transport,
+        gRPC, elastic EP) key on."""
         import importlib.util
         import types
 
@@ -2719,7 +2720,7 @@ class TestFa4MlaDecodeArchGate(CustomTestCase):
             # An explicit use_ray=False would still launch Ray actors.
             RayEngine(model_path="dummy", attention_backend="fa4", use_ray=False)
         for args in captured:
-            self.assertTrue(args.use_ray)
+            self.assertFalse(args.use_ray)
             args._model_config = MagicMock()
             args._model_config.attention_arch = AttentionArch.MLA
             self._handle(args, {0: 90})
