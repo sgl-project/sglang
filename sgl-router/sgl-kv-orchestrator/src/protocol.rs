@@ -173,59 +173,35 @@ pub(crate) fn validate_prefix(target: &Value) -> Result<PrefixTarget, Error> {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn prefix() -> Value {
-        json!({"kind":"prefix","start_token":0,"end_token":1,"token_ids":[1],
-            "compatibility":{"namespace":"weights","cache_salt":null,"layout_id":"full:p1",
-                "page_size":1,"components":["full"],"hash_scheme":HASH_SCHEME}})
-    }
-
     #[test]
-    fn location_fields_match_the_tier_family() {
-        let mut payload = json!({"target":prefix(),"source":{"tier":"storage_ssd","backend":"mooncake"},
-            "destination":{"tier":"storage_dram","backend_namespace":"pool"}});
-        assert_eq!(validate_action_payload("sglang.prefetch", &payload), Ok(()));
-        payload["destination"]["engine_id"] = json!("worker");
-        assert_eq!(
-            validate_action_payload("sglang.prefetch", &payload),
-            Err(Error::InvalidPayload)
-        );
-
-        let mut payload = json!({"target":prefix(),"location":{"tier":"gpu","engine_id":"worker"},
-            "mode":"acquire","claim_id":"claim","revision":1,"ttl_seconds":5});
-        assert_eq!(validate_action_payload("sglang.pin", &payload), Ok(()));
-        for field in ["backend", "backend_namespace"] {
-            payload["location"][field] = json!("pool");
-            assert_eq!(
-                validate_action_payload("sglang.pin", &payload),
-                Err(Error::InvalidPayload)
-            );
-            payload["location"].as_object_mut().unwrap().remove(field);
+    fn tier_fields_and_reclaim_modes() {
+        let target = json!({"kind":"prefix","start_token":0,"end_token":1,"token_ids":[1],
+            "compatibility":{"namespace":"w","cache_salt":null,"layout_id":"full","page_size":1,
+            "components":["full"],"hash_scheme":HASH_SCHEME}});
+        let mut transfer = json!({"target":target,"source":{"tier":"gpu","engine_id":"a"},
+            "destination":{"tier":"storage_dram","backend":"store","backend_namespace":"pool"}});
+        let check = validate_action_payload;
+        let invalid = Err(Error::InvalidPayload);
+        assert_eq!(check("sglang.demote", &transfer), Ok(()));
+        for mode in ["lazy", "immediate", "eager"] {
+            transfer["reclaim_mode"] = json!(mode);
+            assert_eq!(check("sglang.demote", &transfer).is_ok(), mode != "eager");
+            assert_eq!(check("sglang.prefetch", &transfer), invalid);
         }
-        payload["location"]["tier"] = json!("not a tier");
-        assert_eq!(
-            validate_action_payload("sglang.pin", &payload),
-            Err(Error::InvalidPayload)
-        );
-    }
-
-    #[test]
-    fn reclaim_mode_is_optional_and_demote_only() {
-        let mut payload =
-            json!({"target":prefix(),"source":{"tier":"gpu"},"destination":{"tier":"storage"}});
-        assert_eq!(validate_action_payload("sglang.demote", &payload), Ok(()));
-        for mode in ["lazy", "immediate"] {
-            payload["reclaim_mode"] = json!(mode);
-            assert_eq!(validate_action_payload("sglang.demote", &payload), Ok(()));
+        transfer.as_object_mut().unwrap().remove("reclaim_mode");
+        transfer["destination"]["engine_id"] = json!("a");
+        assert_eq!(check("sglang.demote", &transfer), invalid);
+        for location in [
+            json!({"tier":"gpu","engine_id":"a"}),
+            json!({"tier":"gpu","backend":"s"}),
+            json!({"tier":"gpu","backend_namespace":"s"}),
+            json!({"tier":"bad tier"}),
+        ] {
+            let pin = json!({"target":target,"location":location,"mode":"acquire","claim_id":"c","revision":1,"ttl_seconds":5});
             assert_eq!(
-                validate_action_payload("sglang.prefetch", &payload),
-                Err(Error::InvalidPayload)
+                check("sglang.pin", &pin).is_ok(),
+                location["engine_id"] == "a"
             );
         }
-        payload["reclaim_mode"] = json!("eager");
-        assert_eq!(
-            validate_action_payload("sglang.demote", &payload),
-            Err(Error::InvalidPayload)
-        );
     }
 }

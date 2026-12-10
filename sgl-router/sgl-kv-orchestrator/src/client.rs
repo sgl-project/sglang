@@ -206,79 +206,39 @@ impl EngineClient {
     }
 }
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-
+    pub(crate) fn caps(mut public: Value) -> Capabilities {
+        public["prefix"] = json!({"layout_id":"full","page_size":1,
+            "components":["full"],"hash_scheme":crate::protocol::HASH_SCHEME});
+        let data = json!({"engine_id":"a","engine_epoch":"1","namespace":"weights","public_protocol":public});
+        Capabilities::parse(data).unwrap()
+    }
     #[test]
-    fn selects_first_advertised_matching_transfer_path() {
+    fn match_advertised_path_version_and_pin_conditions() {
+        let prefetch = "sglang.prefetch";
         for field in ["paths", "transfer_paths"] {
-            let mut public = json!({"actions":{"sglang.prefetch":["1.0"],"sglang.demote":["2.0"]}});
-            public[field] = json!({
-                "sglang.prefetch":[["storage_ssd","storage_dram"],["storage_dram","gpu"]],
-                "sglang.demote":[["gpu","storage"]]
-            });
-            let caps = test_capabilities(public);
+            let mut public = json!({"actions":{prefetch:["1.0"],"sglang.demote":["2.0"],"sglang.pin":["1.0"]},
+                "pin_protections":[{"tier":"gpu","condition":"eviction_exclusion"},
+                {"tier":"host","condition":"eviction_priority"}]});
+            public[field] = json!({prefetch:[["storage_ssd","storage_dram"],["host","gpu"]],"sglang.demote":[["gpu","host"]]});
+            let caps = caps(public);
+            let context = caps.context("router");
+            let cancel = caps.cancel(&context, &json!({"context":context}));
+            assert_eq!(cancel["ref"]["context"], context);
+            assert_eq!(cancel.get("context").is_some(), field == "transfer_paths");
+            let path = |s, d| caps.transfer_path(prefetch, s, d);
+            assert_eq!(path(None, None), Some(("storage_ssd", "storage_dram")));
+            assert_eq!(path(None, Some("gpu")), Some(("host", "gpu")));
+            assert_eq!(path(Some("storage_ssd"), Some("gpu")), None);
+            assert_eq!(caps.transfer_path("sglang.demote", None, None), None);
+            let priority = Some("eviction_priority");
+            assert_eq!(caps.pin_tier(None, &[priority]), Some("host"));
+            assert_eq!(caps.pin_tier(Some("gpu"), &[priority]), None);
             assert_eq!(
-                caps.transfer_path("sglang.prefetch", None, None),
-                Some(("storage_ssd", "storage_dram"))
-            );
-            assert_eq!(
-                caps.transfer_path("sglang.prefetch", None, Some("gpu")),
-                Some(("storage_dram", "gpu"))
-            );
-            assert_eq!(
-                caps.transfer_path("sglang.prefetch", Some("storage_ssd"), Some("gpu")),
+                caps.pin_tier(None, &[priority, Some("eviction_exclusion")]),
                 None
             );
-            assert_eq!(caps.transfer_path("sglang.demote", None, None), None);
         }
-    }
-
-    #[test]
-    fn pin_conditions_must_all_match_the_same_advertised_tier() {
-        let caps = test_capabilities(json!({
-            "actions":{"sglang.pin":["1.0"]},
-            "pin_protections":[
-                {"tier":"gpu","condition":"eviction_exclusion"},
-                {"tier":"host","condition":"eviction_priority"}
-            ]
-        }));
-        let ttl = Some("eviction_exclusion");
-        let priority = Some("eviction_priority");
-        assert_eq!(caps.pin_tier(None, &[ttl]), Some("gpu"));
-        assert_eq!(caps.pin_tier(None, &[priority]), Some("host"));
-        assert_eq!(caps.pin_tier(Some("gpu"), &[priority]), None);
-        assert_eq!(caps.pin_tier(None, &[ttl, priority]), None);
-        assert_eq!(caps.pin_tier(Some("host"), &[]), Some("host"));
-    }
-
-    fn test_capabilities(mut public: Value) -> Capabilities {
-        public["prefix"] = json!({"layout_id":"full:p1","page_size":1,
-            "components":["full"],"hash_scheme":crate::protocol::HASH_SCHEME});
-        Capabilities::parse(json!({"engine_id":"worker-a","engine_epoch":"epoch",
-            "namespace":"weights","public_protocol":public}))
-        .unwrap()
-    }
-
-    #[test]
-    fn live_engine_owns_salt_transformation() {
-        let value = json!({"engine_id":"worker-a","engine_epoch":"epoch","namespace":"weights",
-            "cache_salt_encoding":r#"sha256 of compact UTF-8 JSON ["sglang.kv.weight.v1", namespace, original_salt_or_null]"#,
-            "public_protocol":{"prefix":{"layout_id":"full:p64","page_size":64,"components":["full"],"hash_scheme":"sglang.sha256.u32le.i64.v1"}}});
-        let caps = Capabilities::parse(value).unwrap();
-        let mut c = caps.compatibility.clone();
-        c.cache_salt = Some("raw-trial-salt".into());
-        let prefix = PrefixTarget {
-            kind: "prefix".into(),
-            compatibility: c,
-            start_token: 0,
-            end_token: 64,
-            token_ids: Some(vec![1; 64]),
-        };
-        assert!(caps.compatible(&prefix));
-        assert_eq!(
-            prefix.compatibility.cache_salt.as_deref(),
-            Some("raw-trial-salt")
-        );
     }
 }

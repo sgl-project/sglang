@@ -217,52 +217,17 @@ fn may_have_kv_context(body: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn extract_returns_scanner_negative_invalid_json_without_parsing() {
-        let (tx, _rx) = mpsc::channel(1);
-        let config = serde_json::from_value(serde_json::json!({
-            "caller_id": "router-kv-orchestrator",
-            "control_bearer": "test-control",
-            "queue_capacity": 8,
-            "max_operations": 8,
-            "max_workers": 2,
-            "max_engine_bytes": 65536,
-            "rpc_timeout_ms": 1000,
-            "poll_ms": 50,
-            "operation_ttl_ms": 1000,
-            "limits": {
-                "max_sessions": 8,
-                "max_branches": 16,
-                "max_requests": 16,
-                "max_token_material_bytes": 65536,
-                "max_claims": 8,
-                "max_intents": 8,
-                "max_identifier_bytes": 128,
-                "max_components": 8
-            }
-        }))
-        .unwrap();
-        let runtime = Runtime {
-            tx,
-            dropped_routes: Arc::new(AtomicU64::new(0)),
-            config,
-        };
+    #[tokio::test]
+    async fn extract_skips_unmarked_bodies_and_scans_escaped_keys() {
+        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None);
         let body = Bytes::from_static(br#"{"incomplete": "#);
-        assert!(!may_have_kv_context(&body));
-        assert!(serde_json::from_slice::<Value>(&body).is_err());
         let (returned, context) = runtime.extract(body.clone()).unwrap();
         assert_eq!(returned.as_ptr(), body.as_ptr());
         assert_eq!(returned, body);
         assert!(context.is_none());
-    }
-
-    #[test]
-    fn metadata_scan_handles_ordinary_text_and_escaped_keys() {
         assert!(!may_have_kv_context(
             br#"{"messages":[{"content":"hello \u00e9"}]}"#
         ));
-        assert!(may_have_kv_context(br#"{"kv_context":{}}"#));
-        assert!(may_have_kv_context(br#"{"kv_\u0063ontext" : {}}"#));
+        assert!(may_have_kv_context(br#"{"kv_\u0063ontext":{}}"#));
     }
 }

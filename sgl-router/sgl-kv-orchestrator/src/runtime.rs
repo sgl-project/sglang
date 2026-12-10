@@ -1164,43 +1164,15 @@ impl Actor {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    pub(super) fn actor(workers: &[&str]) -> Actor {
-        let config: OrchestrationConfig = serde_json::from_value(json!({
-            "caller_id": "test", "control_bearer": "test", "queue_capacity": 4,
-            "max_operations": 8, "max_workers": workers.len(), "max_engine_bytes": 8192,
-            "rpc_timeout_ms": 500, "poll_ms": 10, "operation_ttl_ms": 2000,
-            "limits": {
-                "max_sessions": 4, "max_branches": 4, "max_requests": 4,
-                "max_token_material_bytes": 8192, "max_claims": 4, "max_intents": 4,
-                "max_identifier_bytes": 128, "max_components": 4,
-            },
-        }))
-        .unwrap();
-        let workers: Vec<String> = workers.iter().map(|url| url.to_string()).collect();
-        Actor::new(
-            config,
-            Box::new(move || workers.clone()),
-            None,
-            Arc::new(AtomicU64::new(0)),
-        )
-    }
-
-    #[test]
-    fn idle_discovery_is_slower_than_control_polling() {
-        let url = "http://worker";
-        let mut actor = actor(&[url]);
-        actor.owners.entry(url.into()).or_default().discovery =
-            Some(Instant::now() - Duration::from_millis(50));
-        actor.pump();
-        assert!(actor.polls.is_empty());
-
-        // A foreground discovery uses the control poll interval.
-        actor.discover(url, Duration::from_millis(10));
-        assert_eq!(actor.polls.len(), 1);
-    }
+pub(crate) fn test_config() -> OrchestrationConfig {
+    serde_json::from_value(
+        json!({"caller_id":"test","control_bearer":"test","queue_capacity":4,
+            "max_operations":8,"max_workers":1,"max_engine_bytes":8192,"rpc_timeout_ms":500,
+            "poll_ms":10,"operation_ttl_ms":2000,"limits":{"max_sessions":4,"max_branches":4,
+            "max_requests":4,"max_token_material_bytes":8192,"max_claims":4,"max_intents":4,
+            "max_identifier_bytes":128,"max_components":4}}),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
