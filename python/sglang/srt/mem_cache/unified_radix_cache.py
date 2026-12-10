@@ -4490,10 +4490,10 @@ class UnifiedRadixCache(BasePrefixCache):
                             ),
                         )
 
-        def _drain_backup():
+        def _drain_backup_staging():
             acked = list(_drain_queue(cc.ack_backup_queue, n_backup))
             if not acked:
-                return 0
+                return []
             page_size = self.page_size
             # The requested KV span comes from the scheduler-side record, not
             # the operation: a native controller's operation exposes only its
@@ -4528,13 +4528,28 @@ class UnifiedRadixCache(BasePrefixCache):
                         f"HiCache storage backup operation {operation.id} reported "
                         f"{done} written tokens of {req} (page size {page_size})"
                     )
-                self._finish_backup_ack(
+            if self.buffer_pipeline is None:
+                for operation, req, done in zip(acked, requested, written):
+                    self._finish_backup_ack(
+                        operation,
+                        requested_tokens=req,
+                        agreed_tokens=done,
+                        log_metrics=log_metrics,
+                    )
+                return []
+            # Free host staging before hit allocation so parked hits can reuse
+            # the capacity in the same tick, but defer belief confirmation until
+            # after hit/prefetch drains so an older miss query cannot erase a
+            # newly completed write.
+            return [
+                (
                     operation,
-                    requested_tokens=req,
-                    agreed_tokens=done,
-                    log_metrics=log_metrics,
+                    req,
+                    done,
+                    self.buffer_pipeline.release_storage_write_staging(operation.id),
                 )
-            return len(acked)
+                for operation, req, done in zip(acked, requested, written)
+            ]
 
         def _drain_release():
             host_indices_list = []
@@ -4566,11 +4581,20 @@ class UnifiedRadixCache(BasePrefixCache):
                 drained[pool_name] = (len(host_indices_list), released_tokens)
             return drained
 
-        _drain_backup()
+        pending_backup_commits = _drain_backup_staging()
         _drain_release()
         _drain_extra_release()
         _drain_and_alloc_storage_hit()
         _drain_ack_prefetch()
+        for operation, req, done, released_entry in pending_backup_commits:
+            self._finish_backup_ack(
+                operation,
+                requested_tokens=req,
+                agreed_tokens=done,
+                log_metrics=log_metrics,
+                released_entry=released_entry,
+                staging_already_released=True,
+            )
 
     def _all_reduce_storage_drain(self, data: torch.Tensor) -> None:
         """MIN-reduce a per-drain tensor over the ranks whose storage drain
@@ -4600,6 +4624,8 @@ class UnifiedRadixCache(BasePrefixCache):
         requested_tokens: Optional[int],
         agreed_tokens: int,
         log_metrics: bool,
+        released_entry=None,
+        staging_already_released: bool = False,
     ) -> None:
         """Settle one acked storage write at its agreed written prefix.
 
@@ -4613,12 +4639,17 @@ class UnifiedRadixCache(BasePrefixCache):
         page_size = self.page_size
         short = requested_tokens is not None and agreed_tokens < requested_tokens
         if self.buffer_pipeline is not None:
-            self.buffer_pipeline.finish_storage_write_ack(
-                operation.id,
-                written_pages=(
-                    None if requested_tokens is None else agreed_tokens // page_size
-                ),
+            written_pages = (
+                None if requested_tokens is None else agreed_tokens // page_size
             )
+            if staging_already_released:
+                self.buffer_pipeline.commit_storage_write_ack(
+                    released_entry, written_pages=written_pages
+                )
+            else:
+                self.buffer_pipeline.finish_storage_write_ack(
+                    operation.id, written_pages=written_pages
+                )
         else:
             self._backup_requested_tokens.pop(operation.id, None)
             entry = self.ongoing_backup.pop(operation.id, None)

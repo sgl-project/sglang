@@ -27,11 +27,12 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
 from sglang.srt.mem_cache.buffer_mode.storage_existence_cache import (
     StorageExistenceCache,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PrefetchOperation,
 )
+from sglang.srt.mem_cache.memory_pool_host import HostKVCache
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
@@ -53,9 +54,11 @@ class _SimpleHostPool:
         self.size = size
         self.logical_size = size
         self.page_size = page_size
+        self.size_per_token = 1
+        self.pool_label = "kv"
         self._free = list(range(size))
         self.shared_allocation_domain = None
-        self.anchor_entry = SimpleNamespace(host_pool=self)
+        self.anchor_entry = SimpleNamespace(name=PoolName.KV, host_pool=self)
         self.entry_map = {PoolName.KV: self.anchor_entry}
 
     def available_size(self) -> int:
@@ -134,6 +137,8 @@ def _make_buffer_cache(page_size: int = 100, pool_size: int = 1000):
 
     pipeline = BufferModePipeline.__new__(BufferModePipeline)
     pipeline._cache = cache
+    pipeline._swa_component = None
+    pipeline._further_window_components = ()
     pipeline.reset()
     cache.buffer_pipeline = pipeline
     cc.host_write_staged_tokens_fn = lambda: pipeline.write_staged_tokens_
@@ -349,6 +354,264 @@ class TestBufferModeWarmHitStarvation(CustomTestCase):
         self.assertEqual(len(pipeline.pending_hit_allocs), 0)
         self.assertEqual(cc.prefetch_buffer.qsize(), 1)
         self.assertEqual(cc.prefetch_buffer.get().request_id, "parked_300")
+
+    def test_same_tick_older_miss_does_not_erase_newly_acked_backup_belief(self):
+        """Freeing backup staging before hit allocation must not let an older
+        miss in the same drain tick erase the newly completed write's belief."""
+        cache, cc, pipeline, host_pool = _make_buffer_cache(
+            page_size=100, pool_size=400
+        )
+        # Occupy 400 tokens with an in-flight backup of parent hash "p0" (300)
+        # plus 100 unrelated tokens.
+        parent_hi = host_pool.alloc(300)
+        _other = host_pool.alloc(100)
+        self.assertEqual(host_pool.available_size(), 0)
+
+        parent_keys = ["p0", "p1", "p2"]
+        parent_snap = BufferBackupSnapshot(
+            node_id=1,
+            parent_node_id=0,
+            parent_is_root=True,
+            parent_last_hash=None,
+            hash_values=parent_keys,
+            key=RadixKey(array("q", [1] * 300)),
+            prefix_keys=None,
+        )
+        parent_intent = _UnifiedBackupIntent(
+            snapshot=parent_snap, pool=PoolName.KV, keys=list(parent_keys)
+        )
+        cache.storage_existence_cache.pool(PoolName.KV).track_inflight(parent_keys)
+        pipeline.inflight_backup_pools[1] = {PoolName.KV}
+        pipeline.ongoing_backup[77] = _UnifiedBufferBackupEntry(
+            intent=parent_intent,
+            host_indices=parent_hi,
+            aux_xfers=[],
+            lock_params=DecLockRefParams(),
+            occupied_units=300,
+            keys_by_pool={PoolName.KV: list(parent_keys)},
+        )
+        pipeline.write_staged_tokens_ = 300
+
+        # A parked hit needs the 300 tokens freed by backup 77 in the same tick.
+        parked_op = _make_hit_op(cache, pipeline, "parked_300", 300)
+        pipeline.pending_hit_allocs.append(parked_op)
+
+        # An older prefetch query missed "p0" just before backup 77 finished.
+        miss_handle = CacheRequestHandle("older_miss", 0)
+        miss_op = PrefetchOperation(miss_handle, [1] * 300)
+        miss_op.storage_hit_count = 0
+        miss_op.all_hash_values = list(parent_keys)
+        miss_op.query_pool_hit_pages = {PoolName.KV: 0}
+        miss_op.stats_requested_tokens = 300
+        miss_op.mark_terminate()
+        cache.ongoing_prefetch[miss_handle] = _OngoingPrefetch(
+            0, RadixKey(array("q", [1] * 300)), None, miss_op, None, {}
+        )
+
+        cc.ack_backup_queue.put(SimpleNamespace(id=77, completed_tokens=300))
+        cc.prefetch_hit_queue.put(miss_op)
+
+        cache._drain_storage_control_queues_impl(
+            n_storage_hit=1,
+            n_ack_prefetch=0,
+            n_backup=1,
+            n_release=0,
+            extra_release_counts={},
+            log_metrics=False,
+        )
+
+        # Parked hit reclaimed the staging in the same tick.
+        self.assertEqual(len(pipeline.pending_hit_allocs), 0)
+        self.assertEqual(cc.prefetch_buffer.qsize(), 1)
+        self.assertEqual(cc.prefetch_buffer.get().request_id, "parked_300")
+        # Parent beliefs survived the older miss in the same tick.
+        self.assertTrue(
+            cache.storage_existence_cache.pool(PoolName.KV).contains_all(parent_keys)
+        )
+        # A child depending on parent_last_hash="p2" stays covered.
+        child_state = BufferBackupState(
+            parent_node_id=1, parent_is_root=False, parent_last_hash="p2"
+        )
+        self.assertTrue(pipeline._backup_parent_covered(child_state, 2))
+
+    def test_private_pool_write_gate_includes_incoming_size_while_hit_parked(self):
+        """With 2 pages staged and a parked-hit write cap of 3 pages, a 5-page
+        incoming write must be deferred while a 1-page write still fits."""
+        cache, cc, pipeline, _ = _make_buffer_cache(page_size=100, pool_size=1000)
+        # Parked hit needs 700 tokens -> live_cap = 1000 - 0 - 700 = 300.
+        parked_op = PrefetchOperation(CacheRequestHandle("parked_700", 0), [1] * 700)
+        parked_op.storage_hit_count = 700
+        pipeline.pending_hit_allocs.append(parked_op)
+        pipeline.write_staged_tokens_ = 200
+
+        def _make_intent(nid: int, n_pages: int):
+            keys = [f"n{nid}_p{k}" for k in range(n_pages)]
+            snap = BufferBackupSnapshot(
+                node_id=nid,
+                parent_node_id=0,
+                parent_is_root=True,
+                parent_last_hash=None,
+                hash_values=keys,
+                key=RadixKey(array("q", [nid] * (n_pages * 100))),
+                prefix_keys=None,
+            )
+            return _UnifiedBackupIntent(snapshot=snap, pool=PoolName.KV, keys=keys)
+
+        large_intent = _make_intent(1, 5)
+        pipeline.pending_write_queue.append(large_intent)
+        pipeline._refresh_pending_backup_intents = lambda: {
+            intent.snapshot.node_id: BufferBackupState(
+                parent_node_id=0, parent_is_root=True, parent_last_hash=None
+            )
+            for intent in pipeline.pending_write_queue
+        }
+        pipeline._backup_parent_covered = lambda state, nid: True
+        pipeline._launch_transfers = lambda intent: (
+            torch.arange(len(intent.keys) * 100, dtype=torch.int64),
+            {PoolName.KV: list(intent.keys)},
+            [],
+        )
+        pipeline._backup_oversize = lambda kv_tokens, sizing_xfers: False
+        staged = []
+        pipeline._stage_backup_intent = lambda intent, dv, xfers, kbp: (
+            staged.append(len(intent.keys)) or True
+        )
+
+        # 200 staged + 500 incoming = 700 > live_cap (300): blocked.
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [])
+        self.assertEqual(len(pipeline.pending_write_queue), 1)
+
+        # Replace head with a 1-page write: 200 + 100 <= 300: admitted.
+        pipeline.pending_write_queue.clear()
+        pipeline.pending_write_queue.append(_make_intent(2, 1))
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [1])
+
+    def test_shared_arena_parked_hit_reserves_full_and_swa_footprint(self):
+        """On a shared Full/SWA arena, parked-hit reservation must include both
+        Full KV and SWA window tokens."""
+
+        class _FakeSharedDomain:
+            def __init__(self, cap_bytes: int):
+                self.cap_bytes = cap_bytes
+                self.used_bytes = 0
+                self.last_reserve = None
+
+            def can_fit_many_then(self, requests, reserve, *, empty=False):
+                self.last_reserve = dict(reserve)
+                req_bytes = sum(tokens for _, tokens in requests)
+                res_bytes = sum(tokens for _, tokens in reserve)
+                used = 0 if empty else self.used_bytes
+                return used + req_bytes + res_bytes <= self.cap_bytes
+
+        class _FakeSharedHostPool(HostKVCache):
+            def __init__(self, domain, label: str, size: int, page_size: int = 100):
+                self.shared_allocation_domain = domain
+                self.pool_label = label
+                self.size = size
+                self.page_size = page_size
+                self.size_per_token = 1
+
+            def backup_from_device_all_layer(self, *args):
+                pass
+
+            def init_kv_buffer(self):
+                raise NotImplementedError
+
+            def get_size_per_token(self):
+                return self.size_per_token
+
+            def load_to_device_per_layer(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def get_data_page(self, *args, **kwargs):
+                raise NotImplementedError
+
+            def get_dummy_flat_data_page(self):
+                raise NotImplementedError
+
+            def set_from_flat_data_page(self, *args):
+                raise NotImplementedError
+
+        domain = _FakeSharedDomain(cap_bytes=10000)
+        full_pool = _FakeSharedHostPool(domain, "full", size=10000, page_size=100)
+        swa_pool = _FakeSharedHostPool(domain, "swa", size=10000, page_size=100)
+        group = SimpleNamespace(
+            size=10000,
+            logical_size=10000,
+            anchor_entry=SimpleNamespace(name=PoolName.KV, host_pool=full_pool),
+            entry_map={
+                PoolName.KV: SimpleNamespace(name=PoolName.KV, host_pool=full_pool),
+                PoolName.SWA: SimpleNamespace(name=PoolName.SWA, host_pool=swa_pool),
+            },
+        )
+
+        cache, cc, pipeline, _ = _make_buffer_cache(page_size=100, pool_size=10000)
+        cc.mem_pool_host = group
+        pipeline._swa_component = SimpleNamespace(
+            pool_name=PoolName.SWA, full_window_pages=20
+        )
+
+        # Parked hit needs 60 Full pages (6000) + 20 SWA pages (2000) = 8000.
+        parked_op = PrefetchOperation(
+            CacheRequestHandle("parked_shared", 0), [1] * 6000
+        )
+        parked_op.storage_hit_count = 6000
+        parked_op.pool_transfers = [
+            PoolTransfer(
+                name=PoolName.SWA,
+                keys=[f"swa_{k}" for k in range(20)],
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        ]
+        pipeline.pending_hit_allocs.append(parked_op)
+
+        self.assertEqual(pipeline._parked_hit_units(parked_op), 8000)
+        # Live reserve includes both full=6000 and swa=2000.
+        self.assertEqual(
+            dict(pipeline._shared_live_load_reserve_requests()),
+            {"full": 6000, "swa": 2000},
+        )
+
+        # With 1500 already staged, a 1000-token write would leave only 7500 < 8000:
+        # both live_cap (10000 - 8000 = 2000) and _shared_backup_fits must reject it.
+        pipeline.write_staged_tokens_ = 1500
+        domain.used_bytes = 1500
+        snap = BufferBackupSnapshot(
+            node_id=1,
+            parent_node_id=0,
+            parent_is_root=True,
+            parent_last_hash=None,
+            hash_values=[f"w{k}" for k in range(10)],
+            key=RadixKey(array("q", [1] * 1000)),
+            prefix_keys=None,
+        )
+        pipeline.pending_write_queue.append(
+            _UnifiedBackupIntent(
+                snapshot=snap, pool=PoolName.KV, keys=[f"w{k}" for k in range(10)]
+            )
+        )
+        pipeline._refresh_pending_backup_intents = lambda: {
+            1: BufferBackupState(
+                parent_node_id=0, parent_is_root=True, parent_last_hash=None
+            )
+        }
+        pipeline._backup_parent_covered = lambda state, nid: True
+        pipeline._launch_transfers = lambda intent: (
+            torch.arange(1000, dtype=torch.int64),
+            {PoolName.KV: list(intent.keys)},
+            [],
+        )
+        staged = []
+        pipeline._stage_backup_intent = lambda intent, dv, xfers, kbp: (
+            staged.append(intent.keys) or True
+        )
+
+        pipeline.flush_pending_writes()
+        self.assertEqual(staged, [])
+        self.assertFalse(pipeline._shared_backup_fits([("full", 1000)], empty=False))
+        self.assertEqual(domain.last_reserve, {"full": 6000, "swa": 2000})
 
 
 if __name__ == "__main__":
