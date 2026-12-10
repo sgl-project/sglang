@@ -38,7 +38,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 def _static_pool_translator():
@@ -621,6 +621,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                         prefix_lens=[0, 0],
                         return_logprob=False,
                         multimodal_inputs=mm_inputs,
+                        reqs=[],
+                        has_bidir_reqs=False,
                     )
                     self.assertEqual(
                         _local_prefill_cuda_graph_vote(
@@ -662,6 +664,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             contains_mm_inputs=lambda: False,
             return_logprob=False,
             extend_prefix_lens_cpu=[8],
+            bidir_blocks=None,
         )
 
         # Prefix hits in BCG/TC-piecewise and ordinary non-MLA FullCG use the
@@ -691,6 +694,102 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         )
         forward_batch.extend_prefix_lens_cpu = [9, 1]
         self.assertFalse(runner.can_run_graph(forward_batch))
+
+    def test_bidir_blocks_force_eager_prefill_and_dp_vote(self):
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._capture_req_slots = 4
+        runner.enable_lora = False
+        runner.capture_hidden_mode = CaptureHiddenMode.NULL
+        runner.max_num_tokens = 32
+        runner.capture_num_tokens = [4]
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner.backend = SimpleNamespace()
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner._is_full_backend = False
+        runner._fa4_prefill = False
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
+        runner.has_mha_companion_layers = False
+        runner._capture_chunked_prefix = False
+
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([4]),
+            out_cache_loc=torch.arange(4),
+            seq_lens_sum=4,
+            extend_prefix_lens_cpu=[0],
+            bidir_blocks=[(2, 4)],
+        )
+        self.assertFalse(runner.can_run_graph(batch))
+        batch.bidir_blocks = None
+        self.assertTrue(runner.can_run_graph(batch))
+
+        schedule_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=lambda: 1,
+            extend_num_tokens=4,
+            input_embeds=None,
+            replace_embeds=None,
+            prefix_lens=[0],
+            return_logprob=False,
+            multimodal_inputs=None,
+            reqs=[SimpleNamespace(bidir_prefix_len=2)],
+            has_bidir_reqs=True,
+            decoding_reqs=None,
+        )
+        self.assertFalse(
+            _local_prefill_cuda_graph_vote(
+                local_batch=schedule_batch,
+                num_tokens=4,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=None,
+                model_config=None,
+            )
+        )
+        schedule_batch.reqs = [SimpleNamespace(bidir_prefix_len=-1)]
+        schedule_batch.has_bidir_reqs = False
+        self.assertTrue(
+            _local_prefill_cuda_graph_vote(
+                local_batch=schedule_batch,
+                num_tokens=4,
+                prefill_graph_runner=runner,
+                coordinated_prefill=True,
+                breakable_prefill=True,
+                spec_algorithm=None,
+                model_config=None,
+            )
+        )
+
+
+class TestExtendForwardKwargs(CustomTestCase):
+    def test_input_embeds_take_the_model_dtype(self):
+        """A fixed bfloat16 would reach the layers of a model that runs another dtype."""
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                runner = ModelRunner.__new__(ModelRunner)
+                runner.support_pp = False
+                runner.is_generation = True
+                runner.dtype = dtype
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=1,
+                    input_ids=torch.arange(2),
+                    input_embeds=torch.zeros(2, 8, dtype=torch.float32),
+                    req_pool_indices=torch.tensor([0]),
+                    seq_lens=torch.tensor([2]),
+                    out_cache_loc=torch.arange(2),
+                    seq_lens_sum=2,
+                )
+
+                kwargs = runner._extend_forward_kwargs(batch, pp_proxy_tensors=None)
+
+                self.assertEqual(kwargs["input_embeds"].dtype, dtype)
 
 
 class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):

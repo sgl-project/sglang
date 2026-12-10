@@ -13,7 +13,13 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
 
 POISON = -7
-OUTPUT_NAMES = ("accept_len", "commit_lens", "bonus", "out_tokens", "new_seq_lens")
+OUTPUT_NAMES = (
+    "num_correct_drafts",
+    "accept_lens",
+    "bonus_tokens",
+    "accept_tokens",
+    "new_seq_lens",
+)
 
 
 def _poisoned(shape, dtype, device):
@@ -30,18 +36,18 @@ def _outputs(*, bs, block_size, device, strided):
             _poisoned((bs, block_size), torch.int64, device),
         )
         return views, views
-    # int32 bonus/out_tokens behind non-unit strides, int64 lengths.
-    accept_len = _poisoned((bs,), torch.int64, device)
-    commit_lens = _poisoned((bs,), torch.int64, device)
-    bonus = _poisoned((2 * bs,), torch.int32, device)
-    out_tokens = _poisoned((block_size + 2, bs + 1), torch.int32, device)
+    # int32 bonus_tokens/accept_tokens behind non-unit strides, int64 lengths.
+    num_correct_drafts = _poisoned((bs,), torch.int64, device)
+    accept_lens = _poisoned((bs,), torch.int64, device)
+    bonus_tokens = _poisoned((2 * bs,), torch.int32, device)
+    accept_tokens = _poisoned((block_size + 2, bs + 1), torch.int32, device)
     views = (
-        accept_len,
-        commit_lens,
-        bonus[::2],
-        out_tokens.t()[:bs, 1 : 1 + block_size],
+        num_correct_drafts,
+        accept_lens,
+        bonus_tokens[::2],
+        accept_tokens.t()[:bs, 1 : 1 + block_size],
     )
-    return views, (accept_len, commit_lens, bonus, out_tokens)
+    return views, (num_correct_drafts, accept_lens, bonus_tokens, accept_tokens)
 
 
 def _apply(*, device, inputs, token_mode, mean, from_logits, strided):
@@ -55,10 +61,10 @@ def _apply(*, device, inputs, token_mode, mean, from_logits, strided):
     returned = apply_dflash_simulated_acceptance(
         candidates=candidates,
         target_predict=None if from_logits else target_predict,
-        accept_len=views[0],
-        commit_lens=views[1],
-        bonus=views[2],
-        out_tokens=views[3],
+        num_correct_drafts=views[0],
+        accept_lens=views[1],
+        bonus_tokens=views[2],
+        accept_tokens=views[3],
         simulate_acc_len=mean,
         simulate_acc_method="match-expected",
         simulate_acc_token_mode=token_mode,
@@ -82,16 +88,16 @@ class TestDFlashSimulatedAccept(CustomTestCase):
             target_predict = torch.tensor(
                 [[30, 31, 32, 33], [40, 41, 42, 43]], device=device
             )
-            accept_len = _poisoned((2,), torch.int32, device)
-            commit_lens = _poisoned((2,), torch.int32, device)
-            bonus = _poisoned((2,), torch.int64, device)
-            out_tokens = _poisoned((2, 4), torch.int64, device)
+            num_correct_drafts = _poisoned((2,), torch.int32, device)
+            accept_lens = _poisoned((2,), torch.int32, device)
+            bonus_tokens = _poisoned((2,), torch.int64, device)
+            accept_tokens = _poisoned((2, 4), torch.int64, device)
             common = dict(
                 candidates=candidates,
-                accept_len=accept_len,
-                commit_lens=commit_lens,
-                bonus=bonus,
-                out_tokens=out_tokens,
+                num_correct_drafts=num_correct_drafts,
+                accept_lens=accept_lens,
+                bonus_tokens=bonus_tokens,
+                accept_tokens=accept_tokens,
                 simulate_acc_method="match-expected",
             )
 
@@ -101,10 +107,10 @@ class TestDFlashSimulatedAccept(CustomTestCase):
                 simulate_acc_len=3.0,
                 simulate_acc_token_mode="real-draft-token",
             )
-            self.assertEqual(accept_len.tolist(), [2, 2])
-            self.assertEqual(commit_lens.tolist(), [3, 3])
-            self.assertEqual(bonus.tolist(), [32, 42])
-            self.assertEqual(out_tokens.tolist(), [[11, 12, 32, 0], [21, 22, 42, 0]])
+            self.assertEqual(num_correct_drafts.tolist(), [2, 2])
+            self.assertEqual(accept_lens.tolist(), [3, 3])
+            self.assertEqual(bonus_tokens.tolist(), [32, 42])
+            self.assertEqual(accept_tokens.tolist(), [[11, 12, 32, 0], [21, 22, 42, 0]])
 
             apply_dflash_simulated_acceptance(
                 **common,
@@ -112,10 +118,10 @@ class TestDFlashSimulatedAccept(CustomTestCase):
                 simulate_acc_len=2.0,
                 simulate_acc_token_mode="fixed",
             )
-            self.assertEqual(accept_len.tolist(), [1, 1])
-            self.assertEqual(commit_lens.tolist(), [2, 2])
-            self.assertEqual(bonus.tolist(), [100, 100])
-            self.assertEqual(out_tokens.tolist(), [[100] * 4, [100] * 4])
+            self.assertEqual(num_correct_drafts.tolist(), [1, 1])
+            self.assertEqual(accept_lens.tolist(), [2, 2])
+            self.assertEqual(bonus_tokens.tolist(), [100, 100])
+            self.assertEqual(accept_tokens.tolist(), [[100] * 4, [100] * 4])
 
             # Forced row 1 of each request; each row has a different argmax.
             logits = torch.zeros(8, 5, device=device)
@@ -127,8 +133,8 @@ class TestDFlashSimulatedAccept(CustomTestCase):
                 simulate_acc_token_mode="real-draft-token",
                 next_token_logits=logits,
             )
-            self.assertEqual(bonus.tolist(), [1, 0])
-            self.assertEqual(out_tokens.tolist(), [[11, 1, 0, 0], [21, 0, 0, 0]])
+            self.assertEqual(bonus_tokens.tolist(), [1, 0])
+            self.assertEqual(accept_tokens.tolist(), [[11, 1, 0, 0], [21, 0, 0, 0]])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
     def test_cuda_matches_eager(self):

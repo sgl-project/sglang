@@ -19,7 +19,7 @@ import msgspec
 
 from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
-from sglang.srt.managers.schedule_policy import (
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
     running_request_token_reserve,
 )
