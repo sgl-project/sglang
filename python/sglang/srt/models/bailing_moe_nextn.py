@@ -40,6 +40,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.bailing_moe import BailingMoEBlock, BailingMoEForCausalLM
 from sglang.srt.models.bailing_moe_linear import (
     BailingMoELinearDecoderLayer,
@@ -51,7 +52,6 @@ from sglang.srt.models.bailing_moe_v3 import (
 from sglang.srt.models.bailing_moe_v3 import (
     BailingMoeV3ForCausalLM,
 )
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
 
@@ -217,6 +217,13 @@ class BailingMoeForCausalLMNextN(nn.Module):
         if not _is_bailing_moe_v3_config(hf_config):
             return 0
         return BailingMoeV3ForCausalLM.num_fusable_shared_experts(hf_config)
+
+    @classmethod
+    def shared_experts_unfused_layers(cls, hf_config):
+        # The MTP layer's limits sit after the target decoder layers' entries.
+        if not _is_bailing_moe_v3_config(hf_config):
+            return ()
+        return BailingMoeV3ForCausalLM.shared_experts_unfused_layers(hf_config)
 
     def __init__(
         self,

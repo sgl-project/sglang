@@ -716,6 +716,11 @@ class TestXPUGraphMetadata(CustomTestCase):
             patch("torch.xpu.current_device", return_value=0),
             patch("sglang.srt.utils.device.empty_device_cache") as mock_empty_cache,
             patch("torch.xpu.memory_reserved", return_value=4 * gib),
+            patch("torch.xpu.memory_allocated", return_value=2 * gib),
+            patch(
+                "torch.xpu.get_device_properties",
+                return_value=SimpleNamespace(total_memory=fake_total),
+            ),
         ):
             # 1. Normal driver report (10 GiB <= 16 - 4 = 12 GiB): uses driver free.
             with patch(
@@ -734,13 +739,7 @@ class TestXPUGraphMetadata(CustomTestCase):
                 )
 
             # 3. Unsupported Sysman (RuntimeError): falls back to total_memory - reserved.
-            with (
-                patch("torch.xpu.mem_get_info", side_effect=RuntimeError("no sysman")),
-                patch(
-                    "torch.xpu.get_device_properties",
-                    return_value=SimpleNamespace(total_memory=fake_total),
-                ),
-            ):
+            with patch("torch.xpu.mem_get_info", side_effect=RuntimeError("no sysman")):
                 self.assertAlmostEqual(
                     get_available_gpu_memory("xpu", 0), 12.0, places=2
                 )

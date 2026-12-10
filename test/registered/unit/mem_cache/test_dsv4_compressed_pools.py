@@ -38,7 +38,7 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 LEGACY_FLASHMLA_LAYOUTS = tuple(
     layout for layout in KVLayout if not layout.is_packed_main_kv

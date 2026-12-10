@@ -115,6 +115,40 @@ def _check_partials(partials, inputs, window):
     torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
 
 
+def _mxfp8_cache(kc, vc):
+    """The cache as the MXFP8 pool holds it, written by the pool's store kernel: e4m3
+    data and UE8M0 scales (pages, heads_k, 32, 4, d // 32), slot t's at
+    [t % 32, t // 32]. Each 32-channel group is first scaled by 1, 2**-3 or 2**-6 at
+    random, so a scale read for the wrong slot, group or tensor is off by 8x or more
+    for two groups in three. Slots that are not keys hold e4m3 NaN. Also returns the
+    cache dequantized in float64."""
+    from sglang.kernels.ops.kvcache.mxfp8_quant_store_kv import quant_store_kv_mxfp8
+
+    pages, page, heads_k, d = kc.shape
+    groups = (pages * page, heads_k, d // 32, 32)
+    rows = []
+    for x in (kc, vc):
+        level = 2.0 ** (-3 * torch.randint(0, 3, groups[:3], device="cuda"))
+        rows.append((x.view(groups) * level[..., None]).view(-1, heads_k, d).bfloat16())
+    data = [torch.empty_like(rows[0], dtype=torch.float8_e4m3fn) for _ in rows]
+    shape = (pages, heads_k, 32, page // 32, d // 32)
+    scales = [
+        torch.zeros(shape, dtype=torch.uint8, device="cuda").view(torch.float8_e8m0fnu)
+        for _ in rows
+    ]
+    slots = torch.arange(pages * page, device="cuda")
+    quant_store_kv_mxfp8(*rows, slots, *data, *scales, page_size=page)
+    t = torch.arange(page, device="cuda")
+    exact = []
+    for x8, sf, x in zip(data, scales, (kc, vc)):
+        # The store writes a NaN row as finite codes and skips slot 0.
+        x8.view(torch.uint8)[x.view(-1, heads_k, d).isnan()] = 0x7F
+        e = sf.view(torch.uint8)[:, :, t % 32, t // 32].permute(0, 2, 1, 3).double()
+        y = x8.double().view(groups) * torch.exp2(e.reshape(*groups[:3], 1) - 127)
+        exact.append(y.view(kc.shape))
+    return [x.view(kc.shape) for x in data], scales, exact
+
+
 @hopper
 @pytest.mark.parametrize(
     "heads_q,heads_k,qlen,window,page",
@@ -136,6 +170,34 @@ def test_decode_partials_matches_reference(heads_q, heads_k, qlen, window, page)
     inputs = _attention_inputs(heads_q, heads_k, qlen, window, page)
     partials = attn.decode_partials(*inputs, SCALE, window_size_left=window)
     _check_partials(partials, inputs, window)
+
+
+@sm90
+@pytest.mark.parametrize("splits", [1, 7, 64])
+def test_mxfp8_verify_matches_reference(monkeypatch, splits):
+    """A global layer's verify (64 rows, 2 KV heads) on an MXFP8 cache dequantizes every
+    key with its own slot's scale byte for its 32 channels, K's for K and V's for V, on
+    each KV head, in wide (at 1 and 7 splits), 64-key and masked tiles alike; any split
+    count partitions them, with sequences of each kind in one batch, and no slot past a
+    sequence is read."""
+    from sglang.kernels.ops.attention import inkling2_decode_attention_sm90 as attn
+
+    # Enough SMs for any batch, so MAX_SPLITS alone sets the split count.
+    arch = types.SimpleNamespace(num_sms=1 << 16, is_sm=attn.current_arch().is_sm)
+    monkeypatch.setattr(attn, "current_arch", lambda: arch)
+    monkeypatch.setattr(attn, "MAX_SPLITS", splits)
+    qlen = 8
+    q, kc, vc, page_table, seqused, rel = _attention_inputs(12, 2, qlen, None, 128)
+    tile, wide_tile, _ = attn._verify_path(qlen, 6, None, True)
+    inner = seqused - qlen - EXTENT + 1
+    wide = inner // wide_tile >= 2 * splits
+    assert wide.any() or splits == 64  # 64 splits would need 16K interior keys
+    assert (~wide & (inner >= tile)).any() and (inner < tile).any()
+    (k8, v8), (k_scale, v_scale), (k_exact, v_exact) = _mxfp8_cache(kc, vc)
+    partials = attn.decode_partials(
+        q, k8, v8, page_table, seqused, rel, SCALE, k_scale=k_scale, v_scale=v_scale
+    )
+    _check_partials(partials, (q, k_exact, v_exact, page_table, seqused, rel), None)
 
 
 @sm90
@@ -167,11 +229,11 @@ def test_sequences_without_interior_tiles_keep_main_split(monkeypatch):
     qlen = 8
     inputs = _attention_inputs(6, 1, qlen, None, 128)
     seqused = inputs[4]
-    tile, _ = attn._verify_path(qlen, 6, None, False)
+    tile, _, _ = attn._verify_path(qlen, 6, None, False)
     has_interior = (seqused - qlen - EXTENT + 1) // tile > 0
     assert has_interior.any() and not has_interior.all()
     mixed = attn.decode_partials(*inputs, SCALE)
-    monkeypatch.setattr(attn, "_verify_path", lambda *args: (0, False))
+    monkeypatch.setattr(attn, "_verify_path", lambda *args: (0, 0, False))
     plain = attn.decode_partials(*inputs, SCALE)
     rows = (~has_interior).repeat_interleave(qlen)
     o, m, l = (x[:, rows] for x in mixed)
@@ -181,9 +243,10 @@ def test_sequences_without_interior_tiles_keep_main_split(monkeypatch):
     torch.testing.assert_close(l, l0, rtol=1e-6, atol=0)
 
 
-def test_verify_paths_only_on_hopper_with_16bit_cache(monkeypatch):
-    """The interior tiles and the bias prefetch stay off for an MXFP8 cache and on any
-    GPU but Hopper (SM120 runs this kernel too): those launches are main's."""
+def test_verify_paths_only_on_hopper(monkeypatch):
+    """The interior tiles and the bias prefetch run on Hopper for a 16-bit and an MXFP8
+    cache, the wide interior tiles only for MXFP8, and all stay off on any other GPU
+    (SM120 runs this kernel too): those launches are main's."""
     from sglang.kernels.ops.attention import inkling2_decode_attention_sm90 as attn
 
     def path(major, mxfp8):
@@ -191,9 +254,10 @@ def test_verify_paths_only_on_hopper_with_16bit_cache(monkeypatch):
         monkeypatch.setattr(attn, "current_arch", lambda: arch)
         return attn._verify_path(8, 6, None, mxfp8)
 
-    assert path(9, mxfp8=False) == (64, True)
-    assert path(9, mxfp8=True) == (0, False)
-    assert path(12, mxfp8=False) == (0, False)
+    assert path(9, mxfp8=False) == (64, 0, True)
+    assert path(9, mxfp8=True) == (64, 128, True)
+    assert path(12, mxfp8=False) == (0, 0, False)
+    assert path(12, mxfp8=True) == (0, 0, False)
 
 
 def test_main_path_shapes_skip_the_sm_check(monkeypatch):
@@ -207,7 +271,8 @@ def test_main_path_shapes_skip_the_sm_check(monkeypatch):
 
     monkeypatch.setattr(attn, "current_arch", no_arch)
     for qlen, window in ((1, None), (8, 1023), (2, None), (11, None)):
-        assert attn._verify_path(qlen, 6, window, False) == (0, False)
+        for mxfp8 in (False, True):
+            assert attn._verify_path(qlen, 6, window, mxfp8) == (0, 0, False)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,11 @@ from unittest.mock import Mock, patch, sentinel
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()
 
@@ -20,7 +24,7 @@ from sglang.srt.managers.req import Req  # noqa: E402
 from sglang.srt.rust_server import server as server_module  # noqa: E402
 from sglang.srt.rust_server.server import RustServer  # noqa: E402
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # The Rust frontend decodes these headers and renders their `meta_info` keys
 # (rust/sglang-server/src/api_server/core/frame.rs); they must match Python.
@@ -139,8 +143,7 @@ def build_rust_frame_metadata_fixture() -> dict:
     `sglang:cached_tokens_total` increments by `cache_source` its metrics
     collector records for each request of the cache-tier batches.
     Regenerate the fixture with ``json.dump(build_rust_frame_metadata_fixture(),
-    f, indent=2)`` after changing either side."""
-    from sglang.srt.disaggregation.mode import DisaggregationMode
+    f, indent=2)`` under ``published_topology()`` after changing either side."""
     from sglang.srt.managers.io_struct import AbortReq
     from sglang.srt.managers.scheduler_components.output_streamer import (
         SchedulerOutputStreamer,
@@ -274,7 +277,6 @@ def build_rust_frame_metadata_fixture() -> dict:
                 server_args=SimpleNamespace(enable_lmcache=False),
                 is_generation=True,
                 spec_algorithm=SpeculativeAlgorithm.NONE,
-                disaggregation_mode=DisaggregationMode.NULL,
                 skip_tokenizer_init=False,
                 enable_hicache_storage=lambda: storage_attached,
             )
@@ -404,7 +406,6 @@ def build_rust_frame_metadata_fixture() -> dict:
                 ),
                 is_generation=True,
                 spec_algorithm=SpeculativeAlgorithm.EAGLE,
-                disaggregation_mode=DisaggregationMode.NULL,
                 skip_tokenizer_init=False,
                 enable_hicache_storage=lambda: False,
                 rust_server=rust_server,
@@ -742,7 +743,7 @@ def launch_context(server_cls, cores=(None, None), disagg=None):
         ),
         patch.object(server_cls, "_partition_cores", return_value=cores),
         # A mock server would report a startup failure and signal the parent.
-        patch.object(server_cls, "_watch_startup_failure"),
+        patch.object(server_cls, "_watch_fatal_failure"),
         patch.object(
             server_module,
             "get_mm",
@@ -1141,6 +1142,62 @@ class TestRustServerExtension(CustomTestCase):
         )
         scheduler.output_streamer.release_detokenize_state.assert_called_once_with(req)
 
+    def test_an_ext_goes_to_the_subclass_or_fails_the_request(self):
+        """An ``ext`` buffer is for an embedding package's ``_admit_ext``,
+        which gets its exact bytes, once the other buffers are attached, and
+        returns the request to admit; the base server fails the request rather
+        than serve it without one."""
+        import msgspec
+        import numpy as np
+
+        from sglang.srt.managers.io_struct import (
+            TokenizedGenerateReqInput,
+            msgpack_encode,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        header = msgpack_encode(
+            TokenizedGenerateReqInput(
+                rid="r1",
+                input_text="t",
+                input_ids=None,
+                input_embeds=None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(),
+                return_logprob=False,
+                logprob_start_len=0,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+            )
+        )
+        ext = msgspec.msgpack.encode({"k": False})
+        buffers = {
+            "input_ids": np.array([1, 2], dtype=np.int64),
+            "ext": np.frombuffer(ext, dtype=np.uint8),
+        }
+
+        class ReadsExt(RustServer):
+            def _admit_ext(self, obj, ext):
+                self.seen = (obj, ext)
+                return sentinel.admitted
+
+        reader = ReadsExt(Mock(), http_port=0)
+        self.assertIs(reader._admit(header, buffers), sentinel.admitted)
+        obj, seen = reader.seen
+        self.assertEqual(seen, ext)
+        self.assertEqual(list(obj.input_ids), [1, 2])
+        reader.server.push_error.assert_not_called()
+
+        server = RustServer(Mock(), http_port=0)
+        message = "the request carries an ext buffer this server does not read"
+        with self.assertRaisesRegex(RuntimeError, message):
+            server._admit(header, buffers)
+        server.server.push_error.assert_called_once_with(
+            "r1", f"invalid request: {message}"
+        )
+
     def test_mixed_logprob_batch_frame(self):
         """In a batch where only some rows carry each logprob family, every row
         reads back its own cells from the frame (`for_each_chunk`'s column
@@ -1257,7 +1314,7 @@ class TestRustServerExtension(CustomTestCase):
         self.assertEqual(len(msgspec.msgpack.decode(header)), 6)
 
     def test_frame_metadata_fixture_matches_python(self):
-        with open(RUST_FRAME_METADATA_FIXTURE) as f:
+        with open(RUST_FRAME_METADATA_FIXTURE) as f, published_topology():
             self.assertEqual(json.load(f), build_rust_frame_metadata_fixture())
         with open(RUST_CUSTOMIZED_INFO_FIXTURE) as f:
             self.assertEqual(json.load(f), build_rust_customized_info_fixture())

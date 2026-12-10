@@ -180,6 +180,9 @@ class ForwardMetadata:
     lean_locks: Optional[torch.Tensor] = None
     # One int32, set by get_num_kv_splits when the decode seq lens are uneven
     uneven_batch: Optional[torch.Tensor] = None
+    # Per-sequence block-bidirectional (state end, question end) int32 pairs,
+    # (-1, -1) = causal; extend only
+    block_boundaries: Optional[torch.Tensor] = None
 
     @property
     def swa_out_cache_loc(self) -> Optional[torch.Tensor]:
@@ -827,6 +830,19 @@ class TritonAttnBackend(AttentionBackend):
             return self.target_verify_num_tokens_per_req
         return spec_info.num_tokens_per_req
 
+    def _draft_extend_num_tokens_per_req(
+        self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
+    ) -> int:
+        # The runner stamps its width (draft tokens plus any front rows); unset
+        # falls back to V2's num_draft_tokens (num_steps+1 only equals it at topk 1).
+        if spec_info is None or spec_info.num_tokens_per_req <= 0:
+            return (
+                self.num_draft_tokens
+                if forward_mode.is_draft_extend_v2()
+                else self.speculative_num_steps + 1
+            )
+        return spec_info.num_tokens_per_req
+
     def _update_target_verify_buffers(
         self,
         plan: IterationIds,
@@ -903,12 +919,8 @@ class TritonAttnBackend(AttentionBackend):
     ):
         """Fill QO + KV cuda-graph buffers for draft_extend mode."""
         seq_lens = seq_lens[:bs]
-        # V2 draft-extend fills num_draft_tokens per req; num_steps+1 only equals
-        # that when topk == 1.
-        num_tokens_per_req = (
-            self.num_draft_tokens
-            if forward_mode.is_draft_extend_v2()
-            else self.speculative_num_steps + 1
+        num_tokens_per_req = self._draft_extend_num_tokens_per_req(
+            forward_mode, spec_info
         )
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
@@ -1292,6 +1304,15 @@ class TritonAttnBackend(AttentionBackend):
 
         self._set_window_write_ids(forward_batch, windows)
 
+        block_boundaries = None
+        if (
+            forward_batch.forward_mode.is_extend_without_speculative()
+            and forward_batch.bidir_blocks is not None
+        ):
+            block_boundaries = torch.tensor(
+                forward_batch.bidir_blocks, dtype=torch.int32, device=self.device
+            )
+
         self.forward_metadata = ForwardMetadata(
             attn_logits,
             attn_lse,
@@ -1309,6 +1330,7 @@ class TritonAttnBackend(AttentionBackend):
             lean_Op=lean_Op,
             lean_locks=lean_locks,
             uneven_batch=uneven_batch,
+            block_boundaries=block_boundaries,
         )
 
     def init_cuda_graph_state(
@@ -1523,10 +1545,8 @@ class TritonAttnBackend(AttentionBackend):
                 # build qo_indptr above, else the extend kernel grid is too small
                 # for topk > 1 (num_draft_tokens > num_steps+1) and drops query
                 # blocks.
-                max_extend_len=(
-                    self.num_draft_tokens
-                    if forward_mode.is_draft_extend_v2()
-                    else self.speculative_num_steps + 1
+                max_extend_len=self._draft_extend_num_tokens_per_req(
+                    forward_mode, spec_info
                 ),
                 num_kv_splits=None,
                 kv_indptr=self.kv_indptr[: bs + 1],
@@ -1650,6 +1670,7 @@ class TritonAttnBackend(AttentionBackend):
             self.use_dense_fp8_chunked_prefill
             and forward_batch.attn_attend_prefix_cache is not None
             and self.forward_metadata.custom_mask is None
+            and self.forward_metadata.block_boundaries is None
             and q.dtype == torch.float8_e4m3fn
             and k.dtype == torch.float8_e4m3fn
             and v.dtype == torch.float8_e4m3fn
@@ -2054,6 +2075,14 @@ class TritonAttnBackend(AttentionBackend):
         if _is_hip and layer.window_anchor_at_start:
             kv_indptr, kv_indices = _hip.anchored_window_kv(self, layer, forward_batch)
             sliding_window_size, window_kv_offsets = -1, None
+        if self.forward_metadata.block_boundaries is not None and (
+            not causal
+            or sliding_window_size > 0
+            or (_is_hip and layer.window_anchor_at_start)
+        ):
+            raise NotImplementedError(
+                "Block-bidirectional attention requires causal full-attention layers."
+            )
 
         if layer.k_scale is not None and layer.v_scale is not None:
             k_descale = layer.k_scale_float
@@ -2204,6 +2233,8 @@ class TritonAttnBackend(AttentionBackend):
     def _forward_extend_kernel(self, layer, *args, **kwargs):
         if self.dllm_attention is not None:
             return self.dllm_attention.forward_extend(layer, *args, **kwargs)
+        if self.forward_metadata.block_boundaries is not None:
+            kwargs["block_boundaries"] = self.forward_metadata.block_boundaries
         return self.extend_attention_fwd(*args, **kwargs)
 
     def _dense_one_shot_kv_indptr_for(self, forward_batch: ForwardBatch):
@@ -2237,6 +2268,10 @@ class TritonAttnBackend(AttentionBackend):
         # Guarded rather than silently fallen back on: dropping to
         # extend_attention_fwd with a longer-than-q k/v would read the wrong
         # rows and quietly return wrong numbers.
+        if self.forward_metadata.block_boundaries is not None:
+            raise NotImplementedError(
+                "Triton dense one-shot prefill does not support block-bidirectional masks"
+            )
         if sinks is not None or score_mod is not None:
             raise NotImplementedError(
                 "Triton dense one-shot prefill does not support sinks/score_mod"
