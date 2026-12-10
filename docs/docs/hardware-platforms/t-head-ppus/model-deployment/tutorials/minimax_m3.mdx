@@ -41,7 +41,7 @@ Triton on PPU; its performance is still being optimized.
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
 mode, and workload. For parameter details, see
-[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#parameter-reference); for
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
 recommended configurations for each deployment scenario, see [Best practices](#best-practices).
 </Note>
 
@@ -105,16 +105,21 @@ NAME=sglang-ppu
 docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
 
 docker run -itd --shm-size=8g --name ${NAME} \
---privileged=true --net=host \
---device=/dev/infiniband \
---ipc=host \
---device=/dev/alixpu_ctl \
---device=/dev/alixpu \
---ulimit memlock=-1 \
---ulimit stack=67108864 \
---init --pid=host \
---entrypoint=bash \
-pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+    --privileged \
+    -e HOST_HOSTNAME=$(hostname) \
+    --network=host \
+    --device=/dev/alixpu_ctl \
+    --device=/dev/alixpu \
+    --ipc=host \
+    --shm-size=8g \
+    --ulimit memlock=-1 \
+    --ulimit stack=67108864 \
+    --init \
+    --pid=host \
+    --volume /path/to/models:/models \
+    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "${NAME}" bash
 ```
 
 <Tip>
@@ -198,8 +203,8 @@ For performance data and benchmark commands, see [Performance Testing on T-Head 
 python3 -m sglang.bench_serving \
   --backend sglang \
   --dataset-name random \
-  --random-input 4096 \
-  --random-output 1500 \
+  --random-input-len 4096 \
+  --random-output-len 1500 \
   --random-range-ratio 1 \
   --num-prompts 128 \
   --host 127.0.0.1 --port 9985 \

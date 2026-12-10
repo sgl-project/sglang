@@ -14,9 +14,6 @@ SGLang-for-SAIL supports the following standard quantization schemes (maintained
 - per-token/per-channel w8a8-fp8 (fp8 channel-wise)
 - mxfp4-fp8
 
-| Scheme | Description |
-| --- | --- | --- |
-
 - **w8a8-int8**: the current version is heavily optimized for per-token/per-channel w8a8-int8; T-Head provides pre-quantized INT8 models for download.
 - **w4a8-int8**: compresses MoE weights from int8 to int4 and dequantizes to int8 inside the kernel at runtime; requires T-Head pre-quantized w4a8-int8 models.
 - **fp8 channel-wise**: open-source models mostly use block-wise fp8; T-Head adds channel-wise fp8 quantized models and kernel support, with better performance on ZhenWu M890.
@@ -34,9 +31,8 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
     <tr>
       <th>Quantization scheme</th>
       <th>Layer type</th>
-      <th>M890 Supported</th>
       <th>ZhenWu 810E Supported</th>
-      <th>Status</th>
+      <th>ZhenWu M890 Supported</th>
       <th>Diffusion models</th>
     </tr>
   </thead>
@@ -46,7 +42,6 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td>Linear</td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>Not validated on PPU</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
     </tr>
     <tr>
@@ -54,7 +49,6 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td>Linear</td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>Not validated on PPU</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
     </tr>
     <tr>
@@ -62,13 +56,11 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td>Linear</td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>Not validated on PPU</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
     </tr>
     <tr>
       <td>MXFP8 (<a href="https://github.com/sgl-project/sglang/pull/20922">Diffusion</a>, <a href="https://github.com/sgl-project/sglang/pull/22352">LLM dense</a>)</td>
       <td>Linear</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
@@ -77,14 +69,12 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td><a href="https://github.com/sgl-project/sglang/pull/22338">MXFP4</a></td>
       <td>Linear</td>
       <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/23650">MXFP4 W4A8</a></td>
       <td>Linear</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
@@ -93,7 +83,6 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td><a href="https://github.com/sgl-project/sglang/pull/30318">MXFP4 W4A8 (ModelSlim)</a></td>
       <td>MoE</td>
       <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
     </tr>
@@ -101,14 +90,12 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td><a href="https://github.com/sgl-project/sglang/pull/23795">MXFP4 W4A4</a></td>
       <td>Linear</td>
       <td><strong style={{color: 'red'}}>x</strong></td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'blue'}}>WIP</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/30319">MXFP4 W4A4 (ModelSlim)</a></td>
       <td>MoE</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
@@ -118,7 +105,6 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td>MoE</td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>Not validated on PPU</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
     </tr>
     <tr>
@@ -126,7 +112,6 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td>MoE</td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>Not validated on PPU</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
     </tr>
     <tr>
@@ -134,13 +119,11 @@ SGLang supports **mix-bits** quantization (independently defines and loads each 
       <td>MoE</td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
-      <td><strong style={{color: 'orange'}}>Not validated on PPU</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
     </tr>
     <tr>
       <td><a href="https://github.com/sgl-project/sglang/pull/20922">MXFP8</a> (LLM MoE)</td>
       <td>MoE</td>
-      <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
       <td><strong style={{color: 'green'}}>√</strong></td>
       <td><strong style={{color: 'red'}}>x</strong></td>
@@ -349,7 +332,7 @@ Compressed-tensors (LLM Compressor) on T-Head support:
 ```bash Command
 python3 -m sglang.launch_server \
     --model-path Qwen3-14B-Q4_K_M.gguf \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.7 --tp-size 2
 ```
@@ -359,7 +342,7 @@ python3 -m sglang.launch_server \
 ```bash Command
 python3 -m sglang.launch_server \
     --model-path Qwen3-30B-A3B-Q4_K_M.gguf \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.8 --tp-size 2
 ```
@@ -380,7 +363,7 @@ LLM dense W8A8 MXFP8 Linear support on T-Head was added in [PR #22352](https://g
 python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
     --quantization mxfp8 \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.8 --tp-size 1
 ```
@@ -390,7 +373,7 @@ python3 -m sglang.launch_server \
 ```bash Command
 python3 -m sglang.launch_server \
     --model-path /path/to/Qwen3-8B-W8A8-MXFP8 \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.8 --tp-size 1
 ```
@@ -413,7 +396,7 @@ LLM MoE W8A8 MXFP8 (FusedMoE) support builds on the dense MXFP8 path.
 python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-30B-A3B \
     --quantization mxfp8 \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.8 --tp-size 1
 ```
@@ -423,7 +406,7 @@ python3 -m sglang.launch_server \
 ```bash Command
 python3 -m sglang.launch_server \
     --model-path /path/to/Qwen3-30B-A3B-W8A8-MXFP8 \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.8 --tp-size 1
 ```
@@ -446,7 +429,7 @@ LLM dense W4A8 (MXFP4 4-bit weights + MXFP8 8-bit activations) Linear support wa
 python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
     --quantization mxfp_w4a8 \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.8 --tp-size 1
 ```
@@ -466,7 +449,7 @@ SGLang auto-detects offline ModelSlim `W4A8_MXFP` MoE checkpoints from `quant_mo
 MODEL_PATH=/path/to/w4a8-mxfp4-moe-model
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --tp-size 1
 ```
@@ -485,7 +468,7 @@ LLM dense W4A4 (MXFP4 4-bit weights + 4-bit activations) Linear support was adde
 python3 -m sglang.launch_server \
     --model-path Qwen/Qwen3-8B \
     --quantization mxfp4 \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --mem-fraction-static 0.8 --tp-size 1
 ```
@@ -509,7 +492,7 @@ SGLang auto-detects offline ModelSlim `W4A4_MXFP4` MoE checkpoints from `quant_m
 MODEL_PATH=/path/to/w4a4-mxfp4-moe-model
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" \
-    --device ppu --attention-backend fa3 \
+    --attention-backend fa3 \
     --host 0.0.0.0 --port 30000 \
     --tp-size 1
 ```
@@ -630,7 +613,9 @@ msModelSlim saves quantized Wan2.2 weights in the original Wan format. Convert t
 
 ```bash Command
 python python/sglang/multimodal_gen/tools/wan_repack.py \
-  --input-path /path/to/wan2_2_mxfp8_weights \
+  --model-type Wan2.2-T2V-A14B \
+  --original-model-path /path/to/Wan2.2-T2V-A14B-Diffusers \
+  --quant-path /path/to/wan2_2_mxfp8_weights \
   --output-path /path/to/wan2_2_mxfp8_diffusers
 ```
 

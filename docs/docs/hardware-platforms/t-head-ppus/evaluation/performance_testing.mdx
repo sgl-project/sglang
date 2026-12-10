@@ -132,7 +132,7 @@ Benchmarking summary:
 │ TPOT (ms)                  │       43.10 │
 │ ITL (ms)                   │       43.12 │
 │ ── Tokens ──               │             │
-│ Avg Ipput Tokens           │     1024.00 │
+│ Avg Input Tokens           │     1024.00 │
 │ Avg Output Tokens          │     1024.00 │
 │ Output Throughput (tok/s)  │      229.24 │
 │ Total Throughput (tok/s)   │      458.49 │
@@ -149,7 +149,7 @@ Percentile results:
 │ TTFT (ms)      │  138.12 │  142.07 │  426.17 │  426.87 │  783.67 │  785.26 │  786.85 │  787.97 │  787.97 │
 │ ITL (ms)       │   41.84 │   42.14 │   42.22 │   42.36 │   42.57 │   42.80 │   42.99 │   49.24 │   49.84 │
 │ TPOT (ms)      │   42.71 │   42.71 │   42.71 │   43.05 │   43.08 │   43.43 │   43.43 │   43.71 │   43.71 │
-│ Ipput tokens   │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │
+│ Input tokens   │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │
 │ Output tokens  │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │ 1024.00 │
 │ Output (tok/s) │   22.83 │   22.83 │   22.83 │   22.83 │   23.02 │   23.03 │   23.03 │   23.03 │   23.03 │
 │ Total (tok/s)  │   45.65 │   45.65 │   45.65 │   45.65 │   46.05 │   46.05 │   46.05 │   46.05 │   46.05 │
@@ -211,7 +211,7 @@ synthetic_config = {
     "RequestCount": 10,
     "TrustRemoteCode": False,
     "StringConfig" : {
-        "Ipput" : {
+        "Input" : {
             "Method": "uniform",
             "Params": {"MinValue": 1, "MaxValue": 200}
         },
@@ -247,7 +247,7 @@ Example output (for illustration only — actual results depend on your hardware
 ├──────────────────────────┼─────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────┤
 │ ITL                      │ total   │ 38.7 ms         │ 0.0 ms          │ 156.5 ms        │ 38.9 ms         │ 39.0 ms         │ 39.2 ms         │ 117.1 ms        │ 10  │
 ├──────────────────────────┼─────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────┤
-│ IpputTokens              │ total   │ 123.4           │ 34.0            │ 228.0           │ 130.5           │ 170.5           │ 217.2           │ 226.92          │ 10  │
+│ InputTokens              │ total   │ 123.4           │ 34.0            │ 228.0           │ 130.5           │ 170.5           │ 217.2           │ 226.92          │ 10  │
 ├──────────────────────────┼─────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────┤
 │ OutputTokens             │ total   │ 92.1            │ 69.0            │ 100.0           │ 95.0            │ 99.75           │ 100.0           │ 100.0           │ 10  │
 ├──────────────────────────┼─────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────┤
@@ -270,13 +270,13 @@ Example output (for illustration only — actual results depend on your hardware
 ├──────────────────────────┼─────────┼──────────────────┤
 │ Request Throughput       │ total   │ 2.395 req/s      │
 ├──────────────────────────┼─────────┼──────────────────┤
-│ Total Ipput Tokens       │ total   │ 1234             │
+│ Total Input Tokens       │ total   │ 1234             │
 ├──────────────────────────┼─────────┼──────────────────┤
 │ Prefill Token Throughput │ total   │ 299.8329 token/s │
 ├──────────────────────────┼─────────┼──────────────────┤
 │ Total Generated Tokens   │ total   │ 921              │
 ├──────────────────────────┼─────────┼──────────────────┤
-│ Ipput Token Throughput   │ total   │ 295.5371 token/s │
+│ Input Token Throughput   │ total   │ 295.5371 token/s │
 ├──────────────────────────┼─────────┼──────────────────┤
 │ Output Token Throughput  │ total   │ 220.5751 token/s │
 ├──────────────────────────┼─────────┼──────────────────┤
@@ -293,7 +293,7 @@ SGLang's built-in `bench_serving` requires no extra installation. Make sure the 
 <Note>See the [Bench Serving Guide](/docs/developer_guide/bench_serving) for all backends, datasets, and advanced options.</Note>
 
 ```shell Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.serving \
   --backend sglang-oai \
   --base-url http://127.0.0.1:30000 \
   --model Qwen/Qwen2.5-7B-Instruct \
@@ -328,7 +328,7 @@ Total input text tokens:                 102400
 Total generated tokens:                  51200
 Total generated tokens (retokenized):    51195
 Request throughput (req/s):              2.10
-Ipput token throughput (tok/s):          2155.35
+Input token throughput (tok/s):          2155.35
 Output token throughput (tok/s):         1077.68
 Peak output token throughput (tok/s):    1587.00
 Peak concurrent requests:                64
@@ -403,11 +403,11 @@ The output format is **hardcoded in `bench_serving.py`**. All formatting decisio
     <tr><td><code>Total generated tokens</code></td><td>Total number of output tokens actually generated by the server (server-side tokenizer count).</td><td>Integer, no decimal places</td></tr>
     <tr><td><code>Total generated tokens (retokenized)</code></td><td>Output text re-tokenized by the client using its own tokenizer. A large discrepancy indicates tokenizer mismatch or special tokens in output.</td><td>Integer, no decimal places</td></tr>
     <tr><td><code>Request throughput (req/s)</code></td><td>Number of successful requests processed per second. Formula: <code>Successful requests / Benchmark duration (s)</code>.</td><td>2 decimal places</td></tr>
-    <tr><td><code>Ipput token throughput (tok/s)</code></td><td>Number of input tokens processed per second. Formula: <code>Total input tokens / Benchmark duration (s)</code>.</td><td>2 decimal places</td></tr>
+    <tr><td><code>Input token throughput (tok/s)</code></td><td>Number of input tokens processed per second. Formula: <code>Total input tokens / Benchmark duration (s)</code>.</td><td>2 decimal places</td></tr>
     <tr><td><code>Output token throughput (tok/s)</code></td><td>Number of output tokens generated per second. Formula: <code>Total generated tokens / Benchmark duration (s)</code>.</td><td>2 decimal places</td></tr>
     <tr><td><code>Peak output token throughput (tok/s)</code></td><td>Observed instantaneous peak output token generation rate during the test (computed over a sliding window).</td><td>2 decimal places</td></tr>
     <tr><td><code>Peak concurrent requests</code></td><td>Maximum number of requests being processed simultaneously on the server side. May exceed client-side <code>Max request concurrency</code> due to queueing.</td><td>Integer, no decimal places</td></tr>
-    <tr><td><code>Total token throughput (tok/s)</code></td><td>Sum of input and output token throughputs. Formula: <code>Ipput token throughput + Output token throughput</code>.</td><td>2 decimal places</td></tr>
+    <tr><td><code>Total token throughput (tok/s)</code></td><td>Sum of input and output token throughputs. Formula: <code>Input token throughput + Output token throughput</code>.</td><td>2 decimal places</td></tr>
     <tr><td><code>Concurrency</code></td><td>Average number of concurrent requests during the test (Little's Law). Formula: <code>Sum of all E2E latencies / Benchmark duration</code>.</td><td>2 decimal places</td></tr>
   </tbody>
 </table>
@@ -567,7 +567,7 @@ Example output (for illustration only — actual results depend on your hardware
 ├──────────────────────────┼─────────┼─────────────────┼────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼──────┤
 │ ITL                      │ total   │ 25.5 ms         │ 0.0 ms         │ 1951.1 ms       │ 18.8 ms         │ 19.7 ms         │ 37.3 ms         │ 121.8 ms        │ 1500 │
 ├──────────────────────────┼─────────┼─────────────────┼────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼──────┤
-│ IpputTokens              │ total   │ 0.0             │ 0.0            │ 0.0             │ 0.0             │ 0.0             │ 0.0             │ 0.0             │ 1500 │
+│ InputTokens              │ total   │ 0.0             │ 0.0            │ 0.0             │ 0.0             │ 0.0             │ 0.0             │ 0.0             │ 1500 │
 ├──────────────────────────┼─────────┼─────────────────┼────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼──────┤
 │ OutputTokens             │ total   │ 256.0           │ 256.0          │ 256.0           │ 256.0           │ 256.0           │ 256.0           │ 256.0           │ 1500 │
 ├──────────────────────────┼─────────┼─────────────────┼────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼─────────────────┼──────┤
@@ -590,11 +590,11 @@ Example output (for illustration only — actual results depend on your hardware
 ├─────────────────────────┼─────────┼──────────────────┤
 │ Request Throughput      │ total   │ 2.5769 req/s     │
 ├─────────────────────────┼─────────┼──────────────────┤
-│ Total Ipput Tokens      │ total   │ 0                │
+│ Total Input Tokens      │ total   │ 0                │
 ├─────────────────────────┼─────────┼──────────────────┤
 │ Total Generated Tokens  │ total   │ 384000           │
 ├─────────────────────────┼─────────┼──────────────────┤
-│ Ipput Token Throughput  │ total   │ 0.0 token/s      │
+│ Input Token Throughput  │ total   │ 0.0 token/s      │
 ├─────────────────────────┼─────────┼──────────────────┤
 │ Output Token Throughput │ total   │ 659.6808 token/s │
 ├─────────────────────────┼─────────┼──────────────────┤
@@ -611,7 +611,7 @@ Set `--dataset-name image` for image datasets. `bench_serving` will generate ran
 <Note>See the [Bench Serving Guide](/docs/developer_guide/bench_serving) for the full list of image-related flags.</Note>
 
 ```shell Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.serving \
   --backend sglang \
   --base-url http://127.0.0.1:30000 \
   --model Qwen/Qwen2.5-VL-7B-Instruct \
@@ -640,7 +640,7 @@ Total input vision tokens:               38336
 Total generated tokens:                  16384
 Total generated tokens (retokenized):    9300
 Request throughput (req/s):              0.62
-Ipput token throughput (tok/s):          1419.96
+Input token throughput (tok/s):          1419.96
 Output token throughput (tok/s):         316.68
 Peak output token throughput (tok/s):    800.00
 Peak concurrent requests:                32
@@ -702,7 +702,7 @@ evalscope perf \
 `bench_serving` is built into SGLang. Use `--backend sglang-embedding` to target the `/v1/embeddings` endpoint. Make sure the server is running with `--is-embedding` at `http://127.0.0.1:30000`.
 
 ```shell Command
-python -m sglang.bench_serving \
+python -m sglang.benchmark.serving \
   --backend sglang-embedding \
   --base-url http://127.0.0.1:30000 \
   --model Qwen/Qwen3-Embedding-8B \
@@ -728,7 +728,7 @@ Benchmark duration (s):                  31.86
 Total input tokens:                      257891
 Total input text tokens:                 257891
 Request throughput (req/s):              31.39
-Ipput token throughput (tok/s):          8094.67
+Input token throughput (tok/s):          8094.67
 Peak concurrent requests:                62
 Concurrency:                             6.67
 ----------------End-to-End Latency----------------

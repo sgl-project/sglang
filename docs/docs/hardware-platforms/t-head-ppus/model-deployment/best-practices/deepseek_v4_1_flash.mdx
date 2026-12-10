@@ -23,7 +23,6 @@ See the hardware and parallelism combinations in each section below — they dif
 
 ## Optimal Configuration
 
-
 ## 1. Model Weights
 
 | Quantization | Weights |
@@ -66,6 +65,7 @@ echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
 echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag
 ```
 </Note>
+
 <Note>
 - This only affects memory allocated afterwards, so you **must restart the server** after configuring it; starting the service right after the machine boots, while memory is still clean, yields a higher huge-page hit rate.
     - Do not set `shmem_enabled` to `force`; that forces all shmem in the system to use huge pages and may significantly increase memory usage.
@@ -78,6 +78,8 @@ w /sys/kernel/mm/transparent_hugepage/enabled        - - - - madvise
 w /sys/kernel/mm/transparent_hugepage/shmem_enabled  - - - - advise
 w /sys/kernel/mm/transparent_hugepage/defrag         - - - - defer+madvise
 ```
+
+</Note>
 
 ### How to verify
 
@@ -410,6 +412,3 @@ Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0
 ##### 3.1.4.4 Accuracy Test Results
 
 To be measured.
-
----
-</Note>

@@ -19,14 +19,14 @@ For tuned launch commands and platform-measured performance, see
 |-------------------------------|-----------------------------------------------------------------------------------------------|
 | Pipeline Parallelism | `--pp-size 2` (2-node prefill, PP2 × CP8 × EP8) |
 | Expert Parallelism | `--ep-size 32` (4-node decode) / EP8 (prefill) |
-| Context Parallelism | `--cp-size 8` |
+| Context Parallelism | `--enable-prefill-cp --attn-cp-size 8` |
 | Quantization | MXFP4 (ZhenWu M890); W8A8-INT8 (ZhenWu 810E) |
 | Speculative Decoding | `--speculative-algorithm DSPARK` (prefill nodes) |
 
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
 mode, and workload. For parameter details, see
-[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#parameter-reference); for
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
 recommended configurations for each deployment scenario, see [Best practices](#best-practices).
 </Note>
 
@@ -52,28 +52,34 @@ For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/h
 The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
 
 ```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
 docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
 
-sudo docker run --privileged -it -d \
+docker run -itd --shm-size=8g --name ${NAME} \
+    --privileged \
     -e HOST_HOSTNAME=$(hostname) \
     --network=host \
-    --device=/dev/infiniband \
-    --ipc=host \
     --device=/dev/alixpu_ctl \
     --device=/dev/alixpu \
-    --shm-size=128g \
+    --ipc=host \
+    --shm-size=8g \
     --ulimit memlock=-1 \
     --ulimit stack=67108864 \
     --init \
     --pid=host \
     --volume /path/to/models:/models \
-    --name <your-docker-name> \
     pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "${NAME}" bash
 ```
 
 <Tip>
-- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the container, for example: `-v /path/to/models:/models`.
-- Replace `<your-docker-name>` with your own container name.
+- If the model weights have already been downloaded to a shared directory, mount the model path into the container, for example: `--volume /path/to/models:/models`.
 </Tip>
 
 ## Online service deployment
@@ -114,6 +120,13 @@ For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head
 ## Performance
 
 For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing) and the benchmark commands on the
+[DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro) page.
+
+## Best practices
+
+### Best practice configuration reference
+
+For complete optimal configurations with deployment scripts and benchmark commands, see the
 [DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro) page.
 
 ## Performance tuning

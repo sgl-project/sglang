@@ -26,7 +26,8 @@ performance numbers (measured 2026-11-23).
 | Tensor Parallelism            | `--tp-size 2` (BF16 on ZhenWu 810E)                                                           |
 | Quantization                  | BF16 on ZhenWu 810E; FP8 on ZhenWu M890                                                       |
 | Attention Backend             | `--attention-backend fa3`                                                                     |
-| Speculative Decoding          | `--reasoning-parser qwen3 \`<br/>`--speculative-algorithm NEXTN \`<br/>`--speculative-num-steps 3 \`<br/>`--speculative-eagle-topk 1 \`<br/>`--speculative-num-draft-tokens 4` |
+| Reasoning Parser              | `--reasoning-parser qwen3`                                                                    |
+| Speculative Decoding          | `--speculative-algorithm NEXTN \`<br/>`--speculative-num-steps 3 \`<br/>`--speculative-eagle-topk 1 \`<br/>`--speculative-num-draft-tokens 4` |
 | Mamba Radix Cache             | `--mamba-radix-cache-strategy extra_buffer`                                                   |
 | CUDA Graph (prefill)          | `--cuda-graph-backend-prefill=disabled` (recommended for this model)                          |
 | CPU Affinity                  | `export SGLANG_SET_CPU_AFFINITY=1`                                                            |
@@ -34,7 +35,7 @@ performance numbers (measured 2026-11-23).
 <Note>
 The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
 mode, and workload. For parameter details, see
-[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#parameter-reference); for
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
 recommended configurations for each deployment scenario, see [Best practices](#best-practices).
 </Note>
 
@@ -80,23 +81,30 @@ Ensure sufficient disk space before pulling images. The Docker image requires at
 The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
 
 ```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
 docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
 
-sudo docker run --privileged -it -d \
+docker run -itd --shm-size=8g --name ${NAME} \
+    --privileged \
     -e HOST_HOSTNAME=$(hostname) \
     --network=host \
-    --device=/dev/infiniband \
-    --ipc=host \
     --device=/dev/alixpu_ctl \
     --device=/dev/alixpu \
-    --shm-size=128g \
+    --ipc=host \
+    --shm-size=8g \
     --ulimit memlock=-1 \
     --ulimit stack=67108864 \
     --init \
     --pid=host \
     --volume /path/to/models:/models \
-    --name <your-docker-name> \
     pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "${NAME}" bash
 ```
 
 <Tip>
@@ -171,8 +179,8 @@ For performance data and benchmark commands, see [Performance Testing on T-Head 
 python3 -m sglang.bench_serving \
   --backend sglang \
   --dataset-name random \
-  --random-input 4096 \
-  --random-output 1500 \
+  --random-input-len 4096 \
+  --random-output-len 1500 \
   --random-range-ratio 1 \
   --num-prompts 128 \
   --host 127.0.0.1 --port 30000 \

@@ -41,46 +41,48 @@ pre-commit run --all-files
 
 ## Run and add tests
 
-All PPU tests are end-to-end (E2E) and require launching a server with real model weights.
-Tests live under [`test/registered/ppu/`](https://github.com/sgl-project/sglang/tree/main/test/registered/ppu), organized by model type and functionality:
+PPU tests live under [`test/ppu/`](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23/test/ppu). The `e2e/` tests launch a server with real model weights; `module/` and `unit/` cover individual kernels, hooks, and utilities.
 
-```
-ppu-sdk/
-├── llm_models/          # Per-model inference accuracy
-├── vlm_models/          # Vision-language models
-├── embedding_models/    # Embedding model tests
-├── rerank_models/       # Reranker model tests
-├── reward_models/       # Reward model tests
-├── interface/           # API correctness, function calling
-├── basic_function/      # Cache, sampling, quantization, etc.
-└── test_ppu_memory_consumption.py
+```text
+test/ppu/
+├── e2e/                         # End-to-end serving tests per model/feature
+├── module/                      # Module-level tests (MoE, DSA, DeepEP hooks)
+├── unit/                        # Unit tests (kernels, quantization metadata)
+├── recipes/                     # CI recipes
+├── golden/                      # Golden outputs
+├── policy/                      # CI policy definitions
+├── test_kda_replayssm_pool.py
+├── test_kda_pla_replayssm.py
+├── AUTHORING.md
+└── README.md
 ```
 
 ### Adding a test
 
-See the sampling backend tests under [`test/registered/ppu/basic_function/backends/`](https://github.com/sgl-project/sglang/tree/main/test/registered/ppu/basic_function/backends) for a complete example. Key steps:
+See the e2e tests under [`test/ppu/e2e/`](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23/test/ppu/e2e) for complete examples. Key steps:
 
-1. Place your test file in the appropriate directory under `test/registered/ppu/`.
+1. Place your test file in the appropriate directory under `test/ppu/`.
 2. Extend `CustomTestCase` (from `sglang.test.test_utils`) for CI retry support.
 3. Launch server with `popen_launch_server()` in `setUpClass` and clean up with `kill_process_tree()` in `tearDownClass`.
 4. Register your test with `register_ppu_ci()`:
    ```python
    from sglang.test.ci.ci_register import register_ppu_ci
-   register_ppu_ci(est_time=400, suite="stage-b-test-1-ppu-a3", nightly=False)
-   register_ppu_ci(est_time=400, suite="nightly-1-ppu-a3", nightly=True)
+   register_ppu_ci(est_time=400, suite="stage-a-test-1-gpu-ppu")
    ```
+
+   `stage-a-test-1-gpu-ppu` is the only per-commit PPU suite; there is no `stage-b` PPU suite.
 
 ### Running tests locally
 
 ```bash
-pytest test/registered/ppu/llm_models/test_ppu_qwen3_0_6b.py -v
+pytest test/ppu/e2e/test_deepseek_v4_flash_w8a8_int8_ppu.py -v
 ```
 
-For detailed instructions, refer to [test/README.md](https://github.com/sgl-project/sglang/tree/main/test/README.md).
+For detailed instructions, refer to [test/README.md](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23/test/README.md) and the PPU CI matrix in [test/ppu/README.md](https://github.com/t-head/sglang-for-sail/tree/release/v0.5.23/test/ppu/README.md).
 
 ### Register models for CI
 
-If you need to use a model that is not in the PPU CI model list of the test framework in the [SGLang-for-SAIL repository](https://github.com/flytiger-eco/sglang-for-sail). Follow these steps:
+If you need to use a model that is not in the PPU CI model list of the test framework in the [SGLang-for-SAIL repository](https://github.com/t-head/sglang-for-sail). Follow these steps:
 
 1. Register account and upload your model to [modelscope](https://modelscope.cn/models).
 2. Make sure your model is pre-cached on the CI server and is at the path "/data/ppu-ci-share-pkking-sglang/modelscope/hub/models/{your_model_repo}/{your_model}".
@@ -123,6 +125,7 @@ Also, do not rely on the "Latency/Output throughput" from this script, as it is 
 
 GSM8K is too easy for state-of-the-art models nowadays. Please try your own more challenging accuracy tests.
 You can find additional accuracy eval examples in:
+
 - [test_eval_accuracy_large.py](https://github.com/sgl-project/sglang/blob/main/test/manual/eval/test_eval_accuracy_large.py)
 
 ## Benchmark the speed
@@ -131,25 +134,26 @@ Refer to [Benchmark and Profiling](../../../developer_guide/benchmark_and_profil
 
 ## Requesting a review for merge
 
-You can follow the pull request merge process described in [MAINTAINER.md](https://github.com/sgl-project/sglang/blob/main/.github/MAINTAINER.md).
+You can follow the pull request merge process described in [MAINTAINER.md](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/.github/MAINTAINER.md).
 You will need to work with the Merge Oncall, Codeowner, and other reviewers to get their approvals.
 Then your PR can be merged.
 
 ## How to Trigger CI Tests
 
 We have a lot of open PRs but limited CI machines, so only top and trusted contributors have permission to trigger CI tests.
-Users with permission are listed in the [CI_PERMISSIONS.json](https://github.com/sgl-project/sglang/blob/main/.github/CI_PERMISSIONS.json)
+Users with permission are listed in the [CI_PERMISSIONS.json](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/.github/CI_PERMISSIONS.json)
 
 **PR authors** can always use `/rerun-failed-ci` on their own PRs, even if they are not listed in `CI_PERMISSIONS.json`.
 
-For CI to run on a pull request, it must have the "run-ci" label. Authorized users can add the label or rerun failed tests by commenting on the PR with one of these commands:
+For CI to run on a pull request, maintainers apply a PPU workload label; a PR without one skips its PPU jobs instead of failing:
 
-- `/tag-run-ci-label`: Adds the "run-ci" label. Only **future** commits trigger CI; the current commit is unaffected. Add `nv-extra` or `amd-extra` to also apply the dedicated "run-ci-nv-extra" or "run-ci-amd-extra" label. The shared `extra` argument and "run-ci-extra" label are retired; old `extra` commands are rejected with migration guidance.
+- `run-ci-ppu` requests **Fast Sanity**: single-node `fast_sanity` policies, covering all `ZW-M890P` policies plus the `OAM-810E` core subset on routine PRs and expanding the touched `OAM-810E` models on recipe or policy changes.
+- `run-ci-ppu-nightly` requests **Model Sanity**: real weights across all runnable `ZW-M890P` and `OAM-810E` policies, with GSM8K reconciliation, a KV-cache gauge check after a flush, and the native microbench.
+- Do **not** add the upstream `run-ci` label in `t-head/sglang-for-sail` — it targets the upstream NVIDIA GPU runners. After a new push, remove and reapply the workload label to approve the current head; apply the same labels to fork PRs only after reviewing the exact revision.
 - `/rerun-failed-ci`: Reruns workflows from the latest commit with conclusion **failed, flaky, skipped, cancelled, or timed out**.
-- `/tag-and-rerun-ci`: Adds labels and retries completed unsuccessful workflows. Accepts the same hardware tier arguments, such as `/tag-and-rerun-ci nv-extra`, but retries broadly. For a hardware-specific selection, use `/run-extra-ci nv` or `/run-extra-ci amd`; use `/run-full-ci nv` or `/run-full-ci amd` to include Base. Extra and Full require exactly one `nv` or `amd` argument. Regular Base CI behavior is unchanged.
-- `/rerun-test <test-spec> [<test-spec> ...]`: Reruns one or more specific tests directly, bypassing stage boundaries. Each `<test-spec>` is pytest-style `<file>::<TestClass>[.<test_method>]` (the `::TestClass` and `.<test_method>` parts are optional). The handler resolves each spec, groups specs by their registered runner-label, and dispatches one [Rerun Test workflow](https://github.com/sgl-project/sglang/actions/workflows/rerun-test.yml) per group. Examples: `/rerun-test test_srt_endpoint.py`, `/rerun-test registered/core/test_srt_endpoint.py::TestSRTEndpoint.test_simple_decode`, `/rerun-test test_a.py test_b.py` (multiple at once).
+- `/rerun-test <test-spec> [<test-spec> ...]`: Reruns one or more specific tests directly, bypassing stage boundaries. Each `<test-spec>` is pytest-style `<file>::<TestClass>[.<test_method>]` (the `::TestClass` and `.<test_method>` parts are optional). The handler resolves each spec, groups specs by their registered runner-label, and dispatches one [Rerun Test workflow](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/.github/workflows/rerun-test.yml) per group. Examples: `/rerun-test test_srt_endpoint.py`, `/rerun-test registered/core/test_srt_endpoint.py::TestSRTEndpoint.test_simple_decode`, `/rerun-test test_a.py test_b.py` (multiple at once).
 
-If you have permission, the [Slash Command Handler](https://github.com/sgl-project/sglang/actions/workflows/slash-command-handler.yml) will run your command and react with a 👍 to your comment. It may take up to a few minutes for the reaction to appear. Here’s a usage [example](https://github.com/sgl-project/sglang/pull/14253#issuecomment-3599509302).
+If you have permission, the [Slash Command Handler](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/.github/workflows/slash-command-handler.yml) will run your command and react with a 👍 to your comment. It may take up to a few minutes for the reaction to appear. Here’s a usage [example](https://github.com/sgl-project/sglang/pull/14253#issuecomment-3599509302).
 
 To avoid spamming a PR with too many `/rerun-failed-ci` comments, you can also trigger the command by editing an existing comment and adding any suffix (e.g., `/rerun-failed-ci try again`).
 
@@ -160,7 +164,7 @@ If you don’t have permission, please ask maintainers to trigger CI for you.
 Due to CI scheduling and limited resources, higher-priority PRs may preempt running jobs. In such cases, you may need to rerun the tests.
 We apply CI rate limits to prevent abuse and ensure fair usage of our CI resources.
 
-Each CI workflow has a default limit defined in its workflow configuration file. For example, in [pr-gate.yml](https://github.com/sgl-project/sglang/blob/main/.github/workflows/pr-gate.yml), the default cooldown period is 120 minutes, and each workflow can override it via the `cool-down-minutes` input parameter:
+Each CI workflow has a default limit defined in its workflow configuration file. For example, in [pr-gate.yml](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/.github/workflows/pr-gate.yml), the default cooldown period is 120 minutes, and each workflow can override it via the `cool-down-minutes` input parameter:
 
 ```yaml
 cool-down-minutes:
@@ -169,7 +173,7 @@ cool-down-minutes:
   default: 120
 ```
 
-Users listed in [CI_PERMISSIONS.json](https://github.com/sgl-project/sglang/blob/main/.github/CI_PERMISSIONS.json) may have a per-user cooldown interval. In practice, we use the minimum of the workflow’s default window and the user-specific interval.
+Users listed in [CI_PERMISSIONS.json](https://github.com/t-head/sglang-for-sail/blob/release/v0.5.23/.github/CI_PERMISSIONS.json) may have a per-user cooldown interval. In practice, we use the minimum of the workflow’s default window and the user-specific interval.
 
 ## Code style guidance
 
@@ -192,7 +196,7 @@ Users listed in [CI_PERMISSIONS.json](https://github.com/sgl-project/sglang/blob
 
 ## How to update PPU kernels
 
-On T-Head PPUs, the PPU kernel operators are maintained **inside** the [sglang-for-sail](https://github.com/flytiger-eco/sglang-for-sail) repository (not in a separate kernel package). The ahead-of-time compiled kernels live under `python/sglang/kernels/` (build entry `python/sglang/kernels/aot/setup_ppu.py`), and the prebuilt wheels are published on the [SAIL PyPI index](https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple) as PPU-specific builds of `sglang_kernel` (for example `sglang_kernel==0.4.10+v0.1.0.ppu2.2.1`).
+On T-Head PPUs, the PPU kernel operators are maintained **inside** the [sglang-for-sail](https://github.com/t-head/sglang-for-sail) repository (not in a separate kernel package). The ahead-of-time compiled kernels live under `python/sglang/kernels/` (build entry `python/sglang/kernels/aot/setup_sail.py`), and the prebuilt wheels are published on the [SAIL PyPI index](https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple) as PPU-specific builds of `sglang_kernel` (for example `sglang_kernel==0.4.10+v0.1.0.ppu2.2.1`).
 
 ### PPU kernel workflow
 
@@ -211,6 +215,7 @@ PPU-specific wheels (DeepGEMM, FlashMLA, PLA, MSA, and others) cannot be replace
 If you want to contribute but don’t have a specific idea in mind, pick issues labeled ["good first issue" or "help wanted"](https://github.com/sgl-project/sglang/issues?q=is%3Aissue+label%3A%22good+first+issue%22%2C%22help+wanted%22). These tasks typically have lower complexity and provide an excellent introduction to the codebase.
 
 Also check out the following materials as startup guide:
+
 - [Mini-SGLang](https://github.com/sgl-project/mini-sglang) for a quick overview on the structure of sglang.
 - [Code Walk-through](https://github.com/zhaochenyang20/Awesome-ML-SYS-Tutorial/tree/main/sglang/code-walk-through) for a deeper look into SGLang’s workflow.
 - [GTC-2026 Training Lab](https://drive.google.com/file/d/1mwOZEtipNLJzrflCTodj34KhuOZEoEw5/view?usp=drive_link) for hands-on practices of how to do optimization, benchmarking, or profiling on a launched SGLang instance.

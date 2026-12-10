@@ -62,18 +62,6 @@ the recommended way to get the matched set is the Docker image.
 
 Supported operating systems (from the SAIL download center matrix): Ubuntu 24.04 (recommended), Ubuntu 22.04, Alibaba Cloud Linux 3/4, AliOS 7u2; CUDA Wrapper 13.0 (recommended), 12.8, 12.9.
 
-### Obtain SAIL SDK Image
-
-<Warning>
-Ensure sufficient disk space before pulling images. Each Docker image requires at least **30GB** of free space.
-</Warning>
-
-You can obtain the dependency of a specified version of SAIL SDK through an image. The SGLang release image builds on the SAIL base image and installs the fixed PPU wheel set (SAIL SDK 2.2.1, PyTorch 2.13.0, Ubuntu 24.04, CUDA 13.0, Python 3.12):
-
-```bash Command
-docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
-```
-
 ## Preparing the Running Environment
 
 Pick one of the two methods below based on your situation:
@@ -117,6 +105,29 @@ The SAIL SDK v2.2.1 set requires `python==3.12`. If you don't want to break
 system pre-installed python, try installing with [conda](https://github.com/conda/conda).
 
 ```bash Command
+conda create --name sglang_ppu python=3.12
+conda activate sglang_ppu
+```
+
+**Note on Anaconda repository restrictions**
+
+If you encounter an error like "Terms of Service have not been accepted" during the conda create step, the default
+Anaconda repository is blocking package downloads. To resolve this, configure a mirror (e.g., Tsinghua Open Source Mirror):
+
+```bash Command
+# Add Tsinghua mirrors
+conda config --add channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main/
+conda config --add channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge/
+conda config --set show_channel_urls yes
+conda config --remove channels defaults
+```
+
+Edit the system-level conda config to remove any hardcoded defaults, e.g., `vi ~/miniconda3/.condarc`.
+Then remove the failed environment and recreate it:
+
+```bash Command
+conda clean -i
+conda env remove -n sglang_ppu
 conda create --name sglang_ppu python=3.12
 conda activate sglang_ppu
 ```
@@ -165,13 +176,15 @@ pip install triton==3.7.1+v0.1.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifa
 pip install acext==1.1.0+v0.2.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
 ```
 
-After the installation, verify that PyTorch can compute on the PPU — it should report the device name:
+After the installation, verify that PyTorch can compute on the PPU — it should print the device name, then a small
+tensor computed on the device:
 
 ```bash Command
-python3 -c 'import torch; print(torch.cuda.get_device_name())'
+python3 -c "import torch; print(torch.cuda.get_device_name()); x = torch.arange(1, 5, dtype=torch.float32).cuda(); print(x * x)"
 ```
 
-The expected output is `ZW810E`.
+The expected output is the device name (e.g., `ZW810E`) followed by `tensor([1., 4., 9., 16.], device='cuda:0')` —
+the squares of `1, 2, 3, 4`, computed on the device.
 
 #### Installing SGLang from PyPI Index
 
@@ -194,17 +207,21 @@ The command should print `0.5.23+v0.1.0.ppu2.2.1`.
 #### Installing SGLang from Source
 
 ```bash Command
-# Download SGLang-for-SAIL v0.5.23 (release branch)
-git clone https://github.com/flytiger-eco/sglang-for-sail.git -b release/v0.5.23 --recursive
+# Download the SGLang-for-SAIL v0.5.23 source (release branch)
+git clone https://github.com/t-head/sglang-for-sail.git -b release/v0.5.23 --recursive
 cd sglang-for-sail
 
-# Build and install the PPU kernel package
-# (build entry: python/sglang/kernels/aot/setup_ppu.py; run inside the SAIL SDK environment)
+# Build and install the PPU kernel package.
+# The release build converts the native SAIL setup to the CUDA-compatible PPU
+# build with the conversion script from the Flytiger packaging repository.
 source /usr/local/PPU_SDK/envsetup.sh ppu
+git clone https://github.com/flytiger-eco/sglang-for-sail.git -b ppu_cicd_workflow /tmp/flytiger-packaging
 cd python/sglang/kernels/aot
 rm -rf build dist
-pip install scikit-build-core cmake==3.31.2 uv
-python3 setup_ppu.py bdist_wheel
+pip install scikit-build-core cmake==3.31.2
+cp pyproject_sail.toml pyproject.toml
+python3 /tmp/flytiger-packaging/scripts/cudafy_sail_sglang.py --file setup_sail.py
+python3 setup_sail.py bdist_wheel
 pip install dist/*.whl --force-reinstall
 
 # Build and install sglang
@@ -213,11 +230,14 @@ pip install setuptools_rust maturin[patchelf]
 apt update && apt install -y libssl-dev protobuf-compiler
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-# 2. Build sglang
-cd ../../
-rm -rf build dist *.egg-info
-python -m uv build --no-build-isolation --wheel -Cbuild-dir=build --color=always .
-pip install dist/*.whl --force-reinstall --no-deps
+# 2. Build sglang with the platform pyproject
+cd ../../../..
+cp python/pyproject_other.toml python/pyproject.toml
+cp README.md LICENSE python/
+rm -rf python/build python/dist python/*.egg-info
+python3 -m pip install build wheel setuptools setuptools-scm setuptools-rust
+python3 -m build --wheel --no-isolation python
+pip install python/dist/*.whl --force-reinstall --no-deps
 ```
 
 <Note>
@@ -429,6 +449,35 @@ Wait for `curl http://127.0.0.1:30000/health` to return HTTP 200 before sending 
 configurations on ZhenWu M890 and 810E, see the per-model best-practice pages.
 </Note>
 
+### Running Service For Multimodal Language Models
+
+Qwen3.8-27B is a dense hybrid GDN **vision-language** model served through the Qwen3-VL path, with the vision tower
+live on the launch command. Model weights: set `HF_TOKEN` to download automatically, or replace the model ID in
+`--model-path` with a local weights path — see [How do I provide model weights?](#how-do-i-provide-model-weights)
+in the FAQ.
+
+```bash Command
+# Select idle PPU cards (PPU_VISIBLE_DEVICES is not effective; use CUDA_VISIBLE_DEVICES)
+export CUDA_VISIBLE_DEVICES=0,1
+export SGLANG_SET_CPU_AFFINITY=1
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen3.8-27B \
+  --host 127.0.0.1 \
+  --port 30000 \
+  --tp-size 2 \
+  --mem-fraction-static 0.9 \
+  --attention-backend fa3 \
+  --mm-feature-transport cpu \
+  --enable-multimodal
+```
+
+<Note>
+`--mm-feature-transport cpu` moves multimodal feature tensors through host memory, which is the setting used in the
+validated Qwen3.8-27B best-practice configuration on ZhenWu 810E. Other multimodal models are not yet validated on
+T-Head PPUs; see [Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models) for the validated
+model list.
+</Note>
+
 ## Testing the Service
 
 Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests.
@@ -482,7 +531,26 @@ The expected output should contain "Paris".
 
 ### Multimodal Chat Completions
 
-Multimodal (vision-language) models are not yet validated on T-Head PPUs. See
+<Note>
+The image URL in the example below references an external resource (`raw.githubusercontent.com`). Make sure the server has internet access so the image can be downloaded at inference time. Alternatively, you can use a locally accessible URL or base64-encoded image data.
+</Note>
+
+```bash Command
+curl http://127.0.0.1:30000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3.8-27B",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png"}},
+        {"type": "text", "text": "Describe this image."}
+      ]
+    }]
+  }'
+```
+
+Models other than Qwen3.8-27B are not yet validated for multimodal serving on T-Head PPUs — see
 [Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models) for the validated model list.
 
 ## FAQ
