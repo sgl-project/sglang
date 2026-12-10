@@ -58,6 +58,10 @@ class AttentionType(Enum):
 
 
 class RadixAttention(nn.Module):
+    # A clean first row followed by noisy bidirectional rows (FLOW drafts).
+    # Zero preserves the backend's ordinary mask for every other model.
+    causal_anchor_block_size: int = 0
+
     def __init__(
         self,
         num_heads: int,

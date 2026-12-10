@@ -628,6 +628,58 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)
 ```
 
+### LAFA one-step drafts
+
+LAFA checkpoints use `architectures: ["LAFADraftModel"]` with the `DFLASH`
+algorithm and a `lafa_config` describing the serving configuration. They use
+the native candidate selector, rejection sampler and target-state commit path.
+FA3 draft attention gives the clean anchor a causal mask and proposal rows
+bidirectional attention.
+
+The Qwen3.8-27B LAFA B16 checkpoint is a non-thinking drafter. Render prompts
+with the target tokenizer using `enable_thinking=False` for both greedy and
+sampled requests. See [Large Flow Language Models](https://arxiv.org/abs/2610.28559).
+
+Run this command from the checkpoint directory on an H200 with BF16 weights
+and tensor parallelism one:
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen3.8-27B \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path . \
+    --speculative-num-draft-tokens 16 \
+    --tp-size 1 \
+    --dtype bfloat16 \
+    --attention-backend fa3 \
+    --speculative-draft-attention-backend fa3 \
+    --linear-attn-backend triton \
+    --enable-linear-replayssm-spec \
+    --linear-replayssm-cache-len 16 \
+    --mamba-ssm-dtype float32 \
+    --mamba-radix-cache-strategy extra_buffer \
+    --max-mamba-cache-size 64 \
+    --mem-fraction-static 0.80 \
+    --context-length 131072 \
+    --max-running-requests 8 \
+    --cuda-graph-max-bs-decode 8 \
+    --min-free-slots-delay 1 \
+    --sampling-backend flashinfer \
+    --page-size 1 \
+    --host 127.0.0.1
+```
+
+The supported configuration is one flow step, no serving self-conditioning,
+a checkpoint-owned input embedding and a shared target LM head. The draft
+block size must match the checkpoint. Other draft attention backends,
+quantized draft weights and tensor parallelism beyond TP1 are unqualified.
+
+The selector follows the request's temperature: greedy requests use argmax,
+and sampled requests use the native conditional proposal probabilities.
+LAFA draws Gaussian input noise in both cases. The target's sampling
+parameters and the native rejection sampler determine the final output
+distribution.
+
 ### Domino transformer correctors
 
 For a checkpoint with `architectures: ["DFlash2DominoDraftModel"]` and

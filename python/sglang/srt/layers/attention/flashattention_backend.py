@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.kernels.ops.attention.causal_anchor import flash_attn_with_causal_anchor
 from sglang.kernels.ops.attention.metadata import (
     draft_extend_set_metadata,
     normal_decode_set_metadata,
@@ -202,6 +203,7 @@ class FlashAttentionBackend(AttentionBackend):
 
     needs_cpu_seq_lens: bool = False
     supports_ragged_verify_graph: bool = True
+    supports_causal_draft_anchor: bool = True
 
     # Set from the pool type in __init__; the class default keeps the extend
     # metadata guard readable on instances built with __new__ (test stubs).
@@ -476,7 +478,9 @@ class FlashAttentionBackend(AttentionBackend):
     def flash_attn_varlen_func(self, *args, ver: int, **kwargs):
         return self._fa_kernels[ver][0](*args, **kwargs)
 
-    def flash_attn_with_kvcache(self, *args, ver: int, **kwargs):
+    def flash_attn_with_kvcache(
+        self, *args, ver: int, causal_anchor_block_size: int = 0, **kwargs
+    ):
         # The FP8 k/v descales are one per-layer scalar expanded over the request
         # batch (prepare_paged_mha_query), but the kernel takes one row per
         # sequence of its own call. Calls on another batch layout (the expanded
@@ -489,6 +493,14 @@ class FlashAttentionBackend(AttentionBackend):
             if k_descale.shape[0] != batch:
                 kwargs["k_descale"] = k_descale[:1].expand(batch, -1)
                 kwargs["v_descale"] = kwargs["v_descale"][:1].expand(batch, -1)
+        if causal_anchor_block_size:
+            if args or ver != 3:
+                raise NotImplementedError("Causal draft anchors require paged FA3.")
+            return flash_attn_with_causal_anchor(
+                self._fa_kernels[ver][1],
+                block_size=causal_anchor_block_size,
+                **kwargs,
+            )
         return self._fa_kernels[ver][1](*args, **kwargs)
 
     def _ver_for(self, layer: RadixAttention, *, needs_fa4: bool = False) -> int:
@@ -1882,6 +1894,22 @@ class FlashAttentionBackend(AttentionBackend):
             and self.topk > 1
             and not is_swa_layer
         )
+        if layer.causal_anchor_block_size and (
+            ver != 3
+            or cp_active
+            or self.use_mla
+            or self.fa_skip_kv_cache
+            or use_local_attn
+            or use_cascade_attn
+            or layer.is_cross_attention
+            or layer.window_anchor_at_start
+            or metadata.swa_spec_metadata is not None
+            or return_lse
+            or rel_bias is not None
+        ):
+            raise NotImplementedError(
+                "Causal draft anchors require standard paged FA3 MHA."
+            )
 
         kwargs = {}
         if layer.pack_gqa is not None:
@@ -2247,6 +2275,7 @@ class FlashAttentionBackend(AttentionBackend):
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=forward_num_splits,
                     out=_fa_out,
+                    causal_anchor_block_size=layer.causal_anchor_block_size,
                     **kwargs,
                     ver=ver,
                 )
@@ -2590,6 +2619,19 @@ class FlashAttentionBackend(AttentionBackend):
         # 1. DRAFT_DECODE: we enable cascade attention when top_k > 1
         # 2. IDLE: we don’t need cascade attention, spec_info will be none in this case
         use_cascade_attn = forward_batch.spec_info is not None and self.topk > 1
+        if layer.causal_anchor_block_size and (
+            ver != 3
+            or self.use_mla
+            or use_local_attn
+            or use_cascade_attn
+            or self.is_prefill_aware_swa
+            or layer.is_cross_attention
+            or return_lse
+            or rel_bias is not None
+        ):
+            raise NotImplementedError(
+                "Causal draft anchors require standard paged FA3 MHA."
+            )
 
         # Calculate window size (can be moved to metadata if layer properties don't change)
         # we don't do layer.sliding_window_size - 1 since in model.get_attention_sliding_window_size() we already - 1
@@ -2812,6 +2854,7 @@ class FlashAttentionBackend(AttentionBackend):
                         ),
                         out=_fa_out,
                         scheduler_metadata=sched_meta,
+                        causal_anchor_block_size=layer.causal_anchor_block_size,
                         **kwargs,
                         ver=ver,
                     )
