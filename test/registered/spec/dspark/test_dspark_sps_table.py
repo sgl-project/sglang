@@ -168,6 +168,24 @@ class TestBuildSpsTableFromGraphLatencies(CustomTestCase):
         self.assertTrue(planner.is_verify_all)
         self.assertFalse(planner.needs_auto_sps_profile)
 
+    def test_dp_tier_gather_requires_graph_tier_alignment_for_auto_sps_profile(self):
+        planner = object.__new__(DSparkVerifyPlanner)
+        planner._ragged_verify_mode = RaggedVerifyMode.COMPACT
+        planner._dynamic_graph_tier = False
+        planner._dp_tier_gather_enabled = True
+        planner._align_verify_tokens_to_graph_tier = False
+        planner._is_verify_all = True
+        planner._budget_planner = HostConfidenceBudgetPlanner(
+            sps_table=build_uninitialized_sps_table(max_batch_tokens=64),
+            cfg=DSparkScheduleConfig(gamma=7),
+            model_runner=SimpleNamespace(),
+            relay_lag_steps=0,
+        )
+        self.assertFalse(planner.needs_auto_sps_profile)
+
+        planner._align_verify_tokens_to_graph_tier = True
+        self.assertTrue(planner.needs_auto_sps_profile)
+
     def test_worker_broadcasts_tier_ids_and_timings_from_rank0(self):
         from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
             DSparkWorkerV2,

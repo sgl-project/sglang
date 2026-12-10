@@ -197,7 +197,7 @@ class DSparkVerifyPlanner:
                     self._ragged_verify_mode is RaggedVerifyMode.COMPACT
                     and self._supports_auto_sps_profile()
                     and is_uninitialized_sps_table(sps_table)
-                    and (self._dynamic_graph_tier or self._dp_tier_gather_enabled)
+                    and self._graph_tier_supports_auto_sps_profile()
                     and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
                     and not get_exec().graph.disable_cuda_graph
                 )
@@ -260,13 +260,19 @@ class DSparkVerifyPlanner:
         )
         return spec_algo is None or spec_algo.is_dspark()
 
+    def _graph_tier_supports_auto_sps_profile(self) -> bool:
+        return self._dynamic_graph_tier or (
+            self._dp_tier_gather_enabled
+            and bool(getattr(self, "_align_verify_tokens_to_graph_tier", False))
+        )
+
     @property
     def needs_auto_sps_profile(self) -> bool:
         return (
             self._ragged_verify_mode is RaggedVerifyMode.COMPACT
             and self._supports_auto_sps_profile()
             and self._budget_planner is not None
-            and (self._dynamic_graph_tier or self._dp_tier_gather_enabled)
+            and self._graph_tier_supports_auto_sps_profile()
             and is_uninitialized_sps_table(self._budget_planner.sps_table)
             and envs.SGLANG_DSPARK_AUTO_PROFILE_SPS_TABLE.get()
         )
