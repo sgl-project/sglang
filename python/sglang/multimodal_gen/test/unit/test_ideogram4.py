@@ -935,6 +935,7 @@ class TestIdeogram4(unittest.TestCase):
             {
                 AttentionBackendEnum.FA,
                 AttentionBackendEnum.AITER,
+                AttentionBackendEnum.AITER_QUANT,
                 AttentionBackendEnum.TORCH_SDPA,
                 AttentionBackendEnum.AMX_ATTN,
             },

@@ -209,11 +209,16 @@ class TestAiterQuantForward(_AiterQuantTestCase):
 
 
 class TestAiterQuantRejectedCalls(_AiterQuantTestCase):
-    def test_rejects_a_head_dim_other_than_128(self):
-        # Every mha_v4 row is a head-dim-128 ASM object, so this guard is
-        # format-independent and sits ahead of format resolution in __init__.
-        with self.assertRaisesRegex(NotImplementedError, "head_dim == 128"):
-            self._build(head_size=64)
+    def test_head_dim_256_only_with_the_rows_aiter_ships_at_256(self):
+        # aiter's _HD256_QV: MXFP8 and MXFP4 have head-dim-256 rows; the rest
+        # are head-dim-128 ASM objects only, and other head dims have none.
+        for name in ("mxfp8", "mxfp4"):
+            self._build(name, head_size=256)
+        for name in ("fp8", "bf16fp8", "i8fp8", "mxfp6"):
+            with self.assertRaisesRegex(NotImplementedError, "head_dim 128"):
+                self._build(name, head_size=256)
+        with self.assertRaisesRegex(NotImplementedError, "head_dim 128"):
+            self._build("mxfp8", head_size=64)
 
     def test_rejects_causal_masking(self):
         # mha_v4 has no causal ASM row.

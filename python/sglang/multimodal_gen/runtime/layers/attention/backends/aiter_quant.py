@@ -32,10 +32,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Every mha_v4 row targets full-MHA head_dim==128 models.
+# Every mha_v4 row serves head_dim 128; the rows marked hd256 also serve 256.
 # Selecting this backend is explicit, so unmet constraints raise
 # rather than silently falling back.
-_REQUIRED_HEAD_DIM = 128
+_BASE_HEAD_DIM = 128
+_HD256 = 256
 
 _DEFAULT_FORMAT = "fp8"
 
@@ -93,6 +94,8 @@ class _QuantFormat(msgspec.Struct, frozen=True):
     # gfx942's fmha_v4 manifest ships only the FP8 and INT8 Q/K rows; the BF16
     # Q/K row and every MX row are gfx950-only.
     gfx942: bool = False
+    # gfx950 also has a head_dim 256 kernel for this row (aiter's _HD256_QV).
+    hd256: bool = False
 
 
 # fmt: off
@@ -102,9 +105,9 @@ _FORMATS = (
     _QuantFormat("bf16fp8",   _Fmt.BF16,       _Fmt.NATIVE_FP8),
     _QuantFormat("i8fp8",     _Fmt.INT8,       _Fmt.NATIVE_FP8, gfx942=True),
     _QuantFormat("fp8",       _Fmt.NATIVE_FP8, _Fmt.NATIVE_FP8, gfx942=True),
-    _QuantFormat("mxfp8",     _Fmt.NATIVE_FP8, _Fmt.NATIVE_FP8, block_scaled=True),
+    _QuantFormat("mxfp8",     _Fmt.NATIVE_FP8, _Fmt.NATIVE_FP8, block_scaled=True, hd256=True),
     _QuantFormat("mxfp6",     _Fmt.MXFP6,      _Fmt.NATIVE_FP8),
-    _QuantFormat("mxfp4",     _Fmt.MXFP4,      _Fmt.MXFP4),
+    _QuantFormat("mxfp4",     _Fmt.MXFP4,      _Fmt.MXFP4, hd256=True),
 )
 # fmt: on
 
@@ -215,10 +218,14 @@ class AITERQuantImpl(AttentionImpl):
                 "AITER quant backend requires aiter.ops.mha_v4. Set "
                 "SGLANG_USE_AITER=1 on a ROCm build whose aiter ships it."
             )
-        if head_size != _REQUIRED_HEAD_DIM:
+        self.format = _resolve_format()
+        fmt = _lookup_format(self.format)
+        if not (head_size == _BASE_HEAD_DIM or (head_size == _HD256 and fmt.hd256)):
+            hd256 = ", ".join(f.name for f in _FORMATS if f.hd256)
             raise NotImplementedError(
-                f"AITER quant backend requires head_dim == {_REQUIRED_HEAD_DIM}, "
-                f"got {head_size}."
+                f"AITER quant backend requires head_dim {_BASE_HEAD_DIM}, or "
+                f"{_HD256} with one of: {hd256}; got {head_size} with "
+                f"format={self.format}."
             )
         if causal:
             raise NotImplementedError(
@@ -226,8 +233,6 @@ class AITERQuantImpl(AttentionImpl):
                 "no causal ASM row."
             )
 
-        self.format = _resolve_format()
-        fmt = _lookup_format(self.format)
         _validate_arch(fmt)
         # mha_v4 requires Q and K to share a format, so only V varies.
         self.qk_format = _aiter_format(fmt.qk)
