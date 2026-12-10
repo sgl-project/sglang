@@ -955,10 +955,15 @@ class TestPrefillAdder(CustomTestCase):
         self.assertEqual(adder.can_run_list, [waiter])
 
     def test_hold_chunked_req_skips_unfinished_suffix_cache_on_hybrid_swa(self):
-        adder, cont = self._build_hybrid_swa_chunked_req(
-            page_size=16, rem_swa=4096, rem_chunk=128, extend_input_len=1024
-        )
+        self.mock_token_allocator.swa_available_size.return_value = 4096
+        self.mock_token_allocator.full_available_size.return_value = 100_000
+        self.mock_token_allocator.available_size.return_value = 100_000
+        self.mock_tree_cache.sliding_window_size = 128
+        adder = self._swa_budget_adder(page_size=16, rem_chunk_tokens=128)
+        adder.is_hybrid_swa = True
+        cont = self.create_mock_req("cont", priority=0, max_new_tokens=16)
         cont.prefix_len = 128
+        cont.full_untruncated_fill_ids = list(range(128 + 1024))
         self.assertTrue(adder.hold_chunked_req(cont))
         self.assertEqual(adder._held_chunked_unfinished_paged, 0)
         adder.release_chunked_req_hold()
