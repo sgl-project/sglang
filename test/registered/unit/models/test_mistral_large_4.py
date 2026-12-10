@@ -12,6 +12,7 @@ from torch import nn
 
 import sglang.srt.layers.linear as linear_mod
 import sglang.srt.layers.moe.moe_runner.flashinfer_trtllm as fi_trtllm_mod
+import sglang.srt.model_executor.forward_batch_info as forward_batch_info_mod
 import sglang.srt.model_loader.weight_utils as weight_utils_mod
 import sglang.srt.models.deepseek_v2 as deepseek_v2_mod
 import sglang.srt.models.mistral_large_4 as ml4_mod
@@ -21,6 +22,7 @@ from sglang.srt.distributed.utils import (
     get_pp_indices,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 from sglang.srt.layers.moe import topk as topk_mod
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import Nvfp4RoutedInputPreQuant
@@ -610,6 +612,33 @@ class TestMistralLarge4DcpVWeights(CustomTestCase):
         w_vc = w_vc.transpose(1, 2)
         self.assertEqual(attn._dcp_v_weights.data_ptr(), address)
         self.assertTrue(torch.equal(attn._dcp_v_weights, torch.cat([w_vc, -w_vc])))
+
+
+class TestMistralLarge4IndexerSSMax(CustomTestCase):
+    def test_head_gate_ssmax_reads_the_forward_log1p_cache(self):
+        """The indexer's head-gate SSMax reads the log1p(positions) the model caches per
+        forward, also for a graph-trimmed leading slice, without its own log1p."""
+        s = torch.tensor([0.5, 1.0, 2.0])
+        b = torch.tensor([1.0, 0.5, 0.25])
+        indexer = object.__new__(Indexer)
+        nn.Module.__init__(indexer)
+        indexer.ssmax_scaling_s = nn.Parameter(s, requires_grad=False)
+        indexer.ssmax_scaling_b = nn.Parameter(b, requires_grad=False)
+        # The last two rows are CUDA graph padding.
+        positions = torch.tensor([0, 7, 300, 4095, 0, 0])
+        log1p_pos = torch.log1p(positions.to(torch.float32))
+        forward_batch = object.__new__(forward_batch_info_mod.ForwardBatch)
+        forward_batch.ssmax_log1p_positions = (positions, log1p_pos)
+        weights = torch.randn(4, 3, dtype=torch.bfloat16)
+
+        with patch.object(torch, "log1p", wraps=torch.log1p) as log1p:
+            out = indexer._apply_ssmax_to_head_gates(
+                weights, positions[:4], forward_batch
+            )
+
+        log1p.assert_not_called()
+        factor = log1p_pos[:4, None] * s + b
+        self.assertTrue(torch.equal(out, (weights.float() * factor).to(weights.dtype)))
 
 
 if __name__ == "__main__":
