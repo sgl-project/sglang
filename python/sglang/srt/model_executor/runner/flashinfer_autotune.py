@@ -359,6 +359,23 @@ def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     # its draft then follows it, and never a target of an earlier engine.
     root = _process_managed_cache_root(mr)
     if root is None:
+        if (
+            envs.SGLANG_FLASHINFER_AUTOTUNE_REPLAY_ONLY.get()
+            and envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+            and (
+                should_run_flashinfer_autotune(mr)
+                or should_run_flashinfer_autotune(mr, for_speculative_draft=True)
+            )
+        ):
+            autotune_cache = flashinfer_autotune_cache_path(mr)
+            if autotune_cache.is_file():
+                from flashinfer.autotuner import AutoTuner
+
+                AutoTuner.get().load_configs(str(autotune_cache))
+                logger.info(
+                    "Loaded FlashInfer autotune cache for replay-only startup: %s",
+                    autotune_cache,
+                )
         return
     # Else the store would serve tuned tactics to a process that declines them.
     if not (
@@ -666,7 +683,8 @@ def maybe_flashinfer_autotune_speculative_draft(
     if phase_key in tuned_phases:
         return
     if (
-        not mr.spec_algorithm.is_speculative()
+        envs.SGLANG_FLASHINFER_AUTOTUNE_REPLAY_ONLY.get()
+        or not mr.spec_algorithm.is_speculative()
         or not mr.is_draft_worker
         or not should_run_flashinfer_autotune(mr, for_speculative_draft=True)
     ):

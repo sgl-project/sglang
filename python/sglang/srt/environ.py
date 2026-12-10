@@ -1588,6 +1588,10 @@ class Envs:
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_FLASHINFER_AUTOTUNE_CACHE = EnvBool(True)
+    # Attach the persisted FlashInfer autotune cache in replay-only mode and
+    # skip the startup dummy tuning pass. Useful when SGLANG_CACHE_DIR already
+    # holds warmed tactics from an image build or shared volume.
+    SGLANG_FLASHINFER_AUTOTUNE_REPLAY_ONLY = EnvBool(False)
     # Also autotune one EXTEND-shaped dummy at max_prefill_tokens during
     # warmup. Opt-in: the extra forward needs transient activation headroom
     # that small-VRAM or tightly-packed configs may not have.

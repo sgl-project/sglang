@@ -291,7 +291,10 @@ class BaseRunner(ABC):
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
 
-        if should_run_flashinfer_autotune(self.model_runner):
+        if (
+            should_run_flashinfer_autotune(self.model_runner)
+            and not envs.SGLANG_FLASHINFER_AUTOTUNE_REPLAY_ONLY.get()
+        ):
             buffers, batch_size = self._autotune_buffers()
             assert buffers is not None, (
                 "_autotune_buffers() must return a reusable buffer set for autotune"
