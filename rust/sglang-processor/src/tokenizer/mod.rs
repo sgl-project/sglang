@@ -133,8 +133,9 @@ fn bpe_covers_input(spec: &serde_json::Value) -> bool {
         pre_tokenizer = last;
     }
     pre_tokenizer["type"] == "ByteLevel"
-        && model["continuing_subword_prefix"].is_null()
-        && model["end_of_word_suffix"].is_null()
+        // Qwen2.5/Qwen3 and MiniMax checkpoints spell "no affix" as "".
+        && model["continuing_subword_prefix"].as_str().is_none_or(str::is_empty)
+        && model["end_of_word_suffix"].as_str().is_none_or(str::is_empty)
         && tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
             .into_iter()
             .all(|ch| vocab.get(ch.to_string()).is_some())
@@ -517,6 +518,37 @@ mod tests {
         assert!(tokenizer.fast.is_none());
         assert_eq!(tokenizer.encode("aqb", false).unwrap(), [4]);
         assert_eq!(tokenizer.encode("aqb", true).unwrap(), [7, 4]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fastokens_handles_byte_level_bpe_with_empty_affixes() {
+        let dir = write_bpe_tokenizer("fast-byte-level-empty-affix", false, None);
+        let file = dir.join("tokenizer.json");
+        let mut spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut alphabet: Vec<char> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let vocab: serde_json::Map<String, serde_json::Value> = alphabet
+            .iter()
+            .enumerate()
+            .map(|(id, ch)| (ch.to_string(), id.into()))
+            .collect();
+        spec["normalizer"] = serde_json::Value::Null;
+        spec["pre_tokenizer"] = serde_json::json!({"type": "ByteLevel",
+            "add_prefix_space": false, "trim_offsets": true, "use_regex": true});
+        spec["decoder"] = serde_json::json!({"type": "ByteLevel",
+            "add_prefix_space": true, "trim_offsets": true, "use_regex": true});
+        spec["added_tokens"] = serde_json::json!([]);
+        spec["model"]["vocab"] = vocab.into();
+        spec["model"]["merges"] = serde_json::json!([]);
+        spec["model"]["continuing_subword_prefix"] = "".into();
+        spec["model"]["end_of_word_suffix"] = "".into();
+        std::fs::write(file, spec.to_string()).unwrap();
+
+        assert_fastokens_parity(&dir, "ab q \u{1F680}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
