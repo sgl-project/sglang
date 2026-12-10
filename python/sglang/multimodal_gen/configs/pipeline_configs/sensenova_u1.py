@@ -208,5 +208,6 @@ def register():
         pipeline_config_cls=SenseNovaU1PipelineConfig,
         hf_model_paths=[
             "sensenova/SenseNova-U1.5-8B-MoT",
+            "sensenova/SenseNova-U1.6-8B-MoT",
         ],
     )
