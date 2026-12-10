@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/4868b542c9dfd166662eecc4bb8be3a36a3feaa2/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/__init__.py
 
+from functools import cache
+
 import cutlass
 import torch
 import triton
@@ -103,6 +105,7 @@ class PrepMetaKernel:
 
             chunk_start = chunk_end
 
+    @cache
     @staticmethod
     def compile(BT: int):
         jit_cache = get_gdn_blackwell_jit_cache("prep_meta")

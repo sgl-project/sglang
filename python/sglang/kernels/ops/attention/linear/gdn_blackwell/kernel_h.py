@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm/blob/4868b542c9dfd166662eecc4bb8be3a36a3feaa2/vllm/model_executor/layers/mamba/ops/gdn_chunk_cutedsl/kernel_h.py
+from functools import cache
+
 import cutlass
 import torch
 from cuda.bindings.driver import CUstream
@@ -634,6 +636,7 @@ class Sm100ChunkHKernel:
                 if stage_id == 0:
                     parity ^= 1
 
+    @cache
     @staticmethod
     def compile(
         H: int,
@@ -645,12 +648,13 @@ class Sm100ChunkHKernel:
         num_stages: int = 2,
     ):
         jit_cache = get_gdn_blackwell_jit_cache("h")
+        dtype_name = h_dtype.__name__ if hasattr(h_dtype, "__name__") else str(h_dtype)
         key = (
             H,
             Hv,
             K_dim,
             V_dim,
-            getattr(h_dtype, "__name__", str(h_dtype)),
+            dtype_name,
             BT,
             num_stages,
         )
