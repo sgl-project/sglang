@@ -371,6 +371,7 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache.allocation_sizing import get_decode_ahead
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
@@ -4892,14 +4893,23 @@ class Scheduler(
         reqs = list(self.waiting_queue)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             bootstrapping = self.disagg_prefill_bootstrap_queue.queue
-            if self.prefill_admission_no_token and self.has_bootstrapped_waiting_req():
-                # A request holding its decode room was refused for KV: one
-                # request without that room gives its landed load up.
-                owned.yield_one(
+            if (
+                self.prefill_admission_no_token
+                and (
+                    self.has_bootstrapped_waiting_req()
+                    or self.has_bootstrapped_parked_chunk()
+                )
+                and owned.yield_one(
                     [*(req for req in reqs if req.pending_bootstrap), *bootstrapping]
                 )
-            # Read while the request bootstraps, as prefetch does on enqueue.
-            reqs.extend(bootstrapping)
+            ):
+                # A request holding its decode room was refused for KV and one
+                # without that room gave its landed load up: no read for a
+                # request without decode room takes the slots in this pass.
+                reqs = [req for req in reqs if not req.pending_bootstrap]
+            else:
+                # Read while the request bootstraps, as prefetch does on enqueue.
+                reqs.extend(bootstrapping)
         # What the request between two chunks still allocates is not free
         # room, nor is what the running batch reserves for its decode.
         chunked = self.chunked_req
@@ -4908,9 +4918,13 @@ class Scheduler(
             if chunked is not None
             else 0
         )
+        # At least the next decode step of every running row, whatever the
+        # early-EOS estimate says.
         ratio = self.new_token_ratio_tracker.current
-        running_need += sum(
-            running_request_token_offset(req, ratio) for req in self.running_batch.reqs
+        running = self.running_batch.reqs
+        running_need += max(
+            sum(running_request_token_offset(req, ratio) for req in running),
+            len(running) * get_decode_ahead(),
         )
         owned.admit_loads(reqs, running_need)
 
@@ -5593,11 +5607,15 @@ class Scheduler(
                     if (
                         res in (AddReqResult.NO_TOKEN, AddReqResult.OTHER)
                         and owned_skips < owned.scan
-                        and adder.budget_state() == AddReqResult.CONTINUE
+                        and (
+                            adder.budget_state() == AddReqResult.CONTINUE
+                            or owned.num_ready() > 0
+                        )
                     ):
                         # Budget is left and only this request was refused:
                         # look further down the queue instead of ending the
-                        # pass part empty.
+                        # pass part empty. A landed load further down holds
+                        # its tail reserved: reach it, so it runs.
                         owned_skips += 1
                         if res == AddReqResult.NO_TOKEN:
                             # The refusal stands for the parked-KV yield.

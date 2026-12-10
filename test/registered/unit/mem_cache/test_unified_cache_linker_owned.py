@@ -148,6 +148,8 @@ class TestLinkerOwnedLoad(CustomTestCase):
         running=(),
         no_token=False,
         bootstrapped=False,
+        parked=False,
+        ratio=1.0,
     ):
         return SimpleNamespace(
             enable_unified_cache_external_linker=True,
@@ -163,9 +165,10 @@ class TestLinkerOwnedLoad(CustomTestCase):
             disagg_prefill_bootstrap_queue=SimpleNamespace(queue=list(bootstrap or ())),
             chunked_req=chunked,
             running_batch=SimpleNamespace(reqs=list(running)),
-            new_token_ratio_tracker=SimpleNamespace(current=1.0),
+            new_token_ratio_tracker=SimpleNamespace(current=ratio),
             prefill_admission_no_token=no_token,
             has_bootstrapped_waiting_req=lambda: bootstrapped,
+            has_bootstrapped_parked_chunk=lambda: parked,
         )
 
     def _enqueue(self, cache, *reqs):
@@ -220,7 +223,7 @@ class TestLinkerOwnedLoad(CustomTestCase):
                 break
         return adder, results
 
-    def _scheduler_pass(self, cache, allocator, waiting, chunk=16):
+    def _scheduler_pass(self, cache, allocator, waiting, chunk=16, priority=False):
         """Run Scheduler._process_hicache_events and _get_new_batch_prefill_raw
         as they are, over real requests, the real cache and the real
         PrefillAdder, up to the point where the batch would be built. Returns
@@ -228,7 +231,7 @@ class TestLinkerOwnedLoad(CustomTestCase):
         s = Scheduler.__new__(Scheduler)
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
-        s.enable_priority_scheduling = False
+        s.enable_priority_scheduling = priority
         s.running_batch = ScheduleBatch(reqs=[])
         s.is_hybrid_swa = False
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
@@ -457,6 +460,30 @@ class TestLinkerOwnedLoad(CustomTestCase):
         cache.linker.release_request(req.cache_request_handle)
         assert allocator.swa_attn_allocator.available_size() == KV
         assert allocator.full_attn_allocator.available_size() == KV
+
+    def test_unadopt_restores_the_window_cursors(self):
+        cache, backend, allocator = self._fixture(swa=True)
+        owned = cache.linker.owned
+        req = self._request("a")
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        window = cache.window_sub_pool_of_slot(ComponentType.SWA)
+        req.init_next_round_input(cache)
+        req.swa_branching_seqlen = 4
+        assert owned.adopt(req) == 6
+        assert req.kv.get_evicted_seqlen(window) == 4
+        assert req.swa_branching_seqlen is None
+        # Not admitted: the request may compute those rows itself later (after
+        # a yield), so it must not keep the load's cursor.
+        owned.unadopt(req)
+        assert req.kv.get_evicted_seqlen(window) == 0
+        assert req.swa_branching_seqlen == 4
+        assert owned.adopt(req) == 6 and req.kv.get_evicted_seqlen(window) == 4
+        owned.unadopt(req)
+        cache.linker.release_request(req.cache_request_handle)
+        assert allocator.swa_attn_allocator.available_size() == KV
 
     # ---- the gate ----
 
@@ -810,9 +837,10 @@ class TestLinkerOwnedLoad(CustomTestCase):
         load = owned.loads[handle]
         assert load.discard and load.stop_reason == "read_timeout"
         assert self._free(allocator) == KV - 6 and owned.ledger_tokens() == 0
-        # The request computes at once; the slots stay until the read ends and
-        # no longer count against the load cap.
+        # The request computes at once; the slots and the reader stay taken
+        # until the read ends.
         assert cache.check_prefetch_progress(handle) and owned.num_loading() == 0
+        assert owned.num_abandoned() == 1
         assert owned.counters["plain_read_timeout"] == 1
         # Queued again meanwhile, it still computes instead of waiting.
         self._enqueue(cache, req)
@@ -826,6 +854,30 @@ class TestLinkerOwnedLoad(CustomTestCase):
         # It is not sent back to load admission.
         self._load_admission(cache, [req])
         assert backend.prefetch.call_count == 1
+
+    def test_reads_nobody_waits_for_count_against_the_load_cap(self):
+        cache, backend, allocator = self._fixture(SGLANG_LINKER_OWNED_MAX_LOADING=1)
+        owned = cache.linker.owned
+        a, b, c = (self._request(r, start=100 * i) for i, r in enumerate("abc", 1))
+        self._enqueue(cache, a, b)
+        self._load_admission(cache, [a, b])
+        # A read nobody waits for still fills the reader: b waits behind a.
+        assert owned.waiting[b.cache_request_handle] == ("load_cap", None)
+        assert backend.futures[0].set_running_or_notify_cancel()
+        cache.finish(a.cache_request_handle, CacheRequestOutcome.ABORT)
+        assert owned.num_loading() == 0 and owned.num_abandoned() == 1
+        # The cap is full only with the abandoned read: b computes instead of
+        # queueing behind a reader that may never come back.
+        self._load_admission(cache, [b])
+        assert backend.prefetch.call_count == 1
+        assert owned.counters["plain_reader_stuck"] == 1
+        assert cache.check_prefetch_progress(b.cache_request_handle)
+        # Once the read ends, reads are issued again.
+        backend.futures[0].set_result(True)
+        self._enqueue(cache, c)
+        self._load_admission(cache, [c])
+        assert owned.num_abandoned() == 0
+        assert list(owned.loads) == [c.cache_request_handle]
 
     def test_refused_submission_frees_and_computes(self):
         cache, backend, allocator = self._fixture()
@@ -1192,6 +1244,26 @@ class TestLinkerOwnedLoad(CustomTestCase):
         for req in (a, b, late):
             cache.unlock(req.lock)
 
+    def test_priority_pass_reaches_a_holder_behind_a_refused_miss(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        backend.lookup.side_effect = lambda rid, transfers: (
+            [] if rid == "miss" else list(range(1, len(transfers[0].keys) + 1))
+        )
+        miss, holder = self._request("miss", start=400), self._request("holder")
+        self._enqueue(cache, miss, holder)
+        self._load_admission(cache, [miss, holder])
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        # The holder's reserved tail is all that is free: the higher-priority
+        # miss ahead of it is refused, and only the holder can use the room.
+        held = allocator.alloc(KV - 12)
+        admitted = self._scheduler_pass(cache, allocator, [miss, holder], priority=True)
+        assert admitted == [holder]
+        assert (holder.prefix_len, holder.extend_len) == (6, 1)
+        cache.unlock(holder.lock)
+        allocator.free(held)
+
     def test_scheduler_pass_looks_past_a_request_the_budget_refuses(self):
         cache, backend, allocator = self._fixture()
         owned = cache.linker.owned
@@ -1277,6 +1349,46 @@ class TestLinkerOwnedLoad(CustomTestCase):
         assert [h.rid for h in owned.loads] == ["c"]
         self._assert_balanced(cache, allocator)
 
+    def test_a_parked_bootstrapped_chunk_also_takes_a_landed_load(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        b = self._request("b")
+        self._enqueue(cache, b)
+        self._load_admission(cache, [], bootstrap=[b])
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        # The request holding decode room is between two chunks, not queued.
+        scheduler = self._scheduler(
+            cache, [], bootstrap=[b], no_token=True, parked=True
+        )
+        Scheduler._admit_owned_loads(scheduler, owned)
+        assert not owned.loads and owned.counters["dropped_yielded"] == 1
+        assert self._free(allocator) == KV
+
+    def test_slots_a_yield_frees_are_not_read_into_again_in_that_pass(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        b, w = self._request("b"), self._request("w", start=200)
+        c, d = self._request("c", start=300), self._request("d", start=400)
+        self._enqueue(cache, b)
+        self._load_admission(cache, [], bootstrap=[b])
+        backend.futures[0].set_result(True)
+        cache.check_hicache_events()
+        self._enqueue(cache, w, c, d)
+        d.pending_bootstrap = True
+        scheduler = self._scheduler(
+            cache, [w, d], bootstrap=[b, c], no_token=True, bootstrapped=True
+        )
+        Scheduler._admit_owned_loads(scheduler, owned)
+        # b yielded; the bootstrapped request gets one admission attempt
+        # before another request without decode room reads into the slots.
+        # A request that holds decode room still reads.
+        assert [h.rid for h in owned.loads] == ["w"]
+        Scheduler._admit_owned_loads(
+            self._scheduler(cache, [w, d], bootstrap=[b, c]), owned
+        )
+        assert [h.rid for h in owned.loads] == ["w", "c", "d"]
+
     def test_gate_counts_the_running_batch_decode_reservation(self):
         cache, backend, allocator = self._fixture()
         owned = cache.linker.owned
@@ -1292,6 +1404,21 @@ class TestLinkerOwnedLoad(CustomTestCase):
         self._load_admission(cache, [req], running=[running])
         assert list(owned.loads) == [req.cache_request_handle]
 
+    def test_gate_counts_one_decode_step_per_running_row(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        held = allocator.alloc(KV - 13)
+        req = self._request("a")
+        self._enqueue(cache, req)
+        running = [self._request(r, start=900 + 10 * i) for i, r in enumerate("rs")]
+        # The early-EOS estimate reserves nothing; the next step still takes
+        # one slot per row: 13 free - 2 < 12.
+        self._load_admission(cache, [req], running=running, ratio=0.0)
+        assert not owned.loads and owned.waiting[req.cache_request_handle][0] == "gate"
+        self._load_admission(cache, [req], running=running[:1], ratio=0.0)
+        assert list(owned.loads) == [req.cache_request_handle]
+        allocator.free(held)
+
     def test_tail_reserves_the_decode_headroom_admission_prices(self):
         cache, backend, allocator = self._fixture()
         owned = cache.linker.owned
@@ -1305,6 +1432,19 @@ class TestLinkerOwnedLoad(CustomTestCase):
         with patch.object(schedule_policy, "CLIP_MAX_NEW_TOKENS", 16):
             self._load_admission(cache, [a, b])
         assert owned.ledger_tokens() == 13 + 15
+
+    def test_tail_reserves_the_beam_decode_budget(self):
+        cache, backend, allocator = self._fixture()
+        owned = cache.linker.owned
+        req = self._request("a")
+        req.sampling_params.max_new_tokens = 4
+        # A beam group decodes into one row per beam, not the leader's limit.
+        req.beam_group = SimpleNamespace(decode_slot_budget=lambda: 20)
+        self._enqueue(cache, req)
+        self._load_admission(cache, [req])
+        # 1 prompt token + 20 beam slots + 2 pages.
+        assert owned.ledger_tokens() == 25
+        req.beam_group = None
 
     def test_lookup_stops_where_the_match_key_stops(self):
         cache, backend, allocator = self._fixture()

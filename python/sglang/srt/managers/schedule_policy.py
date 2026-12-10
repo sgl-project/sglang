@@ -1258,7 +1258,7 @@ class PrefillAdder:
         if running_batch is not None:
             # Estimate the offset in the remaining token space
             running_new_tokens = [
-                self._get_running_request_total_token_offset(r)
+                running_request_token_offset(r, self.new_token_ratio)
                 for r in running_batch.reqs
             ]
             self.memory_budget.total_offset += sum(running_new_tokens)
@@ -1337,9 +1337,6 @@ class PrefillAdder:
             if dllm_config.requires_separate_context_encoding
             else max_running_reqs * self.dllm_block_size
         )
-
-    def _get_running_request_total_token_offset(self, req: Req) -> int:
-        return running_request_token_offset(req, self.new_token_ratio)
 
     @property
     def rem_total_tokens(self):
@@ -2648,8 +2645,8 @@ class PrefillAdder:
 
             if priority_diff > self.priority_scheduling_preemption_threshold:
                 preemptible_reqs.append(running_req)
-                min_tokens_to_remove -= self._get_running_request_total_token_offset(
-                    running_req
+                min_tokens_to_remove -= running_request_token_offset(
+                    running_req, self.new_token_ratio
                 )
                 if min_tokens_to_remove <= 0:
                     break
@@ -2666,8 +2663,8 @@ class PrefillAdder:
         release_counter = 0
         for i, running_req in enumerate(self.running_batch.reqs):
             if running_req in preemptible_reqs:
-                self.memory_budget.total_offset -= (
-                    self._get_running_request_total_token_offset(running_req)
+                self.memory_budget.total_offset -= running_request_token_offset(
+                    running_req, self.new_token_ratio
                 )
                 release_counter += 1
                 self.running_batch.release_req(

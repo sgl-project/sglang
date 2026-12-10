@@ -54,6 +54,7 @@ from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
+from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle, DecLockRefParams
 from sglang.srt.mem_cache.common import storage_prefetch_end
@@ -100,6 +101,9 @@ class _OwnedLoad:
     # The request left; nothing to fall back to when the load ends.
     released: bool = False
     stop_reason: str = ""
+    # The request's window cursors and SWA branch point before adopt(), which
+    # unadopt() puts back.
+    adopted_from: Optional[tuple[dict[str, int], Optional[int]]] = None
 
 
 class _Lookup(NamedTuple):
@@ -257,6 +261,11 @@ class OwnedLoads:
             1 for load in self.loads.values() if not load.ready and not load.discard
         )
 
+    def num_abandoned(self) -> int:
+        """Reads no request waits for any more that still hold their slots:
+        some rank's read has not ended."""
+        return sum(1 for load in self.loads.values() if load.discard)
+
     def num_ready(self) -> int:
         return sum(1 for load in self.loads.values() if load.ready)
 
@@ -331,6 +340,8 @@ class OwnedLoads:
         self._expire_gate_waits(candidates)
         capacity = getattr(self.cache.token_to_kv_pool_allocator, "size", None)
         loading = self.num_loading()
+        # Abandoned reads still occupy the reader: they count against the cap.
+        abandoned = self.num_abandoned()
         lookups_left = self.max_lookups
         refused = 0
         closed = False
@@ -358,8 +369,13 @@ class OwnedLoads:
             if closed:
                 self._set_waiting(request, "scan_closed")
                 continue
-            if self.max_loading and loading >= self.max_loading:
-                self._set_waiting(request, "load_cap")
+            if self.max_loading and loading + abandoned >= self.max_loading:
+                if loading < self.max_loading:
+                    # Only reads nobody waits for fill the cap: the reader is
+                    # stuck, the request computes rather than queue behind it.
+                    self._set_plain(request, _PLAIN_FINAL, "reader_stuck")
+                else:
+                    self._set_waiting(request, "load_cap")
                 continue
             # The device prefix is locked before the room is read, so the
             # request's own prefix is not counted as room for its load; it
@@ -542,7 +558,9 @@ class OwnedLoads:
         page = self.cache.page_size
         prompt = len(req.full_untruncated_fill_ids)
         # The decode headroom the prefill adder prices the request with.
-        max_new = min(req.sampling_params.max_new_tokens or 0, CLIP_MAX_NEW_TOKENS)
+        max_new = beam_decode_budget(
+            req, min(req.sampling_params.max_new_tokens or 0, CLIP_MAX_NEW_TOKENS)
+        )
         return max(0, prompt - end) + max_new + 2 * page
 
     def _issue(
@@ -770,6 +788,7 @@ class OwnedLoads:
         if device_len > load.start:
             self._trim_front(load, device_len)
         transfers = load.component_transfers
+        load.adopted_from = (req.kv.evicted_seqlens(), req.swa_branching_seqlen)
         wrapper._update_load(ExternalLinkerLoadPhase.PREPARE, req, transfers, load.end)
         for window in wrapper._skipped_windows:
             name = window.window_sub_pool
@@ -824,6 +843,9 @@ class OwnedLoads:
             return
         self.wrapper.private_load_indices.pop(req.rid, None)
         load = self.loads[request]
+        cursors, req.swa_branching_seqlen = load.adopted_from
+        for name in req.kv.evicted_seqlens():
+            req.kv.set_evicted_seqlen(name, cursors.get(name, 0))
         req.prefix_len = load.start
         req.storage_hit_length = 0
         req.storage_hit_start = None
@@ -863,6 +885,7 @@ class OwnedLoads:
         return {
             "ledger_tokens": self.ledger_tokens(),
             "loading": self.num_loading(),
+            "abandoned": self.num_abandoned(),
             "ready": self.num_ready(),
             "owned_tokens": self.size(PoolName.KV),
             "waiting_gate": waiting["gate"],
