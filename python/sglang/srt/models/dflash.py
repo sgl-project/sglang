@@ -1981,9 +1981,19 @@ class DFlash2DraftModel(DFlashDraftModel):
         weight = head.weight
         ids = token_ids.to(device=weight.device, dtype=torch.long)
         self.hot_token_ids = ids
-        # The copied rows would keep serving the old head after an in-place update;
-        # weight_updater rejects updates on every stage while the map is configured.
+        # A copy of the selected rows; refresh_hot_vocab() re-copies them after
+        # online weight updates.
         self.hot_head_weight = weight[ids].contiguous()
+
+    @torch.no_grad()
+    def refresh_hot_vocab(self) -> None:
+        """Re-copy the hot rows from the current lm_head after a weight update.
+
+        Writes into the existing buffer, so captured CUDA graphs keep reading it.
+        """
+        if self.hot_head_weight is None:
+            return
+        self.hot_head_weight.copy_(self.lm_head.weight[self.hot_token_ids])
 
     def compute_candidates(
         self, hidden: torch.Tensor

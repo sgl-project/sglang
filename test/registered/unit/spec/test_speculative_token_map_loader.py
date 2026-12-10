@@ -26,9 +26,19 @@ class TestSpeculativeTokenMapLoader(unittest.TestCase):
                 self.assertEqual(ids.dtype, torch.int64)
                 self.assertEqual(ids.tolist(), [3, 1, 2])
 
-    def test_whole_number_float_maps_still_load(self):
-        self.assertEqual(self._load(torch.tensor([0.0, 1.0, 2.0])).tolist(), [0, 1, 2])
-        self.assertEqual(self._load([0.0, 65535.0]).tolist(), [0, 65535])
+    def test_whole_number_float_maps_load_with_a_warning(self):
+        for value, expected in (
+            (torch.tensor([0.0, 1.0, 2.0]), [0, 1, 2]),
+            ([0.0, 65535.0], [0, 65535]),
+        ):
+            with (
+                self.subTest(value=value),
+                self.assertLogs(
+                    "sglang.srt.speculative.spec_utils", level="WARNING"
+                ) as logs,
+            ):
+                self.assertEqual(self._load(value).tolist(), expected)
+            self.assertIn("stores token ids as", logs.output[0])
 
     def test_non_integer_values_are_rejected_not_truncated(self):
         for value in (

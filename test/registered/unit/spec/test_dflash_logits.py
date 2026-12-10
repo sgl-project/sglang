@@ -825,6 +825,38 @@ class TestDFlashHotVocabulary(CustomTestCase):
                     for left, right in zip(outputs[0], outputs[1]):
                         torch.testing.assert_close(left, right)
 
+    def test_refresh_hot_vocab_follows_head_updates(self):
+        """After an online update the hot rows match the new head, in the same buffer."""
+        model = self._model(torch.float32)
+        model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+        buffer = model.hot_head_weight
+        ptr = buffer.data_ptr()
+        with torch.no_grad():
+            model.lm_head.weight[:11].mul_(-2).add_(0.5)
+        self.assertFalse(
+            torch.equal(
+                model.hot_head_weight, model.lm_head.weight[model.hot_token_ids]
+            )
+        )
+        model.refresh_hot_vocab()
+        self.assertIs(model.hot_head_weight, buffer)
+        self.assertEqual(model.hot_head_weight.data_ptr(), ptr)
+        self.assertTrue(
+            torch.equal(
+                model.hot_head_weight, model.lm_head.weight[model.hot_token_ids]
+            )
+        )
+        hidden = torch.ones(6, 8)
+        refreshed = model.compute_candidates(hidden)
+        model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+        for got, want in zip(refreshed, model.compute_candidates(hidden)):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_refresh_without_a_token_map_is_a_no_op(self):
+        model = self._model(torch.float32)
+        model.refresh_hot_vocab()
+        self.assertIsNone(model.hot_head_weight)
+
     def test_invalid_map_does_not_replace_an_existing_valid_binding(self):
         """Failed startup binding must not partially replace an admitted map."""
         model = self._model(torch.float32)

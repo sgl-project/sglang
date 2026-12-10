@@ -1012,6 +1012,8 @@ def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
             (torch.isfinite(value) & (value == value.trunc())).all()
         ):
             reject(f"the {value.dtype} tensor holds values that are not whole numbers")
+        if value.is_floating_point():
+            _warn_float_token_map(source, str(value.dtype))
         return value.to(torch.int64)
     if not isinstance(value, (list, tuple)):
         reject(f"expected a list or tensor of ids, got {type(value).__name__}")
@@ -1021,7 +1023,18 @@ def token_ids_from_map(value: Any, source: str) -> torch.Tensor:
         )
         if not whole:
             reject(f"got {item!r}")
+    if any(isinstance(item, float) for item in value):
+        _warn_float_token_map(source, "float")
     return torch.tensor([int(item) for item in value], dtype=torch.int64)
+
+
+def _warn_float_token_map(source: str, dtype: str) -> None:
+    logger.warning(
+        "--speculative-token-map %s stores token ids as %s; loading them as "
+        "integers. Check that the file holds token ids, not counts or scores.",
+        source,
+        dtype,
+    )
 
 
 @contextmanager

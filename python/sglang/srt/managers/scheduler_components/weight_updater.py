@@ -176,6 +176,14 @@ class SchedulerWeightUpdaterManager:
             )
         return success, message
 
+    def _refresh_draft_weight_copies(self) -> None:
+        """Let the draft re-copy weights it derived from the model (a DFlash2
+        draft's hot lm_head rows). Runs on the stage that hosts the draft after
+        any update path that may have written weights, failed ones included."""
+        refresh = getattr(self.draft_worker, "refresh_weight_copies", None)
+        if refresh is not None:
+            refresh()
+
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
@@ -194,6 +202,7 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
+            self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
@@ -339,6 +348,7 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
+            self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
@@ -380,7 +390,7 @@ class SchedulerWeightUpdaterManager:
                 "call end_weight_update() first",
             )
         from sglang.srt.model_executor.model_runner_components.weight_updater import (
-            _derived_cache_rejection,
+            _unsupported_derived_weight_cache_error,
         )
 
         runners = self._select_runners(recv_req.selector)
@@ -388,7 +398,9 @@ class SchedulerWeightUpdaterManager:
         # before touching any of them, including sessions used by P2P/RDMA
         # writers which bypass update_weights_from_tensor/distributed.
         for _, runner in runners:
-            error = _derived_cache_rejection(runner.weight_updater)
+            error = _unsupported_derived_weight_cache_error(
+                runner.weight_updater.get_model()
+            )
             if error is not None:
                 return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
@@ -413,6 +425,8 @@ class SchedulerWeightUpdaterManager:
             if error is not None:
                 errors.append(f"{role}: {error}")
         self._session = None
+        # Session writes (tensor, distributed, plugin) all land before this point.
+        self._refresh_draft_weight_copies()
         error = " | ".join(errors) or None
         if error is not None:
             logger.error(error)

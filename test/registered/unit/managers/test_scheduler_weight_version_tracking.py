@@ -449,6 +449,37 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertEqual(self.recorded, [])
 
 
+class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
+    """Every path that can write weights lets the draft re-copy derived weights
+    (a DFlash2 draft's hot lm_head rows), failed writes included."""
+
+    def _with_refresh(self, runner, *, session):
+        manager = self._manager(runner, _runner(), session=session)
+        manager.draft_worker.refresh_weight_copies = Mock()
+        return manager, manager.draft_worker.refresh_weight_copies
+
+    def test_disk_and_ipc_updates_refresh(self):
+        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
+            for result in ((True, "ok"), (False, "boom")):
+                with self.subTest(method=method, result=result):
+                    manager, refresh = self._with_refresh(
+                        _runner(result), session=False
+                    )
+                    getattr(manager, method)(_request())
+                    refresh.assert_called_once_with()
+
+    def test_session_end_refreshes(self):
+        manager, refresh = self._with_refresh(_runner(), session=True)
+        manager.update_weights_from_tensor(_request())
+        refresh.assert_not_called()
+        manager.end_weight_update(EndWeightUpdateReqInput())
+        refresh.assert_called_once_with()
+
+    def test_stage_without_a_draft_skips_the_refresh(self):
+        manager = self._manager(_runner(), session=False)
+        self.assertTrue(manager.update_weights_from_disk(_request()).success)
+
+
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
     def test_rejects_all_runners_before_restoring_any_derived_weights(self):
         target, draft = _runner(), _runner()
