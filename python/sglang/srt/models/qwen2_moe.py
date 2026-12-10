@@ -50,6 +50,7 @@ from sglang.srt.layers.aux_hidden_states import (
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
+    is_sm103_tep,
 )
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -361,6 +362,13 @@ class Qwen2MoeMLP(nn.Module):
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
+
+
+def _decode_front_wants(hidden_states, gate_weight, experts) -> bool:
+    # GB300 TEP decode: the router GEMM runs inside the one-launch MoE decode front.
+    from sglang.srt.layers.moe.moe_runner import decode_front
+
+    return decode_front.wants(hidden_states, gate_weight, experts)
 
 
 class Qwen2MoeSparseMoeBlock(nn.Module):
@@ -946,6 +954,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 ksplit=self._q38_router_hybrid_splits.get(hidden_states.shape[0], 2),
             )
             pre_quant_input = Nvfp4RouterInput(packed, scales)
+        elif defer_finalize and is_sm103_tep() and _decode_front_wants(
+            hidden_states, self.gate.weight, self.experts
+        ):
+            from sglang.srt.layers.moe.moe_runner import decode_front
+
+            router_logits = decode_front.defer_router(hidden_states, self.gate.weight)
         else:
             router_logits, _ = self.gate(hidden_states)
         topk_output = self.topk(hidden_states, router_logits)

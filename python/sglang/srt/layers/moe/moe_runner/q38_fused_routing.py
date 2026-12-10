@@ -22,6 +22,7 @@ from typing import Any, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_sm103
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +197,22 @@ def run(*, hidden_states, topk_output, quant_info, moe_kwargs: dict) -> Optional
     from flashinfer.fused_moe.shared.inputs import MoeRunnerInputs
 
     from sglang.kernels.ops.moe import q38_fused_routing as op
+
+    if is_sm103():
+        from sglang.srt.layers.moe.moe_runner import decode_front
+
+        # GB300 TEP: the model deferred the router GEMM to the one-launch decode front.
+        pending = decode_front.take_pending(topk_output)
+        if pending is not None:
+            result, moe_kwargs = decode_front.run(
+                pending,
+                hidden_states=hidden_states,
+                topk_output=topk_output,
+                quant_info=quant_info,
+                moe_kwargs=moe_kwargs,
+            )
+            if result is not None:
+                return result
 
     reason = _miss_reason(hidden_states, topk_output, quant_info)
     if reason is None and moe_kwargs.get("output") is None:
