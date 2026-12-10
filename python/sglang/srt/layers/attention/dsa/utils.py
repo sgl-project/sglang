@@ -431,14 +431,30 @@ def maybe_prefetch_next_full_attention_kv(
             if not get_memory().disable_radix_cache
             else _dsa_split_row_bound(forward_batch)
         )
-        prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
-        if prefetch_kv_buffer is not None:
-            prefetch_kv_buffer(next_full_attention_layer_id, used_bound=used_bound)
-        prefetch_index_k = getattr(
-            get_token_to_kv_pool(), "prefetch_index_k_buffer", None
-        )
-        if prefetch_index_k is not None:
-            prefetch_index_k(next_full_attention_layer_id, used_bound=used_bound)
+        pool = get_token_to_kv_pool()
+        full_pool = getattr(pool, "full_kv_pool", pool)
+        if getattr(full_pool, "layer_shard_enabled", False):
+            # Owner-side rows must be received first (same barrier as the get path).
+            wait_for_layer = getattr(pool, "_wait_for_layer", None)
+            if wait_for_layer is not None:
+                wait_for_layer(next_full_attention_layer_id)
+            # The hybrid wrapper numbers its child densely over the full-attention
+            # layers while the model kicks with global ids, so the prefetch kick
+            # must translate too; flat pools are addressed globally already.
+            transfer_id = getattr(pool, "_transfer_full_attention_id", None)
+            layer_id = (
+                transfer_id(next_full_attention_layer_id)
+                if transfer_id is not None
+                else next_full_attention_layer_id
+            )
+            prefetch_kv_buffer = getattr(full_pool, "prefetch_kv_buffer", None)
+            if prefetch_kv_buffer is not None:
+                prefetch_kv_buffer(layer_id, used_bound=used_bound)
+            prefetch_index_k = getattr(
+                full_pool, "prefetch_index_k_buffer", None
+            )
+            if prefetch_index_k is not None:
+                prefetch_index_k(layer_id, used_bound=used_bound)
     else:
         prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
         if prefetch_kv_buffer is not None:
