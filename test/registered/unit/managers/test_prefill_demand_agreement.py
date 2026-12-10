@@ -54,7 +54,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # Window rows retire at once here; the scheduler's window retirement is
 # priced in test_request_demand.py.
@@ -178,6 +178,7 @@ def _tree_cache(window=8):
     tree.supports_mamba.return_value = False
     tree.supports_prefix_sharing.return_value = False
     tree.window_checkpoint_interval.return_value = 0
+    tree.window_reprefill_tail_tokens.return_value = 0
     tree.sliding_window_size = window
     tree.window_retain_size.side_effect = lambda component: window
     tree.disable = False
@@ -197,6 +198,7 @@ def _tree_cache(window=8):
 def _req(rid, prompt, max_new_tokens=4):
     req = MagicMock(spec=Req)
     req.kv = ReqKvInfo()
+    req.bidir_prefix_len = -1
     req.rid = rid
     req.cache_request_handle = CacheRequestHandle(rid, 0)
     req.priority = 0
@@ -342,7 +344,7 @@ class TestWindowRetirement(CustomTestCase):
             ):
                 self.assertEqual(
                     window_retirement(shares_prefixes=shares),
-                    (lag, 1, 32),
+                    (lag, 1, 32, shares),
                 )
 
     def test_a_decode_step_allocates_ahead_of_its_processed_length(self):
@@ -609,6 +611,7 @@ class TestHostHitChargedAlike(CustomTestCase):
             supports_mamba=lambda: False,
             supports_prefix_sharing=lambda: True,
             window_checkpoint_interval=lambda: 0,
+            window_reprefill_tail_tokens=lambda req=None: 0,
             transfers_in_flight=lambda: False,
         )
         page, extend, host_hit, max_new = 16, 15, 2, 4
@@ -653,8 +656,8 @@ class TestDecodeCeiling(CustomTestCase):
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             output_streamer=MagicMock(),
-            request_retirer=MagicMock(),
         )
+        queue.request_retirer = MagicMock()
         return queue
 
     def test_ceiling_prices_the_state_slots_a_request_takes(self):

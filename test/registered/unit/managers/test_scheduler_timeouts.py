@@ -10,9 +10,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
@@ -46,7 +45,7 @@ from sglang.test.scheduler_test_utils import (
     make_inflight_steps,
 )
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 
 class _FakeReq(FakeReq):
@@ -213,7 +212,6 @@ class TestQueuedAbort(CustomTestCase):
         req = _req("queued")
         # Still listed in the last batch, as a requeued or dLLM request is.
         s = _scheduler([req], last_batch_reqs=[req])
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.mm_receiver = None
         s.dllm_config = None
         s.grammar_manager = MagicMock()
@@ -267,7 +265,7 @@ class TestRunningTimeout(CustomTestCase):
         s.inflight_steps = make_inflight_steps(
             (_batch([stale]), None), (s.last_batch, None)
         )
-        s.disaggregation_mode = DisaggregationMode.PREFILL
+        get_context().override("test", disaggregation_mode="prefill")
         s.mm_receiver = None
         s.dllm_config = None
         s.grammar_manager = MagicMock()

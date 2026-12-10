@@ -209,6 +209,7 @@ class TestSamplingBarrier(CustomTestCase):
         scheduler = SimpleNamespace(
             inflight_steps=queue,
             still_in_batch=lambda req: req is not left,
+            _emits_output_at_grammar_barrier=lambda: False,
             batch_result_processor=SimpleNamespace(
                 resolve_output_ids=lambda output_ids, batch: (
                     computed.append(output_ids) or output_ids

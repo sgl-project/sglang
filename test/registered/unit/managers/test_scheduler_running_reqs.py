@@ -16,7 +16,6 @@ from sglang.test.test_utils import (
 
 maybe_stub_sgl_kernel()
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -41,7 +40,7 @@ from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists, leaving_retirer
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _req(rid):
@@ -80,7 +79,6 @@ class _Scheduler(Scheduler):
 
 def _invariant_checker(s):
     return SchedulerInvariantChecker(
-        disaggregation_mode=DisaggregationMode.NULL,
         page_size=1,
         tree_cache=None,
         token_to_kv_pool_allocator=None,
@@ -99,7 +97,6 @@ def _scheduler():
     s.dllm_manager = SimpleNamespace(waiting_queue=IndexedReqList(ListKind.DLLM))
     s.running_batch = ScheduleBatch(reqs=[])
     s.invariant_checker = _invariant_checker(s)
-    s.disaggregation_mode = DisaggregationMode.NULL
     s.enable_hisparse = False
     # run_batch up to the forward
     s.scheduler_stage_metrics = None
@@ -294,7 +291,6 @@ class TestRunningReqsHooks(CustomTestCase):
         s.last_batch = None
         s.inflight_steps = InflightSteps()
         move(running.reqs, s.running_reqs)
-        s.disaggregation_mode = DisaggregationMode.NULL
         s.enable_hisparse = False
         s.invariant_checker = _invariant_checker(s)
         s._confidence_budget_prepare = None
@@ -392,7 +388,7 @@ class TestRunningReqsHooks(CustomTestCase):
             def budget_state(self):
                 return AddReqResult.CONTINUE
 
-            def preempt_to_schedule(self, req):
+            def preempt_to_schedule(self, req, request_retirer):
                 self.preempt_list.append(self.running_batch.reqs.pop(0))
                 return True
 
@@ -409,7 +405,6 @@ class TestRunningReqsHooks(CustomTestCase):
             _bounded_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
-            prefill_token_budget=lambda **kwargs: None,
         )
         s.disagg_prefill_bootstrap_queue = None
         s.chunked_prefill_size = 8192
