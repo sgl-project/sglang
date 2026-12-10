@@ -598,7 +598,7 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
         self.index_k_scale_buffer = None
         if native.index_scales is not None:
             self.index_k_scale_buffer = alloc_func(
-                (*indexer_dims, 1),
+                (*indexer_dims, *native.index_scales.shape[-2:]),
                 dtype=native.index_scales.dtype,
                 device=self.device,
                 pin_memory=self.pin_memory,
@@ -1416,8 +1416,8 @@ class MLATokenToKVPoolHost(HiSparseHostPoolMixin, HostKVCache):
                     )
                 if scale_buffer_data_ptr is not None:
                     # Host scale layout is (page_num, num_indexer_layers,
-                    # index_page_size, 1, 1): one scale value per entry per
-                    # indexer layer.
+                    # index_page_size, 1, 2, 2) uint8: 4 E8M0 MX-scale bytes per
+                    # token per indexer layer.
                     ptr_list.append(
                         scale_buffer_data_ptr
                         + (indices[index] // self.page_size)
