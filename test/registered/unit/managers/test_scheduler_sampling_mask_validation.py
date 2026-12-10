@@ -219,15 +219,28 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                 self.assertTrue(queue.called)
                 self.assertFalse(req.return_sampling_mask)
 
-    def test_dflash_family_sampling_mask_requires_finite_top_k(self):
-        """Ordinary top-p-only admission must not admit finite-k verifiers."""
+    def test_dflash_family_top_p_masks_follow_verifier_availability(self):
         req = SimpleNamespace(sampling_params=SamplingParams(top_p=0.7))
-        for algorithm in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
-            with self.subTest(algorithm=algorithm):
-                self.assertIn(
-                    "finite top_k",
-                    validate_spec_sampling_mask_request(req, algorithm),
+        for available in (False, True):
+            with (
+                self.subTest(available=available),
+                patch(
+                    "sglang.srt.speculative.spec_sampling_mask.is_dflash_sampling_verify_available",
+                    return_value=available,
+                ),
+            ):
+                self.assertIsNone(
+                    validate_spec_sampling_mask_request(
+                        req, SpeculativeAlgorithm.DSPARK
+                    )
                 )
+                error = validate_spec_sampling_mask_request(
+                    req, SpeculativeAlgorithm.DFLASH
+                )
+                if available:
+                    self.assertIsNone(error)
+                else:
+                    self.assertIn("sampling verification support", error)
 
     def test_disabled_pd_masks_return_bad_request_before_admission(self):
         """Neither end of a real handoff may queue masks without wire buffers."""

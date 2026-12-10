@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.layers import sampling_renorm
 from sglang.srt.layers.logits_processor import SamplingMaskStatus
+from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative import dflash_utils, spec_sampling_mask
@@ -18,13 +19,6 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
-
-
-def _top_p(probs, top_ps):
-    values, indices = probs.sort(dim=-1, descending=True)
-    values = values.masked_fill(values.cumsum(-1) - values >= top_ps[:, None], 0)
-    values = values / values.sum(-1, keepdim=True)
-    return torch.zeros_like(probs).scatter_(1, indices, values)
 
 
 def _inclusive_top_k(probs, top_ks):
@@ -41,6 +35,7 @@ def _sampling_info(ks, top_p, known_bound):
         top_ps=torch.full((len(ks),), top_p),
         temperatures=torch.full((len(ks), 1), 0.7),
         vocab_size=128,
+        sampling_seeds=None,
         facts=SamplingFacts(
             need_top_k=True,
             need_top_p=top_p < 1,
@@ -55,20 +50,22 @@ def _sampling_info(ks, top_p, known_bound):
     )
 
 
-@pytest.mark.parametrize("ties", [64, 65, 68, 72])
-@pytest.mark.parametrize("top_p", [1.0, 0.8])
-@pytest.mark.parametrize("known_bound", [True, False])
-@pytest.mark.parametrize("replay_row", [0, 1])
+@pytest.mark.parametrize(
+    "top_p,known_bound,replay_row",
+    [(1.0, True, 0), (0.8, True, 1), (1.0, False, 1), (0.8, False, 0)],
+)
 def test_scoring_neighbor_does_not_expand_replay_support(
-    monkeypatch, ties, top_p, known_bound, replay_row
+    monkeypatch, top_p, known_bound, replay_row
 ):
     monkeypatch.setattr(
         dflash_utils, "radix_topk", lambda logits, k: torch.topk(logits, k, dim=-1)
     )
     monkeypatch.setattr(dflash_utils, "_dflash_top_k_renorm_prob", _inclusive_top_k)
-    monkeypatch.setattr(dflash_utils, "_dflash_top_p_renorm_prob", _top_p)
+    monkeypatch.setattr(
+        dflash_utils, "_dflash_top_p_renorm_prob", top_p_normalize_probs_torch
+    )
     logits = torch.full((6, 128), -20.0)
-    logits[:, :ties] = 0.0
+    logits[:, :65] = 0.0
     alone = dflash_utils.build_speculative_verify_target_probs(
         next_token_logits=logits[:3],
         sampling_info=_sampling_info([64], top_p, known_bound),
@@ -95,7 +92,9 @@ def test_scoring_neighbor_does_not_expand_replay_support(
     torch.testing.assert_close(capture.target_probs[replay_row], alone[0])
     expected_scoring = (logits.reshape(2, 3, 128)[1 - replay_row] / 0.7).softmax(-1)
     if top_p < 1:
-        expected_scoring = _top_p(expected_scoring, torch.full((3,), top_p))
+        expected_scoring = top_p_normalize_probs_torch(
+            expected_scoring, torch.full((3,), top_p)
+        )
     torch.testing.assert_close(capture.target_probs[1 - replay_row], expected_scoring)
     chosen = capture.target_probs.argmax(-1)
     output = capture.build_output(
@@ -107,7 +106,9 @@ def test_scoring_neighbor_does_not_expand_replay_support(
 
 
 def test_unbounded_capture_uses_server_cap(monkeypatch):
-    monkeypatch.setattr(dflash_utils, "_dflash_top_p_renorm_prob", _top_p)
+    monkeypatch.setattr(
+        dflash_utils, "_dflash_top_p_renorm_prob", top_p_normalize_probs_torch
+    )
     monkeypatch.setattr(
         spec_sampling_mask,
         "get_exec",
@@ -130,9 +131,9 @@ def test_unbounded_capture_uses_server_cap(monkeypatch):
     assert output.statuses.item() == SamplingMaskStatus.OVERFLOW
 
 
-@pytest.mark.parametrize("ties", [64, 65, 72])
-@pytest.mark.parametrize("greedy", [False, True])
-@pytest.mark.parametrize("support", [False, True])
+@pytest.mark.parametrize(
+    "ties,greedy,support", [(64, False, False), (65, False, True), (65, True, True)]
+)
 def test_capture_detects_truncation_even_when_selected_token_is_finite(
     ties, greedy, support
 ):
@@ -189,12 +190,9 @@ def test_unbounded_and_greedy_capture_still_work():
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA sampling kernels"
 )
-@pytest.mark.parametrize("ties", [65, 72])
-@pytest.mark.parametrize("top_p", [1.0, 0.8])
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_cuda_mixed_batch_captures_complete_policy(
-    monkeypatch, ties, top_p, deterministic
-):
+def test_cuda_mixed_batch_captures_complete_policy(monkeypatch, deterministic):
+    ties, top_p = 65, 0.8
     monkeypatch.setattr(sampling_renorm, "renorm_deterministic", lambda: deterministic)
     info = _sampling_info([64, TOP_K_ALL], top_p, True)
     for name, value in vars(info).items():

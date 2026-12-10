@@ -1240,6 +1240,10 @@ def build_speculative_verify_target_probs(
     expanded_temperature = torch.repeat_interleave(
         sampling_info.temperatures, draft_token_num, dim=0
     )
+    if need_top_p:
+        repeated_top_ps = torch.repeat_interleave(
+            sampling_info.top_ps, draft_token_num, dim=0
+        )
     sparse_topk_applied = False
 
     if use_sparse_topk and need_top_k:
@@ -1284,9 +1288,6 @@ def build_speculative_verify_target_probs(
 
             topk_probs = F.softmax(topk_logits, dim=-1)
             if need_top_p:
-                repeated_top_ps = torch.repeat_interleave(
-                    sampling_info.top_ps, draft_token_num, dim=0
-                )
                 scaled_logits = next_token_logits / expanded_temperature
                 if is_cuda() and sampling_info.sampling_seeds is None:
                     adjusted_top_ps = _adjust_top_p_for_top_k(
@@ -1301,36 +1302,30 @@ def build_speculative_verify_target_probs(
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
                 topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
 
-            if has_unbounded_rows:
-                if not need_top_p:
-                    scaled_logits = next_token_logits / expanded_temperature
-                target_probs = F.softmax(scaled_logits, dim=-1)
-                if need_top_p:
-                    target_probs = _dflash_top_p_renorm_prob(
-                        target_probs, repeated_top_ps
-                    )
-                bounded_rows = repeated_top_ks.unsqueeze(1) < vocab_size
-                target_probs.masked_fill_(bounded_rows, 0.0)
-                topk_probs = torch.where(
-                    bounded_rows, topk_probs, target_probs.gather(1, topk_indices)
-                )
-            else:
-                target_probs = topk_probs.new_zeros(next_token_logits.shape)
-            target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True
 
-    if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+    # Whole-vocabulary rows and the dense fallback share the same policy.
+    if not sparse_topk_applied or has_unbounded_rows:
+        if not sparse_topk_applied or not need_top_p:
+            scaled_logits = next_token_logits / expanded_temperature
+        target_probs = F.softmax(scaled_logits, dim=-1)
         if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
-            )
-        if need_top_k:
+            target_probs = _dflash_top_p_renorm_prob(target_probs, repeated_top_ps)
+        if need_top_k and not sparse_topk_applied:
             target_probs = _dflash_top_k_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
             )
+    else:
+        target_probs = topk_probs.new_zeros(next_token_logits.shape)
+    if sparse_topk_applied:
+        if has_unbounded_rows:
+            bounded_rows = repeated_top_ks.unsqueeze(1) < vocab_size
+            target_probs.masked_fill_(bounded_rows, 0.0)
+            topk_probs = torch.where(
+                bounded_rows, topk_probs, target_probs.gather(1, topk_indices)
+            )
+        target_probs.scatter_(1, topk_indices, topk_probs)
     if sampling_info.facts.need_min_p:
         target_probs = min_p_renorm_prob(
             target_probs,
