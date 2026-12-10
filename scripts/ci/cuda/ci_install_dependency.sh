@@ -1,7 +1,7 @@
 #!/bin/bash
 # Install dependencies for CUDA CI jobs.
 #
-# CU_VERSION (default: cu130) controls PyTorch index URL, FlashInfer JIT cache
+# CU_VERSION (default: cu134) controls PyTorch index URL, FlashInfer JIT cache
 # index, and the sglang wheel index. CUDA 13 only.
 set -euxo pipefail
 
@@ -47,10 +47,17 @@ mark_step_done() {
 # ---------------------------------------------------------------------------
 
 configure_environment() {
-    # CU_VERSION controls PyTorch index URL, FlashInfer JIT cache index, and
-    # the sglang wheel index. Only CUDA 13 lanes exist: PyTorch 2.14 publishes
-    # no CUDA 12 wheels for the cu129 index the retired cu12 lane used.
-    CU_VERSION="${CU_VERSION:-cu130}"
+    local default_cu=cu134 venv_parent=/tmp
+    # pull_request_target uses the base workflow with the PR checkout. An old
+    # runner image can still export cu130, where there is no torch 2.15 wheel.
+    # Keep the upgraded stack out of its shared venv. RUNNER_TEMP is cleaned
+    # by Actions even when the base workflow has no per-job cleanup step.
+    if [[ "${GITHUB_EVENT_NAME:-}" == pull_request_target && "${CU_VERSION:-cu130}" == cu130 ]]; then
+        CU_VERSION="$default_cu"
+        USE_VENV=1
+        venv_parent="${RUNNER_TEMP:?missing Actions runner temp directory}"
+    fi
+    CU_VERSION="${CU_VERSION:-$default_cu}"
     CU_STRIP="${CU_VERSION#cu}"
     case "${CU_STRIP}" in
         13*) ;;
@@ -98,7 +105,7 @@ configure_environment() {
 
     UV_VENV_COMPLETE_MARKER=""
     if [ "$USE_VENV" = "1" ]; then
-        UV_VENV="/tmp/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
+        UV_VENV="$venv_parent/sglang-ci-${GITHUB_RUN_ID:-norun}-${GITHUB_JOB:-nojob}-$$"
         uv venv "$UV_VENV" --python "$CI_PYTHON_VER" --python-preference only-managed --seed
     else
         # Kept across jobs so installs stay incremental and path-keyed JIT caches hit.
@@ -121,6 +128,7 @@ configure_environment() {
     if [ -n "${GITHUB_ENV:-}" ]; then
         # Self-heal: see install_rustup.sh for context on missing _runner_file_commands/.
         mkdir -p "$(dirname "$GITHUB_ENV")" 2>/dev/null || true
+        printf 'CU_VERSION=%s\nUSE_VENV=%s\n' "$CU_VERSION" "$USE_VENV" >> "$GITHUB_ENV"
         echo "VIRTUAL_ENV=$UV_VENV" >> "$GITHUB_ENV" || true
         # ci_cleanup_venv.sh deletes this path, so only the per-job venv exports it.
         if [ "$USE_VENV" = "1" ]; then
@@ -573,12 +581,15 @@ uninstall_stale_flashinfer() {
 
 install_pytorch_stack() {
     PYTORCH_SPECS=()
-    for package in torch torchaudio torchvision torchcodec; do
+    for package in torch torchaudio torchvision; do
         spec=$(grep -Po -m1 "\"${package}([<>=!~ ;][^\"]*)?\"" python/pyproject.toml | tr -d '"' || true)
         if [ -n "$spec" ]; then
             PYTORCH_SPECS+=("$spec")
         fi
     done
+    # torchcodec has no cu134 build on the PyTorch index; its PyPI wheel is
+    # installed separately so the PyTorch-index-only install above can resolve.
+    TORCHCODEC_SPEC=$(grep -Po -m1 '"torchcodec([<>=!~ ;][^"]*)?"' python/pyproject.toml | tr -d '"' || true)
 
     # A cancelled install can leave dist-info without files, which uv then skips.
     REINSTALL_ARGS=$(python3 -c '
@@ -596,6 +607,11 @@ for name in ("torch", "torchaudio", "torchvision", "torchcodec", "triton"):
         "${PYTORCH_SPECS[@]}" \
         $REINSTALL_ARGS \
         --index-url "https://download.pytorch.org/whl/${CU_VERSION}"
+
+    # --no-deps keeps the PyPI resolve from swapping the torch installed above.
+    if [ -n "$TORCHCODEC_SPEC" ]; then
+        $PIP_CMD install "$TORCHCODEC_SPEC" --no-deps $PIP_INSTALL_SUFFIX
+    fi
 
     mark_step_done "${FUNCNAME[0]}"
 }
@@ -658,7 +674,10 @@ install_sglang() {
     if [ -n "${RUNNER_NAME:-}" ]; then
         editable_cache_dir="${editable_cache_dir}/runners/${RUNNER_NAME}"
     fi
-    UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX
+    # The extra index keeps the cu134 torch build in scope for pip, which
+    # ignores the pyproject's [tool.uv.sources] entry for torch.
+    UV_CACHE_DIR="$editable_cache_dir" $PIP_CMD install -e "python[${EXTRAS}]" $PIP_INSTALL_SUFFIX \
+        --extra-index-url "https://download.pytorch.org/whl/${CU_VERSION}"
 
     # Defensive: some runners ended up with nvidia-cusparselt-cu13 metadata
     # present but libcusparseLt.so.0 missing on disk, breaking any torch import.
@@ -735,7 +754,8 @@ install_sglang_kernel() {
             exit 1
         fi
         echo "Installing sgl-kernel wheel: $KERNEL_WHL"
-        $PIP_CMD install "$KERNEL_WHL" --force-reinstall $PIP_INSTALL_SUFFIX
+        # Without --no-deps the reinstall swaps the cu134 torch for PyPI's CUDA 13.2 build.
+        $PIP_CMD install "$KERNEL_WHL" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     else
         if [ "${CUSTOM_BUILD_SGL_KERNEL:-}" = "true" ] && [ ! -d "python/sglang/kernels/aot/dist" ]; then
             echo "ERROR: CUSTOM_BUILD_SGL_KERNEL=true but python/sglang/kernels/aot/dist not found."
@@ -763,7 +783,7 @@ install_sglang_kernel() {
     if installed_wheel_ok sgl-deep-gemm "${SGL_DEEP_GEMM_VERSION}"; then
         echo "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION} already installed, keeping it"
     else
-        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall $PIP_INSTALL_SUFFIX
+        $PIP_CMD install "sgl-deep-gemm==${SGL_DEEP_GEMM_VERSION}" --force-reinstall --no-deps $PIP_INSTALL_SUFFIX
     fi
 
     mark_step_done "${FUNCNAME[0]}"
@@ -843,6 +863,18 @@ stabilize_flashinfer_jit_paths() {
     mark_step_done "${FUNCNAME[0]}"
 }
 
+preinstall_diffusion_unit_qvg() {
+    [[ "$OPTIONAL_DEPS" == diffusion && "${GITHUB_EVENT_NAME:-}" == pull_request_target &&
+       "${SUITE:-}" == base-b-diffusion-unit-test-1-gpu-large ]] || return 0
+    # The base workflow will request QVG 0.1.0 from PyPI. Satisfy that pin
+    # with the corrected build in this job's venv, never in a shared install.
+    [[ "$USE_VENV" == 1 && "$VIRTUAL_ENV" == "$UV_VENV" ]] || {
+        echo "QVG preinstall requires the isolated CI venv" >&2
+        return 1
+    }
+    UV_NO_CACHE=1 "$UV_VENV/bin/python3" "$REPO_ROOT/scripts/install_quant_videogen.py"
+}
+
 install_extra_deps() {
     MOONCAKE_VERSION="0.3.14"
     NIXL_VERSION="1.5.0"
@@ -877,6 +909,7 @@ install_extra_deps() {
     fi
 
     if [ "$OPTIONAL_DEPS" = "diffusion" ]; then
+        preinstall_diffusion_unit_qvg
         # The media client uses httpcore's sni_hostname when dialing a validated IP.
         # Resolve both packages for runners that retained the older evaluation stack.
         $PIP_CMD install httpx "httpcore>=0.17.2" $PIP_INSTALL_SUFFIX
