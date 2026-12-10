@@ -75,7 +75,7 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "--watchdog-timeout",
     9000,
     "--mem-fraction-static",
-    0.59,
+    0.68,
     "--prefill-max-requests",
     192,
     "--max-prefill-tokens",
@@ -97,12 +97,8 @@ DEEPSEEK_V4_FLASH_W8A8_DSPARK_8P_OTHER_ARGS = [
     "bfloat16",
     "--load-balance-method",
     "round_robin",
-    "--cuda-graph-backend-prefill",
-    "breakable",
-    # Single 128-token bucket: this is the memory profile validated on
-    # 26.0.rc3 without OOM during prefill-graph capture.
-    "--cuda-graph-bs-prefill",
-    128,
+    # Prefill graph is disabled here: replay hits 507018
+    # (SparseFlashMlaMetadata) on HDK 25.5.x; 26.0.rc3 passes.
     "--speculative-algorithm",
     "DSPARK",
     "--speculative-draft-model-path",
