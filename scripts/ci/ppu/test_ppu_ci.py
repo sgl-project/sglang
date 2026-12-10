@@ -156,6 +156,7 @@ class TestPPUShellScripts(unittest.TestCase):
         for snippet in (
             "group: ppu-ci-runners",
             "labels: ppu-linux-cluster",
+            "image: ghcr.io/actions/actions-runner:latest",
             "board: [ZW-M890P, OAM-810E]",
             "namespace: ppu-sglang",
             "node_selector: board-type=${{ matrix.board }}",

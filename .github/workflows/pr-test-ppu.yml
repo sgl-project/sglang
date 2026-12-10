@@ -210,6 +210,8 @@ jobs:
     runs-on:
       group: ppu-ci-runners
       labels: ppu-linux-cluster
+    container:
+      image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 180
     permissions:
       contents: read
