@@ -623,18 +623,38 @@ class TestFusedMarlinMoe(CustomTestCase):
                     tw, ti = fused_topk_torch_native(a, sc, topk, False)
                     if m == 2048:
                         fused_marlin_moe(
-                            a, w1_dummy, w2_dummy, s1_dummy, s2_dummy, sc, tw, ti,
-                            num_bits=4, quant_type_id=scalar_types.uint4b8.id,
-                            is_k_full=True, activation=act_name, is_gated=False,
+                            a,
+                            w1_dummy,
+                            w2_dummy,
+                            s1_dummy,
+                            s2_dummy,
+                            sc,
+                            tw,
+                            ti,
+                            num_bits=4,
+                            quant_type_id=scalar_types.uint4b8.id,
+                            is_k_full=True,
+                            activation=act_name,
+                            is_gated=False,
                         )
                         torch.cuda.synchronize()
                         torch.cuda.empty_cache()
                         torch.cuda.reset_peak_memory_stats()
                         base = torch.cuda.memory_allocated()
                     out = fused_marlin_moe(
-                        a, w1_dummy, w2_dummy, s1_dummy, s2_dummy, sc, tw, ti,
-                        num_bits=4, quant_type_id=scalar_types.uint4b8.id,
-                        is_k_full=True, activation=act_name, is_gated=False,
+                        a,
+                        w1_dummy,
+                        w2_dummy,
+                        s1_dummy,
+                        s2_dummy,
+                        sc,
+                        tw,
+                        ti,
+                        num_bits=4,
+                        quant_type_id=scalar_types.uint4b8.id,
+                        is_k_full=True,
+                        activation=act_name,
+                        is_gated=False,
                     )
                     self.assertEqual(out.shape, (m, k))
                     if m == 2048:
@@ -705,7 +725,9 @@ class TestFusedMarlinMoe(CustomTestCase):
                     )
                     self.assertEqual(got.shape, (m, k))
                     if m > 0:
-                        ref = torch_moe(a, w_ref1, w_ref2, score, topk, activation=ref_fn)
+                        ref = torch_moe(
+                            a, w_ref1, w_ref2, score, topk, activation=ref_fn
+                        )
                         torch.testing.assert_close(got, ref, atol=5e-2, rtol=0)
 
         # Verify relu2 non-gated writes into intermediate_cache2 without extra [M*topk, N] temps.
@@ -713,31 +735,63 @@ class TestFusedMarlinMoe(CustomTestCase):
         w1_b = torch.randn((e, n_big, k_big), dtype=torch.bfloat16) / 20
         w2_b = torch.randn((e, k_big, n_big), dtype=torch.bfloat16) / 20
         qw1_b = stack_and_dev(
-            [marlin_quantize(w1_b[i].T, scalar_types.uint4b8, 128, False)[1] for i in range(e)]
+            [
+                marlin_quantize(w1_b[i].T, scalar_types.uint4b8, 128, False)[1]
+                for i in range(e)
+            ]
         ).contiguous()
         s1_b = stack_and_dev(
-            [marlin_quantize(w1_b[i].T, scalar_types.uint4b8, 128, False)[2] for i in range(e)]
+            [
+                marlin_quantize(w1_b[i].T, scalar_types.uint4b8, 128, False)[2]
+                for i in range(e)
+            ]
         )
         qw2_b = stack_and_dev(
-            [marlin_quantize(w2_b[i].T, scalar_types.uint4b8, 128, False)[1] for i in range(e)]
+            [
+                marlin_quantize(w2_b[i].T, scalar_types.uint4b8, 128, False)[1]
+                for i in range(e)
+            ]
         ).contiguous()
         s2_b = stack_and_dev(
-            [marlin_quantize(w2_b[i].T, scalar_types.uint4b8, 128, False)[2] for i in range(e)]
+            [
+                marlin_quantize(w2_b[i].T, scalar_types.uint4b8, 128, False)[2]
+                for i in range(e)
+            ]
         )
         a_b = torch.randn((m_big, k_big), dtype=torch.bfloat16) / 10
         sc_b = torch.randn((m_big, e), dtype=torch.bfloat16)
         tw_b, ti_b = fused_topk_torch_native(a_b, sc_b, topk_big, False)
         fused_marlin_moe(
-            a_b, qw1_b, qw2_b, s1_b, s2_b, sc_b, tw_b, ti_b,
-            num_bits=4, is_k_full=True, activation="relu2", is_gated=False,
+            a_b,
+            qw1_b,
+            qw2_b,
+            s1_b,
+            s2_b,
+            sc_b,
+            tw_b,
+            ti_b,
+            num_bits=4,
+            is_k_full=True,
+            activation="relu2",
+            is_gated=False,
         )
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         base = torch.cuda.memory_allocated()
         out_b = fused_marlin_moe(
-            a_b, qw1_b, qw2_b, s1_b, s2_b, sc_b, tw_b, ti_b,
-            num_bits=4, is_k_full=True, activation="relu2", is_gated=False,
+            a_b,
+            qw1_b,
+            qw2_b,
+            s1_b,
+            s2_b,
+            sc_b,
+            tw_b,
+            ti_b,
+            num_bits=4,
+            is_k_full=True,
+            activation="relu2",
+            is_gated=False,
         )
         torch.cuda.synchronize()
         peak_delta = torch.cuda.max_memory_allocated() - base
