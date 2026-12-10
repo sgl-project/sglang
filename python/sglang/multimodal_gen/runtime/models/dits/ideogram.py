@@ -11,6 +11,8 @@ from sglang.kernels.ops.diffusion import (
     FUSED_GATE_RMSNORM,
     FUSED_GATE_RMSNORM_FP32,
     BitExactFusionGate,
+    aten_rms_norm_rocm,
+    can_use_aten_rms_norm_rocm,
     fused_rmsnorm_scale,
     fused_rmsnorm_tanh_residual,
     fused_rope_rotate_half_bitexact,
@@ -64,6 +66,7 @@ INPUT_IMAGE_LATENT_INDICATOR = 5
 
 _IDEOGRAM_ROPE = BitExactFusionGate("Ideogram fused RoPE")
 _IDEOGRAM_SWIGLU = BitExactFusionGate("Ideogram fused SiLU-mul")
+_IDEOGRAM_QK_NORM = BitExactFusionGate("Ideogram ROCm q/k RMSNorm")
 _IDEOGRAM_ZERO_SHIFTS: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
 
 
@@ -97,6 +100,35 @@ def _ideogram_rope(
             logger=logger,
         )
     return qwen3_apply_rotary_pos_emb(q, k, cos, sin)
+
+
+def _ideogram_qk_norm(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    norm_q: "Ideogram4RMSNorm",
+    norm_k: "Ideogram4RMSNorm",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """q/k RMSNorm, on ROCm read straight from the strided QKV views.
+
+    aten's ROCm kernel runs one block per 256-wide head row behind a
+    ``.contiguous()`` copy (80 us per call at 1024x1024 on MI350X); the Triton
+    replica keeps its reduction order (16 us) and is checked on first sight.
+    """
+    if (
+        can_use_aten_rms_norm_rocm(q)
+        and can_use_aten_rms_norm_rocm(k)
+        and q.dtype == norm_q.weight.dtype == norm_k.weight.dtype
+    ):
+        return _IDEOGRAM_QK_NORM.run(
+            lambda: (
+                aten_rms_norm_rocm(q, norm_q.eps, norm_q.weight.contiguous()),
+                aten_rms_norm_rocm(k, norm_k.eps, norm_k.weight.contiguous()),
+            ),
+            lambda: (norm_q(q), norm_k(k)),
+            equal=tensors_equal,
+            logger=logger,
+        )
+    return norm_q(q), norm_k(k)
 
 
 def _ideogram_swiglu(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -311,8 +343,7 @@ class Ideogram4Attention(nn.Module):
             batch_size, seq_len, 3, self.local_num_heads, self.head_dim
         )
         q, k, v = qkv.unbind(dim=2)
-        q = self.norm_q(q)
-        k = self.norm_k(k)
+        q, k = _ideogram_qk_norm(q, k, self.norm_q, self.norm_k)
         q, k = _ideogram_rope(q, k, cos, sin)
         out = self.attn(q, k, v, attn_mask=attn_mask, attn_mask_meta=attn_mask_meta)
         out = out.reshape(batch_size, seq_len, self.local_num_heads * self.head_dim)
