@@ -326,6 +326,8 @@ impl MambaComponent {
         }
         let tick = tree_core.arena.get_and_bump_access_counter();
         tree_core.arena.node_mut(node_id).last_access_counter = tick;
+        // The copy finished before the host index was stored, so it is confirmed.
+        tree_core.record_state_store_event_(node_id, StorageMedium::Cpu);
         result.mamba_exist = false;
         self.emit_excess_path_states_eviction_(tree_core.arena.node(node_id).id, cache_actions);
     }
@@ -605,6 +607,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
             if host_lru.in_list(Some(node_id)) {
                 host_lru.remove_node(node_id);
             }
+            tree_core.record_state_remove_event_(node_id, StorageMedium::Cpu);
         }
 
         // After device tombstone: if only host_value remains, insert into host LRU
@@ -1008,6 +1011,7 @@ impl<K: ChildKeyType> TreeComponent<K> for MambaComponent {
                 tree_core
                     .arena
                     .set_host_value(target, MAMBA, host_indices.copy());
+                tree_core.record_state_store_event_(target, StorageMedium::Cpu);
                 if !tree_core.arena.has_device_value(target, MAMBA) {
                     let host_lru = tree_core.host_lru_list_mut(MAMBA);
                     if !host_lru.in_list(Some(target)) {

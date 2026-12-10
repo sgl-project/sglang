@@ -351,6 +351,11 @@ class KVCacheEventRecorder:
         # otherwise.
         self.recurrent_checkpoints = enabled and recurrent_checkpoints
         self.lora_names = lora_names if lora_names is not None else KvEventLoraNames()
+        # Checkpoint hashes whose host copy has been announced. A host copy is
+        # announced once it is confirmed resident, so a repeat confirmation
+        # publishes nothing, and a copy that was never announced is never
+        # withdrawn.
+        self._host_state_hashes: set[int] = set()
         self._queue: list = []
 
     def enqueue(self, event) -> None:
@@ -580,6 +585,10 @@ class KVCacheEventRecorder:
         block_hash = self._checkpoint_block_hash(node)
         if block_hash is None:
             return
+        if medium == StorageMedium.CPU:
+            if block_hash in self._host_state_hashes:
+                return
+            self._host_state_hashes.add(block_hash)
         parent_block_hash = self._parent_block_hash(node)
         if parent_block_hash is not None:
             parent_block_hash = namespaced_block_hash(
@@ -614,6 +623,10 @@ class KVCacheEventRecorder:
         block_hash = self._checkpoint_block_hash(node)
         if block_hash is None:
             return
+        if medium == StorageMedium.CPU:
+            if block_hash not in self._host_state_hashes:
+                return
+            self._host_state_hashes.discard(block_hash)
         self.enqueue(
             BlockRemoved(
                 block_hashes=[block_hash],
@@ -691,6 +704,7 @@ class KVCacheEventRecorder:
         )
 
     def record_all_cleared(self) -> None:
+        self._host_state_hashes.clear()
         if not self.enabled:
             return
         self.enqueue(AllBlocksCleared())

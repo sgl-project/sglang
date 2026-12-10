@@ -691,6 +691,10 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) dynamo_kv_event_format: bool,
     /// Whether cached Mamba states publish StateStored / StateRemoved events.
     pub(crate) publish_recurrent_checkpoints: bool,
+    /// Checkpoint hashes whose host copy has been announced. A host copy is
+    /// announced once it is confirmed resident, so a repeat confirmation
+    /// publishes nothing, and a copy that was never announced is never withdrawn.
+    pub(crate) host_state_published: HashSet<i64>,
     /// Queued placement events, drained by take_events.
     pub(crate) kv_event_queue: Vec<KvCacheEvent<K::Atom>>,
     /// Namespaced event hashes, seeded only by cache_salt; events omit extra_key.
@@ -1085,6 +1089,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             dynamo_kv_event_format: params.dynamo_kv_event_format,
             publish_recurrent_checkpoints: params.enable_kv_cache_events
                 && params.publish_recurrent_checkpoints,
+            host_state_published: HashSet::new(),
             kv_event_queue: Vec::new(),
             namespaced_event_hashes: HashMap::new(),
             write_through_threshold: params.write_through_threshold,
@@ -4295,6 +4300,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let Some((block_hash, parent_block_hash)) = self.checkpoint_block_hashes_(node_id) else {
             return;
         };
+        if medium == StorageMedium::Cpu && !self.host_state_published.insert(block_hash) {
+            return;
+        }
         let node = self.arena.node(node_id);
         let event = KvCacheEvent::StateStored {
             block_hash,
@@ -4315,6 +4323,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         let Some((block_hash, _)) = self.checkpoint_block_hashes_(node_id) else {
             return;
         };
+        if medium == StorageMedium::Cpu && !self.host_state_published.remove(&block_hash) {
+            return;
+        }
         let extra_key = self.arena.node(node_id).namespace.extra_key_arc();
         self.enqueue_kv_event_(KvCacheEvent::StateRemoved {
             block_hash,
@@ -4333,6 +4344,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
 
     /// Queue the all-cleared marker.
     pub fn record_all_cleared_event(&mut self) {
+        self.host_state_published.clear();
         if self.enable_kv_cache_events {
             self.enqueue_kv_event_(KvCacheEvent::AllBlocksCleared);
         }
@@ -5424,6 +5436,14 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                     StorageMedium::Cpu,
                     /* session_id = */ None,
                 );
+            }
+            // The state copy is announced at the same acknowledgement as the
+            // attention pages, never when the copy is only submitted, and not
+            // while a newer copy of the node is still in flight (that copy's own
+            // acknowledgement settles it).
+            let node = self.arena.node(node_idx);
+            if node.write_through_pending_id.is_none() && node.has_host_value(MAMBA) {
+                self.record_state_store_event_(node_idx, StorageMedium::Cpu);
             }
         }
         Ok(())
