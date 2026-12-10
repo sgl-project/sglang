@@ -3,18 +3,9 @@ title: "CLI Guide"
 description: "Launch a model with its Cookbook command by running sglang serve with only the model name."
 ---
 
-Not sure which flags a model needs on your GPUs? Run `sglang serve MODEL_PATH` with no other arguments. This runs the CLI Guide: it detects your GPUs, picks the command the model's [Cookbook](/cookbook/intro) page recommends for them, prints it, lets you change any flag, and starts the server.
+`sglang serve MODEL_PATH` with no other arguments runs the CLI Guide. It detects your GPUs, picks the command the model's [Cookbook](/cookbook/intro) page recommends for them, prints it, lets you change flags, and starts the server.
 
-<video
-  controls
-  className="w-full aspect-video rounded-xl"
-  poster="/videos/cli_guide_poster.jpg"
-  src="/videos/cli_guide.mp4"
->
-  Your browser does not support the video tag.
-</video>
-
-The video shows the Guide with one example model on a single NVIDIA RTX 5090: the printed command next to the same command on the Cookbook page, one flag changed at the prompt, and the first request.
+Use it when you want the recommended deployment without copying flags from the Cookbook by hand.
 
 ## Start a server
 
@@ -75,40 +66,14 @@ At the prompt you can change the command before it launches. The Guide prints th
 
 | You type | Effect |
 | --- | --- |
-| `--port 8000` | Sets `--port`, or adds it when the command does not have it. `--port=8000` does the same. |
+| `--port 8000` | Sets `--port`, or adds it when the command does not have it. `--port=8000` also works. |
 | `!--port` | Removes `--port` from the command. |
-| `--port 8000 --host 127.0.0.1 !--trust-remote-code` | Applies several changes at once. |
 | `e` | Opens the whole command in your editor (`$VISUAL`, then `$EDITOR`, then `vi`). Save and quit to continue. |
 | Enter | Launches the command as shown. |
 
-For example, type `--port 8000` at the prompt of the command above. The Guide prints the command with the new port and asks again:
+You can put several changes on one line, for example `--port 8000 --host 127.0.0.1`. If the Guide cannot apply a change, it says why and leaves the command unchanged. Flag names and values are checked when the server starts, not at the prompt.
 
-```text
-sglang serve \
-  --trust-remote-code \
-  --model-path deepseek-ai/DeepSeek-V4-Flash \
-  --tp 8 \
-  --moe-runner-backend marlin \
-  --speculative-algorithm EAGLE \
-  --speculative-num-steps 1 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 2 \
-  --host 0.0.0.0 \
-  --port 8000
-Change a flag ("--port 8000"), remove one ("!--port"), edit the whole command in your editor ("e"), or press Enter to launch:
-```
-
-If the Guide cannot apply what you typed, it says why, keeps the command as it was, and asks again:
-
-| Message | Cause |
-| --- | --- |
-| `Expected a flag such as "--port 8000", got 'port'.` | The input does not start with `--`. |
-| `--foo is not in the command.` | `!--foo` names a flag the command does not have. |
-| `!--port takes no value.` | A value follows a flag you are removing. |
-
-The prompt does not check flag names or values. The server checks them when it starts.
-
-In the editor, lines that start with `#` are ignored. Some Cookbook commands set environment variables as `KEY=VALUE` before `sglang serve`; you can change those in the editor too. If you have already exported one of them, the Guide keeps your value and says so.
+Some Cookbook commands set environment variables. If you have already exported one of them, the Guide keeps your value and says so. To change the others, edit them in the editor.
 
 ## Use it from a script or an agent
 
