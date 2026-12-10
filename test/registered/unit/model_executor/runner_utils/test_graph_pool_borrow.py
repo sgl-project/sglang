@@ -7,9 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from torch import nn
 
+from sglang.srt.batch_invariant_ops import set_batch_invariant_mode
 from sglang.srt.environ import envs
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.logprob_processor import InputLogprobProcessor
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -400,9 +402,10 @@ class TestGraphPoolBorrow(CustomTestCase):
                     result.write_input_to(output)
                     with pool.graph_pool_replay_scope():
                         graph.replay()
+                    nested = SimpleNamespace(return_flat_raw_top_logprobs=False)
                     SchedulerBatchResultProcessor.move_logprobs_to_cpu(
                         None,
-                        batch=SimpleNamespace(return_logprob=True),
+                        batch=SimpleNamespace(return_logprob=True, reqs=[nested] * 2),
                         logits_output=output,
                     )
                     expected = torch.log_softmax(logits, dim=-1)
@@ -576,6 +579,97 @@ class TestGraphPoolBorrow(CustomTestCase):
         lm_head = Mock(spec=["set_lm_head_pass", "reset_lm_head_pass"])
         _, _, _, _, chunk_rows = run_with_pool_run_of(96 << 20, False, lm_head)
         self.assertEqual(chunk_rows, [rows // 2, rows // 2])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_logits_borrow_reserves_the_lm_head_copy(self):
+        """A borrowed logits chunk leaves room for the LM-head weight copy that
+        _compute_lm_head makes on its path; a smaller graph-pool run falls back."""
+        rows, vocab, hidden = 32, 4096, 16384
+        weight = torch.randn(vocab, hidden, device="cuda").to(torch.bfloat16)
+        lm_head = SimpleNamespace(weight=weight)
+        token_ids = torch.randint(0, vocab, (rows,), device="cuda")
+        metadata = SimpleNamespace(
+            sample_indices_cpu=[rows - 1],
+            input_logprob_indices_cpu=list(range(rows)),
+            extend_return_top_logprob=False,
+            extend_token_ids_logprob=False,
+            top_logprobs_nums=None,
+            input_candidate_selectors=None,
+            extend_logprob_pruned_lens_cpu=[rows],
+            extend_input_logprob_token_ids_gpu=token_ids,
+            token_ids_logprobs=None,
+        )
+        processor = InputLogprobProcessor(vocab_size=vocab)
+        processor.enable_fast_input_logprobs = False
+        self.addCleanup(setattr, torch, "bmm", torch.bmm)
+
+        def logprobs_in_run(states, logits_processor, run_bytes):
+            handle = torch.cuda.graph_pool_handle()
+            graph = torch.cuda.CUDAGraph()
+            x = torch.zeros(8, device="cuda")
+            stream = torch.cuda.Stream()
+            with (
+                torch.cuda.stream(stream),
+                torch.cuda.graph(graph, pool=handle, stream=stream),
+            ):
+                transient = torch.empty(run_bytes, dtype=torch.uint8, device="cuda")
+                y = x + 1
+                del transient
+            torch.cuda.synchronize()
+            run = max(pool.find_free_graph_pool_runs(handle), key=lambda run: run[1])
+
+            def get_logits(chunk, head, *_args, **_kwargs):
+                return logits_processor._compute_lm_head(chunk, head)
+
+            expected = torch.log_softmax(get_logits(states, lm_head), dim=-1)
+            with (
+                envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(True),
+                patch.object(pool, "get_global_graph_memory_pool", return_value=None),
+            ):
+                pool.set_graph_pool_borrow_runs([run])
+                result, _ = processor.forward(
+                    pruned_states=states,
+                    sample_indices=torch.tensor([rows - 1], device="cuda"),
+                    input_logprob_indices=torch.arange(rows, device="cuda"),
+                    token_to_seq_idx=[0] * rows,
+                    lm_head=lm_head,
+                    get_logits_fn=get_logits,
+                    logits_metadata=metadata,
+                    lm_head_scratch_bytes=logits_processor.lm_head_scratch_bytes(
+                        states, lm_head
+                    ),
+                )
+                pool._teardown_borrow_pool()
+            del graph, y
+            return result, expected[torch.arange(rows, device="cuda"), token_ids]
+
+        # Each path's copy fits the larger run beside the borrow slack and
+        # overflows the smaller one: the batch-invariant aten::mm.dtype override
+        # copies the 128 MiB BF16 weight, and the explicit cast for FP32
+        # activations makes a 256 MiB FP32 copy.
+        for path, states_dtype, fp32_head, batch_invariant, run_mib in (
+            ("mm.dtype copy", torch.bfloat16, False, True, 112),
+            ("mm.dtype copy", torch.bfloat16, False, True, 256),
+            ("FP32 cast", torch.float32, True, False, 224),
+            ("FP32 cast", torch.float32, True, False, 384),
+        ):
+            with self.subTest(path=path, run_mib=run_mib):
+                logits_processor = object.__new__(LogitsProcessor)
+                nn.Module.__init__(logits_processor)
+                logits_processor.use_fp32_lm_head = fp32_head
+                logits_processor.use_fp32_lm_head_output = not fp32_head
+                states = torch.randn(rows, hidden, device="cuda").to(states_dtype)
+                with set_batch_invariant_mode(batch_invariant):
+                    result, expected = logprobs_in_run(
+                        states, logits_processor, run_mib << 20
+                    )
+                borrowed = result.input_copy_done is not None
+                self.assertEqual(borrowed, run_mib in (256, 384))
+                if borrowed:
+                    result.input_copy_done.synchronize()
+                self.assertTrue(
+                    torch.equal(result.token_logprobs.cpu(), expected.cpu())
+                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_borrow_recovers_from_arena_fragmentation(self):
