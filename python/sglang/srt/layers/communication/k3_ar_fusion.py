@@ -252,6 +252,8 @@ class SymmBuffer:
     ``group_name`` None is the TP group, the one the fused all-reduce reduces
     over; a caller reducing over another group (SP-MoE's attention TP group) passes
     its own. Each name belongs to one group, so the name alone identifies it.
+
+    Buffers are bf16, the dtype K3 activations run in.
     """
 
     def __init__(

@@ -42,6 +42,7 @@ from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStatePacker,
 )
 from sglang.srt.layers.communication import k3_ar_fusion, k3_sp_collective
+from sglang.srt.layers.communication.k3_moe_front_partials import MoeFrontPartials
 from sglang.srt.layers.communication.kda_dwdp import KdaDwdp
 from sglang.srt.layers.cp.interleave import (
     cp_interleave_to_sequence_order,
@@ -860,7 +861,7 @@ class KimiK3MoE(nn.Module):
             k3_sp_collective.request_all_gather(hidden_size)
         )
         # Set by _merge_front_weights once the fused front is decided.
-        self._front_partials: Optional[k3_sp_collective.MoeFrontPartials] = None
+        self._front_partials: Optional[MoeFrontPartials] = None
 
         # Static eligibility for fusing the latent all-reduce with the RMSNorm
         # epilogue (SGLANG_K3_AR_FUSION): kernel needs latent == NORM_DIM and
@@ -963,7 +964,7 @@ class KimiK3MoE(nn.Module):
                 "to allow online updates."
             )
         if self._eligible_for_fused_front:
-            self._front_partials = k3_sp_collective.MoeFrontPartials(
+            self._front_partials = MoeFrontPartials(
                 latent_size=self.moe_hidden_size,
                 hidden_size=self.routed_expert_up_proj.output_size,
             )
