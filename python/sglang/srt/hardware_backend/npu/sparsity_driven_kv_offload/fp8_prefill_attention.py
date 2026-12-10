@@ -67,15 +67,15 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         if reuse_plan:
             metadata.sparse_kv_fused_prefill_plan = plan
 
+    host_kv = manager.host_kv_buffer[layer.layer_id - manager.start_layer]
     row_bytes = manager.budget.kv_bytes_per_token
-    packed = torch.zeros(
+    packed = host_kv.new_zeros(
         (max(1, plan.total_pages), manager.page_size, 1, row_bytes),
-        dtype=torch.int8,
         device=q.device,
     )
     if plan.total_pages:
         copy_fp8_kv_rows(
-            manager.host_kv_buffer[layer.layer_id - manager.start_layer],
+            host_kv,
             packed,
             plan.source,
             plan.destination,

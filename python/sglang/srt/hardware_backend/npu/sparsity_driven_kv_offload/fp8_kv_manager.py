@@ -7,6 +7,9 @@ from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
 
 from sglang.kernels.ops.attention.npu_copy_sfa import load_fp8_copy_sfa_operator
 from sglang.kernels.ops.attention.npu_lim import load_fp8_lim_operator
+from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+    FP8_KV_STORAGE_DTYPE,
+)
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
     LIMDecodeAdapter,
 )
@@ -85,7 +88,7 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             page_size=self.page_size,
             head_num=1,
             widths=(self.budget.kv_bytes_per_token,),
-            dtype=torch.int8,
+            dtype=FP8_KV_STORAGE_DTYPE,
             device=self.device,
             group=get_parallel().attn_tp_group,
         )
@@ -109,7 +112,7 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             quant_block_size=DSA_KV_QUANT_BLOCK_SIZE,
             dtype=torch.float8_e4m3fn,
         )
-        current = packed.view(torch.int8)
+        current = packed.view(FP8_KV_STORAGE_DTYPE)
         if offload_rows is None:
             offload_rows = self.prepare_offload_rows(k.shape[0], forward_batch)
         src, dst, positions, valid = offload_rows

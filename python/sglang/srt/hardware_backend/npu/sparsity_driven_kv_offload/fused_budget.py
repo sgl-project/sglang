@@ -21,6 +21,9 @@ MAX_QUERY_WIDTH = 14
 # Compressed MLA stores one shared KV head per token.
 MLA_KV_HEAD_NUM = 1
 
+# CopySFA takes INT8 byte views of packed FP8, BF16 RoPE and FP32 scales.
+FP8_KV_STORAGE_DTYPE = torch.int8
+
 _SLOT_MAP_DTYPE = torch.int32
 _SLOT_MAP_EXTRA_ROWS = 1
 
@@ -100,7 +103,7 @@ class BudgetPlan:
             self.resident_buffers = {
                 "device_k_buffer": BufferSpec(
                     (resident_rows, cache_tokens, kv_head_num, kv_bytes_per_token),
-                    torch.int8,
+                    FP8_KV_STORAGE_DTYPE,
                     num_layers,
                 )
             }
@@ -264,7 +267,7 @@ class BudgetPlan:
         if self.uses_fp8_kv:
             self.host_kv_spec = BufferSpec(
                 (self.host_token_capacity, self.kv_head_num, self.kv_bytes_per_token),
-                torch.int8,
+                FP8_KV_STORAGE_DTYPE,
                 self.num_layers,
             )
         else:
