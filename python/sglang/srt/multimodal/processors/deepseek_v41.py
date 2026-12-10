@@ -21,7 +21,7 @@ from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
 )
-from sglang.srt.runtime_context import get_mm
+from sglang.srt.runtime_context import get_context, get_mm
 from sglang.srt.rust_extensions import load_rust_extension
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,8 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
     gpu_image_decode = False
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
+        # _feature_device reads server_args before super().__init__ sets it.
+        self.server_args = server_args
         self.preprocess_backend = "cpu"
         self.cpu_patchify = patchify_image
         backend = get_mm().image_processor_backend
@@ -41,7 +43,14 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             self.preprocess_backend = "cpu"
         elif envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get():
             self.preprocess_backend = "gpu"
-        elif backend == "auto":
+        elif backend != "pil" and self._feature_device.type == "npu":
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_vision import (
+                is_npu_dsv4_on_device_preprocess_enabled,
+            )
+
+            if is_npu_dsv4_on_device_preprocess_enabled():
+                self.preprocess_backend = "npu"
+        if self.preprocess_backend == "cpu" and backend == "auto":
             # Resolved before super().__init__(), which fingerprints the backend;
             # a load failure falls back to PIL, later image errors do not.
             try:
@@ -72,11 +81,25 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
 
     @property
     def _feature_device(self) -> torch.device:
-        device = str(getattr(self.server_args, "device", "") or "").split(":", 1)[0]
+        raw_device = getattr(self.server_args, "device", None)
+        base_gpu_id = getattr(self.server_args, "base_gpu_id", 0)
+        ctx = get_context()
+        if ctx._config_bags is not None and ctx._server_args is self.server_args:
+            try:
+                raw_device = ctx.config_leaf("device") or raw_device
+            except Exception:
+                pass
+            try:
+                leaf_base = ctx.config_leaf("base_gpu_id")
+                if leaf_base is not None:
+                    base_gpu_id = leaf_base
+            except Exception:
+                pass
+        device = str(raw_device or "").split(":", 1)[0]
         if device == "npu" and hasattr(torch, "npu") and torch.npu.is_available():
-            return torch.device("npu", self.server_args.base_gpu_id)
+            return torch.device("npu", base_gpu_id)
         if device != "cpu" and torch.cuda.is_available():
-            return torch.device("cuda", self.server_args.base_gpu_id)
+            return torch.device("cuda", base_gpu_id)
         return torch.device("cpu")
 
     async def process_mm_data_async(
@@ -118,6 +141,16 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             if self.preprocess_backend == "gpu":
                 patches, plan, lh, lw = await asyncio.to_thread(
                     prepare_image_gpu, image, self.hf_config
+                )
+                h = plan["height"] // plan["patch_size"]
+                w = plan["width"] // plan["patch_size"]
+            elif self.preprocess_backend == "npu":
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_vision import (
+                    prepare_image_npu,
+                )
+
+                patches, plan, lh, lw = await asyncio.to_thread(
+                    prepare_image_npu, image, self.hf_config
                 )
                 h = plan["height"] // plan["patch_size"]
                 w = plan["width"] // plan["patch_size"]

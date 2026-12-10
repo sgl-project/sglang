@@ -5174,11 +5174,17 @@ class DeepseekV4ForCausalLM(
             h, w = int(item.n_vit_h), int(item.n_vit_w)
             pixels = torch.as_tensor(item.feature, device=device)
             plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            patches = (
-                materialize_image_gpu(pixels, plan).to(dtype)
-                if plan is not None
-                else pixels.to(dtype)
-            )
+            if plan is not None:
+                if device.type == "npu":
+                    from sglang.srt.hardware_backend.npu.dsv4.dsv4_vision import (
+                        materialize_image_npu,
+                    )
+
+                    patches = materialize_image_npu(pixels, plan, dtype=dtype)
+                else:
+                    patches = materialize_image_gpu(pixels, plan).to(dtype)
+            else:
+                patches = pixels.to(dtype)
             features = self.aligner(self.vision(patches, h, w), h, w)
             r = self.config.vision_downsample_ratio
             types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
@@ -5777,8 +5783,10 @@ class DeepseekV4ForCausalLM(
 
                     # V4.1 checkpoint tensors with no module in the text model yet.
                     skip_group = None
-                    if self.vision is None and name.startswith(
-                        ("vision.", "aligner.", "image_")
+                    if (
+                        has_dsv4_vision(self.config, respect_lm_only=False)
+                        and self.vision is None
+                        and name.startswith(("vision.", "aligner.", "image_"))
                     ):
                         skip_group = "vision"
                     elif self.vision is None and name.endswith(

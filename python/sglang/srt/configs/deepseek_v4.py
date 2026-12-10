@@ -1,6 +1,6 @@
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional
 
 from transformers import PretrainedConfig
@@ -65,7 +65,7 @@ def try_detect_fp4_experts(model_path: str) -> Optional[bool]:
 
 @dataclass(kw_only=True)
 class DeepSeekV4Config(PretrainedConfig):
-    architectures: List[str]
+    architectures: Optional[List[str]] = None
     attention_bias: bool = False
     attention_dropout: float = 0.0
     bos_token_id: int = 0
@@ -98,11 +98,11 @@ class DeepSeekV4Config(PretrainedConfig):
     qk_nope_head_dim: int = 448
     qk_rope_head_dim: int = 64
 
-    quantization_config: QuantizationConfig = field(default_factory=QuantizationConfig)
+    quantization_config: Optional[QuantizationConfig] = None
 
     rms_norm_eps: float = 1e-6
 
-    rope_scaling: Dict[str, float] = field(default_factory=dict)
+    rope_scaling: Optional[Dict[str, float]] = None
     rope_theta: int = 10000
 
     routed_scaling_factor: float = 1.5
@@ -122,15 +122,15 @@ class DeepSeekV4Config(PretrainedConfig):
     sliding_window: Optional[int] = None
 
     compress_rope_theta: int = 40000
-    compress_ratios: List[int] = field(default_factory=list)
-    kv_source_layer_ids: List[int] = field(default_factory=list)
-    index_source_layer_ids: List[int] = field(default_factory=list)
+    compress_ratios: Optional[List[int]] = None
+    kv_source_layer_ids: Optional[List[int]] = None
+    index_source_layer_ids: Optional[List[int]] = None
     candidate_source_layer_id: int = -1
     candidate_topk_blocks: int = 0
     candidate_block_size: int = 0
 
-    engram_layer_ids: List[int] = field(default_factory=list)
-    engram_num_embeddings: List[int] = field(default_factory=list)
+    engram_layer_ids: Optional[List[int]] = None
+    engram_num_embeddings: Optional[List[int]] = None
     engram_max_ngram_size: int = 1
     engram_vocab_size: int = 0
     engram_n_heads: int = 0
@@ -158,7 +158,22 @@ class DeepSeekV4Config(PretrainedConfig):
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
 
-    def __post_init__(self):
+    def __post_init__(self, **kwargs):
+        if self.architectures is None:
+            self.architectures = ["DeepseekV4ForCausalLM"]
+        if self.rope_scaling is None:
+            self.rope_scaling = {}
+        if self.compress_ratios is None:
+            self.compress_ratios = []
+        if self.kv_source_layer_ids is None:
+            self.kv_source_layer_ids = []
+        if self.index_source_layer_ids is None:
+            self.index_source_layer_ids = []
+        if self.engram_layer_ids is None:
+            self.engram_layer_ids = []
+        if self.engram_num_embeddings is None:
+            self.engram_num_embeddings = []
+
         if (
             self.num_hash_layers is not None
             and self.n_hash_layers is not None
@@ -194,3 +209,8 @@ class DeepSeekV4Config(PretrainedConfig):
             else 128
         )
         self.sliding_window = self.window_size
+
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+        if hasattr(super(), "__post_init__"):
+            super().__post_init__(**kwargs)
