@@ -1173,7 +1173,6 @@ class PrefillAdder:
             )
 
         self.is_hybrid_swa = self.token_to_kv_pool_allocator.has_window_pool
-        self.is_hybrid_ssm_cache = self.tree_cache.supports_mamba()
 
         self.priority_scheduling_preemption_threshold = (
             priority_scheduling_preemption_threshold
@@ -1330,7 +1329,7 @@ class PrefillAdder:
         slots = self.memory_budget.request_state_slots(req)
         if include_host_hit and req.mamba_host_hit_length > 0:
             linker = (
-                getattr(self.tree_cache, "linker", None)
+                self.tree_cache.linker
                 if isinstance(self.tree_cache, UnifiedRadixCache)
                 else None
             )

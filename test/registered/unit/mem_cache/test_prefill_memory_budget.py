@@ -639,6 +639,8 @@ class _RetiringWindows(RadixCache):
 
         self.token_to_kv_pool_allocator = SimpleNamespace(
             storage=Storage(),
+            state=None,
+            forward_steps=None,
             page_size=page_size,
             mamba_allocator=None,
             request_allocators={},

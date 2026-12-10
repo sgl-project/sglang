@@ -68,6 +68,7 @@ class _Adder(PrefillAdder):
     """Admits whatever the gate lets through; the final chunk joins first."""
 
     def __init__(self, *args, **kwargs):
+        self.memory_budget = SimpleNamespace(has_state_slots=False)
         self.can_run_list = []
         self.preempt_list = []
         self.new_chunked_req = None

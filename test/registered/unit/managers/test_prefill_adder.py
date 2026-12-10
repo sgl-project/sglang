@@ -1606,6 +1606,7 @@ class TestPrefillAdder(CustomTestCase):
         self.mock_token_allocator = self.create_token_allocator(available_size=100_000)
         self.mock_tree_cache = self.create_tree_cache()
         self.mock_tree_cache.mock_add_spec(schedule_policy.UnifiedRadixCache)
+        self.mock_tree_cache.linker = None
         self.mock_tree_cache.buffer_pipeline = MagicMock()
         allocator = self.mock_token_allocator
         allocator.window_pool_names.return_value = ()
