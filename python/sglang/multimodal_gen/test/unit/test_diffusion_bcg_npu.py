@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_padding,
 )
@@ -27,9 +28,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
     AscendFAImpl,
     AscendFAMetadata,
 )
-from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
-    utils as rope_utils,
-)
+from sglang.multimodal_gen.runtime.layers.rotary_embedding import utils as rope_utils
 from sglang.multimodal_gen.runtime.models.dits import qwen_image as qwen_dit
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,

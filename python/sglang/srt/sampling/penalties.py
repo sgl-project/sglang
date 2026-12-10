@@ -20,7 +20,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import operator
-from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -33,6 +33,9 @@ from sglang.srt.utils.device import (
     is_npu,
     rows_where,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 _is_cuda = is_cuda()
 # The verify kernel stages rows with cp.async, which needs sm_80.
@@ -84,26 +87,26 @@ def _default_params(capacity: int, device) -> torch.Tensor:
 class PenaltyTables(NamedTuple):
     """One row, or one `params` column, per penalty index."""
 
-    counts: torch.Tensor  # [rows, vocab] int32 output-token counts
-    lens: torch.Tensor  # [rows] int32 output lengths
-    params: torch.Tensor  # [4, rows] int32
-    # [rows, k] int64, padded with vocab_size; empty unless min_new_tokens > 0.
+    counts: torch.Tensor  # [capacity, vocab] int32 output-token counts
+    lens: torch.Tensor  # [capacity] int32 output lengths
+    params: torch.Tensor  # [4, capacity] int32
+    # [capacity, k] int64, padded with vocab_size; empty unless min_new_tokens > 0.
     stop_token_ids: torch.Tensor
 
     @property
-    def frequency(self) -> torch.Tensor:  # [rows] fp32
+    def frequency(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_FREQUENCY_ROW]
 
     @property
-    def presence(self) -> torch.Tensor:  # [rows] fp32
+    def presence(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_PRESENCE_ROW]
 
     @property
-    def repetition(self) -> torch.Tensor:  # [rows] fp32
+    def repetition(self) -> torch.Tensor:  # [capacity] fp32
         return self.params.view(torch.float32)[_REPETITION_ROW]
 
     @property
-    def min_new_tokens(self) -> torch.Tensor:  # [rows] int32
+    def min_new_tokens(self) -> torch.Tensor:  # [capacity] int32
         return self.params[_MIN_NEW_TOKENS_ROW]
 
 
@@ -121,7 +124,7 @@ def _grown(table: torch.Tensor, shape: Tuple[int, ...], fill) -> torch.Tensor:
     return out
 
 
-class PenaltyStatusPool:
+class PenaltyStatePool:
     def __init__(self, vocab_size: int, device):
         self.vocab_size = vocab_size
         self.device = device
@@ -292,12 +295,12 @@ class PenaltyStatusPool:
 
     def accumulate(
         self,
-        batch_indices: torch.Tensor,
+        rows: torch.Tensor,
         indices: torch.Tensor,
         token_ids: torch.Tensor,
         accept_mask: Optional[torch.Tensor],
     ) -> None:
-        """Count row `batch_indices[i]` of `token_ids` into index `indices[i]`."""
+        """Count row `rows[i]` of `token_ids` into index `indices[i]`."""
         tables = self.live_tables()
         if tables is None:
             return
@@ -309,17 +312,17 @@ class PenaltyStatusPool:
             accumulate_penalty_counts(
                 tables.counts,
                 tables.lens,
-                batch_indices,
+                rows,
                 indices,
                 token_ids,
                 accept_mask,
             )
             return
-        token_ids = token_ids[batch_indices].long()
+        token_ids = token_ids[rows].long()
         # A NaN-logit sample or a masked draft slot can hold an id outside the vocab.
         counted = (token_ids >= 0) & (token_ids < self.vocab_size)
         if accept_mask is not None:
-            counted &= accept_mask[batch_indices]
+            counted &= accept_mask[rows]
         weights = counted.to(torch.int32)
         token_ids = token_ids.clamp(0, self.vocab_size - 1)
         if token_ids.shape[1] == 1:
@@ -337,7 +340,7 @@ class PenaltyStatusPool:
         tables.lens.index_add_(0, indices, weights.sum(dim=1, dtype=torch.int32))
 
 
-class _StepParams(NamedTuple):
+class _PenaltyParams(NamedTuple):
     """Each None when no request of the step uses that penalty."""
 
     frequency: Optional[torch.Tensor]
@@ -346,9 +349,9 @@ class _StepParams(NamedTuple):
     min_new_tokens: Optional[torch.Tensor]
     stop_token_ids: Optional[torch.Tensor]
 
-    def gather(self, indices: torch.Tensor) -> _StepParams:
+    def gather(self, indices: torch.Tensor) -> _PenaltyParams:
         """[n, 1] values, or [n, k] stop ids, of the n rows at `indices`."""
-        return _StepParams(
+        return _PenaltyParams(
             *(
                 None if t is None else t[indices].view(indices.shape[0], -1)
                 for t in self
@@ -357,10 +360,10 @@ class _StepParams(NamedTuple):
 
 
 @dataclasses.dataclass
-class StepPenalties:
-    pool: PenaltyStatusPool
+class PenaltyRows:
+    pool: PenaltyStatePool
     batch_size: int
-    batch_indices: torch.Tensor
+    rows: torch.Tensor
     penalty_indices: torch.Tensor
     kinds: int
     _logit_penalties: Optional[
@@ -370,28 +373,33 @@ class StepPenalties:
     @classmethod
     def build(
         cls,
-        pool: PenaltyStatusPool,
+        pool: PenaltyStatePool,
         penalty_indices: torch.Tensor,
         penalty_indices_host: np.ndarray,
-    ) -> Optional[StepPenalties]:
+    ) -> Optional[PenaltyRows]:
         """From each batch row's penalty index ([bs] on the device and its host
         copy, -1 for a row without one), without a copy or a sync."""
         penalized = penalty_indices_host[penalty_indices_host >= 0]
         if penalized.size == 0:
             return None
         kinds = functools.reduce(operator.or_, (pool.kinds[i] for i in penalized))
-        batch_indices = rows_where(penalty_indices >= 0, penalized.size)
+        rows = rows_where(penalty_indices >= 0, penalized.size)
         return cls(
             pool=pool,
             batch_size=penalty_indices_host.size,
-            batch_indices=batch_indices,
-            penalty_indices=penalty_indices[batch_indices].long(),
+            rows=rows,
+            penalty_indices=penalty_indices[rows].long(),
             kinds=kinds,
         )
 
-    def _params(self, tables: PenaltyTables) -> _StepParams:
+    def for_another_launch(self) -> PenaltyRows:
+        """A copy without this launch's built penalties: the copy builds its own
+        from the counts at its launch."""
+        return dataclasses.replace(self)
+
+    def _params(self, tables: PenaltyTables) -> _PenaltyParams:
         uses_min_new_tokens = bool(self.kinds & _MIN_NEW_TOKENS)
-        return _StepParams(
+        return _PenaltyParams(
             frequency=tables.frequency if self.kinds & _FREQUENCY else None,
             presence=tables.presence if self.kinds & _PRESENCE else None,
             repetition=tables.repetition if self.kinds & _REPETITION else None,
@@ -437,7 +445,7 @@ class StepPenalties:
         return additive, scaling
 
     def _to_batch(self, values: torch.Tensor, fill: float) -> torch.Tensor:
-        if self.batch_indices.numel() == self.batch_size:
+        if self.rows.numel() == self.batch_size:
             return values
         out = torch.full(
             (self.batch_size, values.shape[1]),
@@ -445,21 +453,15 @@ class StepPenalties:
             dtype=values.dtype,
             device=values.device,
         )
-        out[self.batch_indices] = values
+        out[self.rows] = values
         return out
 
-    def apply_verify(
-        self,
-        logits: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        next_child: Optional[torch.Tensor] = None,
-        next_sibling: Optional[torch.Tensor] = None,
-    ) -> None:
+    def apply_verify(self, logits: torch.Tensor, verify_rows: VerifyRows) -> None:
         """Apply each verify row's own penalties to `logits` in place.
 
         A row's history adds the tokens from the root (exclusive; the history
         already counts it) to its node (inclusive), along the tree, or along the
-        columns when `next_child` and `next_sibling` are None.
+        columns of a block.
         """
         tables = self.pool.live_tables()
         if tables is None:
@@ -473,10 +475,10 @@ class StepPenalties:
 
             apply_verify_penalties(
                 logits,
-                draft_tokens,
-                next_child,
-                next_sibling,
-                self.batch_indices,
+                verify_rows.draft_tokens,
+                verify_rows.next_child,
+                verify_rows.next_sibling,
+                self.rows,
                 self.penalty_indices,
                 tables.counts,
                 tables.lens,
@@ -485,9 +487,7 @@ class StepPenalties:
         else:
             self._apply_verify_torch(
                 logits,
-                draft_tokens,
-                next_child,
-                next_sibling,
+                verify_rows,
                 tables,
                 params.gather(self.penalty_indices),
             )
@@ -495,22 +495,20 @@ class StepPenalties:
     def _apply_verify_torch(
         self,
         logits: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        next_child: Optional[torch.Tensor],
-        next_sibling: Optional[torch.Tensor],
+        verify_rows: VerifyRows,
         tables: PenaltyTables,
-        params: _StepParams,
+        params: _PenaltyParams,
     ) -> None:
         vocab_size = self.pool.vocab_size
         num_requests = self.penalty_indices.numel()
-        width = draft_tokens.shape[1]
+        width = verify_rows.width
         device = logits.device
-        tokens = draft_tokens[self.batch_indices].long()
-        if next_child is None:
+        tokens = verify_rows.draft_tokens[self.rows].long()
+        if verify_rows.is_block:
             parents = (torch.arange(width, device=device) - 1).expand_as(tokens)
         else:
             parents = _tree_parents(
-                next_child[self.batch_indices], next_sibling[self.batch_indices]
+                verify_rows.next_child[self.rows], verify_rows.next_sibling[self.rows]
             )
         in_vocab = (tokens >= 0) & (tokens < vocab_size)
         tokens = tokens.clamp(0, vocab_size - 1)
@@ -541,7 +539,7 @@ class StepPenalties:
             ),
         )
         row_indices = (
-            self.batch_indices[:, None] * width + torch.arange(width, device=device)
+            self.rows[:, None] * width + torch.arange(width, device=device)
         ).view(-1)
         penalized = logits[row_indices]
         if additive is not None:
@@ -558,9 +556,7 @@ class StepPenalties:
         token_ids = token_ids.view(self.batch_size, -1)
         if accept_mask is not None:
             accept_mask = accept_mask.view(self.batch_size, -1)
-        self.pool.accumulate(
-            self.batch_indices, self.penalty_indices, token_ids, accept_mask
-        )
+        self.pool.accumulate(self.rows, self.penalty_indices, token_ids, accept_mask)
 
 
 def _compute_logit_penalties(

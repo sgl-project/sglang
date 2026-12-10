@@ -25,6 +25,31 @@ def _req():
     return Req(sampling_params=SamplingParams(prompt="test"))
 
 
+@pytest.mark.parametrize(
+    "raw_frames, opted_in, save_file, expected",
+    [
+        (True, True, False, True),
+        (True, False, True, False),
+        (False, False, True, True),
+        (False, False, False, False),
+    ],
+)
+def test_defers_opted_in_raw_frames_and_saved_files(
+    monkeypatch, raw_frames, opted_in, save_file, expected
+):
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._async_output_save = True
+    req = _req()
+    req.return_raw_frames = raw_frames
+    req.extra["async_raw_frames"] = opted_in
+    monkeypatch.setattr(
+        GPUWorker, "_encodes_on_output_rank", staticmethod(lambda r: save_file)
+    )
+    assert worker._can_defer_finalize(req) is expected
+    req.is_warmup = True
+    assert not worker._can_defer_finalize(req)
+
+
 @pytest.mark.parametrize("fail", [False, True])
 def test_finalize_selects_worker_device_and_restores_thread_device(monkeypatch, fail):
     current_device = 0

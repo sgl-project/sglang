@@ -37,9 +37,16 @@ from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
     FLUX3_IMAGE_NAME_PATTERNS,
     is_flux3_image_package,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.lingbot_vla_v2 import (
+    is_lingbot_vla2_package,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.praxis import (
     PRAXIS_HF_PATHS,
     is_praxis_package,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+    VIDU_S3_HF_ID,
+    is_vidu_s3_model,
 )
 from sglang.multimodal_gen.configs.sensenova_u1 import (
     SENSENOVA_U1_MODEL_IDS,
@@ -191,6 +198,7 @@ KNOWN_NON_DIFFUSERS_DIFFUSION_MODEL_PATTERNS: Dict[str, str] = {
     "sana-video2": "SanaVideo2Pipeline",
     "sana_video2": "SanaVideo2Pipeline",
     "ming-image-0.1-design": "MingImagePipeline",
+    "ming-image-0.2-design-layer": "MingImagePipeline",
     "minimaxai/minimax-h3": "MiniMaxH3Pipeline",
     "minimax/minimax-h3": "MiniMaxH3Pipeline",
     "fastvideo/fastvideo-fasth3-8-step-v2": "FastH3Pipeline",
@@ -391,6 +399,9 @@ def _in_hf_cache_repo(normalized_path: str, repo_id: str) -> bool:
     return cache_repo_dir in normalized_path.split("/")
 
 
+_EXACT_HF_MODEL_IDS = SENSENOVA_U1_MODEL_IDS | {VIDU_S3_HF_ID.lower()}
+
+
 def _match_registered_hf_path(model_path: str) -> Optional[str]:
     """The registered HF id ``model_path`` names: exactly, by short name, or as
     a local HuggingFace cache path."""
@@ -400,11 +411,13 @@ def _match_registered_hf_path(model_path: str) -> Optional[str]:
     if model_path in _MODEL_HF_PATH_TO_NAME:
         logger.debug(f"Resolved model path '{model_path}' from exact path match.")
         return model_path
+    if is_vidu_s3_model(model_path):
+        return VIDU_S3_HF_ID
 
     # 2. Partial match: find the best (longest) match against all registered model hf paths.
     model_short_name = get_model_short_name(model_path.lower())
     for registered_model_hf_id in all_model_hf_paths:
-        if registered_model_hf_id.lower() in SENSENOVA_U1_MODEL_IDS:
+        if registered_model_hf_id.lower() in _EXACT_HF_MODEL_IDS:
             continue
         registered_model_name = get_model_short_name(registered_model_hf_id.lower())
 
@@ -423,7 +436,7 @@ def _match_registered_hf_path(model_path: str) -> Optional[str]:
     # -> models--black-forest-labs--flux.2-dev-nvfp4 (a whole path component)
     normalized_model_path = _normalize_hf_cache_path(model_path)
     for registered_model_hf_id in all_model_hf_paths:
-        if registered_model_hf_id.lower() in SENSENOVA_U1_MODEL_IDS:
+        if registered_model_hf_id.lower() in _EXACT_HF_MODEL_IDS:
             continue
         if _in_hf_cache_repo(normalized_model_path, registered_model_hf_id):
             logger.debug(
@@ -455,18 +468,25 @@ def _get_config_info(
     load_external_model_package()
     all_model_hf_paths = sorted(_MODEL_HF_PATH_TO_NAME.keys(), key=len, reverse=True)
 
-    # 0. Explicit model_id override: match by short name
+    # 0. Explicit model_id override: match a complete repo ID or its short name
     if model_id is not None:
         model_id_lower = model_id.lower()
-        for registered_hf_id in all_model_hf_paths:
-            if get_model_short_name(registered_hf_id).lower() == model_id_lower:
-                logger.debug(
-                    f"Resolved model via explicit --model-id '{model_id}' → '{registered_hf_id}'."
-                )
-                return _CONFIG_REGISTRY.get(_MODEL_HF_PATH_TO_NAME[registered_hf_id])
+        matches = {
+            repo: config_id
+            for repo, config_id in _MODEL_HF_PATH_TO_NAME.items()
+            if model_id_lower in (repo.lower(), get_model_short_name(repo).lower())
+        }
+        # Mirrors can share a short name without making the config ambiguous.
+        config_ids = set(matches.values())
+        if len(config_ids) == 1:
+            return _CONFIG_REGISTRY[config_ids.pop()]
+        reason = (
+            f"is ambiguous (use one of: {', '.join(sorted(matches))})"
+            if matches
+            else "did not match any registered model"
+        )
         logger.warning(
-            f"--model-id '{model_id}' did not match any registered model; "
-            "falling back to automatic detection."
+            "--model-id '%s' %s; falling back to automatic detection.", model_id, reason
         )
 
     # SenseNova Hub IDs require an exact match, while local checkpoints are
@@ -738,6 +758,8 @@ _discover_and_register_configs()
 
 def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
     """Get the pipeline name for a known non-diffusers model."""
+    if is_vidu_s3_model(model_path):
+        return "ViduS3Pipeline"
     if is_sensenova_u1_model(model_path):
         return "SenseNovaU1Pipeline"
     if is_flux3_action_package(model_path):
@@ -746,6 +768,8 @@ def get_non_diffusers_pipeline_name(model_path: str) -> Optional[str]:
         return "PraxisPipeline"
     if is_flux3_image_package(model_path):
         return "Flux3ImagePipeline"
+    if is_lingbot_vla2_package(model_path):
+        return "LingBotVLA2Pipeline"
 
     normalized_model_path = _normalize_hf_cache_path(model_path)
     model_short_name = get_model_short_name(normalized_model_path)

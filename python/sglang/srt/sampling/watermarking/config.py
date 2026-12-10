@@ -20,6 +20,10 @@ class WatermarkConfigError(ValueError):
     pass
 
 
+def _redact(secret: Any) -> str:
+    return "None" if secret is None else "<redacted>"
+
+
 class WatermarkServerConfig(msgspec.Struct, frozen=True, kw_only=True):
     # None marks a field the file leaves unset, so server defaults still apply.
     key: str | None = None
@@ -37,13 +41,14 @@ class WatermarkServerConfig(msgspec.Struct, frozen=True, kw_only=True):
 
     def __repr__(self) -> str:
         return (
-            "WatermarkServerConfig(key=<redacted>, key_b=<redacted>, "
+            f"WatermarkServerConfig(key={_redact(self.key)}, "
+            f"key_b={_redact(self.key_b)}, "
             f"context_window={self.context_window!r}, "
             f"mixing_probability={self.mixing_probability!r}, "
             f"max_probability={self.max_probability!r}, "
             f"default_enabled={self.default_enabled!r}, "
             f"enforce_all={self.enforce_all!r}, "
-            f"keys={'<redacted>' if self.keys is not None else None}, "
+            f"keys={_redact(self.keys)}, "
             f"ngram_len={self.ngram_len!r}, num_candidates={self.num_candidates!r}, "
             f"context_history_size={self.context_history_size!r}, "
             f"skip_first_ngram_calls={self.skip_first_ngram_calls!r})"
@@ -176,7 +181,7 @@ class WatermarkRequestConfig(msgspec.Struct, frozen=True, kw_only=True):
 
     def __repr__(self) -> str:
         return (
-            f"WatermarkRequestConfig(enabled={self.enabled!r}, key=<redacted>, "
+            f"WatermarkRequestConfig(enabled={self.enabled!r}, key={_redact(self.key)}, "
             f"context_window={self.context_window!r})"
         )
 

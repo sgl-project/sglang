@@ -56,6 +56,7 @@ def resolve_flux3_image_dit_quant_config(
     ignored_layers: list[str] | None = None,
 ) -> QuantizationConfig | None:
     from sglang.multimodal_gen.runtime.layers.quantization import (
+        ONLINE_QUANTIZATIONS,
         get_quantization_config,
     )
     from sglang.multimodal_gen.runtime.utils.quantization_utils import (
@@ -71,7 +72,7 @@ def resolve_flux3_image_dit_quant_config(
             "do not also set --quantization"
         )
     quant_cls = get_quantization_config(quantization)
-    if quantization in {"fp8", "mxfp4", "convrot_int8"}:
+    if quantization in ONLINE_QUANTIZATIONS:
         return quant_cls(ignored_layers=ignored_layers)
     return quant_cls()
 

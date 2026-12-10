@@ -13,36 +13,36 @@ the fused chain a replay takes and accept the forced lengths. With the NVIDIA
 megakernel's fused chain acceptance, eagle_sample's tail (greedy check, injected
 acceptance, accept lengths) must leave every output bitwise as the unfused tail does,
 greedy, compact top-k and dense sampled, at batch sizes up to 64, and the graphs must
-still match eager sampling."""
+still match eager sampling. A round's outputs must survive the next round's replay,
+and the async host copy must read the round it was handed."""
 
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import publish, reset_context
-from sglang.srt.sampling.sampling_pipeline import SamplingPipeline, VerifyRoute
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import (
     eagle_post_verify_graphs,
     eagle_utils,
-    eagle_worker_common,
     eagle_worker_v2,
     spec_utils,
 )
 from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
-from sglang.srt.speculative.eagle_utils import compact_verify_max_top_k, eagle_sample
+from sglang.srt.speculative.eagle_utils import eagle_sample
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
 
 TOKENS = 7
@@ -60,6 +60,7 @@ def _target_worker():
         model_runner=SimpleNamespace(watermark=None),
         random_seed=11,
         device="cpu",
+        sampling_barrier=None,
     )
 
 
@@ -150,20 +151,15 @@ def _round(bs, generator, vocab=VOCAB):
         seq_lens=torch.randint(16, 512, (bs,), device="cuda", generator=generator),
         req_pool_indices=torch.randperm(bs, device="cuda", generator=generator),
         sampling_info=SimpleNamespace(
-            is_all_greedy=True,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
-            step_penalties=None,
+            facts=SamplingFacts(all_greedy=True),
+            penalties=None,
             logit_bias=None,
-            has_custom_logit_processor=False,
-            sampling_seed=None,
+            sampling_seeds=None,
             watermark=None,
             temperatures=None,
             top_ks=None,
             top_ps=None,
         ),
-        has_grammar=False,
         hisparse_coordinator=None,
         mamba_track_indices=None,
         tree_cache=SimpleNamespace(page_size=64),
@@ -182,14 +178,14 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
             max_tree_depth=verify_input.max_tree_depth, device=logits.device
         )
     )
+    logits = logits.clone()
     predict, accept_lens, accept_index = eagle_sample(
         verify_input,
-        SamplingPipeline(sampler=None, watermark=None).plan_verify(
-            batch, watermark_full_mask=True
-        ),
-        SimpleNamespace(
-            next_token_logits=logits.clone(), next_token_logits_vocab_shard=None
-        ),
+        batch,
+        SimpleNamespace(next_token_logits=logits, next_token_logits_vocab_shard=None),
+        logits,
+        batch.sampling_info,
+        watermark=False,
         simulated_acc_len=sim_len,
         simulated_acc_len_rng=sim_rng,
     )
@@ -199,187 +195,7 @@ def _eager(batch, verify_input, logits, sim_rng, graphs=None):
     return predict, accept_lens, accept_index, new_seq_lens, bonus_tokens
 
 
-def _declining_graphs(sim_len=None):
-    """Post-verify graphs that replay no round and stage sim_len for an eager one."""
-    return SimpleNamespace(
-        run=MagicMock(return_value=None),
-        eager_simulated_accept_length=MagicMock(return_value=sim_len),
-    )
-
-
-def _run_eagle_verify(hooks, graphs, *, kvcache=None, idle=False):
-    """run_eagle_verify of a one-request chain round on a CPU host, up to sampling."""
-    batch = SimpleNamespace(
-        spec_info=SimpleNamespace(max_tree_depth=7),
-        seq_lens=torch.zeros(1),
-        req_pool_indices=torch.zeros(1),
-        input_ids=None,
-        out_cache_loc=None,
-        has_grammar=False,
-        device="cpu",
-        forward_mode=ForwardMode.IDLE if idle else ForwardMode.TARGET_VERIFY,
-        sampling_info=SimpleNamespace(
-            step_penalties=None,
-            logit_bias=None,
-            has_custom_logit_processor=False,
-            watermark=None,
-            need_top_k_sampling=False,
-            need_top_p_sampling=False,
-            need_min_p_sampling=False,
-        ),
-        return_logprob=False,
-    )
-    target_worker = SimpleNamespace(
-        forward_batch_generation=lambda **_: SimpleNamespace(
-            logits_output=SimpleNamespace(
-                next_token_logits=torch.zeros(7, 8),
-                next_token_logits_vocab_shard=None,
-            )
-        ),
-        model_runner=SimpleNamespace(
-            sampling_pipeline=SamplingPipeline(sampler=None, watermark=None),
-            attn_backend=SimpleNamespace(verify_mask=None),
-        ),
-    )
-    with (
-        patch.object(eagle_worker_common, "record_stream_for_v2_verify"),
-        patch.object(eagle_worker_common, "record_stream_each"),
-        patch.object(
-            eagle_worker_common,
-            "eagle_prepare_for_verify",
-            return_value=(SimpleNamespace(), True),
-        ),
-    ):
-        eagle_worker_common.run_eagle_verify(
-            batch,
-            speculative_runtime_hooks=hooks,
-            target_worker=target_worker,
-            req_to_token_pool=None,
-            token_to_kv_pool_allocator=SimpleNamespace(
-                get_kvcache=lambda: SimpleNamespace() if kvcache is None else kvcache
-            ),
-            plan_stream=None,
-            plan_stream_ctx=nullcontext(),
-            topk=1,
-            num_draft_tokens=7,
-            device="cpu",
-            finalize_tree_path=True,
-            post_verify_graphs=graphs,
-        )
-
-
 class TestPostVerifyGraphs(CustomTestCase):
-    def test_the_switch_turns_the_post_verify_graphs_on_for_every_verify(self):
-        """Off, the default, the verify samples and commits eagerly as before; on,
-        every verify hands its batch to SGLang's post-verify graphs. A setup they
-        cannot run keeps them off, and the forced lengths on the global RNG: no CUDA,
-        a tree draft, or DP attention, whose ranks would capture at different times."""
-        off = _worker(switch=False)
-        self.assertIsNone(off._post_verify_graphs)
-        self.assertIsNone(_verify_kwargs(off)["post_verify_graphs"])
-        on = _worker(switch=True)
-        self.assertIsInstance(on._post_verify_graphs, EaglePostVerifyGraphs)
-        self.assertIs(_verify_kwargs(on)["post_verify_graphs"], on._post_verify_graphs)
-        for setup in (dict(cuda=False), dict(topk=2), dict(dp_attention=True)):
-            with self.subTest(**setup):
-                worker = _worker(switch=True, **setup)
-                self.assertIsNone(worker._post_verify_graphs)
-                self.assertIsNone(worker._simulated_acc_len_rng)
-
-    def test_a_kv_pool_that_clears_c128_draft_states_keeps_the_eager_verify(self):
-        """The post-verify graphs skip the eager verify's cleanup of rejected c128
-        draft states (DeepSeek-V4), so a KV pool that has one never reaches them;
-        any other pool hands the round to them."""
-
-        class _EagerSample(Exception):
-            pass
-
-        class _EagerHooks:
-            @property
-            def post_verify(self):
-                raise _EagerSample
-
-        for clears_c128 in (False, True):
-            kvcache = (
-                object.__new__(DeepSeekV4TokenToKVPool)
-                if clears_c128
-                else SimpleNamespace()
-            )
-            graphs = _declining_graphs()
-            with (
-                envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
-                self.subTest(clears_c128=clears_c128),
-                self.assertRaises(_EagerSample),
-            ):
-                _run_eagle_verify(_EagerHooks(), graphs, kvcache=kvcache)
-            self.assertEqual(graphs.run.called, not clears_c128)
-
-    def test_only_batches_a_graph_can_replay_take_the_post_verify_graphs(self):
-        """A batch whose sampling a captured graph cannot reproduce (grammar, penalties,
-        a custom logit processor, seeds, ...) or whose verify ran eagerly must take
-        SGLang's eager path."""
-        graphs = EaglePostVerifyGraphs(
-            target_worker=_target_worker(),
-            simulated_acc_len_rng=simulated_acc_len_generator(0),
-        )
-        logits_output = SimpleNamespace(
-            next_token_logits=torch.zeros((7, 8)),
-            next_token_logits_vocab_shard=None,
-        )
-
-        def key(can_run_cuda_graph=True, topk=1, **changes):
-            info = dict(
-                step_penalties=None,
-                logit_bias=None,
-                has_custom_logit_processor=False,
-                sampling_seed=None,
-                need_min_p_sampling=False,
-                watermark=None,
-                is_all_greedy=False,
-                need_top_k_sampling=True,
-                need_top_p_sampling=True,
-            )
-            fields = dict(
-                has_grammar=False,
-                hisparse_coordinator=None,
-                return_logprob=False,
-            )
-            for name, value in changes.items():
-                (info if name in info else fields)[name] = value
-            batch = SimpleNamespace(
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                seq_lens=torch.zeros(1),
-                sampling_info=SimpleNamespace(**info),
-                mamba_track_indices=None,
-                **fields,
-            )
-            verify_input = SimpleNamespace(
-                topk=topk, draft_probs=None, draft_token_num=7, max_tree_depth=7
-            )
-            route = VerifyRoute.derive(
-                batch.sampling_info,
-                has_grammar=batch.has_grammar,
-                has_watermark=batch.sampling_info.watermark is not None,
-            )
-            return graphs._key(
-                batch, route, verify_input, logits_output, can_run_cuda_graph
-            )
-
-        self.assertIsNotNone(key())
-        for change in (
-            dict(can_run_cuda_graph=False),
-            dict(topk=2),
-            dict(has_grammar=True),
-            dict(hisparse_coordinator=object()),
-            dict(step_penalties=object()),
-            dict(logit_bias=torch.zeros(1)),
-            dict(has_custom_logit_processor=True),
-            dict(sampling_seed=torch.zeros(1)),
-            dict(need_min_p_sampling=True),
-        ):
-            with self.subTest(change=sorted(change)):
-                self.assertIsNone(key(**change))
-
     def test_forced_lengths_are_one_stream_with_the_graphs_and_unchanged_without(self):
         """With the post-verify graphs on, they and the eager verify draw each round's
         forced length from the worker's one generator, seeded from the server seed:
@@ -430,88 +246,6 @@ class TestPostVerifyGraphs(CustomTestCase):
         before = [4 + int(torch.multinomial(probs, num_samples=1)) for _ in range(32)]
         self.assertEqual(drawn, before)
         self.assertTrue(torch.equal(torch.get_rng_state(), state))
-
-    def test_compact_top_k_sampling_takes_only_batches_of_finite_top_k(self):
-        """With SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING a verify samples on the
-        top-k support when every request has a finite top-k within the compact
-        limit, in the post-verify graphs (keyed apart from the dense branch, whose
-        sampling differs) and the eager verify alike; without it nothing changes."""
-
-        def batch(*top_ks):
-            reqs = [
-                SimpleNamespace(sampling_params=SimpleNamespace(top_k=k))
-                for k in top_ks
-            ]
-            return SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, reqs=reqs)
-
-        def verify_kwargs(verify_batch):
-            worker = _worker(switch=True)
-            with patch.object(eagle_worker_v2, "run_eagle_verify") as run:
-                worker.verify(batch=verify_batch)
-            kwargs = run.call_args.kwargs
-            return kwargs["uno_target_max_top_k"], kwargs["sparse_bonus_argmax"]
-
-        limit = SimpleNamespace(_SPARSE_TOP_K_LIMIT=128)
-        with patch.dict("sys.modules", {"sglang.srt.speculative.uno_utils": limit}):
-            with patch.object(eagle_utils, "_COMPACT_VERIFY_SAMPLING", True):
-                self.assertEqual(compact_verify_max_top_k(batch(20, 64)), 64)
-                for dense in ((20, 1 << 30), (20, 1), (129,), ()):
-                    with self.subTest(top_ks=dense):
-                        self.assertIsNone(compact_verify_max_top_k(batch(*dense)))
-                self.assertEqual(verify_kwargs(batch(20)), (20, True))
-            self.assertIsNone(compact_verify_max_top_k(batch(20, 64)))
-            self.assertEqual(verify_kwargs(batch(20)), (None, False))
-
-        graphs = EaglePostVerifyGraphs(
-            target_worker=_target_worker(),
-            simulated_acc_len_rng=simulated_acc_len_generator(0),
-        )
-        verify_batch = SimpleNamespace(
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            seq_lens=torch.zeros(1),
-            sampling_info=SimpleNamespace(
-                step_penalties=None,
-                logit_bias=None,
-                has_custom_logit_processor=False,
-                sampling_seed=None,
-                need_min_p_sampling=False,
-                watermark=None,
-                is_all_greedy=False,
-                need_top_k_sampling=True,
-                need_top_p_sampling=False,
-            ),
-            mamba_track_indices=None,
-            has_grammar=False,
-            hisparse_coordinator=None,
-            return_logprob=False,
-        )
-        verify_input = SimpleNamespace(
-            topk=1, draft_probs=None, draft_token_num=7, max_tree_depth=7
-        )
-        logits = SimpleNamespace(
-            next_token_logits=torch.zeros((7, 8)),
-            next_token_logits_vocab_shard=None,
-        )
-        route = VerifyRoute.derive(
-            verify_batch.sampling_info,
-            has_grammar=False,
-            has_watermark=verify_batch.sampling_info.watermark is not None,
-        )
-        keys = {
-            graphs._key(verify_batch, route, verify_input, logits, True, max_top_k)
-            for max_top_k in (20, None)
-        }
-        self.assertEqual(len(keys), 2)
-
-        # a per-batch logits format: shards reuse the full logits' storage
-        shards = SimpleNamespace(
-            next_token_logits=logits.next_token_logits,
-            next_token_logits_vocab_shard=object(),
-        )
-        self.assertNotEqual(
-            graphs._key(verify_batch, route, verify_input, logits, True, 20),
-            graphs._key(verify_batch, route, verify_input, shards, True, 20),
-        )
 
     def test_a_packed_verify_result_is_one_buffer_holding_the_stock_values(self):
         """With SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST a sampled verify result goes to
@@ -618,11 +352,6 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     tree_kernel.reset_mock()
                     got = graphs.run(
                         batch=batch,
-                        route=VerifyRoute.derive(
-                            batch.sampling_info,
-                            has_grammar=batch.has_grammar,
-                            has_watermark=batch.sampling_info.watermark is not None,
-                        ),
                         verify_input=verify_input,
                         logits_output=SimpleNamespace(
                             next_token_logits=logits_buf,
@@ -681,9 +410,9 @@ def _sampled(batch, *, generator):
     """The round's batch with T0.6 / top-k / top-p sampling on every request."""
     bs = len(batch.seq_lens)
     info = SimpleNamespace(**vars(batch.sampling_info))
-    info.is_all_greedy = False
-    info.need_top_k_sampling = True
-    info.need_top_p_sampling = True
+    info.facts = msgspec.structs.replace(
+        info.facts, all_greedy=False, need_top_k=True, need_top_p=True
+    )
     info.temperatures = torch.full((bs, 1), 0.6, device="cuda")
     info.top_ks = torch.randint(2, TOP_K + 1, (bs,), device="cuda", generator=generator)
     info.top_ps = torch.full((bs,), 0.95, device="cuda")
@@ -701,7 +430,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
 
-    def _backend(self, mapping, caches):
+    def _backend(self, mapping, caches, by_request_unit):
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
             HybridLinearAttnBackend,
             MambaAttnBackendBase,
@@ -715,6 +444,8 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         linear._state_ids = IdSpace(key=("mamba", None))
         linear.state_pool = SimpleNamespace(
             replayssm_is_kda=False,
+            replayssm_is_mamba2=False,
+            verify_scratch_by_request_unit=by_request_unit,
             get_speculative_mamba2_params_all_layers=lambda: caches,
         )
         linear.accept_lens_pool = None
@@ -726,24 +457,42 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
         return hybrid, linear
 
     def test_held_back_commit_after_row_reuse(self):
+        self._check_held_back_commit(by_request_unit=False)
+
+    def test_held_back_commit_reads_the_staged_request_units(self):
+        """With verify scratch indexed by request unit, the commit reads each
+        request's scratch at the unit its verify resolved (neither its row nor its
+        batch position), after the next forward refilled the units and with the
+        sink row poisoned, in the SSM and conv-window scatters alike."""
+        self._check_held_back_commit(by_request_unit=True)
+
+    def _check_held_back_commit(self, *, by_request_unit):
         from sglang.srt.speculative.eagle_post_verify_graphs import _PostVerifyGraphs
 
         rows, slots, steps, width = self.ROWS, self.SLOTS, self.STEPS, self.WIDTH
         device = "cuda"
+        if by_request_unit:
+            conv = [torch.zeros((1, slots, width, 3), device=device)]
+            window = [torch.zeros((1, slots, steps, width, 3), device=device)]
+        else:
+            conv = [torch.empty(0, device=device)]
+            window = [torch.empty(0, device=device)]
         caches = SimpleNamespace(
             temporal=torch.zeros((1, slots, width), device=device),
             intermediate_ssm=torch.zeros((1, slots, steps, width), device=device),
-            conv=[torch.empty(0, device=device)],
-            intermediate_conv_window=[torch.empty(0, device=device)],
+            intermediate_ssm_u=None,
+            conv=conv,
+            intermediate_conv_window=window,
         )
         mapping = torch.zeros(slots, dtype=torch.int32, device=device)
-        hybrid, linear = self._backend(mapping, caches)
-        # The verify forward's metadata: a per-forward buffer it refills.
+        hybrid, linear = self._backend(mapping, caches, by_request_unit)
+        # The verify forward's metadata: per-forward buffers it refills.
         forward_slots = torch.zeros(rows, dtype=torch.int32, device=device)
+        forward_units = torch.full((rows,), -1, dtype=torch.int32, device=device)
         linear.forward_metadata = SimpleNamespace(
             mamba_cache_indices=forward_slots,
             mamba_track_indices=None,
-            replayssm_ring_indices=None,
+            request_units=forward_units if by_request_unit else None,
         )
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
@@ -754,7 +503,10 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(
-                                replayssm_spec_fold=False, replayssm_cache_base=None
+                                replayssm_spec_fold=False,
+                                replayssm_is_mamba2=False,
+                                verify_scratch_by_request_unit=by_request_unit,
+                                replayssm_cache_base=None,
                             )
                         )
                     ),
@@ -779,13 +531,12 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             torch.cuda.stream(stream),
             patch.object(eagle_post_verify_graphs, "mambaish_config", return_value=1),
             patch.object(spec_utils, "mambaish_config", return_value=1),
-            # The request rows index the verify scratch, as pipeline stages do.
+            # The request rows index fixed verify scratch, as pipeline stages do;
+            # request-unit scratch reads the units instead.
             patch(
-                "sglang.srt.layers.attention.hybrid_linear_attn_backend."
-                "pp_spec_stable_rows_enabled",
+                "sglang.srt.layers.attention.linear.utils.pp_spec_stable_rows_enabled",
                 return_value=True,
             ),
-            patch.object(spec_utils, "pp_spec_stable_rows_enabled", return_value=True),
             patch(
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
@@ -794,12 +545,24 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                 with self.subTest(round=i):
                     owner = torch.tensor([1 + i % 5, 6 + i % 5], device=device)
                     successor = owner + 1
+                    # Neither a row (3, 7) nor a batch position (0, 1).
+                    units = torch.tensor(
+                        [10 - i % 2, 5 + i % 2], dtype=torch.int32, device=device
+                    )
                     # The verify forward: its rows name `owner`, its metadata
                     # resolves them, and its scratch holds this round's states.
                     mapping[request_rows] = owner.int()
                     forward_slots.copy_(owner)
+                    forward_units.copy_(units)
                     caches.temporal.zero_()
                     caches.intermediate_ssm.normal_()
+                    windows = zip(caches.conv, caches.intermediate_conv_window)
+                    windows = list(windows) if by_request_unit else []
+                    for c, w in windows:
+                        c.zero_()
+                        w.normal_()
+                        w[:, 0] = float("nan")
+                    caches.intermediate_ssm[:, 0] = float("nan")
                     read_done = torch.cuda.Event()
                     read_done.record()
                     batch = SimpleNamespace(
@@ -807,7 +570,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                         req_pool_indices=request_rows,
                         seq_lens=torch.tensor([9, 9], device=device),
                         mamba_track_indices=None,
-                        sampling_info=SimpleNamespace(is_all_greedy=True),
+                        sampling_info=SimpleNamespace(
+                            facts=SamplingFacts(all_greedy=True)
+                        ),
                         tree_cache=SimpleNamespace(page_size=4),
                     )
                     verify_input = SimpleNamespace(
@@ -830,6 +595,9 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                         ),
                         sim_max_len=steps,
                     )
+                    # The next forward's preparation refills the metadata.
+                    forward_slots.copy_(successor)
+                    forward_units.fill_(2)
                     # The scheduler, released at the forward's read end: the
                     # requests finish and their rows go to new requests.
                     schedule.wait_event(read_done)
@@ -837,13 +605,214 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                         mapping[request_rows] = successor.int()
                     post.join()
                     torch.cuda.synchronize()
+                    source = units.long() if by_request_unit else request_rows
                     expected = torch.zeros_like(caches.temporal)
-                    expected[:, owner] = caches.intermediate_ssm[
-                        :, request_rows, steps - 1
-                    ]
+                    expected[:, owner] = caches.intermediate_ssm[:, source, steps - 1]
                     torch.testing.assert_close(
                         caches.temporal, expected, rtol=0, atol=0
                     )
+                    for c, w in windows:
+                        expected = torch.zeros_like(c)
+                        expected[:, owner] = w[:, source, steps - 1]
+                        torch.testing.assert_close(c, expected, rtol=0, atol=0)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestRetainedOutputsSurviveTheNextReplay(CustomTestCase):
+    """Round N's outputs sit outside the graph pool and survive round N+1's replay,
+    of the other slot of the same key or of another key."""
+
+    def setUp(self):
+        from sglang.srt.speculative.eagle_post_verify_graphs import _PostVerifyGraphs
+
+        def body(slot):
+            bs = slot.num_requests
+            out = torch.empty(bs, dtype=torch.int32, device="cuda")
+            # freed back to the graph pool when the capture ends
+            scratch = torch.zeros(bs * 8192, dtype=torch.int32, device="cuda")
+            torch.add(scratch[:bs], 7, out=out)
+            return (out,)
+
+        self.post = _PostVerifyGraphs(
+            body=body,
+            # the side-stream commit; allocates nothing
+            commit=lambda slot, outputs: torch.cuda._sleep(1),
+            sim_rng=None,
+        )
+
+    def _round(self, bs):
+        return self.post.run(
+            key=bs,
+            inputs={"seq_lens": torch.zeros(bs, dtype=torch.int32, device="cuda")},
+            make_slot=lambda staged: SimpleNamespace(num_requests=bs),
+            sim_max_len=1,
+        )[0]
+
+    def _capture(self, bs):
+        # eager warm-ups, then the capture of slot 0 and of slot 1
+        for _ in range(2 * eagle_post_verify_graphs._NUM_WARMUP + 2):
+            self._round(bs)
+
+    def _assert_outside_the_graph_pool(self, tensor):
+        # independent of where the allocator places a capture's tensors
+        pool = self.post._pool
+        segments = torch.cuda.memory_snapshot()
+        self.assertTrue(any(s["segment_pool_id"] == pool for s in segments))
+        ptr = tensor.data_ptr()
+        (segment,) = [
+            s for s in segments if s["address"] <= ptr < s["address"] + s["total_size"]
+        ]
+        self.assertNotEqual(
+            segment["segment_pool_id"],
+            pool,
+            "a held output sits in the post-verify graph pool",
+        )
+
+    def _check(self, held_bs, next_bs):
+        held = self._round(held_bs)  # round N
+        self._assert_outside_the_graph_pool(held)
+        torch.cuda.synchronize()
+        self.assertEqual(held.tolist(), [7] * held_bs)
+        self._round(next_bs)  # round N+1
+        self.post.join()
+        torch.cuda.synchronize()
+        self.assertEqual(held.tolist(), [7] * held_bs)
+
+    def _graphs(self):
+        return (
+            torch.cuda.stream(torch.cuda.Stream()),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+        )
+
+    def test_other_slot_replay_keeps_the_held_outputs(self):
+        stream, capture = self._graphs()
+        with stream, capture:
+            self._capture(8)
+            self._round(8)  # slot 0, so round N replays slot 1
+            self._check(8, 8)
+
+    def test_another_keys_replay_keeps_the_held_outputs(self):
+        stream, capture = self._graphs()
+        with stream, capture:
+            self._capture(8)
+            self._capture(7)
+            self._check(7, 8)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
+    """With the async D2H copy (Confidential Computing), every host copy of a sampled
+    round reads the round it was handed, in the overlap loop's order."""
+
+    BS = 8
+    # no forwards between replays, so the race is far likelier than in serving;
+    # enough rounds that main misread a copy on every run tried
+    ROUNDS = 500
+
+    def setUp(self):
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
+    def test_async_host_copy_reads_the_round_it_was_handed(self):
+        from sglang.srt.managers.async_d2h_copy_worker import AsyncD2HCopyWorker
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.utils import GenerationBatchResult
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+        bs = self.BS
+        graphs = EaglePostVerifyGraphs(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(watermark_state=None, model_config=None)
+            ),
+            simulated_acc_len_rng=simulated_acc_len_generator(0),
+        )
+        generator = torch.Generator(device="cuda").manual_seed(0)
+        forward_stream, copy_stream = torch.cuda.Stream(), torch.cuda.Stream()
+        worker = AsyncD2HCopyWorker(torch.cuda)
+        self.addCleanup(worker.shutdown)
+        # what the scheduler's _copy_result_to_cpu reads, with CC on
+        scheduler = SimpleNamespace(
+            forward_stream=forward_stream,
+            copy_stream=copy_stream,
+            copy_stream_ctx=torch.cuda.stream(copy_stream),
+            enable_async_d2h_copy=True,
+            async_d2h_worker=worker,
+        )
+        eagle_batch = SimpleNamespace(
+            return_logprob=False,
+            return_hidden_states=False,
+            spec_algorithm=SpeculativeAlgorithm.EAGLE,
+        )
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=1),
+            attn_tp_group=SimpleNamespace(world_size=1),
+        )
+
+        def verify_round():
+            outputs = graphs.run(
+                batch=batch,
+                verify_input=verify_input,
+                logits_output=logits_output,
+                can_run_cuda_graph=True,
+            )
+            graphs.join()
+            return outputs
+
+        misread = []
+
+        def process(i, result, want):
+            result.copy_done.synchronize()
+            got = result.next_token_ids.tolist(), result.accept_lens.tolist()
+            want = want[0].tolist(), want[1].tolist()
+            if got != want:
+                misread.append(
+                    f"round {i}: accept_lens {got[1]}, want {want[1]}"
+                    + ("" if got[0] == want[0] else "; predict differs")
+                )
+
+        with (
+            torch.cuda.stream(forward_stream),
+            patch.object(spec_utils, "commit_mamba_states_after_verify"),
+            patch.object(
+                eagle_post_verify_graphs, "mambaish_config", return_value=None
+            ),
+            patch(
+                "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
+            ),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            # CC stages the host side pageable
+            patch("sglang.srt.utils.device.is_confidential_compute", return_value=True),
+        ):
+            # one verify's logits and drafts, which every round samples anew
+            batch, verify_input, logits = _round(bs, generator, vocab=SAMPLED_VOCAB)
+            batch = _sampled(batch, generator=generator)
+            logits_output = SimpleNamespace(
+                next_token_logits=logits, next_token_logits_vocab_shard=None
+            )
+            # eager warm-ups, then the capture of each slot
+            for _ in range(2 * eagle_post_verify_graphs._NUM_WARMUP + 2):
+                verify_round()
+            last = None
+            for i in range(self.ROUNDS):
+                # run_batch(N+1): its replay, then the hand-off of its result
+                predict, accept_lens = verify_round()[:2]
+                want = predict.clone(), accept_lens.clone()
+                result = GenerationBatchResult(
+                    next_token_ids=predict,
+                    accept_lens=accept_lens,
+                    copy_done=torch.cuda.Event(),
+                )
+                Scheduler._copy_result_to_cpu(scheduler, result, eagle_batch)
+                # process_batch_result(N)
+                if last is not None:
+                    process(*last)
+                last = i, result, want
+            process(*last)
+        self.assertFalse(
+            misread, f"{len(misread)} of {self.ROUNDS} copies misread: {misread[:3]}"
+        )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
