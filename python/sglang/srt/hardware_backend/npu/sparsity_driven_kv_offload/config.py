@@ -14,7 +14,6 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
-    FP8_KV_ROW_BYTES,
     MLA_KV_HEAD_NUM,
     BudgetPlan,
     fit_sparse_running_requests,
@@ -268,6 +267,21 @@ def build_sparse_kv_budget_options(
     attn_dp_size: int,
 ) -> dict[str, Any]:
     """Resolve the initial sparse budget inputs for this worker."""
+    if kv_dtype == torch.float8_e4m3fn:
+        from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
+            fp8_ds_mla_row_width,
+        )
+
+        kv_bytes_per_token = fp8_ds_mla_row_width(
+            model_config.kv_lora_rank, model_config.qk_rope_head_dim
+        )
+    else:
+        kv_bytes_per_token = (
+            MLA_KV_HEAD_NUM
+            * (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
+            * kv_dtype.itemsize
+        )
+
     return dict(
         model_config=model_config,
         attn_dp_size=attn_dp_size,
@@ -275,13 +289,7 @@ def build_sparse_kv_budget_options(
         top_k=get_sparsity_driven_kv_offload_sparse_context_len(
             model_config=model_config
         ),
-        kv_bytes_per_token=(
-            FP8_KV_ROW_BYTES
-            if kv_dtype == torch.float8_e4m3fn
-            else MLA_KV_HEAD_NUM
-            * (model_config.kv_lora_rank + model_config.qk_rope_head_dim)
-            * torch._utils._element_size(kv_dtype)
-        ),
+        kv_bytes_per_token=kv_bytes_per_token,
         num_layers=num_layers,
         kv_dtype=kv_dtype,
     )

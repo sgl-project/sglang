@@ -14,6 +14,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
+PACKED_ROW_BYTES = 656
+
 
 @contextmanager
 def _load_fp8_classes(prepare_metadata):
@@ -35,9 +37,6 @@ def _load_fp8_classes(prepare_metadata):
             fused_lightning_indexer_manage=Mock(),
             load_fp8_lim_operator=Mock(),
             load_fused_lim_operator=Mock(),
-        ),
-        "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget": SimpleNamespace(
-            FP8_KV_ROW_BYTES=656
         ),
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool": SimpleNamespace(
             HostKVPool=object
@@ -174,7 +173,9 @@ def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan(width, padded_heads)
         manager.page_size = 4
         manager.kv_lora_rank = 512
         manager.actual_request_rows = 3
-        manager.budget = SimpleNamespace(copy_sfa_query_heads=padded_heads)
+        manager.budget = SimpleNamespace(
+            copy_sfa_query_heads=padded_heads, kv_bytes_per_token=PACKED_ROW_BYTES
+        )
         manager.lim_adapter = SimpleNamespace(
             block_table=torch.zeros((batch, 2), dtype=torch.int32),
             query_ends=torch.outer(
@@ -185,10 +186,14 @@ def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan(width, padded_heads)
         )
         manager.planner_hbm_block_table = torch.tensor([[0, 1], [2, 3]])
         manager.resident_pool = SimpleNamespace(
-            device_k_buffer=[torch.zeros((2, capacity, 1, 656), dtype=torch.int8)],
+            device_k_buffer=[
+                torch.zeros((batch, capacity, 1, PACKED_ROW_BYTES), dtype=torch.int8)
+            ],
             short_resident_end=torch.zeros((1, 3), dtype=torch.int32),
         )
-        manager.host_kv_buffer = [torch.zeros((1, 4, 1, 656), dtype=torch.int8)]
+        manager.host_kv_buffer = [
+            torch.zeros((1, 4, 1, PACKED_ROW_BYTES), dtype=torch.int8)
+        ]
         manager.dev_ptr_list = [0]
         manager.req_to_token_pool = SimpleNamespace(
             req_to_token=torch.zeros((3, 16), dtype=torch.int32)
@@ -208,7 +213,7 @@ def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan(width, padded_heads)
             request_safe_slots=torch.tensor([1, 0], dtype=torch.int32),
         )
         current = (
-            torch.zeros((rows + 1, 656), dtype=torch.int8),
+            torch.zeros((rows + 1, PACKED_ROW_BYTES), dtype=torch.int8),
             torch.arange(rows + 1),
             torch.ones(rows + 1, dtype=torch.bool),
         )
@@ -231,6 +236,12 @@ def test_fp8_copy_sfa_consumes_the_explicitly_prepared_plan(width, padded_heads)
             assert query.shape[:2] == (rows, padded_heads)
             assert query[:, 1:].count_nonzero() == 0
         torch.testing.assert_close(args[1][:, :1], query_rope)
+        assert args[2].shape == (
+            batch * capacity // manager.page_size,
+            manager.page_size,
+            1,
+            PACKED_ROW_BYTES,
+        )
         assert args[5].max().item() == args[2].shape[0] - 1
         assert args[10].tolist() == [width, rows]
         assert (
@@ -254,7 +265,7 @@ def test_fp8_prefill_resets_only_the_current_layer_resident_extent():
             short_resident_end=torch.full((2, 4), 7, dtype=torch.int32),
             last_prefix=torch.full((4,), 9, dtype=torch.int32),
         )
-        pack = Mock(return_value=torch.zeros((2, 656), dtype=torch.int8))
+        pack = Mock(return_value=torch.zeros((2, PACKED_ROW_BYTES), dtype=torch.int8))
         modules = {
             "sglang.srt.hardware_backend.npu.kv_capability": SimpleNamespace(
                 DSA_KV_QUANT_BLOCK_SIZE=128

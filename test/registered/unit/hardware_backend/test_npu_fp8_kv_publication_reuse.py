@@ -14,6 +14,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=1, stage="base-a", runner_config="cpu")
 
+PACKED_ROW_BYTES = 656
+
 
 def _load_fused_attention(*, cp_enabled=False):
     module_path = (
@@ -60,7 +62,7 @@ def test_publication_rows_are_built_once_per_target_forward():
         prepare_offload_rows=Mock(return_value=publication_rows),
         offload_v2=Mock(
             return_value=(
-                torch.empty(2, 656, dtype=torch.int8),
+                torch.empty(2, PACKED_ROW_BYTES, dtype=torch.int8),
                 torch.arange(2),
                 torch.ones(2, dtype=torch.bool),
             )
@@ -124,7 +126,7 @@ def test_fp8_prefill_dispatches_before_the_generic_cp_path():
         ),
         offload_v2=Mock(
             return_value=(
-                torch.empty((2, 656), dtype=torch.int8),
+                torch.empty((2, PACKED_ROW_BYTES), dtype=torch.int8),
                 torch.arange(2),
                 torch.ones(2, dtype=torch.bool),
             )
@@ -178,8 +180,8 @@ def fp8_prefill(monkeypatch):
     def copy_fp8_kv_rows_impl(
         source, destination, source_rows, destination_rows, valid
     ):
-        source = source.reshape(-1, 656)
-        destination = destination.reshape(-1, 656)
+        source = source.reshape(-1, PACKED_ROW_BYTES)
+        destination = destination.reshape(-1, PACKED_ROW_BYTES)
         valid = valid.bool()
         destination[destination_rows[valid]] = source[source_rows[valid]]
 
@@ -197,9 +199,6 @@ def fp8_prefill(monkeypatch):
         "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager": SimpleNamespace(
             copy_fp8_kv_rows=copy_fp8_kv_rows
         ),
-        "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget": SimpleNamespace(
-            FP8_KV_ROW_BYTES=656
-        ),
     }
     spec = importlib.util.spec_from_file_location(
         "fp8_prefill_attention_test", module_path
@@ -211,13 +210,14 @@ def fp8_prefill(monkeypatch):
         spec.loader.exec_module(module)
 
     host_rows = 3 * 256
-    layer_0 = torch.zeros((host_rows, 656), dtype=torch.int8)
-    layer_1 = torch.zeros((host_rows, 656), dtype=torch.int8)
+    layer_0 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
+    layer_1 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
     row_ids = torch.arange(host_rows, dtype=torch.int64)
     layer_0[:, 0] = (row_ids % 100).to(torch.int8)
     layer_1[:, 0] = -(row_ids % 100).to(torch.int8) - 1
     manager = SimpleNamespace(
         page_size=128,
+        budget=SimpleNamespace(kv_bytes_per_token=PACKED_ROW_BYTES),
         start_layer=0,
         sparse_topk=3,
         host_kv_buffer=[layer_0, layer_1],
@@ -271,6 +271,7 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
     args, kwargs = backend._forward_fp8_sparse.call_args
     assert args[0].shape == (2, kernel_heads, 512)
     assert args[1].shape == (2, kernel_heads, 64)
+    assert args[2].shape == (3, 128, 1, PACKED_ROW_BYTES)
     torch.testing.assert_close(args[1][:, :heads], q_rope)
     torch.testing.assert_close(result, q)
     assert args[5].tolist() == [1, 2]
@@ -384,7 +385,7 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
                 )
             packed_kv = call.args[2]
             assert packed_kv.dtype == torch.float8_e4m3fn
-            actual_rows = packed_kv.view(torch.int8).reshape(-1, 656)[:, 0]
+            actual_rows = packed_kv.view(torch.int8).reshape(-1, PACKED_ROW_BYTES)[:, 0]
             torch.testing.assert_close(actual_rows, torch.cat(expected_segments))
 
 

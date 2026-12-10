@@ -1129,12 +1129,15 @@ class TestEagleConfigurator(CustomTestCase):
         self,
     ):
         from sglang.srt.environ import envs
-        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
-            FP8_KV_ROW_BYTES,
-        )
         from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 
         page_size = 128
+        packed_row_bytes = 656
+        copy_sfa_module = (
+            "sgl_kernel_npu.operators.attention."
+            "fused_quant_scatter_copy_sparse_flash_attention_v2"
+        )
+        copy_sfa = MagicMock()
         mr = _make_model_runner(
             self,
             num_layers=4,
@@ -1194,7 +1197,7 @@ class TestEagleConfigurator(CustomTestCase):
             # token. The native one-layer draft keeps a packed 656-byte KV row
             # and its own full 132-byte quantized Indexer-K row.
             target_indexer_bytes = 2 * (128 + torch.float32.itemsize)
-            draft_bytes = FP8_KV_ROW_BYTES + 128 + torch.float32.itemsize
+            draft_bytes = packed_row_bytes + 128 + torch.float32.itemsize
             self.assertEqual(cfg._cell_size, target_indexer_bytes + draft_bytes)
             self.assertEqual(
                 cfg._fixed_overhead_bytes,
@@ -1202,19 +1205,28 @@ class TestEagleConfigurator(CustomTestCase):
                 + page_size * 2 * torch.float32.itemsize,
             )
 
-            cfg.calculate_pool_sizes(1 << 30, page_size)
+            with patch.dict("sys.modules", {copy_sfa_module: copy_sfa}):
+                cfg.calculate_pool_sizes(1 << 30, page_size)
+            copy_sfa.validate_fused_fp8_kv_layout.assert_called_with(
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                index_head_dim=128,
+                page_size=page_size,
+            )
             plan = mr.sparse_kv_budget_plan
             self.assertTrue(plan.uses_fp8_kv)
+            self.assertEqual(plan.kv_cache_dim, 576)
+            self.assertEqual(plan.kv_bytes_per_token, packed_row_bytes)
             self.assertEqual(plan.copy_sfa_query_heads, 8)
             self.assertEqual(plan.request_rows, 8)
             self.assertEqual(plan.resident_rows, 5)
             self.assertEqual(
                 plan.resident_buffers["device_k_buffer"].shape,
-                (5, 8192, 1, FP8_KV_ROW_BYTES),
+                (5, 8192, 1, packed_row_bytes),
             )
             self.assertEqual(plan.resident_buffers["device_k_buffer"].dtype, torch.int8)
             self.assertNotIn("device_v_buffer", plan.resident_buffers)
-            self.assertEqual(plan.device_kv_bytes, 5 * 4 * 8192 * FP8_KV_ROW_BYTES)
+            self.assertEqual(plan.device_kv_bytes, 5 * 4 * 8192 * packed_row_bytes)
 
             index_pages = 3
             index_k = torch.empty(
@@ -1222,18 +1234,22 @@ class TestEagleConfigurator(CustomTestCase):
             )
             index_pool = SimpleNamespace(
                 start_layer=0,
+                kv_cache_dim=plan.kv_cache_dim,
                 indexer_layer_ids=(0, 2),
                 get_index_k_buffer=lambda layer_id: index_k,
             )
+            with self.assertRaisesRegex(ValueError, "Packed FP8 KV row width"):
+                plan.bind_index_k_pool(index_pool)
+            index_pool.kv_cache_dim = packed_row_bytes
             plan.bind_index_k_pool(index_pool)
             self.assertEqual(
                 plan.host_kv_spec.shape,
-                (index_pages * page_size, 1, FP8_KV_ROW_BYTES),
+                (index_pages * page_size, 1, packed_row_bytes),
             )
             self.assertEqual(plan.host_kv_spec.dtype, torch.int8)
             self.assertEqual(
                 plan.host_kv_bytes,
-                index_pages * page_size * 4 * FP8_KV_ROW_BYTES,
+                index_pages * page_size * 4 * packed_row_bytes,
             )
 
     def test_sparse_mtp_budget_rows_follow_attention_dp_worker_capacity(self):

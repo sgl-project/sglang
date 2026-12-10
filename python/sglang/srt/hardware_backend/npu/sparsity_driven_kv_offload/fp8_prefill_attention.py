@@ -10,9 +10,6 @@ from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZ
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
     copy_fp8_kv_rows,
 )
-from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
-    FP8_KV_ROW_BYTES,
-)
 from sglang.srt.layers.attention.dsa.dsa_token_shard import (
     dsa_token_shard_cumulative_query_lens,
     dsa_token_shard_key_lens,
@@ -70,8 +67,9 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         if reuse_plan:
             metadata.sparse_kv_fused_prefill_plan = plan
 
+    row_bytes = manager.budget.kv_bytes_per_token
     packed = torch.zeros(
-        (max(1, plan.total_pages), manager.page_size, 1, FP8_KV_ROW_BYTES),
+        (max(1, plan.total_pages), manager.page_size, 1, row_bytes),
         dtype=torch.int8,
         device=q.device,
     )

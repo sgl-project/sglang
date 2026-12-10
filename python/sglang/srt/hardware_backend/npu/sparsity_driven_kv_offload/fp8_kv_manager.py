@@ -7,9 +7,6 @@ from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
 
 from sglang.kernels.ops.attention.npu_copy_sfa import load_fp8_copy_sfa_operator
 from sglang.kernels.ops.attention.npu_lim import load_fp8_lim_operator
-from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
-    FP8_KV_ROW_BYTES,
-)
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
     LIMDecodeAdapter,
 )
@@ -23,10 +20,10 @@ from sglang.srt.runtime_context import get_parallel
 
 
 def copy_fp8_kv_rows(source, destination, src, dst, valid):
-    """Copy opaque 656-byte FP8 KV records without interpreting their fields."""
+    """Copy packed FP8 KV rows without interpreting their fields."""
     unidex_copy_inplace(
-        source.view(-1, FP8_KV_ROW_BYTES),
-        destination.view(-1, FP8_KV_ROW_BYTES),
+        source.view(-1, source.shape[-1]),
+        destination.view(-1, destination.shape[-1]),
         src.reshape(-1).long(),
         dst.reshape(-1).long(),
         valid.reshape(-1),
@@ -87,7 +84,7 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             layers=self.layer_num,
             page_size=self.page_size,
             head_num=1,
-            widths=(FP8_KV_ROW_BYTES,),
+            widths=(self.budget.kv_bytes_per_token,),
             dtype=torch.int8,
             device=self.device,
             group=get_parallel().attn_tp_group,
@@ -140,7 +137,7 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
             query_nope,
             query_rope,
             resident_pool.device_k_buffer[layer_index].view(
-                -1, self.page_size, 1, FP8_KV_ROW_BYTES
+                -1, self.page_size, 1, self.budget.kv_bytes_per_token
             ),
             self.host_kv_buffer[layer_index],
             self.dev_ptr_list[layer_index],

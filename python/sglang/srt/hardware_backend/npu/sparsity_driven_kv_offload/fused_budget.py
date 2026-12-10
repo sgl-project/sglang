@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 # Fixed native LIM ABI dimensions, independent of model geometry.
 MISS_CAPACITY = 32768
 MAX_QUERY_WIDTH = 14
-FP8_KV_ROW_BYTES = 656
 
 # Compressed MLA stores one shared KV head per token.
 MLA_KV_HEAD_NUM = 1
@@ -64,6 +63,7 @@ class BudgetPlan:
         num_layers: int,
         top_k: int,
         kv_dtype: torch.dtype,
+        kv_bytes_per_token: int,
         copy_sfa_query_heads: int,
         max_query_width: int,
         cache_tokens: int,
@@ -93,12 +93,13 @@ class BudgetPlan:
         self.kv_head_num = kv_head_num
         self.index_head_dim = index_head_dim
         self.kv_cache_dim = kv_lora_rank + qk_rope_head_dim
+        self.kv_bytes_per_token = kv_bytes_per_token
         self.prefill_workspace_tokens = prefill_workspace_tokens
         metadata_dtype = torch.int32
         if uses_fp8_kv:
             self.resident_buffers = {
                 "device_k_buffer": BufferSpec(
-                    (resident_rows, cache_tokens, 1, FP8_KV_ROW_BYTES),
+                    (resident_rows, cache_tokens, kv_head_num, kv_bytes_per_token),
                     torch.int8,
                     num_layers,
                 )
@@ -212,14 +213,7 @@ class BudgetPlan:
         return get_sparse_kv_full_context_bytes_per_request(
             cache_tokens=self.cache_tokens,
             context_len=self.context_len,
-            resident_kv_bytes_per_token=(
-                self.num_layers
-                * (
-                    FP8_KV_ROW_BYTES
-                    if self.uses_fp8_kv
-                    else self.kv_head_num * self.kv_cache_dim * self.kv_dtype.itemsize
-                )
-            ),
+            resident_kv_bytes_per_token=self.num_layers * self.kv_bytes_per_token,
             index_k_and_draft_bytes_per_token=index_k_and_draft_bytes_per_token,
             slot_map_bytes_per_request=_slot_map_row_bytes(
                 self.context_len, self.num_layers
@@ -252,6 +246,8 @@ class BudgetPlan:
         )
         if not indexer_layer_ids:
             raise ValueError("Native LIM requires at least one indexer K layer.")
+        if self.uses_fp8_kv and index_k_pool.kv_cache_dim != self.kv_bytes_per_token:
+            raise ValueError("Packed FP8 KV row width does not match the budget plan.")
         key = index_k_pool.get_index_k_buffer(indexer_layer_ids[0])
         if (
             key.dtype != (torch.float8_e4m3fn if self.uses_fp8_kv else torch.bfloat16)
@@ -267,7 +263,7 @@ class BudgetPlan:
         self.host_token_capacity = host_token_capacity
         if self.uses_fp8_kv:
             self.host_kv_spec = BufferSpec(
-                (self.host_token_capacity, self.kv_head_num, FP8_KV_ROW_BYTES),
+                (self.host_token_capacity, self.kv_head_num, self.kv_bytes_per_token),
                 torch.int8,
                 self.num_layers,
             )
@@ -318,7 +314,6 @@ def resolve_sparse_kv_budget(
         )
         if (
             top_k != 2048
-            or kv_bytes_per_token != FP8_KV_ROW_BYTES
             or context_len > 262144
             or copy_sfa_query_heads not in (8, 16, 32, 64, 128)
         ):
@@ -346,6 +341,7 @@ def resolve_sparse_kv_budget(
         num_layers=num_layers,
         top_k=top_k,
         kv_dtype=kv_dtype,
+        kv_bytes_per_token=kv_bytes_per_token,
         copy_sfa_query_heads=copy_sfa_query_heads,
         max_query_width=max_query_width,
         cache_tokens=cache_tokens,
