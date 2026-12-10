@@ -554,13 +554,9 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                     self.assertEqual(mock_parent.call_count, 1)
 
                 torch.cuda.synchronize()
-                dev_cpu = dev_idx.cpu()
                 host_cpu = host_idx.cpu()
                 unselected = torch.ones(host_pool.size, dtype=torch.bool)
                 unselected[host_cpu] = False
-                sample_unselected = torch.nonzero(unselected, as_tuple=False).squeeze(
-                    -1
-                )[:32]
 
                 for local_id in range(host_pool.layer_num):
                     global_id = device_pool.start_layer + local_id
@@ -581,7 +577,7 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                     self.assertTrue(
                         bool(
                             (
-                                host_pool.k_buffer[local_id][sample_unselected].view(
+                                host_pool.k_buffer[local_id][unselected].view(
                                     torch.uint8
                                 )
                                 == 0x5A
@@ -591,7 +587,7 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                     self.assertTrue(
                         bool(
                             (
-                                host_pool.v_buffer[local_id][sample_unselected].view(
+                                host_pool.v_buffer[local_id][unselected].view(
                                     torch.uint8
                                 )
                                 == 0x5A
@@ -648,6 +644,19 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
         )
         expected_k = []
         expected_v = []
+        pinned_k = []
+        pinned_v = []
+        for _ in range(host_pool.layer_num):
+            k_cpu = torch.randn(
+                (dev_idx.numel(), 1, 128), dtype=torch.bfloat16
+            ).pin_memory()
+            v_cpu = torch.randn(
+                (dev_idx.numel(), 1, 128), dtype=torch.bfloat16
+            ).pin_memory()
+            pinned_k.append(k_cpu)
+            pinned_v.append(v_cpu)
+            expected_k.append(k_cpu.view(torch.uint8))
+            expected_v.append(v_cpu.view(torch.uint8))
 
         backup_stream = torch.cuda.Stream()
         ready_event = torch.cuda.Event()
@@ -655,16 +664,12 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
 
         for local_id in range(host_pool.layer_num):
             global_id = device_pool.start_layer + local_id
-            k_vals = torch.randn(
-                (dev_idx.numel(), 1, 128), device="cuda", dtype=torch.bfloat16
+            device_pool.get_key_buffer(global_id)[dev_idx] = pinned_k[local_id].to(
+                device="cuda", non_blocking=True
             )
-            v_vals = torch.randn(
-                (dev_idx.numel(), 1, 128), device="cuda", dtype=torch.bfloat16
+            device_pool.get_value_buffer(global_id)[dev_idx] = pinned_v[local_id].to(
+                device="cuda", non_blocking=True
             )
-            device_pool.get_key_buffer(global_id)[dev_idx] = k_vals
-            device_pool.get_value_buffer(global_id)[dev_idx] = v_vals
-            expected_k.append(k_vals.cpu().view(torch.uint8))
-            expected_v.append(v_vals.cpu().view(torch.uint8))
 
         ready_event.record(torch.cuda.current_stream())
         with torch.cuda.stream(backup_stream):
@@ -779,6 +784,7 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                 device_pool, host_idx, dev_idx, "kernel"
             )
 
+        torch.cuda.synchronize()
         # Each local layer calls get_key_buffer + get_value_buffer, both waiting on local_id.
         self.assertEqual(counter.waited_layers, [0, 0, 1, 1, 2, 2, 3, 3])
 
