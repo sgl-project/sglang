@@ -95,6 +95,7 @@ from sglang.srt.rocm_muse_spark import (
 from sglang.srt.rocm_muse_spark.attention_kv_write import (
     FUSED_QKV_CACHE,
     QK_ROPE_CACHE,
+    fp8_qkv_proj_norm_rope_kv_write,
     qk_norm_rope_kv_write,
     qkv_proj_norm_rope_kv_write,
 )
@@ -412,6 +413,7 @@ _FP8W_LINEAR_SHAPES = ((4608, 8192), (2304, 8192))  # QKV at TP4 / TP8
 # The dense FP8 weight copies are gfx950-only; gfx1250 runs the BF16 weights.
 _DENSE_FP8 = envs.SGLANG_ROCM_MUSE_DENSE_FP8.get() and not mxfp4_moe._is_gfx1250()
 _FP8_MAX_ROWS = 128
+_FP8_VERIFY_MAX_ROWS = 512
 # Verify-SP MoE finalize pushing its rows into the reduce-scatter's slots (sp_push_target) up to this many bytes of
 # rows: faster at 128 rows on gfx1250 TP8; at 512 rows the Triton finalize's remote stores are slower than the RS
 # kernel's batched pushes, so wide batches keep finalize + RS.
@@ -810,32 +812,49 @@ class MuseSpark1xAttention(nn.Module):
                 if x_fp8 is not None or prefill_fp8
                 else None
             )
-            if (
-                qkv_fp8 is not None
-                and x_fp8 is not None
-                and fp8_gemm_applies(x_fp8[0], qkv_fp8)
-            ):
-                qkv = fp8_gemm(x_fp8[0], x_fp8[1], qkv_fp8)
-            elif prefill_fp8 and fp8_prefill_gemm_applies(hidden_states, qkv_fp8):
-                xq, xs = (
-                    x_fp8 if x_fp8 is not None else quantize_rows_fp8(hidden_states)
+            fused_fp8_qkv = (
+                fp8_qkv_proj_norm_rope_kv_write(
+                    self, positions, x_fp8, qkv_fp8, forward_batch
                 )
-                qkv = fp8_prefill_gemm(xq, xs, qkv_fp8)
-            else:
-                qkv, _ = self.qkv_proj(hidden_states)
-            split_sizes = [self.q_size, self.kv_size, self.kv_size]
-            if self.use_o_gate:
-                q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
-            else:
-                q, k, v = qkv.split(split_sizes, dim=-1)
-                o_gate = None
-            fused_qk = (
-                qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
-                if QK_ROPE_CACHE and _USE_FUSED_QK_NORM
+                if (
+                    qkv_fp8 is not None
+                    and x_fp8 is not None
+                    and QK_ROPE_CACHE
+                    and _USE_FUSED_QK_NORM
+                    and fp8_gemm_applies(x_fp8[0], qkv_fp8)
+                )
                 else None
             )
-            kv_written = fused_qk is not None
-            q, k = fused_qk if kv_written else self.qk_norm_rope(positions, q, k)
+            if fused_fp8_qkv is not None:
+                q, k, v, o_gate = fused_fp8_qkv
+                kv_written = True
+            else:
+                if (
+                    qkv_fp8 is not None
+                    and x_fp8 is not None
+                    and fp8_gemm_applies(x_fp8[0], qkv_fp8)
+                ):
+                    qkv = fp8_gemm(x_fp8[0], x_fp8[1], qkv_fp8)
+                elif prefill_fp8 and fp8_prefill_gemm_applies(hidden_states, qkv_fp8):
+                    xq, xs = (
+                        x_fp8 if x_fp8 is not None else quantize_rows_fp8(hidden_states)
+                    )
+                    qkv = fp8_prefill_gemm(xq, xs, qkv_fp8)
+                else:
+                    qkv, _ = self.qkv_proj(hidden_states)
+                split_sizes = [self.q_size, self.kv_size, self.kv_size]
+                if self.use_o_gate:
+                    q, k, v, o_gate = qkv.split(split_sizes + [self.q_size], dim=-1)
+                else:
+                    q, k, v = qkv.split(split_sizes, dim=-1)
+                    o_gate = None
+                fused_qk = (
+                    qk_norm_rope_kv_write(self, positions, q, k, v, forward_batch)
+                    if QK_ROPE_CACHE and _USE_FUSED_QK_NORM
+                    else None
+                )
+                kv_written = fused_qk is not None
+                q, k = fused_qk if kv_written else self.qk_norm_rope(positions, q, k)
         defer = (
             _VERIFY_REDUCE_NORM_GATE
             and (
@@ -856,7 +875,24 @@ class MuseSpark1xAttention(nn.Module):
             )
         else:
             output = self._fused_o_norm_gate.forward(output, o_gate)
-        o_fp8 = self.o_proj.small_m_fp8_weight if prefill_fp8 else None
+        o_fp8 = self.o_proj.small_m_fp8_weight if (prefill_fp8 or _DENSE_FP8) else None
+        if (
+            _DENSE_FP8
+            and o_fp8 is not None
+            and 129 <= output.shape[0] <= _FP8_VERIFY_MAX_ROWS
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and output.dtype == torch.bfloat16
+            and output.is_contiguous()
+        ):
+            xq, xs = quantize_rows_fp8(output)
+            if fp8_gemm_applies(xq, o_fp8):
+                output = fp8_gemm(xq, xs, o_fp8)
+                if reduce and self.tp_size > 1:
+                    output = tensor_model_parallel_all_reduce(output)
+                return output
         if prefill_fp8 and fp8_prefill_gemm_applies(output, o_fp8):
             xq, xs = quantize_rows_fp8(output)
             output = fp8_prefill_gemm(xq, xs, o_fp8)
@@ -1344,7 +1380,7 @@ class MuseSpark1xMoE(nn.Module):
             )
             if skip_post_expert_proj:
                 return output
-            return self.unpool(output, prefill_fp8=prefill_fp8)
+            return self.unpool(output, prefill_fp8=prefill_fp8, verify_fp8=target_verify)
         push = (
             sp_push_target(sp.padded, self.experts.expert_hidden_size * 2)
             if sp is not None
@@ -1375,7 +1411,7 @@ class MuseSpark1xMoE(nn.Module):
             output = tensor_model_parallel_all_reduce(output)
         if skip_post_expert_proj:
             return output
-        return self.unpool(output, prefill_fp8=prefill_fp8)
+        return self.unpool(output, prefill_fp8=prefill_fp8, verify_fp8=target_verify)
 
     def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self.router_weight_ek is not None and router_gemm_tlx_supported(
@@ -1552,8 +1588,26 @@ class MuseSpark1xMoE(nn.Module):
             self.post_expert_norm,
         )
 
-    def unpool(self, output: torch.Tensor, prefill_fp8: bool = False) -> torch.Tensor:
+    def unpool(
+        self,
+        output: torch.Tensor,
+        prefill_fp8: bool = False,
+        verify_fp8: bool = False,
+    ) -> torch.Tensor:
         if self.post_expert_proj is not None:
+            u_fp8 = self.post_expert_proj.small_m_fp8_weight
+            if (
+                verify_fp8
+                and _DENSE_FP8
+                and not prefill_fp8
+                and u_fp8 is not None
+                and 129 <= output.shape[0] <= _FP8_VERIFY_MAX_ROWS
+                and output.dtype == torch.bfloat16
+                and output.is_contiguous()
+            ):
+                xq, xs = quantize_rows_fp8(output)
+                if fp8_gemm_applies(xq, u_fp8):
+                    return fp8_gemm(xq, xs, u_fp8)
             output = _dense_linear(
                 output, self.post_expert_proj, max_m=64, prefill_fp8=prefill_fp8
             )
@@ -1770,7 +1824,7 @@ class MuseSpark1xDecoderLayer(nn.Module):
             and (
                 (
                     sp is None
-                    and 0 < ffn_output.shape[0] <= _FP8_MAX_ROWS
+                    and 0 < ffn_output.shape[0] <= _FP8_VERIFY_MAX_ROWS
                     and (
                         forward_batch.forward_mode.is_decode()
                         or forward_batch.forward_mode.is_target_verify()

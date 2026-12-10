@@ -22,6 +22,7 @@ import torch
 
 from sglang.kernels.ops.attention.qk_norm_rope_cache import (
     qk_norm_rope_cache,
+    fp8_qkv_proj_qk_norm_rope_cache,
     qkv_proj_qk_norm_rope_cache,
 )
 from sglang.srt.environ import envs
@@ -124,6 +125,30 @@ def _note(name: str, rows: int) -> None:
         logger.info("Muse fast path: %s, rows=%d", name, rows)
 
 
+def qkv_proj_norm_rope_kv_write_applies(
+    attention, x: torch.Tensor, forward_batch: ForwardBatch
+) -> bool:
+    """Whether ``qkv_proj_norm_rope_kv_write`` will run for ``x`` (consuming BF16 and ignoring ``x_fp8``)."""
+    projection = attention.qkv_proj
+    if not (
+        x.ndim == 2
+        and 0 < x.shape[0] <= 32
+        and x.shape[1] == 8192
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and projection.weight.shape
+        == ((2 * attention.num_heads + 2 * attention.num_kv_heads) * 64, 8192)
+        and projection.weight.dtype == torch.bfloat16
+        and projection.weight.is_contiguous()
+        and projection.bias is None
+        and not projection.gather_output
+        and attention.use_o_gate
+        and _attention_shape_ok(attention, forward_batch)
+    ):
+        return False
+    return _kv_write_target(attention, forward_batch) is not None
+
+
 def qkv_proj_norm_rope_kv_write(
     attention, positions: torch.Tensor, x: torch.Tensor, forward_batch: ForwardBatch
 ):
@@ -201,4 +226,45 @@ def qk_norm_rope_kv_write(
         attention.scale_query_by,
         target.k_scale,
         target.v_scale,
+    )
+
+
+def fp8_qkv_proj_norm_rope_kv_write(
+    attention,
+    positions: torch.Tensor,
+    x_fp8: tuple[torch.Tensor, torch.Tensor],
+    qkv_fp8,
+    forward_batch: ForwardBatch,
+):
+    """(q, k, v, o_gate) with K/V already in cache via fused FP8 QKV partials + epilogue, or None."""
+    xq, xs = x_fp8
+    if not (
+        0 < xq.shape[0] <= QK_ROPE_CACHE_MAX_ROWS
+        and attention.use_o_gate
+        and qkv_fp8[0].shape[0] == (2 * attention.num_heads + 2 * attention.num_kv_heads) * 64
+        and attention.qkv_proj.bias is None
+        and not attention.qkv_proj.gather_output
+        and _attention_shape_ok(attention, forward_batch)
+    ):
+        return None
+    target = _kv_write_target(attention, forward_batch)
+    if target is None:
+        return None
+    _note("FP8 QKV projection/QK norm/RoPE/FP8 cache", xq.shape[0])
+    return fp8_qkv_proj_qk_norm_rope_cache(
+        xq,
+        xs,
+        qkv_fp8,
+        positions,
+        target.cos_sin,
+        target.k_cache,
+        target.v_cache,
+        target.locations,
+        target.swa_mapping,
+        attention.norm_eps,
+        attention.scale_query_by,
+        target.k_scale,
+        target.v_scale,
+        num_heads=attention.num_heads,
+        num_kv_heads=attention.num_kv_heads,
     )

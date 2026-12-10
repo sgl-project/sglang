@@ -311,3 +311,146 @@ def qkv_proj_qk_norm_rope_cache(
         num_warps=1,
     )
     return qo, ko, vo, go
+
+
+@triton.jit
+def _project_slice_scaled(
+    P,
+    XS,
+    WS,
+    TOKEN,
+    FIRST,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    SK: tl.constexpr,
+    D: tl.constexpr,
+):
+    col = FIRST + tl.arange(0, D)
+    acc = tl.load(P + TOKEN * N + col)
+    for s in tl.static_range(1, SK):
+        acc += tl.load(P + s * M * N + TOKEN * N + col)
+    return (acc * tl.load(XS + TOKEN) * tl.load(WS + col)).to(tl.bfloat16)
+
+
+@triton.jit
+def _fp8_qkv_epilogue(
+    P,
+    XS,
+    WS,
+    POS,
+    COS,
+    LOC,
+    MAP,
+    KC,
+    VC,
+    QO,
+    KO,
+    VO,
+    GO,
+    KS,
+    VS,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    SK: tl.constexpr,
+    HQ: tl.constexpr,
+    HK: tl.constexpr,
+    D: tl.constexpr,
+    EPS: tl.constexpr,
+    SCALE: tl.constexpr,
+    ROPE: tl.constexpr,
+    HAS_MAP: tl.constexpr,
+    HAS_SCALE: tl.constexpr,
+    COS_STRIDE: tl.constexpr,
+):
+    token, head = tl.program_id(0), tl.program_id(1)
+    d = tl.arange(0, D)
+    gate = _project_slice_scaled(
+        P, XS, WS, token, (HQ + 2 * HK) * D + head * D, M, N, SK, D
+    )
+    tl.store(GO + token * HQ * D + head * D + d, gate)
+    q = _project_slice_scaled(P, XS, WS, token, head * D, M, N, SK, D)
+    q = _norm_rope(q, COS, POS, EPS, SCALE, D, ROPE, True, COS_STRIDE)
+    tl.store(QO + token * HQ * D + head * D + d, q)
+    if head % (HQ // HK) == 0:
+        kh = head // (HQ // HK)
+        k = _project_slice_scaled(P, XS, WS, token, HQ * D + kh * D, M, N, SK, D)
+        v = _project_slice_scaled(P, XS, WS, token, (HQ + HK) * D + kh * D, M, N, SK, D)
+        k = _norm_rope(k, COS, POS, EPS, 1.0, D, ROPE, False, COS_STRIDE)
+        tl.store(KO + token * HK * D + kh * D + d, k)
+        tl.store(VO + token * HK * D + kh * D + d, v)
+        slot = tl.load(LOC + token).to(tl.int64)
+        if slot >= 0:
+            if HAS_MAP:
+                slot = tl.load(MAP + slot).to(tl.int64)
+            if slot >= 0:
+                if HAS_SCALE:
+                    k_value = k.to(tl.float32) / tl.load(KS)
+                    v_value = v.to(tl.float32) / tl.load(VS)
+                else:
+                    k_value = k.to(tl.float32)
+                    v_value = v.to(tl.float32)
+                offset = slot * HK * D + kh * D + d
+                tl.store(KC + offset, k_value)
+                tl.store(VC + offset, v_value)
+
+
+def fp8_qkv_proj_qk_norm_rope_cache(
+    xq,
+    xs,
+    fp8_weight,
+    positions,
+    cos_sin,
+    cache_k,
+    cache_v,
+    locations,
+    mapping,
+    eps,
+    q_scale,
+    k_scale,
+    v_scale,
+    *,
+    num_heads,
+    num_kv_heads,
+):
+    """Fused FP8 QKV + gate split-K projection with scaled reduction + QK-norm / RoPE / FP8-cache epilogue."""
+    from sglang.kernels.ops.gemm.fp8w_small_m_gemm import fp8_gemm_partials
+
+    m = xq.shape[0]
+    hq, hk, d = num_heads, num_kv_heads, 64
+    n = (2 * hq + 2 * hk) * d
+    partials, ws, sk = fp8_gemm_partials(xq, fp8_weight)
+    qo = torch.empty((m, hq * d), device=xq.device, dtype=torch.bfloat16)
+    ko = torch.empty((m, hk * d), device=xq.device, dtype=torch.bfloat16)
+    vo = torch.empty_like(ko)
+    go = torch.empty_like(qo)
+    _fp8_qkv_epilogue[(m, hq)](
+        partials,
+        xs,
+        ws,
+        positions,
+        cos_sin,
+        locations,
+        mapping,
+        cache_k,
+        cache_v,
+        qo,
+        ko,
+        vo,
+        go,
+        k_scale,
+        v_scale,
+        m,
+        n,
+        sk,
+        hq,
+        hk,
+        d,
+        float(eps),
+        float(q_scale),
+        cos_sin is not None,
+        mapping is not None,
+        k_scale is not None,
+        cos_sin.stride(0) if cos_sin is not None else d,
+        num_warps=1,
+    )
+    return qo, ko, vo, go
