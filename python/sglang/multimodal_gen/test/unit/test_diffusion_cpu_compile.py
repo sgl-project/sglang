@@ -10,6 +10,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 )
 from sglang.multimodal_gen.runtime.utils.cpu_compile import (
     DiffusionCPUCompileRunner,
+    _dynamic_dims,
     can_run_cpu_compile,
     in_cpu_compile_context,
 )
@@ -694,3 +695,95 @@ def test_regional_compile_real_dynamo_dynamic_smoke(monkeypatch):
             output,
             _expected_regional_output(hidden_states, timestep, text_kv, num_blocks=1),
         )
+
+
+def test_regional_hook_preserves_plain_block_dict_and_skips_untargeted_instances(
+    monkeypatch,
+):
+    class _TargetedTransformer(nn.Module):
+        _compile_conditions = [
+            lambda name, module: (
+                name == "blocks.0" and isinstance(module, _ToyRegionalBlock)
+            )
+        ]
+
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([_ToyRegionalBlock(), _ToyRegionalBlock()])
+            self.standalone = _ToyRegionalBlock()
+
+        def forward(self, hidden_states, timestep):
+            for block in self.blocks:
+                hidden_states = block(hidden_states, timestep)
+            return self.standalone(hidden_states, timestep)
+
+    monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    transformer = _TargetedTransformer()
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+    request = _toy_request()
+    hidden_states = torch.ones(1, 4, 8)
+    timestep = torch.full((1, 1, 1), 2.0)
+
+    assert runner._regional_target_ids == frozenset({id(transformer.blocks[0])})
+    assert "forward" not in vars(transformer.blocks[0])
+    assert "forward" not in vars(transformer.blocks[1])
+
+    output = _run_with_request(
+        runner,
+        request,
+        hidden_states=hidden_states,
+        timestep=timestep,
+    )
+
+    assert torch.equal(output, hidden_states + timestep * 3)
+    assert transformer.blocks[0].execution_modes == [True]
+    assert transformer.blocks[1].execution_modes == [False]
+    assert transformer.standalone.execution_modes == [False]
+
+
+def test_regional_hook_no_double_wrap_on_subclass(monkeypatch):
+    class _SubBlock(_ToyRegionalBlock):
+        pass
+
+    class _SubclassTransformer(nn.Module):
+        _compile_conditions = [
+            lambda name, module: isinstance(module, _ToyRegionalBlock)
+        ]
+
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([_ToyRegionalBlock(), _SubBlock()])
+
+        def forward(self, hidden_states, timestep):
+            for block in self.blocks:
+                hidden_states = block(hidden_states, timestep)
+            return hidden_states
+
+    monkeypatch.setattr(torch, "compile", lambda module, **kwargs: module)
+    monkeypatch.setenv("SGLANG_DIFFUSION_CPU_COMPILE_DYNAMIC", "1")
+    transformer = _SubclassTransformer()
+    runner = DiffusionCPUCompileRunner(transformer, mode="default")
+    request = _toy_request()
+    hidden_states = torch.ones(1, 4, 8)
+    timestep = torch.full((1, 1, 1), 2.0)
+
+    output = _run_with_request(
+        runner,
+        request,
+        hidden_states=hidden_states,
+        timestep=timestep,
+    )
+
+    assert torch.equal(output, hidden_states + timestep * 2)
+    assert len(transformer.blocks[0].execution_modes) == 1
+    assert len(transformer.blocks[1].execution_modes) == 1
+    assert transformer.blocks[0].execution_modes == [True]
+    assert transformer.blocks[1].execution_modes == [True]
+    assert all("forward" not in vars(block) for block in transformer.blocks)
+
+
+def test_dynamic_dims_generalizes_unknown_dit_arg_names():
+    assert _dynamic_dims("img_hidden_states", torch.ones(2, 16, 32)) == (0, 1)
+    assert _dynamic_dims("image_rotary_emb", torch.ones(1, 4, 8, 16)) == (0, 2, 3)
+    assert _dynamic_dims("scale_vec", torch.ones(2)) == (0,)

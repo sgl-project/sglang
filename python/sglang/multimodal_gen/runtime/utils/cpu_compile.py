@@ -256,32 +256,28 @@ def _ensure_regional_hook(
         return orig_forward, param_names
 
     block_type = type(block)
+    owner_cls = next(cls for cls in block_type.__mro__ if "forward" in cls.__dict__)
     with _REGIONAL_HOOK_LOCK:
-        orig_forward_fn = _REGIONAL_CLASS_ORIG_FORWARDS.get(block_type)
+        orig_forward_fn = _REGIONAL_CLASS_ORIG_FORWARDS.get(owner_cls)
         if orig_forward_fn is None:
-            if "forward" not in block_type.__dict__:
-                # An inherited dispatcher already handles this instance type.
-                orig_forward_fn = next(
-                    (
-                        _REGIONAL_CLASS_ORIG_FORWARDS[parent]
-                        for parent in block_type.__mro__[1:]
-                        if parent in _REGIONAL_CLASS_ORIG_FORWARDS
-                    ),
-                    None,
-                )
+            orig_forward_fn = owner_cls.__dict__["forward"]
 
-            if orig_forward_fn is None:
-                orig_forward_fn = block_type.__dict__.get("forward", block_type.forward)
-
+            def _make_class_dispatcher(
+                orig_cls_forward: Callable[..., Any],
+            ) -> Callable[..., Any]:
                 def _regional_forward(
                     self: nn.Module, *args: Any, **kwargs: Any
                 ) -> Any:
+                    state = _ACTIVE_REGIONAL_STATE.get()
+                    if (
+                        state is None
+                        or id(self) not in state.runner._regional_target_ids
+                    ):
+                        return orig_cls_forward(self, *args, **kwargs)
+
                     original = getattr(self, _REGIONAL_ORIG_FORWARD_ATTR, None)
                     if original is None:
-                        return orig_forward_fn(self, *args, **kwargs)
-                    state = _ACTIVE_REGIONAL_STATE.get()
-                    if state is None:
-                        return original(*args, **kwargs)
+                        return orig_cls_forward(self, *args, **kwargs)
                     return state.runner._run_regional_block(
                         self,
                         original,
@@ -291,9 +287,10 @@ def _ensure_regional_hook(
                         kwargs,
                     )
 
-                block_type.forward = _regional_forward
+                return _regional_forward
 
-            _REGIONAL_CLASS_ORIG_FORWARDS[block_type] = orig_forward_fn
+            owner_cls.forward = _make_class_dispatcher(orig_forward_fn)
+            _REGIONAL_CLASS_ORIG_FORWARDS[owner_cls] = orig_forward_fn
 
         orig_forward = orig_forward_fn.__get__(block, block_type)
         try:
@@ -331,6 +328,10 @@ def _dynamic_dims(name: str, tensor: torch.Tensor) -> tuple[int, ...]:
         return tuple(range(tensor.ndim))
     if name in {"timestep", "guidance"}:
         return tuple(range(tensor.ndim))
+    if tensor.ndim >= 4:
+        return (0, *range(2, tensor.ndim))
+    if tensor.ndim >= 2:
+        return tuple(range(tensor.ndim - 1))
     return (0,)
 
 
@@ -563,6 +564,9 @@ class DiffusionCPUCompileRunner:
             tuple[int, tuple[Any, ...], tuple[Any, ...]], Callable[..., Any]
         ] = {}
         self._regional_targets = _find_regional_targets(transformer)
+        self._regional_target_ids: frozenset[int] = frozenset(
+            id(module) for module in self._regional_targets
+        )
         self.is_regional = len(self._regional_targets) > 0
         if self.is_regional:
             for block in self._regional_targets:
