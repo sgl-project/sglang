@@ -62,7 +62,6 @@ def _situ_and_mul_kernel(
 
 
 _DEVICE_SM_COUNT_CACHE: Dict[int, int] = {}
-_DEVICE_MAJOR_CACHE: Dict[int, int] = {}
 
 
 def _get_device_sm_count(device: torch.device) -> int:
@@ -72,15 +71,6 @@ def _get_device_sm_count(device: torch.device) -> int:
         sms = torch.cuda.get_device_properties(device).multi_processor_count
         _DEVICE_SM_COUNT_CACHE[idx] = sms
     return sms
-
-
-def _get_device_major(device: torch.device) -> int:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    major = _DEVICE_MAJOR_CACHE.get(idx)
-    if major is None:
-        major = torch.cuda.get_device_capability(device)[0]
-        _DEVICE_MAJOR_CACHE[idx] = major
-    return major
 
 
 def _select_marlin_block_size_m(
@@ -102,7 +92,7 @@ def _select_marlin_block_size_m(
 def _should_skip_inactive_ep(
     *,
     is_cuda_device: bool,
-    device_major: int,
+    is_sm90: bool,
     is_mxfp4_marlin: bool,
     expert_map: Optional[torch.Tensor],
     no_combine: bool,
@@ -124,7 +114,7 @@ def _should_skip_inactive_ep(
     """
     return (
         is_cuda_device
-        and device_major == 9
+        and is_sm90
         and is_mxfp4_marlin
         and expert_map is not None
         and not no_combine
@@ -429,13 +419,22 @@ def fused_marlin_moe(
     topk = topk_ids.shape[1]
     gemm1_n = 2 * N if is_gated else N
 
+    if M == 0:
+        if no_combine:
+            return torch.empty(
+                (0, topk, K),
+                device=hidden_states.device,
+                dtype=hidden_states.dtype,
+            )
+        output = zero_copy_context.get_moe_output(hidden_states)
+        if output is None:
+            output = hidden_states if inplace else torch.empty_like(hidden_states)
+        return output
+
     is_cuda_device = _is_cuda and hidden_states.is_cuda
-    device_major = _get_device_major(hidden_states.device) if is_cuda_device else 0
+    is_sm90 = is_cuda_device and get_platform().is_sm90
     use_global_experts_for_tile = (
-        is_cuda_device
-        and device_major == 9
-        and is_mxfp4_marlin
-        and expert_map is not None
+        is_sm90 and is_mxfp4_marlin and expert_map is not None
     )
 
     # M block size selection logic: use global_num_experts under SM90 MXFP4 EP
@@ -453,7 +452,7 @@ def fused_marlin_moe(
     has_act_order = g_idx1 is not None or g_idx2 is not None
     skip_inactive_ep = _should_skip_inactive_ep(
         is_cuda_device=is_cuda_device,
-        device_major=device_major,
+        is_sm90=is_sm90,
         is_mxfp4_marlin=is_mxfp4_marlin,
         expert_map=expert_map,
         no_combine=no_combine,
@@ -535,9 +534,10 @@ def fused_marlin_moe(
     intermediate_cache3 = intermediate_cache13[: M * topk * K]
     intermediate_cache3 = intermediate_cache3.view(-1, K)
 
-    use_atomic_add = (hidden_states.dtype == torch.half or device_major >= 9) and not (
-        is_mxfp4_marlin or is_mxfp8_marlin
-    )
+    use_atomic_add = (
+        hidden_states.dtype == torch.half
+        or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
+    ) and not (is_mxfp4_marlin or is_mxfp8_marlin)
 
     marlin_is_ep = expert_map is not None and not skip_inactive_ep
     marlin_expert_ids_sorted = skip_inactive_ep or expert_map is None
@@ -670,12 +670,7 @@ def fused_marlin_moe(
     if skip_inactive_ep:
         from sglang.kernels.ops.moe.moe_topk_sum import moe_topk_sum_masked
 
-        scale = (
-            1.0
-            if is_mxfp4_marlin or routed_scaling_factor is None
-            else float(routed_scaling_factor)
-        )
-        moe_topk_sum_masked(intermediate_cache3, topk_ids, output, scale=scale)
+        moe_topk_sum_masked(intermediate_cache3, topk_ids, output, scale=1.0)
         return output
 
     if is_mxfp4_marlin:
