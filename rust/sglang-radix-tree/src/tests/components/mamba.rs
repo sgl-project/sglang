@@ -1317,13 +1317,13 @@ fn host_state_cost_demotion_prefetch_host_leaf_and_reset() {
     assert_eq!(step.tracker[&MAMBA], 1);
     assert!(tc.arena.resolve(shallow).is_err());
     assert!(host_slot_present(&tc, deep));
-    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
+    let host_state = tc.mamba_host_cost.as_ref().unwrap();
     assert!(host_state.watermark >= 2.0);
     tc.sanity_check(&[], &[]);
 
     // Reset must clear host watermark, heap, and records.
     tc.reset();
-    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
+    let host_state = tc.mamba_host_cost.as_ref().unwrap();
     assert_eq!(host_state.watermark, 0.0);
     assert!(host_state.heap.is_empty());
     assert!(host_state.records.is_empty());
@@ -1347,12 +1347,7 @@ fn host_state_cost_persistent_heap_compacts_under_churn() {
         nodes.push((depth, nid));
     }
     // Compaction keeps heap bounded by 2 * len(host_lru) + 64.
-    assert!(
-        tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()]
-            .heap
-            .len()
-            <= 2 * 100 + 64
-    );
+    assert!(tc.mamba_host_cost.as_ref().unwrap().heap.len() <= 2 * 100 + 64);
 
     let step = tc.drive_host_eviction(MAMBA, 10);
     assert_eq!(step.tracker[&MAMBA], 10);
@@ -1372,7 +1367,7 @@ fn host_state_cost_persistent_heap_compacts_under_churn() {
 #[test]
 fn lru_tree_does_not_allocate_mamba_cost_state() {
     let tc = mamba_core(/* page_size = */ 1);
-    assert!(tc.mamba_cost.is_none());
+    assert!(tc.mamba_host_cost.is_none());
 }
 
 #[test]
@@ -1385,9 +1380,7 @@ fn state_cost_hicache_off_skips_host_cost_bookkeeping() {
     // Evict the internal parent state (gain=2), then restore it with HiCache off.
     walk_state_cost(&mut tc, /* states = */ 1);
     tc.insert(&insert_params_mamba(&parent, &[10, 11], Some(3)));
-    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
-    assert!(host_state.records.is_empty());
-    assert!(host_state.heap.is_empty());
+    assert!(tc.mamba_host_cost.is_none());
 }
 
 #[test]
@@ -1402,15 +1395,32 @@ fn device_state_cost_reuses_heap_backing_capacity() {
         ));
     }
     walk_state_cost(&mut tc, /* states = */ 1);
-    let cap_after_first = tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Device.idx()]
-        .heap
-        .capacity();
+    let cap_after_first = tc.mamba_cost_heap.capacity();
     assert!(cap_after_first >= 7);
     walk_state_cost(&mut tc, /* states = */ 1);
-    let cap_after_second = tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Device.idx()]
-        .heap
-        .capacity();
+    let cap_after_second = tc.mamba_cost_heap.capacity();
     assert_eq!(cap_after_first, cap_after_second);
+    assert!(tc.mamba_host_cost.is_none());
+}
+
+#[test]
+fn host_state_cost_seeds_initial_gain_on_admission() {
+    let mut tc = host_only_core(Some((1.0, 0.0)));
+    // Insert 32 fresh equal-depth checkpoints; each must enter the host heap
+    // with its true restore cost (depth=4) rather than tying at priority=0.
+    for i in 0..32i64 {
+        let key = vec![1000 + i, 2000 + i, 3000 + i, 4000 + i];
+        insert_host_mamba(&mut tc, &key, i + 1);
+    }
+    let host_state = tc.mamba_host_cost.as_ref().unwrap();
+    assert_eq!(host_state.heap.len(), 32);
+    let top_priority = host_state.heap.peek().unwrap().0.0.0;
+    assert_eq!(top_priority, 4.0);
+    // Evicting 1 slot pops exactly the top entry without repushing the other 31.
+    let step = tc.drive_host_eviction(MAMBA, 1);
+    assert_eq!(step.tracker[&MAMBA], 1);
+    assert_eq!(tc.mamba_host_cost.as_ref().unwrap().heap.len(), 31);
+    tc.sanity_check(&[], &[]);
 }
 
 #[test]
@@ -1447,8 +1457,7 @@ fn host_state_cost_keeps_host_lru_on_window_gated_tree() {
     // Window-gated trees keep host LRU, so the older deep checkpoint evicts first.
     assert!(!host_slot_present(&tc, deep));
     assert!(host_slot_present(&tc, shallow));
-    let host_state = &tc.mamba_cost.as_ref().unwrap()[MambaCostTier::Host.idx()];
-    assert!(host_state.heap.is_empty());
+    assert!(tc.mamba_host_cost.is_none());
 }
 
 #[test]

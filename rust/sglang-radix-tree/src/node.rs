@@ -275,6 +275,10 @@ pub struct Node<K: ChildKeyType> {
     pub load_back_pending_id: Option<NodeId>,
     /// Monotonic access tick for LRU ordering (exact; not wall-clock).
     pub last_access_counter: i64,
+    /// state_cost eviction watermark at this device state's last use; NaN before its first.
+    pub cost_stamp: f64,
+    /// Last computed prefill to rebuild this device state from a shallower one.
+    pub cost_gain: f64,
     /// Tick stamped at construction.
     pub creation_counter: i64,
     /// Match hits accumulated for write-through and LFU decisions.
@@ -533,6 +537,8 @@ impl<K: ChildKeyType> Node<K> {
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            cost_stamp: f64::NAN,
+            cost_gain: 0.0,
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,
@@ -561,6 +567,8 @@ impl<K: ChildKeyType> Node<K> {
             write_back_queued: false,
             load_back_pending_id: None,
             last_access_counter: 0,
+            cost_stamp: f64::NAN,
+            cost_gain: 0.0,
             creation_counter: 0,
             hit_count: 0,
             tlru_cached_prefix_len: 0,

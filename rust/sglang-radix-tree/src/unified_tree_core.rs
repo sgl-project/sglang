@@ -628,66 +628,48 @@ pub struct EvictionStepResult {
     pub swa_backup_num_tokens: usize,
 }
 
-/// Residency tier tracked by Mamba `state_cost` eviction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MambaCostTier {
-    Device = 0,
-    Host = 1,
-}
-
-impl MambaCostTier {
-    #[inline]
-    pub(crate) const fn idx(self) -> usize {
-        self as usize
-    }
-
-    #[inline]
-    pub(crate) const fn is_persistent(self) -> bool {
-        matches!(self, Self::Host)
-    }
-}
-
-/// Heap entry for `state_cost`: ordered by `(priority, node_id, heap_gen)`,
+/// Heap entry for host `state_cost`: ordered by `(priority, node_id, heap_gen)`,
 /// lowest priority evicted first; `NodeId` is never recycled by the arena.
-pub(crate) type MambaCostHeapEntry = Reverse<(CostPriority, NodeId, u64)>;
+pub(crate) type MambaHostCostHeapEntry = Reverse<(CostPriority, NodeId, u64)>;
 
-/// Per-node `state_cost` bookkeeping, kept only when `state_cost` is active.
+/// Per-node host `state_cost` bookkeeping, kept only when host `state_cost` is active.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MambaCostRecord {
-    /// Eviction watermark at this state's last use; NaN before its first.
+pub(crate) struct MambaHostCostRecord {
+    /// Eviction watermark at this host state's last use; NaN before its first.
     pub(crate) stamp: f64,
-    /// Last computed prefill cost to rebuild this state from a shallower one.
+    /// Last computed prefill cost to rebuild this host state from a shallower one;
+    /// NaN when not yet computed or invalidated while locked.
     pub(crate) gain: f64,
-    /// Monotonic generation stamped on every push to the tier's lazy min-heap.
+    /// Monotonic generation stamped on every push to the host lazy min-heap.
     pub(crate) heap_gen: u64,
 }
 
-impl Default for MambaCostRecord {
+impl Default for MambaHostCostRecord {
     fn default() -> Self {
         Self {
             stamp: f64::NAN,
-            gain: 0.0,
+            gain: f64::NAN,
             heap_gen: 0,
         }
     }
 }
 
-/// Per-tier `state_cost` watermark, lazy min-heap, and per-node cost records.
+/// Persistent host `state_cost` watermark, lazy min-heap, and per-node cost records.
 #[derive(Default)]
-pub(crate) struct MambaCostState {
-    /// Highest priority evicted so far in this tier.
+pub(crate) struct MambaHostCostState {
+    /// Highest priority evicted so far on the host tier.
     pub(crate) watermark: f64,
-    /// Monotonic generation source across all pushes in this tier so removed
-    /// and re-admitted nodes never collide with stale heap entries.
+    /// Monotonic generation source across all host pushes so removed and
+    /// re-admitted nodes never collide with stale heap entries.
     pub(crate) next_gen: u64,
-    /// Min-heap of candidate checkpoints; lowest priority pops first.
-    pub(crate) heap: BinaryHeap<MambaCostHeapEntry>,
-    /// Per-node cost records, keyed by monotonic `NodeId` and allocated only
-    /// when `state_cost` is active.
-    pub(crate) records: HashMap<NodeId, MambaCostRecord>,
+    /// Min-heap of candidate host checkpoints; lowest priority pops first.
+    pub(crate) heap: BinaryHeap<MambaHostCostHeapEntry>,
+    /// Per-node host cost records, keyed by monotonic `NodeId` and populated
+    /// only when host `state_cost` is active (HiCache enabled, no window slot).
+    pub(crate) records: HashMap<NodeId, MambaHostCostRecord>,
 }
 
-impl MambaCostState {
+impl MambaHostCostState {
     pub(crate) fn reset(&mut self) {
         self.watermark = 0.0;
         self.next_gen = 0;
@@ -726,9 +708,13 @@ pub struct UnifiedTreeCore<K: ChildKeyType> {
     pub(crate) full_evict_device_heap: BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>,
     /// Kept across one Full device-eviction walk: no priority changes mid-walk.
     pub(crate) full_evict_host_heap: Option<BinaryHeap<Reverse<(PriorityKey, NodeIdx_)>>>,
-    /// Per-tier (`[device, host]`) `state_cost` watermarks, min-heaps, and
-    /// per-node records; `None` when `state_cost` is not active.
-    pub(crate) mamba_cost: Option<[MambaCostState; 2]>,
+    /// Mamba states of the running device `state_cost` walk; the lowest priority is popped first.
+    pub(crate) mamba_cost_heap: BinaryHeap<Reverse<(CostPriority, NodeIdx_)>>,
+    /// Device `state_cost` watermark: the highest priority evicted so far.
+    pub(crate) mamba_cost_watermark: f64,
+    /// Persistent host `state_cost` watermark, min-heap, and per-node records;
+    /// lazily allocated only when host `state_cost` is active.
+    pub(crate) mamba_host_cost: Option<MambaHostCostState>,
     /// Eviction-priority strategy; lower priority evicts first.
     pub(crate) eviction_strategy: Box<dyn EvictionStrategy<K> + Send>,
     /// Keep path depths and branch high-water marks only for T-LRU.
@@ -1126,7 +1112,9 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             lru_lists: Self::new_lru_lists(),
             full_evict_device_heap: BinaryHeap::new(),
             full_evict_host_heap: None,
-            mamba_cost: params.state_cost.map(|_| Default::default()),
+            mamba_cost_heap: BinaryHeap::new(),
+            mamba_cost_watermark: 0.0,
+            mamba_host_cost: None,
             eviction_strategy: get_eviction_strategy(
                 &params.eviction_policy,
                 params.slru_protected_threshold,
@@ -1176,10 +1164,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         self.lru_lists = Self::new_lru_lists();
         self.full_evict_device_heap.clear();
         self.full_evict_host_heap = None;
-        if let Some(tiers) = &mut self.mamba_cost {
-            for tier in tiers {
-                tier.reset();
-            }
+        self.mamba_cost_heap.clear();
+        self.mamba_cost_watermark = 0.0;
+        if let Some(host_cost) = &mut self.mamba_host_cost {
+            host_cost.reset();
         }
         self.namespaced_event_hashes.clear();
         self.ongoing_insert_walk_state = None;
@@ -3806,12 +3794,6 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             {
                 joint_lru.clear_swa_tick(node_id);
             }
-            if component_type == MAMBA
-                && let Some(cost) = &mut self.mamba_cost
-            {
-                let ext_id = self.arena.node(node_id).id;
-                cost[MambaCostTier::Device.idx()].records.remove(&ext_id);
-            }
         }
         if target.contains(EvictLayer::Host) {
             let lru = self.host_lru_list_mut(component_type);
@@ -3819,10 +3801,10 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
                 lru.remove_node(node_id);
             }
             if component_type == MAMBA
-                && let Some(cost) = &mut self.mamba_cost
+                && let Some(host_cost) = &mut self.mamba_host_cost
             {
                 let ext_id = self.arena.node(node_id).id;
-                cost[MambaCostTier::Host.idx()].records.remove(&ext_id);
+                host_cost.records.remove(&ext_id);
             }
         }
         (device_freed, host_freed)

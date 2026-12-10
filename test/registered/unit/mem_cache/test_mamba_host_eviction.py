@@ -578,6 +578,25 @@ class TestMambaHostEviction(CustomTestCase):
         self._insert_device_checkpoint(core, parent_key, slot_id=3)
         mamba._host_cost.forget_gains.assert_not_called()
 
+    def test_host_state_cost_one_slot_eviction_does_not_walk_fresh_checkpoints(self):
+        """Fresh host checkpoints enter the persistent heap with their computed
+        gain, so evicting 1 slot pops 1 victim instead of refreshing all entries."""
+        if self.tree_core_backend != "python":
+            return
+        core = self._make_core(use_state_cost=True, host_only=True)
+        for i in range(32):
+            key = [1000 + i, 2000 + i, 3000 + i, 4000 + i]
+            self._insert_host_only_checkpoint(core, key, slot_id=i + 1)
+
+        mamba = core.components_by_type[ComponentType.MAMBA]
+        self.assertEqual(len(mamba._host_cost.heap), 32)
+        self.assertEqual(mamba._host_cost.heap[0][0], 4.0)
+
+        mamba._host_cost.refresh_gain = Mock(wraps=mamba._host_cost.refresh_gain)
+        self.assertEqual(self._evict_host(core, 1), 1)
+        self.assertEqual(mamba._host_cost.refresh_gain.call_count, 1)
+        core.sanity_check([], [])
+
 
 class TestMambaHostEvictionRustCore(TestMambaHostEviction):
     """Parity suite against the compiled Rust TreeCore (default on Linux)."""

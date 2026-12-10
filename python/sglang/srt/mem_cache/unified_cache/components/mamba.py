@@ -154,22 +154,30 @@ class _MambaCostTier:
         heapq.heappush(self.heap, (self.priority(node), node.id, gen))
 
     def admit(self, node: UnifiedTreeNode, *, clear_gain: bool = False) -> None:
-        """Stamp a checkpoint entering this tier and enqueue it if persistent."""
+        """Stamp a checkpoint entering this tier and enqueue it if persistent.
+
+        On persistent tiers, seeds the initial gain on fresh admission (or after
+        invalidation while locked) so fresh checkpoints enter at their true
+        priority instead of piling up tied at ``watermark + 0``.
+        """
         if not self._active():
             return
         cd = node.component_data[self.component.component_type]
-        cd.metadata[self.stamp_key] = self.watermark
+        metadata = cd.metadata
+        metadata[self.stamp_key] = self.watermark
         if clear_gain:
-            cd.metadata.pop(self.gain_key, None)
+            metadata.pop(self.gain_key, None)
         if self.persistent:
+            if self.gain_key not in metadata:
+                self.refresh_gain(node)
             self._push(node)
             self.maybe_compact()
 
     def forget_gains(self, node: UnifiedTreeNode) -> None:
         """Drop cached gains a checkpoint set on ``node`` can make too high: its
         own, which may predate a shallower checkpoint, and those of the nearest
-        checkpoints below it. Their seeds fall to their stamps, a lower bound,
-        so the walk recomputes them before trusting the order."""
+        checkpoints below it. On persistent tiers, recomputes live descendants'
+        gains before pushing so their heap entries stay accurate lower bounds."""
         if not self._active():
             return
         ct = self.component.component_type
@@ -181,9 +189,11 @@ class _MambaCostTier:
             cd = x.component_data[ct]
             if self._has_fallback_checkpoint(cd):
                 if self._has_tier_value(cd):
-                    cd.metadata.pop(self.gain_key, None)
                     if lru is not None and lru.in_list(x):
+                        self.refresh_gain(x)
                         self._push(x)
+                    else:
+                        cd.metadata.pop(self.gain_key, None)
             else:
                 stack.extend(x.children.values())
         if self.persistent:
@@ -218,6 +228,8 @@ class _MambaCostTier:
         x = lru.get_lru_no_host_lock() if self.is_host else lru.get_lru_no_lock()
         while x is not None:
             cd = x.component_data[ct]
+            if self.persistent and self.gain_key not in cd.metadata:
+                self.refresh_gain(x)
             gen = cd.metadata.get(self.gen_key, 0) + 1
             cd.metadata[self.gen_key] = gen
             heap.append((self.priority(x), x.id, gen))
