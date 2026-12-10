@@ -845,7 +845,10 @@ class TestQwen35GdnGptqUnquantFallback(CustomTestCase):
             }
         )
         mock_moe = SimpleNamespace(
-            __class__=FusedMoE, num_experts=1, num_fused_shared_experts=0
+            __class__=FusedMoE,
+            num_experts=1,
+            num_fused_shared_experts=0,
+            num_global_routed_experts=1,
         )
         with patch(
             "sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE", SimpleNamespace
@@ -1236,6 +1239,12 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
                 )
 
     def test_moe_wna16_awq_moe_does_not_run_the_gptq_probe(self):
+        """An AWQ config has no GPTQ config, so the GPTQ MoE probe is never reached.
+
+        AWQ exclusions go through ``is_layer_skipped_quant``; a GPTQ probe here
+        would decide an AWQ MoE's layout from GPTQ dynamic rules and manifest
+        that an AWQ checkpoint never declares.
+        """
         with patch(
             "sglang.srt.layers.quantization.moe_wna16.get_device_capability",
             return_value=(8, 0),
@@ -1249,11 +1258,61 @@ class TestQwen35GptqMoeUnquantFallback(CustomTestCase):
                     "modules_to_not_convert": ["visual"],
                 }
             )
-        with patch.object(
-            MoeWNA16Config, "is_linear_unquantized", side_effect=AssertionError
+        with patch(
+            "sglang.srt.layers.quantization.gptq.gptq._GPTQCheckpointMixin.is_fused_moe_unquantized",
+            side_effect=AssertionError,
         ):
             moe = self._moe(cfg, "model.layers.3.mlp.experts")
         self.assertIsInstance(moe.quant_method, MoeWNA16Method)
+
+    def test_per_rank_shared_slots_are_not_probed_as_routed_experts(self):
+        """Probe only the checkpoint's routed experts when ranks own shared slots.
+
+        A DeepEP-family backend gives every rank its own fused shared-expert
+        slot, so ``num_experts`` is ``n_routed + num_fused_shared_experts * ep``
+        while the checkpoint holds only ``n_routed`` routed experts. Probing the
+        slot ids reports them quantized (no tensor or rule names them), which
+        turns a fully excluded MoE into a mixed-precision ValueError at startup.
+        """
+        parallel = dict(
+            tp_size=2,
+            attn_tp_size=2,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            moe_ep_size=2,
+            moe_dp_size=1,
+            moe_tp_size=1,
+        )
+        dynamic = {r"-:.*\.experts\.[01]\.": {}}
+        # The DeepEP dispatcher itself needs a GPU, so pin only the layout
+        # predicate that decides whether a rank owns its shared slot.
+        with (
+            get_parallel().override(**parallel),
+            patch(
+                "sglang.srt.layers.moe.fused_moe_triton.layer.has_per_rank_fused_shared_slots",
+                return_value=True,
+            ),
+        ):
+            for name, cfg in (
+                ("marlin", _make_gptq_marlin_config(dynamic=dynamic)),
+                ("moe_wna16", self._moe_wna16_gptq(dynamic)),
+            ):
+                with self.subTest(config=name):
+                    moe = FusedMoE(
+                        # Two routed experts plus one shared slot on each of two ranks.
+                        num_experts=4,
+                        num_fused_shared_experts=1,
+                        top_k=2,
+                        hidden_size=256,
+                        intermediate_size=256,
+                        layer_id=0,
+                        quant_config=cfg,
+                        prefix="model.layers.0.mlp.experts",
+                    )
+                    self.assertEqual(moe.num_global_routed_experts, 2)
+                    self.assertIsInstance(moe.quant_method, UnquantizedFusedMoEMethod)
 
 
 if __name__ == "__main__":

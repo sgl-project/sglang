@@ -239,9 +239,9 @@ class MoeWNA16Config(QuantizationConfig):
             else:
                 raise ValueError("moe_wna16 only support gptq and awq.")
         elif isinstance(layer, FusedMoE):
-            if self.is_fused_moe_unquantized(
-                prefix, layer.num_experts - layer.num_fused_shared_experts
-            ):
+            # The layer's own global routed count: with per-rank fused shared
+            # slots, num_experts also holds one shared slot per rank.
+            if self.is_fused_moe_unquantized(prefix, layer.num_global_routed_experts):
                 return UnquantizedFusedMoEMethod(
                     layer.use_flashinfer_trtllm_moe, layer.use_deep_gemm
                 )

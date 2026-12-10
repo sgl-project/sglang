@@ -704,9 +704,9 @@ class GPTQMarlinConfig(_GPTQCheckpointMixin, QuantizationConfig):
         )
 
         if isinstance(layer, FusedMoE):
-            if self.is_fused_moe_unquantized(
-                prefix, layer.num_experts - layer.num_fused_shared_experts
-            ):
+            # The layer's own global routed count: with per-rank fused shared
+            # slots, num_experts also holds one shared slot per rank.
+            if self.is_fused_moe_unquantized(prefix, layer.num_global_routed_experts):
                 from sglang.srt.layers.quantization.unquant import (
                     UnquantizedFusedMoEMethod,
                 )
