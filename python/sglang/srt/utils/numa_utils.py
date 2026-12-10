@@ -6,12 +6,16 @@ import glob
 import logging
 import math
 import multiprocessing
+import multiprocessing.spawn
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -82,6 +86,43 @@ def configure_subprocess(server_args: ServerArgs, gpu_id: int):
                     yield
                     return
     yield
+
+
+@contextmanager
+def spawn_on_gpu_numa_node(numa_node: Optional[Sequence[int]], gpu_id: int):
+    """Exec ``spawn`` children started in this block under numactl on GPU
+    ``gpu_id``'s NUMA node, with CPUs bound and host memory preferred.
+
+    The child's interpreter, ``import torch`` and thread pools then start on
+    that node. ``numa_bind_to_node`` binds later, after ``import torch``,
+    which on GB300 leaves CPU ops about 2x slower even with every thread
+    pinned. Memory stays a preference, as in ``numa_bind_to_node``. Unlike
+    ``configure_subprocess`` this does not need ``spawn`` as the default
+    start method, only children of a spawn context. Without numactl, or
+    when the binding is rejected, children start unbound and can still bind
+    themselves.
+    """
+    if not envs.SGLANG_NUMA_BIND_V2.get():
+        yield
+        return
+    node = get_numa_node_if_available(SimpleNamespace(numa_node=numa_node), gpu_id)
+    numactl_args = None if node is None else _numactl_cpu_mem_args(node, gpu_id)
+    if numactl_args is not None:
+        numactl_args = numactl_args.replace("--membind=", "--preferred=")
+        if not _can_set_mempolicy():
+            numactl_args = _strip_memory_args(numactl_args)
+        numactl_args, _ = _probe_numactl_args(numactl_args)
+    if numactl_args is None:
+        yield
+        return
+    executable, debug_str = _create_numactl_executable(numactl_args)
+    previous = multiprocessing.spawn.get_executable()
+    multiprocessing.spawn.set_executable(executable)
+    logger.debug(f"spawning GPU {gpu_id} children via {executable} ({debug_str})")
+    try:
+        yield
+    finally:
+        multiprocessing.spawn.set_executable(previous)
 
 
 def _create_numactl_executable(numactl_args: str):
@@ -176,6 +217,31 @@ def get_libnuma():
     return libnuma
 
 
+def _process_thread_ids() -> list[int]:
+    try:
+        return [int(tid) for tid in os.listdir("/proc/self/task")]
+    except OSError:
+        return [0]
+
+
+def _pin_process_threads(cpus: set) -> None:
+    """Pin every thread of this process to ``cpus``.
+
+    sched_setaffinity(0) pins only the calling thread. Threads that already
+    exist keep every CPU: an OpenMP pool that an import started then runs this
+    worker's CPU ops across both sockets (measured 2x slower on GB300).
+    """
+    os.sched_setaffinity(0, cpus)
+    current = threading.get_native_id()
+    for tid in _process_thread_ids():
+        if tid in (0, current):
+            continue
+        try:
+            os.sched_setaffinity(tid, cpus)
+        except OSError:
+            pass  # The thread exited after it was listed.
+
+
 def numa_bind_to_node(node: int):
     libnuma = get_libnuma()
 
@@ -190,7 +256,7 @@ def numa_bind_to_node(node: int):
         if not target_cpus:
             _handle_numa_bind_failure(node, allowed_cpus)
             return
-        os.sched_setaffinity(0, target_cpus)
+        _pin_process_threads(target_cpus)
     else:
         libnuma.numa_run_on_node(ctypes.c_int(node))
     # Without memory policy, CPU affinity alone keeps first-touch allocations local;
@@ -251,10 +317,13 @@ def _numactl_cpu_mem_args(node: int, gpu_id: int) -> Optional[str]:
 
 
 def _strip_memory_args(numactl_args: str) -> str:
-    """Return ``numactl_args`` with the ``--membind`` segment removed, keeping
-    only the CPU binding (``--cpunodebind`` / ``--physcpubind``)."""
+    """Return ``numactl_args`` with the memory segment (``--membind`` or
+    ``--preferred``) removed, keeping only the CPU binding (``--cpunodebind`` /
+    ``--physcpubind``)."""
     return " ".join(
-        token for token in numactl_args.split() if not token.startswith("--membind")
+        token
+        for token in numactl_args.split()
+        if not token.startswith(("--membind", "--preferred"))
     )
 
 

@@ -65,6 +65,11 @@ _TRITON_KERNELS = [
     ("mla_qk_prep", "concat_and_cast_mha_k_triton"),
     ("beam_shared_context", "shared_context_attention"),
     ("beam_shared_context_split_kv", "shared_context_attention_split_kv"),
+    ("beam_shared_context_variable_width", "shared_context_attention_variable_width"),
+    (
+        "beam_shared_context_variable_width_stream_k",
+        "shared_context_attention_variable_width_stream_k",
+    ),
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_kernel(
@@ -876,3 +881,15 @@ register_kernel(
         ),
     )
 )
+
+
+for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.vidu_s3_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.vidu_s3_rope:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name
