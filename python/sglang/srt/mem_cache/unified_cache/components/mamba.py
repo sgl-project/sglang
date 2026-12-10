@@ -996,7 +996,8 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or, on a PD prefill worker, once its prompt is complete.
+        its branching point or tail checkpoint, or on a PD prefill worker once
+        its prompt is complete.
         A sliding-window tree keeps every chunk: prefill frees window rows only
         behind a checkpoint the tree takes. A streaming turn that publishes its
         KV keeps every checkpoint: its finish inserts nothing."""
@@ -1011,6 +1012,8 @@ class MambaComponent(TreeComponent):
         # so deferred prompts currently remain private to their session.
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
+            return False
+        if checkpoint_len == req.mamba_tail_seqlen:
             return False
         completed_len = req.extend_end if req.bidir_prefix_len >= 0 else token_ids_len
         return not (

@@ -124,6 +124,11 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "namespaces Python's prefix cache. Python applies an adapter by id only "
         "under --enable-lora, refused at startup.",
     ),
+    "mamba_checkpoint_pos": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Set by the chat endpoint for hybrid Mamba models to pick which state "
+        "the prefix cache keeps; the output is the same.",
+    ),
     "max_dynamic_patch": (
         RustServer.IGNORED_BY_DESIGN,
         f"Read only by the InternVL {_NO_RUST_PIPELINE}.",

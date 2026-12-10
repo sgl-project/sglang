@@ -382,6 +382,7 @@ class Req(ReqDllmMixin):
         filler_seed: Optional[int] = None,
         *,
         bidir_prefix_len: int = -1,
+        mamba_checkpoint_pos: Optional[int] = None,
     ):
         # Input and output info
         self.rid = rid
@@ -570,6 +571,12 @@ class Req(ReqDllmMixin):
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
         self.mamba_branching_seqlen: Optional[int] = None
+        # Tail checkpoint selected in the final prefill forward, published at level 2+.
+        self.mamba_tail_seqlen: Optional[int] = None
+        # Keep the matched state locked through finish so the path cap spares it.
+        self.mamba_hit_lock = None
+        # See GenerateReqInput.mamba_checkpoint_pos.
+        self.mamba_checkpoint_pos: Optional[int] = mamba_checkpoint_pos
         # Total cached prefix length (on-device prefix_len + host_hit_length),
         # capped at the max allowed prefix. Set during prefix matching at schedule
         # time and used to estimate uncached tokens / sort by longest prefix for
@@ -1565,6 +1572,7 @@ class Req(ReqDllmMixin):
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
         self.load_back_refusals = 0
+        self.mamba_tail_seqlen = None
         self.already_computed = 0
         self.kv.reset_for_retract()
         self.prefill_weight_versions = None

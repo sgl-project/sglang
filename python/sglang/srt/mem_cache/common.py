@@ -500,6 +500,8 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
     )
     tree_cache.unlock(req.lock)
     req.lock = None
+    tree_cache.unlock(req.mamba_hit_lock)
+    req.mamba_hit_lock = None
     _release_overallocated_kv_indices(
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
     )

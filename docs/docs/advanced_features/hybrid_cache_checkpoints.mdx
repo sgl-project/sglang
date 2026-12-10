@@ -15,6 +15,15 @@ The per-path cap is a pruning target, not a strict state-slot bound. Tail, fork,
 
 With HiCache in its default `cache` host memory mode, the cap also counts host copies: a checkpoint the cap prunes loses its host copy as well, unless that copy is locked or a backup or load-back of it is in flight. This keeps the host Mamba pool for the checkpoints each path still uses.
 
+## Resume-point checkpoint
+
+Templates for reasoning models often drop earlier reasoning from the history, and agent clients often trim the newest tool result. Either way the next turn's prompt diverges a few tokens before this turn's prompt end. At level 2 the one state a request keeps lies past that point (with `extra_buffer`, inside the generated output), so the next turn recomputes back to the last fork point.
+
+For a hybrid Mamba model on the chat endpoint, the prefill forward that reaches the prompt end tracks its one state at a resume point `R` instead, rounded down to the checkpoint grid. This applies to a request whose output carries reasoning (a reasoning parser is set and thinking is not turned off). The server probes the chat template once per template kwargs and sets `R` where the next turn will diverge, for a finished turn or one cut off inside its reasoning. `R` may equal the prompt end. A template that keeps the output, rewrites earlier history, or fails to render sets no `R`, and the behavior is unchanged. `R` is not used with DCP or on a PD prefill worker.
+
+- The resume-point state is exempt from level 2's deferral like a fork point. A fork point inside the prompt's final forward yields to it, so shared-prefix traffic whose fork falls in that forward loses the fork checkpoint.
+- A request keeps its matched state locked until it ends, so a running multi-turn path holds up to three states (matched, resume point, finish) instead of two. Size the state pool for one extra state per concurrent conversation.
+
 ## What level 2 changes
 
 - **Request-end checkpoints support continued conversations.** Level 2 preserves the checkpointing path used when the next turn extends the previous request's full context. Actual reuse still depends on checkpoint placement, KV and state capacity, eviction, and usable host backups; equal hit rates across levels are not guaranteed.
