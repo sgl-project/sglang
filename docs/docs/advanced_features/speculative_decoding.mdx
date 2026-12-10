@@ -18,6 +18,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [Multi Token Prediction](#multi-token-prediction)
 - [UNO decoding](#uno-decoding)
 - [DFlash Decoding](#dflash-decoding)
+- [HiDraft: target-guided sparse draft attention](#hidraft-target-guided-sparse-draft-attention)
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
@@ -35,6 +36,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - **Model is MTP-enabled**: Use **MTP via speculative decoding** (often with small `speculative_num_steps/topk/num_draft_tokens`, see the example section).
 - **You have a UNO adapter for the target model**: Use **UNO** with `--speculative-algorithm UNO` and `--uno-lora-path ...`.
 - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
+- **Long contexts with DFlash, DSpark or MTP drafts**: Add [**HiDraft**](#hidraft-target-guided-sparse-draft-attention) with `--enable-hidraft` (see the per-drafter table there).
 - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
 - **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`; CUDA, CPU, or Intel XPU).
 
@@ -737,6 +739,50 @@ Off by default; with it unset the captured body is `select` itself, so temperatu
 LiLiCorr composes with the grouped dynamic convolutions that wrap each DFlash sublayer, and serving one needs no extra flag: the convolution belongs to the DFlash backbone, so `LiLiCorrDraftModel` inherits the builder and picks it up from `conv_kernel_size` and `conv_group_size` in `dflash_config`.
 
 Both keys default to `0`, so a checkpoint whose config lost them builds no convolution modules and the backbone loader then drops every convolution tensor it cannot resolve. That is correct for rotary caches and the worst case here, because the draft would serve as its convolution-free parent at a lower but entirely believable acceptance length. The loader therefore refuses any checkpoint whose convolution tensors and built modules disagree, in either direction.
+
+---
+
+## HiDraft: target-guided sparse draft attention
+
+HiDraft bounds the draft model's attention at long context. During verify (and prefill), one full-attention layer of the **target** scores the context in 64-token pages on a side CUDA stream inside the verify CUDA graph. The draft then attends to the highest-scoring far pages plus a recent window, within a fixed budget (default 2,047 tokens: 1,535 far + 512 recent), instead of the whole context or only its own sliding window. Verification is unchanged, so outputs are lossless.
+
+```bash
+python3 -m sglang.launch_server \
+  --model-path RadixArk/Qwen3.8-27B-NVFP4 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path incoai/Qwen3.8-27B-DFlash2 \
+  --speculative-num-draft-tokens 16 \
+  --enable-hidraft
+```
+
+### When to enable it
+
+| Drafter | Enable? | What it buys |
+|---|---|---|
+| **DFlash / DFlash2** (sliding-window drafts) | **Yes, for long context**, especially code, RAG and anything that quotes or copies distant context | The draft sees target-selected far pages its native window cannot reach, so acceptance rises sharply on far-context tasks (Qwen3.8-27B on B200, RULER 64K: accept length 3.4 → 8.1, up to 3.6x decode speed). Short prompts are unchanged. |
+| **DSpark** (full-context drafts) | **Optional, at long context** | Draft step time stays flat instead of growing with context x batch, but DSpark's verify dominates, so decode speed stays about native. |
+| **MTP / NEXTN** (built-in heads, full attention) | **Optional, at long context** | Draft attention is capped, so the MTP draft step stays flat (up to ~2x cheaper at 64K+ and high batch; about 3–7% faster speculative steps from 32K). No memory change (the one-layer head's KV stays resident) and no acceptance gain. Sparse-index (QSA/DSA) MTP heads, such as Qwen3.8-Flash-Next's, are not supported yet. |
+| **EAGLE-3** | Only for far-context tasks | Supported, but 1–12% slower on tasks that do not use far context (measured on H100). |
+
+### Configuration
+
+Pass overrides as JSON or a path to a JSON file with `--hidraft-config`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `budget` | `0` (auto) | Draft context budget in tokens (far + recent). Auto uses the draft's native sliding window, else 2,047. |
+| `recent` | `512` | Most-recent tokens always kept. |
+| `pick_layer` | `-1` (auto) | Target full-attention layer that scores pages; auto picks the middle full-attention layer. |
+| `overlap` | `true` | Run the target page scorer on a side stream inside the verify graph. Turning it off roughly doubles the scorer's verify overhead. |
+| `compact_rope` | `auto` | Re-rotate far pages next to the recent run for short-window drafts; absolute RoPE for MTP/NEXTN and Standalone. |
+
+### Notes and limitations
+
+- Supported algorithms: `DFLASH`, `DSPARK`, `EAGLE`, `EAGLE3`, `NEXTN`, `STANDALONE`. CUDA only; chain drafting only (`--speculative-eagle-topk 1`).
+- Parallelism:
+  - **Works with** tensor parallelism (`--tp-size`), expert parallelism (`--ep-size`) and data-parallel replicas (`--dp-size` without DP attention).
+  - **Not yet supported:** DP attention (`--attn-dp-size`), PD disaggregation, decode or attention context parallelism, pipeline parallelism, and HiSparse (`--enable-hisparse`), whose host-resident target KV the page scorer cannot read. These are rejected at launch with an error.
+- Greedy outputs match native speculative decoding wherever the engine's verify is bit-stable. On targets whose verify numerics depend on the accept pattern (for example Qwen3.8-Flash-Next with QSA), native decoding itself changes at near-tie tokens when only the draft changes, and HiDraft behaves the same way.
 
 ---
 

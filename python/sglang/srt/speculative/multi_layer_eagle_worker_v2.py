@@ -1112,6 +1112,9 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=self.topk == 1
         )
+        from sglang.srt.speculative.hidraft import HiDraftController
+
+        self.hidraft = HiDraftController.maybe_attach_eagle(self)
 
     @property
     def last_shared_read_runner(self):

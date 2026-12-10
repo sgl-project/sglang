@@ -418,6 +418,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             block_pos_offsets=self._block_pos_offsets,
         )
+        self.hidraft = None
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
         # The step's simulated correct-draft count, read by the eager and graph accepts.
         self._simulated_num_correct_drafts = (
@@ -735,6 +736,9 @@ class DSparkWorkerV2(BaseSpecWorker):
             return
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
+        from sglang.srt.speculative.hidraft import HiDraftController
+
+        self.hidraft = HiDraftController.maybe_attach_dspark(self)
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
             target_model=self.target_worker.model_runner.model,
             draft_model=self.draft_model,

@@ -313,6 +313,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # stash on that instead.
             algo.handle_server_args(server_args)
 
+    _resolve_hidraft(server_args)
+
 
 def _handle_dflash(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
@@ -1270,6 +1272,11 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         logger.info("DFLASH draft KV ring: off, SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0.")
         return
     cfg = resolving_view(server_args)
+    if cfg.enable_hidraft:
+        # HiDraft reads the draft KV through req_to_token, so the draft keeps
+        # its full KV pool.
+        logger.info("DFLASH draft KV ring: off, HiDraft reads the full draft KV pool.")
+        return
     reason = draft_kv_ring_unsupported_reason(
         lambda: _load_draft_hf_config(cfg),
         draft_backend=cfg.speculative_draft_attention_backend,
@@ -1296,6 +1303,62 @@ def _resolve_dflash_draft_kv_ring(server_args: ServerArgs) -> None:
         server_args,
         "_resolve_dflash_draft_kv_ring",
         speculative_dflash_draft_kv_ring=True,
+    )
+
+
+def _resolve_hidraft(server_args: ServerArgs) -> None:
+    """Validate and resolve --enable-hidraft / --hidraft-config."""
+    from sglang.srt.speculative.hidraft.config import (
+        HIDRAFT_SUPPORTED_ALGORITHMS,
+        get_hidraft_config,
+    )
+
+    cfg = resolving_view(server_args)
+    if not cfg.enable_hidraft:
+        if cfg.hidraft_config is not None:
+            raise ValueError("--hidraft-config requires --enable-hidraft.")
+        return
+
+    if cfg.speculative_algorithm is None:
+        raise ValueError("--enable-hidraft requires --speculative-algorithm.")
+    if cfg.speculative_algorithm not in HIDRAFT_SUPPORTED_ALGORITHMS:
+        raise ValueError(
+            f"--enable-hidraft does not support --speculative-algorithm="
+            f"{cfg.speculative_algorithm!r}. Supported: {HIDRAFT_SUPPORTED_ALGORITHMS}."
+        )
+    if cfg.device != "cuda":
+        raise ValueError("--enable-hidraft currently requires CUDA.")
+    unsupported = {
+        "--pp-size > 1": cfg.pp_size != 1,
+        "DP attention": attn_dp_enabled_of(cfg),
+        "PD disaggregation": cfg.disaggregation_mode != "null",
+        "decode context parallelism": (cfg.dcp_size or 1) != 1,
+        "attention context parallelism": (cfg.attn_cp_size or 1) != 1,
+        # HiDraft's page scorer reads the full target K on the GPU; HiSparse
+        # keeps most of the target KV in host memory.
+        "HiSparse (--enable-hisparse)": cfg.enable_hisparse,
+        # HiDraft's draft attention covers chain drafting only; MTP / NEXTN,
+        # DFlash and DSpark always draft a chain.
+        "EAGLE tree drafting (--speculative-eagle-topk > 1)": (
+            cfg.speculative_eagle_topk or 1
+        )
+        != 1,
+    }
+    bad = [name for name, on in unsupported.items() if on]
+    if bad:
+        raise ValueError(f"--enable-hidraft does not support {', '.join(bad)} yet.")
+
+    hcfg = get_hidraft_config(cfg.hidraft_config)
+
+    logger.info(
+        "HiDraft enabled: algo=%s, budget=%s, recent=%d, pick_layer=%d, "
+        "compact_rope=%s, overlap=%s",
+        cfg.speculative_algorithm,
+        "auto" if hcfg.budget == 0 else hcfg.budget,
+        hcfg.recent,
+        hcfg.pick_layer,
+        hcfg.compact_rope,
+        hcfg.overlap,
     )
 
 

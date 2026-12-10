@@ -603,6 +603,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+        self.hidraft = None
         self.corrector_context: Optional[CorrectorContext] = None
         self.has_corrector = (
             parse_dflash_draft_config(
@@ -1172,6 +1173,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        from sglang.srt.speculative.hidraft import HiDraftController
+
+        self.hidraft = HiDraftController.maybe_attach_dflash(self)
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
