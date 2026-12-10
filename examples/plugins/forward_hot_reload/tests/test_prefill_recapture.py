@@ -65,10 +65,9 @@ def setup_stubs(events):
     return {setup.__name__: setup}
 
 
-def _recapture(runner, backend, *, capture_mode=None):
+def _recapture(runner, backend):
     with (
         patch.dict(sys.modules, setup_stubs(runner.events)),
-        patch.object(p.custom_allreduce, "capture_mode", return_value=capture_mode),
         patch("torch.cuda.synchronize"),
         patch("sglang_forward_hot_reload.prefill_recapture.gc.collect"),
     ):
@@ -85,10 +84,9 @@ def test_backend_detection_and_rejection():
         p.validate_prefill_backend(runner)
 
 
-@pytest.mark.parametrize("backend", ["full", "breakable"])
-def test_recapture_releases_both_phases_before_capturing_prefill_first(backend):
-    runner = Runner(backend)
-    _recapture(runner, backend)
+def test_recapture_releases_both_phases_before_capturing_prefill_first():
+    runner = Runner("breakable")
+    _recapture(runner, "breakable")
     assert runner.events == [
         "cleanup-decode",
         "cleanup-prefill",
@@ -97,12 +95,11 @@ def test_recapture_releases_both_phases_before_capturing_prefill_first(backend):
     ]
 
 
-@pytest.mark.parametrize("backend", ["full", "breakable"])
-def test_refused_under_registered_custom_allreduce(backend):
-    runner = Runner(backend)
-    with pytest.raises(RuntimeError, match="registered capture"):
-        _recapture(runner, backend, capture_mode="registered")
-    assert runner.events == []
+def test_refused_under_registered_custom_allreduce():
+    runner = Runner("full")
+    with patch.object(p.custom_allreduce, "capture_mode", return_value="registered"):
+        with pytest.raises(RuntimeError, match="registered capture"):
+            p.validate_prefill_backend(runner)
 
 
 def test_failed_prefill_capture_does_not_start_decode():

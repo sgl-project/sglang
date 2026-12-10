@@ -18,7 +18,7 @@ from importlib.metadata import EntryPoint
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import create_autospec, patch
+from unittest.mock import Mock, create_autospec, patch
 
 import torch
 import torch.distributed as dist
@@ -185,6 +185,20 @@ def _refused_reloads(rank: int, directory: str) -> None:
         assert graph.replay() == 7
 
 
+def _recapture_shapes(rank: int, directory: str) -> None:
+    config = SimpleNamespace(decode=SimpleNamespace(bs=[1, 2]))
+    with (
+        _tp_rank(rank=rank, directory=directory) as (scheduler, graph),
+        patch(
+            f"{PLUGIN_PACKAGE}.forward_hot_reload._graph_config", return_value=config
+        ),
+    ):
+        out = _rpc(scheduler, "plugin_set_recapture_shapes", decode_bs=[2])
+        assert out.success, out.message
+        assert graph.replay() == 6
+        assert config.decode.bs == [1, 2]
+
+
 class TestForwardHotReloadPlugin(CustomTestCase):
     def _run_on_two_ranks(self, body) -> None:
         with TemporaryDirectory() as directory, _plugin_loaded():
@@ -200,6 +214,45 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         """A file that does not match its pinned hash, or a capture rejected on one
         rank, leaves every rank on the original forward and able to reload again."""
         self._run_on_two_ranks(_refused_reloads)
+
+    def test_recapture_shapes_rpc_recaptures_the_original_on_every_rank(self):
+        """plugin_set_recapture_shapes reaches the plugin through
+        Scheduler.handle_rpc_request, recaptures the original forward and leaves
+        the configured batch sizes as they were."""
+        self._run_on_two_ranks(_recapture_shapes)
+
+    def test_prefill_recapture_calls_the_model_runner_of_this_tree(self):
+        """The prefill recapture calls ModelRunner and release_decode_cuda_graph by
+        the names and keywords this tree has."""
+        with _plugin_loaded():
+            from sglang_forward_hot_reload import prefill_recapture
+
+            runner = create_autospec(ModelRunner, instance=True)
+            runner.eager_runner = object()
+            decode = runner.decode_cuda_graph_runner = object()
+            old = SimpleNamespace(prefill_backend_name="breakable", backend=Mock())
+            runner.prefill_cuda_graph_runner = old
+            runner.init_prefill_cuda_graph.side_effect = lambda: setattr(
+                runner,
+                "prefill_cuda_graph_runner",
+                SimpleNamespace(prefill_backend_name="breakable"),
+            )
+            with (
+                patch(
+                    "sglang.srt.model_executor.model_runner_components."
+                    "cuda_graph_setup.release_decode_cuda_graph",
+                    autospec=True,
+                ) as release,
+                patch("torch.cuda.synchronize"),
+            ):
+                prefill_recapture.recapture_prefill_and_decode(
+                    runner, expected_backend="breakable"
+                )
+            release.assert_called_once_with(
+                decode_runner=decode, eager_runner=runner.eager_runner
+            )
+            old.backend.cleanup.assert_called_once_with()
+            runner.recapture_decode_cuda_graph.assert_called_once_with()
 
 
 if __name__ == "__main__":
