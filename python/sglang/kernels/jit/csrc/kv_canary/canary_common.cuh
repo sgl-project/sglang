@@ -113,24 +113,46 @@ SGL_DEVICE void record_violation(const ViolationSink& sink, const ViolationRow& 
   }
 }
 
-SGL_DEVICE int64_t canary_load_field(const uint8_t* buf, int64_t slot_idx, int64_t slot_stride_bytes, int field) {
-  const int64_t* p = reinterpret_cast<const int64_t*>(buf + slot_idx * slot_stride_bytes);
-  return p[field];
+// The label row of slot s sits at base + (s / page_size) * page_stride_bytes
+// + (s % page_size) * row_stride_bytes. A packed view (one row per page, or
+// page_stride_bytes == page_size * row_stride_bytes) is addressed flat, as
+// base + s * row_stride_bytes, with no division.
+struct LabelRows {
+  uint8_t* base;
+  int64_t page_size;
+  int64_t page_stride_bytes;
+  int64_t row_stride_bytes;
+};
+
+template <bool PAGED>
+SGL_DEVICE int64_t* label_row(const LabelRows& rows, int64_t slot_idx) {
+  int64_t offset;
+  if constexpr (PAGED) {
+    offset = (slot_idx / rows.page_size) * rows.page_stride_bytes + (slot_idx % rows.page_size) * rows.row_stride_bytes;
+  } else {
+    offset = slot_idx * rows.row_stride_bytes;
+  }
+  return reinterpret_cast<int64_t*>(rows.base + offset);
 }
 
-SGL_DEVICE void
-canary_store_field(uint8_t* buf, int64_t slot_idx, int64_t slot_stride_bytes, int field, int64_t value) {
-  int64_t* p = reinterpret_cast<int64_t*>(buf + slot_idx * slot_stride_bytes);
-  p[field] = value;
+template <bool PAGED>
+SGL_DEVICE int64_t canary_load_field(const LabelRows& rows, int64_t slot_idx, int field) {
+  return label_row<PAGED>(rows, slot_idx)[field];
 }
 
-SGL_DEVICE uint64_t compute_slot_hash(const uint8_t* canary_buf, int64_t slot_stride_bytes, int64_t source_slot_idx) {
+template <bool PAGED>
+SGL_DEVICE void canary_store_field(const LabelRows& rows, int64_t slot_idx, int field, int64_t value) {
+  label_row<PAGED>(rows, slot_idx)[field] = value;
+}
+
+template <bool PAGED>
+SGL_DEVICE uint64_t compute_slot_hash(const LabelRows& rows, int64_t source_slot_idx) {
   if (source_slot_idx < 0) {
     return splitmix64(kCanaryChainAnchor);
   }
-  const int64_t token = canary_load_field(canary_buf, source_slot_idx, slot_stride_bytes, kCanaryFieldToken);
-  const int64_t position = canary_load_field(canary_buf, source_slot_idx, slot_stride_bytes, kCanaryFieldPosition);
-  const int64_t prev_hash = canary_load_field(canary_buf, source_slot_idx, slot_stride_bytes, kCanaryFieldPrevHash);
+  const int64_t token = canary_load_field<PAGED>(rows, source_slot_idx, kCanaryFieldToken);
+  const int64_t position = canary_load_field<PAGED>(rows, source_slot_idx, kCanaryFieldPosition);
+  const int64_t prev_hash = canary_load_field<PAGED>(rows, source_slot_idx, kCanaryFieldPrevHash);
   return splitmix64_mix3(
       static_cast<uint64_t>(prev_hash), static_cast<uint64_t>(token), static_cast<uint64_t>(position));
 }

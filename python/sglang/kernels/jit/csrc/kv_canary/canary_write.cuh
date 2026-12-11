@@ -9,6 +9,7 @@
 #include <tvm/ffi/container/tensor.h>
 
 #include "canary_common.cuh"
+#include "canary_label_rows.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -19,8 +20,7 @@ namespace canary {
 constexpr uint32_t kWriteBlockSize = 1;
 
 struct WriteKernelParams {
-  uint8_t* canary_buf;
-  int64_t slot_stride_bytes;
+  LabelRows labels;
 
   // Plan tensors.
   const int64_t* write_offsets;
@@ -55,6 +55,7 @@ struct WriteKernelParams {
   RealKvHashMode real_kv_hash_mode;
 };
 
+template <bool PAGED>
 __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p) {
   const uint32_t r = blockIdx.x;
 
@@ -78,15 +79,14 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
   const int64_t seed_slot_idx = p.write_seed_slot_indices[r];
 
   // Initialize running_prev_hash by advancing the chain from the seed slot
-  uint64_t running_prev_hash =
-      compute_slot_hash(p.canary_buf, p.slot_stride_bytes, static_cast<int64_t>(seed_slot_idx));
+  uint64_t running_prev_hash = compute_slot_hash<PAGED>(p.labels, static_cast<int64_t>(seed_slot_idx));
 
   // Assumes eagle topk=1 (linear chain). Under topk>1 target_verify would be a tree and
   // sibling positions share parent.pos+1, breaking this invariant.
   const bool do_chain_position_assert = (seed_slot_idx >= 0) && (*p.enable_chain_position_assert != 0);
   int64_t running_prev_position = 0;
   if (do_chain_position_assert) {
-    running_prev_position = canary_load_field(p.canary_buf, seed_slot_idx, p.slot_stride_bytes, kCanaryFieldPosition);
+    running_prev_position = canary_load_field<PAGED>(p.labels, seed_slot_idx, kCanaryFieldPosition);
   }
 
   int64_t entries_written = 0;
@@ -148,11 +148,10 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
       running_prev_position = position;
     }
 
-    canary_store_field(p.canary_buf, slot, p.slot_stride_bytes, kCanaryFieldToken, token);
-    canary_store_field(p.canary_buf, slot, p.slot_stride_bytes, kCanaryFieldPosition, position);
-    canary_store_field(
-        p.canary_buf, slot, p.slot_stride_bytes, kCanaryFieldPrevHash, static_cast<int64_t>(running_prev_hash));
-    canary_store_field(p.canary_buf, slot, p.slot_stride_bytes, kCanaryFieldRealKvHash, real_kv_hash);
+    canary_store_field<PAGED>(p.labels, slot, kCanaryFieldToken, token);
+    canary_store_field<PAGED>(p.labels, slot, kCanaryFieldPosition, position);
+    canary_store_field<PAGED>(p.labels, slot, kCanaryFieldPrevHash, static_cast<int64_t>(running_prev_hash));
+    canary_store_field<PAGED>(p.labels, slot, kCanaryFieldRealKvHash, real_kv_hash);
 
     running_prev_hash =
         splitmix64_mix3(running_prev_hash, static_cast<uint64_t>(token), static_cast<uint64_t>(position));
@@ -171,7 +170,8 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
 //   read_bytes) triplets.
 // - out_cache_loc is caller-pre-translated for SWA groups; -1 entries mark skip. The kernel does not
 //   consult any LUT.
-inline void canary_write_step_cuda(
+template <bool PAGED>
+void canary_write_step_cuda(
     tvm::ffi::TensorView canary_buf,
     tvm::ffi::TensorView write_offsets,
     tvm::ffi::TensorView write_seed_slot_indices,
@@ -197,14 +197,12 @@ inline void canary_write_step_cuda(
     int64_t real_kv_hash_mode) {
   using namespace host;
 
-  SymbolicSize N_slots = {"num_canary_slots"};
-  SymbolicSize N_stride = {"slot_stride_bytes"};
   SymbolicSize N_write_reqs = {"write_req_capacity"};
   SymbolicSize N_tokens = {"num_tokens_padded"};
   SymbolicDevice device_;
   device_.set_options<kDLGPU>();
 
-  TensorMatcher({N_slots, N_stride}).with_dtype<uint8_t>().with_device<kDLGPU>(device_).verify(canary_buf);
+  const LabelRows labels = match_label_rows<PAGED>(canary_buf, device_);
 
   // write_offsets has shape [write_req_capacity + 1]; the length relationship is pinned by the
   // RuntimeCheck below, this matcher pins dtype + device.
@@ -280,7 +278,6 @@ inline void canary_write_step_cuda(
       .with_device<kDLCPU>()
       .verify(real_kv_source_params);
 
-  const int64_t slot_stride_bytes = N_stride.unwrap();
   const int32_t write_req_capacity = static_cast<int32_t>(N_write_reqs.unwrap());
   const int32_t ring_capacity = static_cast<int32_t>(N_ring.unwrap());
   const DLDevice device = device_.unwrap();
@@ -292,12 +289,6 @@ inline void canary_write_step_cuda(
       "), got ",
       write_offsets.size(0));
   RuntimeCheck(
-      slot_stride_bytes >= static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)),
-      "canary_write: slot_stride_bytes must hold at least ",
-      static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)),
-      " bytes per slot, got ",
-      slot_stride_bytes);
-  RuntimeCheck(
       num_sources >= 0 && num_sources <= static_cast<int64_t>(kMaxRealKvSources),
       "canary_write: num_sources must be in [0, ",
       static_cast<int64_t>(kMaxRealKvSources),
@@ -305,8 +296,7 @@ inline void canary_write_step_cuda(
       num_sources);
 
   WriteKernelParams p{};
-  p.canary_buf = static_cast<uint8_t*>(canary_buf.data_ptr());
-  p.slot_stride_bytes = slot_stride_bytes;
+  p.labels = labels;
   p.write_offsets = static_cast<const int64_t*>(write_offsets.data_ptr());
   p.write_seed_slot_indices = static_cast<const int64_t*>(write_seed_slot_indices.data_ptr());
   p.write_num_valid_reqs = static_cast<const int32_t*>(write_num_valid_reqs.data_ptr());
@@ -343,7 +333,7 @@ inline void canary_write_step_cuda(
   // Always launch at least one block so the unconditional kernel_run_counter bump runs even when capacity
   // == 0.
   const uint32_t grid = write_req_capacity == 0 ? 1u : static_cast<uint32_t>(write_req_capacity);
-  LaunchKernel(grid, kWriteBlockSize, device)(canary_write_kernel, p);
+  LaunchKernel(grid, kWriteBlockSize, device)(canary_write_kernel<PAGED>, p);
 }
 
 }  // namespace canary
