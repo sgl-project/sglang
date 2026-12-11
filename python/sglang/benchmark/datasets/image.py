@@ -297,7 +297,12 @@ def sample_image_requests(
         num=num_requests,
     )
 
+    fixed_blank_payload = None
+
     def _gen_random_image_data_uri() -> Tuple[Image.Image, str, int, Tuple[int, int]]:
+        if fixed_blank_payload is not None:
+            data_uri, image_bytes, size = fixed_blank_payload
+            return Image.new("RGB", size, "white"), data_uri, image_bytes, size
         if random_resolution_bounds is None:
             width, height = min_width, min_height
         else:
@@ -316,6 +321,16 @@ def sample_image_requests(
         image_data = f"data:image/{image_format};base64,{encoded}"
         image_bytes = len(image_data.encode("utf-8"))
         return img, image_data, image_bytes, (width, height)
+
+    if (
+        image_content == "blank"
+        and random_resolution_bounds is None
+        and num_requests > 0
+        and image_count > 0
+    ):
+        # The encoded payload is immutable. Give each processor call its own image.
+        _, data_uri, image_bytes, size = _gen_random_image_data_uri()
+        fixed_blank_payload = data_uri, image_bytes, size
 
     dataset: List[DatasetRow] = []
     total_image_bytes = 0
