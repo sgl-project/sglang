@@ -312,6 +312,11 @@ These techniques can change the denoising path, numerical representation, or gen
       <td style={{padding: "9px 12px"}}>A <code>quality="high"</code> request keeps chosen steps on 16-bit attention or GEMMs and runs the rest quantized.</td>
       <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/attention_backends#per-step-precision">Per-step precision</a></td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500}}>FP8 Ulysses exchange</td>
+      <td style={{padding: "9px 12px"}}>Carries the Ulysses all-to-alls of 16-bit attention in E4M3 (<code>ulysses_comm_quantization="fp8"</code>); pays off on PCIe and between nodes.</td>
+      <td style={{padding: "9px 12px"}}><a href="/docs/sglang-diffusion/parallelism#the-ulysses-transport">The Ulysses transport</a></td>
+    </tr>
   </tbody>
 </table>
 
@@ -324,6 +329,17 @@ These techniques can change the denoising path, numerical representation, or gen
 5. Tune attention backend and batching for the deployment pattern.
 6. Profile if the bottleneck is unclear.
 7. Add `quality=high`, caching, progressive resolution, or quantization only after comparing output quality against your acceptance target.
+
+### Warming up media-conditioned attention
+
+Wan-Animate-2 fits the reference image and driving video independently to the requested pixel area. On Hopper, equal and unequal token grids can select different attention kernels. To move first-request tuning into startup, pass local fixtures matching the **two input aspect ratios**, serving resolution, clip length, and quality. The fixtures can be synthetic; use a short video spanning one representative clip.
+
+```shell
+--warmup-resolutions 576x1024 \
+--warmup-sampling-params '{"image_path":"/data/portrait.png","video_path":"/data/driving.mp4","clip_len":37,"quality":"exact","enable_audio":false}'
+```
+
+Other input geometries can still trigger tuning. Measure startup-to-ready, first request, and steady-state latency separately.
 
 ## Python garbage collection
 

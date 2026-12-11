@@ -280,6 +280,18 @@ def can_use_tiny_gemm(n: int, k: int) -> bool:
     return _supports_simt(n, k) or _supports_mma(n, k, torch.bfloat16)
 
 
+def tiny_router_gemm_max_tokens(
+    *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
+) -> int:
+    """Max rows where the tiny GEMM beats cuBLAS for a MoE router; -1 if unusable."""
+    cuda = current_arch().cuda
+    if cuda is None or cuda.sm_version < 90 or weight_dtype != torch.bfloat16:
+        return -1
+    if not can_use_tiny_gemm(num_experts, hidden_size):
+        return -1
+    return 16
+
+
 @debug_kernel_api
 def tiny_gemm_bf16(
     x: torch.Tensor,

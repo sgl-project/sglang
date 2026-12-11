@@ -678,7 +678,11 @@ Use the fully qualified backend class name, as in `LinearAttnModelSpec`.
 In-tree platforms and unregistered classes keep their existing backend.
 Subclass `GDNAttnBackend` or `KDAAttnBackend` and override
 `_create_kernel_dispatcher()` to customize kernels while reusing cache and
-forward-metadata handling. Your backend owns validation of its supported options.
+forward-metadata handling. Your backend owns validation of its supported options:
+it receives the launch's kernel choices as they are. A `GDNAttnBackend` subclass
+that keeps `_create_kernel_dispatcher()` receives choices already replaced by the
+kernels its GPU can run, as `GDNAttnBackend` does; register the class itself as the
+factory for that, since a factory function is treated as owning its dispatcher.
 
 #### Platform-registered KV cache dtypes
 
@@ -863,6 +867,7 @@ SGLANG_DIFFUSION_PLATFORM_OVERRIDE=my_device python -c \
 - Compile settings affect only `build_torch_compile_kwargs()` callers; audit static `@torch.compile` decorators and other direct compile paths.
 - Explicit attention selectors accept only `AttentionBackendEnum` names. Returning a custom backend works when none is selected; selecting it by name requires a hook or downstream patch.
 - Device-family branches remain outside the interface. Each supported workload needs a native fallback or an actionable unsupported-feature error.
+- `safetensors` accepts only its own device names. For any other device, diffusion reads safetensors checkpoints on CPU and copies each tensor with `.to(device)`.
 - The diffusion `PlatformEnum.OOT` identifies an external provider. Override built-in identity predicates only after auditing every enabled branch.
 
 ---
