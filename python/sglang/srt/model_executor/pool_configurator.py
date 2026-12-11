@@ -58,7 +58,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     uses_draft_swa_ring,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    kv_cache_dtype_skip_layers_swa_dtype,
+    mxfp8_kv_via_bf16,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_minimax_sparse_index_dtype,
@@ -993,6 +996,16 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
         kv_size = torch._utils._element_size(kv_cache_dtype)
+        # --kv-cache-dtype-skip-layers keeps sliding-window rows in the model
+        # dtype, so they are priced at their own element size.
+        swa_dtype = kv_cache_dtype_skip_layers_swa_dtype(
+            kv_cache_dtype=kv_cache_dtype,
+            model_dtype=kvc.model_dtype,
+            is_draft_worker=kvc.is_draft_worker,
+        )
+        swa_kv_size = (
+            kv_size if swa_dtype is None else torch._utils._element_size(swa_dtype)
+        )
         tp_size = get_parallel().attn_tp_size
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
@@ -1049,7 +1062,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._swa_per_token = (
                 model_config.get_swa_num_kv_heads(tp_size)
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-                * kv_size
+                * swa_kv_size
             )
             self._full_per_token += _step5_index_key_bytes_per_token(model_config)
 
