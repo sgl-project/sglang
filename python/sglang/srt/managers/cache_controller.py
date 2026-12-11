@@ -374,6 +374,16 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     )
 
 
+def check_hf3fs_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
+    """Apply PR 1's hf3fs-only sidecar capability set to every registration."""
+    if entry.host_pool is not anchor and entry.name != PoolName.INDEXER:
+        # KDA restore and draft layouts remain fail-closed.
+        raise NotImplementedError(
+            "hf3fs DCP storage currently supports only the "
+            f"INDEXER sidecar pool; got {entry.name}."
+        )
+
+
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
@@ -728,9 +738,9 @@ class HiCacheController:
                 )
             from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
-            if storage_backend not in ("file", "mooncake"):
+            if storage_backend not in ("file", "mooncake", "hf3fs"):
                 raise NotImplementedError(
-                    "HiCache L3 with DCP requires file or Mooncake storage."
+                    "HiCache L3 with DCP requires file, Mooncake, or hf3fs storage."
                 )
             if (
                 not isinstance(self.storage_host_pool, MLATokenToKVPoolHost)
@@ -742,6 +752,9 @@ class HiCacheController:
             if self.mem_pool_host is not self.storage_host_pool:
                 for entry in self.mem_pool_host.entries:
                     check_dcp_l3_extra_pool(entry, self.storage_host_pool)
+                if storage_backend == "hf3fs":
+                    for entry in self.mem_pool_host.entries:
+                        check_hf3fs_dcp_l3_extra_pool(entry, self.storage_host_pool)
             if self.storage_host_pool.layout not in (
                 "layer_first",
                 "page_first",
