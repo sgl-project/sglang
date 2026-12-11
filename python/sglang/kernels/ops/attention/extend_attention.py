@@ -25,7 +25,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+from sglang.kernels.ops.attention.decode_attention import (
+    _extract_kv_strides,
+    _kv_page_size,
+)
 from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 from sglang.srt.environ import envs
@@ -1204,6 +1207,7 @@ def extend_attention_fwd(
     if _is_hip:
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
 
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )
@@ -1730,6 +1734,7 @@ def extend_attention_fwd_unified(
     if _is_hip:
         extra_kargs = {"waves_per_eu": 1, "matrix_instr_nonkdim": 16, "kpack": 2}
 
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )

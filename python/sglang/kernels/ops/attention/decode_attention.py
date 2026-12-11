@@ -32,6 +32,7 @@ from sglang.kernels.ops.attention.score_mod import (
     relative_bias_score_mod,
     unpack_aux_tensors,
 )
+from sglang.kernels.ops.kvcache.paged_rows import paged_rows
 from sglang.srt.environ import envs
 from sglang.srt.utils import (
     get_device_core_count,
@@ -239,20 +240,32 @@ def _mla_launch_plan(
     return True, splits
 
 
-def _extract_kv_strides(buf, page_size: int):
-    """Extract (slot_stride, head_stride, page_stride, tok_stride) for a 3-D
-    ``[max_slots, head_num, head_dim]`` KV buffer.
+def _kv_page_size(k_buffer, v_buffer, page_size: int) -> int:
+    """The kernels' ``PAGE_SIZE``: 1, their flat path, unless a paged
+    ``[pages, page_size, heads, dim]`` view's pages are not packed (`paged_rows`)."""
+    layouts = (paged_rows(k_buffer), paged_rows(v_buffer))
+    if all(layout.packed for layout in layouts):
+        return 1
+    for layout in layouts:
+        assert layout.packed or layout.page_size == page_size, (
+            f"a KV view of page size {layout.page_size} read with page_size={page_size}"
+        )
+    return page_size
 
-    Returns a 4-tuple of ints suitable for passing as ``stride_buf_*bs``,
-    ``stride_buf_*h``, ``stride_buf_*page``, ``stride_buf_*tok``.
+
+def _extract_kv_strides(buf, page_size: int):
+    """Extract (slot_stride, head_stride, page_stride, tok_stride) of a flat
+    ``[max_slots, head_num, head_dim]`` KV buffer or a paged
+    ``[pages, page_size, head_num, head_dim]`` view, for ``stride_buf_*bs``,
+    ``stride_buf_*h``, ``stride_buf_*page`` and ``stride_buf_*tok``.
+    ``page_size`` is the kernel's (`_kv_page_size`).
     """
-    if buf.ndim != 3:
+    if buf.ndim not in (3, 4):
         raise ValueError(f"unexpected KV buffer ndim={buf.ndim}, shape={buf.shape}")
-    slot_stride = buf.stride(0)
-    head_stride = buf.stride(1)
-    page_stride = slot_stride * page_size
-    tok_stride = slot_stride
-    return slot_stride, head_stride, page_stride, tok_stride
+    layout = paged_rows(buf)
+    # Packed rows step by row_stride, so a kernel page of them spans page_size rows.
+    page_stride = page_size * layout.row_stride if layout.packed else layout.page_stride
+    return layout.row_stride, buf.stride(-2), page_stride, layout.row_stride
 
 
 @triton.jit
@@ -501,6 +514,7 @@ def _decode_att_m_fwd(
     BLOCK_DMODEL = triton.next_power_of_2(Lk)
     BLOCK_DV = triton.next_power_of_2(Lv)
 
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )
@@ -965,6 +979,7 @@ def _decode_grouped_att_m_fwd(
         )
     grid = (batch, head_tiles, forced_kv_splits or split_stride or MAX_KV_SPLITS)
 
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_slot_stride, k_head_stride, k_page_stride, k_tok_stride = _extract_kv_strides(
         k_buffer, page_size
     )
@@ -2251,6 +2266,7 @@ def _decode_lean_attention_fwd(
     # Page-aware KV strides. For a 3-D buffer these synthesize page/tok strides so the
     # PAGE_SIZE>1 math collapses to the contiguous slot address; for a 4-D paged buffer they
     # come from the real page/token strides. (See _extract_kv_strides.)
+    page_size = _kv_page_size(k_buffer, v_buffer, page_size)
     k_bs, k_h, k_page, k_tok = _extract_kv_strides(k_buffer, page_size)
     v_bs, v_h, v_page, v_tok = _extract_kv_strides(v_buffer, page_size)
 
