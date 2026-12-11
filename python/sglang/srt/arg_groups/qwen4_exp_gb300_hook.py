@@ -315,7 +315,9 @@ _GB300_ENV_DEFAULTS = (
     # PD workers (prefill and DP-attention decode).
     ((_PREFILL, _DP, _DP_SMALL,), {
         "SGLANG_GC_FREEZE_INTERVAL_S": "1",
+        "SGLANG_Q38_DRAFT_EXTEND_LAST_ROW": "1",
         "SGLANG_Q38_GATE_EARLY_PDL": "1",
+        "SGLANG_Q38_HC_PDL_CHAIN": "1",
         "SGLANG_Q38_MOE_TILE32_ROWS": "768:1024",
     }),
     # DP-attention decode: Lamport DP collectives, packed MoE gather, HC folds, head shard, TRT QSA kernels.
@@ -329,12 +331,10 @@ _GB300_ENV_DEFAULTS = (
         "SGLANG_Q38_DP_RS_FINALIZE_SPLIT": "1",
         "SGLANG_Q38_DP_RS_INJECT": "1",
         "SGLANG_Q38_DP_RS_INJECT_LOGIT": "1",
-        "SGLANG_Q38_DRAFT_EXTEND_LAST_ROW": "1",
         "SGLANG_Q38_HC_ATTN_TP_GATE": "1",
         "SGLANG_Q38_HC_INJECT_NORM": "1",
         "SGLANG_Q38_HC_INJECT_NORM_ANY_A2A": "1",
         "SGLANG_Q38_HC_OUT_PROJ_FOLD": "1",
-        "SGLANG_Q38_HC_PDL_CHAIN": "1",
         "SGLANG_Q38_HC_TC_FIRST": "1",
         "SGLANG_Q38_HC_UP_GATE_MEAN": "trt",
         "SGLANG_Q38_HEAD_SHARD": "1",
