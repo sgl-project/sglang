@@ -100,6 +100,18 @@ class TestSteadyStateMetrics(unittest.TestCase):
         self.assertEqual((window.start, window.end), (3.0, 7.0))
         self.assertEqual(window.concurrency_threshold, 2)
 
+    def test_reports_peak_concurrency_inside_the_selected_window(self):
+        outputs = [_request(0.0, 1.0, 0.25, [], 1) for _ in range(4)] + [
+            _request(2.0, 4.0, 0.25, [], 1) for _ in range(2)
+        ]
+
+        metrics = calculate_steady_state_metrics(outputs, _StringTokenizer(), 0.5)
+
+        self.assertEqual((metrics.window_start, metrics.window_end), (2.0, 6.0))
+        self.assertEqual(metrics.concurrency_threshold, 2)
+        self.assertEqual(metrics.average_concurrency, 2.0)
+        self.assertEqual(metrics.peak_concurrency, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
