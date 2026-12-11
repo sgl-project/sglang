@@ -440,6 +440,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             get_exec().moe.flashinfer_mxfp4_moe_precision
         )
         self._use_sm90_humming = False
+        self._use_swiglu_step = False
         # When `flashinfer_mxfp4` is enabled, dispatch to one of three FlashInfer
         # entry points depending on the GPU:
         #   - SM100 (Blackwell)  -> trtllm_fp4_block_scale_moe (existing)
@@ -1525,17 +1526,17 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         torch.cuda.empty_cache()
 
     def _process_weights_for_sm120_cutlass(self, layer):
-        """Prepare GPT-OSS MXFP4 experts for FlashInfer CUTLASS on SM120.
+        """Reorder MXFP4 experts for FlashInfer CUTLASS on SM120.
 
-        GPT-OSS stores gate/up rows pair-wise as
-        ``[gate_0, up_0, gate_1, up_1, ...]``. FlashInfer's fused MoE consumes
-        two contiguous halves in ``[up; gate]`` order. Build that layout after
-        checkpoint loading so padding cannot move the split, pad both GEMMs to
-        CUTLASS's 128-element alignment, and swizzle the native E8M0 scales for
-        the SM120 MXFP8-by-MXFP4 kernels. Packed FP4 weight bytes themselves do
-        not need an SM120 permutation.
+        Convert checkpoint gate/up rows to contiguous [up; gate] halves
+        before padding both GEMMs to the 128-element alignment. Swizzle the
+        E8M0 scales; the packed FP4 bytes need no further permutation.
         """
         from flashinfer import block_scale_interleave
+
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            materialize_swiglu_params_for_cutlass,
+        )
 
         sf_block_size = 32
         N_un = layer.w13_weight.shape[1] // 2
@@ -1545,9 +1546,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         E = layer.num_local_experts
         device = layer.w13_weight.device
 
+        config = self.moe_runner_config
+        # Standard MXFP4 checkpoints use halves even when the config keeps
+        # the default interleave flag. Match the Marlin loader convention.
+        interleaved = config.gemm1_alpha is not None and config.gate_up_interleaved
+
         def _stack_up_gate_w13(unpadded, last_pad, last_un):
-            gate_rows = unpadded[:, 0::2, :]
-            up_rows = unpadded[:, 1::2, :]
+            if interleaved:
+                gate_rows, up_rows = unpadded[:, 0::2], unpadded[:, 1::2]
+            else:
+                gate_rows, up_rows = unpadded.split(N_un, dim=1)
             out = torch.zeros(
                 E, 2 * N_pad, last_pad, dtype=unpadded.dtype, device=device
             )
@@ -1563,9 +1571,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
 
         bias_dtype = layer.w13_weight_bias.dtype
-        w13_bias_padded = torch.zeros(E, 2 * N_pad, dtype=bias_dtype, device=device)
-        w13_bias_padded[:, :N_un] = layer.w13_weight_bias.data[:, 1::2]
-        w13_bias_padded[:, N_pad : N_pad + N_un] = layer.w13_weight_bias.data[:, 0::2]
+        w13_bias_padded = _stack_up_gate_w13(
+            layer.w13_weight_bias.data.unsqueeze(-1), 1, 1
+        ).squeeze(-1)
 
         def _pad_w2_3d(unpadded, last_pad, last_un):
             out = torch.zeros(E, K_pad, last_pad, dtype=unpadded.dtype, device=device)
@@ -1597,17 +1605,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer.w13_weight_bias = Parameter(w13_bias_padded, requires_grad=False)
         layer.w2_weight_bias = Parameter(w2_bias_padded, requires_grad=False)
 
-        layer.swiglu_alpha = Parameter(
-            torch.full((E,), 1.702, dtype=torch.float32, device=device),
-            requires_grad=False,
+        alpha, beta, limit = materialize_swiglu_params_for_cutlass(config, E, device)
+        layer.swiglu_alpha = (
+            Parameter(alpha, requires_grad=False) if alpha is not None else None
         )
-        layer.swiglu_beta = Parameter(
-            torch.ones(E, dtype=torch.float32, device=device),
-            requires_grad=False,
+        layer.swiglu_beta = (
+            Parameter(beta, requires_grad=False) if beta is not None else None
         )
-        layer.swiglu_limit = Parameter(
-            torch.full((E,), 7.0, dtype=torch.float32, device=device),
-            requires_grad=False,
+        layer.swiglu_limit = (
+            Parameter(limit, requires_grad=False) if limit is not None else None
+        )
+        self._use_swiglu_step = (
+            layer.swiglu_limit is not None
+            and bool(config.gemm1_clamp_limit)
+            and config.gemm1_alpha is None
         )
         # The MXFP4 ABI uses a neutral global weight scale for each GEMM.
         layer.mxfp4_weight_global_scale = Parameter(
@@ -1731,7 +1742,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
 
     def _apply_sm120_cutlass(self, layer, dispatch_output):
-        """SM120 GPT-OSS MXFP8 x MXFP4 MoE via FlashInfer CUTLASS."""
+        """SM120 MXFP8 x MXFP4 MoE via FlashInfer CUTLASS."""
         from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
             FlashInferCutlassMxfp4MoeQuantInfo,
         )
@@ -1747,6 +1758,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             swiglu_alpha=layer.swiglu_alpha,
             swiglu_beta=layer.swiglu_beta,
             swiglu_limit=layer.swiglu_limit,
+            use_swiglu_step=self._use_swiglu_step,
             padded_hidden=self._padded_hidden,
         )
         return self.runner.run(dispatch_output, quant_info)
