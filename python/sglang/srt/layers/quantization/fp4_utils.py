@@ -6,6 +6,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.layers.quantization.batch_invariant_quant import use_flashinfer_bi_gemm
 from sglang.srt.runtime_context import (
     get_exec,
     get_platform,
@@ -165,3 +166,13 @@ def get_fp4_gemm_runner_backend() -> Fp4GemmRunnerBackend:
     if FP4_GEMM_RUNNER_BACKEND is None:
         FP4_GEMM_RUNNER_BACKEND = Fp4GemmRunnerBackend.AUTO
     return FP4_GEMM_RUNNER_BACKEND
+
+
+def use_flashinfer_bi_fp4_gemm(device: torch.device) -> bool:
+    """Whether a dense NVFP4 GEMM with static scales on ``device`` runs FlashInfer's
+    batch-invariant ``mm_fp4`` under the deterministic mode."""
+    # TRT-LLM weights are in its own shuffled layout, so it keeps its kernel.
+    return (
+        not get_fp4_gemm_runner_backend().is_flashinfer_trtllm()
+        and use_flashinfer_bi_gemm(device, "mm_fp4")
+    )

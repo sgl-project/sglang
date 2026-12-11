@@ -604,7 +604,7 @@ if flashinfer_per_tensor_fp8_supported():
     @register_custom_op(
         op_name="flashinfer_bmm_fp8",
         mutates_args=[],
-        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype: (
+        fake_impl=lambda q_input, weight, x_scale, weight_scale, out_dtype, batch_invariant=False: (
             q_input.new_empty((q_input.shape[0], weight.shape[1]), dtype=out_dtype)
         ),
     )
@@ -614,6 +614,7 @@ if flashinfer_per_tensor_fp8_supported():
         x_scale: torch.Tensor,  # per-tensor scalar
         weight_scale: torch.Tensor,  # per-tensor scalar
         out_dtype: torch.dtype,
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
         m, n = q_input.shape[0], weight.shape[1]
         return _raw_flashinfer_bmm_fp8(
@@ -622,7 +623,9 @@ if flashinfer_per_tensor_fp8_supported():
             x_scale.reshape(1),
             weight_scale.reshape(1),
             out_dtype,
-            backend="cublas",
+            # FlashInfer's batch-invariant kernel takes the "auto" backend only.
+            backend="auto" if batch_invariant else "cublas",
+            batch_invariant=batch_invariant,
         ).view(m, n)
 
 
@@ -3378,7 +3381,18 @@ def apply_fp8_linear_bmm_flashinfer(
     else:
         qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
         output_dtype = input.dtype
-    if bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS:
+    # Deferred import, as in _h20_swapab_opt_out.
+    from sglang.srt.layers.quantization.batch_invariant_quant import (
+        use_flashinfer_bi_gemm,
+    )
+
+    batch_invariant = use_flashinfer_bi_gemm(qinput.device, "bmm_fp8")
+    if (
+        bias is not None
+        and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS
+        # Changing kernels at a row count makes a row's bits depend on its batch.
+        and not batch_invariant
+    ):
         # bmm_fp8 takes no bias; torch._scaled_mm runs the same cuBLASLt GEMM
         # and adds the bias in its epilogue instead of in a separate kernel.
         output = torch._scaled_mm(
@@ -3391,7 +3405,14 @@ def apply_fp8_linear_bmm_flashinfer(
             use_fast_accum=True,  # bmm_fp8 sets cuBLASLt fast accumulation too
         )
     else:
-        output = flashinfer_bmm_fp8(qinput, weight, x_scale, weight_scale, output_dtype)
+        output = flashinfer_bmm_fp8(
+            qinput,
+            weight,
+            x_scale,
+            weight_scale,
+            output_dtype,
+            batch_invariant=batch_invariant,
+        )
         if bias is not None:
             output = output + bias
     return output.view(*output_shape)

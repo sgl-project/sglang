@@ -11,6 +11,9 @@ from unittest import mock
 import torch
 from flashinfer import fp4_quantize
 
+from sglang.srt.batch_invariant_ops.batch_invariant_ops import set_batch_invariant_mode
+from sglang.srt.batch_invariant_ops.flashinfer_support import flashinfer_bi_supported
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import fp4_utils
 from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
@@ -18,6 +21,7 @@ from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import (
     assert_output_close,
+    cuda_kernel_names,
     init_single_process_dist,
     load_linear_weights,
     make_tp1_column_parallel_linear,
@@ -30,7 +34,7 @@ from sglang.test.quant_ref_utils import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=27, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=35, stage="base-b", runner_config="4-gpu-b200")
 
 # (M, N, K). The second shape hits the padding paths: N=160 is not a multiple
 # of 128 (TRTLLM shuffle pad) and K=336 is neither a multiple of 32 (CUTLASS
@@ -156,6 +160,53 @@ class TestNvFp4LinearBackends(CustomTestCase):
             x = torch.randn((16, 512), device="cuda", dtype=torch.bfloat16) / 10
             out, _ = layer(x)
             self._assert_matches(layer, x, out, w_dequant)
+
+    def test_deterministic_mode_runs_batch_invariant_gemm(self):
+        """Under the deterministic mode the dense NVFP4 linear launches FlashInfer's
+        batch-invariant GEMM at every row count, so a row's bits do not depend on
+        the batch it is in; the default CuTe-DSL GEMM's do on SM107. The opt-out
+        and the TRT-LLM backend, whose weights are in its own layout, keep
+        their kernel."""
+        if not flashinfer_bi_supported(torch.cuda.current_device(), "mm_fp4"):
+            self.skipTest("FlashInfer batch-invariant NVFP4 GEMM is unavailable")
+        torch.manual_seed(7)
+        n, k = 1024, 1024
+        x = torch.randn((257, k), device="cuda", dtype=torch.bfloat16) / 10
+
+        def bi_kernels(layer, m):
+            names = cuda_kernel_names(lambda: layer(x[:m]))
+            return {name for name in names if "batch_invariant" in name}
+
+        def build(backend):
+            with mock.patch.object(
+                fp4_utils, "FP4_GEMM_RUNNER_BACKEND", Fp4GemmRunnerBackend(backend)
+            ):
+                layer, w_dequant = _make_quantized_layer(n, k)
+                layer.quant_method.process_weights_after_loading(layer)
+            return layer, w_dequant
+
+        layer, w_dequant = build("flashinfer_cutedsl")
+        with set_batch_invariant_mode(True):
+            ref, _ = layer(x[:1])
+            for m in (1, 64, 257):
+                with self.subTest(m=m):
+                    out, _ = layer(x[:m])
+                    torch.testing.assert_close(out[:1], ref, rtol=0, atol=0)
+                    self.assertEqual(len(bi_kernels(layer, m)), 1)
+            self._assert_matches(layer, x, out, w_dequant)
+            with envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.override(False):
+                self.assertFalse(bi_kernels(layer, 257))
+
+        trtllm_layer, _ = build("flashinfer_trtllm")
+        with (
+            mock.patch.object(
+                fp4_utils,
+                "FP4_GEMM_RUNNER_BACKEND",
+                Fp4GemmRunnerBackend("flashinfer_trtllm"),
+            ),
+            set_batch_invariant_mode(True),
+        ):
+            self.assertFalse(bi_kernels(trtllm_layer, 257))
 
     def test_flashinfer_cutedsl(self):
         self._run_backend("flashinfer_cutedsl")
