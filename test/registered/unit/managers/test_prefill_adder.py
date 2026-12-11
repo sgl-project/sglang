@@ -972,7 +972,7 @@ class TestPrefillAdder(CustomTestCase):
                 else:
                     defer.assert_called_once_with(req, "mamba")
 
-    def _assert_swap(self, adder, running_batch, req, *, released):
+    def _assert_swap(self, adder, running_batch, req, *, released, align=None):
         """With the batch full, ``req``'s preemption releases only if
         ``released``."""
         admits = adder.preempt_after_matching(
@@ -980,7 +980,7 @@ class TestPrefillAdder(CustomTestCase):
             running_batch.retirer,
             min_victims=1,
             has_chunked_req=False,
-            truncation_align_size=None,
+            truncation_align_size=align,
         )
         self.assertEqual(admits, released)
         self.assertEqual(running_batch.retirer.retract.called, released)
@@ -1023,26 +1023,24 @@ class TestPrefillAdder(CustomTestCase):
                 kwargs = delayer.negotiate_should_allow_prefill.call_args.kwargs
                 self.assertEqual(kwargs["running_batch"], 0)
 
-    def test_preemption_releases_nothing_for_an_ignore_eos_chunk_of_no_tokens(self):
-        """An ignore-EOS chunk limit below the cut grid runs no chunk, so no one
-        is released for it."""
-        self.mock_tree_cache.disable = True
-        for grid in (64, 1):
-            with self.subTest(grid=grid):
+    def test_preemption_releases_nothing_for_a_chunk_of_no_tokens(self):
+        """A chunk limit below the cut alignment runs no chunk, so no one is
+        released for it."""
+        for align in (64, 1):
+            with self.subTest(align=align):
                 low = self.create_mock_req("low", priority=0, max_new_tokens=16)
                 low.origin_input_ids = list(range(4))
                 adder, running_batch = self._shared_preemption_adder(
                     [low], windows=False, total_bytes=8192
                 )
-                adder.memory_budget._decode_peak_fits = self._decodes_counted(1)
-                adder.mamba_chunk_grid, adder.strict_chunk_grid = grid, True
                 new_req = self.create_shared_req("new")
                 new_req.priority = 5
-                new_req.sampling_params.ignore_eos = True
                 new_req.full_untruncated_fill_ids = list(range(32))
                 new_req.origin_input_ids = list(range(32))
 
-                self._assert_swap(adder, running_batch, new_req, released=grid == 1)
+                self._assert_swap(
+                    adder, running_batch, new_req, released=align == 1, align=align
+                )
 
     def test_preemption_aborts_a_victim_that_cannot_resume(self):
         """A victim whose release finds no KV backup or rebuild is aborted, not
