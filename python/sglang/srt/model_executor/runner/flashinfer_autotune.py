@@ -267,9 +267,6 @@ def uses_flashinfer_managed_autotune_cache() -> bool:
     # Disabled reuse writes a fresh per-run JSON file instead.
     if not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
         return False
-    # MegaMoE's namespaced records need one writer per GPU file.
-    if get_exec().moe.moe_runner_backend == "flashinfer_megamoe":
-        return False
     # Multi-rank only on the layouts validated so far; elastic EP capacity counts as ranks.
     if get_parallel().max_world_size > 1 and not _managed_cache_covers_multi_rank():
         return False
@@ -543,12 +540,49 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     with torch.get_device_module(mr.device).stream(mr.forward_stream):
         with (
             tuning,
+            _megamoe_autotune(mr, managed=root is not None),
             autotune_dummy_run_mode(run_lm_head=run_lm_head),
             _profile_captures_on_current_stream(),
         ):
             yield
     torch.cuda.current_stream().wait_stream(mr.forward_stream)
     logger.info("FlashInfer autotune completed.")
+
+
+def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
+    """MegaMoE's per-capacity profiles, prepared on its first forward in a target pass.
+
+    Each capacity is tuned once per layer geometry, on a temporary layer. Its
+    knobs are kept with the tactics, in the managed store or the JSON cache,
+    so a restart builds no temporary layer.
+    """
+    mr = model_runner
+    if (
+        get_exec().moe.moe_runner_backend != "flashinfer_megamoe"
+        or mr.is_draft_worker
+        or "flashinfer_megamoe" in get_flashinfer_autotune_skip_ops()
+    ):
+        return empty_context()
+    from sglang.srt.layers.moe.flashinfer_megamoe_autotune import (
+        megamoe_autotune_context,
+    )
+
+    # The chunk size is already per DP rank. Prepare one prefill profile
+    # independently of the optional full-model EXTEND autotune pass.
+    prefill_num_tokens = (
+        max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+    )
+    return megamoe_autotune_context(
+        decode_num_tokens=max(
+            mr.max_decode_logits_rows(),
+            get_eager_max_batch_size(mr.max_running_requests)
+            * mr.decode_num_tokens_per_req(
+                num_draft_tokens=max_speculative_num_draft_tokens()
+            ),
+        ),
+        prefill_num_tokens=prefill_num_tokens,
+        managed=managed,
+    )
 
 
 @contextlib.contextmanager
@@ -579,10 +613,6 @@ def _json_cache_autotune(model_runner: ModelRunner):
     """Tune with this rank's JSON cache, loading it before and saving it after."""
     from flashinfer import autotune_v2
     from flashinfer.autotuner import AutoTuner, autotune
-
-    from sglang.srt.layers.moe.flashinfer_megamoe_autotune import (
-        megamoe_autotune_context,
-    )
 
     mr = model_runner
     cache_path = flashinfer_autotune_cache_path(mr)
@@ -617,27 +647,6 @@ def _json_cache_autotune(model_runner: ModelRunner):
             tuner._file_config_selections.clear()
     elif autotune_cache.is_file():
         tuner.load_configs(str(autotune_cache))
-    mega_context = empty_context()
-    if (
-        get_exec().moe.moe_runner_backend == "flashinfer_megamoe"
-        and not mr.is_draft_worker
-        and "flashinfer_megamoe" not in skip_ops
-    ):
-        # The chunk size is already per DP rank. Prepare one prefill profile
-        # independently of the optional full-model EXTEND autotune pass.
-        prefill_num_tokens = (
-            max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
-        )
-        mega_context = megamoe_autotune_context(
-            decode_num_tokens=max(
-                mr.max_decode_logits_rows(),
-                get_eager_max_batch_size(mr.max_running_requests)
-                * mr.decode_num_tokens_per_req(
-                    num_draft_tokens=max_speculative_num_draft_tokens()
-                ),
-            ),
-            prefill_num_tokens=prefill_num_tokens,
-        )
     with (
         _autotune_process_group(sync_group),
         autotune(
@@ -649,7 +658,6 @@ def _json_cache_autotune(model_runner: ModelRunner):
             ),
         ),
         autotune_v2(mode="tune", persistent_cache=False),
-        mega_context,
     ):
         yield
     if reuse_cache:
