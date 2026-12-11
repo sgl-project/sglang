@@ -1763,9 +1763,16 @@ class SchedulerDisaggregationPrefillMixin:
                 and req.kv_sent_on_transfer_info
                 and poll != KVPoll.Bootstrapping
             ):
-                # The event queued its send: the request is handled below as
-                # one in transfer, a failure included.
-                self.finish_bootstrap_after_send(req)
+                if (
+                    poll == KVPoll.WaitingForInput
+                    and req.disagg_kv_sender.consume_dropped_for_decode_prefix()
+                ):
+                    req.kv_sent_on_transfer_info = False
+                    req.disagg_kv_sender.reset_for_resend()
+                else:
+                    # The event queued its send: the request is handled below as
+                    # one in transfer, a failure included.
+                    self.finish_bootstrap_after_send(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -2004,10 +2011,14 @@ class SchedulerDisaggregationPrefillMixin:
     def send_kv_on_transfer_info(self: Scheduler, req: Req) -> None:
         """Build a parked request's last send now, on the scheduler thread; the
         KV manager holds it and queues it when decode's transfer info arrives.
-        Under deferred allocation decode holds no prefix, and startup admits no
-        write-through prefill cache, so finalize's second checkpoint is not needed."""
+        If decode reports a non-zero cached prefix, the speculative zero-prefix
+        send is dropped and rebuilt on the scheduler thread with that prefix."""
         self.disagg_prefill_bootstrap_queue.init_sender(req, decode_prefix_len=0)
-        self.send_kv(req)
+        req.disagg_kv_sender.set_speculative_zero_prefix(True)
+        try:
+            self.send_kv(req)
+        finally:
+            req.disagg_kv_sender.set_speculative_zero_prefix(False)
         req.kv_sent_on_transfer_info = True
 
     def finish_bootstrap_after_send(self: Scheduler, req: Req) -> None:

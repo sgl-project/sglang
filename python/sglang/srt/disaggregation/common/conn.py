@@ -258,12 +258,66 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held")
+    __slots__ = ("queued", "finished", "held", "dropped_for_decode_prefix")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        self.dropped_for_decode_prefix = False
+
+
+_DEFERRED_ALLOCATION_STATE_TYPES = frozenset(
+    {
+        StateType.DSA,
+        StateType.DSA_TAIL,
+        StateType.MINIMAX_INDEX_K,
+        StateType.MINIMAX_DENSE_KV,
+        StateType.SWA,
+        StateType.SWA_RING,
+        StateType.DSV4_REQUEST_STATE,
+        StateType.REQUEST_ROW,
+        StateType.MAMBA,
+        StateType.DRAFT_RING,
+        StateType.CORRECTOR_RING,
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.BLOCK_SCALE,
+        StateType.BLOCK_SCALE_SWA,
+    }
+)
+
+
+def check_deferred_allocation_state_types(
+    state_types, prefill_pp_size: int = 1
+) -> None:
+    """Reject state pools unsupported by deferred decode allocation.
+
+    ``prefill_pp_size`` is the pipeline-stage count of a prefill worker, and 1
+    for a decode worker.
+    """
+    unsupported = [
+        state.value if isinstance(state, StateType) else str(state)
+        for state in state_types
+        if state not in _DEFERRED_ALLOCATION_STATE_TYPES
+    ]
+    if unsupported:
+        raise ValueError(
+            "Deferred decode allocation does not support state pool(s): "
+            f"{', '.join(sorted(set(unsupported)))}"
+        )
+    if (
+        prefill_pp_size > 1
+        and StateType.MINIMAX_DENSE_KV in state_types
+        and StateType.MINIMAX_INDEX_K not in state_types
+    ):
+        raise ValueError(
+            "Deferred decode allocation cannot serve a prefill pipeline stage "
+            "that holds only dense MiniMax layers: its state pools do not "
+            "match the single-stage decode worker this policy requires. "
+            "Change the layer partition so every pipeline stage has a sparse "
+            "layer, or use one pipeline stage."
+        )
 
 
 class CommonKVManager(BaseKVManager):
@@ -463,11 +517,14 @@ class CommonKVManager(BaseKVManager):
         self.defer_decode_allocation = defers_decode_allocation()
         self.deferred_bootstrap = None
         if self.defer_decode_allocation:
-            if any(state != StateType.DSA for state in args.state_types):
-                raise ValueError(
-                    "Deferred decode allocation currently supports "
-                    "full-attention and DSA KV pools only"
-                )
+            check_deferred_allocation_state_types(
+                args.state_types,
+                prefill_pp_size=(
+                    self.pp_size
+                    if disaggregation_mode == DisaggregationMode.PREFILL
+                    else 1
+                ),
+            )
             if disaggregation_mode == DisaggregationMode.PREFILL:
                 self.deferred_bootstrap = DeferredBootstrap(
                     envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
@@ -779,9 +836,21 @@ class CommonKVManager(BaseKVManager):
         room = kv_chunk.room
         record = (self._send_records or {}).get(room)
         holding = record is not None and record.held is not None
-        if not holding and self.request_status.get(room) != KVPoll.Bootstrapping:
+        if (
+            not holding
+            and not kv_chunk.speculative_zero_prefix
+            and self.request_status.get(room) != KVPoll.Bootstrapping
+        ):
             return False
         with self._status_lock:
+            status = self.request_status.get(room, KVPoll.Failed)
+            if status == KVPoll.Failed:
+                return True
+            if kv_chunk.speculative_zero_prefix and status != KVPoll.Bootstrapping:
+                if self.req_to_decode_prefix_len.get(room, 0) > 0:
+                    self.send_record(room).dropped_for_decode_prefix = True
+                    return True
+                return False
             record = self.send_record(room)
             if record.held is None:
                 record.held = []
@@ -804,8 +873,16 @@ class CommonKVManager(BaseKVManager):
             if status == KVPoll.Bootstrapping:
                 return
             held, record.held = record.held, None
+            if status == KVPoll.Failed:
+                return
+            if self.req_to_decode_prefix_len.get(room, 0) > 0 and any(
+                chunk.speculative_zero_prefix for chunk in held
+            ):
+                record.queued -= len(held)
+                record.dropped_for_decode_prefix = True
+                return
             # A dummy rank concludes without transfer info.
-            if status == KVPoll.Failed or room not in self.transfer_infos:
+            if room not in self.transfer_infos:
                 return
             for kv_chunk in held:
                 self._queue_transfer_chunk(kv_chunk)
@@ -2878,6 +2955,7 @@ class CommonKVSender(BaseKVSender):
         self.curr_idx = 0
         self.init_time: Optional[float] = None
         self._readiness_time: Optional[float] = None
+        self._speculative_zero_prefix = False
         self._owns_bootstrap_room = True
         if mgr.deferred_bootstrap is not None:
             room_state = mgr.deferred_bootstrap.open(bootstrap_room, self)
@@ -2969,6 +3047,26 @@ class CommonKVSender(BaseKVSender):
             )
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         return decode_prefix_len
+
+    def set_speculative_zero_prefix(self, enabled: bool) -> None:
+        self._speculative_zero_prefix = enabled
+
+    def consume_dropped_for_decode_prefix(self) -> bool:
+        with self.kv_mgr._status_lock:
+            records = self.kv_mgr._send_records
+            if records is None:
+                return False
+            record = records.get(self.bootstrap_room)
+            if record is None or not record.dropped_for_decode_prefix:
+                return False
+            record.dropped_for_decode_prefix = False
+            return True
+
+    def reset_for_resend(self) -> None:
+        self.curr_idx = 0
+        self._transfer_num_kv_indices = 0
+        self._transfer_num_state_indices = 0
+        self._transfer_start_time = None
 
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
@@ -3075,6 +3173,9 @@ class CommonKVSender(BaseKVSender):
         # source KV.
         wait_event = self._next_send_wait_event
         self._next_send_wait_event = None
+        extra_kwargs = (
+            {"speculative_zero_prefix": True} if self._speculative_zero_prefix else {}
+        )
         self.kv_mgr.add_transfer_request(
             self.bootstrap_room,
             kv_indices,
@@ -3089,6 +3190,7 @@ class CommonKVSender(BaseKVSender):
             wait_event=wait_event,
             indices_event=indices_event,
             trace_ctx=self.trace_ctx.copy_for_thread(),
+            **extra_kwargs,
         )
         self._record_transfer_indices(kv_indices, state_indices)
 

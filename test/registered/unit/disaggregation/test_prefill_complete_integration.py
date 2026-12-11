@@ -11,12 +11,16 @@ from unittest.mock import MagicMock, Mock, call, patch
 import numpy as np
 import torch
 
+from sglang.srt.arg_groups.pd_disaggregation_hook import (
+    _validate_deferred_decode_allocation,
+)
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     KVTransferError,
     PrefillServerInfo,
+    check_deferred_allocation_state_types,
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -33,6 +37,7 @@ from sglang.srt.disaggregation.prefill import (
     SchedulerDisaggregationPrefillMixin,
 )
 from sglang.srt.disaggregation.utils import (
+    StateType,
     TransferBackend,
     poll_and_all_reduce_prefill_pp_sections,
 )
@@ -120,7 +125,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.local_ip, mgr.rank_port = ip, port
-        mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
+        mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[], page_size=1)
         mgr.request_status = {}
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
@@ -702,7 +707,7 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
         scheduler.send_kv = Mock(
             side_effect=lambda r: r.disagg_kv_sender.send(
-                np.arange(len(r.origin_input_ids), dtype=np.int32)
+                np.arange(r.start_send_idx, len(r.origin_input_ids), dtype=np.int32)
             )
         )
         return scheduler, req
@@ -1796,6 +1801,144 @@ class TestAllocationIntegration(CustomTestCase):
         ):
             receiver = self.receiver(policy="prefill_complete")
             self.assertEqual(receiver.poll(), KVPoll.Failed)
+
+    def test_send_on_transfer_info_drops_held_chunk_on_nonzero_decode_prefix(self):
+        """A held speculative zero-prefix send is dropped when decode reports a
+        cached prefix, and rebuilt with the suffix on the scheduler thread."""
+        sender, _ = self.sender(), self.receiver()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        scheduler, req = self.scheduler_with_parked_req(sender)
+        scheduler.send_kv_on_transfer_info(req)
+        self.assertEqual(puts, [])
+
+        self.receive_on_bootstrap_thread(self.prefill, [*TRANSFER_INFO, b"1"])
+        self.assertEqual(puts, [])
+        self.assertEqual(self.prefill.send_counts(1), (0, 0))
+
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        self.assertEqual(req.start_send_idx, 1)
+        self.assertEqual(req.disagg_decode_prefix_len, 1)
+        self.assertEqual(len(puts), 1)
+        chunk, _ = puts[0]
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [1])
+        self.assertTrue(chunk.is_last_chunk)
+        self.assertFalse(chunk.speculative_zero_prefix)
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
+        self.assertEqual(scheduler.send_kv.call_count, 2)
+
+    def test_send_on_transfer_info_drops_late_speculative_send_on_nonzero_decode_prefix(
+        self,
+    ):
+        """Under prefill_start, TransferInfo with decode_prefix_len > 0 can
+        arrive before send_kv_on_transfer_info; the speculative zero-prefix
+        send must not be enqueued directly."""
+        sender, _ = self.sender(), self.receiver()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        scheduler, req = self.scheduler_with_parked_req(sender)
+
+        self.receive_on_bootstrap_thread(self.prefill, [*TRANSFER_INFO, b"1"])
+        scheduler.send_kv_on_transfer_info(req)
+        self.assertEqual(puts, [])
+        self.assertEqual(self.prefill.send_counts(1), (0, 0))
+
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        self.assertEqual(req.disagg_decode_prefix_len, 1)
+        self.assertEqual(len(puts), 1)
+        chunk, _ = puts[0]
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [1])
+        self.assertFalse(chunk.speculative_zero_prefix)
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
+        self.assertEqual(scheduler.send_kv.call_count, 2)
+
+    def test_send_on_transfer_info_keeps_late_speculative_send_on_zero_decode_prefix(
+        self,
+    ):
+        """When TransferInfo arrives early with decode_prefix_len == 0, the
+        speculative zero-prefix send is enqueued immediately without rebuild."""
+        sender, _ = self.sender(), self.receiver()
+        self.flush()
+        puts = self.transfer_queue_puts(self.prefill)
+        scheduler, req = self.scheduler_with_parked_req(sender)
+
+        self.receive_on_bootstrap_thread(self.prefill, [*TRANSFER_INFO, b"0"])
+        scheduler.send_kv_on_transfer_info(req)
+        self.assertEqual(len(puts), 1)
+        chunk, _ = puts[0]
+        self.assertEqual(chunk.prefill_kv_indices.tolist(), [0, 1])
+        self.assertEqual(self.prefill.send_counts(1), (1, 0))
+
+        self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+        self.assertFalse(req.pending_bootstrap)
+        scheduler.send_kv.assert_called_once_with(req)
+        self.assertEqual(len(puts), 1)
+
+
+class TestDeferredAllocationStateTypes(CustomTestCase):
+    def test_allowed_gpu_state_types_including_dsv4_and_hybrid_pools(self):
+        allowed_groups = [
+            (),
+            (StateType.DSA,),
+            (StateType.DSA, StateType.DSA_TAIL),
+            (
+                StateType.SWA,
+                StateType.SWA_RING,
+                StateType.DSV4_REQUEST_STATE,
+                StateType.REQUEST_ROW,
+            ),
+            (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV),
+            (StateType.MAMBA,),
+            (StateType.DRAFT_RING, StateType.CORRECTOR_RING),
+            (StateType.QSA_PENDING, StateType.QSA_COMPRESSED),
+            (StateType.BLOCK_SCALE, StateType.BLOCK_SCALE_SWA),
+        ]
+        for state_types in allowed_groups:
+            with self.subTest(state_types=state_types):
+                check_deferred_allocation_state_types(state_types, prefill_pp_size=1)
+
+    def test_rejects_npu_only_and_unknown_state_types(self):
+        with self.assertRaises(ValueError):
+            check_deferred_allocation_state_types(
+                (StateType.DSV4_C128,), prefill_pp_size=1
+            )
+        with self.assertRaises(ValueError):
+            check_deferred_allocation_state_types(("unknown_state",), prefill_pp_size=1)
+
+    def test_minimax_dense_only_stage_rejected_under_prefill_pp(self):
+        check_deferred_allocation_state_types(
+            (StateType.MINIMAX_DENSE_KV,), prefill_pp_size=1
+        )
+        check_deferred_allocation_state_types(
+            (StateType.MINIMAX_INDEX_K, StateType.MINIMAX_DENSE_KV), prefill_pp_size=2
+        )
+        with self.assertRaises(ValueError):
+            check_deferred_allocation_state_types(
+                (StateType.MINIMAX_DENSE_KV,), prefill_pp_size=2
+            )
+
+    def test_decode_radix_cache_allowed_while_decode_hicache_and_hisparse_rejected(
+        self,
+    ):
+        for policy in ("prefill_complete", "prefill_start"):
+            base = dict(
+                model_path="dummy",
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="mooncake",
+                disaggregation_decode_allocation_policy=policy,
+                disaggregation_decode_enable_radix_cache=True,
+            )
+            _validate_deferred_decode_allocation(ServerArgs(**base))
+            with self.assertRaises(ValueError):
+                _validate_deferred_decode_allocation(
+                    ServerArgs(**{**base, "enable_hierarchical_cache": True})
+                )
+            with self.assertRaises(ValueError):
+                _validate_deferred_decode_allocation(
+                    ServerArgs(**{**base, "enable_hisparse": True})
+                )
 
 
 if __name__ == "__main__":

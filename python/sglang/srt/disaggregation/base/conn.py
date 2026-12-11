@@ -258,6 +258,15 @@ class BaseKVSender(ABC):
     def pop_decode_prefix_len(self) -> int:
         return 0
 
+    def set_speculative_zero_prefix(self, enabled: bool) -> None:
+        pass
+
+    def consume_dropped_for_decode_prefix(self) -> bool:
+        return False
+
+    def reset_for_resend(self) -> None:
+        pass
+
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:
         """Return backend-specific transfer metrics for this sender."""
