@@ -16,7 +16,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=60, stage="base-b", runner_config="2-gpu-large")
 
 
-def _worker(rank, store, isolated):
+def _worker(rank, store, isolated, unsafe_ipc=False):
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "0,1").split(",")
     if isolated:
         os.environ["CUDA_VISIBLE_DEVICES"] = visible[rank]
@@ -76,7 +76,11 @@ def _worker(rank, store, isolated):
     with patch("sglang.srt.runtime_context.get_parallel", return_value=parallel):
         assert ap.kda_cp_async_tp_enabled(), "eligible layout must work by default"
         expected = reference()  # NCCL works even with rank-local cuda:0.
-        if isolated:
+        if unsafe_ipc:
+            # Only one rank has an unsafe rendezvous path. Both ranks must
+            # reject overlap before any symmetric-memory allocation/rendezvous.
+            os.environ["TMPDIR"] = "/" + "x" * 128 if rank == 0 else "/tmp"
+        if isolated or unsafe_ipc:
             with patch(
                 "torch.distributed._symmetric_memory.get_symm_mem_workspace",
                 side_effect=AssertionError("unsupported group used symmetric memory"),
@@ -117,17 +121,20 @@ class TestKdaAsyncProjection(unittest.TestCase):
         if torch.cuda.device_count() < 2:
             self.skipTest("requires two CUDA GPUs")
 
-    def _run(self, isolated):
+    def _run(self, isolated, unsafe_ipc=False):
         with tempfile.TemporaryDirectory() as directory:
             mp.spawn(
                 _worker,
-                args=(os.path.join(directory, "store"), isolated),
+                args=(os.path.join(directory, "store"), isolated, unsafe_ipc),
                 nprocs=2,
                 join=True,
             )
 
     def test_per_process_visibility_fallback(self):
         self._run(True)
+
+    def test_one_rank_long_tmpdir_collective_fallback(self):
+        self._run(False, unsafe_ipc=True)
 
     def test_eager_and_changed_input_graph_replay(self):
         self._run(False)

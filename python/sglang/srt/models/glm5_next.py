@@ -643,6 +643,8 @@ class Glm5NextLinearAttention(nn.Module):
         head_parallel_group = linear_attn_parallel_group()
 
         self.hidden_size = hidden_size
+        # Bound from the attention stage declaration after boundary planning.
+        self.kda_cp_async_input_gather = False
         self.config = config
         self.head_dim = config.linear_attn_config["head_dim"]
         self.num_heads = config.linear_attn_config["num_heads"]
@@ -992,7 +994,7 @@ class Glm5NextLinearAttention(nn.Module):
 
         gathered_rows = hidden_states.shape[0]
         projected_states = None
-        if kda_cp_async_tp_enabled() and is_interleave_extend(forward_batch):
+        if self.kda_cp_async_input_gather and is_interleave_extend(forward_batch):
             gathered_rows *= get_parallel().attn_cp_size
             weight = self.kda_cp_async_projection_weight()
             if weight is not None:
@@ -1190,6 +1192,10 @@ class Glm5NextDecoderLayer(nn.Module):
             cp_moe_fp8_transport=cp_moe_fp8_transport,
             moe=self.mlp,
         )
+        if self.is_linear_attn:
+            # Reuse the boundary's ownership decision; decode must not query
+            # the CP topology in each KDA layer on every token.
+            self.self_attn.kda_cp_async_input_gather = attn.gathers_attn_cp_input
         self.attn_boundary, self.ffn_boundary = append_stages(
             (
                 attn,

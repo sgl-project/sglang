@@ -9,6 +9,7 @@ reserves its symmetric workspace before capture only for eligible graph buckets.
 import logging
 import os
 import socket
+import sys
 
 import torch
 
@@ -21,11 +22,38 @@ _CAPTURE_LOGGED = False
 logger = logging.getLogger(__name__)
 
 
+def _ipc_rendezvous_directory():
+    """Mirror PyTorch IpcChannel's directory selection, without opening sockets.
+
+    Linux sockaddr_un.sun_path has 108 bytes including the terminating NUL.
+    Budget ten digits for any peer's pid, since send_fd also constructs the
+    destination path. Do not use tempfile.gettempdir(): its fallback/normalizing
+    behavior differs from PyTorch's first-present environment lookup.
+    """
+    directory = next(
+        (
+            os.environ[name]
+            for name in ("TMPDIR", "TMP", "TEMP", "TEMPDIR")
+            if name in os.environ
+        ),
+        "/tmp",
+    )
+    if (
+        sys.platform != "linux"
+        or not os.path.isabs(directory)
+        or "\0" in directory
+        or len(os.fsencode(directory + "/symm_mem-2147483647")) >= 108
+    ):
+        return None
+    return directory
+
+
 def _compatible_group(reports):
-    """Require the same CUDA ordinal namespace and peer access on every rank."""
+    """Require peer access, a shared CUDA namespace and safe IPC paths."""
     devices = [r[2] for r in reports]
     return (
-        all(r[4] for r in reports)
+        all(r[4] and r[5] is not None for r in reports)
+        and len({r[5] for r in reports}) == 1
         and len({r[0] for r in reports}) == 1
         and len({r[1] for r in reports}) == 1
         and len(set(devices)) == len(devices)
@@ -62,6 +90,7 @@ def _group_supported(device, projection_eligible=True):
         device,
         peers,
         projection_eligible and not envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get(),
+        _ipc_rendezvous_directory(),
     )
     reports = [None] * get_parallel().attn_cp_size
     torch.distributed.all_gather_object(reports, report, group=group.cpu_group)

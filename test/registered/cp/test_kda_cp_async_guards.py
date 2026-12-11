@@ -82,7 +82,10 @@ class TestKdaAsyncGuards(unittest.TestCase):
         self.assertIsNone(Glm5NextLinearAttention.kda_cp_async_projection_weight(layer))
 
     def test_uniform_capability_decision(self):
-        good = [("host", "0,1", 0, {0, 1}, True), ("host", "0,1", 1, {0, 1}, True)]
+        good = [
+            ("host", "0,1", 0, {0, 1}, True, "/tmp"),
+            ("host", "0,1", 1, {0, 1}, True, "/tmp"),
+        ]
         self.assertTrue(ap._compatible_group(good))
         for index, value in [
             (0, "other-host"),
@@ -90,6 +93,8 @@ class TestKdaAsyncGuards(unittest.TestCase):
             (2, 0),
             (3, {1}),
             (4, False),
+            (5, None),
+            (5, "/other-tmp"),
         ]:
             bad = list(good)
             report = list(bad[1])
@@ -100,7 +105,10 @@ class TestKdaAsyncGuards(unittest.TestCase):
 
     def test_isolated_device_namespace_collectively_falls_back_and_caches(self):
         def gather(reports, local, group):
-            reports[:] = [("host", "0", 0, {0}, False), ("host", "1", 0, {0}, False)]
+            reports[:] = [
+                ("host", "0", 0, {0}, False, "/tmp"),
+                ("host", "1", 0, {0}, False, "/tmp"),
+            ]
 
         with (
             patch("torch.cuda.device_count", return_value=1),
@@ -118,6 +126,87 @@ class TestKdaAsyncGuards(unittest.TestCase):
             self.assertFalse(ap._group_supported(0))
             collective.assert_called_once()
             enable.assert_not_called()
+
+    def test_ipc_directory_matches_pytorch_environment_precedence(self):
+        with patch.object(ap.sys, "platform", "linux"):
+            for environ, expected in (
+                ({}, "/tmp"),
+                ({"TMP": "/tmp2", "TEMP": "/tmp3"}, "/tmp2"),
+                ({"TEMP": "/tmp3", "TEMPDIR": "/tmp4"}, "/tmp3"),
+                ({"TEMPDIR": "/tmp4"}, "/tmp4"),
+                ({"TMPDIR": "/first", "TMP": "/second"}, "/first"),
+                ({"TMPDIR": "", "TMP": "/second"}, None),
+                ({"TMPDIR": "relative"}, None),
+                ({"TMPDIR": "/" + "a" * 87}, None),
+                ({"TMPDIR": "/" + "a" * 86}, "/" + "a" * 86),
+                ({"TMPDIR": "/" + "é" * 45}, None),
+            ):
+                with (
+                    self.subTest(environ=environ),
+                    patch.dict(ap.os.environ, environ, clear=True),
+                ):
+                    self.assertEqual(ap._ipc_rendezvous_directory(), expected)
+
+    def test_one_rank_with_unsafe_ipc_directory_disables_whole_group(self):
+        def gather(reports, local, group):
+            reports[:] = [local, (local[0], local[1], 1, {0, 1}, True, None)]
+
+        with (
+            patch("torch.cuda.device_count", return_value=2),
+            patch("torch.cuda.can_device_access_peer", return_value=True),
+            patch.object(ap, "_ipc_rendezvous_directory", return_value="/tmp"),
+            patch.object(
+                ap.envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS, "get", return_value=False
+            ),
+            patch("torch.distributed.all_gather_object", side_effect=gather),
+        ):
+            self.assertFalse(ap._group_supported(0))
+            self.assertFalse(ap._GROUP_CAPABILITY[(0, "test")])
+
+    def test_unsafe_ipc_directory_prevents_graph_workspace_allocation(self):
+        def gather(reports, local, group):
+            reports[:] = [local, (local[0], local[1], 1, {0, 1}, True, "/tmp")]
+
+        with (
+            patch.object(ap, "kda_cp_async_tp_enabled", return_value=True),
+            patch("torch.cuda.device"),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.device_count", return_value=2),
+            patch("torch.cuda.can_device_access_peer", return_value=True),
+            patch.object(ap, "_ipc_rendezvous_directory", return_value=None),
+            patch("torch.distributed.all_gather_object", side_effect=gather),
+            patch(
+                "torch.distributed._symmetric_memory.get_symm_mem_workspace"
+            ) as allocate,
+        ):
+            ap.prepare_kda_cp_async_graph(4096, 128, "cuda:0")
+            allocate.assert_not_called()
+            self.assertFalse(ap._GRAPH_WORKSPACE_CAPACITY)
+
+    def test_eager_decode_does_not_query_async_tp_topology(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.glm5_next import Glm5NextLinearAttention
+
+        class ReachedProjection(Exception):
+            pass
+
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        layer = SimpleNamespace(
+            kda_cp_async_input_gather=True,
+            do_fuse_qkvbfg=True,
+            forward_qkvbfg_fused=Mock(side_effect=ReachedProjection),
+        )
+        with (
+            patch.object(ap, "kda_cp_async_tp_enabled", side_effect=AssertionError),
+            patch(
+                "sglang.srt.runtime_context.get_parallel", side_effect=AssertionError
+            ),
+            patch(
+                "sglang.srt.models.glm5_next.get_parallel", side_effect=AssertionError
+            ),
+            self.assertRaises(ReachedProjection),
+        ):
+            Glm5NextLinearAttention.forward(layer, torch.empty(1, 128), batch)
 
     def test_unprepared_capture_does_not_start_collective(self):
         with (
