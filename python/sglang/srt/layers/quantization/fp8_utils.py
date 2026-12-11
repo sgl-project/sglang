@@ -3510,7 +3510,12 @@ def apply_fp8_linear(
             qinput, x_scale = static_quant_fp8(
                 input_2d,
                 input_scale,
-                repeat_scale=channelwise_cutlass and not native_scalar_a_scale,
+                repeat_scale=(channelwise_cutlass and not native_scalar_a_scale)
+                or (
+                    _is_xpu
+                    and use_per_token_if_dynamic
+                    and weight_scale.numel() == weight.shape[1]
+                ),
             )
         else:
             # default use per-token quantization if dynamic
