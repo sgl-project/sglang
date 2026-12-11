@@ -661,6 +661,11 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         page_size = model_runner.page_size
         if page_size <= 128:
             return page_size
+        if model_runner.runner_ids.is_translating:
+            raise ValueError(
+                f"trtllm_mha cannot read {page_size}-token pages from a unified "
+                "KV pool. Drop --enable-unified-memory."
+            )
         if getattr(model_runner.token_to_kv_pool, "use_hnd", False):
             raise ValueError(
                 f"trtllm_mha reads {page_size}-token pages as 64-token pages, "
