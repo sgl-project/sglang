@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/paged_attn/gfx950_decode.py at 3f8e042fe (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/paged_attn/gfx950_decode.py at 6f4f919e0 (MIT); see kernels/README.md.
 """gfx950 paged-attention decode behind ``tlx.ops.paged_attention_decode``.
 
 Two-phase split-K decode, ported from the algorithm in ROCm/aiter
@@ -1147,6 +1147,7 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
     # and from 16 sequence x KV-head programs a 256-key tile with ~512 programs beats the 64-key, 3-stage plan (tuned on
     # MI350X, page 16, contexts 2K-30K under a 32K plan bound, batch 1-64).
     progs = num_seqs * num_kv_heads
+    window_spans = False
     fp8_direct = (direct_kv is None and key_cache.dtype == torch.float8_e4m3fn and kv_layout == "NHD" and not cache_5d
                   and head_dim == 64 and query_length == 1 and num_kv_heads <= 2 and not streaming_kv
                   and not gluon_compat and block_n is None and (sliding_window or progs >= 16))
@@ -1154,6 +1155,13 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
         auto_direct = False
         direct_kv = True
         block_n, kv_stages = (128, 2) if sliding_window and progs <= 16 else (256, 1)
+        # From 32 to 192 programs a window of up to 33 spans of 256 keys splits into those spans, so no split ends in a
+        # short tail tile, and from 96 programs walks them in 128-key tiles (tuned on MI350X at windows 2047-8191,
+        # batch 16-96; from 128 sequences the ~512-program plan below is faster).
+        window_keys = max_pages * page_size if max_context_len is None else min(max_context_len, max_pages * page_size)
+        window_spans = bool(sliding_window and 32 <= progs <= 192 and num_splits is None and window_keys <= 33 * 256)
+        if window_spans and progs >= 96:
+            block_n = 128
     elif auto_direct:
         direct_kv = True
         if num_kv_heads > 2:
@@ -1195,6 +1203,8 @@ def get_pa_decode_config(query, key_cache, value_cache, block_tables, query_leng
             num_splits = 32
         elif small_verify:
             num_splits = min(128, _next_pow2(512 // (num_seqs * num_kv_heads)))
+        elif window_spans:
+            num_splits = -(-window_keys // 256)
         elif fp8_direct:
             # ~512 programs and none walking more than ~64 tiles; a window caps this at one tile per split below.
             ctx_keys = max_pages * page_size if max_context_len is None else min(max_context_len, max_pages * page_size)
