@@ -319,14 +319,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     )
                 logger.info(
                     "Rejection sampling with a reduced draft vocabulary "
-                    f"({self.hot_token_id.shape[0]} -> {self.target_vocab_size}): q is "
-                    "scattered onto the target vocab through the d2t map, so non-hot "
-                    "target tokens are never proposed and keep their full target "
-                    "probability in the residual."
+                    f"({self.hot_token_id.shape[0]} -> {self.target_vocab_size}): q "
+                    "stays compact and is read through the static target-to-draft "
+                    "vocab map, so non-hot target tokens are never proposed and keep "
+                    "their full target probability in the residual."
                 )
 
     def _init_draft_probs_vocab_scatter(self) -> None:
         self.target_vocab_size = self.target_worker.model_config.vocab_size
+        self.target_to_draft_vocab_map: Optional[torch.Tensor] = None
         if self.hot_token_id is None:
             self.draft_probs_need_vocab_scatter = False
             return
@@ -338,6 +339,25 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 torch.arange(self.target_vocab_size, device=self.hot_token_id.device),
             )
         )
+        if self.draft_probs_need_vocab_scatter and not _is_npu:
+            # Static inverse map consumed by the verify kernel, so a compact q of
+            # width V_draft can be read at target-vocab indices without scattering.
+            vocab_map = torch.full(
+                (self.target_vocab_size,),
+                -1,
+                dtype=torch.int32,
+                device=self.hot_token_id.device,
+            )
+            vocab_map.index_copy_(
+                0,
+                self.hot_token_id,
+                torch.arange(
+                    self.hot_token_id.numel(),
+                    dtype=torch.int32,
+                    device=self.hot_token_id.device,
+                ),
+            )
+            self.target_to_draft_vocab_map = vocab_map
 
     @property
     def draft_probs_vocab_size(self) -> int:
@@ -833,6 +853,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             draft_tokens,
             draft_probs,
             target_worker=self.target_worker,
+            draft_probs_vocab_map=(
+                self.target_to_draft_vocab_map
+                if draft_probs is not None
+                and draft_probs.shape[-1] != self.target_vocab_size
+                else None
+            ),
             topk=self.topk,
             num_steps=self.speculative_num_steps,
             num_draft_tokens=self.speculative_num_draft_tokens,
@@ -1045,13 +1071,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 score_list, token_list, parents_list, self.speculative_num_draft_tokens
             )
 
-        draft_probs = self._build_verify_draft_probs(draft_probs_list, draft_tokens)
+        draft_probs = self._build_verify_draft_probs(
+            draft_probs_list, draft_tokens, allow_compact_vocab=True
+        )
         return parent_list, top_scores_index, draft_tokens, draft_probs
 
     def _build_verify_draft_probs(
         self,
         draft_probs_list: Optional[List[torch.Tensor]],
         draft_tokens: torch.Tensor,
+        *,
+        allow_compact_vocab: bool = False,
     ) -> Optional[torch.Tensor]:
         """Stack per-step q and align it with chain slots for verification.
 
@@ -1063,6 +1093,32 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return None
         draft_probs = torch.stack(draft_probs_list, dim=1)
         if not self.draft_probs_need_vocab_scatter:
+            return draft_probs
+        if (
+            allow_compact_vocab
+            and getattr(self, "target_to_draft_vocab_map", None) is not None
+        ):
+            # Keep the compact [bs, steps, V_draft] layout: the verify kernel
+            # indexes it through the static target-to-draft map instead, which
+            # avoids a [bs, steps, V_target] fp32 materialization + clone.
+            draft_probs = draft_probs.to(torch.float32)
+            if envs.SGLANG_ENABLE_ASYNC_ASSERT.get():
+                vocab_map = self.target_to_draft_vocab_map
+                draft_cols = vocab_map[draft_tokens.to(torch.int64)]
+                safe_cols = draft_cols.clamp(min=0).to(torch.int64).unsqueeze(-1)
+                gathered_q = draft_probs.gather(-1, safe_cols)
+                proposed_q = torch.where(
+                    draft_cols.unsqueeze(-1) >= 0,
+                    gathered_q,
+                    torch.zeros_like(gathered_q),
+                )
+                has_mass = draft_probs.sum(-1, keepdim=True) > 0
+                maybe_assert_async(
+                    ((proposed_q > 0) | ~has_mass).all(),
+                    "draft_forward: q == 0 on a proposed draft token; draft_probs "
+                    "rows are misaligned with the chain slots or the d2t vocab map "
+                    "is wrong",
+                )
             return draft_probs
         draft_probs = scatter_draft_probs_to_target_vocab(
             draft_probs, self.hot_token_id, self.target_vocab_size

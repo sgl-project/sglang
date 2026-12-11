@@ -129,5 +129,93 @@ def test_scratch_is_never_replaced_and_counters_return_to_zero(monkeypatch):
     assert int(arrived.max()) == 0
 
 
+@pytest.mark.skipif(DEVICE == "cpu", reason="needs CUDA")
+@pytest.mark.parametrize(
+    "batch,mode",
+    [(1, "split"), (7, "classic"), (7, "block_verify"), (128, "block_verify")],
+)
+@pytest.mark.parametrize(
+    "slots,vocab,draft_vocab", [(2, 4096, 1024), (5, 129280, 32000)]
+)
+def test_compact_vocab_map_matches_scattered_bitwise(
+    batch, slots, vocab, draft_vocab, mode
+):
+    """Compact [B, S-1, V_draft] q + int32 [V_target] map must match scattered q bit-for-bit."""
+    from sglang.srt.speculative.spec_utils import scatter_draft_probs_to_target_vocab
+
+    g = torch.Generator(device=DEVICE).manual_seed(
+        batch * 1009 + slots * 37 + vocab % 97
+    )
+    hot_token_id = (
+        torch.randperm(vocab, device=DEVICE, generator=g)[:draft_vocab]
+        .sort()
+        .values.long()
+    )
+    vocab_map = torch.full((vocab,), -1, dtype=torch.int32, device=DEVICE)
+    vocab_map.index_copy_(
+        0,
+        hot_token_id,
+        torch.arange(draft_vocab, dtype=torch.int32, device=DEVICE),
+    )
+
+    target = torch.rand((batch, slots, vocab), device=DEVICE, generator=g)
+    target /= target.sum(-1, keepdim=True)
+    draft_compact = torch.rand(
+        (batch, slots - 1, draft_vocab), device=DEVICE, generator=g
+    )
+    draft_compact /= draft_compact.sum(-1, keepdim=True)
+    draft_scattered = scatter_draft_probs_to_target_vocab(
+        draft_compact, hot_token_id, vocab
+    )
+
+    hot_choices = torch.randint(
+        0, draft_vocab, (batch, slots), dtype=torch.int64, device=DEVICE, generator=g
+    )
+    candidates = hot_token_id[hot_choices]
+    coins = torch.rand((batch, slots), device=DEVICE, generator=g)
+    final_coins = torch.rand((batch,), device=DEVICE, generator=g)
+    indices = torch.arange(batch * slots, device=DEVICE, dtype=torch.int64).view(
+        batch, slots
+    )
+
+    def run_variant(q, vmap):
+        predicts = torch.full((batch * slots,), -1, dtype=torch.int32, device=DEVICE)
+        accepted = torch.full((batch, slots), -1, dtype=torch.int32, device=DEVICE)
+        lengths = torch.empty(batch, dtype=torch.int32, device=DEVICE)
+        original = reject_sampling._should_split_final_sampling
+        if mode == "classic":
+            reject_sampling._should_split_final_sampling = lambda *a: False
+        elif mode == "split":
+            reject_sampling._should_split_final_sampling = lambda *a: original(*a)
+        try:
+            chain_speculative_sampling_triton(
+                predicts,
+                accepted,
+                lengths,
+                candidates,
+                indices,
+                None,
+                None,
+                coins,
+                final_coins,
+                target,
+                q,
+                1.0,
+                1.0,
+                True,
+                block_verification=(mode == "block_verify"),
+                draft_probs_vocab_map=vmap,
+            )
+        finally:
+            reject_sampling._should_split_final_sampling = original
+        torch.cuda.synchronize()
+        return predicts, accepted, lengths
+
+    ref = run_variant(draft_scattered, None)
+    got = run_variant(draft_compact, vocab_map)
+    for name, a, b in zip(("predicts", "accept_index", "accept_token_num"), ref, got):
+        assert torch.equal(a, b), f"{name} mismatch under mode={mode}, batch={batch}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

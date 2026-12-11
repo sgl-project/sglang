@@ -34,6 +34,10 @@ class EagleVerifyInput(SpecInput):
     # Stacked per-step draft proposal distribution q, shape (bs, num_steps,
     # vocab); only set under rejection sampling. Consumed by the verify kernel.
     draft_probs: torch.Tensor = None
+    # int32 [V_target] inverse of the d2t token map: target token id -> compact
+    # draft column, -1 for a cold target token. Lets the verify kernel read a
+    # compact [bs, num_steps, V_draft] q without scattering it to V_target.
+    draft_probs_vocab_map: Optional[torch.Tensor] = None
     prepared_out_cache_loc: Optional[torch.Tensor] = None
     prepared_mrope_positions: Optional[torch.Tensor] = None
     # The iteration's plan when the draft planned the verify window

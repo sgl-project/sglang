@@ -1063,10 +1063,19 @@ def _tree_accept(
                 tp_group.broadcast(accept_index, src=0)
                 tp_group.broadcast(num_correct_drafts, src=0)
     else:
+        draft_probs_vocab_map = (
+            getattr(verify_input, "draft_probs_vocab_map", None)
+            if use_rejection_sampling
+            else None
+        )
         if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
             if get_spec().speculative_use_block_verification:
                 sampling_fn = partial(sampling_fn, block_verification=True)
+            if draft_probs_vocab_map is not None:
+                sampling_fn = partial(
+                    sampling_fn, draft_probs_vocab_map=draft_probs_vocab_map
+                )
         else:
             sampling_fn = tree_speculative_sampling_target_only
 
@@ -1098,13 +1107,18 @@ def _tree_accept(
         )
         # Defense-in-depth behind the spec_hook startup allowlist: validate
         # the actual kernel inputs before the Triton kernel.
-        if use_rejection_sampling and (
-            draft_probs is None or draft_probs.shape[-1] != target_probs.shape[-1]
-        ):
+        valid_vocab = draft_probs is not None and (
+            draft_probs.shape[-1] == target_probs.shape[-1]
+            or (
+                draft_probs_vocab_map is not None
+                and draft_probs_vocab_map.shape == (target_probs.shape[-1],)
+            )
+        )
+        if use_rejection_sampling and not valid_vocab:
             raise ValueError(
                 "Rejection sampling requires a target-vocab draft proposal "
-                "distribution; the current speculative algorithm/draft worker "
-                "does not produce one (draft_probs missing or vocab-mismatched)."
+                "distribution (or matching draft_probs_vocab_map); the current "
+                "speculative algorithm/draft worker does not produce one."
             )
 
         coins, coins_for_final_sampling = _verify_coins(
