@@ -194,7 +194,7 @@ class TestRealKvPostForwardPerturb(CustomTestCase):
         """Verify post-forward perturbation flips one real-KV byte and leaves canary buffers untouched."""
         device = DEFAULT_DEVICE
         group = make_buffer_group(kind=PoolKind.FULL, has_real_kv=True)
-        source = group.real_kv_sources_k[0]
+        source = group.real_kv_sources[0]
         config = PerturbConfig(
             req_to_token_prob=0.0,
             real_kv_used_prob=0.0,
@@ -211,10 +211,7 @@ class TestRealKvPostForwardPerturb(CustomTestCase):
         )
         forward_batch.global_num_token_non_padded_cpu = 1
 
-        head_snapshot = group.k_head.clone()
-        v_head_snapshot = group.v_head.clone()
-        k_tail_snapshot = group.k_tail.clone()
-        v_tail_snapshot = group.v_tail.clone()
+        labels_snapshot = group.labels.clone()
         source_snapshot = source.tensor.clone()
 
         with patch.object(torch, "rand", return_value=torch.tensor(0.0)):
@@ -229,10 +226,7 @@ class TestRealKvPostForwardPerturb(CustomTestCase):
         self.assertEqual(int(diff.sum().item()), 1)
         self.assertTrue(bool(diff[2, 0].item()))
         self.assertEqual(int(source.tensor[2, 0].item()), 0 ^ 0xFF)
-        self.assertTrue(torch.equal(group.k_head, head_snapshot))
-        self.assertTrue(torch.equal(group.v_head, v_head_snapshot))
-        self.assertTrue(torch.equal(group.k_tail, k_tail_snapshot))
-        self.assertTrue(torch.equal(group.v_tail, v_tail_snapshot))
+        self.assertTrue(torch.equal(group.labels, labels_snapshot))
 
 
 class TestReqToTokenPerturb(CustomTestCase):
@@ -311,7 +305,7 @@ class TestRealKvUsedPerturb(CustomTestCase):
         pool.req_to_token.fill_(-1)
         pool.req_to_token[1, 0] = 2
         group = make_buffer_group(kind=PoolKind.FULL, has_real_kv=True)
-        source = group.real_kv_sources_k[0]
+        source = group.real_kv_sources[0]
         source.tensor.copy_(
             torch.arange(source.tensor.numel(), dtype=torch.uint8).view_as(
                 source.tensor
@@ -375,7 +369,7 @@ class TestRealKvUsedPerturb(CustomTestCase):
         pool.req_to_token.fill_(-1)
         pool.req_to_token[1, 0] = 2
         group = make_buffer_group(kind=PoolKind.FULL, has_real_kv=True)
-        source = group.real_kv_sources_k[0]
+        source = group.real_kv_sources[0]
         source.tensor.copy_(
             torch.arange(source.tensor.numel(), dtype=torch.uint8).view_as(
                 source.tensor
@@ -424,7 +418,7 @@ class TestRealKvUnusedCachePerturb(CustomTestCase):
         device = DEFAULT_DEVICE
         pool = make_req_to_token_pool(device, max_reqs=4, max_seq_len=8)
         group = make_buffer_group(kind=PoolKind.FULL, has_real_kv=True)
-        source = group.real_kv_sources_k[0]
+        source = group.real_kv_sources[0]
         source.tensor.copy_(
             torch.arange(source.tensor.numel(), dtype=torch.uint8).view_as(
                 source.tensor
@@ -503,7 +497,7 @@ class TestRealKvUnusedCachePerturb(CustomTestCase):
         """Verify unused-cache perturbation accepts no forward batch but skips without radix_cache."""
         device = DEFAULT_DEVICE
         group = make_buffer_group(kind=PoolKind.FULL, has_real_kv=True)
-        source = group.real_kv_sources_k[0]
+        source = group.real_kv_sources[0]
         source.tensor.copy_(
             torch.arange(source.tensor.numel(), dtype=torch.uint8).view_as(
                 source.tensor
@@ -537,7 +531,7 @@ class TestPerturbUtils(CustomTestCase):
     ) -> None:
         """Verify a physical SWA slot selected from sweep is not LUT-translated again."""
         group = make_buffer_group(kind=PoolKind.SWA, has_real_kv=True)
-        source = group.real_kv_sources_k[0]
+        source = group.real_kv_sources[0]
         source.tensor[2, 0] = 0x12
         source.tensor[3, 0] = 0x34
 

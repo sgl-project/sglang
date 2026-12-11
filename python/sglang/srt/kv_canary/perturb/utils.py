@@ -91,11 +91,11 @@ def pick_target_group(
     buffer_groups: tuple[CanaryBufferGroup, ...],
     target_kind: TargetGroupKind,
 ) -> Optional[CanaryBufferGroup]:
-    """Filter buffer_groups by target_kind restricted to groups with non-empty real_kv_sources_k.
+    """Filter buffer_groups by target_kind restricted to groups with non-empty real_kv_sources.
 
     Returns None if no group matches.
     """
-    eligible = [group for group in buffer_groups if group.real_kv_sources_k]
+    eligible = [group for group in buffer_groups if group.real_kv_sources]
     if not eligible:
         return None
     if target_kind == TargetGroupKind.FULL:
@@ -119,16 +119,16 @@ def flip_random_source_byte_and_log(
 ) -> None:
     """Pick a random K-half real_kv source on group, flip byte 0 of slot_idx's tile
     in it, and log the result. Logs and returns silently when the group has no
-    real_kv_sources_k or the slot cannot be mapped into the chosen source."""
-    if not group.real_kv_sources_k:
+    real_kv_sources or the slot cannot be mapped into the chosen source."""
+    if not group.real_kv_sources:
         logger.info(
-            "kv_canary perturb %s: skipped because group=%s has no real_kv_sources_k",
+            "kv_canary perturb %s: skipped because group=%s has no real_kv_sources",
             perturb_name,
             group.kind.name,
         )
         return
-    source_pick = random.randrange(len(group.real_kv_sources_k))
-    source = group.real_kv_sources_k[source_pick]
+    source_pick = random.randrange(len(group.real_kv_sources))
+    source = group.real_kv_sources[source_pick]
     flip_result = flip_first_byte_in_source(
         group=group, source=source, slot_idx=slot_idx
     )

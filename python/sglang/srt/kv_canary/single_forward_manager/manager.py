@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, VerifyPlan
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass, VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
 from sglang.srt.kv_canary.config import CanaryConfig
@@ -308,18 +308,8 @@ class SingleForwardManager:
 
 
 def _is_head_tag(tag: CanaryLaunchTag) -> bool:
-    return tag in (
-        CanaryLaunchTag.HEAD_K_FULL,
-        CanaryLaunchTag.HEAD_V_FULL,
-        CanaryLaunchTag.HEAD_K_SWA,
-        CanaryLaunchTag.HEAD_V_SWA,
-    )
+    return tag.canary_pass is CanaryPass.HEAD
 
 
 def _is_tail_tag(tag: CanaryLaunchTag) -> bool:
-    return tag in (
-        CanaryLaunchTag.TAIL_K_FULL,
-        CanaryLaunchTag.TAIL_V_FULL,
-        CanaryLaunchTag.TAIL_K_SWA,
-        CanaryLaunchTag.TAIL_V_SWA,
-    )
+    return tag.canary_pass is CanaryPass.TAIL

@@ -55,7 +55,47 @@ struct WriteKernelParams {
   RealKvHashMode real_kv_hash_mode;
 };
 
+// The tail's half of a new row's label: a row no longer carrying the identity the
+// head stamped was overwritten in between (another chain's head, a stray copy).
 template <bool PAGED>
+SGL_DEVICE void
+seal_row(const WriteKernelParams& p, int64_t slot, int64_t token, int64_t position, int64_t expected_chain_hash) {
+  const int64_t stored_token = canary_load_field<PAGED>(p.labels, slot, kCanaryFieldToken);
+  const int64_t stored_position = canary_load_field<PAGED>(p.labels, slot, kCanaryFieldPosition);
+  const int64_t stored_chain_hash = canary_load_field<PAGED>(p.labels, slot, kCanaryFieldPrevHash);
+  FailReason fail_reason_bits{};
+  if (stored_token != token) {
+    fail_reason_bits |= FailReason::kVerifyTokenMismatch;
+  }
+  if (stored_position != position) {
+    fail_reason_bits |= FailReason::kVerifyPositionMismatch;
+  }
+  if (stored_chain_hash != expected_chain_hash) {
+    fail_reason_bits |= FailReason::kVerifyChainHashMismatch;
+  }
+  if (fail_reason_bits != FailReason{}) {
+    record_violation(
+        p.violation_sink,
+        ViolationRow{
+            /* slot_idx = */ slot,
+            /* position = */ stored_position,
+            /* stored_token = */ stored_token,
+            /* expected_token = */ token,
+            /* stored_chain_hash = */ stored_chain_hash,
+            /* expected_aux = */ expected_chain_hash,
+            /* fail_reason_bits = */ static_cast<int64_t>(fail_reason_bits),
+        });
+  }
+  const uint64_t real_kv_hash = real_kv_fold_sources(p.sources, p.num_sources, slot, p.real_kv_hash_mode);
+  canary_store_field<PAGED>(p.labels, slot, kCanaryFieldRealKvHash, static_cast<int64_t>(real_kv_hash));
+}
+
+// SEAL selects the pass. Without it the kernel writes each new row's whole
+// label: identity (token, position, chain link) and the fingerprint of its
+// sources, none for the head, so the fingerprint stays unset. The tail seals
+// the row instead: it checks the row still carries the identity the head
+// stamped, then stores only the fingerprint of the bytes the forward wrote.
+template <bool PAGED, bool SEAL>
 __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p) {
   const uint32_t r = blockIdx.x;
 
@@ -102,8 +142,15 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
     const int64_t token = p.input_ids[entry_idx];
     const int64_t position = p.positions[entry_idx];
 
-    const uint64_t real_kv_hash_u64 = real_kv_fold_sources(p.sources, p.num_sources, slot, p.real_kv_hash_mode);
-    const int64_t real_kv_hash = static_cast<int64_t>(real_kv_hash_u64);
+    if constexpr (SEAL) {
+      seal_row<PAGED>(p, slot, token, position, static_cast<int64_t>(running_prev_hash));
+      running_prev_hash =
+          splitmix64_mix3(running_prev_hash, static_cast<uint64_t>(token), static_cast<uint64_t>(position));
+      continue;
+    }
+
+    const int64_t real_kv_hash =
+        static_cast<int64_t>(real_kv_fold_sources(p.sources, p.num_sources, slot, p.real_kv_hash_mode));
 
     if (p.enable_write_input_assert) {
       const int64_t expected_token = p.expected_input_tokens[entry_idx];
@@ -170,7 +217,7 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
 //   read_bytes) triplets.
 // - out_cache_loc is caller-pre-translated for SWA groups; -1 entries mark skip. The kernel does not
 //   consult any LUT.
-template <bool PAGED>
+template <bool PAGED, bool SEAL>
 void canary_write_step_cuda(
     tvm::ffi::TensorView canary_buf,
     tvm::ffi::TensorView write_offsets,
@@ -333,7 +380,7 @@ void canary_write_step_cuda(
   // Always launch at least one block so the unconditional kernel_run_counter bump runs even when capacity
   // == 0.
   const uint32_t grid = write_req_capacity == 0 ? 1u : static_cast<uint32_t>(write_req_capacity);
-  LaunchKernel(grid, kWriteBlockSize, device)(canary_write_kernel<PAGED>, p);
+  LaunchKernel(grid, kWriteBlockSize, device)(canary_write_kernel<PAGED, SEAL>, p);
 }
 
 }  // namespace canary

@@ -24,7 +24,6 @@ from sglang.srt.kv_canary.gate import refuse_unsupported_at_serving
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.perturb.manager import PerturbManager
 from sglang.srt.kv_canary.runner.health_checker import KernelRunCounterHealthChecker
-from sglang.srt.kv_canary.runner.kernel_launcher import passes_v_half_gate
 from sglang.srt.kv_canary.runner.stats_logger import PeriodicCanaryStatsLogger
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.runner.sweep import SweepOrchestrator
@@ -77,7 +76,7 @@ class CanaryManager:
         self._is_eagle_draft_decode = is_eagle_draft_decode
         self._canary_info_buf: Optional[torch.Tensor] = (
             next(
-                (g.k_tail for g in self._buffer_groups if g.kind is PoolKind.FULL), None
+                (g.labels for g in self._buffer_groups if g.kind is PoolKind.FULL), None
             )
             if config.enable_info and not is_eagle_draft_decode
             else None
@@ -417,9 +416,7 @@ class CanaryManager:
         positions = torch.arange(num_tokens, dtype=torch.int64, device=device)
         rows = slots.to(torch.int64)
         for endpoint in self._endpoints:
-            if is_sweep_tag(endpoint.kernel_kind) or not passes_v_half_gate(
-                endpoint.kernel_kind
-            ):
+            if is_sweep_tag(endpoint.kernel_kind):
                 continue
             endpoint.launch_write(
                 write_plan=plan,

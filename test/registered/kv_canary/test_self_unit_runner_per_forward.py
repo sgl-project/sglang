@@ -80,7 +80,7 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
     def test_launch_endpoints_per_forward_keeps_padded_token_tensors(self) -> None:
         """Verify endpoint launch preserves contiguous int64 tensor shapes/values through the canonicalizer."""
         group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101, 0, 0], dtype=torch.int64, device=self.device
@@ -133,7 +133,7 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
     ) -> None:
         """Verify int32 boundary tensors are promoted to int64 at the launch boundary."""
         group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101], dtype=torch.int32, device=self.device
@@ -171,7 +171,7 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
     ) -> None:
         """Verify enable_verify_token_assert=True is plumbed through to the endpoint kwargs."""
         group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101, 0, 0], dtype=torch.int64, device=self.device
@@ -207,7 +207,7 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
     ) -> None:
         """Verify non-contiguous boundary views are materialized contiguous at launch."""
         group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [[101, 102]], dtype=torch.int64, device=self.device
