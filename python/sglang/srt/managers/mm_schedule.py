@@ -627,8 +627,8 @@ _held_video_tail_epoch = 0
 # Arbitrary: a 704x1280 frame group of Qwen3-VL-4B is 880 tokens, 17.2 MiB.
 # A larger tail is not held, and the next chunk encodes its group again.
 _MAX_HELD_VIDEO_TAIL_BYTES = 64 << 20
-# Arbitrary: with the ViT CUDA graph on, packs of this many frame groups and
-# their remainders bound the graph shapes one video resolution captures.
+# Arbitrary: with the ViT CUDA graph on, every call takes this many frame
+# groups, so one video resolution captures one graph shape.
 _FRAME_GROUPS_PER_GRAPH_CALL = 4
 
 
@@ -811,37 +811,70 @@ def _frame_group_item(
     return group
 
 
-def _frame_groups_per_call(group_patches: int) -> Optional[int]:
+def _frame_group_packs(
+    groups: range, num_groups: int, group_patches: int
+) -> List[range]:
+    """The encoder calls that cover the needed frame groups, as group ranges."""
+    if not groups:
+        return []
+    graph = envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
     max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
     if max_patches is not None:
-        return max(1, max_patches // group_patches)
-    if envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
-        return _FRAME_GROUPS_PER_GRAPH_CALL
-    return None
+        per_call = max(1, max_patches // group_patches)
+    elif graph:
+        per_call = _FRAME_GROUPS_PER_GRAPH_CALL
+    else:
+        return [groups]
+    packs = []
+    for start in range(groups.start, groups.stop, per_call):
+        stop = min(start + per_call, groups.stop)
+        if graph and stop - start < per_call:
+            # A shorter call would capture a graph of its own: take a full pack of
+            # the video around the remainder, encoding up to per_call - 1 extra groups.
+            start = max(0, min(start, num_groups - per_call))
+            stop = min(start + per_call, num_groups)
+        packs.append(range(start, stop))
+    return packs
+
+
+def _encode_frame_group_pack(
+    data_embedding_func: DataEmbeddingFunc,
+    pack: List[MultimodalDataItem],
+    device: torch.device,
+) -> List[torch.Tensor]:
+    _move_items_to_device(pack, device, data_embedding_func)
+    pack_embedding = data_embedding_func(pack)
+    if isinstance(pack_embedding, list):
+        assert len(pack_embedding) == len(pack), (len(pack_embedding), len(pack))
+        return [e.reshape(-1, e.shape[-1]) for e in pack_embedding]
+    pack_embedding = pack_embedding.reshape(-1, pack_embedding.shape[-1])
+    token_counts = [
+        sum(end - start + 1 for start, end in group.offsets) for group in pack
+    ]
+    return list(torch.split(pack_embedding, token_counts, dim=0))
 
 
 def _encode_frame_groups(
     data_embedding_func: DataEmbeddingFunc,
-    groups: List[MultimodalDataItem],
-    group_patches: int,
+    item: MultimodalDataItem,
+    groups: range,
+    per_group: int,
     device: torch.device,
-) -> List[torch.Tensor]:
-    per_call = _frame_groups_per_call(group_patches) or max(1, len(groups))
-    embeddings: List[torch.Tensor] = []
-    for start in range(0, len(groups), per_call):
-        pack = groups[start : start + per_call]
-        _move_items_to_device(pack, device, data_embedding_func)
-        pack_embedding = data_embedding_func(pack)
-        if isinstance(pack_embedding, list):
-            assert len(pack_embedding) == len(pack), (len(pack_embedding), len(pack))
-            embeddings.extend(e.reshape(-1, e.shape[-1]) for e in pack_embedding)
-            continue
-        pack_embedding = pack_embedding.reshape(-1, pack_embedding.shape[-1])
-        token_counts = [
-            sum(end - start + 1 for start, end in group.offsets) for group in pack
+) -> Dict[int, torch.Tensor]:
+    t, h, w = _video_grid(item)
+    num_groups = -(-t // per_group)
+    encoded: Dict[int, torch.Tensor] = {}
+    for pack in _frame_group_packs(groups, num_groups, per_group * h * w):
+        pack_items = [
+            _frame_group_item(item, g * per_group, min(per_group, t - g * per_group))
+            for g in pack
         ]
-        embeddings.extend(torch.split(pack_embedding, token_counts, dim=0))
-    return embeddings
+        for group, rows in zip(
+            pack, _encode_frame_group_pack(data_embedding_func, pack_items, device)
+        ):
+            if group in groups:
+                encoded.setdefault(group, rows)
+    return encoded
 
 
 def _video_chunk_by_frame_group(
@@ -852,39 +885,28 @@ def _video_chunk_by_frame_group(
 ) -> List[torch.Tensor]:
     """The video's rows in the chunk, one slice per frame group the chunk touches."""
     spans = item.offsets
-    t, h, w = _video_grid(item)
+    t = _video_grid(item)[0]
     per_group = request.temporal_patches_per_group
     chunk_start, chunk_end = request.chunk_start, request.chunk_end
     first_span = bisect.bisect_left(spans, chunk_start, key=lambda span: span[1])
     if first_span == t or spans[first_span][0] >= chunk_end:
         return []
-    touched = []
-    group = first_span // per_group
-    while group * per_group < t and spans[group * per_group][0] < chunk_end:
-        touched.append(group)
-        group += 1
+    end_group = first_span // per_group
+    while end_group * per_group < t and spans[end_group * per_group][0] < chunk_end:
+        end_group += 1
+    touched = range(first_span // per_group, end_group)
 
     held = None
     if spans[touched[0] * per_group][0] < chunk_start:
         held = _take_held_video_tail(
             request.owner_rid, item.cache_key, touched[0], chunk_start
         )
-    to_encode = touched[1:] if held is not None else touched
-    encoded = dict(
-        zip(
-            to_encode,
-            _encode_frame_groups(
-                data_embedding_func,
-                [
-                    _frame_group_item(
-                        item, g * per_group, min(per_group, t - g * per_group)
-                    )
-                    for g in to_encode
-                ],
-                per_group * h * w,
-                device,
-            ),
-        )
+    encoded = _encode_frame_groups(
+        data_embedding_func,
+        item,
+        touched[1:] if held is not None else touched,
+        per_group,
+        device,
     )
 
     slices = []
