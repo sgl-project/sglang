@@ -57,6 +57,9 @@ from sglang.srt.layers.attention.graph_variants import (
     create_attention_graph_variants,
     create_dsv41_candidate_graph_variants,
 )
+from sglang.srt.layers.attention.linear.verify_scratch_audit import (
+    audit_verify_scratch_writers,
+)
 from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
@@ -1631,6 +1634,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     "on_after_cuda_graph_warmup",
                     None,
                 )
+                if forward_batch.forward_mode.is_target_verify():
+                    audit_verify_scratch_writers(attn_backend, bs, run_once)
                 maybe_flashinfer_autotune_speculative_draft(
                     self,
                     run_once,
