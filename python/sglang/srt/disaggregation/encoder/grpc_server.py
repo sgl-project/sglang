@@ -27,6 +27,7 @@ from sglang.srt.disaggregation.encoder.server import (
     MMEncoder,
     await_task_completion_on_cancel,
     launch_encoder,
+    limit_encoder_intra_op_threads,
 )
 from sglang.srt.managers.io_struct import async_sock_send, wrap_as_pickle
 from sglang.srt.multimodal.modality import Modality
@@ -253,6 +254,7 @@ class SGLangEncoderServer(SGLangEncoderServicer):
 
 async def serve_grpc_encoder(server_args: ServerArgs):
     publish(server_args, role="encoder")
+    limit_encoder_intra_op_threads(local_workers=get_parallel().tp_size)
     ctx = mp.get_context("spawn")
     zmq_ctx = zmq.asyncio.Context(10)
     ipc_path_prefix = random_uuid()
