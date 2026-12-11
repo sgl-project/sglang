@@ -24,14 +24,14 @@ import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation import decode as decode_mod
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
-    ABORT_ACK_TAG,
-    AbortNotification,
-    AckTarget,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.legacy import ABORT_ACK_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification, AckTarget
 from sglang.srt.disaggregation.decode import DecodeTransferQueue
 from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -165,12 +165,14 @@ class DeferredAbortNotificationScenarios:
         manager._maybe_ack_drained_abort(self.room)
 
     def _abort_message(self) -> list[bytes]:
-        return AbortNotification(
-            self.room,
-            self.decode_ip,
-            self.decode_port,
-            ABORT_GENERATION,
-        ).to_zmq()
+        return legacy.encode(
+            AbortNotification(
+                self.room,
+                self.decode_ip,
+                self.decode_port,
+                ABORT_GENERATION,
+            )
+        )
 
     def test_deferred_ack_follows_room_status_and_outstanding_transfers(self):
         target = AckTarget(
@@ -240,14 +242,12 @@ class TestCommonAbortAckDispatch(CustomTestCase):
         mgr.clear_deferred_abort_state(103)
         mgr.register_deferred_abort_room(103)
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"1"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"1"]))
 
-        self.assertTrue(claimed)
         self.assertFalse(mgr.is_abort_release_safe(103, required_acks=1))
 
-        claimed = mgr.handle_abort_ack_message([ABORT_ACK_TAG, b"103", b"4", b"2"])
+        mgr.on_abort_ack(legacy.parse_abort_ack([ABORT_ACK_TAG, b"103", b"4", b"2"]))
 
-        self.assertTrue(claimed)
         self.assertTrue(mgr.is_abort_release_safe(103, required_acks=1))
 
     def _make_notifying_receiver(self, mgr, room, init_time):
@@ -271,7 +271,7 @@ class TestCommonAbortAckDispatch(CustomTestCase):
                 sent.append(
                     (
                         room in mgr._deferred_abort_ack_tracker,
-                        AbortNotification.from_zmq(frames),
+                        legacy.parse_abort(frames),
                     )
                 )
 

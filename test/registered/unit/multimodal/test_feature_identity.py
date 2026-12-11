@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import msgspec
 import torch
 
+import sglang.srt.multimodal.cache.digest as digest_module
 from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.disaggregation.kv_events import BlockStored, EventBatch
 from sglang.srt.environ import envs
@@ -1091,6 +1092,15 @@ class TestFeatureIdentity(CustomTestCase):
             structured_digest(x.reshape(4, 4).T),
             structured_digest(x.reshape(4, 4).T.contiguous()),
         )
+
+    def test_large_leaves_keep_the_single_threaded_digest(self):
+        """Identities are cache keys shared across processes and with the GPU
+        hash kernel; hashing large leaves on more threads must not change them."""
+        x = (torch.arange(2 << 20) % 251).to(torch.uint8)
+        value = (x, x.numpy(), bytes(x.numpy()))
+        with patch.object(digest_module, "_PARALLEL_HASH_MIN_BYTES", 1 << 62):
+            single_threaded = structured_digest(value)
+        self.assertEqual(structured_digest(value), single_threaded)
 
     def test_content_not_caller_hash_is_authoritative(self):
         a, b = _item(torch.zeros(8), hash=7), _item(torch.ones(8), hash=7)

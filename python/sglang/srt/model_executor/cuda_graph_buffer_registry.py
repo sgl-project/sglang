@@ -516,6 +516,8 @@ class CudaGraphBufferRegistry:
                     # auto-copied — caller handles via source_fn or post_fill.
                     continue
                 dst = slot.head(slot._raw_n(raw_bs, raw_num_tokens))
+            if same_tensor_view(dst, src):
+                continue
             # foreach_copy_ requires same-device tensors per call — bucket
             # by device.
             if dst.device.type == "cpu":

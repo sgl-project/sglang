@@ -561,9 +561,33 @@ class TestCliGuide(CustomTestCase):
                 self.assertIn(message, stderr)
                 self.assertIn("launching it with the default flags", stderr)
 
+    def test_a100_80gb_detection_excludes_40gb_mig_and_a1000(self):
+        for device, expected in (
+            ("NVIDIA A100-SXM4-80GB", ("a100",)),
+            ("NVIDIA A100 80GB PCIe", ("a100",)),
+            ("NVIDIA A100-SXM4-40GB", ()),
+            ("NVIDIA A100 80GB PCIe MIG 1g.10gb", ()),
+            ("NVIDIA RTX A1000 80GB", ()),
+        ):
+            with self.subTest(device=device):
+                self.assertEqual(interactive._hardware_ids(device), expected)
+        model = "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"
+        for device, hw in (
+            ("NVIDIA A100-SXM4-80GB", "a100"),
+            ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "rtxpro6000"),
+        ):
+            with self.subTest(hw=hw):
+                recipe = _recipe(model, hw, "balanced")
+                execvpe, _, _, exit = self._guide(model, device=device, gpus=1)
+                self.assertIsNone(exit)
+                self.assertEqual(
+                    execvpe.call_args.args[1],
+                    _launch_argv(command_argv(recipe["command"])),
+                )
+
     def test_dry_run_prints_without_launching(self):
         recipe = _recipe(QWEN, "h200", "low-latency")
-        for answers in (None, [""]):
+        for answers in (None, []):
             with self.subTest(terminal=answers is not None):
                 execvpe, stdout, stderr, exit = self._guide(
                     QWEN, device=H200, gpus=4, answers=answers, dry_run=True
@@ -573,20 +597,25 @@ class TestCliGuide(CustomTestCase):
                 self.assertEqual(stdout, recipe["command"] + "\n")
                 self.assertNotIn("--dry-run", stderr)
 
-    def test_terminal_asks_mode_then_flag_edits(self):
-        recipe = _recipe(QWEN, "h200", "high-throughput")
+    def test_terminal_asks_flag_edits_of_the_default_mode(self):
+        """The Guide never asks for a mode: every answer here is a flag edit."""
+        recipe = _recipe(QWEN, "h200", "low-latency")
         expected = command_argv(recipe["command"])
         expected[expected.index("--port") + 1] = "8000"
         i = expected.index("--reasoning-parser")
         del expected[i : i + 2]
 
-        execvpe, stdout, _, _ = self._guide(
+        execvpe, stdout, stderr, _ = self._guide(
             QWEN,
             device=H200,
             gpus=4,
-            answers=["2", "--port 8000", "!--reasoning-parser", ""],
+            answers=["--port 8000", "!--reasoning-parser", ""],
         )
 
+        self.assertIn(
+            "Mode: low-latency (default; available: low-latency, high-throughput)",
+            stderr,
+        )
         self.assertEqual(execvpe.call_args.args[1], _launch_argv(expected))
         self.assertTrue(stdout.startswith(recipe["command"] + "\n"))
         self.assertTrue(
@@ -619,7 +648,7 @@ class TestCliGuide(CustomTestCase):
                 QWEN_NVFP4,
                 device="NVIDIA RTX PRO 6000 Blackwell Server Edition",
                 gpus=1,
-                answers=["", "e", ""],
+                answers=["e", ""],
             )
 
         original = format_command(
@@ -637,7 +666,7 @@ class TestCliGuide(CustomTestCase):
 
     def test_eof_or_ctrl_c_cancels_without_launching(self):
         for error in (EOFError, KeyboardInterrupt):
-            for answers in ([error()], ["", error()]):
+            for answers in ([error()], ["--port 8000", error()]):
                 with self.subTest(error=error.__name__, turn=len(answers)):
                     execvpe, _, stderr, exit = self._guide(
                         QWEN, device=H200, gpus=4, answers=answers
@@ -650,7 +679,7 @@ class TestCliGuide(CustomTestCase):
             patch.object(interactive.subprocess, "call", side_effect=KeyboardInterrupt),
         ):
             execvpe, _, stderr, exit = self._guide(
-                QWEN, device=H200, gpus=4, answers=["", "e"]
+                QWEN, device=H200, gpus=4, answers=["e"]
             )
             execvpe.assert_not_called()
             self.assertEqual(exit.code, 130)

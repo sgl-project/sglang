@@ -18,23 +18,20 @@ import numpy as np
 import zmq
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.conn import (
     CommonKVManager,
     CommonKVReceiver,
 )
 from sglang.srt.disaggregation.common.staging_handler import DecodeStagingHandler
 from sglang.srt.disaggregation.mooncake.conn import (
-    KVArgsRegisterInfo as MooncakeKVArgsRegisterInfo,
-)
-from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
 )
-from sglang.srt.disaggregation.nixl.conn import (
-    KVArgsRegisterInfo as NixlKVArgsRegisterInfo,
-)
+from sglang.srt.disaggregation.mooncake.wire import legacy as mooncake_legacy
 from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
@@ -323,10 +320,10 @@ class TestReceiverControlMessages(CustomTestCase):
                 frames = sent[0][1]
                 if backend == "nixl":
                     frames = frames[1:]
-                    registration_type = NixlKVArgsRegisterInfo
+                    parse_register = nixl_legacy.parse_register
                 else:
-                    registration_type = MooncakeKVArgsRegisterInfo
-                info = registration_type.from_zmq(frames)
+                    parse_register = mooncake_legacy.parse_register
+                info = parse_register(frames)
                 self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
                 self.assertEqual(info.dst_kv_item_lens, [16])
                 self.assertEqual(info.dst_state_item_lens, [[32]])
@@ -334,10 +331,10 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy = registration_type.from_zmq(frames[:-2])
-                    self.assertIsNone(legacy.num_draft_entries)
-                    self.assertEqual(legacy.dst_kv_item_lens, [16])
-                    with_draft = registration_type.from_zmq(frames[:-2] + [b"1"])
+                    legacy_info = parse_register(frames[:-2])
+                    self.assertIsNone(legacy_info.num_draft_entries)
+                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
+                    with_draft = parse_register(frames[:-2] + [b"1"])
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
                     self.assertEqual(info.dst_state_data_lens, [[512]])
@@ -468,7 +465,7 @@ class TestCommonReceiverLifecycle(CustomTestCase):
                 b"3",
             ],
         )
-        self.assertTrue(manager.handle_chunk_ready(frames))
+        manager.on_chunk_ready(legacy.parse_chunk_ready(frames))
         manager._staging_handler.handle_chunk_arrived.assert_called_once_with(
             17, 2, 8, 4, "peer_name_with_underscores"
         )
