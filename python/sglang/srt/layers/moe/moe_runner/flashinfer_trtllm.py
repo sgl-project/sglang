@@ -1515,6 +1515,9 @@ def tune_situ_routed_moe(
         output=output,
         do_finalize=True,
         enable_pdl=trtllm_moe_enable_pdl(num_tokens),
+        # Profile every tactic from the workspace the prefill worker reserves for the
+        # runtime call instead of per-call scratch; FlashInfer allocates any overflow.
+        workspace_buffer=get_resources().buffers.get(_MXFP4_MOE_WORKSPACE),
         **_situ_routed_moe_kwargs(quant_info),
     )
     return True
