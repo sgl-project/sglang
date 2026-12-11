@@ -101,6 +101,16 @@ class TestGenerateCompletionPromptFromRequest(CustomTestCase):
         result = generate_completion_prompt_from_request(request)
         self.assertEqual(result, "just code")
 
+    def test_missing_suffix_returns_prompt_directly(self):
+        """Test that a request without suffix (None) bypasses FIM formatting."""
+        with patch(
+            "sglang.srt.parser.code_completion_parser.completion_template_name",
+            "qwen_coder",
+        ):
+            request = CompletionRequest(prompt="just code")
+            result = generate_completion_prompt_from_request(request)
+            self.assertEqual(result, "just code")
+
     def test_nonempty_suffix_uses_fim_template(self):
         """Test that non-empty suffix triggers FIM formatting."""
         with patch(
@@ -114,6 +124,53 @@ class TestGenerateCompletionPromptFromRequest(CustomTestCase):
                 f"{t.fim_begin_token}prefix{t.fim_middle_token}suffix{t.fim_end_token}"
             )
             self.assertEqual(result, expected)
+
+    def test_list_of_text_prompts_formats_each_prompt(self):
+        """Test that a batch of text prompts gets one FIM prompt per item."""
+        with patch(
+            "sglang.srt.parser.code_completion_parser.completion_template_name",
+            "qwen_coder",
+        ):
+            request = CompletionRequest(prompt=["one", "two"], suffix="end")
+            result = generate_completion_prompt_from_request(request)
+            self.assertEqual(
+                result,
+                [
+                    generate_completion_prompt("one", "end", "qwen_coder"),
+                    generate_completion_prompt("two", "end", "qwen_coder"),
+                ],
+            )
+
+    def test_list_of_text_prompts_without_suffix_is_unchanged(self):
+        """Test that a batch of text prompts without suffix is left as is."""
+        with patch(
+            "sglang.srt.parser.code_completion_parser.completion_template_name",
+            "qwen_coder",
+        ):
+            request = CompletionRequest(prompt=["one", "two"])
+            result = generate_completion_prompt_from_request(request)
+            self.assertEqual(result, ["one", "two"])
+
+    def test_token_id_prompt_with_suffix_is_rejected(self):
+        """Test that token-id prompts with a suffix raise instead of being stringified."""
+        with patch(
+            "sglang.srt.parser.code_completion_parser.completion_template_name",
+            "qwen_coder",
+        ):
+            for prompt in ([785, 6722, 315], [[785, 6722], [315]]):
+                request = CompletionRequest(prompt=prompt, suffix="end")
+                with self.assertRaises(ValueError):
+                    generate_completion_prompt_from_request(request)
+
+    def test_token_id_prompt_without_suffix_is_unchanged(self):
+        """Test that token-id prompts without suffix are passed through."""
+        with patch(
+            "sglang.srt.parser.code_completion_parser.completion_template_name",
+            "qwen_coder",
+        ):
+            request = CompletionRequest(prompt=[785, 6722, 315])
+            result = generate_completion_prompt_from_request(request)
+            self.assertEqual(result, [785, 6722, 315])
 
 
 class TestSetCompletionTemplate(CustomTestCase):
