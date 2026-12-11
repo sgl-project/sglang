@@ -311,6 +311,81 @@ def dsa_draft_shards_under_dcp(config, dcp_size: int) -> bool:
     return dcp_size > 1 and is_hip() and is_deepseek_dsa(config)
 
 
+def dflash_window_mla_draft_attends_locally(config, dcp_size: int) -> bool:
+    """Whether a DFLASH MLA draft's attention can run rank-local under DCP.
+
+    Every layer of such a draft attends a short sliding window, so each rank can
+    attend its own heads over the whole window instead of every head over 1/dcp of
+    it: no query all-gather, no all-to-all LSE combine. CUDA only: the trtllm /
+    cute-dsl MLA draft backends read a per-runner DCP view. Whether this server runs
+    it so is ``dflash_draft_attends_rank_local``.
+    """
+    # Target configs reach here through mla_attention_dcp_size; only a DFLASH
+    # draft config carries dflash_config.
+    if (
+        dcp_size <= 1
+        or is_hip()
+        or is_npu()
+        or not getattr(config, "dflash_config", None)
+    ):
+        return False
+    from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
+        get_dflash_layer_types,
+        parse_dflash_draft_config,
+    )
+
+    if not parse_dflash_draft_config(draft_hf_config=config).is_mla:
+        return False
+    layer_types = get_dflash_layer_types(config)
+    return (
+        bool(layer_types)
+        and all(t == "sliding_attention" for t in layer_types)
+        and get_dflash_attention_sliding_window_size(config) is not None
+    )
+
+
+_RANK_LOCAL_DRAFT_BACKENDS = ("cutedsl_mla", "trtllm_mla")
+
+
+def _nvidia_megakernel_enabled() -> bool:
+    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+
+    return bool(megakernel_enabled())
+
+
+def dflash_draft_attends_rank_local(config, dcp_size: int) -> bool:
+    """Whether this server runs a DFLASH window MLA draft's attention rank-local
+    (``dflash_window_mla_draft_attends_locally``) over a rank-local window ring
+    (``speculative/dflash_draft_window_ring.py``).
+
+    The draft KV pool keeps its DCP-sharded layout and stays the draft KV's source
+    of truth; every rank keeps each request's window in the ring, which the draft
+    attention reads. On by default (SGLANG_OPT_DFLASH_DRAFT_WINDOW_RING). Not on a
+    PD prefill server, which never runs the draft's attention, nor next to the
+    DCP-sharded draft KV ring (SGLANG_ENABLE_DFLASH_DRAFT_KV_RING), a compact draft
+    window, unified memory, another draft backend, or --enable-nvidia-megakernel: a
+    megakernel DFlash runtime composes its own decode round (draft forward and aux
+    append at the draft pool's locations) and does not write the ring.
+    """
+    if not dflash_window_mla_draft_attends_locally(config, dcp_size):
+        return False
+    if not envs.SGLANG_OPT_DFLASH_DRAFT_WINDOW_RING.get():
+        return False
+    if envs.SGLANG_ENABLE_DFLASH_DRAFT_KV_RING.get():
+        return False
+    from sglang.srt.runtime_context import get_disagg, get_memory, get_spec
+
+    spec = get_spec()
+    return (
+        not _nvidia_megakernel_enabled()
+        and get_disagg().disaggregation_mode != "prefill"
+        and spec.speculative_draft_window_size is None
+        and spec.speculative_draft_attention_backend in _RANK_LOCAL_DRAFT_BACKENDS
+        and not get_memory().enable_unified_memory
+    )
+
+
 def mla_attention_dcp_size(config, *, dcp_size: int, is_nextn: bool) -> int:
     """The DCP width used by MLA execution, including platform draft policies.
 
@@ -318,6 +393,9 @@ def mla_attention_dcp_size(config, *, dcp_size: int, is_nextn: bool) -> int:
     """
     # Ascend draft backends use allocator-global slots and non-DCP attention.
     if is_nextn and is_npu():
+        return 1
+    # A DFLASH config is only ever a draft's (its modules do not pass is_nextn).
+    if dflash_draft_attends_rank_local(config, dcp_size):
         return 1
     if (
         is_nextn

@@ -27,7 +27,9 @@ class _DraftState:
             (_CORRECTOR_ROWS, _WIDTH // 2), dtype=torch.bfloat16, device=device
         )
 
-    def append(self, hidden, cache_loc, positions, cache_loc_2d, commit_lens, corr):
+    def append(
+        self, hidden, cache_loc, positions, cache_loc_2d, commit_lens, corr, ring
+    ):
         bs, block = cache_loc_2d.shape
         k = hidden * 2
         v = hidden + positions[:, None].to(hidden.dtype)

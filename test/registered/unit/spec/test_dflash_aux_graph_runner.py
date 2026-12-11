@@ -84,6 +84,30 @@ class TestDFlashAuxGraphRunner(CustomTestCase):
                     )
                     self.assertFalse(runner.corrector_locs[rows:padded_rows].any())
 
+    def test_window_ring_locs_ride_with_the_batch(self):
+        runner = DFlashAuxGraphRunner(
+            lambda *args: None,
+            capture_bs=(1, 2, 4, 8),
+            block_size=_BLOCK,
+            hidden_width=_WIDTH,
+            hidden_dtype=torch.float32,
+            with_corrector=False,
+            device=torch.device("cpu"),
+            with_window_ring=True,
+        )
+        runner.graphs = {bs: f"graph{bs}" for bs in runner.capture_bs}
+        big = _batch(8, seed=0, with_corrector=False)
+        runner.load_batch(
+            **big, ring_cache_loc=torch.arange(1, 8 * _BLOCK + 1, dtype=torch.int64)
+        )
+        small = _batch(3, seed=1, with_corrector=False)
+        ring = torch.arange(100, 100 + 3 * _BLOCK, dtype=torch.int64)
+        runner.load_batch(**small, ring_cache_loc=ring)
+        rows, padded_rows = 3 * _BLOCK, 4 * _BLOCK
+        self.assertTrue(torch.equal(runner.ring_cache_loc[:rows], ring))
+        # Padding rows point at the ring's sink row, not the larger batch's rows.
+        self.assertFalse(runner.ring_cache_loc[rows:padded_rows].any())
+
 
 class TestDFlashWorkerAuxGraphRunner(CustomTestCase):
     def _worker(self, *, decode_bs, max_running_requests, projected=False):

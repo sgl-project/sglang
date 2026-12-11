@@ -7,7 +7,8 @@ import torch
 
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 
-# append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector_locs)
+# append(target_hidden, cache_loc, positions, cache_loc_2d, commit_lens,
+#        corrector_locs, ring_cache_loc_2d)
 AuxAppendFn = Callable[
     [
         torch.Tensor,
@@ -15,6 +16,7 @@ AuxAppendFn = Callable[
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
+        Optional[torch.Tensor],
         Optional[torch.Tensor],
     ],
     None,
@@ -35,6 +37,7 @@ class DFlashAuxGraphRunner:
         with_corrector: bool,
         device: torch.device,
         batched_small_copy: bool = False,
+        with_window_ring: bool = False,
     ):
         self.capture_bs = sorted(set(int(bs) for bs in capture_bs))
         if not self.capture_bs or self.capture_bs[0] < 1:
@@ -59,6 +62,12 @@ class DFlashAuxGraphRunner:
             if with_corrector
             else None
         )
+        # Locs in the rank-local draft window ring (dflash_draft_window_ring.py).
+        self.ring_cache_loc = (
+            torch.zeros((rows,), dtype=torch.int64, device=device)
+            if with_window_ring
+            else None
+        )
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._pool = None
 
@@ -72,6 +81,11 @@ class DFlashAuxGraphRunner:
             cache_loc.view(bs, self.block_size),
             self.commit_lens[:bs],
             self.corrector_locs[:rows] if self.corrector_locs is not None else None,
+            (
+                self.ring_cache_loc[:rows].view(bs, self.block_size)
+                if self.ring_cache_loc is not None
+                else None
+            ),
         )
 
     def capture(self) -> None:
@@ -110,6 +124,7 @@ class DFlashAuxGraphRunner:
         positions: torch.Tensor,
         commit_lens: torch.Tensor,
         corrector_locs: Optional[torch.Tensor] = None,
+        ring_cache_loc: Optional[torch.Tensor] = None,
     ) -> torch.cuda.CUDAGraph:
         """Copy a batch into the static inputs and return the graph to replay."""
         bs = int(commit_lens.shape[0])
@@ -124,6 +139,9 @@ class DFlashAuxGraphRunner:
         if self.corrector_locs is not None:
             small_dsts.append(self.corrector_locs[:rows])
             small_srcs.append(corrector_locs)
+        if self.ring_cache_loc is not None:
+            small_dsts.append(self.ring_cache_loc[:rows])
+            small_srcs.append(ring_cache_loc)
         if not (self._batched_small_copy and try_small_copy(small_dsts, small_srcs)):
             for dst, src in zip(small_dsts, small_srcs):
                 dst.copy_(src)
@@ -135,4 +153,7 @@ class DFlashAuxGraphRunner:
             self.cache_loc[rows:padded_rows].zero_()
             if self.corrector_locs is not None:
                 self.corrector_locs[rows:padded_rows].zero_()
+            # Zero commit lengths write no ring rows; row 0 is the ring's sink.
+            if self.ring_cache_loc is not None:
+                self.ring_cache_loc[rows:padded_rows].zero_()
         return self.graphs[bucket]

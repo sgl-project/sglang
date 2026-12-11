@@ -90,6 +90,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
 )
+from sglang.srt.speculative.dflash_draft_window_ring import DFlashDraftWindowRing
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -573,6 +574,8 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     _hosts_draft: bool = True
     _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
+    # The rank-local window ring of a rank-local DFLASH window draft under DCP.
+    draft_window_ring: Optional[DFlashDraftWindowRing] = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
 
@@ -603,6 +606,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.use_compact_draft_cache = self.draft_window_size is not None
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
+        self.draft_window_ring = None
         self.corrector_context: Optional[CorrectorContext] = None
         self.has_corrector = (
             parse_dflash_draft_config(
@@ -1124,6 +1128,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
         if get_spec().speculative_dflash_draft_kv_ring:
             self._init_draft_kv_ring()
+        if self._draft_attends_rank_local():
+            self._init_draft_window_ring()
         if self.corrector is not None:
             self.corrector_context = CorrectorContext(
                 self.corrector,
@@ -1160,6 +1166,50 @@ class DFlashWorkerV2(BaseSpecWorker):
                 pool.size,
             )
 
+    def _draft_attends_rank_local(self) -> bool:
+        from sglang.srt.configs.model_config import dflash_draft_attends_rank_local
+
+        return dflash_draft_attends_rank_local(
+            self.draft_model_runner.model_config.hf_config,
+            get_parallel().attn_dcp_size,
+        )
+
+    def _init_draft_window_ring(self) -> None:
+        from sglang.srt.distributed.parallel_state import get_dcp_group
+
+        parallel = get_parallel()
+        pool = self.draft_model_runner.token_to_kv_pool
+        draft_hf_config = self.draft_model_runner.model_config.hf_config
+        req_to_token_pool = self.draft_model_runner.req_to_token_pool
+        req_to_token_rows = self.model_runner.req_to_token_pool.req_to_token.shape[0]
+        self.draft_window_ring = DFlashDraftWindowRing(
+            source_pool=pool,
+            req_to_token=req_to_token_pool.req_to_token,
+            req_to_token_rows=req_to_token_rows,
+            window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
+            block_size=int(self.block_size),
+            page_size=int(pool.page_size),
+            dcp_size=parallel.attn_dcp_size,
+            dcp_rank=parallel.attn_dcp_rank,
+            dcp_group=get_dcp_group(),
+            device=self.device,
+        )
+        self.draft_window_ring.ring.warm_block_locs(req_to_token_rows, self.block_size)
+        if parallel.tp_rank == 0:
+            logger.info(
+                "DFLASH rank-local draft attention: window ring of %d rows per "
+                "request (window %d + block %d), %d req_to_token rows, %d rows, "
+                "%.3f GB per rank; draft pool %d rows (DCP %d, sharded).",
+                self.draft_window_ring.rows_per_req,
+                self.draft_window_ring.window_left + 1,
+                int(self.block_size),
+                req_to_token_rows,
+                self.draft_window_ring.rows,
+                self.draft_window_ring.nbytes() / (1 << 30),
+                pool.size,
+                parallel.attn_dcp_size,
+            )
+
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         # A ring holds no prefix: a cached prefix brings no draft KV back.
         if self.draft_kv_ring is not None:
@@ -1176,6 +1226,24 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._draft_worker.init_attention_backends()
         if self.draft_kv_ring is not None:
             self.draft_model_runner.attn_backend.set_draft_kv_ring(self.draft_kv_ring)
+        if self._draft_attends_rank_local():
+            from sglang.srt.layers.attention.trtllm_mla_backend import (
+                TRTLLMMLABackend,
+            )
+
+            backend = self.draft_model_runner.attn_backend
+            # cutedsl_mla subclasses it; both read their KV via token_to_kv_pool.
+            if self.draft_window_ring is None or not isinstance(
+                backend, TRTLLMMLABackend
+            ):
+                raise RuntimeError(
+                    "DFLASH rank-local draft attention needs its window ring on a "
+                    f"trtllm / cute-dsl MLA draft backend, got {type(backend).__name__}."
+                )
+            # The draft's attention reads and writes the ring: its window indices
+            # come from the ring layout, its KV from the ring pool.
+            backend.set_draft_kv_ring(self.draft_window_ring.ring)
+            backend.token_to_kv_pool = self.draft_window_ring.pool
         self._need_mamba_verify_commit = mambaish_config(
             self.model_runner.model_config
         ) is not None and hasattr(
@@ -2472,9 +2540,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         extend_lens: Optional[torch.Tensor] = None,
         swa_cache_loc: Optional[torch.Tensor] = None,
         projected: bool = False,
+        ring_cache_loc_2d: Optional[torch.Tensor] = None,
         corrector_locs: Optional[torch.Tensor] = None,
     ) -> None:
         """Materialize target context features into the draft KV cache at explicit slots.
+
+        ``ring_cache_loc_2d``: the same rows also go to the rank-local draft window
+        ring (`draft_window_ring`) at these locs; with ``cache_loc_2d`` only.
 
         `projected=True`: `target_hidden` already went through `project_target_hidden`.
 
@@ -2548,6 +2620,12 @@ class DFlashWorkerV2(BaseSpecWorker):
             raise ValueError(
                 "DFLASH full and window cache locations must have matching shapes."
             )
+        if ring_cache_loc_2d is not None and (
+            cache_loc_2d is None or ring_cache_loc_2d.shape != cache_loc_2d.shape
+        ):
+            raise ValueError(
+                "DFLASH draft window ring locations take the shape of cache_loc_2d."
+            )
 
         device = self.model_runner.device
         if cache_loc.device != device:
@@ -2608,6 +2686,18 @@ class DFlashWorkerV2(BaseSpecWorker):
                         f"cache_loc_2d={tuple(cache_loc_2d.shape)}, commit_lens={tuple(commit_lens.shape)}."
                     )
                 if bs == 0:
+                    return
+                if ring_cache_loc_2d is not None:
+                    # The rank-local window ring serves MLA drafts only.
+                    self._append_mla_context_kv_with_ring(
+                        ctx_hidden=ctx_hidden,
+                        positions=positions,
+                        cache_loc=cache_loc,
+                        cache_loc_2d=cache_loc_2d,
+                        commit_lens=commit_lens,
+                        swa_cache_loc=swa_cache_loc,
+                        ring_cache_loc_2d=ring_cache_loc_2d,
+                    )
                     return
                 if self._use_fused_kv_materialize and self._fused_kv_helper is not None:
                     try:
@@ -2703,6 +2793,37 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ctx_swa_cache_loc=swa_cache_loc,
             )
 
+    def _append_mla_context_kv_with_ring(
+        self,
+        *,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        swa_cache_loc: Optional[torch.Tensor],
+        ring_cache_loc_2d: torch.Tensor,
+    ) -> None:
+        """A verify block's committed rows into the draft pool (its DCP owner rule)
+        and into the rank-local window ring (every row), one projection per layer."""
+        # The ring is built only for an MLA draft (dflash_draft_attends_rank_local),
+        # so every draft layer's attention writes MLA context KV.
+        ring_pool = self.draft_window_ring.pool
+        for layer in self.draft_model.layers:
+            layer.self_attn.write_context_kv(
+                pool=self.draft_model_runner.token_to_kv_pool,
+                positions=positions,
+                hidden_states=self.draft_model.prepare_context_hidden_for_kv(
+                    layer, ctx_hidden
+                ),
+                cache_loc=cache_loc,
+                swa_cache_loc=swa_cache_loc,
+                cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                ring_pool=ring_pool,
+                ring_cache_loc_2d=ring_cache_loc_2d,
+            )
+
     @in_draft_model_scope
     def _init_aux_graph_runner(self) -> None:
         target_runner = self.target_worker.model_runner
@@ -2730,7 +2851,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 )
             width, hidden_dtype = int(probe.shape[-1]), probe.dtype
 
-        def append(hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector):
+        def append(
+            hidden, cache_loc, positions, cache_loc_2d, commit_lens, corrector, ring
+        ):
             self._append_target_hidden_to_draft_kv_by_loc(
                 target_hidden=hidden,
                 cache_loc=cache_loc,
@@ -2739,6 +2862,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 commit_lens=commit_lens,
                 projected=projected,
                 corrector_locs=corrector,
+                ring_cache_loc_2d=ring,
             )
 
         runner = DFlashAuxGraphRunner(
@@ -2750,6 +2874,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             with_corrector=self.corrector is not None,
             device=self.device,
             batched_small_copy=self._batched_small_copy,
+            with_window_ring=self.draft_window_ring is not None,
         )
         runner.capture()
         self._aux_graph_runner = runner
@@ -2769,8 +2894,11 @@ class DFlashWorkerV2(BaseSpecWorker):
         cache_loc_2d: torch.Tensor,
         commit_lens: torch.Tensor,
         swa_cache_loc: Optional[torch.Tensor] = None,
+        ring_cache_loc: Optional[torch.Tensor] = None,
         corrector_locs: Optional[torch.Tensor] = None,
     ) -> None:
+        """Append a verify block's target features to the draft KV and, with
+        ``ring_cache_loc``, to the rank-local draft window ring at those locs."""
         runner = self._aux_graph_runner
         # The aux graphs hold no sliding-window locations: such drafts append eagerly.
         if runner is None or swa_cache_loc is not None:
@@ -2781,6 +2909,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
                 swa_cache_loc=swa_cache_loc,
+                ring_cache_loc_2d=(
+                    None
+                    if ring_cache_loc is None
+                    else ring_cache_loc.view(cache_loc_2d.shape)
+                ),
                 corrector_locs=corrector_locs,
             )
             return
@@ -2811,6 +2944,11 @@ class DFlashWorkerV2(BaseSpecWorker):
                 commit_lens=commit_lens,
                 projected=projected,
                 corrector_locs=corrector_locs,
+                ring_cache_loc_2d=(
+                    None
+                    if ring_cache_loc is None
+                    else ring_cache_loc.view(cache_loc_2d.shape)
+                ),
             )
             return
         graph = runner.load_batch(
@@ -2819,6 +2957,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             positions=positions,
             commit_lens=commit_lens,
             corrector_locs=corrector_locs,
+            ring_cache_loc=ring_cache_loc,
         )
         if self._aux_overlap:
             self._replay_aux_overlapped(graph)
@@ -3444,6 +3583,9 @@ class DFlashWorkerV2(BaseSpecWorker):
                 ),
             )
 
+            if self.draft_window_ring is not None:
+                self.draft_window_ring.mark_unfilled(batch.reqs)
+
             # Avoid copying large hidden-state buffers to CPU in overlap scheduling.
             logits_output.hidden_states = None
 
@@ -3719,6 +3861,23 @@ class DFlashWorkerV2(BaseSpecWorker):
         ring_block_locs = None
         if self.draft_kv_ring is not None:
             ring_block_locs = self.draft_kv_ring.block_locs(
+                batch.req_pool_indices, positions, block_size
+            )
+            forward_batch.out_cache_loc = ring_block_locs
+            forward_batch.out_cache_loc_virtual = None
+        elif self.draft_window_ring is not None:
+            # A request slot's first round brings its window into the ring. Join
+            # the last aux append first: it may still write a freed slot's rows.
+            self.draft_window_ring.fill_new_requests(
+                batch.reqs,
+                batch.req_pool_indices,
+                prefix_lens,
+                self.model_runner.req_to_token_pool.req_generation,
+                before_fill=self._join_aux,
+            )
+            # The draft block writes its rows into the ring; the verify's committed
+            # rows go to the pool and, at the same ring locs, to the ring.
+            ring_block_locs = self.draft_window_ring.block_locs(
                 batch.req_pool_indices, positions, block_size
             )
             forward_batch.out_cache_loc = ring_block_locs
@@ -4130,7 +4289,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         # which the next target forward overwrites (resolve_aux_hidden_states_width).
         cache_loc = (
             ring_block_locs
-            if ring_block_locs is not None
+            if self.draft_kv_ring is not None
             else self._draft_write_ids(iteration_ids)
         )
         self._append_target_hidden_decode(
@@ -4150,8 +4309,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             ),
             swa_cache_loc=(
                 None
-                if ring_block_locs is not None
+                if self.draft_kv_ring is not None
                 else self._draft_write_ids(iteration_ids, IdSpaceKind.SLIDING_WINDOW)
+            ),
+            ring_cache_loc=(
+                ring_block_locs if self.draft_window_ring is not None else None
             ),
         )
 

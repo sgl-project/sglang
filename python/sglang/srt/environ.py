@@ -2044,6 +2044,10 @@ class Envs:
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit, unless set explicitly.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
+    # Under DCP, run a sliding-window MLA DFLASH draft's attention rank-local over a
+    # rank-local window ring next to its DCP-sharded KV pool
+    # (speculative/dflash_draft_window_ring.py); 0 keeps the DCP draft attention.
+    SGLANG_OPT_DFLASH_DRAFT_WINDOW_RING = EnvBool(True)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
