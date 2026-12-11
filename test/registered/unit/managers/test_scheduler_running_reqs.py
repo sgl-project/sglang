@@ -20,13 +20,16 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
-from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -381,6 +384,7 @@ class TestRunningReqsHooks(CustomTestCase):
 
         class _Adder(PrefillAdder):
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+                self.memory_budget = SimpleNamespace(has_state_slots=False)
                 self.running_batch = batch
                 self.can_run_list = []
                 self.preempt_list = []
@@ -401,8 +405,8 @@ class TestRunningReqsHooks(CustomTestCase):
         move([waiting], s.waiting_queue)
         s.min_free_slots_delayer = None
         s.get_num_allocatable_reqs = lambda *args, **kwargs: 0
-        s.policy = Mock(
-            _bounded_active=False,
+        s.schedule_planner = Mock(
+            bounded_lpm_active=False,
             calc_priority=lambda waiting, *args, **kwargs: list(waiting),
             admission_candidates=lambda waiting: iter(waiting),
         )

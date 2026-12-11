@@ -263,8 +263,9 @@ def max_bootstrap_input_len(*, capacity: int, page_size: int, shard_size: int) -
     """Bootstrap prompt limit: the longest prompt admission can ever fit on an
     empty pool. Nothing downstream drops a longer one; it would wait at the
     head of the queue forever."""
-    # Strictest path, add_one_req_ignore_eos: page-rounded prompt, one page per
-    # shard, 1 new token and 1 spare token must stay below capacity.
+    # Strictest check, an ignore_eos request's decode projection: page-rounded
+    # prompt, one page per shard, 1 new token and 1 spare token must stay
+    # below capacity.
     return (capacity - shard_size * page_size - 3) // page_size * page_size
 
 

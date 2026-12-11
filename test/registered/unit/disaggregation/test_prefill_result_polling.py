@@ -34,7 +34,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
-from sglang.srt.managers.schedule_policy import SchedulePolicy
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -206,6 +206,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.waiting_queue = IndexedReqList(ListKind.WAITING)
         self.cur_batch_for_debug = None
         self.pause_state = PauseState()
+        self.kv_release_gate = None
         self.gracefully_exit = False
         self.enable_staging = False
         self.enable_hierarchical_cache = False
@@ -419,7 +420,9 @@ class TestPrefillResultPolling(CustomTestCase):
             def get_new_batch_prefill(self, running_batch):
                 if self.iteration > 0 and not self.result_processes[1]:
                     self.admission_attempts.append(self.iteration)
-                    self.policy.calc_priority(self.waiting_queue, running_batch)
+                    self.schedule_planner.calc_priority(
+                        self.waiting_queue, running_batch.reqs
+                    )
                     return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
                 return super().get_new_batch_prefill(running_batch)
 
@@ -449,7 +452,7 @@ class TestPrefillResultPolling(CustomTestCase):
                     window_reprefill_tail_tokens=lambda req=None: 0,
                     match_prefix=match_prefix,
                 )
-                scheduler.policy = SchedulePolicy(
+                scheduler.schedule_planner = SchedulePlanner(
                     "fcfs", scheduler.tree_cache, False, False, False
                 )
                 scheduler.ngram_embedding_manager.prepare_for_forward = Mock(
