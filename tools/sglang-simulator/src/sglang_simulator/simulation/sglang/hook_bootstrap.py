@@ -13,8 +13,10 @@ from sglang_simulator.simulation.sglang import (
     mem_cache_allocator,
     mem_pool_host,
     model_runner,
+    parallel,
     scheduler,
     sgl_kernel_hook,
+    speculative,
     unified_radix_cache,
 )
 
@@ -39,16 +41,19 @@ def install_simulator_hooks() -> None:
     sglang_simulator_hook.install_class_hooks(
         [
             scheduler.C_SchedulerHook,
+            speculative.C_SpeculativeTokenizerManagerHook,
             scheduler.C_ScheduleBatchHook,
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
             disaggregation.C_PrefillBootstrapQueueHook,
             disaggregation.C_DecodeReceiverHook,
             disaggregation.C_DecodeTransferQueueHook,
+            model_runner.C_ForwardBatchHook,
             model_runner.C_ModelRunnerHook,
             model_runner.C_KVCacheConfiguratorHook,
             model_runner.C_MambaPoolHook,
             model_runner.C_PLEStatePoolHook,
+            parallel.C_CPUGroupCoordinatorHook,
             hicache_storage.C_StorageBackendFactory,
             cache_controller.C_HiCacheController,
             cache_controller.C_HybridCacheController,
@@ -60,6 +65,10 @@ def install_simulator_hooks() -> None:
         ]
     )
     from sglang_simulator.compat import is_cpu_engine_enabled
+
+    # Repair TensorMetadata.__module__ on all platforms (CPU and CUDA) when
+    # parallel_state was pre-imported before lazy class hooks were installed.
+    parallel.repair_tensor_metadata_module()
 
     if is_cpu_engine_enabled():
         # The mock forward never executes a snapshot kernel. Keep the native
@@ -77,8 +86,38 @@ def install_simulator_runtime_hooks() -> None:
     SGLang modules that capture the KV class selector. Configuration probes may
     import the launcher without choosing a platform or initializing transport.
     """
+    from sglang_simulator.compat import is_cpu_engine_enabled
+
+    if is_cpu_engine_enabled():
+        import torch
+
+        # Both the CLI and in-process engine resolve model defaults before
+        # spawning workers. Match the capability shim installed by usercustomize.
+        torch.cuda.get_device_capability = lambda *_args, **_kwargs: (10, 0)
     install_simulator_hooks()
     disaggregation.install_transport_hooks()
+
+
+def run_simulator_data_parallel_controller_process(*args, **kwargs):
+    # Import the native controller after installing CPU simulation hooks. Its
+    # request types import KV-cache kernels even before it launches a scheduler.
+    install_simulator_hooks()
+    from sglang.srt.managers.data_parallel_controller import (
+        run_data_parallel_controller_process,
+    )
+
+    return run_data_parallel_controller_process(*args, **kwargs)
+
+
+def run_simulator_scheduler_with_init_pipe(callback, pipe):
+    # The native pipe target imports Scheduler when unpickled. Install hooks
+    # first, then delegate the entire rank handshake and pipe lifecycle.
+    install_simulator_hooks()
+    from sglang.srt.managers.data_parallel_controller import (
+        run_scheduler_process_with_init_pipe,
+    )
+
+    return run_scheduler_process_with_init_pipe(callback, pipe)
 
 
 def run_simulator_scheduler_process(*args, **kwargs):
@@ -87,8 +126,15 @@ def run_simulator_scheduler_process(*args, **kwargs):
 
     # Spawned workers do not inherit parent-process monkey patches, so import
     # the scheduler only after installing hooks in this process.
+    from sglang_simulator.compat import is_cpu_engine_enabled
+
     from sglang.srt.managers.scheduler import run_scheduler_process
 
+    if is_cpu_engine_enabled():
+        # Spawn can import GroupCoordinator while unpickling the worker target.
+        from sglang.srt.distributed.parallel_state import GroupCoordinator
+
+        parallel.C_CPUGroupCoordinatorHook.hook(GroupCoordinator)
     return run_scheduler_process(*args, **kwargs)
 
 

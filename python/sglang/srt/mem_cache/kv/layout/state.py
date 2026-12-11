@@ -246,6 +246,9 @@ class StateView:
     replayssm_spec_write_pos = None
     replayssm_cache_base = None
     replayssm_is_flush = None
+    # Verify scratch lives beside the arena, its rows batch positions (stable
+    # request rows under PP spec), not request units.
+    verify_scratch_by_request_unit = False
 
     def __init__(
         self,
