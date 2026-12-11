@@ -233,6 +233,7 @@ class CuteDslFp8MaskedProvider(_CuteDslFp8Mixin, MaskedRowDomainProvider):
     contract = MoeBaseProviderContract(
         key="cutedsl_fp8_masked", quant_info_cls=MoeLoraFp8QuantInfo
     )
+    routes_beside_base = True
 
     _ROW_MODE = "masked"
     _row_state_cls = CuteDslFp8MaskedRowState
@@ -317,6 +318,8 @@ class CuteDslFp8ChannelMaskedProvider(
     contract = MoeBaseProviderContract(
         key="cutedsl_fp8_channel_masked", quant_info_cls=MoeLoraFp8ChannelQuantInfo
     )
+    # Not measured with per-channel scales: do not inherit the block provider's opt-in.
+    routes_beside_base = False
 
     # Per-row scales: the pair-row quantizer, not the block-128 masked override.
     _down_operands = _CuteDslFp8Mixin._down_operands
