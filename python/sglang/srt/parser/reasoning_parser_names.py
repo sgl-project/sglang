@@ -17,6 +17,7 @@ REASONING_PARSER_NAMES = [
     "ling3",
     "hunyuan",
     "gpt-oss",
+    "infix_v1",
     "k2_horizon",
     "kimi",
     "kimi_k2",

@@ -99,6 +99,7 @@ class FunctionCallParser:
         "ergo": ErgoDetector,
         "gpt-oss": GptOssDetector,
         "granite_toolcall_parser": GraniteToolCallDetector,
+        "infix_v1": DeepSeekV4Detector,
         "k2_horizon": K2V3Detector,
         "kimi_k2": KimiK2Detector,
         "kimi_k3": KimiK3Detector,
