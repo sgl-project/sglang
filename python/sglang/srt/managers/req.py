@@ -89,6 +89,7 @@ from sglang.srt.utils.weight_versions import (
 )
 
 if TYPE_CHECKING:
+    from sglang.srt.activation_monitors.output import MonitorOutputBuffer
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.managers.scheduler_components.request_list import ReqList
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
@@ -371,6 +372,7 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        return_activation_monitors: bool = False,
         *,
         bidir_prefix_len: int = -1,
     ):
@@ -465,6 +467,8 @@ class Req(ReqDllmMixin):
         # Unlimited-OCR v2 split-document window state; None for other requests.
         self.uocr_doc: Optional[UocrReqState] = None
         self.return_hidden_states = return_hidden_states
+        self.return_activation_monitors = return_activation_monitors
+        self.activation_monitor_output: Optional[MonitorOutputBuffer] = None
         self.return_hidden_states_mode = get_return_hidden_states_mode(
             return_hidden_states
         )

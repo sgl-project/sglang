@@ -125,7 +125,10 @@ class SGLangCheckpointEngineWorkerExtensionImpl(SGLangCheckpointEngineWorkerExte
 
     def get_model_loader(self) -> Callable:
         """Get the model weight loader function."""
-        return self.model_runner.model.load_weights
+        from sglang.srt.model_loader.loader import partial_weights_loader
+
+        # IPC buckets each carry a subset of the weights.
+        return partial_weights_loader(self.model_runner.model)
 
     def get_post_hook(self) -> Optional[Callable]:
         """Get the post-processing hook after weight loading."""

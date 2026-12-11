@@ -608,5 +608,11 @@ POSITIONAL_FIELD_ORDER = (
     "lm_head_vp_size",
     "enable_flashindexer",
     "training_free_loop",
+    "activation_monitors",
+    "activation_monitor_sidecar_endpoint",
+    "activation_monitor_sidecar_probes",
+    "activation_monitor_sidecar_queue_bytes",
+    "activation_monitor_sidecar_input_scores",
+    "activation_monitor_score_owner",
 )
 # fmt: on

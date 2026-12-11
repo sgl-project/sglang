@@ -38,6 +38,7 @@ from typing import (
     Union,
 )
 
+from sglang.srt.activation_monitors.runtime import notify_sidecar_lifecycle
 from sglang.srt.runtime_context import (
     SpawnRanks,
     attention_backends,
@@ -2354,9 +2355,12 @@ class Scheduler(
         ):
             result_dict["kv_hint_sources"] = hint_sources
 
-        # A backend publishing its own residency needs a discoverable raw
-        # event source (e.g. for Dynamo's in-process engine).
-        if self.tree_cache.storage_kv_events_enabled:
+        # A backend publishing its own residency (or gRPC) needs a discoverable
+        # raw event source (e.g. for Dynamo's in-process engine).
+        if (
+            get_serving().grpc_port is not None
+            or self.tree_cache.storage_kv_events_enabled
+        ):
             result_dict["kv_event_sources"] = (
                 self.kv_events_publisher.local_kv_event_sources(
                     self.page_size * get_parallel().dcp_size
@@ -3814,6 +3818,35 @@ class Scheduler(
         batch_ingress = self._can_batch_linker_ingress_request(recv_req)
         if not batch_ingress:
             self._flush_linker_ingress_batch()
+        if (
+            self._lacks_decode_peer(recv_req)
+            and get_observability().activation_monitor_sidecar_probes
+        ):
+            error_msg = (
+                "Activation-monitor sidecar does not support prefill requests "
+                "without a bootstrap host."
+            )
+            logger.error(f"{error_msg}, {recv_req.rid=}")
+            req = self._create_generation_req(
+                recv_req,
+                recv_req.rid,
+                recv_req.input_text,
+                recv_req.input_ids if recv_req.input_ids is not None else array("q"),
+                recv_req.sampling_params,
+                vocab_size=self.model_config.token_id_vocab_size,
+                http_worker_ipc=recv_req.http_worker_ipc,
+                time_stats=recv_req.time_stats,
+                filler_seed=recv_req.filler_seed,
+            )
+            reason = FINISH_ABORT(error_msg, HTTPStatus.BAD_REQUEST)
+            finished_reason = reason.to_json()
+            req.time_stats.trace_ctx.abort(abort_info=finished_reason)
+            self.request_retirer.abort(
+                req,
+                reason=reason,
+                finished_reason=finished_reason,
+            )
+            return
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None
@@ -3855,6 +3888,7 @@ class Scheduler(
                 bidir_prefix_len=recv_req.bidir_prefix_len,
                 require_reasoning=recv_req.require_reasoning,
                 return_hidden_states=recv_req.return_hidden_states,
+                return_activation_monitors=recv_req.return_activation_monitors,
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,
                 return_indexer_topk=recv_req.return_indexer_topk,
@@ -4568,7 +4602,7 @@ class Scheduler(
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
 
-    def _lacks_decode_peer(self, req: Req) -> bool:
+    def _lacks_decode_peer(self, req: Union[Req, TokenizedGenerateReqInput]) -> bool:
         # Only a prefill server consults its transfer backend for this.
         if self.disaggregation_mode != DisaggregationMode.PREFILL:
             return False
@@ -5956,6 +5990,7 @@ class Scheduler(
             retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
                 batch=batch, request_retirer=self.request_retirer
             )
+            notify_sidecar_lifecycle(retracted_reqs, "retracted")
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
             mamba_num_gained = (
@@ -7538,6 +7573,10 @@ class Scheduler(
         if retract_reqs:
             reqs_to_abort = retract_all(
                 reqs=retract_reqs, request_retirer=self.request_retirer
+            )
+            notify_sidecar_lifecycle(
+                [req for req in retract_reqs if req not in reqs_to_abort],
+                "retracted",
             )
         for running_batch, _ in batches:
             # Empties the batch through filter_batch so a beam tail goes with the reqs.

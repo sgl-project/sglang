@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
+from sglang.srt.activation_monitors.runtime import notify_sidecar_lifecycle
 from sglang.srt.beam_search.fork import free_member_rows
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -79,6 +80,7 @@ class RequestRetirer:
             make_abort_req(req, finished_reason=finished_reason), req
         )
         self.release(req, checkpoint=checkpoint)
+        notify_sidecar_lifecycle([req], "aborted")
 
     def retire_unadmitted(self, req: Req) -> None:
         """Finish a request rejected before it was queued. It holds no device KV,
@@ -172,6 +174,7 @@ class RequestRetirer:
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )
+        notify_sidecar_lifecycle([req], "aborted")
 
     def abandon(self, req: Req, error: Exception) -> None:
         """Take out a request whose release raised `error`, freeing nothing.

@@ -136,6 +136,8 @@ jobs:
               - "python/setup.py"
               - "python/sglang/!(multimodal_gen|kernels|cli|srt)/**/!(*.md)"
               - "python/sglang/srt/!(multimodal)/**/!(*.md)"
+              - "python/sglang_activation_monitor_core/**/!(*.md)"
+              - "python/sglang_activation_monitor_sidecar/**/!(*.md)"
               - *text_path_multimodal
               - *cli_source
               - "python/sglang/kernels/{,ops/,jit/,jit/csrc/}!(*.md)"

@@ -8,6 +8,7 @@ import logging
 import os
 from typing import Any, Collection, Dict, List, Optional
 
+from sglang.srt.activation_monitors.validation import validate_configuration
 from sglang.srt.arg_groups.arg_utils import (
     _field_default,
     _field_to_cli_name,
@@ -380,6 +381,20 @@ def check_server_args(server_args: Any):
     from sglang.srt.arg_groups.lora_hook import check_lora_server_args
 
     cfg = resolving_view(server_args)
+
+    if cfg.activation_monitors is not None:
+        validate_configuration(cfg)
+
+    if (
+        cfg.activation_monitor_sidecar_probes
+        or cfg.activation_monitor_sidecar_endpoint is not None
+        or cfg.activation_monitor_sidecar_input_scores
+    ):
+        from sglang.srt.activation_monitors.sidecar_binding import (
+            validate_configuration as validate_sidecar_configuration,
+        )
+
+        validate_sidecar_configuration(cfg)
 
     # Check parallel size constraints (offset joiners run per-cohort tp_size).
     if not ep_offset_joiner_of(cfg):

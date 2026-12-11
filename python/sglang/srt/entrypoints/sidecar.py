@@ -12,8 +12,10 @@
 # limitations under the License.
 """Lifecycle management for an optional local native gRPC sidecar.
 
-The launcher on every node that hosts a Rust listener runs one sidecar
-against the node's first listener, which serves gRPC on --grpc-port.
+The Python server runs the sidecar against its native gRPC server. In
+Rust-server mode the launcher on every node that hosts a Rust listener runs
+one sidecar against the node's first listener, which serves gRPC on
+--grpc-port.
 """
 
 import argparse
@@ -53,17 +55,20 @@ def build_sidecar_endpoint(host: str, grpc_port: int) -> str:
     return NetworkAddress(_loopback_host(host), grpc_port).to_url()
 
 
-def _parse_sidecar_args(args: list[str] | None) -> tuple[list[str], float]:
+def _parse_sidecar_args(args: list[str] | None) -> tuple[list[str], float, str]:
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument(
         "--sidecar-shutdown-timeout",
         type=float,
         default=_DEFAULT_SIDECAR_SHUTDOWN_TIMEOUT,
     )
+    parser.add_argument(
+        "--sidecar-failure-policy", choices=("terminate", "ignore"), default="terminate"
+    )
     parsed, provider_args = parser.parse_known_args(args or [])
     if parsed.sidecar_shutdown_timeout <= 0:
         raise ValueError("--sidecar-shutdown-timeout must be greater than 0.")
-    return provider_args, parsed.sidecar_shutdown_timeout
+    return provider_args, parsed.sidecar_shutdown_timeout, parsed.sidecar_failure_policy
 
 
 def _run_sidecar(module_name: str, args: list[str], endpoint: str) -> None:
@@ -92,17 +97,21 @@ class Sidecar:
         proc,
         module_name: str,
         shutdown_timeout: float,
+        failure_policy: str = "terminate",
     ):
         self.proc = proc
         self.module_name = module_name
         self.shutdown_timeout = shutdown_timeout
-        self._watchdog = SubprocessWatchdog(
-            processes=[proc], process_names=[module_name]
+        self._watchdog = (
+            SubprocessWatchdog(processes=[proc], process_names=[module_name])
+            if failure_policy == "terminate"
+            else None
         )
 
     def start(self) -> None:
         self.proc.start()
-        self._watchdog.start()
+        if self._watchdog is not None:
+            self._watchdog.start()
         logger.info(
             "Sidecar module %s started pid=%s",
             self.module_name,
@@ -110,7 +119,8 @@ class Sidecar:
         )
 
     def stop(self) -> None:
-        self._watchdog.stop()
+        if self._watchdog is not None:
+            self._watchdog.stop()
         if self.proc.is_alive():
             self.proc.terminate()
             self.proc.join(timeout=self.shutdown_timeout)
@@ -125,7 +135,9 @@ class Sidecar:
 def start_sidecar() -> Sidecar:
     module_name = get_serving().sidecar
     assert module_name is not None
-    sidecar_args, shutdown_timeout = _parse_sidecar_args(get_serving().sidecar_args)
+    sidecar_args, shutdown_timeout, failure_policy = _parse_sidecar_args(
+        get_serving().sidecar_args
+    )
     endpoint = build_sidecar_endpoint(get_serving().host, get_serving().grpc_port)
     proc = mp.get_context("spawn").Process(
         name=f"sglang_sidecar_{module_name}",
@@ -136,6 +148,7 @@ def start_sidecar() -> Sidecar:
         proc,
         module_name,
         shutdown_timeout=shutdown_timeout,
+        failure_policy=failure_policy,
     )
     sidecar.start()
     return sidecar

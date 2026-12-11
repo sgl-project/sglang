@@ -518,6 +518,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+        self._cell_size += getattr(kvc, "token_metadata_bytes", 0)
 
     def _compute_cell_size(
         self,
@@ -990,6 +991,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
+        self._token_metadata_bytes = getattr(kvc, "token_metadata_bytes", 0)
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
         kv_size = torch._utils._element_size(kv_cache_dtype)
@@ -1166,6 +1168,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
             )
+
         else:
             self._cell_size = (
                 self._full_cell_bytes()
@@ -1173,6 +1176,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_full_tokens_ratio * self._swa_cell_bytes()
                 + self._draft_cell_size
             )
+        self._cell_size += self._token_metadata_bytes
 
     def _draft_pool_bytes_per_token(self) -> int:
         return int(

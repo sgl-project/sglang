@@ -426,6 +426,108 @@ pub(super) async fn sse_frames(response: Response) -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
+async fn scorer_can_parse_ids_returned_by_generation_routes() {
+    let owner = "acbd1234acbd1234acbd1234acbd1234";
+    let args = Arc::new(ServerArgs {
+        activation_monitor_score_owner: Some(owner.into()),
+        ..(*server_args()).clone()
+    });
+    let formatter =
+        sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
+    let (scored_tx, scored_rx) = std::sync::mpsc::channel();
+    let state = answering_app_state_with_item(args, formatter, None, move |rid| {
+        scored_tx
+            .send(crate::client_facing_request_id(rid))
+            .unwrap();
+        chunk(rid, "ok", true)
+    });
+    let app = routes()
+        .merge(crate::api_server::http::native_api::routes())
+        .with_state(state);
+    let mut ids = Vec::new();
+    for (path, body, pointer) in [
+        ("/generate", json!({"input_ids": [1]}), "/meta_info/id"),
+        (
+            "/v1/completions",
+            json!({"model":"model","prompt":"hello"}),
+            "/id",
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model":"model","messages":[{"role":"user","content":"hello"}]}),
+            "/id",
+        ),
+    ] {
+        let response = post_json(app.clone(), path, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = body_json(response).await;
+        let public_id = body.pointer(pointer).unwrap().as_str().unwrap();
+        assert_eq!(scored_rx.try_recv().unwrap(), public_id, "{path}");
+        ids.push(public_id.to_owned());
+    }
+    // Hand the actual public IDs to the Python scorer, including each protocol's prefix.
+    let result = std::process::Command::new("python3")
+        .env(
+            "PYTHONPATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../../python"),
+        )
+        .arg("-c")
+        .arg(
+            r#"
+import sys
+from sglang_activation_monitor_sidecar.routing import request_owner
+
+for rid in sys.argv[2:]:
+    assert request_owner(rid) == sys.argv[1], rid
+"#,
+        )
+        .arg(owner)
+        .args(ids)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[tokio::test]
+async fn generate_rejects_reserved_caller_rids_when_score_owner_is_set() {
+    let owner = "acbd1234acbd1234acbd1234acbd1234";
+    let args = Arc::new(ServerArgs {
+        activation_monitor_score_owner: Some(owner.into()),
+        ..(*server_args()).clone()
+    });
+    let formatter =
+        sglang_processor::load_chat_formatter(None, None, None, Some("chatml")).unwrap();
+    let state = answering_app_state_with_item(args, formatter, None, |rid| chunk(rid, "ok", true));
+    let app = crate::api_server::http::native_api::routes().with_state(state);
+
+    for body in [
+        json!({"input_ids": [1], "rid": ""}),
+        json!({"input_ids": [1], "rid": "a"}),
+        json!({"input_ids": [1], "rid": "am1_"}),
+        json!({"input_ids": [1], "rid": "am1_x"}),
+        json!({"input_ids": [1], "rid": "chatcmpl-am1_x"}),
+        json!({"input_ids": [1], "rid": "cmpl-am1_x"}),
+        json!({"input_ids": [[1], [2]], "rid": "a"}),
+        json!({"input_ids": [[1], [2]], "rid": ["ok", "am"]}),
+    ] {
+        let response = post_json(app.clone(), "/generate", body.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    for body in [
+        json!({"input_ids": [1], "rid": "caller-id"}),
+        json!({"input_ids": [[1], [2]], "rid": ["ok-1", "ok-2"]}),
+    ] {
+        let response = post_json(app.clone(), "/generate", body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn dropping_indexed_stream_aborts_its_live_call() {
     use crate::tokenizer_manager::wiring::AbortSource;
 

@@ -137,7 +137,12 @@ def use_hicache_tma_kernel(
     A chunk that straddles pages degrades to one bulk op per row, so pages must
     tile the chunk; `page_size=None` (caller unaware of paging) trusts the indices.
     """
-    if _is_hip or element_size % 16 != 0 or not current_arch().is_sm_at_least(9):
+    if (
+        _is_hip
+        or not 0 < element_size <= TMA_STAGE_BYTES
+        or element_size % 16 != 0
+        or not current_arch().is_sm_at_least(9)
+    ):
         return False
     if page_size is not None and page_size % hicache_tma_rows_per_chunk(element_size):
         return False

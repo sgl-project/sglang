@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Optional, Protocol, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Optional,
+    Protocol,
+    Sequence,
+)
 
 import torch
 
@@ -27,6 +33,14 @@ class DeviceAuxiliaryOutput(Protocol):
     def copy_to_host(
         self, copy_tensor: Callable[[torch.Tensor], torch.Tensor]
     ) -> HostAuxiliaryOutput: ...
+
+
+class DeviceForwardOutput(DeviceAuxiliaryOutput, Protocol):
+    """Token-aligned forward output selected before sampler output is appended."""
+
+    def select_rows(self, indices: torch.Tensor) -> DeviceForwardOutput:
+        """Gather [request, token] row indices; negative indices denote padding."""
+        ...
 
 
 class HostAuxiliaryOutput(Protocol):

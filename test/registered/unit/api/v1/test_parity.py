@@ -43,7 +43,6 @@ register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 REPO_ROOT = Path(__file__).resolve().parents[5]
 FIXTURES = REPO_ROOT / "rust" / "sglang-api-types" / "testdata" / "json_parity.json"
 
-
 class RustServer(enum.Enum):
     """What the Rust server does with a request field the schema lacks. Its
     decoder drops unknown keys, so a field it neither reads nor refuses is
@@ -170,6 +169,13 @@ PYTHON_ONLY_REQUEST_FIELDS: dict[str, tuple[RustServer, str]] = {
         "Set by the OpenAI and Anthropic entrypoints from the server's "
         "monotonic clock, which no client can read; a client's value moves "
         "only timing fields such as `meta_info.e2e_latency`.",
+    ),
+    "return_activation_monitors": (
+        RustServer.IGNORED_BY_DESIGN,
+        "Returns `meta_info.activation_monitors` only under "
+        "--activation-monitors, refused at startup. Known difference: Python "
+        "400s `return_activation_monitors=True` without monitors configured; "
+        "Rust ignores it.",
     ),
     "return_bytes": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),
     "return_entropy": (RustServer.IGNORED_BY_DESIGN, _NOTHING_READS),

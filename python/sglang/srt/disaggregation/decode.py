@@ -46,6 +46,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang.srt.activation_monitors.runtime import notify_sidecar_decode_admitted
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.disaggregation.base import KVPoll
@@ -76,6 +77,7 @@ from sglang.srt.disaggregation.utils import (
     all_reduce_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
+    cache_origin_page_indices,
     end_network_transfer,
     get_dsa_tail_state_indices,
     get_kv_class,
@@ -1299,6 +1301,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
         )
         move([decode_req], self.queue)
+        notify_sidecar_decode_admitted(req)
         return decode_req
 
     def hold_rebootstrap(self, req: Req) -> None:
@@ -2334,6 +2337,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             StateType.QSA_COMPRESSED: _full_kv_pages_payload,
             StateType.SWA: _swa_payload,
             StateType.DSA: _dsa_pages_payload,
+            StateType.CACHE_ORIGIN: lambda: cache_origin_page_indices(
+                self.token_to_kv_pool_allocator,
+                self.req_to_token_pool.req_to_token,
+                decode_req.req.kv.req_pool_idx,
+                total_prefix_len,
+                seq_len,
+            ),
             StateType.DSA_TAIL: _dsa_tail_payload,
             StateType.MINIMAX_INDEX_K: _minimax_payload,
             StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
