@@ -396,6 +396,12 @@ pub fn into_requests(
             "encoder_handoff requires the rid the encoder was given".into(),
         ));
     }
+    // A handoff carries no raw media to count labels against.
+    if external_encoder && mm_routing_labels.as_ref().is_some_and(|l| !l.is_empty()) {
+        return Err(Error::Validation(
+            "mm_routing_labels is not supported with encoder_handoff".into(),
+        ));
+    }
     let client_rid = |r: &str| {
         if in_session || external_encoder {
             Rid::from(r.to_owned())
@@ -499,12 +505,6 @@ pub fn into_requests(
     let images = multimodal::fan_out(image_data, n, is_batch, "image_data")?;
     let videos = multimodal::fan_out(video_data, n, is_batch, "video_data")?;
     let audios = multimodal::fan_out(audio_data, n, is_batch, "audio_data")?;
-    // A handoff carries no raw media to count labels against.
-    if external_encoder && mm_routing_labels.as_ref().is_some_and(|l| !l.is_empty()) {
-        return Err(Error::Validation(
-            "mm_routing_labels is not supported with encoder_handoff".into(),
-        ));
-    }
     let routing_labels =
         mm_routing_labels_column(mm_routing_labels, is_batch, &images, &videos, &audios)?;
 
@@ -769,7 +769,7 @@ fn mm_routing_labels_column(
     let Some(entries) = value else {
         return Ok(vec![None; n]);
     };
-    let per_request: Vec<Option<Vec<String>>> = if !is_batch {
+    if !is_batch {
         // Python checks the count before the element type.
         let inputs = counts(0).iter().sum();
         if entries.len() != inputs {
@@ -784,36 +784,34 @@ fn mm_routing_labels_column(
                 )),
             })
             .collect::<Result<_, _>>()?;
-        vec![Some(labels)]
-    } else if entries.len() == n {
-        entries
-            .into_iter()
-            .map(|entry| {
-                entry.map(|labels| match labels {
-                    OneOrMany::One(label) => vec![label],
-                    OneOrMany::Many(labels) => labels,
-                })
-            })
-            .collect()
-    } else {
+        return Ok(vec![request_labels(labels, counts(0), None)?]);
+    }
+    if entries.len() != n {
         return Err(Error::Validation(
             "mm_routing_labels must be a list with one entry per request".into(),
         ));
-    };
-    per_request
+    }
+    entries
         .into_iter()
         .enumerate()
-        .map(|(i, labels)| {
+        .map(|(i, entry)| match entry {
             // A null batch entry leaves that request unlabeled, as in Python.
-            let Some(labels) = labels else {
-                return Ok(None);
-            };
-            let counts = counts(i);
-            check_mm_routing_labels(&labels, is_batch.then_some(i), counts.iter().sum())?;
-            // Python `mm_routing_labels_by_modality`: no labels, no grouping.
-            Ok((!labels.is_empty()).then_some(MmRoutingLabels { labels, counts }))
+            None => Ok(None),
+            Some(OneOrMany::One(label)) => request_labels(vec![label], counts(i), Some(i)),
+            Some(OneOrMany::Many(labels)) => request_labels(labels, counts(i), Some(i)),
         })
         .collect()
+}
+
+/// One request's labels, checked against its media input counts.
+fn request_labels(
+    labels: Vec<String>,
+    counts: [usize; 3],
+    batch_index: Option<usize>,
+) -> Result<Option<MmRoutingLabels>, Error> {
+    check_mm_routing_labels(&labels, batch_index, counts.iter().sum())?;
+    // Python `mm_routing_labels_by_modality`: no labels, no grouping.
+    Ok((!labels.is_empty()).then_some(MmRoutingLabels { labels, counts }))
 }
 
 /// The owned request as it travels request stages (single owner, so `state` is
@@ -1009,8 +1007,9 @@ pub struct GenerateRequest {
     /// its core call reports on every frame.
     pub prompt_token_ids: Option<PromptTokenIdsSlot>,
     pub kv_hints: Option<KvHintsEnvelope>,
-    /// The caller's routing labels for this request's media, sent to the
-    /// scheduler in the header, which attaches them to the processed items.
+    /// The caller's routing labels for this request's media. Sent as the
+    /// `mm_routing_labels` buffer by [`take_buffers`](Self::take_buffers); the
+    /// scheduler's drain attaches them to the processed items.
     pub mm_routing_labels: Option<MmRoutingLabels>,
     /// Multimodal inputs. Consumed by the Encoding stage, which ships them to
     /// the MM worker pool; never read by the tokenizer or serialized onto the

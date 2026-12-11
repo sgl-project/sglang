@@ -217,13 +217,15 @@ class TestMmRoutingLabels(CustomTestCase):
         with self.assertLogs(events.logger, level="DEBUG") as logs:
             for _ in range(3):
                 events.attach_mm_routing_labels(items, labels)
+            # Another modality inside the interval still gets its own WARNING.
+            events.attach_mm_routing_labels(items, {"video": ["V1"]})
             events._label_mismatch_last_warning["image"] -= (
                 events._LABEL_MISMATCH_WARN_INTERVAL_S
             )
             events.attach_mm_routing_labels(items, labels)
         self.assertEqual(
             [record.levelname for record in logs.records],
-            ["WARNING", "DEBUG", "DEBUG", "WARNING"],
+            ["WARNING", "DEBUG", "DEBUG", "WARNING", "WARNING"],
         )
 
     def test_radix_cache_insert_reports_spans_in_the_dynamo_format(self):

@@ -455,8 +455,8 @@ impl RequestLog {
         item.insert("extra_key".into(), request.extra_key.clone().into());
         item.insert("cache_salt".into(), request.cache_salt.clone().into());
         // A batch's bare label is that request's one-label list.
-        if let Some(labels) = &request.mm_routing_labels {
-            item.insert("mm_routing_labels".into(), labels.labels().into());
+        if let Some(entry @ Value::String(_)) = item.get_mut("mm_routing_labels") {
+            *entry = Value::Array(vec![std::mem::take(entry)]);
         }
         item.insert(
             "priority".into(),

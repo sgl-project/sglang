@@ -1045,12 +1045,13 @@ class RustServer:
         token_ids_logprob = buffers.get("token_ids_logprob")
         if token_ids_logprob is not None:
             obj.token_ids_logprob = token_ids_logprob.tolist()
-        labels = buffers.get("mm_routing_labels")
-        if labels is not None:
-            obj.mm_routing_labels = _MM_ROUTING_LABELS_DECODER.decode(
-                memoryview(labels)
-            )
         if self._multimodal_enabled and "mm.meta" in buffers:
+            # Labels need media, so only a multimodal request carries the buffer.
+            labels = buffers.get("mm_routing_labels")
+            if labels is not None:
+                obj.mm_routing_labels = _MM_ROUTING_LABELS_DECODER.decode(
+                    memoryview(labels)
+                )
             # Wrapping the worker's buffers into tensors is the only Python
             # step of the Rust pipeline (the Python fallback unpickles); a
             # text-only request on a multimodal model carries no `mm.*` buffers.

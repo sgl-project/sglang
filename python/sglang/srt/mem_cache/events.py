@@ -58,12 +58,8 @@ logger = logging.getLogger(__name__)
 _LABEL_MISMATCH_WARN_INTERVAL_S = 60.0
 # Monotonic time of the last such WARNING, per modality.
 _label_mismatch_last_warning: dict[str, float] = {}
-# Label keys the Rust server sends, per item modality.
-_MODALITY_BY_LABEL_KEY = {
-    "image": Modality.IMAGE,
-    "video": Modality.VIDEO,
-    "audio": Modality.AUDIO,
-}
+# Label keys, as `mm_routing_labels_by_modality` and the Rust server name them.
+_MODALITY_BY_LABEL_KEY = {modality.name.lower(): modality for modality in Modality}
 
 # Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
 # end of extra_key, so the last 32 characters of extra_key are the id.
