@@ -235,6 +235,12 @@ class SchedulerMetricsReporter:
     metrics_collector: Optional[SchedulerMetricsCollector]
     num_retracted_reqs: int = 0
     num_paused_reqs: int = 0
+    _last_published_waiting_uncached_tokens: Optional[int] = dataclasses.field(
+        default=None, init=False, repr=False
+    )
+    _last_waiting_tokens_fallback_ts: float = dataclasses.field(
+        default=float("-inf"), init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         self.enable_metrics = self.metrics_collector_context.enable_metrics
@@ -316,7 +322,6 @@ class SchedulerMetricsReporter:
                 self._mfu_log_write_bytes = 0.0
 
         self.fwd_occupancy = float("nan")
-        self._step_waiting_uncached_tokens: Optional[int] = None
         self._scheduler_time_accounting: Optional[_SchedulerTimeAccountingSnapshot] = (
             None
         )
@@ -731,6 +736,7 @@ class SchedulerMetricsReporter:
         prefill_stats: PrefillStats,
         can_run_cuda_graph: bool,
         dp_cooperation_info: Optional[DPCooperationInfo] = None,
+        num_waiting_uncached_tokens: Optional[int] = None,
     ):
         if (
             not self.is_stats_logging_rank
@@ -867,7 +873,10 @@ class SchedulerMetricsReporter:
                 )
             else:
                 self.stats.num_running_reqs = prefill_stats.num_running_reqs
-            self._update_queue_stats(priority_enabled)
+            self._update_queue_stats(
+                priority_enabled,
+                num_waiting_uncached_tokens=num_waiting_uncached_tokens,
+            )
             self.stats.cache_hit_rate = cache_hit_rate
             # Refresh here too: prefill-heavy stretches can run long between
             # decode-stats ticks, and the gauge must decay rather than hold.
@@ -893,7 +902,7 @@ class SchedulerMetricsReporter:
             self.stats.fwd_occupancy = self.fwd_occupancy
             self._update_lora_metrics()
             self._log_hicache_stats()
-            self.metrics_collector.log_stats(self.stats)
+            self._log_scheduler_stats()
             self.scheduler.kv_events_publisher.emit_kv_metrics()
         self.scheduler.kv_events_publisher.publish_kv_events()
 
@@ -902,6 +911,7 @@ class SchedulerMetricsReporter:
         can_run_cuda_graph: bool,
         running_batch: ScheduleBatch = None,
         num_generated_tokens: int = 0,
+        num_waiting_uncached_tokens: Optional[int] = None,
     ):
         batch = running_batch or self.scheduler.running_batch
 
@@ -1075,7 +1085,10 @@ class SchedulerMetricsReporter:
             self.stats.num_running_reqs = QueueCount.from_reqs(
                 batch.reqs, priority_enabled
             )
-            self._update_queue_stats(priority_enabled)
+            self._update_queue_stats(
+                priority_enabled,
+                num_waiting_uncached_tokens=num_waiting_uncached_tokens,
+            )
             self.stats.gen_throughput = self.last_gen_throughput
             # cache_hit_rate is prefill-owned (per-report semantics); decode
             # ticks must not reset it, or the exported gauge reads 0 whenever
@@ -1126,7 +1139,7 @@ class SchedulerMetricsReporter:
             self.stats.fwd_occupancy = self.fwd_occupancy
             self._update_lora_metrics()
             self._log_hicache_stats()
-            self.metrics_collector.log_stats(self.stats)
+            self._log_scheduler_stats()
             self.scheduler.kv_events_publisher.emit_kv_metrics()
         self.scheduler.kv_events_publisher.publish_kv_events()
 
@@ -1444,21 +1457,23 @@ class SchedulerMetricsReporter:
             self.fwd_occupancy = float("nan")
             self.stats.fwd_occupancy = float("nan")
 
-    def set_step_waiting_uncached_tokens(
-        self, num_waiting_uncached_tokens: Optional[int]
-    ) -> None:
-        """Stash a per-step LoadSnapshot token count so `_update_queue_stats()`
-        reuses it instead of walking the waiting queue a second time."""
-        self._step_waiting_uncached_tokens = num_waiting_uncached_tokens
+    def _log_scheduler_stats(self) -> None:
+        self.metrics_collector.log_stats(self.stats)
+        self._last_published_waiting_uncached_tokens = getattr(
+            self.stats, "num_waiting_uncached_tokens", None
+        )
 
-    def _update_queue_stats(self, priority_enabled: bool) -> None:
+    def _update_queue_stats(
+        self,
+        priority_enabled: bool,
+        num_waiting_uncached_tokens: Optional[int] = None,
+    ) -> None:
         lists = self.scheduler.request_lists()
         self.stats.num_queue_reqs = QueueCount.from_reqs(
             lists[ListKind.WAITING], priority_enabled
         )
-        cached_tokens = getattr(self, "_step_waiting_uncached_tokens", None)
-        if cached_tokens is not None:
-            self.stats.num_waiting_uncached_tokens = cached_tokens
+        if num_waiting_uncached_tokens is not None:
+            self.stats.num_waiting_uncached_tokens = num_waiting_uncached_tokens
         else:
             load_inquirer = getattr(self.scheduler, "load_inquirer", None)
             if load_inquirer is not None:
@@ -1523,22 +1538,41 @@ class SchedulerMetricsReporter:
         )
 
     def refresh_waiting_uncached_tokens(
-        self, num_waiting_uncached_tokens: Optional[int] = None
+        self,
+        num_waiting_uncached_tokens: Optional[int] = None,
+        *,
+        min_fallback_interval_s: float = 0.0,
     ) -> None:
-        """Refresh the waiting-uncached-tokens gauge during stalled no-batch ticks."""
+        """Refresh the waiting-uncached-tokens gauge during stalled ticks.
+
+        When `num_waiting_uncached_tokens` is None, falls back to scanning the
+        waiting queue via `load_inquirer`, bounded by `min_fallback_interval_s`
+        when positive. Publishes only the first value and subsequent changes.
+        """
         if not self.current_scheduler_metrics_enabled:
             return
         if num_waiting_uncached_tokens is None:
             load_inquirer = getattr(self.scheduler, "load_inquirer", None)
             if load_inquirer is None:
                 return
+            now = time.monotonic()
+            if (
+                min_fallback_interval_s > 0.0
+                and now - self._last_waiting_tokens_fallback_ts
+                < min_fallback_interval_s
+            ):
+                return
+            self._last_waiting_tokens_fallback_ts = now
             num_waiting_uncached_tokens = (
                 load_inquirer.get_num_waiting_uncached_tokens()
             )
         self.stats.num_waiting_uncached_tokens = num_waiting_uncached_tokens
+        if num_waiting_uncached_tokens == self._last_published_waiting_uncached_tokens:
+            return
         self.metrics_collector.log_num_waiting_uncached_tokens(
             num_waiting_uncached_tokens
         )
+        self._last_published_waiting_uncached_tokens = num_waiting_uncached_tokens
 
     def _maybe_log_idle_metrics(self):
         """Reset forward timing and publish idle metrics when needed."""
@@ -1591,5 +1625,5 @@ class SchedulerMetricsReporter:
         # Host pools change without a batch (e.g. /flush_cache); refresh before
         # publishing so the gauges do not hold the last batch's values.
         self._log_hicache_stats()
-        self.metrics_collector.log_stats(self.stats)
+        self._log_scheduler_stats()
         self.scheduler.kv_events_publisher.emit_kv_metrics()

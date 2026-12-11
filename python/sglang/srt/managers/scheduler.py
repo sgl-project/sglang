@@ -6594,39 +6594,46 @@ class Scheduler(
             snapshot = published_snapshot
 
         step_waiting_tokens = (
-            snapshot.num_waiting_uncached_tokens if snapshot is not None else None
+            snapshot.num_waiting_uncached_tokens
+            if isinstance(snapshot, LoadSnapshot)
+            else None
         )
-        if batch.forward_mode.is_idle():
-            # Attention-DP ranks running idle batches to join collectives never
-            # hit on_idle(), so refresh the Prometheus backlog gauge from this
-            # step's load snapshot too.
-            self.metrics_reporter.refresh_waiting_uncached_tokens(step_waiting_tokens)
 
-        self.metrics_reporter.set_step_waiting_uncached_tokens(step_waiting_tokens)
-        try:
-            if batch.forward_mode.is_decode():
-                self.batch_result_processor.process_batch_result_decode(batch, result)
-            elif batch.forward_mode.is_extend():
-                if batch.is_dllm():
-                    self.process_batch_result_dllm(batch, result)
-                elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-                    self.process_batch_result_disagg_prefill(batch, result)
-                else:
-                    self.batch_result_processor.process_batch_result_prefill(
-                        batch, result
-                    )
-            elif batch.forward_mode.is_prebuilt():
-                # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
-                # its launch is this result's: the host sees that forward end
-                # before the step is processed.
-                copy_done = getattr(result, "copy_done", None)
-                if copy_done is not None:
-                    copy_done.synchronize()
-                self.batch_result_processor.process_batch_result_prebuilt(batch)
-            elif batch.forward_mode.is_idle():
-                self.batch_result_processor.process_batch_result_idle(batch, result)
-        finally:
-            self.metrics_reporter.set_step_waiting_uncached_tokens(None)
+        if batch.forward_mode.is_decode():
+            self.batch_result_processor.process_batch_result_decode(
+                batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+            )
+        elif batch.forward_mode.is_extend():
+            if batch.is_dllm():
+                self.process_batch_result_dllm(
+                    batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+                )
+            elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.process_batch_result_disagg_prefill(
+                    batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+                )
+            else:
+                self.batch_result_processor.process_batch_result_prefill(
+                    batch, result, num_waiting_uncached_tokens=step_waiting_tokens
+                )
+        elif batch.forward_mode.is_prebuilt():
+            # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
+            # its launch is this result's: the host sees that forward end
+            # before the step is processed.
+            copy_done = getattr(result, "copy_done", None)
+            if copy_done is not None:
+                copy_done.synchronize()
+            self.batch_result_processor.process_batch_result_prebuilt(batch)
+        elif batch.forward_mode.is_idle():
+            if self.metrics_reporter.current_scheduler_metrics_enabled:
+                # Attention-DP ranks running idle batches to join collectives
+                # never hit on_idle(), so refresh the Prometheus backlog gauge
+                # here too, bounding fallback scans to the 50 ms stall cadence.
+                self.metrics_reporter.refresh_waiting_uncached_tokens(
+                    step_waiting_tokens,
+                    min_fallback_interval_s=LOAD_STALL_REFRESH_S,
+                )
+            self.batch_result_processor.process_batch_result_idle(batch, result)
         self._on_step_processed(batch, result)
 
         # Submit this batch's queued host backups before the next scheduler step.
@@ -6837,11 +6844,12 @@ class Scheduler(
                 )
                 if isinstance(published_snapshot, LoadSnapshot):
                     snapshot = published_snapshot
-                self.metrics_reporter.refresh_waiting_uncached_tokens(
-                    snapshot.num_waiting_uncached_tokens
-                    if snapshot is not None
-                    else None
-                )
+                if self.metrics_reporter.current_scheduler_metrics_enabled:
+                    self.metrics_reporter.refresh_waiting_uncached_tokens(
+                        snapshot.num_waiting_uncached_tokens
+                        if isinstance(snapshot, LoadSnapshot)
+                        else None
+                    )
             if (
                 self.enable_hicache_storage
                 or self.disaggregation_mode != DisaggregationMode.NULL

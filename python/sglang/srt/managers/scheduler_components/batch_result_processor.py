@@ -427,6 +427,7 @@ class SchedulerBatchResultProcessor:
         self,
         batch: ScheduleBatch,
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
+        num_waiting_uncached_tokens: Optional[int] = None,
     ):
         skip_stream_req = None
         still_in_batch_rows = self._rows_still_in_batch(batch)
@@ -724,6 +725,7 @@ class SchedulerBatchResultProcessor:
                 prefill_stats=batch.prefill_stats,
                 can_run_cuda_graph=can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
+                num_waiting_uncached_tokens=num_waiting_uncached_tokens,
             )
 
     def _convert_embeddings(
@@ -1324,6 +1326,7 @@ class SchedulerBatchResultProcessor:
         self,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
+        num_waiting_uncached_tokens: Optional[int] = None,
     ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
@@ -1518,6 +1521,7 @@ class SchedulerBatchResultProcessor:
             can_run_cuda_graph,
             running_batch=batch,
             num_generated_tokens=num_generated_tokens,
+            num_waiting_uncached_tokens=num_waiting_uncached_tokens,
         )
 
     def _normalize_decode_outputs(

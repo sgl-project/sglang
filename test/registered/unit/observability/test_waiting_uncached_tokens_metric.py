@@ -19,7 +19,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.load_snapshot import LoadSnapshot
-from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler import LOAD_STALL_REFRESH_S, Scheduler
 from sglang.srt.managers.scheduler_components.load_inquirer import (
     SchedulerLoadInquirer,
 )
@@ -218,23 +218,95 @@ class TestWaitingUncachedTokensMetric(CustomTestCase):
         inquirer.get_num_waiting_uncached_tokens.return_value = 340
         reporter, _, gauge = self._make_reporter(inquirer)
 
-        # Reuses pre-computed LoadSnapshot count without re-walking queues.
+        # First value is published even when 0; duplicate steady-state value is skipped.
+        reporter.refresh_waiting_uncached_tokens(0)
+        reporter.refresh_waiting_uncached_tokens(0)
+        inquirer.get_num_waiting_uncached_tokens.assert_not_called()
+        self.assertEqual(gauge.sets, [(self.labels, 0)])
+
+        # Reuses pre-computed LoadSnapshot count without re-walking queues and dedups.
+        reporter.refresh_waiting_uncached_tokens(512)
         reporter.refresh_waiting_uncached_tokens(512)
         inquirer.get_num_waiting_uncached_tokens.assert_not_called()
         self.assertEqual(reporter.stats.num_waiting_uncached_tokens, 512)
-        self.assertEqual(gauge.sets, [(self.labels, 512)])
+        self.assertEqual(gauge.sets, [(self.labels, 0), (self.labels, 512)])
 
         # Falls back to load_inquirer when snapshot is None.
         reporter.refresh_waiting_uncached_tokens(None)
         inquirer.get_num_waiting_uncached_tokens.assert_called_once_with()
         self.assertEqual(reporter.stats.num_waiting_uncached_tokens, 340)
-        self.assertEqual(gauge.sets, [(self.labels, 512), (self.labels, 340)])
+        self.assertEqual(
+            gauge.sets,
+            [(self.labels, 0), (self.labels, 512), (self.labels, 340)],
+        )
 
         # Disabled metrics reporter is a no-op.
         reporter.current_scheduler_metrics_enabled = False
         reporter.refresh_waiting_uncached_tokens(999)
         self.assertEqual(reporter.stats.num_waiting_uncached_tokens, 340)
-        self.assertEqual(len(gauge.sets), 2)
+        self.assertEqual(len(gauge.sets), 3)
+
+    def test_refresh_waiting_uncached_tokens_throttles_fallback_and_resyncs_after_log_stats(
+        self,
+    ):
+        inquirer = Mock()
+        inquirer.get_num_waiting_uncached_tokens.side_effect = [512, 512, 640, 0]
+        reporter, _, gauge = self._make_reporter(inquirer)
+
+        with patch(
+            "sglang.srt.managers.scheduler_components.metrics_reporter.time.monotonic",
+            side_effect=[10.0, 10.02, 10.06, 10.12],
+        ):
+            # t=10.00: initial fallback scan publishes 512.
+            reporter.refresh_waiting_uncached_tokens(
+                None, min_fallback_interval_s=LOAD_STALL_REFRESH_S
+            )
+            # t=10.02: within 50 ms window -> scan skipped.
+            reporter.refresh_waiting_uncached_tokens(
+                None, min_fallback_interval_s=LOAD_STALL_REFRESH_S
+            )
+            self.assertEqual(inquirer.get_num_waiting_uncached_tokens.call_count, 1)
+
+            # t=10.06: past 50 ms -> scans again (still 512), gauge write skipped.
+            reporter.refresh_waiting_uncached_tokens(
+                None, min_fallback_interval_s=LOAD_STALL_REFRESH_S
+            )
+            self.assertEqual(inquirer.get_num_waiting_uncached_tokens.call_count, 2)
+            self.assertEqual(gauge.sets, [(self.labels, 512)])
+
+            # t=10.12: past 50 ms and changed to 640 -> publishes 640.
+            reporter.refresh_waiting_uncached_tokens(
+                None, min_fallback_interval_s=LOAD_STALL_REFRESH_S
+            )
+            self.assertEqual(inquirer.get_num_waiting_uncached_tokens.call_count, 3)
+            self.assertEqual(gauge.sets, [(self.labels, 512), (self.labels, 640)])
+
+        # After _maybe_log_idle_metrics publishes 0 via log_stats, returning to
+        # 640 on a subsequent stall must publish 640 again instead of deduping.
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter."
+                "ENABLE_METRICS_DEVICE_TIMER",
+                False,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter."
+                "time.perf_counter",
+                return_value=101.0,
+            ),
+        ):
+            reporter._maybe_log_idle_metrics()
+
+        reporter.refresh_waiting_uncached_tokens(640)
+        self.assertEqual(
+            gauge.sets,
+            [
+                (self.labels, 512),
+                (self.labels, 640),
+                (self.labels, 0),
+                (self.labels, 640),
+            ],
+        )
 
     def test_idle_transition_zeroes_stale_waiting_uncached_tokens_immediately(self):
         inquirer = self._make_inquirer(waiting_reqs=[])
@@ -259,18 +331,25 @@ class TestWaitingUncachedTokensMetric(CustomTestCase):
         self.assertEqual(reporter.stats.num_waiting_uncached_tokens, 0)
         self.assertEqual(gauge.sets, [(self.labels, 0)])
 
-    def test_update_queue_stats_reuses_step_snapshot_without_rescanning(self):
+    def test_update_queue_stats_reuses_passed_snapshot_without_rescanning(self):
         inquirer = Mock()
         inquirer.get_num_waiting_uncached_tokens.return_value = 999
         reporter, _, _ = self._make_reporter(inquirer)
 
-        reporter.set_step_waiting_uncached_tokens(777)
-        reporter._update_queue_stats(priority_enabled=False)
+        reporter._update_queue_stats(
+            priority_enabled=False, num_waiting_uncached_tokens=777
+        )
         self.assertEqual(reporter.stats.num_waiting_uncached_tokens, 777)
         inquirer.get_num_waiting_uncached_tokens.assert_not_called()
 
-        # Clearing the step stash falls back to load_inquirer.
-        reporter.set_step_waiting_uncached_tokens(None)
+        # Zero is a valid pre-computed count and must not fall back to scanning.
+        reporter._update_queue_stats(
+            priority_enabled=False, num_waiting_uncached_tokens=0
+        )
+        self.assertEqual(reporter.stats.num_waiting_uncached_tokens, 0)
+        inquirer.get_num_waiting_uncached_tokens.assert_not_called()
+
+        # Omitting the sample falls back to load_inquirer.
         reporter._update_queue_stats(priority_enabled=False)
         self.assertEqual(reporter.stats.num_waiting_uncached_tokens, 999)
         inquirer.get_num_waiting_uncached_tokens.assert_called_once_with()
@@ -307,7 +386,7 @@ class TestWaitingUncachedTokensMetric(CustomTestCase):
         self.assertEqual(provider.call_count, 2)
         self.assertEqual(pub._socket.send_multipart.call_count, 1)
 
-    def test_process_batch_result_refreshes_idle_batch_and_stashes_extend_snapshot(
+    def test_process_batch_result_refreshes_idle_batch_and_forwards_snapshot(
         self,
     ):
         snap = LoadSnapshot(
@@ -325,34 +404,74 @@ class TestWaitingUncachedTokensMetric(CustomTestCase):
         s.load_publisher.publish_load_stat.return_value = snap
         s.load_inquirer = MagicMock()
         s.batch_result_processor = MagicMock()
+        s.process_batch_result_disagg_prefill = MagicMock()
+        s.process_batch_result_dllm = MagicMock()
         s._on_step_processed = MagicMock()
         s.tree_cache = MagicMock()
         s._record_step_counters = MagicMock()
         s.enable_fpm = False
         s._maybe_clear_mm_inputs = MagicMock()
         s.maybe_send_health_check_signal = MagicMock()
-        s.disaggregation_mode = DisaggregationMode.NULL
-        s.metrics_reporter = MagicMock()
+        s.metrics_reporter = MagicMock(current_scheduler_metrics_enabled=True)
 
-        # Idle batch (attention-DP collective peer) refreshes gauge from snapshot.
+        # Idle batch (attention-DP collective peer) refreshes gauge with 50 ms fallback bound.
         idle_batch = SimpleNamespace(
             forward_mode=ForwardMode.IDLE, reqs=[], is_dllm=lambda: False
         )
         with patch("sglang.srt.managers.scheduler.flush_trace_batch"):
             s.process_batch_result(idle_batch, MagicMock())
-        s.metrics_reporter.refresh_waiting_uncached_tokens.assert_called_once_with(4096)
+        s.metrics_reporter.refresh_waiting_uncached_tokens.assert_called_once_with(
+            4096, min_fallback_interval_s=LOAD_STALL_REFRESH_S
+        )
 
-        # Extend batch stashes snapshot token count for prefill stats, then clears.
+        # With metrics disabled, idle batch skips refresh altogether.
         s.metrics_reporter.reset_mock()
+        s.metrics_reporter.current_scheduler_metrics_enabled = False
+        with patch("sglang.srt.managers.scheduler.flush_trace_batch"):
+            s.process_batch_result(idle_batch, MagicMock())
+        s.metrics_reporter.refresh_waiting_uncached_tokens.assert_not_called()
+
+        # Extend, decode, disagg-prefill, and dLLM forward the sample directly.
+        s.metrics_reporter.current_scheduler_metrics_enabled = True
         extend_batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND, reqs=[], is_dllm=lambda: False
         )
+        extend_result = MagicMock()
         with patch("sglang.srt.managers.scheduler.flush_trace_batch"):
-            s.process_batch_result(extend_batch, MagicMock())
+            s.process_batch_result(extend_batch, extend_result)
         s.metrics_reporter.refresh_waiting_uncached_tokens.assert_not_called()
-        self.assertEqual(
-            s.metrics_reporter.set_step_waiting_uncached_tokens.call_args_list,
-            [unittest.mock.call(4096), unittest.mock.call(None)],
+        s.batch_result_processor.process_batch_result_prefill.assert_called_once_with(
+            extend_batch, extend_result, num_waiting_uncached_tokens=4096
+        )
+
+        decode_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE, reqs=[], is_dllm=lambda: False
+        )
+        decode_result = MagicMock()
+        with patch("sglang.srt.managers.scheduler.flush_trace_batch"):
+            s.process_batch_result(decode_batch, decode_result)
+        s.batch_result_processor.process_batch_result_decode.assert_called_once_with(
+            decode_batch, decode_result, num_waiting_uncached_tokens=4096
+        )
+
+        disagg_result = MagicMock()
+        with (
+            get_disagg().override(disaggregation_mode=DisaggregationMode.PREFILL.value),
+            patch("sglang.srt.managers.scheduler.flush_trace_batch"),
+        ):
+            s.process_batch_result(extend_batch, disagg_result)
+        s.process_batch_result_disagg_prefill.assert_called_once_with(
+            extend_batch, disagg_result, num_waiting_uncached_tokens=4096
+        )
+
+        dllm_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, reqs=[], is_dllm=lambda: True
+        )
+        dllm_result = MagicMock()
+        with patch("sglang.srt.managers.scheduler.flush_trace_batch"):
+            s.process_batch_result(dllm_batch, dllm_result)
+        s.process_batch_result_dllm.assert_called_once_with(
+            dllm_batch, dllm_result, num_waiting_uncached_tokens=4096
         )
 
 

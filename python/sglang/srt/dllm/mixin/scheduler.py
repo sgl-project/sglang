@@ -107,6 +107,7 @@ class SchedulerDllmMixin:
         self: Scheduler,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
+        num_waiting_uncached_tokens: Optional[int] = None,
     ):
         # Commits every row without a membership check, so no step may be in
         # flight when a request leaves; server args turn overlap off for dLLM.
@@ -129,6 +130,7 @@ class SchedulerDllmMixin:
                 prefill_stats=batch.prefill_stats,
                 can_run_cuda_graph=result.can_run_cuda_graph,
                 dp_cooperation_info=batch.dp_cooperation_info,
+                num_waiting_uncached_tokens=num_waiting_uncached_tokens,
             )
             return
 
@@ -214,6 +216,7 @@ class SchedulerDllmMixin:
             prefill_stats=batch.prefill_stats,
             can_run_cuda_graph=result.can_run_cuda_graph,
             dp_cooperation_info=batch.dp_cooperation_info,
+            num_waiting_uncached_tokens=num_waiting_uncached_tokens,
         )
 
     def _finish_dllm_request_if_needed(
