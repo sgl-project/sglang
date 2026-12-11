@@ -287,6 +287,33 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
 
         self.assertEqual(backend.forward_metadata.max_seq_len_k, 16)
 
+    def test_target_verify_buffers_carry_the_replay_bound(self):
+        """A captured chain verify plans SplitKV on the replay bound, not on 0;
+        a zero length bakes one split into every replay, however long the prefix."""
+        backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        backend.topk = 1
+        backend.speculative_num_draft_tokens = 4
+        backend.use_sliding_window_kv_pool = False
+        backend._decode_uses_static_max_seqlen_k = True
+        backend.max_kv_len = 16
+        backend.target_verify_metadata = {
+            "cache_seqlens": torch.zeros(2, dtype=torch.int32),
+            "cu_seqlens_q": torch.zeros(3, dtype=torch.int32),
+            "cu_seqlens_k": torch.zeros(3, dtype=torch.int32),
+            "page_table": torch.zeros((2, 16), dtype=torch.int32),
+        }
+
+        backend._bind_metadata_buffers(
+            bs=2,
+            num_tokens=8,
+            encoder_lens=None,
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=object(),
+            device=torch.device("cpu"),
+        )
+
+        self.assertEqual(backend.target_verify_metadata[2].max_seq_len_k, 16)
+
 
 class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
     @staticmethod
@@ -453,6 +480,7 @@ class TestUnifiedVerifyGraphMetadata(CustomTestCase):
         b.topk = 1
         b.page_size = ps
         b.max_num_pages = pages
+        b._decode_uses_static_max_seqlen_k = False
         b.speculative_num_draft_tokens = delta
         b.use_sliding_window_kv_pool = use_swa
         # Request zero is the padded sink. Live virtual pages differ from

@@ -3577,6 +3577,10 @@ class FlashAttentionBackend(AttentionBackend):
                     "cache_seqlens"
                 ][:bs]
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                if self._decode_uses_static_max_seqlen_k:
+                    # A verify takes the decode SplitKV plan on this runtime,
+                    # and the graph bakes it: plan on the replay bound, as decode does.
+                    metadata.max_seq_len_k = self.max_kv_len
                 metadata.cu_seqlens_q = self.target_verify_metadata["cu_seqlens_q"][
                     : bs + 1
                 ]
@@ -3943,8 +3947,7 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k keeps the value bound with the buffers.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
