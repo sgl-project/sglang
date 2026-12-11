@@ -15,6 +15,7 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_hybrid_layer_ids,
@@ -155,6 +156,39 @@ class TestDraftModelConfig(CustomTestCase):
                     config._derive_hybrid_model()
                 self.assertEqual(config.is_hybrid_swa, hybrid)
                 self.assertEqual(config.is_layer_types_hybrid_swa, layer_types_hybrid)
+
+    def test_native_ling_dspark_draft_drops_inherited_quantization(self):
+        for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
+            with self.subTest(arch=arch):
+                config = object.__new__(ModelConfig)
+                config.is_draft_model = True
+                config.speculative_algorithm = "DSPARK"
+                config.is_draft_quantization_explicit = False
+                config.quantization = "fp8"
+                text = BailingHybridConfig(num_hidden_layers=42, layer_group_size=6)
+                original = text.to_dict()
+                config.hf_text_config = text
+                config.hf_config = SimpleNamespace(
+                    architectures=["BailingMoeV3VLForConditionalGeneration"],
+                    text_config=text,
+                    quantization_config={"quant_method": "fp8"},
+                    dspark_bundle_format="namespaced_safetensors",
+                    dspark_bundle_version=1,
+                    dspark_config={
+                        "architectures": [arch],
+                        "attention_type": "mla",
+                        "num_hidden_layers": 2,
+                    },
+                )
+                config._config_draft_model()
+                self.assertEqual(text.to_dict(), original)
+                self.assertEqual(config.hf_config.architectures, [arch])
+                native = arch == "LingV3ForCausalLMDSparkMLA"
+                self.assertEqual(config.quantization, None if native else "fp8")
+                self.assertEqual(
+                    config.hf_config.quantization_config,
+                    None if native else {"quant_method": "fp8"},
+                )
 
 
 class TestExternalModelConfig(CustomTestCase):

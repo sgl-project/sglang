@@ -461,7 +461,7 @@ def has_registered_diffusion_model_path(model_path: str) -> bool:
 
 @lru_cache(maxsize=1)
 def _get_config_info(
-    model_path: str, model_id: Optional[str] = None
+    model_path: str, model_id: Optional[str] = None, revision: str | None = None
 ) -> Optional[ConfigInfo]:
     """
     Gets the ConfigInfo for a given model path using mappings and detectors.
@@ -513,7 +513,7 @@ def _get_config_info(
     # 3. Use detectors
     pipeline_name = get_non_diffusers_pipeline_name(model_path)
     if pipeline_name is None:
-        config = maybe_download_model_index(model_path)
+        config = maybe_download_model_index(model_path, revision=revision)
         pipeline_name = config.get("_class_name", "")
     pipeline_name = pipeline_name.lower()
     # A local checkpoint that ships modular_model_index.json next to model_index.json
@@ -567,7 +567,9 @@ class ModelInfo:
     pipeline_config_cls: Type[PipelineConfig]
 
 
-def _infer_diffusers_task_type(model_path: str) -> Optional["ModelTaskType"]:
+def _infer_diffusers_task_type(
+    model_path: str, revision: str | None = None
+) -> Optional["ModelTaskType"]:
     """Infer the task type of an unregistered diffusers pipeline from the
     ``_class_name`` in its model_index.json (e.g. ``CogVideoXPipeline`` -> T2V).
 
@@ -580,7 +582,8 @@ def _infer_diffusers_task_type(model_path: str) -> Optional["ModelTaskType"]:
     from sglang.multimodal_gen.configs.task_type import ModelTaskType
 
     try:
-        class_name = str(maybe_download_model_index(model_path).get("_class_name", ""))
+        model_index = maybe_download_model_index(model_path, revision=revision)
+        class_name = str(model_index.get("_class_name", ""))
     except Exception:
         return None
     name = class_name.lower()
@@ -596,6 +599,7 @@ def _infer_diffusers_task_type(model_path: str) -> Optional["ModelTaskType"]:
 def _get_diffusers_model_info(
     model_path: Optional[str] = None,
     model_id: Optional[str] = None,
+    revision: str | None = None,
 ) -> ModelInfo:
     """
     Get model info for diffusers backend.
@@ -623,9 +627,11 @@ def _get_diffusers_model_info(
     # We use pre-defined static subclasses instead of make_dataclass so the config
     # class is pickle-safe for multiprocessing spawn (fixes #21453).
     if model_path is not None:
-        config_info = _get_config_info(model_path, model_id=model_id)
+        config_info = _get_config_info(model_path, model_id=model_id, revision=revision)
         if config_info is None:
-            inferred_task_type = _infer_diffusers_task_type(model_path)
+            inferred_task_type = _infer_diffusers_task_type(
+                model_path, revision=revision
+            )
             if inferred_task_type is not None:
                 pipeline_config_cls = DIFFUSERS_TASK_TYPE_TO_CONFIG.get(
                     inferred_task_type, DiffusersGenericPipelineConfig
@@ -658,6 +664,7 @@ def get_model_info(
     model_path: str,
     backend: Optional[Union[str, "Backend"]] = None,
     model_id: Optional[str] = None,
+    revision: str | None = None,
 ) -> Optional[ModelInfo]:
     """
     Resolves all necessary classes (pipeline, sampling, config) for a given model path.
@@ -696,7 +703,9 @@ def get_model_info(
         logger.info(
             "Using diffusers backend for model '%s' (explicitly requested)", model_path
         )
-        return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+        return _get_diffusers_model_info(
+            model_path=model_path, model_id=model_id, revision=revision
+        )
 
     # External packages can map checkpoints without a model_index.json.
     load_external_model_package()
@@ -710,7 +719,9 @@ def get_model_info(
             "Falling back to diffusers backend.",
             model_path,
         )
-        return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+        return _get_diffusers_model_info(
+            model_path=model_path, model_id=model_id, revision=revision
+        )
 
     # 2. Get pipeline class - check non-diffusers models first
     pipeline_class_name = get_non_diffusers_pipeline_name(model_path)
@@ -722,13 +733,13 @@ def get_model_info(
     else:
         # Try to get from model_index.json
         try:
-            config = maybe_download_model_index(model_path)
+            config = maybe_download_model_index(model_path, revision=revision)
         except Exception as e:
             logger.error(f"Could not read model config for '{model_path}': {e}")
             if backend == Backend.AUTO:
                 logger.info("Falling back to diffusers backend")
                 return _get_diffusers_model_info(
-                    model_path=model_path, model_id=model_id
+                    model_path=model_path, model_id=model_id, revision=revision
                 )
             return None
 
@@ -740,7 +751,7 @@ def get_model_info(
             if backend == Backend.AUTO:
                 logger.info("Falling back to diffusers backend")
                 return _get_diffusers_model_info(
-                    model_path=model_path, model_id=model_id
+                    model_path=model_path, model_id=model_id, revision=revision
                 )
             return None
 
@@ -751,7 +762,9 @@ def get_model_info(
                 f"Pipeline class '{pipeline_class_name}' specified in '{model_path}' has no native sglang support. "
                 f"Falling back to diffusers backend."
             )
-            return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+            return _get_diffusers_model_info(
+                model_path=model_path, model_id=model_id, revision=revision
+            )
         else:
             logger.error(
                 f"Pipeline class '{pipeline_class_name}' specified in '{model_path}' is not a registered EntryClass in the framework. "
@@ -761,14 +774,16 @@ def get_model_info(
             return None
 
     # 3. Get configuration classes (sampling, pipeline config)
-    config_info = _get_config_info(model_path, model_id=model_id)
+    config_info = _get_config_info(model_path, model_id=model_id, revision=revision)
     if not config_info:
         if backend == Backend.AUTO:
             logger.warning(
                 f"Could not resolve native configuration for model '{model_path}'. "
                 f"Falling back to diffusers backend."
             )
-            return _get_diffusers_model_info(model_path=model_path, model_id=model_id)
+            return _get_diffusers_model_info(
+                model_path=model_path, model_id=model_id, revision=revision
+            )
         else:
             logger.error(
                 f"Could not resolve configuration for model '{model_path}'. "
