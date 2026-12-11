@@ -326,6 +326,25 @@ _MUSE_EXTEND_FP8_MIN_Q = 256
 # floor, splits, BN, warps. 12 x 20K-120K contexts: 166 us vs 238 us for the 3D path.
 _MUSE_VERIFY_FULL_GQA = (8, 64, 64, 4)
 _muse_verify_v2_logged: set = set()
+# Muse Spark's gfx950 sliding-window extend / verify kernels are built for a
+# 2047-key window, i.e. unified_attention window (2046, 0), on its
+# sliding_window_size 2047 layers, one key short of unified_window(). Under the
+# Muse attention paths every sliding layer keeps that window, so its extend,
+# verify and decode kernels agree.
+_MUSE_SWA_SLIDING_WINDOW_SIZE = 2047
+_MUSE_SWA_KERNEL_WINDOW = (2046, 0)
+
+
+def unified_window(
+    sliding_window_size: Optional[int], *, full_window: bool = True
+) -> tuple[int, int]:
+    """(left, right) window for aiter unified_attention from a layer's
+    ``sliding_window_size``. unified_attention keeps keys with
+    ``q - k < 1 + left``, so ``left = sliding_window_size`` attends the
+    ``sliding_window_size + 1`` keys the Triton, FlashAttention and CK paths do."""
+    if sliding_window_size is None or sliding_window_size <= -1:
+        return (-1, -1)
+    return (sliding_window_size if full_window else sliding_window_size - 1, 0)
 
 
 @functools.lru_cache(maxsize=1)
@@ -2039,6 +2058,17 @@ class AiterAttnBackend(AttentionBackend):
         )
         return o.view(-1, hq * d)
 
+    def _unified_window(self, layer: RadixAttention) -> tuple[int, int]:
+        if (
+            getattr(self, "use_muse_attention_paths", False)
+            and layer.sliding_window_size == _MUSE_SWA_SLIDING_WINDOW_SIZE
+        ):
+            return _MUSE_SWA_KERNEL_WINDOW
+        return unified_window(
+            layer.sliding_window_size,
+            full_window=envs.SGLANG_AITER_FULL_SLIDING_WINDOW.get(),
+        )
+
     def _forward_extend_unified(
         self,
         q: torch.Tensor,
@@ -2082,14 +2112,10 @@ class AiterAttnBackend(AttentionBackend):
                 forward_batch.extend_seq_lens.to(torch.int32), dim=0
             )
 
-        # unified_attention uses (left, right) window = (window-1, 0), NOT the
-        # CK convention (window, -1). Match the decode path (`de_window`).
-        uni_window = (-1, -1)
+        uni_window = self._unified_window(layer)
         pt = page_table
-        if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
-            uni_window = (layer.sliding_window_size - 1, 0)
-            if swa_page_table is not None:
-                pt = swa_page_table
+        if uni_window != (-1, -1) and swa_page_table is not None:
+            pt = swa_page_table
 
         k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
         q_u = _unified_extend_q(q, layer.tp_q_head_num, layer.qk_head_dim)
@@ -2110,7 +2136,7 @@ class AiterAttnBackend(AttentionBackend):
         # sliding layers take the FP8 extend only on the Gluon kernel (its window variant)
         swa_gluon = (
             self.muse_extend_swa_gluon or self.muse_extend_gfx1250
-        ) and uni_window == (2046, 0)
+        ) and uni_window == _MUSE_SWA_KERNEL_WINDOW
         if (
             self.muse_extend_fp8_q
             and (uni_window == (-1, -1) or swa_gluon)
@@ -2197,7 +2223,7 @@ class AiterAttnBackend(AttentionBackend):
                 k_descale,
                 v_descale,
                 layer.scaling,
-                window=uni_window[0] + 1 if swa_gluon else 0,
+                window=_MUSE_SWA_KERNEL_WINDOW[0] + 1 if swa_gluon else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
         unified_attention(
@@ -5407,15 +5433,12 @@ class AiterAttnBackend(AttentionBackend):
                     page_table = self.forward_metadata.kv_indices
                     batch_max_kv_len = page_table.shape[1] * self.page_size
 
-                    window_size = (-1, -1)
-
+                    window_size = self._unified_window(layer)
                     if (
-                        layer.sliding_window_size is not None
-                        and layer.sliding_window_size > -1
+                        window_size != (-1, -1)
+                        and self.forward_metadata.swa_page_table is not None
                     ):
-                        window_size = (layer.sliding_window_size - 1, 0)
-                        if self.forward_metadata.swa_page_table is not None:
-                            page_table = self.forward_metadata.swa_page_table
+                        page_table = self.forward_metadata.swa_page_table
 
                     q_unified = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
                     k_unified = k_cache.view(
@@ -5609,14 +5632,9 @@ class AiterAttnBackend(AttentionBackend):
                     self.forward_metadata, bs
                 )
                 pt = page_table
-                de_window = (-1, -1)
-                if (
-                    layer.sliding_window_size is not None
-                    and layer.sliding_window_size > -1
-                ):
-                    de_window = (layer.sliding_window_size - 1, 0)
-                    if swa_page_table is not None:
-                        pt = swa_page_table
+                de_window = self._unified_window(layer)
+                if de_window != (-1, -1) and swa_page_table is not None:
+                    pt = swa_page_table
                 kv_indptr = self.forward_metadata.kv_indptr
                 # seqused_k MUST be int64 (kv_indptr is int32, so the diff is
                 # int32 and has to be widened). unified_attention derives the
@@ -6128,16 +6146,13 @@ class AiterAttnBackend(AttentionBackend):
                 )
             elif self.use_triton_unified_attention:
                 bs = forward_batch.batch_size
-                window_size = (-1, -1)
+                window_size = self._unified_window(layer)
                 page_table = self.forward_metadata.kv_indices
-
                 if (
-                    layer.sliding_window_size is not None
-                    and layer.sliding_window_size > -1
+                    window_size != (-1, -1)
+                    and self.forward_metadata.swa_page_table is not None
                 ):
-                    window_size = (layer.sliding_window_size - 1, 0)
-                    if self.forward_metadata.swa_page_table is not None:
-                        page_table = self.forward_metadata.swa_page_table
+                    page_table = self.forward_metadata.swa_page_table
 
                 batch_max_kv_len = page_table.shape[1] * self.page_size
                 # q_len==1 decode (incl. EAGLE draft decode steps) via the asm
