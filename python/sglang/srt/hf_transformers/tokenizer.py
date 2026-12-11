@@ -579,19 +579,20 @@ def get_tokenizer(
     )
 
     try:
-        if is_bare_tekken_checkpoint(tokenizer_name, revision):
+        if tokenizer_mode == "mistral" or is_bare_tekken_checkpoint(
+            tokenizer_name, revision
+        ):
             from transformers.tokenization_mistral_common import (
                 MistralCommonTokenizer,
             )
 
             logger.info(
-                "Detected bare-tekken checkpoint %s (tekken.json, no "
-                "tokenizer.json); loading via mistral-common MistralCommonTokenizer, "
-                "ignoring tokenizer_backend=%r.",
+                "Loading %s via mistral-common MistralCommonTokenizer "
+                "(tokenizer_mode=%r), ignoring tokenizer_backend=%r.",
                 tokenizer_name,
+                tokenizer_mode,
                 tokenizer_backend,
             )
-
             tokenizer = MistralCommonTokenizer.from_pretrained(
                 tokenizer_name, revision=revision
             )

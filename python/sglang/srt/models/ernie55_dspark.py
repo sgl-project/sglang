@@ -32,6 +32,7 @@ from sglang.kernels.ops.activation.multimax import multimax
 from sglang.kernels.ops.attention.dsv4 import fused_rope_inplace
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
+from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.ernie55 import Ernie5_5_MoeConfig
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
@@ -192,13 +193,19 @@ class Ernie5_5DSparkStage(Ernie5_5DecoderLayer):
             self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
     @staticmethod
-    def _build_self_attn(config, layer_id, quant_config, prefix, alt_streams):
+    def _build_self_attn(
+        config, layer_id, quant_config, prefix, alt_streams, *, enable_flashindexer
+    ):
+        # The draft has no DSA indexer, so there is no FlashIndexer gate to build.
         return Ernie5_5DSparkAttention(
             config, layer_id, quant_config, prefix, alt_streams
         )
 
 
 class Ernie5_5_MoeForCausalLMDSpark(nn.Module):
+    draft_parallel_spec = DraftParallelSpec(
+        tp_execution=DraftTPExecution.TARGET_LAYOUT, dp_deepep=True
+    )
     # The draft embeds and projects through the target's vocabulary modules.
     uses_own_vocab_modules = False
 
