@@ -835,18 +835,25 @@ def _target_checkpoint_dspark_subfolder(
     return os.path.join(snapshot, _DSPARK_DRAFT_SUBFOLDER)
 
 
-_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwell"}
+# A dtype passes when ANY listed platform probe is true. On Ascend NPU both
+# values run the same native MXFP8 kernel (npu_quant_matmul with e4m3 + UE8M0
+# block scales), so NPU accepts either choice.
+_DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {
+    "fp8": ("is_gfx95", "is_npu"),
+    "mxfp8": ("is_blackwell", "is_npu"),
+}
 
 
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
     dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
     if dtype is None:
         return
-    probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
-    if not getattr(get_platform(), probe):
+    probes = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
+    if not any(getattr(get_platform(), probe) for probe in probes):
+        required = " or ".join(probe.removeprefix("is_") for probe in probes)
         raise ValueError(
             f"--speculative-dspark-lm-head-dtype {dtype} is not supported on this "
-            f"device (requires {probe.removeprefix('is_')})."
+            f"device (requires {required})."
         )
 
 
