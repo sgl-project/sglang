@@ -889,6 +889,7 @@ class TokenizerManagerScoreMixin:
         return_token_logprobs: bool = False,
         image_data: Optional[List[List[ImageData]]] = None,
         rid: Optional[str] = None,
+        received_time: Optional[float] = None,
     ) -> ScoreResult:
         """
         Score the probability of specified token IDs appearing after the given (query + item) pair.
@@ -1196,6 +1197,7 @@ class TokenizerManagerScoreMixin:
                 multi_item_delimiter_indices=mis_delimiter_indices,
                 token_indices_to_pool=token_indices_to_pool,
                 rid=sub_rids,
+                received_time=received_time,
             )
         else:
             batch_request = EmbeddingReqInput(
@@ -1206,6 +1208,7 @@ class TokenizerManagerScoreMixin:
                 multi_item_delimiter_indices=mis_delimiter_indices,
                 token_indices_to_pool=token_indices_to_pool,
                 rid=sub_rids,
+                received_time=received_time,
             )
 
         results = await self.generate_request(batch_request, request).__anext__()
