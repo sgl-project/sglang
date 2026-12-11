@@ -17,10 +17,10 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     can_use_fused_wo_a,
     fused_rope_wo_a_bf16,
 )
+from sglang.kernels.ops.gemm import low_latency_mxfp8_linear
 from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
     CommitKvProj,
     can_fuse_commit_kv_norm_mxfp8,
-    low_latency_mxfp8_linear,
 )
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution

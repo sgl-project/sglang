@@ -8,6 +8,10 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.gemm import (
+    low_latency_mxfp8_linear,
+    low_latency_mxfp8_supported,
+)
 from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.utils import is_npu
 
@@ -204,60 +208,6 @@ def markov_greedy_step_triton(
 _STACKED_WEIGHT_CACHE: dict[int, _StackedWkvWeight] = {}
 
 
-# (N, K) -> FlashInfer cutedsl low-latency tactic at 5-8 rows on Blackwell:
-# the main projection and the stacked wkv of the DSpark commit KV.
-_COMMIT_LL_TACTICS = {
-    (5120, 15360): (128, 12, 1, 2),
-    (1536, 5120): (128, 12, 1, 4),
-}
-
-
-def low_latency_mxfp8_linear(
-    x: torch.Tensor | Mxfp8SwizzledInput,
-    weight: torch.Tensor,
-    weight_scale: Optional[torch.Tensor],
-    *,
-    out: Optional[torch.Tensor] = None,
-) -> Optional[torch.Tensor]:
-    """``x @ weight.T`` on FlashInfer's cutedsl low-latency MXFP8 GEMM for 1-8 rows,
-    or None where it does not apply."""
-    rows = (x.data if isinstance(x, Mxfp8SwizzledInput) else x).shape[0]
-    if (
-        weight_scale is None
-        or not 0 < rows <= 8
-        or weight.dtype != torch.float8_e4m3fn
-        or weight.dim() != 2
-        or not weight.is_contiguous()
-        or weight.shape[1] % 128
-    ):
-        return None
-    try:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
-    except ImportError:
-        return None
-    if not mxfp8_ll.supported():
-        return None
-    if isinstance(x, torch.Tensor):
-        q, sf = mxfp8_ll.quantize(x.contiguous())
-    else:
-        q, sf = x
-    tactic = _COMMIT_LL_TACTICS.get(tuple(weight.shape)) if rows > 4 else None
-    valid_out = (
-        out
-        if (
-            out is not None
-            and out.shape == (rows, weight.shape[0])
-            and out.dtype == torch.bfloat16
-            and out.is_contiguous()
-            and out.device == weight.device
-        )
-        else None
-    )
-    return mxfp8_ll.linear(
-        q, sf.reshape(-1), weight, weight_scale, out=valid_out, tactic=tactic
-    )
-
-
 class CommitKvProj:
     @classmethod
     def execute(
@@ -347,11 +297,7 @@ def can_fuse_commit_kv_norm_mxfp8(
     quant_method = wkv_linears[0].quant_method
     if not quant_method.mxfp8_dense_backend.is_flashinfer_cutedsl():
         return False
-    try:
-        from sgl_nvidia_mega.deepseek_v41.sm103 import mxfp8_ll
-    except ImportError:
-        return False
-    return bool(mxfp8_ll.supported())
+    return low_latency_mxfp8_supported()
 
 
 def commit_kv_proj_fused(
