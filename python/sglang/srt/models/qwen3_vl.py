@@ -86,7 +86,6 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
-from sglang.srt.utils.device import async_h2d_tensor
 
 _is_npu = is_npu()
 graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
@@ -814,9 +813,11 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 all_weights_np[i, current_idx:end_idx] = weights[i]
             current_idx = end_idx
 
-        idx_tensor = async_h2d_tensor(torch.from_numpy(all_indices_np), device)
-        weight_tensor = async_h2d_tensor(
-            torch.from_numpy(all_weights_np).to(dtype), device
+        # The driver stages a pageable non-blocking copy without waiting for queued
+        # work (measured up to 2 MB); pinning it first costs more per call.
+        idx_tensor = torch.from_numpy(all_indices_np).to(device, non_blocking=True)
+        weight_tensor = (
+            torch.from_numpy(all_weights_np).to(dtype).to(device, non_blocking=True)
         )
 
         # calculate interpolation
@@ -1043,7 +1044,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         if not isinstance(cu_seqlens, torch.Tensor):
             cu_seqlens = torch.tensor(cu_seqlens, device=x.device, dtype=torch.int32)
         else:
-            cu_seqlens = async_h2d_tensor(cu_seqlens.to(torch.int32), x.device)
+            cu_seqlens = cu_seqlens.to(torch.int32).to(x.device, non_blocking=True)
         cu_seqlens = cu_seqlens.contiguous()
 
         return self.graph_runners.run(
