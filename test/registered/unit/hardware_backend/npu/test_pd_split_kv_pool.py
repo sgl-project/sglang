@@ -204,13 +204,19 @@ class TestPDSplitKVPool(CustomTestCase):
         decode.k_buffer = decode.v_buffer = None
 
         ptrs, lens, page_bytes = decode.get_contiguous_buf_infos()
-        self.assertEqual(
-            ptrs, [t.data_ptr() for t in k + v + list(decode.index_k_buffer)]
-        )
+        self.assertEqual(ptrs, [t.data_ptr() for t in k + v])
         self.assertEqual((lens, page_bytes), prefill.get_contiguous_buf_infos()[1:])
-        self.assertEqual(page_bytes, [131072] * 2 + [16384] * 2 + [512] * 2)
-        self.assertEqual(prefill.get_kv_layer_ids(), [4, 5] * 3)
+        self.assertEqual(page_bytes, [131072] * 2 + [16384] * 2)
+        self.assertEqual(prefill.get_kv_layer_ids(), [4, 5] * 2)
         self.assertEqual(decode.get_kv_layer_ids(), prefill.get_kv_layer_ids())
+        self.assertEqual(
+            decode.get_state_buf_infos()[0],
+            [t.data_ptr() for t in decode.index_k_buffer],
+        )
+        self.assertEqual(
+            decode.get_state_buf_infos()[1:], prefill.get_state_buf_infos()[1:]
+        )
+        self.assertEqual(decode.get_state_layer_ids(), [4, 5])
 
     def test_host_group_partitions_by_shared_memory(self):
         from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import (

@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.dsa.utils import (
 )
 from sglang.srt.layers.cp.utils import get_layer_owner, get_layer_shard_range
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+from sglang.srt.mem_cache.static_kv_storage import _static_owner_region
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -64,6 +65,7 @@ def _make_pool(
     pool.store_dtype = torch.float32
     pool.dtype = torch.float32
     pool.use_combined_kv_buffer = False
+    pool.dsa_kv_cache_store_c8 = False
     pool.use_fia_nz = False
 
     owned_start, owned_end = get_layer_shard_range(shard_rank, shard_size, layer_num)
@@ -244,22 +246,45 @@ class TestShardBookkeeping(CustomTestCase):
         pool.indexer_layer_ids = (5, 7)
         cases = [
             # (dsa_kv_cache_store_c8, expected ids)
-            (False, [5, 6, 7, 5, 6, 7, 5, 7]),  # k + v + indexer k
-            (True, [5, 6, 7, 5, 7]),  # packed k/v + indexer k
+            (False, [5, 6, 7, 5, 6, 7]),  # k + v
+            (True, [5, 6, 7]),  # packed k/v
         ]
         for packed, expected in cases:
             pool.dsa_kv_cache_store_c8 = packed
             ptrs, _, _ = pool.get_contiguous_buf_infos()
             self.assertEqual(pool.get_kv_layer_ids(), expected)
             self.assertEqual(len(ptrs), len(expected))
+            self.assertEqual(pool.get_state_layer_ids(), [5, 7])
+
+    def test_static_owner_layer_ids_match_exported_buffer_groups(self):
+        # Packed FP8 does not export V. The owned global IDs must only follow
+        # buffer groups that are actually registered for PD transfer.
+        pool = _make_pool(layer_num=8, start_layer=5, shard_rank=1, shard_size=4)
+        pool.is_draft_worker = False
+        pool.dcp_size = 1
+        pool.indexer_layer_ids = [7, 8]
+        pool.index_k_scale_buffer = torch.zeros_like(pool.index_k_buffer)
+
+        cases = (
+            (False, (7, 8, 7, 8)),
+            (True, (7, 8)),
+        )
+        for packed, expected_ids in cases:
+            with self.subTest(packed=packed):
+                pool.dsa_kv_cache_store_c8 = packed
+                region = _static_owner_region(pool)
+                self.assertEqual(region.layer_ids, expected_ids)
+                self.assertEqual(len(region.layer_ids), len(region.ptrs))
+                self.assertEqual(len(region.layer_ids), len(region.item_lens))
+                self.assertEqual(pool.get_state_layer_ids(), [7, 8, 7, 8])
 
     def test_get_kv_transfer_layer_span_counts_buffer_groups(self):
         pool = _make_pool()
         cases = [
             # (dsa_kv_cache_store_c8, has_scale, expected_groups)
-            (False, False, 3),  # k + v + indexer k
-            (True, False, 2),  # packed k/v + indexer k
-            (True, True, 3),  # packed k/v + indexer k + fp32 scale
+            (False, False, 2),  # k + v
+            (True, False, 1),  # packed k/v
+            (True, True, 1),  # indexer scales remain separate state
         ]
         for c8, has_scale, groups in cases:
             pool.dsa_kv_cache_store_c8 = c8

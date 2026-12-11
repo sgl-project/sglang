@@ -1146,7 +1146,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             indices,
             self.dcp_size,
             self.dcp_rank,
-            self.page_size,
         )
         return local_indices[local_indices >= 0]
 
@@ -1340,7 +1339,7 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         """Return (buffer, uses_global_slots, layer_id) entries in PD transfer order."""
         kv_layer_ids = self._kv_buffer_layer_ids()
         if self.pd_host_pool is not None:
-            # Host CKV and KPE precede the native indexer buffers.
+            # Indexer buffers are registered separately as DSA state.
             entries = [
                 (buffer, True, layer_id)
                 for component in self.pd_host_pool.buffers
@@ -1367,20 +1366,6 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                         self.v_buffer, kv_layer_ids, strict=True
                     )
                 ]
-        if self.index_head_dim is not None:
-            entries += [
-                (buffer, True, layer_id)
-                for buffer, layer_id in zip(
-                    self.index_k_buffer, self.indexer_layer_ids, strict=True
-                )
-            ]
-            if self.index_k_scale_buffer is not None:
-                entries += [
-                    (buffer, True, layer_id)
-                    for buffer, layer_id in zip(
-                        self.index_k_scale_buffer, self.indexer_layer_ids, strict=True
-                    )
-                ]
         return entries
 
     # for disagg
@@ -1395,12 +1380,21 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             ],
         )
 
-    def get_dcp_remote_decode_layout(self) -> list[bool]:
-        """Whether each PD entry uses allocator-global slots on decode."""
-        return [
-            uses_global_slots
-            for _, uses_global_slots, _ in self._get_disagg_buffer_entries()
-        ]
+    def configure_pd_dcp(self, kv_args):
+        if self.is_draft_worker:
+            return
+        kv_args.kv_buf_groups = self._pd_kv_buffer_groups
+        # This pool keeps Index-K in allocator-global slots on Decode.
+        kv_args.dsa_index_k_replicated_on_decode = self.index_head_dim is not None
+
+    @property
+    def _pd_kv_buffer_groups(self):
+        if self.pd_host_pool is not None:
+            return len(self.pd_host_pool.buffers)
+        packed = self.use_combined_kv_buffer or getattr(
+            self, "dsa_kv_cache_store_fp8", False
+        )
+        return 1 if packed else 2
 
     def get_kv_layer_ids(self):
         """Global layer id per PD entry, aligned with get_contiguous_buf_infos()."""
