@@ -1168,7 +1168,7 @@ class AiterAttnBackend(AttentionBackend):
         self.muse_extend_gluon = (
             self.muse_extend_fp8_q
             and muse_extend_attention is not None
-            and _muse_gfx95_like()
+            and is_gfx95_supported()
             and envs.SGLANG_ROCM_MUSE_EXTEND_GLUON.get()
         )
         self._muse_extend_fp8_logged = False
@@ -1177,14 +1177,12 @@ class AiterAttnBackend(AttentionBackend):
             bool(self.muse_extend_gluon)
             and envs.SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON.get()
         )
-        # gfx1250: Triton port of the Gluon extend for full and sliding layers
-        # (SGLANG_ROCM_MUSE_GFX1250_EXTEND=1).
+        # gfx1250: Triton port of the Gluon extend for full and sliding layers.
         self.muse_extend_gfx1250 = (
             self.muse_extend_fp8_q
             and muse_extend_attention_gfx1250 is not None
-            and os.environ.get("SGLANG_ROCM_MUSE_GFX1250_EXTEND", "0") == "1"
-            and "gfx1250"
-            in torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND.get()
+            and is_gfx1250_supported()
         )
         self.muse_extend_fly_gfx1250 = (
             self.muse_extend_gfx1250
@@ -1197,6 +1195,8 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
+        # gfx950 FlyDSL kernels: on gfx1250 their compile stalls decode graph capture
+        gfx950_only_verify = ("full_fly", "full_fly_bal", "swa_fly")
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1209,7 +1209,10 @@ class AiterAttnBackend(AttentionBackend):
                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
                 ("full_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_GQA),
             )
-            if self.use_muse_attention_paths and self._use_unified_verify and env.get()
+            if self.use_muse_attention_paths
+            and self._use_unified_verify
+            and env.get()
+            and (name not in gfx950_only_verify or is_gfx95_supported())
         )
         if self.use_muse_attention_paths:
             logger.info(
