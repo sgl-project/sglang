@@ -82,3 +82,64 @@ def mlp_input(layer, state, attention):
         res.scaled_query("mlp", idx),
         [_norm(layer.mlp_norm)],
     )[0]
+
+
+def _sp_sources(state, sp):
+    return [sp.block(block) for block in state.blocks], sp.block(state.partial)
+
+
+def sp_attention_input(layer, state, sp):
+    """Prefill SP (inkling2_sp_hip): attention_input of this rank's block rows, all-gathered (in FP8) to the
+    step's rows."""
+    blocks, partial = _sp_sources(state, sp)
+    norms = (
+        [_norm(layer.attn_norm)]
+        if layer.is_local
+        else [
+            _norm(norm)
+            for norm in (layer.q_input_norm, layer.k_input_norm, layer.v_input_norm)
+        ]
+    )
+    out = partial.new_empty((len(norms), *partial.shape), dtype=norms[0][3])
+    if blocks:
+        queries = state.attn_res.attn_query(layer.layer_id)
+        scaled = state.attn_res.scaled_query("attn", layer.layer_id)
+    else:
+        queries = scaled = partial.new_zeros(
+            (len(norms), partial.shape[-1]), dtype=torch.float32
+        )
+    _normed_attn_res(state, blocks, partial, queries, scaled, norms, out)
+    full = sp.gather_attention_input(out)
+    return full[0] if layer.is_local else AttentionSources(*full.unbind(0))
+
+
+def sp_moe(layer, state, attention, sp):
+    """Prefill SP with AITER experts: route and MX-quantize the MoE input of this rank's block rows, gather the
+    packed rows (quantized input, scales, top-k weights and ids; exact), run this rank's experts on every row and
+    reduce-scatter their partial sums to this rank's window. attention is the window of the attention
+    convolution's output."""
+    from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+    res, idx = state.attn_res, layer.layer_id
+    blocks, partial = _sp_sources(state, sp)
+    attention = sp.block(attention)
+    if res.is_block_boundary(idx):
+        blocks, partial = [*blocks, partial], attention
+    else:
+        partial = (partial, attention)
+    normed = _normed_attn_res(
+        state,
+        blocks,
+        partial,
+        res.mlp_queries[idx],
+        res.scaled_query("mlp", idx),
+        [_norm(layer.mlp_norm)],
+    )[0]
+    experts = layer.mlp.experts
+    weights, ids = layer.mlp.gate(normed)
+    q, scale = inkling2_moe_aiter.quantize_input(experts, normed)
+    q, scale, weights, ids = sp.gather_rows(q, scale, weights.float(), ids.int())
+    sums = inkling2_moe_aiter.forward(
+        experts, None, weights, ids, True, quantized=(q, scale), reduce=False
+    )
+    return sp.reduce_scatter(sums)

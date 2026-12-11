@@ -73,7 +73,10 @@ def _topk_row(
     selection = tl.div_rn(1.0, 1.0 + libdevice.exp(-logits))
     if HAS_BIAS:
         selection = selection + tl.load(Bias + cols, mask, other=0)
-    selection = tl.where(mask, selection, float("-inf"))
+    # A negative NaN (inf - inf) keys below the -inf padding columns; as -inf, the row picks
+    # experts 0-7 (ties go to the lowest column), never an id >= N. Bit test: x == x missed it.
+    is_nan = (selection.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+    selection = tl.where(mask & ~is_nan, selection, float("-inf"))
     keys = fpval_to_key(selection.to(tl.uint32, bitcast=True)).to(tl.uint64) << 16
     keys = keys | (BLOCK_N - cols).to(tl.uint64)
     top = tl.sort(

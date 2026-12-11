@@ -27,8 +27,10 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import inkling2_hip
+from sglang.srt.models.inkling_common import inkling2_sp_hip
 from sglang.srt.models.inkling_common.inkling2_attn import (
     QKVR_PROJECTION_NAMES,
     QKVR_SHARD_GATE,
@@ -121,6 +123,9 @@ class Inkling2DecoderLayer(nn.Module):
             tp_rank=0,
             tp_size=1,
         )
+        # ROCm extend: the MLP convolution also applies the layer's residual update
+        # (bitwise as residual_add), saving that kernel.
+        self.sconv_residual = self.mlp_sconv.extend_residual
         self.controllers = (
             nn.ModuleDict(
                 {
@@ -293,6 +298,10 @@ class Inkling2DecoderLayer(nn.Module):
             self._forward(state, positions, forward_batch, pass_idx, messages)
 
     def _forward(self, state, positions, forward_batch, pass_idx, messages):
+        sp = inkling2_sp_hip.active()
+        if sp is not None:
+            self._forward_sp(state, positions, forward_batch, pass_idx, sp)
+            return
         fused_norms = self.fused_norms and messages is None
         if fused_norms:
             attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
@@ -357,8 +366,44 @@ class Inkling2DecoderLayer(nn.Module):
                 ),
             )
             return
+        mode = forward_batch.forward_mode
+        if self.sconv_residual and not mode.is_decode() and not mode.is_target_verify():
+            state.finalize_layer_with(
+                self.layer_id,
+                lambda partial: self.mlp_sconv(
+                    mlp,
+                    positions,
+                    forward_batch,
+                    residual=(
+                        attention.contiguous(),
+                        None if partial is None else partial.contiguous(),
+                    ),
+                ),
+            )
+            return
         mlp = self.mlp_sconv(mlp, positions, forward_batch)
         state.finalize_layer(self.layer_id, attention, mlp)
+
+    def _forward_sp(self, state, positions, forward_batch, pass_idx, sp):
+        """ROCm prefill SP: the residual stream (state) holds this rank's window; the attention
+        and the experts run on every row between an exact gather and a reduce-scatter."""
+        attn_input = inkling2_hip.sp_attention_input(self, state, sp)
+        attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
+        attention = self.attn_sconv(attention, positions, forward_batch, sp=sp)
+        mlp = inkling2_hip.sp_moe(self, state, attention, sp)
+        state.finalize_layer_with(
+            self.layer_id,
+            lambda partial: self.mlp_sconv(
+                mlp,
+                positions,
+                forward_batch,
+                residual=(
+                    attention.contiguous(),
+                    None if partial is None else partial.contiguous(),
+                ),
+                sp=sp,
+            ),
+        )
 
 
 class _Fp32AsBf16Gather:
@@ -462,6 +507,15 @@ class Inkling2CausalLLM(nn.Module):
                 torch.zeros(shape, dtype=torch.float32)
             )
         self.loop_scaled_queries = None
+        # ROCm prefill sequence parallelism (inkling2_sp_hip); its buffers are allocated
+        # here, before the KV pool is sized from the free memory.
+        self.sp_prefill = config.loop_config is None and inkling2_sp_hip.wanted(
+            hidden=config.hidden_size,
+            conv_width=config.sconv_kernel_size,
+            aiter_experts=all(layer.mlp.experts.aiter_layout for layer in self.layers),
+        )
+        if self.sp_prefill:
+            inkling2_sp_hip.init(config.hidden_size)
         self.norm = RMSNorm(
             config.hidden_size,
             config.rms_norm_eps,
@@ -505,6 +559,8 @@ class Inkling2CausalLLM(nn.Module):
                     captures.append(hidden.to(self.lm_head.weight.dtype))
                 return hidden, captures.finalize()
             return hidden
+        if self._sp_applies(forward_batch, hidden.shape[0], captures):
+            return self._forward_sp(hidden, positions, forward_batch)
         state = Inkling2AttnResState(self.attn_res, hidden)
         if self.config.loop_config is None:
             for i, layer in enumerate(self.layers):
@@ -540,6 +596,24 @@ class Inkling2CausalLLM(nn.Module):
             captures.append(hidden.to(self.lm_head.weight.dtype))
             return hidden, captures.finalize()
         return hidden
+
+    def _sp_applies(self, forward_batch, tokens, captures):
+        return (
+            self.sp_prefill
+            and captures is None
+            and inkling2_sp_hip.applies(forward_batch, tokens)
+            # AITER's state exists once the weights are loaded and prepared.
+            and all(layer.mlp.experts.aiter_moe is not None for layer in self.layers)
+        )
+
+    def _forward_sp(self, hidden, positions, forward_batch):
+        conv_meta = get_attn_backend().conv_state_metadata(0, forward_batch)
+        with inkling2_sp_hip.step(forward_batch, hidden.shape[0], conv_meta) as sp:
+            state = Inkling2AttnResState(self.attn_res, sp.window(hidden))
+            for layer in self.layers:
+                layer(state, positions, forward_batch)
+            out = self.norm(state.compute_output())
+            return sp.gather_hidden(sp.block(out))
 
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
@@ -841,6 +915,9 @@ class Inkling2ForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
+        for module in self.modules():
+            if isinstance(module, Inkling2Experts):
+                module.discard_staged_reload()
         if isinstance(weights, Collection):
             for checkpoint_name, _ in weights:
                 name = checkpoint_name.removeprefix("model.")
