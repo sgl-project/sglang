@@ -149,8 +149,11 @@ export const DiffusionModelCatalog = ({ category }) => {
       cookbook: "/cookbook/diffusion/JoyAI-Image/JoyAI-Image-Edit",
     },
     {
-      name: "SenseNova-U1.5",
-      modelIds: ["sensenova/SenseNova-U1.5-8B-MoT"],
+      name: "SenseNova-U1.5 / U1.6",
+      modelIds: [
+        "sensenova/SenseNova-U1.5-8B-MoT",
+        "sensenova/SenseNova-U1.6-8B-MoT",
+      ],
       cookbook: "/cookbook/diffusion/SenseNova/SenseNova-U1.5-8B-MoT",
     },
     {

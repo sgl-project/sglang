@@ -508,15 +508,16 @@ def test_sensenova_u1_registry_resolves_local_and_hf_paths(tmp_path):
     assert local_model_info.pipeline_config_cls is SenseNovaU1PipelineConfig
     assert local_model_info.sampling_param_cls is SenseNovaU1SamplingParams
 
-    model_info = get_model_info("sensenova/SenseNova-U1.5-8B-MoT")
-    assert model_info is not None
-    assert model_info.pipeline_config_cls is SenseNovaU1PipelineConfig
-    assert model_info.sampling_param_cls is SenseNovaU1SamplingParams
+    for version in ("1.5", "1.6"):
+        model_info = get_model_info(f"sensenova/SenseNova-U{version}-8B-MoT")
+        assert model_info is not None
+        assert model_info.pipeline_config_cls is SenseNovaU1PipelineConfig
+        assert model_info.sampling_param_cls is SenseNovaU1SamplingParams
 
-    modelscope_id = "SenseNova/SenseNova-U1.5-8B-MoT"
-    assert is_registered_diffusion_model_path(modelscope_id)
-    assert get_non_diffusers_pipeline_name(modelscope_id) == "SenseNovaU1Pipeline"
-    assert get_model_info(modelscope_id) is not None
+        modelscope_id = f"SenseNova/SenseNova-U{version}-8B-MoT"
+        assert is_registered_diffusion_model_path(modelscope_id)
+        assert get_non_diffusers_pipeline_name(modelscope_id) == "SenseNovaU1Pipeline"
+        assert get_model_info(modelscope_id) is not None
     get_model_info.cache_clear()
 
 
@@ -569,11 +570,12 @@ def test_sensenova_u1_known_adapter_only_repo_rejected_before_backend_resolution
     )
     get_model_info.cache_clear()
 
-    loras_repo = "sensenova/SenseNova-U1.5-8B-MoT-LoRAs"
+    for version in ("1.5", "1.6"):
+        loras_repo = f"sensenova/SenseNova-U{version}-8B-MoT-LoRAs"
 
-    assert get_non_diffusers_pipeline_name(loras_repo) is None
-    assert get_model_info(loras_repo, backend=backend) is None
-    get_model_info.cache_clear()
+        assert get_non_diffusers_pipeline_name(loras_repo) is None
+        assert get_model_info(loras_repo, backend=backend) is None
+        get_model_info.cache_clear()
 
 
 def test_sensenova_u1_sampling_params_keep_private_defaults_internal():

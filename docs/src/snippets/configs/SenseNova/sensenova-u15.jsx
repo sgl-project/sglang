@@ -1,8 +1,9 @@
 export const config = (() => {
   const modelOf = (s) =>
     ({
-      default: "sensenova/SenseNova-U1.5-8B-MoT",
-    })[s.checkpoint || "default"];
+      u15: "sensenova/SenseNova-U1.5-8B-MoT",
+      u16: "sensenova/SenseNova-U1.6-8B-MoT",
+    })[s.checkpoint || "u15"];
   const plan = (s) => {
     const flags = ["--model-path " + modelOf(s), ...["--port {{PORT}}"]];
     let gpus = 1;
@@ -22,14 +23,25 @@ export const config = (() => {
     ulysses_degree: 1,
     ring_degree: 1,
     batching: "off",
+    checkpoint: "u15",
   };
   const config = {
-    modelName: "SenseNova-U1.5-8B-MoT",
+    modelName: "SenseNova-U1.5 / U1.6 8B-MoT",
     supportedHardware: ["cuda"],
     hardware: [{ id: "cuda", label: "NVIDIA CUDA", vram: "", vendor: "nvidia" }],
     groupHardware: false,
     matchDims: [],
     overlayDims: [
+      {
+        id: "checkpoint",
+        title: "Checkpoint",
+        scope: "base",
+        default: "u15",
+        options: [
+          { id: "u15", label: "U1.5 8B-MoT" },
+          { id: "u16", label: "U1.6 8B-MoT (T2I)" },
+        ],
+      },
       {
         id: "batching",
         title: "Dynamic batching",
