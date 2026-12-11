@@ -29,6 +29,9 @@ from sglang.srt.multimodal.cache import (
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
 from sglang.srt.multimodal.media_budget import clear_inherited_media_budget
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
@@ -47,6 +50,7 @@ from sglang.srt.multimodal.serving_preprocessing import (
     preprocessing_competes_with_the_scheduler,
     resolve_auto_mm_processor_worker_num,
     resolve_hf_image_token_counts,
+    retry_on_cpu_after_gpu_oom,
 )
 from sglang.srt.multimodal.transport.feature_transport import (
     MultimodalFeatureTransport,
@@ -58,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 from sglang.srt.utils import envs, logger
+from sglang.srt.utils.device import get_device_sm, is_cuda
 from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
@@ -226,11 +231,34 @@ def _init_cpu_worker(media_url_policy: tuple) -> None:
     configure_media_url_security(*media_url_policy)
 
 
+def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
+    # Every served vision tower casts pixel values to its patch-embed dtype,
+    # the model dtype, before any arithmetic, so casting earlier is bit-identical.
+    if model_dtype == torch.float16:
+        return model_dtype
+    if model_dtype != torch.bfloat16:
+        return None
+    # Below sm80 the runner builds the model in fp16 whatever the config says
+    # (legacy_gpu_dtype). Which visible GPUs run the tower depends on the
+    # deployment (DP replicas, PP stages, Ray, elastic EP), so any pre-sm80 GPU
+    # keeps fp32, the transport dtype before this cast existed.
+    if is_cuda():
+        legacy = [i for i in range(torch.cuda.device_count()) if get_device_sm(i) < 80]
+        if legacy:
+            logger.info(
+                "Sending fp32 pixel values: visible GPU %s is below sm80.", legacy
+            )
+            return None
+    return model_dtype
+
+
 class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+    causal_media_prefix_models = ()
+    causal_media_prefix_modalities = (Modality.IMAGE,)
     models = []
     # Redo preprocessing on CPU when the GPU runs out of memory (the tokenizer
-    # process shares its GPU with the scheduler).
-    retry_on_cpu_after_gpu_oom = False
+    # process shares its GPU with the scheduler); the other outcome is a 500.
+    retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
@@ -248,6 +276,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Placeholder tokens that the loader matches per modality; a processor without
     # them reads media its own way, so callers cannot tell which media it reads.
     mm_tokens: Optional[MultimodalSpecialTokens] = None
+    # Set only where the vision tower casts pixel values to the model dtype
+    # before any arithmetic; the processor then sends them in that dtype.
+    pixel_values_in_model_dtype = False
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
@@ -277,6 +308,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             media_url_timeout=get_mm().media_url_timeout,
             allow_local_media_files=get_mm().allow_local_media_files,
             allow_private_media_hosts=get_mm().allow_private_media_hosts,
+            allowed_local_media_paths=get_mm().allowed_local_media_paths,
         )
         MultimodalProcessorMixin._initialize_processor(
             self, hf_config, _processor, processor_config=processor_config
@@ -357,6 +389,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             # "precomputed_embeddings" - handled specially as it can be any modality
         }
 
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        """Send pixel values in the model dtype where this processor opts in."""
+        if self.pixel_values_in_model_dtype:
+            self._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+
     @property
     def keep_mm_features_on_device(self) -> bool:
         """Whether feature transport expects processor outputs to stay on GPU."""
@@ -386,6 +423,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
                 f"{type(self._processor).__qualname__}"
             ),
             "gpu_image_decode": self.gpu_image_decode,
+            "apply_exif_orientation": self.apply_exif_orientation,
             "image_processor_backend": self.image_processor_backend,
             "feature_transport": self._feature_transport.mm_feature_transport,
             "image_config": self.image_config,
@@ -729,21 +767,16 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if bos and input_text.startswith(bos):
                 kwargs.setdefault("add_special_tokens", False)
 
-        try:
-            return self._call_processor(processor, input_text, processor_device, kwargs)
-        except torch.cuda.OutOfMemoryError:
-            if not self.retry_on_cpu_after_gpu_oom or kwargs.get("device") in (
-                None,
-                "cpu",
-            ):
-                raise
-            logger.warning(
-                "Multimodal preprocessing ran out of GPU memory on %s; retrying on CPU",
-                kwargs["device"],
-            )
-            torch.cuda.empty_cache()
-            kwargs["device"] = "cpu"
-            return self._call_processor(processor, input_text, "cpu", kwargs)
+        return retry_on_cpu_after_gpu_oom(
+            lambda: self._call_processor(
+                processor, input_text, processor_device, kwargs
+            ),
+            lambda: self._call_processor(
+                processor, input_text, "cpu", {**kwargs, "device": "cpu"}
+            ),
+            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what=f"Multimodal preprocessing of {len(images) if images else 0} image(s)",
+        )
 
     def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
         with self._temporary_fast_processor_cuda_pool(processor_device):
@@ -1560,6 +1593,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         images: Optional[List[Any]],
     ) -> List[MultimodalDataItem]:
         """Bind model configuration before optional model-specific reshaping."""
+        for item in mm_items:
+            if item.modality in (Modality.IMAGE, Modality.VIDEO):
+                item.feature = self._cast_pixel_values(item.feature)
         self._bind_cache_namespaces(mm_items)
         return mm_items
 
@@ -1573,8 +1609,21 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             changed |= item.bind_processor_fingerprint(self.processor_fingerprint)
         return changed
 
+    @property
+    def supports_causal_media_prefix(self) -> bool:
+        if not self.causal_media_prefix_models:
+            return False
+        return supports_causal_media_architectures(
+            getattr(self.hf_config, "architectures", None),
+            processor_models=self.causal_media_prefix_models,
+        )
+
     def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
         """Common frontend boundary, including model-specific processor paths."""
+        output.causal_media_prefix = self.supports_causal_media_prefix and all(
+            item.modality in self.causal_media_prefix_modalities
+            for item in output.mm_items
+        )
         if (
             self._bind_cache_namespaces(output.mm_items)
             and output.padded_input_ids is not None

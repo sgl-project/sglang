@@ -64,6 +64,58 @@ class TestWanTembTableSlices(unittest.TestCase):
         for ref, out in zip(reference, fused):
             self.assertTrue(torch.equal(ref, out))
 
+    def test_framewise_temb_keeps_each_projected_row(self):
+        # Adjacent frames and batches need distinct coefficients.
+        rows = torch.arange(2 * 3 * 6 * 4, dtype=torch.bfloat16).reshape(2, 3, 1, 6, 4)
+        dense = rows.expand(-1, -1, 5, -1, -1).flatten(1, 2).contiguous()
+        compact = wanvideo._framewise_temb(dense, 3)
+        self.assertEqual(compact.shape, rows.shape)
+        self.assertEqual(compact.dtype, torch.float32)
+        torch.testing.assert_close(compact, rows.float(), rtol=0, atol=0)
+
+        # A difference in the last spatial row must keep the original mask,
+        # even when the floating point values (positive and negative zero) compare equal.
+        dense[1, -5:, -1, -1] = 0.0
+        dense[1, -1, -1, -1] = -0.0
+        self.assertIs(wanvideo._framewise_temb(dense, 3), dense)
+        dense[1, -1, -1, -1] = 1.0
+        self.assertIs(wanvideo._framewise_temb(dense, 3), dense)
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and current_platform.is_cuda(), "requires NVIDIA CUDA"
+    )
+    def test_framewise_temb_modulates_both_batches_bitwise(self):
+        torch.manual_seed(42)
+        opts = dict(device="cuda", dtype=torch.bfloat16)
+        rows = torch.randn(2, 3, 1, 6, 256, **opts)
+        dense = rows.expand(-1, -1, 5, -1, -1).flatten(1, 2).contiguous()
+        table = torch.randn(1, 6, 256, **opts)
+        ref = _wan_temb_table_slices(table, dense)
+        frames = wanvideo._framewise_temb(dense, 3)
+        compact = _wan_temb_table_slices(table, frames)
+        for part, expected in zip(compact, (table + frames).unbind(3)):
+            self.assertTrue(part.is_contiguous())
+            self.assertTrue(
+                torch.equal(part.view(torch.int32), expected.view(torch.int32))
+            )
+        x = torch.randn(2, 15, 256, **opts)
+        residual = torch.randn_like(x)
+        norm = wanvideo.LayerNormScaleShift(256)
+        residual_norm = wanvideo.ScaleResidualLayerNormScaleShift(256)
+        mul_add = wanvideo.MulAdd()
+
+        def apply(slices):
+            shift, scale, gate, c_shift, c_scale, c_gate = slices
+            normalized = norm(x, shift, scale)
+            projected, skip = residual_norm(
+                residual, normalized, gate, c_shift, c_scale
+            )
+            return mul_add(projected, c_gate, skip)
+
+        self.assertTrue(
+            torch.equal(apply(compact).view(torch.int16), apply(ref).view(torch.int16))
+        )
+
     def test_cpu_falls_back_to_eager(self):
         torch.manual_seed(2)
         temb = torch.randn(1, 9, 6, 64, dtype=torch.bfloat16)

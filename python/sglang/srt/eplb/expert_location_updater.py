@@ -28,6 +28,7 @@ from sglang.srt.eplb.expert_location import (
 )
 from sglang.srt.runtime_context import get_device
 from sglang.srt.utils import get_bool_env_var, is_npu
+from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 _is_npu = is_npu()
 if _is_npu:
@@ -59,6 +60,7 @@ class ExpertLocationUpdater:
         Returns a map of layer_id to expert_ids that are missing due to rank
         failures during fault conditions when elastic EP is enabled.
         """
+        assert_weight_cache_inactive("moving experts")
         if self._first_execution:
             self._first_execution = False
             torch.get_device_module().empty_cache()
@@ -227,6 +229,20 @@ def _int64_view(t: torch.Tensor) -> Optional[torch.Tensor]:
     if t.storage_offset() * size % 8:
         return None
     return t.view(torch.int64)
+
+
+_P2P_DTYPES = {
+    1: torch.uint8,
+    2: torch.float16,
+    4: torch.int32,
+    8: torch.int64,
+}
+
+
+def _p2p_tensor_view(tensor: torch.Tensor) -> torch.Tensor:
+    # P2P moves bit patterns, not values. Use equally sized NCCL-supported
+    # dtypes; NCCL has no 16-bit integer type, so two-byte tensors use FP16.
+    return tensor.view(_P2P_DTYPES[tensor.element_size()])
 
 
 def update_expert_weights_single_layer(
@@ -420,7 +436,9 @@ def update_expert_weights_single_layer(
                 [
                     P2POp(
                         op=torch.distributed.irecv,
-                        tensor=_get_tensor(temp_buffers, i, dst_expert_location),
+                        tensor=_p2p_tensor_view(
+                            _get_tensor(temp_buffers, i, dst_expert_location)
+                        ),
                         peer=src_rank,
                         group=group,
                     )
@@ -469,7 +487,9 @@ def update_expert_weights_single_layer(
                 [
                     P2POp(
                         op=torch.distributed.isend,
-                        tensor=_get_tensor(send_weights, i, src_expert_location),
+                        tensor=_p2p_tensor_view(
+                            _get_tensor(send_weights, i, src_expert_location)
+                        ),
                         peer=dst_rank,
                         group=group,
                     )

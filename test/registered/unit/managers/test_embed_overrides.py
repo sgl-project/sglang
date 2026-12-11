@@ -9,6 +9,7 @@ Covers:
 """
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -26,7 +27,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 HIDDEN_DIM = 4
 
@@ -135,6 +136,7 @@ class _FakeMixin(TokenizerManagerScoreMixin):
         self.server_args = _FakeServerArgs(enable_mis)
         self.tokenizer = None
         self.is_generation = True
+        self.model_config = SimpleNamespace(token_id_vocab_size=128)
 
 
 class TestResolveOverridesForSequence(CustomTestCase):

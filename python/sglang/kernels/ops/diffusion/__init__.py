@@ -33,6 +33,7 @@ from sglang.kernels.registry import register_kernel
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 _CUDA = frozenset({CapabilityRequirement.CUDA})
+_CPU = frozenset({CapabilityRequirement.CPU})
 _CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
 _CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
 _HIP = frozenset({CapabilityRequirement.HIP})
@@ -50,15 +51,63 @@ _CUDA_SM9X_SM10X = frozenset(
 # ---------------------------------------------------------------------------
 _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
     (
+        "diffusion.lingbot_vla_rmsnorm",
+        KernelBackend.TRITON,
+        "norm.lingbot_vla_rmsnorm_triton:lingbot_vla_rmsnorm",
+        _CUDA,
+    ),
+    (
+        "diffusion.vidu_refiner_residual_and_norm",
+        KernelBackend.TRITON,
+        "norm.vidu_s3_fused_triton:vidu_refiner_residual_and_norm",
+        _CUDA,
+    ),
+    (
+        "diffusion.vidu_dense_rms_affine",
+        KernelBackend.TRITON,
+        "norm.vidu_s3_fused_triton:vidu_dense_rms_affine",
+        _CUDA,
+    ),
+    (
+        "diffusion.vidu_dense_residual_and_norm",
+        KernelBackend.TRITON,
+        "norm.vidu_s3_fused_triton:vidu_dense_residual_and_norm",
+        _CUDA,
+    ),
+    (
+        "diffusion.vidu_qkv_qk_rmsnorm_rope",
+        KernelBackend.TRITON,
+        "rope.vidu_s3_qkv_rope_triton:vidu_qkv_qk_rmsnorm_rope",
+        _CUDA,
+    ),
+    (
+        "diffusion.lingbot_vla_routed_experts",
+        KernelBackend.TRITON,
+        "gemm.lingbot_vla_moe_triton:lingbot_vla_routed_experts",
+        frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
+    ),
+    (
         "diffusion.rmsnorm_mean_square_bitexact",
         KernelBackend.TRITON,
         "norm.rmsnorm_cast_before_weight_bitexact:rmsnorm_mean_square_bitexact",
         _CUDA,
     ),
     (
+        "diffusion.winograd_conv3d",
+        KernelBackend.TRITON,
+        "conv.winograd_conv3d_triton:try_winograd_conv3d",
+        _CUDA,
+    ),
+    (
         "diffusion.depthwise_conv3x3_bias_glu",
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.sana_depthwise_glu_triton:fused_depthwise_conv3x3_bias_glu",
+        _CUDA,
+    ),
+    (
+        "diffusion.sana_wm_spatial_glu",
+        KernelBackend.KDA,
+        "sglang.kernels.kda_kernels.sana_wm_spatial_glu:sana_wm_spatial_glu",
         _CUDA,
     ),
     (
@@ -89,6 +138,24 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.gelu_tanh_cat",
         KernelBackend.JIT,
         "activation.gelu_tanh_cat_jit:fused_gelu_tanh_cat",
+        _CUDA,
+    ),
+    (
+        "diffusion.apply_rms_weight_bf16",
+        KernelBackend.TRITON,
+        "norm.rmsnorm_cast_before_weight_bitexact:apply_rms_weight_bf16",
+        _CUDA,
+    ),
+    (
+        "diffusion.head_rmsnorm_fp32_bitexact",
+        KernelBackend.TRITON,
+        "norm.head_rmsnorm_fp32_bitexact:head_rmsnorm_fp32_bitexact",
+        _CUDA,
+    ),
+    (
+        "diffusion.rmsnorm_indexed_scale_bitexact",
+        KernelBackend.TRITON,
+        "norm.rmsnorm_indexed_scale_bitexact:rmsnorm_indexed_scale_bitexact",
         _CUDA,
     ),
     (
@@ -440,6 +507,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CUDA,
     ),
     (
+        "diffusion.relu_interleaved_rope_fp64",
+        KernelBackend.JIT,
+        "rope.interleaved_rope_fp64_jit:fused_relu_interleaved_rope_fp64",
+        _CUDA,
+    ),
+    (
         "diffusion.helios_qk_rope",
         KernelBackend.JIT,
         "rope.helios_qk_rope_jit:fused_inplace_helios_qk_rope",
@@ -474,6 +547,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.silu_temporal_pad:fused_silu_temporal_pad",
         _CUDA,
+    ),
+    (
+        "diffusion.sana_wm_bidirectional_short_conv",
+        KernelBackend.KDA,
+        "sglang.kernels.kda_kernels.sana_wm_temporal_k:sana_wm_bidirectional_short_conv",
+        _CUDA_SM10X,
     ),
     (
         "diffusion.situ_softcap_mul",
@@ -545,6 +624,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.bias_residual_add",
         KernelBackend.JIT,
         "norm.bias_residual_add_jit:bias_residual_add",
+        _CUDA,
+    ),
+    (
+        "diffusion.pixel_norm_silu",
+        KernelBackend.TRITON,
+        "norm.pixel_norm_silu_bitexact:pixel_norm_silu",
         _CUDA,
     ),
     (
@@ -636,6 +721,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         KernelBackend.TRITON,
         "layout.ulysses_qkv_triton:pack_qkv_destination_major",
         _CUDA,
+    ),
+    (
+        "diffusion.pack_qkv_destination_major",
+        KernelBackend.AOT,
+        "layout.ulysses_qkv_cpu:pack_qkv_destination_major_cpu",
+        _CPU,
     ),
     (
         "diffusion.copy_head_groups",
@@ -777,6 +868,8 @@ _EXPORTS: dict[str, str] = {
     "is_channels_last_dense": "norm.channel_rmsnorm_silu_nhwc_jit",
     "bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
+    "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
+    "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "can_use_fused_rmsnorm_modulation": "norm.rmsnorm_scale_shift_bitexact",
     "can_use_fused_rmsnorm_scale_shift": "norm.rmsnorm_scale_shift_bitexact",
     "fused_rmsnorm_scale_shift_bitexact": "norm.rmsnorm_scale_shift_bitexact",
@@ -789,8 +882,14 @@ _EXPORTS: dict[str, str] = {
     "try_fused_scale_residual_norm_scale_shift_fp8": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "validate_scale_shift": "norm.scale_residual_norm_cutedsl",
     "try_fused_scale_residual_norm_scale_shift_nvfp4": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
+    "apply_rms_weight_bf16": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_mean_square": "norm.rmsnorm_cast_before_weight_bitexact",
+    "lingbot_vla_rmsnorm": "norm.lingbot_vla_rmsnorm_triton",
     "rmsnorm_mean_square_bitexact": "norm.rmsnorm_cast_before_weight_bitexact",
+    "can_use_head_rmsnorm_fp32": "norm.head_rmsnorm_fp32_bitexact",
+    "head_rmsnorm_fp32_bitexact": "norm.head_rmsnorm_fp32_bitexact",
+    "can_use_rmsnorm_indexed_scale": "norm.rmsnorm_indexed_scale_bitexact",
+    "rmsnorm_indexed_scale_bitexact": "norm.rmsnorm_indexed_scale_bitexact",
     "can_use_rmsnorm_cast_before_weight": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight_scale": "norm.rmsnorm_cast_before_weight_bitexact",
     "can_use_rmsnorm_cast_before_weight_modulate": "norm.rmsnorm_cast_before_weight_bitexact",
@@ -872,6 +971,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "fused_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
+    "fused_relu_interleaved_rope_fp64": "rope.interleaved_rope_fp64_jit",
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
@@ -883,6 +983,7 @@ _EXPORTS: dict[str, str] = {
     # Activation-function fusions
     "fused_bias_glu": "activation.sana_conv_post_triton",
     "fused_bias_silu": "activation.sana_conv_post_triton",
+    "sana_wm_spatial_glu": "sglang.kernels.kda_kernels.sana_wm_spatial_glu",
     "fused_depthwise_conv3x3_bias_glu": "sglang.kernels.kda_kernels.sana_depthwise_glu_triton",
     "fused_packed_silu_mul_bitexact": "activation.silu_mul_bitexact",
     "fused_silu_mul_bitexact": "activation.silu_mul_bitexact",
@@ -891,6 +992,7 @@ _EXPORTS: dict[str, str] = {
     "fused_situ_softcap_mul_bitexact": "activation.situ_softcap_mul_bitexact",
     # Diffusion attention kernels
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
+    "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
     "fused_bigdn_func": "attention.sana_wm_gdn_triton",
     "fused_qk_inv_rms": "attention.sana_wm_gdn_triton",
     "prepare_rope_tables": "attention.sana_wm_gdn_triton",
@@ -915,6 +1017,8 @@ _EXPORTS: dict[str, str] = {
     "flux3_nvfp4_linear_swiglu_fp4": "gemm.flux3_nvfp4_prims_ts",
     "flux3_nvfp4_qkv_qknorm_rope": "gemm.flux3_nvfp4_prims_ts",
     "quantize_flux3_nvfp4_activation": "gemm.flux3_nvfp4_prims_ts",
+    "lingbot_vla_routed_experts": "gemm.lingbot_vla_moe_triton",
+    "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
     # Data movement: bitwise identical to the aten chains they replace
@@ -922,6 +1026,7 @@ _EXPORTS: dict[str, str] = {
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad": "layout.causal_conv3d_cat_pad_triton",
     "pack_qkv_destination_major": "layout.ulysses_qkv_triton",
+    "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
@@ -988,6 +1093,13 @@ _EXPORTS: dict[str, str] = {
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
+    "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
+    "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
+    "vidu_dense_residual_and_norm": "norm.vidu_s3_fused_triton",
+    "vidu_qkv_qk_rmsnorm_rope": "rope.vidu_s3_qkv_rope_triton",
+    "VIDU_S3_REFINER_SAGE_ATTENTION": "sites.vidu_s3_refiner_sage_attention_site",
+    "try_vidu_s3_refiner_sage_attention": "sites.vidu_s3_refiner_sage_attention_site",
     "QualityGatedFusion": "sites.quality_gate",
     # JIT C++/CUDA extensions (not kernels, not in the registry)
     "interpolate": "ext.hunyuan3d_rasterizer",

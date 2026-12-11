@@ -77,6 +77,10 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
 def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
     from flashinfer import block_scale_interleave, mm_mxfp8, mxfp8_quantize
 
+    from sglang.srt.layers.quantization.batch_invariant_quant import (
+        use_flashinfer_bi_quantizers,
+    )
+
     weight = lm_head.weight
     cache = getattr(lm_head, "_mxfp8_weight_cache", None)
     if cache is None or cache[0].shape != weight.shape:
@@ -89,8 +93,21 @@ def _mxfp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Ten
         ).contiguous()
         cache = (w_q, w_sf)
         lm_head._mxfp8_weight_cache = cache
-    h_q, h_sf = mxfp8_quantize(hidden.to(torch.bfloat16), is_sf_swizzled_layout=True)
-    logits = mm_mxfp8(h_q, cache[0].t(), h_sf, cache[1], backend="cute-dsl")
+    hidden_bf16 = hidden.to(torch.bfloat16)
+    # The deterministic mode runs the quantizer and the GEMM on FlashInfer's
+    # batch-invariant kernels, which take the "auto" backend only.
+    batch_invariant = use_flashinfer_bi_quantizers(hidden_bf16.device)
+    h_q, h_sf = mxfp8_quantize(
+        hidden_bf16, is_sf_swizzled_layout=True, batch_invariant=batch_invariant
+    )
+    logits = mm_mxfp8(
+        h_q,
+        cache[0].t(),
+        h_sf,
+        cache[1],
+        backend="auto" if batch_invariant else "cute-dsl",
+        batch_invariant=batch_invariant,
+    )
     return logits if logits.dtype == hidden.dtype else logits.to(hidden.dtype)
 
 
@@ -631,6 +648,8 @@ class DSparkDraftMixin:
     ) -> None:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
+        if hasattr(self, "configure_embed_dtype"):
+            self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
         if (
             not self.supports_vocab_parallel_draft_logits
