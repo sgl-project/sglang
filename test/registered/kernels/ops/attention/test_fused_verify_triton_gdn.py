@@ -7,6 +7,7 @@ the reference two-step implementation:
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -393,6 +394,188 @@ def test_verify_scratch_pitch_uses_allocated_steps():
     assert not torch.isnan(buffer[:N, :T]).any()
     assert torch.isnan(buffer[N:]).all()
     assert torch.isnan(buffer[:N, T:]).all()
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_pp_spec_padded_entry_writes_no_request_row():
+    """A padded verify entry must not write a scratch row a request holds."""
+    from sglang.srt.layers.attention.linear import utils as linear_utils
+
+    pool_size, T = 3, 4
+    H, HV, K, V = 16, 32, 128, 128
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        2, T, H, HV, K, V
+    )
+    indices[1] = -1  # the second entry pads the batch
+    req_pool_indices = torch.tensor([1, 0], dtype=torch.int64, device="cuda")
+    # one scratch row per request row (1..pool_size) plus row 0
+    buffer = torch.full(
+        (pool_size + 1, T, HV, V, K), float("nan"), dtype=torch.float32, device="cuda"
+    )
+    with patch.object(linear_utils, "pp_spec_stable_rows_enabled", return_value=True):
+        scratch = linear_utils.select_verify_intermediate_state_indices(
+            None, req_pool_indices, indices >= 0, pool_size
+        )
+
+    run_fused_mtp(
+        A_log,
+        dt_bias,
+        q,
+        k,
+        v,
+        a,
+        b,
+        state,
+        indices,
+        cu_seqlens,
+        disable_state_update=True,
+        intermediate_states_buffer=buffer,
+        intermediate_state_indices=scratch,
+        cache_steps=T,
+    )
+
+    assert not torch.isnan(buffer[1]).any()
+    assert torch.isnan(buffer[2:]).all()
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+def test_verify_scratch_in_padded_request_entry():
+    """Verify scratch that is one part of a multi-layer request entry, whose
+    pitch is padded to whole states, is written at arbitrary rows exactly as a
+    contiguous scratch; a pitch that is not whole states is refused."""
+    from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+    from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+
+    N, T, ALLOCATED, units, layer = 3, 4, 5, 6, 1
+    H, HV, K, V = 4, 8, 128, 128
+    state_bytes = HV * V * K * 4
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    indices[1] = -1  # a padded entry, whose scratch row is the row-0 sink
+    rows = torch.tensor([4, 0, 2], dtype=torch.int32, device="cuda")
+
+    def layout(pitch_multiple):
+        return TensorEntryLayout(
+            (
+                TensorPartDecl(
+                    name="ssm",
+                    shape=(ALLOCATED, HV, V, K),
+                    dtype=torch.float32,
+                    layer_ids=(0, 1),
+                ),
+                TensorPartDecl(
+                    name="conv",
+                    shape=(T, 3, 40),
+                    dtype=torch.bfloat16,
+                    layer_ids=(0, 1),
+                ),
+            ),
+            pitch_multiple=pitch_multiple,
+        )
+
+    def verify(buffer):
+        run_fused_mtp(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            state,
+            indices,
+            cu_seqlens,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=rows,
+            cache_steps=T,
+        )
+
+    padded = layout(state_bytes)
+    raw = torch.zeros(units * padded.entry_bytes, dtype=torch.uint8, device="cuda")
+    scratch = padded.views(raw, units)["ssm"][layer]
+    assert scratch.stride(0) > ALLOCATED * HV * V * K
+    contiguous = torch.zeros(units, ALLOCATED, HV, V, K, device="cuda")
+    raw_before = raw.clone()
+
+    verify(scratch)
+    verify(contiguous)
+
+    live = [0, 2]
+    assert torch.equal(scratch[rows[live].long()], contiguous[rows[live].long()])
+    written = torch.zeros_like(raw, dtype=torch.bool)
+    base = scratch.storage_offset() * 4
+    for row in (0, *rows[live].tolist()):
+        start = base + row * scratch.stride(0) * 4
+        written[start : start + T * state_bytes] = True
+    assert torch.equal(raw[~written], raw_before[~written])
+
+    unpadded = layout(1)
+    assert unpadded.entry_bytes % state_bytes
+    raw = torch.zeros(units * unpadded.entry_bytes, dtype=torch.uint8, device="cuda")
+    with pytest.raises(AssertionError, match="whole number"):
+        verify(unpadded.views(raw, units)["ssm"][layer])
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+@pytest.mark.parametrize("is_kda", [False, True])
+def test_verify_scratch_rows_past_int32_elements(is_kda):
+    """KDA and GDN verify write request-unit scratch whose rows are a whole entry
+    apart, the last starting past 2**31 elements, at units that are neither batch
+    positions nor state slots; a padded request writes the sink unit 0."""
+    if torch.cuda.mem_get_info()[0] < 14 * 2**30:
+        pytest.skip("needs 14 GiB of free device memory")
+    torch.manual_seed(0)
+    N, T, H, HV, K, V, rows = 3, 4, 2, 2, 128, 128, 4
+    state_elems = HV * K * V
+    entry = ((2**31 // (rows - 1)) // state_elems + 1) * state_elems
+    gate_shape = (HV, K) if is_kda else (HV,)
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
+    a = torch.randn(1, N * T, *gate_shape, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(1, N * T, HV, dtype=torch.bfloat16, device="cuda")
+    q = torch.randn(1, N * T, H, K, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(1, N * T, H, K, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(1, N * T, HV, V, dtype=torch.bfloat16, device="cuda")
+    state = torch.randn(rows, HV, K, V, device="cuda")
+    slots = torch.tensor([2, 0, -1], dtype=torch.int32, device="cuda")
+    units = torch.tensor([1, 3, 0], dtype=torch.int32, device="cuda")
+    cu_seqlens = torch.arange(0, N * T + 1, T, dtype=torch.int32, device="cuda")
+
+    def verify(buffer):
+        return fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            initial_state_source=state,
+            initial_state_indices=slots,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            is_kda=is_kda,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=units,
+            cache_steps=T,
+        )
+
+    compact = torch.zeros(rows, T, HV, K, V, device="cuda")
+    expected = verify(compact)
+    raw = torch.zeros(rows * entry, device="cuda")
+    scratch = raw.as_strided((rows, T, HV, K, V), (entry, state_elems, K * V, V, 1))
+    assert 3 * scratch.stride(0) > 2**31
+    out = verify(scratch)
+
+    live = 2 * T
+    assert torch.equal(out[:, :live], expected[:, :live])
+    for unit in (1, 3):
+        assert torch.equal(scratch[unit], compact[unit])
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")

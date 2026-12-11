@@ -5,7 +5,7 @@ import torch
 
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBackend
-from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -80,6 +80,43 @@ def _make_backend(tokens, heads, head_dim):
 
 
 class TestFlashAttentionReturnLse(CustomTestCase):
+    def test_fa3_bidirectional_decode_uses_matching_scheduler_metadata(self):
+        """Causal metadata can have the wrong shape for a bidirectional call."""
+        torch.manual_seed(33)
+        tokens, heads, head_dim = 37, 4, 128
+        with get_context().override_server_args():
+            backend, batch = _make_backend(tokens, heads, head_dim)
+            layer = RadixAttention(
+                heads,
+                head_dim,
+                head_dim**-0.5,
+                num_kv_heads=1,
+                layer_id=0,
+                attn_type=AttentionType.ENCODER_ONLY,
+            )
+            q = torch.randn(
+                tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16
+            )
+            k = torch.randn(tokens, 1, head_dim, device="cuda", dtype=torch.bfloat16)
+            v = torch.randn_like(k)
+            backend.init_forward_metadata(batch)
+            expected = backend.forward_extend(q, k, v, layer, batch)
+
+            decode = ForwardBatch(
+                forward_mode=ForwardMode.DECODE,
+                batch_size=1,
+                input_ids=batch.input_ids[-1:],
+                req_pool_indices=batch.req_pool_indices,
+                seq_lens=batch.seq_lens,
+                seq_lens_cpu=batch.seq_lens_cpu,
+                seq_lens_sum=tokens,
+                out_cache_loc=batch.out_cache_loc[-1:],
+            )
+            backend.init_forward_metadata(decode)
+            self.assertIsNotNone(backend.forward_metadata.scheduler_metadata)
+            actual = backend.forward_decode(q[-1:], None, None, layer, decode)
+            torch.testing.assert_close(actual, expected[-1:], rtol=0.02, atol=0.01)
+
     def test_fa3_lse_and_sink_match_joint_softmax(self):
         torch.manual_seed(29)
         tokens, heads, head_dim = 37, 6, 128

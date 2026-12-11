@@ -336,6 +336,61 @@ class TestManagedAutotuneCache(_PublishedConfig):
                 self.assertIs(get_autotune_process_group(), group)
         self.assertIsNone(get_autotune_process_group())
 
+    def test_megamoe_prepares_its_profiles_in_either_cache_pass(self):
+        # Outside the profile context, MegaMoE serves untuned workspaces silently.
+        from sglang.srt.layers.moe import flashinfer_megamoe_autotune as megamoe
+
+        self.target.max_running_requests = 4
+        self.target.max_decode_logits_rows = lambda: 8
+        self.target.decode_num_tokens_per_req = lambda num_draft_tokens: 1
+        with get_exec().moe.override(moe_runner_backend="flashinfer_megamoe"):
+            for managed in (False, True):
+                with (
+                    self.subTest(managed=managed),
+                    patch.object(
+                        autotune,
+                        "uses_flashinfer_managed_autotune_cache",
+                        return_value=managed,
+                    ),
+                ):
+                    self._detach()
+                    with autotune.flashinfer_autotune_context(
+                        self.target, run_lm_head=False
+                    ):
+                        self.assertEqual(megamoe._active_context.decode_num_tokens, 8)
+                    self.assertIsNone(megamoe._active_context)
+
+    def test_megamoe_knobs_survive_a_restart_in_either_cache(self):
+        # A restart that finds the knobs builds no temporary layer to tune them.
+        from sglang.srt.layers.moe import flashinfer_megamoe_autotune as megamoe
+
+        self.target.max_running_requests = 4
+        self.target.max_decode_logits_rows = lambda: 8
+        self.target.decode_num_tokens_per_req = lambda num_draft_tokens: 1
+        knobs = {"num_stages": 2, "cluster_shape": [2, 1]}
+        with get_exec().moe.override(moe_runner_backend="flashinfer_megamoe"):
+            for managed in (False, True):
+                key = f"geometry:{managed}:64"
+                with (
+                    self.subTest(managed=managed),
+                    patch.object(
+                        autotune,
+                        "uses_flashinfer_managed_autotune_cache",
+                        return_value=managed,
+                    ),
+                ):
+                    self._detach()
+                    with autotune.flashinfer_autotune_context(
+                        self.target, run_lm_head=False
+                    ):
+                        self.assertIsNone(megamoe._active_context.lookup(key))
+                        megamoe._active_context.publish(key, knobs)
+                    self._detach()
+                    with autotune.flashinfer_autotune_context(
+                        self.target, run_lm_head=False
+                    ):
+                        self.assertEqual(megamoe._active_context.lookup(key), knobs)
+
     def test_json_and_managed_caches_select_the_same_winners(self):
         tables = [
             TIMES,
@@ -370,17 +425,21 @@ class TestManagedAutotuneCacheEligibility(_PublishedConfig):
     def assert_managed(self, expected):
         self.assertEqual(autotune.uses_flashinfer_managed_autotune_cache(), expected)
 
-    def test_fixed_multi_rank_layouts_on_one_node(self):
-        # Tensor and expert parallelism, and data-parallel replicas of them.
-        with get_parallel().override(max_world_size=4):
-            self.assert_managed(True)
-        with get_parallel().override(max_world_size=4, attn_dp_enabled=True):
-            self.assert_managed(True)
+    def test_fixed_multi_rank_layouts(self):
+        # Tensor and expert parallelism, and data-parallel replicas of them, on one
+        # node or across several.
+        for nnodes in (1, 2):
+            with self.subTest(nnodes=nnodes):
+                with get_parallel().override(max_world_size=8, nnodes=nnodes):
+                    self.assert_managed(True)
+                with get_parallel().override(
+                    max_world_size=8, nnodes=nnodes, attn_dp_enabled=True
+                ):
+                    self.assert_managed(True)
 
     def test_multi_rank_layouts_not_yet_validated_keep_the_per_rank_cache(self):
         for name, fields in (
             ("pipeline stages", dict(pp_size=2)),
-            ("more than one node", dict(nnodes=2)),
             ("elastic EP capacity", dict(max_ep_size=4)),
             ("elastic EP joiner", dict(ep_join_rank_offset=2)),
         ):
