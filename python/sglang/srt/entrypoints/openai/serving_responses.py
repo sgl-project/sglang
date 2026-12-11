@@ -14,38 +14,11 @@ from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator, Optional, 
 
 import jinja2
 import msgspec
-import openai.types.responses as openai_responses_types
 import orjson
 from fastapi import Request
 from fastapi.responses import ORJSONResponse
-from openai.types.responses import (
-    ResponseOutputText,
-    ResponseReasoningItem,
-)
-from openai.types.responses.response_content_part_added_event import (
-    PartReasoningText as ResponseReasoningTextAddedPart,
-)
-from openai.types.responses.response_content_part_done_event import (
-    PartReasoningText as ResponseReasoningTextDonePart,
-)
-from openai.types.responses.response_custom_tool_call import ResponseCustomToolCall
-from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
-from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
-from openai.types.responses.response_reasoning_item import (
-    Content as ResponseReasoningTextContent,
-)
-from openai.types.responses.response_reasoning_item import (
-    Summary as ResponseReasoningSummary,
-)
-from openai.types.responses.response_reasoning_summary_part_added_event import (
-    Part as ResponseReasoningSummaryAddedPart,
-)
-from openai.types.responses.response_reasoning_summary_part_done_event import (
-    Part as ResponseReasoningSummaryDonePart,
-)
 from openai_harmony import Message as OpenAIMessage
 from pydantic import BaseModel, TypeAdapter
-
 from sglang.srt.entrypoints.context import (
     ConversationContext,
     HarmonyContext,
@@ -122,6 +95,38 @@ from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
 from sglang.srt.utils import random_uuid
+
+import openai.types.responses as openai_responses_types
+from openai.types.responses import (
+    ResponseFunctionWebSearch,
+    ResponseOutputText,
+    ResponseReasoningItem,
+)
+from openai.types.responses.response_content_part_added_event import (
+    PartReasoningText as ResponseReasoningTextAddedPart,
+)
+from openai.types.responses.response_content_part_done_event import (
+    PartReasoningText as ResponseReasoningTextDonePart,
+)
+from openai.types.responses.response_custom_tool_call import ResponseCustomToolCall
+from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
+from openai.types.responses.response_function_web_search import (
+    ActionOpenPage,
+    ActionSearch,
+)
+from openai.types.responses.response_output_text import Logprob, LogprobTopLogprob
+from openai.types.responses.response_reasoning_item import (
+    Content as ResponseReasoningTextContent,
+)
+from openai.types.responses.response_reasoning_item import (
+    Summary as ResponseReasoningSummary,
+)
+from openai.types.responses.response_reasoning_summary_part_added_event import (
+    Part as ResponseReasoningSummaryAddedPart,
+)
+from openai.types.responses.response_reasoning_summary_part_done_event import (
+    Part as ResponseReasoningSummaryDonePart,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
@@ -347,6 +352,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             tool_server.has_tool("python") if tool_server else False
         )
         self.tool_server = tool_server
+        self.web_search_backend = (
+            tool_server.get_web_search_backend() if tool_server else None
+        )
         self._tool_adapter_cls = _TOOL_ADAPTERS.get(
             self.tokenizer_manager.model_config.hf_config.model_type
         )
@@ -522,9 +530,29 @@ class OpenAIServingResponses(OpenAIServingChat):
             if tools_error is not None:
                 return self.create_error_response(tools_error, param="tools")
 
+        web_tool_config = None
+        if not self.use_harmony and self._has_response_tool(
+            request, "web_search", "web_search_preview", "web_fetch"
+        ):
+            from sglang.srt.entrypoints.search.web_tools import (
+                extract_responses_web_tool_config,
+            )
+
+            declared_names = {
+                tool.name
+                for tool in (request.tools or [])
+                if tool.type in ("function", "custom") and tool.name
+            }
+            web_tool_config = extract_responses_web_tool_config(
+                request.tools,
+                declared_names,
+                max_tool_calls=getattr(request, "max_tool_calls", None),
+            )
+
         # ``tool_choice="required"`` needs a tool the parser can actually force.
         if (
             not native
+            and web_tool_config is None
             and request.tool_choice == "required"
             and not any(
                 tool.type in ("function", "custom") for tool in (request.tools or [])
@@ -576,6 +604,32 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "Built-in web search is not available on this server "
                 "(disabled via SGLANG_WEB_SEARCH_PROVIDER, or configure a browser "
                 "MCP tool server)."
+            )
+
+        if self.use_harmony and self._has_response_tool(request, "web_fetch"):
+            return self.create_error_response(
+                "web_fetch tool type is not supported with gpt-oss Harmony models; "
+                "use web_search instead.",
+                param="tools",
+            )
+
+        if web_tool_config is not None:
+            err = self._validate_native_web_search(
+                endpoint="built-in tools (web_search, code_interpreter)"
+            )
+            if err is not None:
+                return self.create_error_response(err)
+            if request.background:
+                return self.create_error_response(
+                    "built-in web_search is not supported in background mode",
+                    param="background",
+                )
+            return await self._create_non_harmony_web_search_response(
+                request,
+                prev_response,
+                raw_request,
+                web_tool_config=web_tool_config,
+                tool_adapter=tool_adapter,
             )
 
         if (
@@ -2186,6 +2240,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                 "role": "assistant",
                 "reasoning_content": "\n".join(text_parts),
             }
+        if msg_type == "web_search_call":
+            return None
         if msg_type not in (None, "message"):
             raise ValueError(f"Unsupported Responses API input item type: {msg_type!r}")
 
@@ -3744,3 +3800,781 @@ class OpenAIServingResponses(OpenAIServingChat):
 
             # Slightly reduce priority for subsequent tool calls
             priority = orig_priority - 1
+
+    @staticmethod
+    def _responses_web_search_item(
+        ex, *, item_id: str | None = None, status: str | None = None
+    ) -> ResponseFunctionWebSearch:
+        if ex.kind == "search":
+            action = ActionSearch(type="search", query=ex.query or "")
+        else:
+            action = ActionOpenPage(type="open_page", url=ex.url or "")
+        resolved_status = status or ("failed" if ex.error else "completed")
+        return ResponseFunctionWebSearch(
+            id=item_id or f"ws_{random_uuid()}",
+            action=action,
+            status=resolved_status,
+            type="web_search_call",
+        )
+
+    def _resolve_web_tool_choice_for_turn(
+        self,
+        request: ResponsesRequest,
+        *,
+        turn: int,
+        allow_builtins: bool,
+        turn_tools: list[Tool],
+        web_tool_config,
+    ) -> Any:
+        if not turn_tools:
+            return "none"
+        if turn > 0:
+            return "auto"
+        tc = request.tool_choice
+        if isinstance(tc, dict):
+            tc_type = tc.get("type")
+            if tc_type in ("web_search", "web_search_preview") and allow_builtins:
+                return {
+                    "type": "function",
+                    "function": {"name": web_tool_config.search_tool_name},
+                }
+            if tc_type == "web_fetch" and allow_builtins:
+                return {
+                    "type": "function",
+                    "function": {"name": web_tool_config.fetch_tool_name},
+                }
+        return self._chat_tool_choice(request.effective_tool_choice())
+
+    def _build_non_harmony_web_turn(
+        self,
+        request: ResponsesRequest,
+        raw_request: Optional[Request],
+        *,
+        working_messages: list,
+        turn_tools: list[Tool],
+        turn_tool_choice: Any,
+        stream: bool,
+        remaining_max_tokens: Optional[int],
+    ) -> tuple[GenerateReqInput, dict[str, Any], MessageProcessingResult]:
+        chat_request = ChatCompletionRequest(
+            model=request.model,
+            messages=working_messages,
+            stream=stream,
+            tools=turn_tools or None,
+            tool_choice=turn_tool_choice,
+            parallel_tool_calls=(
+                request.parallel_tool_calls
+                if request.parallel_tool_calls is not None
+                else True
+            ),
+            stop=request.stop,
+            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
+            chat_template_kwargs=request.chat_template_kwargs,
+        )
+        self._prepare_reasoning_effort(chat_request)
+        media_error = self._validate_media_content(chat_request)
+        if media_error:
+            raise _MediaInputValidationError(media_error)
+
+        is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+        processed_messages = self._process_messages(
+            chat_request,
+            is_multimodal,
+            output_constrained=request.has_json_schema_constraint(),
+        )
+        request.chat_template_kwargs = (
+            dict(chat_request.chat_template_kwargs)
+            if chat_request.chat_template_kwargs is not None
+            else None
+        )
+        _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
+        sampling_params = request.to_sampling_params(
+            None,
+            self.default_sampling_params,
+            stop=processed_messages.stop,
+            tool_call_constraint=processed_messages.tool_call_constraint,
+        )
+        if remaining_max_tokens is not None:
+            sampling_params["max_new_tokens"] = max(remaining_max_tokens, 1)
+        set_request_reasoning_end_token_ids(
+            sampling_params, processed_messages.reasoning_end_token_ids
+        )
+        if not processed_messages.skip_special_tokens:
+            sampling_params["skip_special_tokens"] = False
+        if processed_messages.uses_response_template:
+            sampling_params["spaces_between_special_tokens"] = False
+
+        prompt_kwargs = (
+            {"text": engine_prompt}
+            if isinstance(engine_prompt, str)
+            else {"input_ids": engine_prompt}
+        )
+        effective_routed_dp_rank = self.extract_routed_dp_rank_from_header(
+            raw_request, request.routed_dp_rank
+        )
+        adapted_request = GenerateReqInput(
+            **prompt_kwargs,
+            image_data=processed_messages.image_data,
+            video_data=processed_messages.video_data,
+            audio_data=processed_messages.audio_data,
+            modalities=processed_messages.modalities,
+            sampling_params=sampling_params,
+            stream=stream,
+            rid=request.request_id,
+            session_id=request.session_id,
+            extra_key=request.extra_key,
+            cache_salt=request.cache_salt,
+            bootstrap_host=request.bootstrap_host,
+            bootstrap_port=request.bootstrap_port,
+            bootstrap_room=request.bootstrap_room,
+            routed_dp_rank=effective_routed_dp_rank,
+            disagg_prefill_dp_rank=request.disagg_prefill_dp_rank,
+            background=False,
+            require_reasoning=processed_messages.require_reasoning,
+        )
+        if processed_messages.uses_response_template:
+            self._set_response_parser_context(
+                request,
+                adapted_request,
+                tool_call_constraint=processed_messages.tool_call_constraint,
+                tools=turn_tools
+                if self.tool_call_parser and turn_tool_choice != "none"
+                else [],
+                template_tool_call_grammar=processed_messages.template_tool_call_grammar,
+                message_start_tool_call_constraint=(
+                    processed_messages.message_start_tool_call_constraint
+                ),
+            )
+        return adapted_request, sampling_params, processed_messages
+
+    def _parse_non_harmony_turn_output(
+        self,
+        request: ResponsesRequest,
+        final_res: dict[str, Any],
+        turn_tools: list[Tool],
+        turn_tool_choice: Any,
+        *,
+        require_reasoning: bool,
+    ):
+        turn_request = request.model_copy(update={"tool_choice": turn_tool_choice})
+        meta_info = (
+            final_res.get("meta_info")
+            if isinstance(final_res.get("meta_info"), dict)
+            else {}
+        )
+        finish_reason = meta_info.get("finish_reason")
+        settled_text = self._settle_response_template_stop(
+            final_res.get("text", ""),
+            finish_reason,
+            turn_request,
+            final_res.get("text", ""),
+        )
+        encoding_output = self._encoding_output()
+        if encoding_output is not None:
+            required_json = self._uses_required_tool_json(turn_request, turn_tools)
+            reasoning_content, content, calls = encoding_output.parse_responses_output(
+                request=turn_request,
+                require_reasoning=require_reasoning,
+                output_ids=final_res.get("output_ids") or [],
+                finish_reason=finish_reason,
+                separate_reasoning=bool(self.reasoning_parser),
+                parse_tool_calls=(
+                    bool(turn_tools and self.tool_call_parser) and not required_json
+                ),
+            )
+            if required_json and content:
+                content, calls = self._parse_required_tool_json(content)
+            incomplete_calls: set[int] = set()
+        else:
+            reasoning_content, content, calls, incomplete_calls = (
+                self._parse_text_output(
+                    turn_request,
+                    settled_text,
+                    turn_tools,
+                    require_reasoning=require_reasoning,
+                )
+            )
+        return reasoning_content, content, calls, incomplete_calls, meta_info
+
+    async def _finalize_non_harmony_web_response(
+        self,
+        request: ResponsesRequest,
+        *,
+        last_sampling_params: dict[str, Any],
+        tool_adapter: Any,
+        created_time: int,
+        output_items: list[Any],
+        last_finish_reason: Any,
+        total_prompt_tokens: int,
+        total_output_tokens: int,
+        total_cached_tokens: int,
+        total_reasoning_tokens: int,
+        request_metadata: RequestResponseMetadata,
+        budget_exhausted: bool = False,
+    ) -> ResponsesResponse:
+        usage = UsageInfo(
+            prompt_tokens=total_prompt_tokens,
+            completion_tokens=total_output_tokens,
+            total_tokens=total_prompt_tokens + total_output_tokens,
+            reasoning_tokens=total_reasoning_tokens,
+        )
+        if self.enable_prompt_tokens_details and total_cached_tokens:
+            usage.prompt_tokens_details = PromptTokenUsageInfo(
+                cached_tokens=total_cached_tokens
+            )
+        request_metadata.final_usage_info = usage
+
+        status = (
+            "incomplete"
+            if budget_exhausted
+            else self._status_from_finish_reason(last_finish_reason)
+        )
+        response = self._build_response(
+            request,
+            last_sampling_params,
+            tool_adapter=tool_adapter,
+            model_name=request.model,
+            created_time=created_time,
+            output=output_items,
+            status=status,
+            usage=usage,
+        )
+        response.error = (
+            self._error_from_finish_reason(last_finish_reason) or response.error
+        )
+        if self.enable_response_store and request.store:
+            async with self.response_store_lock:
+                stored_response = self.response_store.get(response.id)
+                if stored_response is None or stored_response.status != "cancelled":
+                    self.response_store[response.id] = response
+                    self._store_history(request, response.output)
+        return response
+
+    async def _create_non_harmony_web_search_response(
+        self,
+        request: ResponsesRequest,
+        prev_response: Optional[ResponsesResponse],
+        raw_request: Optional[Request],
+        *,
+        web_tool_config,
+        tool_adapter=None,
+    ) -> Union[AsyncGenerator[str, None], ResponsesResponse, ORJSONResponse]:
+        from sglang.srt.entrypoints.search.web_tools import (
+            WebToolBudget,
+            append_web_tool_turn,
+            build_builtin_chat_tools,
+            execute_web_tool_calls,
+        )
+
+        try:
+            working_messages = list(
+                self._construct_input_messages(
+                    request, prev_response, tool_adapter=tool_adapter
+                )
+            )
+        except _ReplayedCallError as e:
+            return self.create_error_response(str(e), param="input")
+        except (ValueError, TypeError, RuntimeError) as e:
+            return self.create_error_response(str(e))
+
+        user_chat_tools = self._response_tools_to_chat_tools(request)
+        builtin_chat_tools = build_builtin_chat_tools(web_tool_config)
+        request_metadata = RequestResponseMetadata(request_id=request.request_id)
+        if raw_request:
+            raw_request.state.request_metadata = request_metadata
+
+        if request.stream:
+            return self._stream_non_harmony_web_search(
+                request,
+                raw_request,
+                working_messages=working_messages,
+                user_chat_tools=user_chat_tools,
+                builtin_chat_tools=builtin_chat_tools,
+                web_tool_config=web_tool_config,
+                request_metadata=request_metadata,
+                tool_adapter=tool_adapter,
+            )
+
+        created_time = int(time.time())
+        budget = WebToolBudget()
+        output_items: list[Any] = []
+        total_prompt_tokens = 0
+        total_output_tokens = 0
+        total_cached_tokens = 0
+        total_reasoning_tokens = 0
+        last_finish_reason = None
+        last_sampling_params: dict[str, Any] = {}
+        remaining_max_tokens = request.max_output_tokens
+        token_budget_exhausted = False
+
+        try:
+            for turn in range(web_tool_config.max_turns + 1):
+                allow_builtins = (
+                    turn < web_tool_config.max_turns
+                    and not budget.exhausted(web_tool_config)
+                )
+                turn_tools = user_chat_tools + (
+                    builtin_chat_tools if allow_builtins else []
+                )
+                turn_tool_choice = self._resolve_web_tool_choice_for_turn(
+                    request,
+                    turn=turn,
+                    allow_builtins=allow_builtins,
+                    turn_tools=turn_tools,
+                    web_tool_config=web_tool_config,
+                )
+                adapted_request, sampling_params, processed_messages = (
+                    self._build_non_harmony_web_turn(
+                        request,
+                        raw_request,
+                        working_messages=working_messages,
+                        turn_tools=turn_tools,
+                        turn_tool_choice=turn_tool_choice,
+                        stream=False,
+                        remaining_max_tokens=remaining_max_tokens,
+                    )
+                )
+                last_sampling_params = sampling_params
+
+                final_res = None
+                async for res in self.tokenizer_manager.generate_request(
+                    adapted_request, raw_request
+                ):
+                    final_res = res
+                assert final_res is not None
+
+                reasoning_content, content, calls, incomplete_calls, meta_info = (
+                    self._parse_non_harmony_turn_output(
+                        request,
+                        final_res,
+                        turn_tools,
+                        turn_tool_choice,
+                        require_reasoning=processed_messages.require_reasoning,
+                    )
+                )
+                turn_prompt = meta_info.get("prompt_tokens", 0)
+                turn_completion = meta_info.get("completion_tokens", 0)
+                total_prompt_tokens += turn_prompt
+                total_output_tokens += turn_completion
+                total_cached_tokens += meta_info.get("cached_tokens", 0)
+                total_reasoning_tokens += meta_info.get("reasoning_tokens", 0)
+                last_finish_reason = meta_info.get("finish_reason")
+                if remaining_max_tokens is not None:
+                    remaining_max_tokens -= turn_completion
+
+                builtin_calls = [
+                    c for c in calls if web_tool_config.kind_for_name(c.name)
+                ]
+                client_calls = [
+                    c for c in calls if not web_tool_config.kind_for_name(c.name)
+                ]
+
+                truncated_turn = bool(incomplete_calls) or (
+                    isinstance(last_finish_reason, dict)
+                    and last_finish_reason.get("type") == "length"
+                )
+                if remaining_max_tokens is not None and remaining_max_tokens <= 0:
+                    token_budget_exhausted = True
+
+                if (
+                    not builtin_calls
+                    or not allow_builtins
+                    or truncated_turn
+                    or token_budget_exhausted
+                    or client_calls
+                ):
+                    output_items.extend(
+                        self._output_items(
+                            request,
+                            reasoning_content,
+                            content,
+                            client_calls,
+                            incomplete_calls,
+                            None,
+                        )
+                    )
+                    break
+
+                if reasoning_content:
+                    output_items.append(
+                        self._make_reasoning_item(
+                            request,
+                            reasoning_content,
+                            item_id=f"rs_{random_uuid()}",
+                            status="completed",
+                        )
+                    )
+
+                call_pairs: list[tuple[str, str, str]] = [
+                    (
+                        f"call_{random_uuid()[:24]}",
+                        call.name,
+                        call.parameters or "{}",
+                    )
+                    for call in builtin_calls
+                ]
+                executions = await execute_web_tool_calls(
+                    self.web_search_backend,
+                    call_pairs,
+                    web_tool_config,
+                    budget=budget,
+                )
+                for ex in executions:
+                    output_items.append(self._responses_web_search_item(ex))
+
+                append_web_tool_turn(
+                    working_messages,
+                    content=content or None,
+                    reasoning_content=reasoning_content or None,
+                    builtin_calls=call_pairs,
+                    executions=executions,
+                )
+        except (_MediaInputValidationError, ValueError, TypeError, RuntimeError) as e:
+            return self.create_error_response(str(e))
+
+        return await self._finalize_non_harmony_web_response(
+            request,
+            last_sampling_params=last_sampling_params,
+            tool_adapter=tool_adapter,
+            created_time=created_time,
+            output_items=output_items,
+            last_finish_reason=last_finish_reason,
+            total_prompt_tokens=total_prompt_tokens,
+            total_output_tokens=total_output_tokens,
+            total_cached_tokens=total_cached_tokens,
+            total_reasoning_tokens=total_reasoning_tokens,
+            request_metadata=request_metadata,
+            budget_exhausted=token_budget_exhausted,
+        )
+
+    async def _stream_non_harmony_web_search(
+        self,
+        request: ResponsesRequest,
+        raw_request: Optional[Request],
+        *,
+        working_messages: list,
+        user_chat_tools: list[Tool],
+        builtin_chat_tools: list[Tool],
+        web_tool_config,
+        request_metadata: RequestResponseMetadata,
+        tool_adapter=None,
+    ) -> AsyncGenerator[str, None]:
+        from sglang.srt.entrypoints.search.web_tools import (
+            WebToolBudget,
+            append_web_tool_turn,
+            execute_web_tool_calls,
+            parse_tool_arguments,
+        )
+
+        created_time = int(time.time())
+        budget = WebToolBudget()
+        sequence_number = 0
+        emitted_items: list[Any] = []
+        total_prompt_tokens = 0
+        total_output_tokens = 0
+        total_cached_tokens = 0
+        total_reasoning_tokens = 0
+        last_finish_reason = None
+        last_sampling_params: dict[str, Any] = {}
+        remaining_max_tokens = request.max_output_tokens
+        token_budget_exhausted = False
+
+        def _send_event(event_type: str, **fields) -> str:
+            nonlocal sequence_number
+            payload = {"type": event_type, "sequence_number": sequence_number, **fields}
+            sequence_number += 1
+            return f"event: {event_type}\ndata: {orjson.dumps(payload).decode()}\n\n"
+
+        initial_response = ResponsesResponse.from_request(
+            request,
+            {},
+            model_name=request.model,
+            created_time=created_time,
+            output=[],
+            status="in_progress",
+            usage=None,
+        ).model_dump()
+        yield _send_event("response.created", response=initial_response)
+        yield _send_event("response.in_progress", response=initial_response)
+
+        try:
+            for turn in range(web_tool_config.max_turns + 1):
+                allow_builtins = (
+                    turn < web_tool_config.max_turns
+                    and not budget.exhausted(web_tool_config)
+                )
+                turn_tools = user_chat_tools + (
+                    builtin_chat_tools if allow_builtins else []
+                )
+                turn_tool_choice = self._resolve_web_tool_choice_for_turn(
+                    request,
+                    turn=turn,
+                    allow_builtins=allow_builtins,
+                    turn_tools=turn_tools,
+                    web_tool_config=web_tool_config,
+                )
+                # Generate each turn non-streaming so incremental delta streaming
+                # never truncates tool-call markup before parsing.
+                adapted_request, sampling_params, processed_messages = (
+                    self._build_non_harmony_web_turn(
+                        request,
+                        raw_request,
+                        working_messages=working_messages,
+                        turn_tools=turn_tools,
+                        turn_tool_choice=turn_tool_choice,
+                        stream=False,
+                        remaining_max_tokens=remaining_max_tokens,
+                    )
+                )
+                last_sampling_params = sampling_params
+
+                final_res = None
+                async for res in self.tokenizer_manager.generate_request(
+                    adapted_request, raw_request
+                ):
+                    final_res = res
+                assert final_res is not None
+
+                reasoning_content, content, calls, incomplete_calls, meta_info = (
+                    self._parse_non_harmony_turn_output(
+                        request,
+                        final_res,
+                        turn_tools,
+                        turn_tool_choice,
+                        require_reasoning=processed_messages.require_reasoning,
+                    )
+                )
+                turn_completion = meta_info.get("completion_tokens", 0)
+                total_prompt_tokens += meta_info.get("prompt_tokens", 0)
+                total_output_tokens += turn_completion
+                total_cached_tokens += meta_info.get("cached_tokens", 0)
+                total_reasoning_tokens += meta_info.get("reasoning_tokens", 0)
+                last_finish_reason = meta_info.get("finish_reason")
+                if remaining_max_tokens is not None:
+                    remaining_max_tokens -= turn_completion
+
+                if reasoning_content:
+                    rs_item = self._make_reasoning_item(
+                        request,
+                        reasoning_content,
+                        item_id=f"rs_{random_uuid()}",
+                        status="completed",
+                    )
+                    rs_idx = len(emitted_items)
+                    yield _send_event(
+                        "response.output_item.added",
+                        output_index=rs_idx,
+                        item=rs_item.model_dump(),
+                    )
+                    yield _send_event(
+                        "response.output_item.done",
+                        output_index=rs_idx,
+                        item=rs_item.model_dump(),
+                    )
+                    emitted_items.append(rs_item)
+
+                builtin_calls = [
+                    c for c in calls if web_tool_config.kind_for_name(c.name)
+                ]
+                client_calls = [
+                    c for c in calls if not web_tool_config.kind_for_name(c.name)
+                ]
+                truncated_turn = bool(incomplete_calls) or (
+                    isinstance(last_finish_reason, dict)
+                    and last_finish_reason.get("type") == "length"
+                )
+                if remaining_max_tokens is not None and remaining_max_tokens <= 0:
+                    token_budget_exhausted = True
+
+                if (
+                    builtin_calls
+                    and allow_builtins
+                    and not truncated_turn
+                    and not token_budget_exhausted
+                    and not client_calls
+                ):
+                    pending_ws: list[tuple[int, str, str, str, str]] = []
+                    for call in builtin_calls:
+                        call_id = f"call_{random_uuid()[:24]}"
+                        ws_id = f"ws_{random_uuid()}"
+                        args_str = call.parameters or "{}"
+                        kind = web_tool_config.kind_for_name(call.name)
+                        try:
+                            parsed_args = parse_tool_arguments(args_str)
+                        except ValueError:
+                            parsed_args = {}
+                        in_prog_action = (
+                            ActionSearch(
+                                type="search",
+                                query=str(parsed_args.get("query") or ""),
+                            )
+                            if kind == "search"
+                            else ActionOpenPage(
+                                type="open_page",
+                                url=str(parsed_args.get("url") or ""),
+                            )
+                        )
+                        in_prog_item = ResponseFunctionWebSearch(
+                            id=ws_id,
+                            action=in_prog_action,
+                            status="in_progress",
+                            type="web_search_call",
+                        )
+                        ws_idx = len(emitted_items) + len(pending_ws)
+                        yield _send_event(
+                            "response.output_item.added",
+                            output_index=ws_idx,
+                            item=in_prog_item.model_dump(),
+                        )
+                        yield _send_event(
+                            "response.web_search_call.in_progress",
+                            output_index=ws_idx,
+                            item_id=ws_id,
+                        )
+                        yield _send_event(
+                            "response.web_search_call.searching",
+                            output_index=ws_idx,
+                            item_id=ws_id,
+                        )
+                        pending_ws.append((ws_idx, ws_id, call_id, call.name, args_str))
+
+                    call_specs = [
+                        (cid, name, args) for _, _, cid, name, args in pending_ws
+                    ]
+                    executions = await execute_web_tool_calls(
+                        self.web_search_backend,
+                        call_specs,
+                        web_tool_config,
+                        budget=budget,
+                    )
+                    for (ws_idx, ws_id, _, _, _), ex in zip(pending_ws, executions):
+                        done_item = self._responses_web_search_item(ex, item_id=ws_id)
+                        if not ex.error:
+                            yield _send_event(
+                                "response.web_search_call.completed",
+                                output_index=ws_idx,
+                                item_id=ws_id,
+                            )
+                        yield _send_event(
+                            "response.output_item.done",
+                            output_index=ws_idx,
+                            item=done_item.model_dump(),
+                        )
+                        emitted_items.append(done_item)
+
+                    append_web_tool_turn(
+                        working_messages,
+                        content=content or None,
+                        reasoning_content=reasoning_content or None,
+                        builtin_calls=call_specs,
+                        executions=executions,
+                    )
+                    continue
+
+                # Emit final turn message and/or client tool calls.
+                final_turn_items = self._output_items(
+                    request, None, content, client_calls, incomplete_calls, None
+                )
+                for item in final_turn_items:
+                    idx = len(emitted_items)
+                    if item.type == "message":
+                        msg_id = item.id
+                        empty_msg = ResponseOutputMessage(
+                            id=msg_id,
+                            type="message",
+                            role="assistant",
+                            content=[],
+                            status="in_progress",
+                            phase=item.phase,
+                        )
+                        yield _send_event(
+                            "response.output_item.added",
+                            output_index=idx,
+                            item=empty_msg.model_dump(),
+                        )
+                        for c_idx, part in enumerate(item.content or []):
+                            empty_part = ResponseOutputText(
+                                type="output_text", text="", annotations=[]
+                            )
+                            yield _send_event(
+                                "response.content_part.added",
+                                output_index=idx,
+                                item_id=msg_id,
+                                content_index=c_idx,
+                                part=empty_part.model_dump(),
+                            )
+                            if part.text:
+                                yield _send_event(
+                                    "response.output_text.delta",
+                                    output_index=idx,
+                                    item_id=msg_id,
+                                    content_index=c_idx,
+                                    delta=part.text,
+                                    logprobs=[],
+                                )
+                            yield _send_event(
+                                "response.output_text.done",
+                                output_index=idx,
+                                item_id=msg_id,
+                                content_index=c_idx,
+                                text=part.text,
+                                logprobs=[],
+                            )
+                            yield _send_event(
+                                "response.content_part.done",
+                                output_index=idx,
+                                item_id=msg_id,
+                                content_index=c_idx,
+                                part=part.model_dump(),
+                            )
+                        yield _send_event(
+                            "response.output_item.done",
+                            output_index=idx,
+                            item=item.model_dump(),
+                        )
+                    else:
+                        yield _send_event(
+                            "response.output_item.added",
+                            output_index=idx,
+                            item=item.model_dump(),
+                        )
+                        yield _send_event(
+                            "response.output_item.done",
+                            output_index=idx,
+                            item=item.model_dump(),
+                        )
+                    emitted_items.append(item)
+                break
+        except Exception as e:
+            logger.exception("Error during non-Harmony web search stream")
+            failed_response = ResponsesResponse.from_request(
+                request,
+                last_sampling_params,
+                model_name=request.model,
+                created_time=created_time,
+                output=emitted_items,
+                status="failed",
+                usage=None,
+            )
+            failed_response.error = ResponseError(code="server_error", message=str(e))
+            yield _send_event("response.failed", response=failed_response.model_dump())
+            return
+
+        final_response = await self._finalize_non_harmony_web_response(
+            request,
+            last_sampling_params=last_sampling_params,
+            tool_adapter=tool_adapter,
+            created_time=created_time,
+            output_items=emitted_items,
+            last_finish_reason=last_finish_reason,
+            total_prompt_tokens=total_prompt_tokens,
+            total_output_tokens=total_output_tokens,
+            total_cached_tokens=total_cached_tokens,
+            total_reasoning_tokens=total_reasoning_tokens,
+            request_metadata=request_metadata,
+            budget_exhausted=token_budget_exhausted,
+        )
+        yield _send_event(
+            f"response.{final_response.status}",
+            response=final_response.model_dump(),
+        )

@@ -2060,12 +2060,13 @@ class ResponseReasoningParam(BaseModel):
     )
 
 
-# Only ``function`` / ``web_search*`` / ``code_interpreter`` are wired to
-# execution paths; the rest pass validation so clients aren't rejected.
+# Only ``function`` / ``web_search*`` / ``web_fetch`` / ``code_interpreter`` are
+# wired to execution paths; the rest pass validation so clients aren't rejected.
 RESPONSE_TOOL_TYPES = Literal[
     "function",
     "web_search",
     "web_search_preview",
+    "web_fetch",
     "code_interpreter",
     "file_search",
     "image_generation",

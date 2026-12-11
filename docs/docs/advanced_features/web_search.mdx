@@ -59,6 +59,32 @@ print(response.choices[0].message.annotations)
 - `allowed_domains` / `blocked_domains` *(SGLang extension)*: domain allowlist and blocklist enforced for both search queries and page fetches (including post-redirect URLs).
 - `user_location`: optional geographic hint (e.g. `{"type": "approximate", "approximate": {"country": "US"}}`).
 
+## Responses API (`/v1/responses`)
+
+Pass `web_search`, `web_search_preview`, or `web_fetch` in `tools`. Works on both GPT-OSS (Harmony) and any tool-calling model configured with `--tool-call-parser`, in non-streaming and streaming modes. Responses emit OpenAI `web_search_call` output items (`search` / `open_page`) and `response.web_search_call.{in_progress,searching,completed}` SSE events without leaking internal tool-call items.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:30000/v1", api_key="None")
+
+response = client.responses.create(
+    model="Qwen/Qwen3-8B",
+    input="Find the latest SGLang release notes and summarize the highlights.",
+    tools=[
+        {
+            "type": "web_search",
+            "filters": {"allowed_domains": ["github.com", "lmsys.org"]},
+            "search_context_size": "medium",
+        }
+    ],
+)
+
+print(response.output_text)
+```
+
+Use `{"type": "web_fetch"}` *(SGLang extension, non-GPT-OSS models)* when you only want page fetching without web search.
+
 ## Configuration
 
 | Environment variable / flag | Default | Description |
@@ -71,6 +97,8 @@ print(response.choices[0].message.annotations)
 
 ## Limitations
 
-- Built-in web search and fetch are not supported under prefill-decode disaggregation (`--disaggregation-mode=prefill|decode`) or with `n > 1`.
+- Built-in web search and fetch are not supported under prefill-decode disaggregation (`--disaggregation-mode=prefill|decode`), `n > 1`, or Responses `background=True` mode.
 - Non-GPT-OSS models require `--tool-call-parser` to be set on the server.
+- Streaming on `/v1/responses` buffers each generation turn before emitting SSE events.
+- Prior `web_search_call` items are omitted when replaying via `previous_response_id`.
 - Configuring an external `--tool-server` disables built-in web search on non-GPT-OSS models.

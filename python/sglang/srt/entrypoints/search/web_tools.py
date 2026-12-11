@@ -230,6 +230,67 @@ def collect_existing_tool_names(request: Any) -> set[str]:
     return names
 
 
+def extract_responses_web_tool_config(
+    tools: list[Any],
+    existing_names: set[str],
+    *,
+    max_tool_calls: int | None = None,
+) -> WebToolConfig | None:
+    """Build a WebToolConfig from Responses API ``tools`` declarations."""
+    enable_search = False
+    enable_fetch = False
+    search_allowed: list[str] = []
+    fetch_allowed: list[str] = []
+    location: str | dict[str, Any] | None = None
+    num_results: int | None = None
+
+    for tool in tools or []:
+        t_type = getattr(tool, "type", None)
+        if t_type not in ("web_search", "web_search_preview", "web_fetch"):
+            continue
+        raw = tool.model_dump(exclude_none=True)
+        filters = raw.get("filters")
+        domains = (
+            [d for d in (filters.get("allowed_domains") or []) if isinstance(d, str)]
+            if isinstance(filters, dict)
+            else []
+        )
+        if t_type in ("web_search", "web_search_preview"):
+            enable_search = True
+            enable_fetch = True
+            for d in domains:
+                if d not in search_allowed:
+                    search_allowed.append(d)
+                if d not in fetch_allowed:
+                    fetch_allowed.append(d)
+        elif t_type == "web_fetch":
+            enable_fetch = True
+            for d in domains:
+                if d not in fetch_allowed:
+                    fetch_allowed.append(d)
+
+        if raw.get("user_location") is not None and location is None:
+            location = raw["user_location"]
+        if num_results is None:
+            num_results = _num_results_from_context_size(raw.get("search_context_size"))
+
+    if not (enable_search or enable_fetch):
+        return None
+
+    search_name, fetch_name = WebToolConfig.pick_non_colliding_names(existing_names)
+    return WebToolConfig(
+        enable_search=enable_search,
+        enable_fetch=enable_fetch,
+        search_tool_name=search_name,
+        fetch_tool_name=fetch_name,
+        search_allowed_domains=search_allowed or None,
+        fetch_allowed_domains=fetch_allowed or None,
+        location=location,
+        num_results=num_results,
+        max_total_calls=max_tool_calls,
+    )
+
+
 def extract_chat_web_tool_config(
     web_search_options: Any,
     existing_names: set[str],
