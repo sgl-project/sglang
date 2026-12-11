@@ -949,8 +949,12 @@ class FlashInferMLAIndicesUpdaterDecode:
         q_indptr = q_indptr[: bs + 1]
         kv_lens = paged_kernel_lens.to(torch.int32)
         sm_scale = self.scaling
-        # Only active draft inputs supply prepared CSR.
-        if spec_info is None or not spec_info.is_draft_input():
+        # Only active draft inputs with prepared CSR skip rebuilding kv_indptr/kv_indices.
+        if (
+            spec_info is None
+            or not spec_info.is_draft_input()
+            or spec_info.kv_indptr is None
+        ):
             kv_indptr[1 : bs + 1] = torch.cumsum(paged_kernel_lens, dim=0)
             kv_indptr = kv_indptr[: bs + 1]
             # On replay `kv_indices` IS the capture-stable buffer the captured
