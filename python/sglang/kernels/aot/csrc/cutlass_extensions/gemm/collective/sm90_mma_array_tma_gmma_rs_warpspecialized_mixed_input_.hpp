@@ -1002,6 +1002,11 @@ struct CollectiveMmaArrayMixedInput<
     constexpr int K_WAIT_MAX = cute::min(K_BLOCK_MAX - 1, 7);
     static_assert(K_BLOCK_MAX >= 4, "Consider increasing TileShapeK");
 
+    if (k_tile_count == 0) {
+      cute::clear(accum);
+      return;
+    }
+
     ConsumerToken barrier_token = {BarrierStatus::WaitAgain};
     // First k tile
     {
@@ -1289,6 +1294,9 @@ struct CollectiveMmaArrayMixedInput<
   /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
   /// Perform a Consumer Epilogue to release all buffers
   CUTLASS_DEVICE void mma_tail(MainloopPipeline pipeline, PipelineState smem_pipe_release, int k_tile_count) {
+    if (k_tile_count == 0) {
+      return;
+    }
     // Prologue GMMAs
     int prologue_mma_count = 1;
     k_tile_count -= prologue_mma_count;
