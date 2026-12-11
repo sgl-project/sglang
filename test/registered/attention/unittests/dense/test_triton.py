@@ -1,3 +1,4 @@
+import dataclasses
 import unittest
 
 import torch
@@ -9,7 +10,9 @@ from sglang.test.kits.attention_unittest.attention_methods.dense_attention impor
     DenseAttentionCase,
     make_dense_cases,
     run_dense_attention_case,
+    run_dense_pool_layout_case,
 )
+from sglang.test.kits.attention_unittest.pool_layouts import POOL_LAYOUTS
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
     run_dense_cuda_graph_decode_case,
 )
@@ -357,6 +360,111 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
                     continue
                 with self.subTest(case=case.name, layout=layout):
                     run_dense_attention_case(self, case, loc_layout=layout)
+
+    # The pool-layout axis: K and V rows placed as unified memory places them
+    # (`pool_layouts`). Turns red when a Triton read, write or row gather takes
+    # the flat accessor of a layout that has none, or misaddresses its pages.
+    POOL_LAYOUT_CASES = (
+        DenseAttentionCase(
+            name="pool_layout_extend_page_size_1",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=1,
+            prefix_lens=(2, 4),
+            extend_lens=(3, 1),
+        ),
+        DenseAttentionCase(
+            name="pool_layout_extend_ragged_page_boundary",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(0, 8, 16),
+            extend_lens=(15, 8, 1),
+        ),
+        DenseAttentionCase(
+            name="pool_layout_extend_page32_cross_boundary",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=1,
+            page_size=32,
+            prefix_lens=(31,),
+            extend_lens=(2,),
+        ),
+        DenseAttentionCase(
+            name="pool_layout_extend_sliding_window",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(3, 4, 5),
+            extend_lens=(2, 2, 2),
+            sliding_window_size=4,
+        ),
+        DenseAttentionCase(
+            name="pool_layout_deterministic_extend",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=16,
+            prefix_lens=(15, 17),
+            extend_lens=(2, 16),
+            deterministic=True,
+        ),
+        DenseAttentionCase(
+            name="pool_layout_decode_page_boundary",
+            backend="triton",
+            forward_mode=ForwardMode.DECODE,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=16,
+            prefix_lens=(14, 15, 16),
+        ),
+        DenseAttentionCase(
+            name="pool_layout_gqa_decode_page_boundary",
+            backend="triton",
+            forward_mode=ForwardMode.DECODE,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=16,
+            prefix_lens=(14, 15, 16),
+        ),
+    )
+
+    def test_pool_layouts(self):
+        for case in self.POOL_LAYOUT_CASES:
+            with self.subTest(case=case.name):
+                run_dense_pool_layout_case(self, case)
+
+    def test_pool_layouts_cuda_graph_decode(self):
+        for case in self.CUDA_GRAPH_CASES[:2]:
+            for layout in POOL_LAYOUTS[1:]:
+                with self.subTest(case=case.name, layout=layout):
+                    run_dense_cuda_graph_decode_case(
+                        self, dataclasses.replace(case, pool_layout=layout)
+                    )
+
+    @unittest.skipIf(
+        is_hip(),
+        "split-op extend runner exercises the piecewise-CUDA-graph path "
+        "(TcPiecewiseForwardContext.num_tokens), which is not wired on ROCm.",
+    )
+    def test_pool_layouts_split_op_extend(self):
+        case, static_num_tokens = self.SPLIT_OP_CASES[0]
+        for layout in POOL_LAYOUTS[1:]:
+            with self.subTest(case=case.name, layout=layout):
+                run_dense_split_op_extend_case(
+                    self,
+                    dataclasses.replace(case, pool_layout=layout),
+                    breakable=False,
+                    static_num_tokens=static_num_tokens,
+                )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
         for case in self.CUDA_GRAPH_CASES:

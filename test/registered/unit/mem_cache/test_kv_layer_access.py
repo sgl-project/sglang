@@ -21,6 +21,7 @@ from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.frozen_kv_mtp_utils import target_kv_pool_view
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest.pool_layouts import PlacedMHATokenToKVPool
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
@@ -106,6 +107,57 @@ class TestKVLayerAccess(CustomTestCase):
                         [t.data_ptr() for t in kv.kv()],
                         [t.data_ptr() for t in pool.get_kv_buffer(layer_id)],
                     )
+                    # Flat rows stay flat: the Triton kernels take their flat path.
+                    for rows, flat in zip(kv.kv_rows(), kv.kv()):
+                        self.assertEqual(rows.dim(), 3)
+                        self.assertEqual(rows.data_ptr(), flat.data_ptr())
+            self.assertFalse(pool.layer_router.paged_kv_only, name)
+
+    def test_a_layout_without_flat_rows_is_read_by_page(self):
+        pool = PlacedMHATokenToKVPool(
+            pool_layout="layer_major",
+            size=32,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=8,
+            layer_num=2,
+            device=_DEV,
+            enable_memory_saver=False,
+        )
+        self.assertTrue(pool.layer_router.paged_kv_only)
+        for layer_id in (0, 1):
+            k_rows, v_rows = pool.layer_router.read(layer_id).kv_rows()
+            self.assertEqual(k_rows.shape, (9, 4, 2, 8))
+            self.assertEqual(
+                (k_rows.data_ptr(), v_rows.data_ptr()),
+                (
+                    pool.get_paged_key_buffer(layer_id).data_ptr(),
+                    pool.get_paged_value_buffer(layer_id).data_ptr(),
+                ),
+            )
+        with self.assertRaises(RuntimeError):
+            pool.layer_router.read(0).key()
+
+    def test_a_head_major_pool_is_read_by_token_rows(self):
+        pool = MHATokenToKVPool(
+            size=32,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=8,
+            layer_num=1,
+            device=_DEV,
+            enable_memory_saver=False,
+            kv_cache_layout="hnd",
+        )
+        kv = pool.layer_router.read(0)
+        hnd = kv.key()
+        self.assertEqual(hnd.shape, (9, 2, 4, 8))
+        k_rows, _ = kv.kv_rows()
+        self.assertEqual(k_rows.shape, (9, 4, 2, 8))
+        # Token 6, head 1 sits where the head-major page keeps it.
+        self.assertEqual(k_rows[1, 2, 1].data_ptr(), hnd[1, 1, 2].data_ptr())
 
     def test_writes_land_where_the_pool_writes(self):
         torch.manual_seed(0)

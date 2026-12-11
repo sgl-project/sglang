@@ -2239,6 +2239,9 @@ class KVCache(abc.ABC):
     # A draft pool whose rows are the target's sliding-window ids
     # (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV), not its full-attention ids.
     follows_target_swa_ids: bool = False
+    # Its rows come flat from get_key_buffer and get_value_buffer
+    # (`KVLayoutView.paged_kv_only`).
+    paged_kv_only: bool = False
 
     @abc.abstractmethod
     def __init__(
