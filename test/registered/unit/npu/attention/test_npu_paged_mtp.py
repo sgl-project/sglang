@@ -355,6 +355,7 @@ def test_target_verify_preserves_cpu_path_unless_backend_opts_out(needs_cpu, mir
             positions_2d=torch.arange(8),
             verify_cache_loc=torch.arange(8),
             iteration_ids=object(),
+            iteration_cols=None,
         ),
     )
     method(executor, **kwargs)
