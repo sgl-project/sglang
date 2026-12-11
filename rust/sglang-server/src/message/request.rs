@@ -1281,12 +1281,12 @@ impl GenerateRequest {
 
     /// Every non-scalar payload as a named buffer, in the shape the Python
     /// drain attaches: `input_ids` (already the scheduler's int64),
-    /// `token_ids_logprob` when present, `ext` when a layer set one, then
-    /// whatever the MM worker left in `mm_buffers`. Pure moves -- no id is
-    /// read here, and the header, the last thing built from this request,
-    /// never carries them.
+    /// `token_ids_logprob` when present, `ext` when a layer set one,
+    /// `mm_routing_labels` (encoded here as a msgpack map) when labeled, then
+    /// whatever the MM worker left in `mm_buffers`. No id is read here, and
+    /// the header, the last thing built from this request, never carries them.
     pub fn take_buffers(&mut self) -> Vec<Buffer> {
-        let mut buffers = Vec::with_capacity(3 + self.mm_buffers.len());
+        let mut buffers = Vec::with_capacity(4 + self.mm_buffers.len());
         buffers.push(Buffer::inline(
             "input_ids",
             self.input_ids.take().unwrap_or_default(),
@@ -1296,6 +1296,10 @@ impl GenerateRequest {
         }
         if let Some(ext) = self.ext.take() {
             buffers.push(Buffer::inline("ext", ext.0));
+        }
+        if let Some(labels) = &self.mm_routing_labels {
+            let map = rmp_serde::to_vec(labels).expect("a string map encodes into a Vec");
+            buffers.push(Buffer::inline("mm_routing_labels", map));
         }
         buffers.append(&mut self.mm_buffers);
         buffers
@@ -2015,6 +2019,35 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    /// Labels ride as a msgpack map buffer holding only the present
+    /// modalities, Python's `Dict[str, List[str]]`; unlabeled requests send none.
+    #[test]
+    fn mm_routing_labels_ride_as_a_map_buffer() {
+        use crate::message::buffers::{BufferData, BufferStore, find};
+        let (mut ps, _) = requests(
+            r#"{"input_ids": [1], "image_data": ["a", "b"], "audio_data": "c",
+                "mm_routing_labels": ["x", "", "y"]}"#,
+        )
+        .unwrap();
+        let buffers = ps[0].take_buffers();
+        let Some(BufferStore::Inline(BufferData::U8(map))) =
+            find(&buffers, "mm_routing_labels").map(|b| &b.store)
+        else {
+            panic!("labels must ride as an inline u8 buffer");
+        };
+        let list = |labels: &[&str]| rmpv::Value::Array(labels.iter().map(|&l| l.into()).collect());
+        assert_eq!(
+            rmpv::decode::read_value(&mut &map[..]).unwrap(),
+            rmpv::Value::Map(vec![
+                ("image".into(), list(&["x", ""])),
+                ("audio".into(), list(&["y"])),
+            ])
+        );
+        let (mut ps, _) = requests(r#"{"input_ids": [1], "image_data": "a"}"#).unwrap();
+        let buffers = ps[0].take_buffers();
+        assert!(find(&buffers, "mm_routing_labels").is_none());
     }
 
     /// A batch takes one entry per request: a list, one label, or null, each

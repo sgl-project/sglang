@@ -46,8 +46,8 @@ wire_struct! {
         lora_id: Option<&'a str>,
         custom_logit_processor: (),
         positional_embed_overrides: (),
-        /// PD-disaggregation block. Everything after `mm_routing_labels` (the
-        /// last field emitted) has a msgspec default in Python and is omitted.
+        /// PD-disaggregation block. Everything after `kv_hints` (the last
+        /// field emitted) has a msgspec default in Python and is omitted.
         bootstrap_host: Option<&'a str>,
         bootstrap_port: Option<i64>,
         bootstrap_room: Option<i64>,
@@ -70,12 +70,6 @@ wire_struct! {
         time_stats: (),
         cache_salt: Option<&'a str>,
         kv_hints: Option<&'a super::request::KvHintsEnvelope>,
-        /// Defaults: slots only, so `mm_routing_labels` lands on its index.
-        pp_prefetch_ticketed: bool,
-        sampling_logprobs_mode: &'static str,
-        lora_name: (),
-        /// Attached to the processed items when the scheduler drains the request.
-        mm_routing_labels: Option<&'a super::request::MmRoutingLabels>,
     }
 }
 
@@ -447,10 +441,6 @@ impl<'a> From<&'a GenerateRequest> for TokenizedGenerateReqInput<'a> {
             time_stats: (),
             cache_salt: req.cache_salt.as_deref(),
             kv_hints: req.kv_hints.as_ref(),
-            pp_prefetch_ticketed: false,
-            sampling_logprobs_mode: "selected",
-            lora_name: (),
-            mm_routing_labels: req.mm_routing_labels.as_ref(),
         }
     }
 }
@@ -1218,14 +1208,8 @@ mod tests {
         let bytes = TokenizedGenerateReqInput::from(&req).encode().unwrap();
         let val = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
         let arr = val.as_array().expect("array");
-        // The orchestrator controls extend the array through `mm_routing_labels`.
-        assert_eq!(arr.len(), 51, "header ends at mm_routing_labels");
-        assert_eq!(arr[47].as_bool(), Some(false), "pp_prefetch_ticketed");
-        assert_eq!(arr[48].as_str(), Some("selected"), "sampling_logprobs_mode");
-        assert!(
-            arr[49].is_nil() && arr[50].is_nil(),
-            "no lora_name or labels"
-        );
+        // The orchestrator controls extend the array through `kv_hints`.
+        assert_eq!(arr.len(), 47, "header ends at kv_hints");
         assert_eq!(arr[0].as_str(), Some("TokenizedGenerateReqInput"));
         assert_eq!(arr[1].as_str(), Some("r1"));
         assert!(arr[5].is_nil(), "idx 5 must be input_embeds (nil)");
@@ -1342,31 +1326,6 @@ mod tests {
             .expect("kv_hints action must be a map");
         assert_eq!(get(action, "action_type").as_str(), Some("pin"));
         assert!(get(action, "payload").is_map());
-    }
-
-    /// Python's `mm_routing_labels` is a `Dict[str, List[str]]` holding only
-    /// the modalities the request has, at the header's last slot.
-    #[test]
-    fn header_mm_routing_labels_are_map_encoded() {
-        use crate::message::request::{GenerationPolicy, into_requests};
-        let body = serde_json::from_str(
-            r#"{"input_ids": [1], "image_data": ["a", "b"], "audio_data": "c",
-                "mm_routing_labels": ["x", "", "y"]}"#,
-        )
-        .unwrap();
-        let (requests, _) = into_requests(body, &GenerationPolicy::default()).unwrap();
-        let bytes = TokenizedGenerateReqInput::from(&requests[0])
-            .encode()
-            .unwrap();
-        let val = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
-        let list = |labels: &[&str]| rmpv::Value::Array(labels.iter().map(|&l| l.into()).collect());
-        assert_eq!(
-            val.as_array().expect("array")[50],
-            rmpv::Value::Map(vec![
-                ("image".into(), list(&["x", ""])),
-                ("audio".into(), list(&["y"])),
-            ])
-        );
     }
 
     /// The PD block must land on Python's wire indices 25–31, with the filler

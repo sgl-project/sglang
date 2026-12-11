@@ -355,7 +355,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         return server, errors
 
     @staticmethod
-    def _header(rid, **fields):
+    def _header(rid):
         """A minimal generate header, as the Rust api_server encodes it."""
         from sglang.srt.managers.io_struct import (
             TokenizedGenerateReqInput,
@@ -377,7 +377,6 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
                 top_logprobs_num=0,
                 token_ids_logprob=None,
                 stream=False,
-                **fields,
             )
         )
 
@@ -456,11 +455,17 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         (obj,) = drained
         self.assertEqual(obj.mm_inputs.mm_items[0].identity, item.identity)
 
+    @staticmethod
+    def _labels_buffer(labels):
+        """The `mm_routing_labels` buffer, as the Rust api_server encodes it."""
+        return np.frombuffer(msgspec.msgpack.encode(labels), dtype=np.uint8)
+
     def test_drain_attaches_routing_labels_to_native_items(self):
-        """The header's per-modality labels reach the wrapped items, an empty
+        """The buffer's per-modality labels reach the wrapped items, an empty
         label leaving its item unlabeled, as the TokenizerManager attaches them."""
-        header = self._header("r3", mm_routing_labels={"image": ["U", ""]})
-        server, errors = self._server(header, self._request_buffers())
+        buffers = self._request_buffers()
+        buffers["mm_routing_labels"] = self._labels_buffer({"image": ["U", ""]})
+        server, errors = self._server(self._header("r3"), buffers)
         (obj,) = server.drain(8)
         self.assertEqual(errors, [])
         items = obj.mm_inputs.mm_items
@@ -498,9 +503,9 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
                     "mm.meta": np.frombuffer(
                         msgspec.msgpack.encode({}), dtype=np.uint8
                     ),
+                    "mm_routing_labels": self._labels_buffer(labels),
                 }
-                header = self._header("fallback", mm_routing_labels=labels)
-                server, errors = self._server(header, buffers)
+                server, errors = self._server(self._header("fallback"), buffers)
                 server.mm_spec = None
                 (obj,) = server.drain(8)
                 self.assertEqual(errors, [])

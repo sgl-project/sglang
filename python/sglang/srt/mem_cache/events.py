@@ -36,7 +36,7 @@ from sglang.srt.disaggregation.kv_events import (
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
-from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalDataItem
 from sglang.srt.mem_cache.storage_key_binding import verified_storage_span
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
@@ -44,6 +44,7 @@ from sglang.srt.mem_cache.utils import (
     get_event_hash_str,
     hash_str_to_int64,
 )
+from sglang.srt.multimodal.modality import Modality
 
 if TYPE_CHECKING:
     from sglang.srt.lora.lora_registry import LoRARef
@@ -57,6 +58,12 @@ logger = logging.getLogger(__name__)
 _LABEL_MISMATCH_WARN_INTERVAL_S = 60.0
 # Monotonic time of the last such WARNING, per modality.
 _label_mismatch_last_warning: dict[str, float] = {}
+# Label keys the Rust server sends, per item modality.
+_MODALITY_BY_LABEL_KEY = {
+    "image": Modality.IMAGE,
+    "video": Modality.VIDEO,
+    "audio": Modality.AUDIO,
+}
 
 # Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
 # end of extra_key, so the last 32 characters of extra_key are the id.
@@ -247,14 +254,14 @@ def attach_mm_routing_labels(mm_items, labels_by_modality) -> None:
     """
     if not labels_by_modality or not mm_items:
         return
-    from sglang.srt.managers.req_types import MultimodalDataItem
-
-    items_by_modality = {}
-    for item in mm_items:
-        if isinstance(item, MultimodalDataItem):
-            items_by_modality.setdefault(item.modality.name.lower(), []).append(item)
     for modality, labels in labels_by_modality.items():
-        items = items_by_modality.get(modality, [])
+        # Identity checks: Enum hashing and `.name` run in Python per item.
+        target = _MODALITY_BY_LABEL_KEY.get(modality)
+        items = [
+            item
+            for item in mm_items
+            if isinstance(item, MultimodalDataItem) and item.modality is target
+        ]
         if len(items) != len(labels):
             # Runs per request, also on the scheduler loop: rate-limit the WARNING.
             now = time.monotonic()

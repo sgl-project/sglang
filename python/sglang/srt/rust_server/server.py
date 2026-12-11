@@ -98,6 +98,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# The `mm_routing_labels` buffer: per-modality labels, sent only when present.
+_MM_ROUTING_LABELS_DECODER = msgspec.msgpack.Decoder(Dict[str, List[str]])
+
 # The extras families' header columns (`BatchHeader.out_lp_lens` through
 # `hidden_poslens`). A frame without extras that sends a later column pads
 # them empty; `push_generation` asserts the count whenever it sends extras.
@@ -1042,6 +1045,11 @@ class RustServer:
         token_ids_logprob = buffers.get("token_ids_logprob")
         if token_ids_logprob is not None:
             obj.token_ids_logprob = token_ids_logprob.tolist()
+        labels = buffers.get("mm_routing_labels")
+        if labels is not None:
+            obj.mm_routing_labels = _MM_ROUTING_LABELS_DECODER.decode(
+                memoryview(labels)
+            )
         if self._multimodal_enabled and "mm.meta" in buffers:
             # Wrapping the worker's buffers into tensors is the only Python
             # step of the Rust pipeline (the Python fallback unpickles); a
