@@ -2109,7 +2109,7 @@ class Envs:
     SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
     # Vision patches one encoder call takes when a video is encoded by frame group, in
     # whole groups. Unset is one call per request and chunk, or four groups per call
-    # with the ViT CUDA graph on.
+    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
     SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")

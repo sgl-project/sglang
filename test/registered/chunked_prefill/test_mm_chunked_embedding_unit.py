@@ -553,6 +553,26 @@ def test_a_long_video_encodes_each_frame_group_once(cache_bytes):
     assert mm_schedule._held_video_tails == {}
 
 
+def test_with_the_vit_graph_every_call_takes_the_same_number_of_frame_groups():
+    """A call per shape captures a graph per shape: a remainder is encoded in a
+    full pack of the video around it."""
+    mm_schedule.init_mm_embedding_cache(0)
+    model = _FrameGroupModel()
+    video = _make_video()
+    with (
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(True),
+    ):
+        outs = _run_video_chunks(model.get_video_feature, [video])
+
+    _assert_chunks_equal(
+        outs, [_expected_video_rows(video, p, n) for p, n in VIDEO_CHUNKS]
+    )
+    per_call = mm_schedule._FRAME_GROUPS_PER_GRAPH_CALL
+    assert set(model.call_rows) == {per_call * GROUP_ROWS}
+    assert mm_schedule._held_video_tails == {}
+
+
 @pytest.mark.parametrize("reason", ["no_owner", "over_the_size_cap"])
 def test_a_cut_frame_group_is_encoded_on_both_sides_when_not_held(monkeypatch, reason):
     if reason == "over_the_size_cap":
