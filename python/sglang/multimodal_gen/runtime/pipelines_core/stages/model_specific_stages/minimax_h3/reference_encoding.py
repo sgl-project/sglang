@@ -55,6 +55,13 @@ MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE = 32
 MINIMAX_H3_AUDIO_SAMPLE_RATE = 32000
 MINIMAX_H3_AUDIO_CHANNELS = 2
+# Match minimax_h3/material_io.py:_ffprobe_media for defense-in-depth.
+# `file` alone still permits playlist demuxers to open local paths;
+# `-format_whitelist` is what blocks playlist demuxers (e.g. hls/concat).
+_MINIMAX_H3_FFMPEG_PROTOCOL_WHITELIST = "file"
+_MINIMAX_H3_FFMPEG_FORMAT_WHITELIST = (
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,wav,mp3,flac,ogg"
+)
 
 
 class _AudioVAEDeterminismContext:
@@ -345,6 +352,10 @@ def _load_waveform(
         "ffmpeg",
         "-v",
         "error",
+        "-protocol_whitelist",
+        _MINIMAX_H3_FFMPEG_PROTOCOL_WHITELIST,
+        "-format_whitelist",
+        _MINIMAX_H3_FFMPEG_FORMAT_WHITELIST,
     ]
     if start_time_seconds > 0:
         command += ["-ss", f"{start_time_seconds:.9g}"]
@@ -503,7 +514,15 @@ def minimax_h3_decode_reference_video_frames(
         f"scale={target_width}:{target_height}:flags=lanczos,"
         "setsar=1"
     )
-    command = ["ffmpeg", "-v", "error"]
+    command = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        _MINIMAX_H3_FFMPEG_PROTOCOL_WHITELIST,
+        "-format_whitelist",
+        _MINIMAX_H3_FFMPEG_FORMAT_WHITELIST,
+    ]
     if start_time_seconds > 0:
         # Input seeking remains accurate while transcoding and avoids decoding
         # the unused prefix of a long reference into RGB frames.

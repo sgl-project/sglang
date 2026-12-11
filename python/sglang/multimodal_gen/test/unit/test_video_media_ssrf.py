@@ -10,12 +10,16 @@ protocol-prefixed strings to ``av.open``. Public http(s) URLs keep working.
 import asyncio
 import base64
 import http.server
+import os
+import shutil
+import subprocess
 import threading
 import unittest.mock as mock
 import wave
 from contextlib import ExitStack
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import requests
 from fastapi import HTTPException
@@ -29,6 +33,13 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.multiview import (
     media_hw,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky6_sr.video_io import (
+    decode_clip,
+    extract_source_audio,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    reference_encoding as minimax_h3_reference_encoding,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.material_io import (
     minimax_h3_localize_material_uri,
@@ -478,4 +489,271 @@ class TestModelSpecificFetchPaths:
         ):
             minimax_h3_localize_material_uri(
                 batch, PRIVATE_URL, condition_type="image", condition_index=0
+            )
+
+
+def _fake_rgb_av(num_frames: int = 1, *, fps: int = 24, size: tuple[int, int] = (4, 4)):
+    height, width = size
+    fake_av = mock.MagicMock()
+    container = mock.MagicMock()
+    stream = mock.MagicMock()
+    stream.width = width
+    stream.height = height
+    stream.average_rate = fps
+    stream.base_rate = fps
+    frames = []
+    for idx in range(num_frames):
+        frame = mock.MagicMock()
+        frame.width = width
+        frame.height = height
+        frame.to_ndarray.return_value = np.full((height, width, 3), idx, dtype=np.uint8)
+        frames.append(frame)
+    container.streams.video = [stream]
+    container.streams.audio = []
+    container.decode.return_value = iter(frames)
+    fake_av.open.return_value.__enter__.return_value = container
+    return fake_av
+
+
+class TestDecoderProtocolWhitelist:
+    """Video/audio decoders must restrict FFmpeg protocols and demuxers."""
+
+    _VISION_FORMAT_WHITELIST = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpeg,gif"
+    _MINIMAX_H3_FORMAT_WHITELIST = (
+        "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,wav,mp3,flac,ogg"
+    )
+
+    def test_vision_iter_ffmpeg_frames_forces_ffmpeg_plugin_and_whitelists(
+        self, tmp_path
+    ):
+        frame = np.zeros((4, 6, 3), dtype=np.uint8)
+        reader = mock.MagicMock()
+        reader.get_meta_data.return_value = {"size": (6, 4)}
+        reader.__iter__.return_value = iter([frame, frame])
+        fake_imageio = mock.MagicMock()
+        fake_imageio.get_reader.return_value.__enter__.return_value = reader
+
+        path = tmp_path / "clip.mp4"
+        path.write_bytes(b"fixture")
+        with mock.patch.dict("sys.modules", {"imageio": fake_imageio}):
+            frames = list(vision.iter_video_frames(str(path), max_frames=1))
+        assert len(frames) == 1
+        assert isinstance(frames[0], np.ndarray)
+        assert frames[0].dtype == np.uint8 and frames[0].shape == (4, 6, 3)
+        fake_imageio.get_reader.assert_called_once_with(
+            str(path),
+            "ffmpeg",
+            input_params=[
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                self._VISION_FORMAT_WHITELIST,
+            ],
+        )
+
+    def test_vision_iter_ffmpeg_frames_real_mp4_ok_and_playlist_rejected(
+        self, tmp_path
+    ):
+        pytest.importorskip("imageio")
+        pytest.importorskip("imageio_ffmpeg")
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            pytest.skip("ffmpeg binary not found on PATH")
+
+        clip = tmp_path / "clip.mp4"
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=32x24:d=0.5:r=10",
+                "-pix_fmt",
+                "yuv420p",
+                str(clip),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        frames = list(vision.iter_video_frames(str(clip), max_frames=2))
+        assert len(frames) == 2
+        assert frames[0].shape == (24, 32, 3) and frames[0].dtype == np.uint8
+
+        playlist_body = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-TARGETDURATION:2\n"
+            "#EXTINF:0.5,\n"
+            f"{clip}\n"
+            "#EXT-X-ENDLIST\n"
+        )
+        # Test both .m3u8 (blocked from pyav plugin fallback) and .mp4-named
+        # playlists (blocked by -format_whitelist on FFmpeg builds without an
+        # HLS extension guard, such as imageio-ffmpeg==0.5.1 / FFmpeg 4.2.2).
+        for name in ("playlist.m3u8", "playlist.mp4"):
+            playlist = tmp_path / name
+            playlist.write_text(playlist_body, encoding="utf-8")
+            with pytest.raises((RuntimeError, ValueError, OSError)):
+                list(vision.iter_video_frames(str(playlist), max_frames=2))
+
+    def test_kandinsky6_sr_decode_clip_uses_binary_stream_and_protocol_whitelist(
+        self, tmp_path
+    ):
+        fake_av = _fake_rgb_av(num_frames=1, fps=24, size=(4, 6))
+        path = tmp_path / "clip.mp4"
+        path.write_bytes(b"fixture")
+        with mock.patch.dict("sys.modules", {"av": fake_av}):
+            clip = decode_clip(str(path))
+        assert tuple(clip.frames.shape) == (1, 3, 4, 6)
+        assert clip.fps == 24
+        source = fake_av.open.call_args.args[0]
+        assert not isinstance(source, str)
+        assert source.name == str(path) and source.closed
+        assert fake_av.open.call_args.kwargs == {
+            "mode": "r",
+            "options": {"protocol_whitelist": "data"},
+        }
+
+    def test_kandinsky6_sr_extract_source_audio_uses_binary_stream_and_protocol_whitelist(
+        self, tmp_path
+    ):
+        fake_av = _fake_rgb_av(num_frames=1)
+        path = tmp_path / "silent.mp4"
+        path.write_bytes(b"fixture")
+        with mock.patch.dict("sys.modules", {"av": fake_av}):
+            assert extract_source_audio(str(path)) is None
+        source = fake_av.open.call_args.args[0]
+        assert not isinstance(source, str)
+        assert source.name == str(path) and source.closed
+        assert fake_av.open.call_args.kwargs == {
+            "mode": "r",
+            "options": {"protocol_whitelist": "data"},
+        }
+
+    def test_minimax_h3_load_waveform_enforces_ffmpeg_whitelists(self, monkeypatch):
+        pcm = np.arange(8, dtype=np.float32).tobytes()
+        commands = []
+
+        def fake_run(command, **_kwargs):
+            commands.append(command)
+            return SimpleNamespace(stdout=pcm)
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        waveform, rate = minimax_h3_reference_encoding._load_waveform(
+            "/input/ref.mp4",
+            material_chain="video.reference_preserve",
+            max_duration_seconds=1.0,
+        )
+        assert rate == 44100 and tuple(waveform.shape) == (2, 4)
+        assert len(commands) == 1
+        cmd = commands[0]
+        input_idx = cmd.index("-i")
+        proto_idx = cmd.index("-protocol_whitelist")
+        fmt_idx = cmd.index("-format_whitelist")
+        assert proto_idx < input_idx and cmd[proto_idx + 1] == "file"
+        assert (
+            fmt_idx < input_idx
+            and cmd[fmt_idx + 1] == self._MINIMAX_H3_FORMAT_WHITELIST
+        )
+
+    def test_minimax_h3_decode_reference_video_enforces_ffmpeg_whitelists(
+        self, monkeypatch
+    ):
+        raw = np.zeros((2, 4, 6, 3), dtype=np.uint8).tobytes()
+        commands = []
+
+        def fake_run(command, **kwargs):
+            commands.append(command)
+            if command[-1] == "pipe:1":
+                return SimpleNamespace(stdout=raw)
+            output_fd = int(command[-1].removeprefix("pipe:"))
+            assert kwargs["pass_fds"] == (output_fd,)
+            os.write(output_fd, raw)
+            return SimpleNamespace(stderr=b"")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        frames = minimax_h3_reference_encoding.minimax_h3_decode_reference_video_frames(
+            "/input/ref.mp4",
+            target_width=6,
+            target_height=4,
+            target_frame_count=2,
+        )
+        assert frames.shape == (2, 4, 6, 3)
+        assert len(commands) == 1
+        cmd = commands[0]
+        input_idx = cmd.index("-i")
+        proto_idx = cmd.index("-protocol_whitelist")
+        fmt_idx = cmd.index("-format_whitelist")
+        assert proto_idx < input_idx and cmd[proto_idx + 1] == "file"
+        assert (
+            fmt_idx < input_idx
+            and cmd[fmt_idx + 1] == self._MINIMAX_H3_FORMAT_WHITELIST
+        )
+
+    def test_minimax_h3_ffmpeg_real_media_ok_and_playlist_rejected(self, tmp_path):
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is None:
+            pytest.skip("ffmpeg binary not found on PATH")
+
+        wav_path = tmp_path / "tone.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(b"\x00\x00" * 800)
+        waveform, rate = minimax_h3_reference_encoding._load_waveform(
+            str(wav_path),
+            material_chain="audio",
+            source_sample_rate=8000,
+            max_duration_seconds=0.05,
+        )
+        assert rate == 8000 and tuple(waveform.shape) == (2, 400)
+
+        clip = tmp_path / "clip.mp4"
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=32x24:d=0.5:r=10",
+                "-pix_fmt",
+                "yuv420p",
+                str(clip),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        frames = minimax_h3_reference_encoding.minimax_h3_decode_reference_video_frames(
+            str(clip),
+            target_width=16,
+            target_height=16,
+            target_frame_count=3,
+            fps=10.0,
+        )
+        assert frames.shape == (3, 16, 16, 3) and frames.dtype == np.uint8
+
+        playlist = tmp_path / "playlist.m3u8"
+        playlist.write_text(
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            "#EXT-X-TARGETDURATION:2\n"
+            "#EXTINF:0.5,\n"
+            f"{clip}\n"
+            "#EXT-X-ENDLIST\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(subprocess.CalledProcessError):
+            minimax_h3_reference_encoding.minimax_h3_decode_reference_video_frames(
+                str(playlist),
+                target_width=16,
+                target_height=16,
+                target_frame_count=2,
+                fps=10.0,
             )
