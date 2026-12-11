@@ -19,6 +19,9 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager im
 from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.host_pool import (
     HostKVPool,
 )
+from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.prefill_kv_plan import (
+    FP8PrefillPlan,
+)
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -129,6 +132,31 @@ class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
                 0, requests, -1
             )
         return current, positions, valid
+
+    def get_packed_prefill_kv(
+        self, layer_id: int, plan: FP8PrefillPlan, *, cacheable: bool, first_use: bool
+    ) -> torch.Tensor:
+        """Gather one layer's Host KV into the paged input for quantized SFA."""
+        host_kv = self.host_kv_buffer[layer_id - self.start_layer]
+        workspace = self.prefill_packed if cacheable else None
+        if workspace is not None and 0 < plan.total_pages <= workspace.shape[0]:
+            packed = workspace[: plan.total_pages]
+            # Every layer overwrites the same valid rows, so clear padding only once.
+            if first_use:
+                packed.zero_()
+        else:
+            packed = host_kv.new_zeros(
+                (
+                    max(1, plan.total_pages),
+                    self.page_size,
+                    1,
+                    self.budget.kv_bytes_per_token,
+                ),
+                device=self.device,
+            )
+        if plan.total_pages:
+            copy_fp8_kv_rows(host_kv, packed, plan.source, plan.destination, plan.valid)
+        return packed.view(torch.float8_e4m3fn)
 
     def _run_copy_sfa(
         self, layer, query_nope, query_rope, plan, current_inputs, *, batch, output

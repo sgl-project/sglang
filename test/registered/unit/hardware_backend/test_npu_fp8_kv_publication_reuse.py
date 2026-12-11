@@ -9,6 +9,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
+    fp8_prefill_attention,
+)
+from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import plan_dsa_token_shard
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -111,14 +115,23 @@ def test_publication_rows_are_built_once_per_target_forward():
     manager.lim_adapter.commit_forward.assert_called_once()
 
 
-@pytest.fixture
-def fp8_prefill(monkeypatch):
-    module_path = (
-        Path(__file__).parents[4]
-        / "python/sglang/srt/hardware_backend/npu/sparsity_driven_kv_offload"
-        / "fp8_prefill_attention.py"
-    )
+@pytest.fixture(scope="module")
+def fp8_manager_module():
+    with patch.dict(
+        sys.modules,
+        {
+            "sgl_kernel_npu.sparsity_driven_kv_offload": SimpleNamespace(
+                unidex_copy_inplace=Mock()
+            )
+        },
+    ):
+        yield importlib.import_module(
+            "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager"
+        )
 
+
+@pytest.fixture
+def fp8_prefill(monkeypatch, fp8_manager_module):
     def copy_fp8_kv_rows_impl(
         source, destination, source_rows, destination_rows, valid
     ):
@@ -128,28 +141,7 @@ def fp8_prefill(monkeypatch):
         destination[destination_rows[valid]] = source[source_rows[valid]]
 
     copy_fp8_kv_rows = Mock(side_effect=copy_fp8_kv_rows_impl)
-    shard = SimpleNamespace(
-        get_dsa_token_shard_plan=Mock(return_value=None),
-        dsa_token_shard_cumulative_query_lens=Mock(),
-        dsa_token_shard_key_lens=Mock(),
-    )
-    stubs = {
-        "sglang.srt.layers.attention.dsa.dsa_token_shard": shard,
-        "sglang.srt.hardware_backend.npu.kv_capability": SimpleNamespace(
-            DSA_KV_QUANT_BLOCK_SIZE=128
-        ),
-        "sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager": SimpleNamespace(
-            copy_fp8_kv_rows=copy_fp8_kv_rows
-        ),
-    }
-    spec = importlib.util.spec_from_file_location(
-        "fp8_prefill_attention_test", module_path
-    )
-    module = importlib.util.module_from_spec(spec)
-    with monkeypatch.context() as m:
-        for name, stub in stubs.items():
-            m.setitem(sys.modules, name, stub)
-        spec.loader.exec_module(module)
+    monkeypatch.setattr(fp8_manager_module, "copy_fp8_kv_rows", copy_fp8_kv_rows)
 
     host_rows = 6 * 128
     layer_0 = torch.zeros((host_rows, PACKED_ROW_BYTES), dtype=torch.int8)
@@ -157,14 +149,13 @@ def fp8_prefill(monkeypatch):
     row_ids = torch.arange(host_rows, dtype=torch.int64)
     layer_0[:, 0] = (row_ids % 100).to(torch.int8)
     layer_1[:, 0] = -(row_ids % 100).to(torch.int8) - 1
-    manager = SimpleNamespace(
-        page_size=128,
-        budget=SimpleNamespace(kv_bytes_per_token=PACKED_ROW_BYTES),
-        prefill_packed=None,
-        start_layer=0,
-        sparse_topk=3,
-        host_kv_buffer=[layer_0, layer_1],
-    )
+    manager = object.__new__(fp8_manager_module.FP8SparseKVCacheManager)
+    manager.device = torch.device("cpu")
+    manager.page_size = 128
+    manager.budget = SimpleNamespace(kv_bytes_per_token=PACKED_ROW_BYTES)
+    manager.start_layer = 0
+    manager.sparse_topk = 3
+    manager.host_kv_buffer = [layer_0, layer_1]
     backend = SimpleNamespace(
         graph_mode=False,
         sparse_kv_manager=manager,
@@ -177,14 +168,14 @@ def fp8_prefill(monkeypatch):
         ),
         _forward_fp8_sparse=Mock(side_effect=lambda q_nope, *_args, **_kwargs: q_nope),
     )
-    return module, backend, copy_fp8_kv_rows, shard
+    return backend, copy_fp8_kv_rows
 
 
 @pytest.mark.parametrize("heads", [4, 8, 48])
 def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
     fp8_prefill, heads
 ):
-    module, backend, copy_fp8_kv_rows, _ = fp8_prefill
+    backend, copy_fp8_kv_rows = fp8_prefill
     batch = SimpleNamespace(
         batch_size=2,
         req_pool_indices=torch.tensor([1, 2, -1]),
@@ -192,10 +183,11 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
         seq_lens_cpu=torch.tensor([1, 129, 0]),
         extend_seq_lens=torch.tensor([1, 1, 0]),
         forward_mode=ForwardMode.EXTEND,
+        npu_dsa_token_shard_plan=None,
     )
     q = torch.randn((2, heads, 512))
     q_rope = torch.randn((2, heads, 64))
-    result = module.forward_fp8_prefill_attention(
+    result = fp8_prefill_attention.forward_fp8_prefill_attention(
         backend,
         q,
         q_rope,
@@ -224,7 +216,7 @@ def test_mixed_fp8_prefill_builds_one_page_table_for_short_and_long_rows(
 def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
     fp8_prefill,
 ):
-    module, backend, _, shard = fp8_prefill
+    backend, _ = fp8_prefill
     # Rank 6 of TP8 owns token 6 of an eight-token prefill and all its heads.
     batch = SimpleNamespace(
         batch_size=1,
@@ -232,13 +224,11 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
         seq_lens=torch.tensor([8]),
         seq_lens_cpu=torch.tensor([8]),
         forward_mode=ForwardMode.EXTEND,
+        npu_dsa_token_shard_plan=plan_dsa_token_shard([8], [8], tp_size=8, tp_rank=6),
     )
     backend.forward_metadata.actual_seq_lengths_q = torch.tensor([8])
-    shard.get_dsa_token_shard_plan.return_value = object()
-    shard.dsa_token_shard_cumulative_query_lens.return_value = torch.tensor([1])
-    shard.dsa_token_shard_key_lens.return_value = torch.tensor([7])
     indices = torch.tensor([[6, 5, 4]], dtype=torch.int32)
-    module.forward_fp8_prefill_attention(
+    fp8_prefill_attention.forward_fp8_prefill_attention(
         backend,
         torch.zeros((1, 64, 512)),
         torch.zeros((1, 64, 64)),
@@ -266,9 +256,9 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
     ],
 )
 def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
-    fp8_prefill, graph_mode, mode, workspace_pages, reuse
+    fp8_prefill, graph_mode, mode, workspace_pages, reuse, monkeypatch
 ):
-    module, backend, copy_fp8_kv_rows, _ = fp8_prefill
+    backend, copy_fp8_kv_rows = fp8_prefill
     backend.graph_mode = graph_mode
     manager = backend.sparse_kv_manager
     workspace = torch.full(
@@ -278,7 +268,8 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
     q = torch.zeros((2, 1, 512))
     q_rope = torch.zeros((2, 1, 64))
     indices = torch.zeros((2, 3), dtype=torch.int32)
-    module._build_fp8_prefill_plan = Mock(wraps=module._build_fp8_prefill_plan)
+    make_plan = Mock(wraps=fp8_prefill_attention.make_fp8_prefill_plan)
+    monkeypatch.setattr(fp8_prefill_attention, "make_fp8_prefill_plan", make_plan)
     # Host pages are noncontiguous. Each expected pair is (host page, valid rows).
     cases = [
         ([1, 129], [[5, -1], [3, 1]], [[0, 0], [1, 2]], [(5, 1), (3, 128), (1, 1)]),
@@ -298,9 +289,10 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
             seq_lens_cpu=torch.tensor(lengths),
             extend_seq_lens=torch.tensor([1, 1]),
             forward_mode=mode,
+            npu_dsa_token_shard_plan=None,
         )
         for layer_id in (0, 1):
-            module.forward_fp8_prefill_attention(
+            fp8_prefill_attention.forward_fp8_prefill_attention(
                 backend,
                 q,
                 q_rope,
@@ -320,10 +312,7 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
                 expected[page, :rows] = host[host_page, :rows]
             torch.testing.assert_close(packed.view(torch.int8).squeeze(2), expected)
         builds_per_forward = 1 if reuse else 2
-        assert (
-            module._build_fp8_prefill_plan.call_count
-            == forward_count * builds_per_forward
-        )
+        assert make_plan.call_count == forward_count * builds_per_forward
         copies = copy_fp8_kv_rows.call_args_list[-2:]
         calls = backend._forward_fp8_sparse.call_args_list[-2:]
         assert (copies[0].args[2] is copies[1].args[2]) == reuse

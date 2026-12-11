@@ -5,6 +5,8 @@ from __future__ import annotations
 import msgspec
 import torch
 
+from sglang.srt.utils.common import ceil_div
+
 
 def prepare_prefill_gather_rows(
     req_ids_cpu: torch.Tensor,
@@ -87,3 +89,49 @@ def _pack_current_row_metadata(batch, current_valid):
         dtype=torch.long,
     )
     return metadata, max(slots, default=0)
+
+
+class FP8PrefillPlan(msgspec.Struct, frozen=True):
+    """Host row mapping and packed device page table for quantized SFA."""
+
+    total_pages: int
+    source: torch.Tensor
+    destination: torch.Tensor
+    valid: torch.Tensor
+    block_table: torch.Tensor
+
+
+def make_fp8_prefill_plan(batch, host_block_table, page_size) -> FP8PrefillPlan:
+    batch_size = batch.batch_size
+    lengths = batch.seq_lens[:batch_size]
+    lengths_cpu = batch.seq_lens_cpu[:batch_size].tolist()
+    page_counts = [ceil_div(length, page_size) for length in lengths_cpu]
+    total_pages = sum(page_counts)
+    device = host_block_table.device
+    counts = torch.tensor(page_counts, dtype=torch.int64, device=device)
+    starts = counts.cumsum(0) - counts
+
+    # Each packed page maps to one request and one logical page in its host table.
+    request_rows = torch.repeat_interleave(
+        torch.arange(batch_size, device=device), counts, output_size=total_pages
+    )
+    logical_pages = torch.arange(total_pages, device=device) - starts[request_rows]
+    host_pages = host_block_table[request_rows, logical_pages].long()
+    offsets = torch.arange(page_size, device=device)
+    source = host_pages[:, None] * page_size + offsets
+    remaining = lengths[request_rows] - logical_pages * page_size
+    valid = offsets < remaining[:, None]
+    destinations = torch.arange(
+        total_pages * page_size, dtype=torch.int64, device=device
+    )
+
+    # Quantized SFA addresses the compact device buffer by its own page numbers.
+    pages = torch.arange(max(1, max(page_counts, default=0)), device=device)
+    table = torch.where(pages[None, :] < counts[:, None], starts[:, None] + pages, 0)
+    return FP8PrefillPlan(
+        total_pages,
+        source.flatten(),
+        destinations,
+        valid.flatten(),
+        table.to(torch.int32),
+    )
