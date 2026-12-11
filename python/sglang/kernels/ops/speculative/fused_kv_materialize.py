@@ -26,6 +26,7 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     rowmajor_gemm,
     rowmajor_gemm_applies,
 )
+from sglang.kernels.ops.kvcache.cache_move import _saturate_to_fp8_range
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
@@ -129,6 +130,138 @@ def _fused_norm_rope_kernel_stacked(
     )
     mask_pass = (offs >= rotary_dim) & (offs < head_dim)
     tl.store(k_write + offs, k_normed.to(v_raw.dtype), mask=mask_pass)
+
+
+@triton.jit
+def _fused_norm_rope_write_fp8_stacked_kernel(
+    kv_ptr,  # [total_ctx, n_layers, kv_size * 2] BF16
+    k_norm_weight_ptr,  # [n_layers, head_dim]
+    eps_ptr,  # [n_layers] FP32
+    cos_sin_cache_ptr,  # [max_pos, rotary_dim]
+    positions_ptr,  # [total_ctx] int64
+    k_cache_ptrs,  # [n_layers] int64 device pointers to FP8 k_buffer[l]
+    v_cache_ptrs,  # [n_layers] int64 device pointers to FP8 v_buffer[l]
+    k_scales_ptr,  # [n_layers] FP32 scalar scales
+    v_scales_ptr,  # [n_layers] FP32 scalar scales
+    loc_2d_ptr,  # [bs, block_size] int64
+    commit_len_ptr,  # [bs] int32
+    kv_stride_ctx,
+    kv_stride_layer,
+    k_norm_weight_stride_layer,
+    cos_sin_stride_pos,
+    dst_k_row_stride,
+    dst_v_row_stride,
+    block_size,
+    total_ctx,
+    n_layers: tl.constexpr,
+    num_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    kv_size: tl.constexpr,
+    rotary_dim: tl.constexpr,
+    half_rotary_dim: tl.constexpr,
+    BLOCK_HD: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    PAGE: tl.constexpr,
+):
+    """Fused RMSNorm(K) + RoPE(K) + saturating FP8 quant + prefix-valid scatter across all layers.
+
+    Replaces _fused_norm_rope_kernel_stacked + n_layers * set_kv_buffer_prefix_valid_tiled_fp8
+    with one launch. Bitwise identical to running them sequentially.
+    Grid: (total_ctx, num_kv_heads, n_layers).
+    """
+    ctx_id = tl.program_id(0)
+    head_id = tl.program_id(1)
+    layer_id = tl.program_id(2)
+    if ctx_id >= total_ctx or layer_id >= n_layers:
+        return
+
+    bid = ctx_id // block_size
+    row = ctx_id % block_size
+    commit_len = tl.load(commit_len_ptr + bid)
+    if row >= commit_len:
+        return
+
+    loc = tl.load(loc_2d_ptr + ctx_id).to(tl.int64)
+    position = tl.load(positions_ptr + ctx_id)
+    eps = tl.load(eps_ptr + layer_id).to(tl.float32)
+
+    kv_base = kv_ptr + ctx_id * kv_stride_ctx + layer_id * kv_stride_layer
+    k_base = kv_base + head_id * head_dim
+    v_base = kv_base + kv_size + head_id * head_dim
+
+    offs = tl.arange(0, BLOCK_HD)
+    mask_hd = offs < head_dim
+    mask_half = offs < half_rotary_dim
+
+    k_raw = tl.load(k_base + offs, mask=mask_hd, other=0.0).to(tl.float32)
+    v_raw = tl.load(v_base + offs, mask=mask_hd, other=0.0)
+    src_dtype = v_raw.dtype
+
+    inv_rms = tl.rsqrt(tl.sum(k_raw * k_raw) / head_dim + eps)
+    norm_w = tl.load(
+        k_norm_weight_ptr + layer_id * k_norm_weight_stride_layer + offs,
+        mask=mask_hd,
+        other=1.0,
+    ).to(tl.float32)
+    k_normed = k_raw * inv_rms * norm_w
+
+    cos_sin_base = cos_sin_cache_ptr + position * cos_sin_stride_pos
+    cos_v = tl.load(cos_sin_base + offs, mask=mask_half, other=1.0).to(tl.float32)
+    sin_v = tl.load(
+        cos_sin_base + half_rotary_dim + offs, mask=mask_half, other=0.0
+    ).to(tl.float32)
+
+    k_first = tl.where(mask_half, k_normed, 0.0)
+    k_second_raw = tl.load(
+        k_base + half_rotary_dim + offs, mask=mask_half, other=0.0
+    ).to(tl.float32)
+    norm_w_second = tl.load(
+        k_norm_weight_ptr
+        + layer_id * k_norm_weight_stride_layer
+        + half_rotary_dim
+        + offs,
+        mask=mask_half,
+        other=1.0,
+    ).to(tl.float32)
+    k_second = k_second_raw * inv_rms * norm_w_second
+
+    k_rot_first = k_first * cos_v - k_second * sin_v
+    k_rot_second = k_second * cos_v + k_first * sin_v
+
+    dst_k_ptr = tl.load(k_cache_ptrs + layer_id).to(tl.pointer_type(tl.float8e4nv))
+    dst_v_ptr = tl.load(v_cache_ptrs + layer_id).to(tl.pointer_type(tl.float8e4nv))
+
+    if PAGE == 1:
+        head_off = head_id * head_dim
+        dst_k_base = dst_k_ptr + loc * dst_k_row_stride + head_off
+        dst_v_base = dst_v_ptr + loc * dst_v_row_stride + head_off
+    else:
+        page = loc // PAGE
+        slot = loc % PAGE
+        head_off = head_id * (PAGE * head_dim) + slot * head_dim
+        dst_k_base = dst_k_ptr + page * dst_k_row_stride + head_off
+        dst_v_base = dst_v_ptr + page * dst_v_row_stride + head_off
+
+    k_inv_scale = tl.div_rn(1.0, tl.load(k_scales_ptr + layer_id).to(tl.float32))
+    v_inv_scale = tl.div_rn(1.0, tl.load(v_scales_ptr + layer_id).to(tl.float32))
+
+    # Match exact rounding of _fused_norm_rope_kernel_stacked -> BF16 -> set_kv_buffer_prefix_valid_tiled_fp8.
+    v_q = (v_raw.to(tl.float32) * v_inv_scale).to(src_dtype)
+    v_q = _saturate_to_fp8_range(v_q, FP8_MAX, src_dtype).to(tl.float8e4nv)
+    tl.store(dst_v_base + offs, v_q, mask=mask_hd)
+
+    kf_q = (k_rot_first.to(src_dtype).to(tl.float32) * k_inv_scale).to(src_dtype)
+    kf_q = _saturate_to_fp8_range(kf_q, FP8_MAX, src_dtype).to(tl.float8e4nv)
+    tl.store(dst_k_base + offs, kf_q, mask=mask_half)
+
+    ks_q = (k_rot_second.to(src_dtype).to(tl.float32) * k_inv_scale).to(src_dtype)
+    ks_q = _saturate_to_fp8_range(ks_q, FP8_MAX, src_dtype).to(tl.float8e4nv)
+    tl.store(dst_k_base + half_rotary_dim + offs, ks_q, mask=mask_half)
+
+    mask_pass = (offs >= rotary_dim) & (offs < head_dim)
+    kp_q = (k_normed.to(src_dtype).to(tl.float32) * k_inv_scale).to(src_dtype)
+    kp_q = _saturate_to_fp8_range(kp_q, FP8_MAX, src_dtype).to(tl.float8e4nv)
+    tl.store(dst_k_base + offs, kp_q, mask=mask_pass)
 
 
 def _fused_norm_rope_stacked(
@@ -466,3 +599,130 @@ class FusedKVMaterializeHelper:
         )
         for layer_idx in range(self.n_layers):
             write_layer_kv(layer_idx, cache_k[layer_idx], cache_v[layer_idx])
+
+    def materialize_fp8_prefix_valid(
+        self,
+        *,
+        ctx_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+        k_buffers: List[torch.Tensor],
+        v_buffers: List[torch.Tensor],
+        k_scales: List[float],
+        v_scales: List[float],
+        page_size: int = 1,
+    ) -> None:
+        """Single-launch stacked KV projection + RMSNorm + RoPE + FP8 prefix-valid write across all layers."""
+        if ctx_hidden.ndim != 2:
+            raise ValueError(
+                f"Expected 2D ctx_hidden [total_ctx, hidden_size], got shape={tuple(ctx_hidden.shape)}."
+            )
+        total_ctx = int(ctx_hidden.shape[0])
+        if total_ctx == 0 or loc_2d.numel() == 0 or commit_lens.numel() == 0:
+            return
+        if ctx_hidden.dtype != self.flat_kv_weight.dtype:
+            ctx_hidden = ctx_hidden.to(self.flat_kv_weight.dtype)
+        if positions.device != self.device:
+            positions = positions.to(
+                device=self.device, dtype=torch.int64, non_blocking=True
+            )
+        elif positions.dtype != torch.int64:
+            positions = positions.to(torch.int64)
+        if loc_2d.device != self.device:
+            loc_2d = loc_2d.to(device=self.device, dtype=torch.int64, non_blocking=True)
+        elif loc_2d.dtype != torch.int64:
+            loc_2d = loc_2d.to(torch.int64)
+        if not loc_2d.is_contiguous():
+            loc_2d = loc_2d.contiguous()
+        if commit_lens.device != self.device:
+            commit_lens = commit_lens.to(
+                device=self.device, dtype=torch.int32, non_blocking=True
+            )
+        elif commit_lens.dtype != torch.int32:
+            commit_lens = commit_lens.to(torch.int32)
+        if not commit_lens.is_contiguous():
+            commit_lens = commit_lens.contiguous()
+
+        max_position = (
+            self.max_position_hint
+            if self.max_position_hint is not None
+            else int(positions.max().item())
+        )
+        cos_sin_cache = self._ensure_rope_cache(max_position)
+        self._ensure_workspace(total_ctx, ctx_hidden.dtype)
+        assert self._proj_workspace is not None
+
+        proj_out_2d = self._proj_workspace[:total_ctx]
+        if _is_hip and rowmajor_gemm_applies(ctx_hidden, self.flat_kv_weight):
+            proj_out_2d = rowmajor_gemm(ctx_hidden, self.flat_kv_weight)
+        elif self._mm_out_supported:
+            try:
+                torch.mm(ctx_hidden, self.flat_kv_weight.t(), out=proj_out_2d)
+            except Exception:
+                self._mm_out_supported = False
+                proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+        else:
+            proj_out_2d = torch.mm(ctx_hidden, self.flat_kv_weight.t())
+
+        proj_out = proj_out_2d.view(total_ctx, self.n_layers, self.layer_out_dim)
+
+        cache_key = (
+            tuple(b.data_ptr() for b in k_buffers),
+            tuple(b.data_ptr() for b in v_buffers),
+            tuple(float(s) for s in k_scales),
+            tuple(float(s) for s in v_scales),
+        )
+        if getattr(self, "_fp8_ptr_cache_key", None) != cache_key:
+            self._fp8_k_ptrs = torch.tensor(
+                [b.data_ptr() for b in k_buffers], dtype=torch.int64, device=self.device
+            )
+            self._fp8_v_ptrs = torch.tensor(
+                [b.data_ptr() for b in v_buffers], dtype=torch.int64, device=self.device
+            )
+            self._fp8_k_scales = torch.tensor(
+                [float(s) for s in k_scales], dtype=torch.float32, device=self.device
+            )
+            self._fp8_v_scales = torch.tensor(
+                [float(s) for s in v_scales], dtype=torch.float32, device=self.device
+            )
+            self._fp8_ptr_cache_key = cache_key
+
+        dst_k_row_stride = int(k_buffers[0].stride(0))
+        dst_v_row_stride = int(v_buffers[0].stride(0))
+        block_size = int(loc_2d.shape[1])
+        half_rotary_dim = self.rotary_dim // 2
+        block_hd = triton.next_power_of_2(self.head_dim)
+        fp8_max = torch.finfo(torch.float8_e4m3fn).max
+
+        grid = (total_ctx, self.num_kv_heads, self.n_layers)
+        _fused_norm_rope_write_fp8_stacked_kernel[grid](
+            proj_out,
+            self.k_norm_weights,
+            self.eps_values,
+            cos_sin_cache,
+            positions,
+            self._fp8_k_ptrs,
+            self._fp8_v_ptrs,
+            self._fp8_k_scales,
+            self._fp8_v_scales,
+            loc_2d,
+            commit_lens,
+            proj_out.stride(0),
+            proj_out.stride(1),
+            self.k_norm_weights.stride(0),
+            cos_sin_cache.stride(0),
+            dst_k_row_stride,
+            dst_v_row_stride,
+            block_size,
+            total_ctx,
+            n_layers=self.n_layers,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            kv_size=self.num_kv_heads * self.head_dim,
+            rotary_dim=self.rotary_dim,
+            half_rotary_dim=half_rotary_dim,
+            BLOCK_HD=block_hd,
+            FP8_MAX=fp8_max,
+            PAGE=int(page_size),
+        )

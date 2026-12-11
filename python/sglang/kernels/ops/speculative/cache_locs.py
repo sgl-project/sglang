@@ -508,6 +508,106 @@ def rebuild_compact_draft_req_to_token_func(
 
 
 @triton.jit
+def compute_and_rebuild_compact_draft_req_to_token(
+    draft_req_to_token,
+    target_req_to_token,
+    req_pool_indices,
+    prefix_lens,
+    draft_prefix_lens_out,
+    verify_out_cache_loc,
+    verify_loc_stride,
+    full_to_swa,
+    draft_window_size: tl.constexpr,
+    compact_page_size: tl.constexpr,
+    draft_pool_len: tl.constexpr,
+    target_pool_len: tl.constexpr,
+    block_size: tl.constexpr,
+    HAS_FULL_TO_SWA: tl.constexpr,
+):
+    """Fuse _compute_compact_draft_seq_lens + suffix_start + parallel rebuild_compact_draft_req_to_token.
+
+    Replaces ~10 tiny elementwise/cast/remainder launches + a 1-CTA-per-request serial copy loop
+    with a single 2-D parallel kernel of grid (batch_size, ceil((window + page + block) / 256)).
+    Bitwise identical to the eager sequence.
+    """
+    BLOCK: tl.constexpr = 256
+    pid = tl.program_id(axis=0)
+    blk = tl.program_id(axis=1)
+
+    seq_len = tl.load(prefix_lens + pid).to(tl.int64)
+    visible_len = tl.minimum(seq_len, draft_window_size)
+    if compact_page_size > 1:
+        visible_start = seq_len - visible_len
+        aligned_start = visible_start - (visible_start % compact_page_size)
+        draft_len = seq_len - aligned_start
+    else:
+        aligned_start = seq_len - visible_len
+        draft_len = visible_len
+
+    if blk == 0:
+        tl.store(draft_prefix_lens_out + pid, draft_len.to(tl.int32))
+
+    total = draft_len + block_size
+    base_col = blk.to(tl.int64) * BLOCK
+    if base_col >= total:
+        return
+
+    req = tl.load(req_pool_indices + pid).to(tl.int64)
+    src_row = target_req_to_token + req * target_pool_len
+    dst_row = draft_req_to_token + req * draft_pool_len
+    verify_row = verify_out_cache_loc + pid * verify_loc_stride
+
+    col = base_col + tl.arange(0, BLOCK).to(tl.int64)
+    in_prefix = col < draft_len
+    in_block = (col >= draft_len) & (col < total)
+    active = in_prefix | in_block
+    src = tl.load(src_row + aligned_start + col, mask=in_prefix, other=0)
+    blk_val = tl.load(verify_row + (col - draft_len), mask=in_block, other=0)
+    val = tl.where(in_prefix, src, blk_val)
+    if HAS_FULL_TO_SWA:
+        val = tl.load(full_to_swa + val.to(tl.int64), mask=active, other=0)
+    tl.store(dst_row + col, val, mask=active)
+
+
+def compute_and_rebuild_compact_draft_req_to_token_func(
+    *,
+    draft_req_to_token: torch.Tensor,
+    target_req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    draft_prefix_lens_out: torch.Tensor,
+    verify_out_cache_loc_2d: torch.Tensor,
+    batch_size: int,
+    block_size: int,
+    draft_window_size: int,
+    compact_page_size: int,
+    full_to_swa: Optional[torch.Tensor] = None,
+) -> None:
+    max_total = (
+        int(draft_window_size)
+        + (int(compact_page_size) if int(compact_page_size) > 1 else 0)
+        + int(block_size)
+    )
+    num_blocks = triton.cdiv(max_total, 256)
+    compute_and_rebuild_compact_draft_req_to_token[(batch_size, num_blocks)](
+        draft_req_to_token,
+        target_req_to_token,
+        req_pool_indices,
+        prefix_lens,
+        draft_prefix_lens_out,
+        verify_out_cache_loc_2d,
+        verify_out_cache_loc_2d.stride(0),
+        full_to_swa if full_to_swa is not None else draft_req_to_token,
+        int(draft_window_size),
+        int(compact_page_size),
+        draft_req_to_token.shape[1],
+        target_req_to_token.shape[1],
+        int(block_size),
+        full_to_swa is not None,
+    )
+
+
+@triton.jit
 def assign_extend_cache_locs(
     req_pool_indices,
     req_to_token,

@@ -9,6 +9,7 @@ import torch
 from sglang.kernels.ops.memory.small_copy import try_small_copy
 from sglang.kernels.ops.speculative.cache_locs import (
     assign_extend_cache_locs_func,
+    compute_and_rebuild_compact_draft_req_to_token_func,
     rebuild_compact_draft_req_to_token_func,
 )
 from sglang.kernels.ops.speculative.dflash import (
@@ -840,6 +841,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             None  # [cap_bs, block_size]
         )
         self._draft_block_end_buf: Optional[torch.Tensor] = None  # [cap_bs]
+        self._draft_prefix_lens_buf: Optional[torch.Tensor] = None  # [cap_bs]
         self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
         self._draft_seq_lens_cpu_buf: Optional[torch.Tensor] = None  # [cap_bs] on CPU
         self._draft_block_spec_info = make_draft_block_spec_info(
@@ -1690,6 +1692,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             (new_cap, block_size), dtype=torch.int64, device=device
         )
         self._draft_block_end_buf = torch.empty(
+            (new_cap,), dtype=torch.int32, device=device
+        )
+        self._draft_prefix_lens_buf = torch.empty(
             (new_cap,), dtype=torch.int32, device=device
         )
         self._draft_seq_lens_cpu_buf = torch.empty(
@@ -2949,6 +2954,122 @@ class DFlashWorkerV2(BaseSpecWorker):
                     attn.v_scale,
                 )
 
+        # Fast path on HIP/CUDA (SM89+): fuse RMSNorm + RoPE + FP8 saturating quant + prefix-valid
+        # scatter across all draft layers into one launch (replaces 1 + n_layers launches).
+        if (
+            ctx_cache_loc_2d is not None
+            and commit_lens is not None
+            and (is_hip() or is_cuda())
+            and ctx_hidden.dtype == torch.bfloat16
+        ):
+            from sglang.srt.mem_cache.memory_pool import (
+                _fp8_no_scale_fused,
+                _resolve_fused_scale,
+                unwrap_write_loc,
+            )
+
+            can_fuse_write = _fp8_no_scale_fused()
+            k_buffers = []
+            v_buffers = []
+            k_scales = []
+            v_scales = []
+            shared_loc_2d = None
+            shared_page_size = None
+            shared_strides = None
+            if can_fuse_write:
+                for layer_idx in range(len(self.draft_model.layers)):
+                    attn = self.draft_model.layers[layer_idx].self_attn.attn
+                    lr = token_to_kv_pool.layer_router.layer(attn.layer_id)
+                    view = lr.view
+                    if (
+                        getattr(view, "dtype", None) != torch.float8_e4m3fn
+                        or not hasattr(view, "k_buffer")
+                        or not hasattr(view, "v_buffer")
+                        or getattr(view, "v_row_dim", None)
+                        != getattr(view, "row_dim", None)
+                    ):
+                        can_fuse_write = False
+                        break
+                    loc_info = KVWriteLoc(
+                        ctx_cache_loc_2d,
+                        window_locs=layer_window_locs(
+                            token_to_kv_pool,
+                            attn.layer_id,
+                            (
+                                ctx_swa_cache_loc.view_as(ctx_cache_loc_2d)
+                                if ctx_swa_cache_loc is not None
+                                else None
+                            ),
+                        ),
+                        physical=True,
+                    )
+                    write_loc = loc_info if lr.plain else lr._write_loc(attn, loc_info)
+                    loc, _, _ = unwrap_write_loc(write_loc)
+                    if shared_loc_2d is None:
+                        shared_loc_2d = loc
+                    elif loc.data_ptr() != shared_loc_2d.data_ptr():
+                        can_fuse_write = False
+                        break
+                    lid = attn.layer_id if lr.plain else lr.view_layer_id
+                    kb = view.k_buffer[lid - view.start_layer].view(torch.float8_e4m3fn)
+                    vb = view.v_buffer[lid - view.start_layer].view(torch.float8_e4m3fn)
+                    if not kb.is_contiguous() or not vb.is_contiguous():
+                        can_fuse_write = False
+                        break
+                    ps = view.page_size if getattr(view, "use_hnd", False) else 1
+                    strides = (int(kb.stride(0)), int(vb.stride(0)))
+                    if shared_page_size is None:
+                        shared_page_size = ps
+                        shared_strides = strides
+                    elif ps != shared_page_size or strides != shared_strides:
+                        can_fuse_write = False
+                        break
+                    ks_raw = _unit_scale_on_hip(attn.k_scale)
+                    vs_raw = _unit_scale_on_hip(attn.v_scale)
+                    if (isinstance(ks_raw, torch.Tensor) and ks_raw.is_cuda) or (
+                        isinstance(vs_raw, torch.Tensor) and vs_raw.is_cuda
+                    ):
+                        can_fuse_write = False
+                        break
+                    fk = (
+                        1.0
+                        if ks_raw is None and _fp8_no_scale_fused()
+                        else _resolve_fused_scale(
+                            ks_raw,
+                            getattr(attn, "k_scale", None),
+                            getattr(attn, "k_scale_float", None),
+                        )
+                    )
+                    fv = (
+                        1.0
+                        if vs_raw is None and _fp8_no_scale_fused()
+                        else _resolve_fused_scale(
+                            vs_raw,
+                            getattr(attn, "v_scale", None),
+                            getattr(attn, "v_scale_float", None),
+                        )
+                    )
+                    if fk is None or fv is None:
+                        can_fuse_write = False
+                        break
+                    k_buffers.append(kb)
+                    v_buffers.append(vb)
+                    k_scales.append(float(fk))
+                    v_scales.append(float(fv))
+            if can_fuse_write and shared_loc_2d is not None and k_buffers:
+                self._fused_kv_helper.materialize_fp8_prefix_valid(
+                    ctx_hidden=ctx_hidden,
+                    positions=ctx_positions,
+                    loc_2d=shared_loc_2d,
+                    commit_lens=commit_lens,
+                    k_buffers=k_buffers,
+                    v_buffers=v_buffers,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    page_size=shared_page_size,
+                )
+                return
+
         self._fused_kv_helper.materialize(
             ctx_hidden=ctx_hidden,
             positions=ctx_positions,
@@ -3644,20 +3765,39 @@ class DFlashWorkerV2(BaseSpecWorker):
         seq_lens_cpu = self._draft_seq_lens_cpu_buf[:bs]
         if self.use_compact_draft_cache:
             # Rebuild the draft-local sliding-window view from committed target state.
-            draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
             self._fill_compact_seq_lens_cpu_bound(
                 batch_seq_lens_cpu=batch.seq_lens_cpu,
                 nxt_kv_lens_cpu=draft_input.nxt_kv_lens_cpu,
                 out=seq_lens_cpu,
             )
-            self._rebuild_compact_draft_cache(
-                req_pool_indices=batch.req_pool_indices,
-                prefix_lens=prefix_lens,
-                draft_prefix_lens=draft_prefix_lens,
-                verify_out_cache_loc_2d=verify_out_cache_loc_2d,
-                bs=bs,
-                block_size=block_size,
-            )
+            if (
+                self._use_triton_compact_rebuild
+                and self._draft_prefix_lens_buf is not None
+            ):
+                draft_prefix_lens = self._draft_prefix_lens_buf[:bs]
+                compute_and_rebuild_compact_draft_req_to_token_func(
+                    draft_req_to_token=self.draft_model_runner.req_to_token_pool.req_to_token,
+                    target_req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=prefix_lens,
+                    draft_prefix_lens_out=draft_prefix_lens,
+                    verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+                    batch_size=bs,
+                    block_size=block_size,
+                    draft_window_size=int(self.draft_window_size),
+                    compact_page_size=int(self._draft_compact_page_size),
+                    full_to_swa=self._draft_kv_full_to_swa_mapping(),
+                )
+            else:
+                draft_prefix_lens = self._compute_compact_draft_seq_lens(prefix_lens)
+                self._rebuild_compact_draft_cache(
+                    req_pool_indices=batch.req_pool_indices,
+                    prefix_lens=prefix_lens,
+                    draft_prefix_lens=draft_prefix_lens,
+                    verify_out_cache_loc_2d=verify_out_cache_loc_2d,
+                    bs=bs,
+                    block_size=block_size,
+                )
             draft_seq_lens = draft_prefix_lens
             draft_seq_lens_sum = int(seq_lens_cpu.sum().item())
         else:

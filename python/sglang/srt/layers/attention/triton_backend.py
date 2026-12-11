@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Mapping, Optional, Tuple
 import msgspec
 import torch
 import triton
+import triton.language as tl
 
 from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
 from sglang.kernels.ops.attention.metadata_hip import (
@@ -906,6 +907,86 @@ class TritonAttnBackend(AttentionBackend):
                 self.mask_indptr[: bs + 1],
             )
         qo_indptr = self.qo_indptr[: bs + 1]
+        custom_mask = (
+            self._verify_mask.buffer if self._verify_mask is not None else None
+        )
+        if spec_info is not None and spec_info.custom_mask is not None:
+            custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
+        else:
+            custom_mask = None
+
+        # Fast fused path for single-window all-sliding-window draft verify (e.g. Muse Spark DFlash):
+        # replaces arange + copy + 2x cumsum + minimum + sub + 3x copy with 1 tiny CTA kernel,
+        # and skips dead mask_indptr when custom_mask is None.
+        if (
+            self.verify_reads_window_kv_only
+            and self.mla_dcp_window_verify is None
+            and len(self.window_lengths) == 1
+            and 0 < bs <= 128
+            and seq_lens.is_cuda
+        ):
+            ((win_name, win_size),) = self.window_lengths.items()
+            kv_indptr = self.kv_indptr[: bs + 1]
+            win_indptr = self.window_kv_indptr[win_name][: bs + 1]
+            win_offsets = self.cuda_graph_window_kv_offsets[win_name][:bs]
+            if (
+                not hasattr(self, "_fused_win_kv_lens_buf")
+                or self._fused_win_kv_lens_buf.shape[0] < bs
+            ):
+                self._fused_win_kv_lens_buf = torch.empty(
+                    (max(128, bs),), dtype=torch.int32, device=self.device
+                )
+            win_lens = self._fused_win_kv_lens_buf[:bs]
+            block_bs = triton.next_power_of_2(max(bs + 1, 16))
+            _fill_target_verify_window_meta_kernel[(1,)](
+                seq_lens,
+                qo_indptr,
+                kv_indptr,
+                win_lens,
+                win_indptr,
+                win_offsets,
+                bs,
+                int(num_tokens_per_req),
+                int(win_size),
+                BLOCK_BS=block_bs,
+                num_warps=4,
+            )
+            win_indices = self.cuda_graph_window_kv_indices[win_name]
+            token_mapping = (
+                self.token_to_kv_pool.full_to_swa_index_mapping
+                if self.token_to_kv_pool is not None
+                and not self.runner_ids.is_translating
+                and self.token_to_kv_pool.layer_router.sub_pool(
+                    IdSpaceKind.SLIDING_WINDOW
+                )
+                is not None
+                else None
+            )
+            translated = self.runner_ids.pack_read_stream(
+                plan,
+                req_pool_indices=req_pool_indices,
+                seq_lens=win_lens,
+                indptr=win_indptr,
+                out=win_indices,
+                kv_start_idx=win_offsets,
+                kind=win_name,
+                token_mapping=token_mapping,
+            )
+            if (
+                not translated
+                and win_name != IdSpaceKind.FULL
+                and self.runner_ids.space(win_name) is not None
+            ):
+                kv_last_index = win_indptr[-1]
+                win_indices[:kv_last_index] = self.runner_ids.ids_in(
+                    win_name, win_indices[:kv_last_index]
+                )
+            mask_indptr = self.mask_indptr[: bs + 1]
+            if custom_mask is not None:
+                seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
+                mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
+            return qo_indptr, kv_indptr, custom_mask, mask_indptr
+
         qo_indptr[: bs + 1] = torch.arange(
             0,
             (1 + bs) * num_tokens_per_req,
@@ -923,16 +1004,10 @@ class TritonAttnBackend(AttentionBackend):
         self._window_rails(
             plan, bs, seq_lens[:bs], req_pool_indices, with_offsets=True, graph=True
         )
-        custom_mask = (
-            self._verify_mask.buffer if self._verify_mask is not None else None
-        )
-        if spec_info is not None and spec_info.custom_mask is not None:
-            custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
-        else:
-            custom_mask = None
-        seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
         mask_indptr = self.mask_indptr[: bs + 1]
-        mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
+        if custom_mask is not None:
+            seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
+            mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len, dim=0)
         return qo_indptr, kv_indptr, custom_mask, mask_indptr
 
     def _update_dllm_buffers(
@@ -3262,6 +3337,48 @@ class TritonMultiStepDraftBackend:
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         for attn_backend in self.attn_backends:
             attn_backend.init_forward_metadata_in_graph(forward_batch)
+
+
+@triton.jit
+def _fill_target_verify_window_meta_kernel(
+    seq_lens_ptr,
+    qo_indptr_ptr,
+    kv_indptr_ptr,
+    win_lens_ptr,
+    win_indptr_ptr,
+    win_offsets_ptr,
+    bs,
+    tokens_per_req,
+    window_size,
+    BLOCK_BS: tl.constexpr,
+):
+    offs = tl.arange(0, BLOCK_BS)
+    mask = offs < bs
+    mask_q = offs <= bs
+    sl = tl.load(seq_lens_ptr + offs, mask=mask, other=0).to(tl.int64)
+    wl = tl.minimum(sl, window_size)
+    wo = sl - wl
+
+    kv_cs = tl.cumsum(sl, axis=0)
+    win_cs = tl.cumsum(wl, axis=0)
+
+    tl.store(
+        qo_indptr_ptr + offs,
+        (offs.to(tl.int64) * tokens_per_req).to(qo_indptr_ptr.dtype.element_ty),
+        mask=mask_q,
+    )
+    tl.store(kv_indptr_ptr, tl.zeros((), dtype=kv_indptr_ptr.dtype.element_ty))
+    tl.store(
+        kv_indptr_ptr + 1 + offs, kv_cs.to(kv_indptr_ptr.dtype.element_ty), mask=mask
+    )
+    tl.store(win_lens_ptr + offs, wl.to(win_lens_ptr.dtype.element_ty), mask=mask)
+    tl.store(win_indptr_ptr, tl.zeros((), dtype=win_indptr_ptr.dtype.element_ty))
+    tl.store(
+        win_indptr_ptr + 1 + offs,
+        win_cs.to(win_indptr_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(win_offsets_ptr + offs, wo.to(win_offsets_ptr.dtype.element_ty), mask=mask)
 
 
 def update_sliding_window_buffer(
