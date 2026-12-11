@@ -62,8 +62,10 @@ from sglang.srt.disaggregation.common.messages import (
     StagingRsp,
     Watermark,
     WireChunkReady,
+    WireError,
     WireStagingReq,
     WireStagingRsp,
+    WireTransfer,
     WireWatermark,
 )
 from sglang.srt.disaggregation.common.negotiation import (
@@ -265,6 +267,9 @@ class CommonKVManager(BaseKVManager):
     # Prefill only: the version each decode rank (host, port) last spoke, which
     # replies to it use. Created on first use.
     _peer_wire_versions: Optional[Dict[Tuple[str, int], WireVersion]] = None
+    # Set by a backend's teardown to end its control-message loops; a backend
+    # without teardown never flips it.
+    _stopped: bool = False
     defer_decode_allocation: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
     _staging_ctx = None
@@ -980,6 +985,62 @@ class CommonKVManager(BaseKVManager):
         except ValueError as e:
             logger.error("Dropping a PD control message: %s", e)
             return None
+
+    def _serve_control_messages(self, recv, parse, handle) -> None:
+        """Parse and handle each control message until teardown."""
+        while not self._stopped:
+            msg = recv()
+            if msg is None:
+                continue
+            try:
+                parsed = parse(msg)
+            except ValueError as e:
+                # WireError, msgspec.DecodeError, and the UnicodeDecodeError
+                # msgspec before 0.23 raises for a str field that is not
+                # UTF-8. Only the parse is guarded, so a handler's own
+                # ValueError still surfaces.
+                logger.error("Dropping a PD control message: %s", e)
+                continue
+            if parsed is None:
+                continue
+            try:
+                handle(parsed)
+            except WireError as e:
+                logger.error("Dropping a PD control message: %s", e)
+
+    def drop_from_unregistered(self, body) -> None:
+        """Drops an hv1 message from a decode rank this prefill has no REGISTER
+        from; a TRANSFER also fails its room, which no transfer can serve."""
+        if not isinstance(body, WireTransfer):
+            logger.warning(
+                "Dropping %s from unregistered decode rank %s:%s",
+                type(body).__name__,
+                body.host,
+                body.port,
+            )
+            return
+        room = body.room
+        reason = f"Prefill has no registration from decode rank {body.host}:{body.port}"
+        logger.error("Failing room %s: %s", room, reason)
+        target = (body.host, body.port)
+        targets = self._room_notify_targets(room)
+        if target not in targets:
+            targets.append(target)
+        if (
+            self.conclude_failure(
+                bootstrap_room=room,
+                failure_reason=reason,
+                targets=targets,
+            )
+            is None
+        ):
+            self.transfer_infos.pop(room, None)
+            self.send_kv_status_message(
+                targets=targets,
+                bootstrap_room=room,
+                status=KVPoll.Failed,
+                failure_reason=reason,
+            )
 
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         """This rank's REGISTER in ``version``; legacy-only backends ignore it."""
