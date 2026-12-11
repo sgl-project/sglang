@@ -7,6 +7,7 @@ from torch import nn
 
 from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative import domino_corrector as dc
 from sglang.srt.speculative.domino_corrector import (
     CorrectorContext,
     CorrectorDraftSampler,
@@ -14,7 +15,6 @@ from sglang.srt.speculative.domino_corrector import (
     TransformerCorrector,
     check_corrector_pd_transfer,
 )
-from sglang.srt.speculative import domino_corrector as dc
 from sglang.srt.speculative.domino_utils import corrector_pool_size
 from sglang.test.ci.ci_register import register_cpu_ci
 

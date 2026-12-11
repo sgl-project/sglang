@@ -576,7 +576,14 @@ def _rollout_kernel_serves(
     of 8, a CTA per head, and the per-CTA layout (the window chunk) in shared memory.
     Decided once per corrector and shape, and logged (which rollout serves, and why not
     the kernel)."""
-    shape = (hidden.device, hidden.dtype, hidden.shape[1], num_unary_slots, pool, emb_dim)
+    shape = (
+        hidden.device,
+        hidden.dtype,
+        hidden.shape[1],
+        num_unary_slots,
+        pool,
+        emb_dim,
+    )
     served = corrector._kernel_serves_cache.get(shape)
     if served is None:
         served = _rollout_kernel_decides(
