@@ -11,7 +11,7 @@ import triton.language as tl
 from sglang.kernels.numerics import round_bf16_to_fp32
 from sglang.kernels.ops.quantization.mxfp8_swizzled_triton import (
     _alloc,
-    _mx_e8m0_from_amax,
+    _mx_e8m0_scale,
     _mx_scale_offsets,
     can_use_mxfp8_swizzled,
 )
@@ -50,12 +50,11 @@ def _indexed_scale_shift_mxfp8_kernel(
     # the rounding points of _indexed_scale_shift_bf16_kernel
     one_plus_scale = round_bf16_to_fp32(1.0 + scale)
     scaled = round_bf16_to_fp32(x * one_plus_scale)
-    out = round_bf16_to_fp32(scaled + shift)
+    out = (scaled + shift).to(tl.bfloat16).to(tl.float32)
     if STORE_BF16:
         tl.store(xrow + columns, out, mask=mask)
     v3 = tl.reshape(out, [BLOCK_N // 32, 32])
-    amax = tl.max(tl.abs(v3), axis=1)
-    sbyte, inv = _mx_e8m0_from_amax(amax)
+    sbyte, inv = _mx_e8m0_scale(v3, axis=1)
     q = tl.reshape(v3 * inv[:, None], [BLOCK_N])
     tl.store(
         q_ptr + row.to(tl.int64) * hidden_size + columns,

@@ -9,7 +9,8 @@ rows padded to 128 and scale columns to 4, padding zero. Exponent
 ``e = ceil(log2(amax / 448))`` exactly from the float bits; ``q = e4m3(x * 2**-e)``;
 scale byte ``e + 127``. Every producer quantizes the bf16-rounded value the
 unfused bf16 kernel stores, so each is byte-exact against that kernel followed
-by ``mxfp8_quantize_swizzled`` (itself byte-exact vs ``flashinfer.mxfp8_quantize``).
+by ``mxfp8_quantize_swizzled``. Finite blocks match ``flashinfer.mxfp8_quantize``;
+blocks containing NaN or infinity have the E8M0 NaN scale (0xFF).
 """
 
 from __future__ import annotations
@@ -29,13 +30,21 @@ def _scale_numel(rows: int, k: int) -> int:
 @triton.jit
 def _mx_e8m0_from_amax(amax):
     bits = amax.to(tl.int32, bitcast=True)
-    e0 = ((bits >> 23) & 0xFF) - 135
+    exp_bits = (bits >> 23) & 0xFF
+    e0 = exp_bits - 135
     # amax / 2**e0 lies in [256, 512); bump e0 when it exceeds 448 = 1.75 * 2**8
     thr = (((e0 + 135) << 23) | 0x600000).to(tl.float32, bitcast=True)
     e = e0 + (amax > thr).to(tl.int32)
     e = tl.maximum(e, -127)
     inv = ((127 - e) << 23).to(tl.float32, bitcast=True)
-    return e + 127, inv
+    return tl.where(exp_bits == 0xFF, 0xFF, e + 127), inv
+
+
+@triton.jit
+def _mx_e8m0_scale(x, axis: tl.constexpr):
+    # Positive FP32 bit patterns sort finite magnitudes below infinity and NaNs.
+    bits = tl.max(tl.abs(x).to(tl.int32, bitcast=True), axis)
+    return _mx_e8m0_from_amax(bits.to(tl.float32, bitcast=True))
 
 
 @triton.jit
@@ -68,8 +77,7 @@ def _mxfp8_quant_kernel(
         x_ptr + r[:, None].to(tl.int64) * stride_x + c[None, :], mask=mask, other=0.0
     ).to(tl.float32)
     x3 = tl.reshape(x, [BLOCK_R, G, 32])
-    amax = tl.max(tl.abs(x3), axis=2)
-    sbyte, inv = _mx_e8m0_from_amax(amax)
+    sbyte, inv = _mx_e8m0_scale(x3, axis=2)
     q = tl.reshape(x3 * inv[:, :, None], [BLOCK_R, G * 32])
     tl.store(
         q_ptr + r[:, None].to(tl.int64) * k + c[None, :],

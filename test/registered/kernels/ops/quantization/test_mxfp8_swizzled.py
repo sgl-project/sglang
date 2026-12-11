@@ -26,6 +26,19 @@ def test_quantize_swizzled_is_byte_exact() -> None:
     assert_matches_flashinfer_mxfp8(mxfp8_quantize_swizzled(x), x)
 
 
+def test_nonfinite_blocks_have_nan_scales() -> None:
+    """One nonfinite element marks its 32-element block, leaving its neighbors intact."""
+    x = torch.ones((1, 128), device="cuda", dtype=torch.bfloat16)
+    x[0, 31] = float("inf")
+    x[0, 65] = -float("inf")
+    x[0, 127] = float("nan")
+
+    _, scales = mxfp8_quantize_swizzled(x)
+
+    # On row zero the first four swizzled scale bytes are consecutive.
+    assert scales[:4].tolist() == [0xFF, 119, 0xFF, 0xFF]
+
+
 def test_predicates_reject_unsupported_input() -> None:
     assert not can_use_mxfp8_swizzled(
         torch.randn(4, 64, device="cuda", dtype=torch.float16)
