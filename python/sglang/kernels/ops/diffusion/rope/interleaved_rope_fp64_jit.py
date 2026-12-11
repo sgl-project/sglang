@@ -25,6 +25,10 @@ def _jit_interleaved_rope_fp64_module(dtype: torch.dtype) -> Module:
                 "interleaved_rope_fp64",
                 f"interleaved_rope_fp64::InterleavedRopeFP64Kernel<{args}>::run",
             ),
+            (
+                "relu_interleaved_rope_fp64",
+                f"interleaved_rope_fp64::InterleavedRopeFP64Kernel<{args}>::run_relu",
+            ),
         ],
     )
 
@@ -58,6 +62,37 @@ def fused_interleaved_rope_fp64(
     return q_out, k_out
 
 
+def _fake_relu_impl(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    del cos, sin
+    return (
+        torch.empty_like(q),
+        torch.empty_like(k),
+        torch.empty_like(q),
+        torch.empty_like(k),
+    )
+
+
+@register_custom_op(
+    op_name="diffusion_relu_interleaved_rope_fp64",
+    mutates_args=[],
+    fake_impl=_fake_relu_impl,
+)
+def fused_relu_interleaved_rope_fp64(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return positive Q/K and their interleaved FP64 rotations in one launch."""
+    positive_q, positive_k = torch.empty_like(q), torch.empty_like(k)
+    rotated_q, rotated_k = torch.empty_like(q), torch.empty_like(k)
+    module = _jit_interleaved_rope_fp64_module(q.dtype)
+    module.relu_interleaved_rope_fp64(
+        rotated_q, rotated_k, positive_q, positive_k, q, k, cos, sin
+    )
+    return positive_q, positive_k, rotated_q, rotated_k
+
+
 __all__ = [
     "fused_interleaved_rope_fp64",
+    "fused_relu_interleaved_rope_fp64",
 ]

@@ -7,20 +7,22 @@ import torch
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
+from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
-from sglang.srt.distributed.parallel_state import (
-    get_lm_head_vp_group,
-    lm_head_vp_spans_dp,
-)
+from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
 from sglang.srt.environ import envs
-from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
+from sglang.srt.layers.dp_attention import get_dp_tp_group, lm_head_vp_spans_replicas
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.nvlink_vocab_gather import (
-    vp_all_to_all_logits,
     vp_group_verify_plan,
 )
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+    lm_head_vp_group,
+)
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -33,6 +35,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     mamba_track_grid,
@@ -165,6 +168,28 @@ def _configure_target_hidden_projection(
     )
 
 
+def _draft_requires_dp_sync(draft_spec: DraftParallelSpec) -> bool:
+    return (
+        get_parallel().attn_dp_enabled
+        and draft_spec.tp_execution is DraftTPExecution.TARGET_LAYOUT
+    )
+
+
+def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
+    if (
+        get_parallel().attn_dp_enabled
+        and not _is_npu
+        and not get_platform().is_sail
+        and get_moe_a2a_backend().is_deepep()
+        and not draft_spec.dp_deepep
+    ):
+        raise ValueError(
+            "DSpark + dp attention with DeepEP requires a draft model that "
+            "declares DeepEP support; use --moe-a2a-backend none, megamoe, or "
+            "mori for this draft."
+        )
+
+
 def sim_draw_ahead_enabled(
     simulated_num_correct_drafts: Optional[torch.Tensor],
 ) -> bool:
@@ -187,6 +212,8 @@ class DSparkWorkerV2(BaseSpecWorker):
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
     _verify_inputs_ready = None
+    _draft_weight_update_error = None
+    _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
@@ -211,18 +238,28 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.enable_dp_spec_prefill_coordination = (
             envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get()
         )
-        self._hosts_draft = get_parallel().pp_group.is_last_rank
+        pp = get_parallel().pp_group
+        if pp.world_size > 1 and "LingV3ForCausalLMDSparkMLA" in (
+            self.model_runner.spec_aux_config.draft_model_config.hf_config.architectures
+        ):
+            raise ValueError(
+                "Native Ling DSpark requires --pp-size 1; "
+                "target hidden-state captures are not relayed across pipeline stages."
+            )
+        self._hosts_draft = pp.is_last_rank
         if not self._hosts_draft:
+            self._publish_draft_weight_update_restriction()
             return
 
         self._draft_is_moe = draft_uses_compressed_kv_attention()
-        self.draft_parallel_layout = resolve_draft_parallel_layout(
-            model_draft_parallel_spec(
-                target_worker.model_runner.spec_aux_config.draft_model_config,
-                spec_algorithm=target_worker.model_runner.spec_algorithm,
-                dspark_is_moe=self._draft_is_moe,
-            )
+        draft_spec = model_draft_parallel_spec(
+            target_worker.model_runner.spec_aux_config.draft_model_config,
+            spec_algorithm=target_worker.model_runner.spec_algorithm,
+            dspark_is_moe=self._draft_is_moe,
         )
+        _validate_dp_deepep_draft(draft_spec)
+        self._draft_requires_dp_sync = _draft_requires_dp_sync(draft_spec)
+        self.draft_parallel_layout = resolve_draft_parallel_layout(draft_spec)
         self._is_pd_prefill = get_disagg().disaggregation_mode == "prefill"
         self._decode_graph_allowed = (
             get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
@@ -406,8 +443,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             online_confidence=self._acceptance_estimator is not None,
         )
+        self._compact_attention_dp = False
+        # NPU validates once the target backend can declare its capability.
         if (
-            get_parallel().attn_dp_enabled
+            not _is_npu
+            and get_parallel().attn_dp_enabled
             and not self._draft_is_moe
             and self._verify_planner.is_compact_mode
             and self._decode_graph_allowed
@@ -442,7 +482,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.num_sim_draws_ahead = 0
         self._greedy_draft = envs.SGLANG_DSPARK_USE_GREEDY_DRAFT.get()
         markov_head = self.draft_model.markov_head
-        vp_group = get_lm_head_vp_group()
+        vp_group = lm_head_vp_group()
         draft_lm_head = self.draft_model.lm_head
         uses_vp_lm_head = (
             vp_group is not None
@@ -450,9 +490,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             and draft_lm_head.tp_group is vp_group
         )
         self._lm_head_vp_group = vp_group if uses_vp_lm_head else None
-        self._vp_spans_dp = self._lm_head_vp_group is not None and lm_head_vp_spans_dp()
+        self._vp_spans_dp = (
+            self._lm_head_vp_group is not None and lm_head_vp_spans_replicas()
+        )
         if self._vp_spans_dp:
-            disagg_mode = get_disagg().disaggregation_mode
             if (
                 get_parallel().attn_tp_size != 1
                 or not self._draft_is_moe
@@ -461,15 +502,16 @@ class DSparkWorkerV2(BaseSpecWorker):
                 or self._acceptance_estimator is not None
                 or markov_head is None
                 or markov_head.vocab_shard is None
-                or (
-                    self.enable_dp_spec_prefill_coordination and disagg_mode != "decode"
-                )
+                or self.enable_dp_spec_prefill_coordination
+                or max(get_exec().graph.cuda_graph_config.decode.bs)
+                < self.target_worker.model_runner.max_running_requests
+                or get_exec().graph.disable_cuda_graph_padding
             ):
                 raise ValueError(
-                    "SGLANG_LM_HEAD_VP_SIZE spanning DP replicas with DSpark requires "
+                    "--lm-head-vp-size spanning DP replicas with DSpark requires "
                     "attn_tp_size == 1, an MoE draft model with vocab-sharded markov_head, "
                     "decode CUDA graphs, SGLANG_DSPARK_FOLDED_PROPOSAL=1, no online "
-                    "acceptance estimator, and no colocated DP spec prefill coordination."
+                    "acceptance estimator, padded graphs covering the per-rank running limit, and no DP spec prefill coordination."
                 )
         self._sharded_accept = (
             (is_hip() or self._lm_head_vp_group is not None)
@@ -478,6 +520,25 @@ class DSparkWorkerV2(BaseSpecWorker):
             and markov_head is not None
             and markov_head.vocab_shard is not None
         )
+        if self._sharded_accept and self._lm_head_vp_group is not None:
+            processors = [
+                module
+                for module in self.model_runner.model.modules()
+                if isinstance(module, LogitsProcessor)
+            ]
+            self._sharded_accept = (
+                len(processors) == 1
+                and not self._verify_planner.is_compact_mode
+                and not get_spec().speculative_use_block_verification
+                and not envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
+                and not envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
+            )
+            if self._sharded_accept:
+                processors[0].enable_vp_sharded_verify()
+            elif self._vp_spans_dp:
+                raise ValueError(
+                    "Cross-replica LM-head sampling requires sharded target verify."
+                )
         if self._sharded_accept and self._target_tp_rank == 0:
             logger.info("DSpark sampling accept runs on the vocab shards.")
         if self._acceptance_estimator is not None and self._greedy_draft:
@@ -496,7 +557,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             random_seed=target_worker.random_seed,
             greedy_draft=self._greedy_draft,
             sharded_accept=self._sharded_accept,
-            dp_moe_sync=self._draft_is_moe and get_parallel().attn_dp_enabled,
+            dp_moe_sync=self._draft_requires_dp_sync,
             acceptance_estimator=self._acceptance_estimator,
         )
         self._verify_epilogue = None
@@ -588,9 +649,6 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 ),
             )
-            self.model_runner.capture_tail_hooks.append(
-                self._verify_epilogue.capture_hook
-            )
             if (
                 envs.SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH.get()
                 and static_epilogue_supported
@@ -639,25 +697,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             block_verification=get_spec().speculative_use_block_verification,
             rejection_noise=self._rejection_noise,
         )
-        needs_full_target_logits_for_observers = bool(
-            envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
-            or envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get()
-        )
-        if (
-            self._lm_head_vp_group is not None
-            and self._sharded_accept
-            and not self._verify_planner.is_compact_mode
-            and not self._verify_executor._block_verification
-            and not needs_full_target_logits_for_observers
-        ):
-            target_model = self.target_worker.model_runner.model
-            processors = [
-                module
-                for module in target_model.modules()
-                if isinstance(module, LogitsProcessor)
-            ]
-            if len(processors) == 1:
-                processors[0].enable_vp_sharded_verify()
 
         self._need_mamba_verify_commit = False
 
@@ -673,9 +712,52 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._is_pd_prefill and not self._draft_is_moe:
             with draft_model_scope():
                 self.draft_model.prune_to_ctx_kv_injection()
+        self._publish_draft_weight_update_restriction()
+        self._bind_runtime()
+
+    def _publish_draft_weight_update_restriction(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        pp = get_parallel().pp_group
+        if pp.world_size == 1:
+            return
+        error = (
+            _unsupported_derived_weight_cache_error(self.draft_model)
+            if self._hosts_draft
+            else None
+        )
+        error = pp.broadcast_object(error, src=pp.world_size - 1)
+        self._draft_weight_update_error = error
+        if error is not None:
+            self.model_runner.model._derived_weight_cache_error = error
+
+    def _bind_runtime(self) -> None:
+        """Before either graph captures: a megakernel runtime's graph runners replace
+        SGLang's, and its target runner records its own epilogue."""
+        self._runtime = bind_dspark_runtime(self, self.model_runner.model)
+        if self._runtime is not None:
+            self.model_runner.decode_graph_runner_cls = (
+                self._runtime.target_graph_runner
+            )
+            self.draft_model_runner.decode_graph_runner_cls = (
+                self._runtime.draft_graph_runner
+            )
+        if (
+            self._verify_epilogue is not None
+            and self.model_runner.decode_graph_runner_cls is None
+        ):
+            self.model_runner.capture_tail_hooks.append(
+                self._verify_epilogue.capture_hook
+            )
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
+
+    @property
+    def _simulated_acc_len_rng(self) -> Optional[torch.Generator]:
+        return self._verify_executor._simulated_acc_len_rng
 
     def _on_prefill_target_hidden(self, batch, target_hidden):
         pass
@@ -769,6 +851,20 @@ class DSparkWorkerV2(BaseSpecWorker):
     def init_attention_backends(self):
         if not self._hosts_draft:
             return
+        if self._verify_planner.is_compact_mode and get_parallel().attn_dp_enabled:
+            self._compact_attention_dp = getattr(
+                self.model_runner.attn_backend, "dspark_dsa_ragged_verify", False
+            )
+            if (
+                not self._compact_attention_dp
+                and not self._draft_is_moe
+                and self._decode_graph_allowed
+            ):
+                raise ValueError(
+                    "DSpark dense-draft compact verify under attention DP requires "
+                    "a target attention backend with compact DP graph support. "
+                    "Use SGLANG_RAGGED_VERIFY_MODE=static or disable decode graphs."
+                )
         with draft_pp_context(), self._draft_context():
             self._draft_worker.init_attention_backends()
         self._target_hidden_projection_enabled = _configure_target_hidden_projection(
@@ -855,11 +951,14 @@ class DSparkWorkerV2(BaseSpecWorker):
                 else None
             ),
             acceptance_estimator=self._acceptance_estimator,
+            base_logits_layout=self._proposer.base_logits_layout,
         )
 
     def clear_cache_pool(self):
         if not self._hosts_draft:
             return
+        if self._runtime is not None:
+            self._runtime.reset_cache()
         # The staged rows' slots were just freed.
         if self._deferred_draft_kv is not None:
             self._deferred_draft_kv.disarm()
@@ -908,12 +1007,12 @@ class DSparkWorkerV2(BaseSpecWorker):
             return batch_output
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             if batch.is_extend_in_batch and self.enable_dp_spec_prefill_coordination:
-                plan = DPSpecPrefillCoordinationPlan(
+                plan = DPSpecPrefillCoordinationPlan.for_dspark(
                     *batch.dp_spec_prefill_coordination_metadata,
                     draft_width=self._proposer.query_token_num,
                     verify_width=self.verify_num_draft_tokens,
                 )
-                if plan.heterogeneous:
+                if plan.dspark_prefill_mask is not None:
                     return self._forward_dp_spec_prefill_coordination(
                         batch, plan, on_publish, pp_proxy_tensors
                     )
@@ -921,6 +1020,11 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._observers.note_prefill_step()
             return self._forward_prefill(batch, on_publish, pp_proxy_tensors)
 
+        if self._runtime is not None:
+            # The bound runtime runs the whole round, or returns None for the stock one.
+            result = self._runtime.decode_round(batch, on_publish=on_publish)
+            if result is not None:
+                return result
         return self._forward_decode(batch, on_publish)
 
     def _forward_dp_spec_prefill_coordination(
@@ -1048,11 +1152,13 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
 
     def _dp_verify_tier_num_tokens(self, batch: ScheduleBatch) -> Optional[int]:
-        if not (
-            self._draft_is_moe
-            and get_parallel().attn_dp_enabled
-            and batch.global_num_tokens is not None
-            and self._verify_planner.is_compact_mode
+        if batch.global_num_tokens is None or not (
+            self._compact_attention_dp
+            or (
+                self._draft_is_moe
+                and get_parallel().attn_dp_enabled
+                and self._verify_planner.is_compact_mode
+            )
         ):
             return None
         return dp_global_verify_tier_num_tokens(
@@ -1085,7 +1191,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         self, *, batch: ScheduleBatch, verify_window, seq_lens_cpu
     ) -> None:
         """Right after the draft graph's launch; the sources are the tensors the verify
-        batch uses, and the side stream waits only for the head (_verify_inputs_ready)."""
+        batch uses, and the side stream waits only for the head (_verify_inputs_ready).
+        """
         target_runner = self.target_worker.model_runner.decode_cuda_graph_runner
         if target_runner is None:
             return
@@ -1114,6 +1221,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             not self._sharded_accept
             or batch.sampling_info.facts.edits_logits
             or facts.edits_logits
+            or facts.seeded
+            or batch.sampling_info.facts.seeded
             or facts.all_greedy
             or facts.any_greedy
             or facts.truncates
@@ -1152,8 +1261,6 @@ class DSparkWorkerV2(BaseSpecWorker):
         has_draft_vp = (
             draft_block.vp_stacked_bsg > 0 and draft_block.corrected_logits is not None
         )
-        if shard is None and not has_draft_vp:
-            return False, draft_block
 
         bsg = (
             logits_output.next_token_logits.shape[0]
@@ -1170,14 +1277,16 @@ class DSparkWorkerV2(BaseSpecWorker):
         use_vp_sharded, gather_draft_fallback = vp_group_verify_plan(
             vp_group,
             can_vp_sharded=local_can_vp_sharded,
+            has_target_shard=shard is not None,
+            has_draft_shard=has_draft_vp,
             need_draft_fallback=has_draft_vp and not sampling_info.facts.all_greedy,
         )
         if not use_vp_sharded and shard is not None:
-            logits_output.next_token_logits = vp_all_to_all_logits(
+            logits_output.next_token_logits = row_all_to_all(
                 vp_group,
                 logits_output.next_token_logits,
-                local_num_tokens=bs * self.verify_num_draft_tokens,
-                max_num_tokens=bsg * self.verify_num_draft_tokens,
+                local_rows=bs * self.verify_num_draft_tokens,
+                softcap=None,
                 vocab_size=shard.vocab_size,
             ).float()
             logits_output.next_token_logits_vocab_shard = None
@@ -1188,13 +1297,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 if shard is not None
                 else int(self.draft_model.lm_head.org_vocab_size)
             )
-            draft_full = vp_all_to_all_logits(
+            draft_full = row_all_to_all(
                 vp_group,
                 draft_block.corrected_logits.reshape(
                     vp_group.world_size * draft_bsg * self.gamma, -1
                 ),
-                local_num_tokens=bs * self.gamma,
-                max_num_tokens=draft_bsg * self.gamma,
+                local_rows=bs * self.gamma,
+                softcap=None,
                 vocab_size=draft_vocab,
             ).view(bs, self.gamma, draft_vocab)
             draft_block = DraftBlockResult(
@@ -1225,7 +1334,7 @@ class DSparkWorkerV2(BaseSpecWorker):
 
         global_num_reqs = (
             max(batch.global_num_tokens)
-            if self._draft_is_moe
+            if (self._draft_is_moe or self._compact_attention_dp)
             and get_parallel().attn_dp_enabled
             and batch.global_num_tokens is not None
             else None
@@ -1243,7 +1352,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if batch.forward_mode.is_idle():
             self._observers.note_idle_decode_step()
             if get_parallel().attn_dp_enabled:
-                if self._draft_is_moe:
+                if self._draft_requires_dp_sync:
                     self._proposer.run_idle_participation(batch)
                 if coordination_plan is not None:
                     coordination_plan.apply(
@@ -1503,6 +1612,10 @@ class DSparkWorkerV2(BaseSpecWorker):
                 vp_stacked_target=use_vp_sharded,
             )
         accept = verify.commit(accept, logits_output=logits_output)
+        if batch.hisparse_coordinator is not None:
+            batch.hisparse_coordinator.commit_spec_accept_lens(
+                batch, accept.accept_lens
+            )
         if proposal.acceptance_features is not None and self._simulate_acc_len <= 0:
             self._observe_acceptance(
                 features=proposal.acceptance_features,
@@ -1776,6 +1889,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             mamba_steps_to_track=mamba_steps_to_track,
             model=self.target_worker.model_runner.model,
             req_pool_indices=batch.req_pool_indices,
+            # Views of the verify's metadata: no forward has run since.
+            state_slots=attn_backend.forward_state_slots(
+                accept_lens.shape[0], mamba_track_indices
+            ),
         )
 
     def get_confidence_budget_prepare(self):

@@ -21,14 +21,15 @@ from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvPro
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
-from sglang.srt.distributed.parallel_state import get_lm_head_vp_group
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dp_attention import (
+    is_dp_attention_enabled,
+)
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -45,6 +46,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    lm_head_vp_group,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -504,17 +506,10 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             )
         # Follow lm_head's group choice; attn_tp_group degenerates to size 1
         # under prefill CP while lm_head still shards over the full TP group.
-        parallel = get_parallel()
-        shard_group = (
-            lm_head.tp_group if isinstance(lm_head, VocabParallelEmbedding) else None
-        )
-        if shard_group is None:
-            use_attn_tp = (
-                lm_head.use_attn_tp_group
-                if isinstance(lm_head, VocabParallelEmbedding)
-                else False
-            )
-            shard_group = parallel.attn_tp_group if use_attn_tp else parallel.tp_group
+        if isinstance(lm_head, VocabParallelEmbedding) and lm_head.tp_group is not None:
+            shard_group = lm_head.tp_group
+        else:
+            shard_group = get_parallel().tp_group
         shard_group_size = shard_group.world_size
         if shard_group_size != tp_size:
             raise ValueError(
@@ -535,15 +530,21 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         # draft step adds the bias, keeps the logits and selects in one pass.
         if per_partition == self.vocab_size:
             return
-        vp_group = get_lm_head_vp_group()
-        is_vp = vp_group is not None and shard_group is vp_group
-        vocab_gather = make_vocab_gather(
-            shard_group,
-            local_width=per_partition,
-            prefer_nvlink=self._is_dsv41
-            and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
-            symm_rows=0 if is_vp else None,
-        )
+        prefer_nvlink = self._is_dsv41 and envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get()
+        if prefer_nvlink and shard_group is lm_head_vp_group():
+            from sglang.srt.distributed.device_communicators.vocab_exchange import (
+                vocab_gather_for,
+            )
+
+            vocab_gather = vocab_gather_for(
+                shard_group, local_width=per_partition, dtype=torch.float32
+            )
+        else:
+            vocab_gather = make_vocab_gather(
+                shard_group,
+                local_width=per_partition,
+                prefer_nvlink=prefer_nvlink,
+            )
         if shard_group.rank == 0:
             cls_name = type(vocab_gather).__name__
             logger.info("DSpark markov_w2 vocab gather: %s", cls_name)
@@ -874,7 +875,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         )
 
         if self.uses_own_vocab_modules:
-            vp_group = get_lm_head_vp_group()
+            vp_group = lm_head_vp_group()
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
@@ -885,9 +886,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 config.vocab_size,
                 config.hidden_size,
                 prefix=add_prefix("lm_head", prefix),
-                use_attn_tp_group=(
-                    get_parallel().enable_dp_lm_head if vp_group is None else False
-                ),
+                use_attn_tp_group=vp_group is None and get_parallel().enable_dp_lm_head,
                 tp_group=vp_group,
             )
         else:
@@ -1074,6 +1073,18 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
         last = self.stages[-1]
         x = last.norm(x_post_hc)
+        return self._project_base_logits(x)
+
+    def compute_vp_base_logits(self, x, group):
+        from sglang.srt.distributed.device_communicators.vocab_exchange import (
+            hidden_all_gather,
+        )
+
+        features = self.collapse_hc_head(x)
+        hidden = self.stages[-1].norm(features)
+        return self._project_base_logits(hidden_all_gather(group, hidden)), features
+
+    def _project_base_logits(self, x):
         weight = self.lm_head.weight
         if self._use_fp32_lm_head and weight.is_floating_point():
             local_logits = F.linear(x.float(), weight.float())
@@ -1081,7 +1092,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
             return local_logits
-        vp_group = get_lm_head_vp_group()
+        vp_group = lm_head_vp_group()
         if (
             vp_group is not None
             and isinstance(self.lm_head, VocabParallelEmbedding)

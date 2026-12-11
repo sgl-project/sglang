@@ -37,17 +37,15 @@ from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
 )
 from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
 from sglang.srt.configs.model_execution import draft_model_scope
-from sglang.srt.distributed.parallel_state import (
-    get_lm_head_vp_group,
-    lm_head_vp_spans_dp,
-)
+from sglang.srt.distributed.device_communicators.vocab_exchange import row_all_to_all
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.nvlink_vocab_gather import (
     pack_and_gather_verify_meta,
-    vp_all_to_all_logits,
     vp_group_verify_plan,
 )
+from sglang.srt.layers.vocab_parallel_embedding import lm_head_vp_group
 from sglang.srt.managers.overlap_utils import (
     FutureRelayBuffers,
     offer_future_relay_buffers,
@@ -248,7 +246,9 @@ class TargetVerifyExecutor:
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             tp_sync=self._tp_sync,
             sync_site=sync_site,
-            simulated_num_correct_drafts=self._simulated_num_correct_drafts,
+            simulated_num_correct_drafts=(
+                None if target_sharded else self._simulated_num_correct_drafts
+            ),
             target_logits=None if target_sharded else target_logits,
             simulate_bonus_sampling_info=sim_bonus_info,
             simulated_bonus_seed=self._simulated_bonus_seed,
@@ -325,8 +325,8 @@ class TargetVerifyExecutor:
             forward_batch=verify_forward_batch,
             is_verify=True,
         )
-        vp_group = get_lm_head_vp_group()
-        if vp_group is None or not lm_head_vp_spans_dp():
+        vp_group = lm_head_vp_group()
+        if vp_group is None or not lm_head_vp_spans_replicas():
             return
         vp_size = vp_group.world_size
         logits_output = target_out.logits_output if target_out is not None else None
@@ -336,8 +336,6 @@ class TargetVerifyExecutor:
             else None
         )
         has_draft_vp = draft_bsg > 0 and draft_sampler is not None and not greedy_draft
-        if shard_meta is None and not has_draft_vp:
-            return
         slots = self.verify_num_draft_tokens
         bsg = (
             logits_output.next_token_logits.shape[0] // (vp_size * slots)
@@ -356,6 +354,8 @@ class TargetVerifyExecutor:
         use_vp_sharded, gather_draft_fallback = vp_group_verify_plan(
             vp_group,
             can_vp_sharded=local_can_vp_sharded,
+            has_target_shard=shard_meta is not None,
+            has_draft_shard=has_draft_vp,
             need_draft_fallback=False,
         )
         if use_vp_sharded:
@@ -385,11 +385,11 @@ class TargetVerifyExecutor:
             shard_meta.vocab_size if shard_meta is not None else None
         )
         if shard_meta is not None:
-            vp_all_to_all_logits(
+            row_all_to_all(
                 vp_group,
                 logits_output.next_token_logits,
-                local_num_tokens=0,
-                max_num_tokens=bsg * slots,
+                local_rows=0,
+                softcap=None,
                 vocab_size=vocab_size,
             )
         if gather_draft_fallback and has_draft_vp:
@@ -398,13 +398,13 @@ class TargetVerifyExecutor:
                 if vocab_size is not None
                 else int(draft_sampler.model.lm_head.org_vocab_size)
             )
-            vp_all_to_all_logits(
+            row_all_to_all(
                 vp_group,
                 draft_sampler.step_logits[: vp_size * draft_bsg].reshape(
                     vp_size * draft_bsg * self.gamma, -1
                 ),
-                local_num_tokens=0,
-                max_num_tokens=draft_bsg * self.gamma,
+                local_rows=0,
+                softcap=None,
                 vocab_size=draft_vocab,
             )
 
@@ -430,6 +430,8 @@ class TargetVerifyExecutor:
             iteration_ids=verify_window.iteration_ids,
         )
         batch.out_cache_loc = verify_cache_loc
+        if batch.hisparse_coordinator is not None and not batch.forward_mode.is_idle():
+            batch.hisparse_coordinator.prepare_spec_verify(batch)
         seq_lens_cpu_backup = batch.seq_lens_cpu
         seq_lens_sum_backup = batch.seq_lens_sum
         if (
@@ -528,6 +530,7 @@ class TargetVerifyExecutor:
             commit_lens=commit_lens,
             state_slot=state_slot,
             iteration_ids=verify_window.iteration_ids,
+            batch=batch,
         )
 
     def _run_ragged(
@@ -1372,11 +1375,10 @@ def _accepts_on_shards(
 ) -> bool:
     # The sharded accept is a Triton chain rule on temperature-only target
     # probabilities; block verification and truncated sampling need the whole vocab.
-    # A SimpleNamespace stand-in (unit tests) has no vocab_shard.
-    shard = getattr(draft_block, "vocab_shard", None)
     return (
-        shard is not None
-        and not getattr(draft_block, "greedy_draft", False)
+        draft_block.vocab_shard is not None
+        and not draft_block.greedy_draft
+        and not facts.seeded
         and not block_verification
         and not facts.truncates
     )
@@ -1464,7 +1466,7 @@ def accept_draft_tokens(
         # same chain rule and reads the draft logits on the local shard.
         shard = draft_block.vocab_shard
         vp_group = (
-            get_lm_head_vp_group() if (target_sharded and vp_stacked_target) else None
+            lm_head_vp_group() if (target_sharded and vp_stacked_target) else None
         )
         if vp_group is not None:
             vp_size = vp_group.world_size

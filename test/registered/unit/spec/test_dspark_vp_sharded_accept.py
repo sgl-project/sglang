@@ -1,5 +1,6 @@
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -17,7 +18,7 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 class TestDsparkVpShardedAccept(unittest.TestCase):
     def test_pack_and_gather_meta_alignment_and_lamport_strip(self):
-        anchor = torch.tensor([0, 42, 128000], dtype=torch.int64)
+        anchor = torch.tensor([0, -1, 128000], dtype=torch.int64)
         temps = torch.tensor([0.0, 0.7, 1.0], dtype=torch.float32)
 
         def _fake_gather(t: torch.Tensor) -> torch.Tensor:
@@ -33,7 +34,7 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
 
         for slots in (6, 7, 9):
             cands = torch.arange(2 * slots, dtype=torch.int64).view(2, slots)
-            cands[0, 0] = 0
+            cands[0, 0] = -1
             vp_c, vp_vt, vp_sim = pack_and_gather_verify_meta(
                 _fake_gather,
                 bsg=3,
@@ -90,6 +91,8 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
                         group,
                         can_vp_sharded=can_vp,
                         need_draft_fallback=need_draft,
+                        has_target_shard=False,
+                        has_draft_shard=False,
                     ),
                     expected,
                 )
@@ -107,10 +110,20 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
         cands = torch.randint(0, vocab, (bs, slots), device=dev)
         target = torch.randn(bs * slots, vocab, dtype=torch.bfloat16, device=dev)
         draft = torch.randn(bs, slots - 1, vocab, dtype=torch.bfloat16, device=dev)
-        temps = torch.tensor([0.7, 1.0, 0.3, 0.9], dtype=torch.float32, device=dev)
+        temps = torch.tensor([0.7, 1.0, 0.3, 0.0], dtype=torch.float32, device=dev)
         offset = torch.tensor(0, dtype=torch.int64, device=dev)
 
-        def _run_sharded(sim_lens):
+        from sglang.srt.models.dspark import VocabShard
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative.dspark_components import dspark_verify
+        from sglang.srt.speculative.dspark_components.dspark_draft import (
+            DraftBlockResult,
+            DraftNoise,
+        )
+
+        peers = threading.local()
+
+        def _run_sharded(sim_lens, *, local_batches=False, cutoff=None):
             barrier = threading.Barrier(world)
             staged, gathered, outputs, errors = (
                 [None] * world,
@@ -131,6 +144,45 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
                         barrier.wait()
                         return gathered[0]
 
+                    if local_batches:
+                        peers.group = SimpleNamespace(
+                            world_size=world, rank_in_group=rank
+                        )
+                        rows = slice(rank * 2, rank * 2 + rank + 1)
+                        shard = VocabShard(
+                            start=start,
+                            width=shard_w,
+                            gather=SimpleNamespace(gather_stacked=_gather),
+                        )
+                        block = DraftBlockResult(
+                            draft_tokens=cands[rows, 1:],
+                            corrected_logits=draft[:, :, start:end].contiguous(),
+                            greedy_mask=torch.zeros_like(temps[rows], dtype=torch.bool),
+                            temperatures=temps[rows],
+                            greedy_draft=False,
+                            vocab_shard=shard,
+                            noise=DraftNoise(123, offset),
+                        )
+                        outputs[rank] = dspark_verify.accept_draft_tokens(
+                            candidates=cands[rows],
+                            target_logits=target[:, start:end].contiguous(),
+                            draft_block=block,
+                            sampling_info=SimpleNamespace(facts=SamplingFacts()),
+                            draft_input=None,
+                            gamma=slots - 1,
+                            verify_num_draft_tokens=slots,
+                            cutoff_layout=(
+                                None
+                                if cutoff is None
+                                else SimpleNamespace(verify_lens=cutoff[rows])
+                            ),
+                            target_sharded=True,
+                            vp_stacked_target=True,
+                            simulated_num_correct_drafts=(
+                                None if sim_lens is None else sim_lens[rows]
+                            ),
+                        )
+                        return
                     outputs[rank] = accept_sampling_sharded(
                         candidates=cands,
                         target_logits=target[:, start:end].contiguous(),
@@ -151,10 +203,13 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
             threads = [
                 threading.Thread(target=_worker, args=(r,)) for r in range(world)
             ]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+            with patch.object(
+                dspark_verify, "lm_head_vp_group", side_effect=lambda: peers.group
+            ):
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
             self.assertFalse(errors, f"worker errors: {errors}")
             return outputs
 
@@ -178,6 +233,27 @@ class TestDsparkVpShardedAccept(unittest.TestCase):
             for rank_out in _run_sharded(sim_lens):
                 for a, b in zip(ref, rank_out):
                     self.assertTrue(torch.equal(a, b))
+
+            for cutoff in (None, torch.tensor([1, 6, 2, 1], device=dev)):
+                expected = accept_sampling_sharded(
+                    candidates=cands,
+                    target_logits=target,
+                    draft_logits=draft,
+                    temperatures=temps,
+                    vocab_start=0,
+                    width=vocab,
+                    gather_stacked=lambda t: t,
+                    key=123,
+                    offset=offset,
+                    verify_lens=cutoff,
+                    simulated_num_correct_drafts=sim_lens,
+                )
+                for rank, result in enumerate(
+                    _run_sharded(sim_lens, local_batches=True, cutoff=cutoff)
+                ):
+                    rows = slice(rank * 2, rank * 2 + rank + 1)
+                    for vector, local in zip(expected, result):
+                        torch.testing.assert_close(local, vector[rows])
 
 
 if __name__ == "__main__":

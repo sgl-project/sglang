@@ -156,6 +156,8 @@ Several norms look interchangeable and are not. Start here.
 
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
+| `head_rmsnorm_fp32_bitexact` | Triton | ATen-ordered FP32 RMS, learned weight and FP32 output | Vidu S3 refiner Q/K, 128-wide token-major heads, before rotary embedding |
+| `rmsnorm_indexed_scale_bitexact` | Triton | ATen-ordered FP32 RMS and scale, BF16 round before residual | Vidu S3 refiner, 4096-wide rows with shared or per-token scale |
 | `rmsnorm_cast_before_weight_modulate_bitexact` | Triton | ATen-ordered FP32 reduction and exact BF16 modulation | MOSS-Image BSC, width 3072 |
 | `fuse_scale_shift_kernel` | Triton | close | contiguous BLC; scalar/row/token modulation plus causal-video `[B, F, 1, C]`, using a static capped power-of-two tile to avoid request-time autotuning |
 | `fused_rmsnorm_scale_shift_bitexact` | Triton | bit-exact vs flashinfer CuTe RMSNorm + aten modulate | bf16, contiguous rows, `H == 64 * threads_per_row` |
@@ -172,6 +174,7 @@ Several norms look interchangeable and are not. Start here.
 
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
+| `lingbot_vla_rmsnorm` | Triton | Torch 2.8 CUDA reduction and checkpoint-specific casts | LingBot-VLA-2.0 Base on NVIDIA CUDA, widths 128/768/2560, BF16/FP32 |
 | `rmsnorm_cast_before_weight_bitexact` | Triton / aten | FP32 reduction, BF16 round before learned scale | MOSS-Image token and head RMSNorm, SM120 Nomas VAE width-4096 token RMSNorm |
 | `rmsnorm_mean_square_bitexact` | Triton | ATen-ordered `x.float().square().mean(-1, keepdim=True)` | BF16 head-64/128 views or contiguous width 4096, at least 16 rows and fewer than 2^29 elements; Nomas DiT/VAE, verified against the live reference per reduction layout |
 | `triton_group_norm_silu` / `apply_group_norm_silu` | Triton | close | NCHW-contiguous, any channels-per-group, always applies SiLU |

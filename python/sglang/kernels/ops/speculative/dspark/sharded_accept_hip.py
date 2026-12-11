@@ -252,7 +252,7 @@ def accept_sampling_sharded(
     assert vocab_start % 4 == 0, vocab_start
 
     device = candidates.device
-    parts = triton.cdiv(padded, _BLOCK)
+    parts = 2 * triton.cdiv(padded, 2 * _BLOCK)
     target_col_offset = 0 if target_sharded else vocab_start
 
     # Per row, target then draft: (max logit, sum-exp, drafted token's logit),

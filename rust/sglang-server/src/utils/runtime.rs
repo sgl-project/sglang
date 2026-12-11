@@ -413,6 +413,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
         to_scheduler(cfg.rust_server_args.to_scheduler_cap);
+    // Intake's generation push count, which `/v1/loads` reports against the
+    // scheduler's snapshot.
+    let pushed = to_scheduler_tx.pushed();
     let (from_scheduler_tx, from_scheduler_rx): (FromSchedulerTx, FromSchedulerRx) =
         from_scheduler(cfg.rust_server_args.from_scheduler_cap);
 
@@ -627,6 +630,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         },
     );
     core.set_graceful_close_timeout(cfg.rust_server_args.graceful_close_timeout);
+    core.set_pushed_counters(pushed);
     if cfg.server_args.custom_warmups_pending {
         core.hold_for_custom_warmups();
     }

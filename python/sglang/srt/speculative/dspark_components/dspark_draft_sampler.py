@@ -2,25 +2,26 @@ from __future__ import annotations
 
 import logging
 import time
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Optional
 
 import torch
 
 from sglang.kernels.ops.speculative.dspark.markov_walk import MAX_BS, MarkovWalker
-from sglang.srt.distributed.parallel_state import (
-    get_lm_head_vp_group,
-    lm_head_vp_spans_dp,
-)
+from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
 )
+from sglang.srt.layers.dp_attention import lm_head_vp_spans_replicas
 from sglang.srt.layers.nvlink_vocab_gather import (
     pack_and_gather_draft_meta,
-    vp_hidden_all_gather,
 )
-from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+    lm_head_vp_group,
+)
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -37,6 +38,7 @@ from sglang.srt.speculative.online_acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
+from sglang.srt.speculative.spec_utils import draft_tp_context
 from sglang.srt.utils import is_xpu
 
 if TYPE_CHECKING:
@@ -68,8 +70,10 @@ class DsparkDraftSampler:
         out=None,
         acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
         markov_walker: Optional[MarkovWalker] = None,
+        base_logits_layout: Optional[DraftParallelLayout] = None,
     ):
         self.model = model
+        self._base_logits_layout = base_logits_layout
         self.markov_head = model.markov_head
         self.gamma = int(gamma)
         self.sample_from_anchor = bool(model.sample_from_anchor)
@@ -112,13 +116,13 @@ class DsparkDraftSampler:
             )
         self.greedy_draft = greedy_draft
         self.sharded_accept = sharded_accept
-        vp_group = get_lm_head_vp_group()
+        vp_group = lm_head_vp_group()
         lm_head = self.model.lm_head
         self._vp_group = (
             vp_group
             if (
                 vp_group is not None
-                and lm_head_vp_spans_dp()
+                and lm_head_vp_spans_replicas()
                 and isinstance(lm_head, VocabParallelEmbedding)
                 and lm_head.tp_group is vp_group
                 and self.markov_head is not None
@@ -143,8 +147,8 @@ class DsparkDraftSampler:
                 (self.max_bs,), dtype=torch.float32, device=device
             ),
         )
-        # [vp_size * max_bs, gamma, vocab] step logits for sampling accept. The
-        # stock path sizes it on first use; a bound specialized path may allocate now.
+        # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
+        # sizes it on first use; a bound specialized path may allocate it now.
         bound_strategy = bind_dspark_draft_strategy(
             draft_model=self.model,
             gamma=self.gamma,
@@ -164,7 +168,9 @@ class DsparkDraftSampler:
                 dtype=self.markov_head.step_logits_dtype(torch.bfloat16),
                 device=self.out.device,
             ),
-            specialize=acceptance_estimator is None and self.vp_size == 1,
+            specialize=acceptance_estimator is None
+            and self.vp_size == 1
+            and not self.sharded_accept,
         )
         self._draft_strategy = bound_strategy.strategy
         self.step_logits = bound_strategy.step_logits
@@ -261,7 +267,6 @@ class DsparkDraftSampler:
             vp_group = self._vp_group
             vp_rank = vp_group.rank_in_group
             vp_bs = self.vp_size * bs
-            vp_hidden = vp_hidden_all_gather(vp_group, model_hidden)
             shard = self.markov_head.vocab_shard
             vp_anchors, vp_temps = pack_and_gather_draft_meta(
                 shard.gather.gather_stacked,
@@ -269,7 +274,9 @@ class DsparkDraftSampler:
                 self.params.step_temperatures,
                 bs,
             )
-            vp_base_logits, vp_conf = self.model.compute_base_logits(vp_hidden)
+            vp_base_logits, confidence_features = self.model.compute_vp_base_logits(
+                model_hidden, vp_group
+            )
             vp_base_logits = vp_base_logits.view(vp_bs, self.gamma, -1)
             vp_tokens, _ = draft_markov_block(
                 markov_head=self.markov_head,
@@ -289,15 +296,20 @@ class DsparkDraftSampler:
             )
             start = vp_rank * bs
             draft_tokens = vp_tokens[start : start + bs]
-            conf_start = start * self.gamma
-            confidence_features = (
-                vp_conf[conf_start : conf_start + bs * self.gamma]
-                if vp_conf is not None
-                else None
-            )
             self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
             return draft_tokens, confidence_features
-        base_logits, confidence_features = self.model.compute_base_logits(model_hidden)
+        # A TARGET_LAYOUT draft keeps global MoE participation, while its DP
+        # LM-head gather stays within attention TP via the layout resolved once
+        # in target scope. Standalone callers leave base_logits_layout as None.
+        logits_context = (
+            nullcontext()
+            if self._base_logits_layout is None
+            else draft_tp_context(self._base_logits_layout)
+        )
+        with logits_context:
+            base_logits, confidence_features = self.model.compute_base_logits(
+                model_hidden
+            )
         base_logits = base_logits.view(bs, self.gamma, -1)
         # bs is the padded graph bucket, a Python int: fixed per captured graph.
         if self._markov_walker is not None and self._markov_walker.supports(bs):
@@ -351,6 +363,7 @@ def maybe_build_draft_sampler(
     sharded_accept: bool = False,
     out=None,
     acceptance_estimator: Optional[OnlineAcceptanceEstimator] = None,
+    base_logits_layout: Optional[DraftParallelLayout] = None,
 ) -> Optional[DsparkDraftSampler]:
     """Build the graph-folded draft sampler, or None (reason logged) when the
     proposal must stay eager."""
@@ -389,6 +402,7 @@ def maybe_build_draft_sampler(
         out=out,
         acceptance_estimator=acceptance_estimator,
         markov_walker=markov_walker,
+        base_logits_layout=base_logits_layout,
     )
     if tp_rank == 0:
         logger.info(
