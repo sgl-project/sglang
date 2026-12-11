@@ -137,15 +137,29 @@ class TestKdaAsyncGuards(unittest.TestCase):
                 ({"TMPDIR": "/first", "TMP": "/second"}, "/first"),
                 ({"TMPDIR": "", "TMP": "/second"}, None),
                 ({"TMPDIR": "relative"}, None),
-                ({"TMPDIR": "/" + "a" * 87}, None),
-                ({"TMPDIR": "/" + "a" * 86}, "/" + "a" * 86),
-                ({"TMPDIR": "/" + "é" * 45}, None),
             ):
                 with (
                     self.subTest(environ=environ),
                     patch.dict(ap.os.environ, environ, clear=True),
                 ):
                     self.assertEqual(ap._ipc_rendezvous_directory(), expected)
+
+    def test_ipc_socket_path_uses_rank_pid_and_encoded_byte_length(self):
+        for directory, pid, fits in (
+            ("/" + "a" * 87, 12345, True),  # 103 bytes
+            ("/" + "a" * 91, 12345, True),  # 107 bytes plus NUL
+            ("/" + "a" * 91, 123456, False),  # same directory, longer PID
+            ("/" + "é" * 46, 12345, False),  # 108 bytes before NUL
+        ):
+            with (
+                self.subTest(directory=directory, pid=pid),
+                patch.object(ap.sys, "platform", "linux"),
+                patch.dict(ap.os.environ, {"TMPDIR": directory}),
+                patch.object(ap.os, "getpid", return_value=pid),
+            ):
+                self.assertEqual(
+                    ap._ipc_rendezvous_directory(), directory if fits else None
+                )
 
     def test_one_rank_with_unsafe_ipc_directory_disables_whole_group(self):
         def gather(reports, local, group):

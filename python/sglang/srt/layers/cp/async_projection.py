@@ -26,9 +26,9 @@ def _ipc_rendezvous_directory():
     """Mirror PyTorch IpcChannel's directory selection, without opening sockets.
 
     Linux sockaddr_un.sun_path has 108 bytes including the terminating NUL.
-    Budget ten digits for any peer's pid, since send_fd also constructs the
-    destination path. Do not use tempfile.gettempdir(): its fallback/normalizing
-    behavior differs from PyTorch's first-present environment lookup.
+    Each rank checks its own socket path before the group votes.
+    Do not use tempfile.gettempdir(): its fallback and normalization differ
+    from PyTorch's first-present environment lookup.
     """
     directory = next(
         (
@@ -42,7 +42,7 @@ def _ipc_rendezvous_directory():
         sys.platform != "linux"
         or not os.path.isabs(directory)
         or "\0" in directory
-        or len(os.fsencode(directory + "/symm_mem-2147483647")) >= 108
+        or len(os.fsencode(f"{directory}/symm_mem-{os.getpid()}")) >= 108
     ):
         return None
     return directory
