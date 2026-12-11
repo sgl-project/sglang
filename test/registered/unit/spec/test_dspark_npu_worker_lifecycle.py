@@ -168,7 +168,7 @@ def test_dense_worker_constructor_to_draft_sampler_warmup(
         get_parallel().override(
             tp_group=SimpleNamespace(world_size=attn_dp_size, rank_in_group=0),
             attn_tp_group=group,
-            pp_group=SimpleNamespace(is_last_rank=True),
+            pp_group=SimpleNamespace(world_size=1, is_last_rank=True),
             tp_rank=0,
             attn_tp_rank=0,
             attn_dp_enabled=attn_dp_size > 1,

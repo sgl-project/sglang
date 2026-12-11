@@ -139,6 +139,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.allow_auto_truncate = True
         manager.validate_total_tokens = True
         manager.is_generation = False
+        manager.is_single_token_read = False
         manager.tokenizer = object()
         manager.mm_processor = None
         manager.model_config = SimpleNamespace(
