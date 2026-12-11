@@ -221,10 +221,16 @@ def test_multi_rank_transport_exports_only_ipc_shareable_buffers():
     assert [any(t is s for s in shareable) for t in exported] == [True] * 7
 
 
-@requires_cuda
-@pytest.mark.parametrize("nvlink", [False, True])
-def test_tp_peer_partials_push_mode_follows_nvlink_topology(monkeypatch, nvlink):
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,1")
+@pytest.mark.parametrize(
+    "visible,nvlink",
+    [("3,1", False), ("3,1", True), ("MIG-0,MIG-1", False), ("3,1", None)],
+)
+def test_tp_peer_partials_push_mode_follows_nvlink_topology(
+    monkeypatch, visible, nvlink
+):
+    from sglang.multimodal_gen.runtime.platforms.cuda import NonNvmlCudaPlatform
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)
     state = TpPeerPartials()
     shareable, exported = [], []
 
@@ -238,6 +244,12 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(monkeypatch, nvlink)
         return torch.zeros_like(t)
 
     main = MagicMock(name="main")
+    topology = MagicMock(return_value=nvlink)
+    platform = (
+        NonNvmlCudaPlatform()
+        if nvlink is None
+        else SimpleNamespace(is_full_nvlink=topology)
+    )
     with (
         patch(f"{_TP}.dist.get_world_size", return_value=2),
         patch(f"{_TP}.dist.get_rank", return_value=0),
@@ -249,9 +261,7 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(monkeypatch, nvlink)
         patch(f"{_TP}.torch.tensor", return_value=SimpleNamespace(item=lambda: 1)),
         patch("ctypes.CDLL"),
         patch(f"{_TP}._peer_signal_delivered", return_value=True),
-        patch(
-            f"{_TP}.current_platform.is_full_nvlink", return_value=nvlink
-        ) as topology,
+        patch(f"{_TP}.current_platform", platform),
         patch(f"{_TP}.ipc_shareable_zeros", side_effect=shareable_zeros),
         patch(f"{_TP}._open_peer", side_effect=open_peer),
         patch(
@@ -266,12 +276,15 @@ def test_tp_peer_partials_push_mode_follows_nvlink_topology(monkeypatch, nvlink)
         state.next_slot(8, torch.bfloat16)
         state.publish_and_wait()
 
-    topology.assert_called_once_with([1, 3])
-    assert (state.copy_stream is not None) is (not nvlink)
-    assert len(state.buffers[torch.bfloat16]) == (2 if nvlink else 3)
+    push = visible == "3,1" and nvlink is False
+    assert topology.call_args_list == (
+        [call([1, 3])] if visible == "3,1" and nvlink is not None else []
+    )
+    assert (state.copy_stream is not None) is push
+    assert len(state.buffers[torch.bfloat16]) == (3 if push else 2)
     assert len(exported) == 2 and all(any(t is s for s in shareable) for t in exported)
     state.memops.write.assert_called_once_with(
-        main if nvlink else state.copy_stream, state.peer_flag, 1
+        state.copy_stream if push else main, state.peer_flag, 1
     )
     state.memops.wait.assert_called_once_with(main, state.flag, 1)
 
