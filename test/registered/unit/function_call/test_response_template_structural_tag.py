@@ -363,6 +363,12 @@ class TestToolCallStructuralTag(CustomTestCase):
         loose = _build(tools=[_tool(conditional, strict=False)])
         self.assertTrue(_accepts(loose, _call(("days", "soon"))))
 
+    def test_boolean_true_parameters_take_any_arguments(self):
+        tag = _build(tools=[_tool(True)])
+
+        self.assertTrue(_accepts(tag, _call()))
+        self.assertTrue(_accepts(tag, _call(("a", "x"))))
+
     def test_strict_arguments_follow_declared_or_sorted_order(self):
         parameters = {
             "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
