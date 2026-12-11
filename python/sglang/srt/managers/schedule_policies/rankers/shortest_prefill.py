@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from functools import partial
-from typing import TYPE_CHECKING, List, Optional, Set
+from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.managers.schedule_policies.rankers.base import (
     BaseRanker,
@@ -29,6 +29,21 @@ class ShortestPrefillFirstRanker(BaseRanker):
         # The first of a shared-prefix group runs: make it the shortest, or a
         # short request waits behind a long one that SPF defers.
         self.match_plan = QueueMatch(leader_key=partial(prefill_work, tree_cache))
+
+    def match_leader_key(
+        self, processed_tokens: int = 0
+    ) -> Callable[[Req], tuple[float, float]]:
+        """Leader by the aged admission rank, then the arrival tie-break."""
+
+        def key(r: Req):
+            return (
+                self.prefill_rank(
+                    r, prefill_work(self.tree_cache, r), processed_tokens
+                ),
+                r.time_stats.wait_queue_entry_time,
+            )
+
+        return key
 
     def prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
         # Aging lowers the rank by the prefill work done while the request

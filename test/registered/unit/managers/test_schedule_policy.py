@@ -300,6 +300,39 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         queue = self.planner.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
 
+    def test_prefix_group_admits_aged_request_first(self):
+        """A long wait moves a request ahead of fresh work sharing its prefix."""
+        planner = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        old = self.make_req("old", 1024, arrived=1)
+        new = self.make_req("new", 64, arrived=2)
+        independent = _make_req("independent", "", list(range(2048, 2560)))
+        independent.full_untruncated_fill_ids = independent.origin_input_ids[:]
+        new.arrival_processed_tokens = independent.arrival_processed_tokens = 3000
+
+        queue = planner.calc_priority([old, new, independent], processed_tokens=3000)
+
+        self.assertEqual([req.rid for req in queue], ["old", "independent", "new"])
+
+    def test_equal_rank_prefix_leader_uses_arrival_time(self):
+        """Equal-aged leaders fall back to the admission arrival tie-break."""
+        planner = _make_planner(
+            "shortest-prefill-first", shortest_prefill_aging_factor=0.5
+        )
+        older = self.make_req("older", 64, arrived=1)
+        newer = self.make_req("newer", 64, arrived=2)
+        independent = _make_req("independent", "", list(range(2048, 2560)))
+        independent.full_untruncated_fill_ids = independent.origin_input_ids[:]
+        for req in (older, newer, independent):
+            req.arrival_processed_tokens = 3000
+
+        queue = planner.calc_priority(
+            [newer, older, independent], processed_tokens=3000
+        )
+
+        self.assertEqual([req.rid for req in queue], ["older", "independent", "newer"])
+
     def test_aging_bounds_a_wait(self):
         planner = _make_planner(
             "shortest-prefill-first", shortest_prefill_aging_factor=0.5

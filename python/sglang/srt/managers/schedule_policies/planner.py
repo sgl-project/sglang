@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Optional, Set
 
 import torch
 
@@ -239,7 +239,7 @@ class SchedulePlanner:
             )
         elif isinstance(plan, QueueMatch):
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, plan.leader_key
+                waiting_queue, ranker.match_leader_key(processed_tokens)
             )
             ranker.sort(
                 waiting_queue,
@@ -276,7 +276,7 @@ class SchedulePlanner:
         if tail:
             self._prepare_unranked_tail(tail, bootstrap_queue)
         temporary_deprioritized = self._compute_prefix_matches(
-            head, self.ranker.match_plan.leader_key
+            head, self.ranker.match_leader_key()
         )
         self.ranker.sort(head, temporary_deprioritized)
         return head + tail
@@ -374,14 +374,14 @@ class SchedulePlanner:
 
     def _rank_bounded_batch(self, batch: List[Req]) -> None:
         temporary_deprioritized = self._compute_prefix_matches(
-            batch, self.ranker.match_plan.leader_key
+            batch, self.ranker.match_leader_key()
         )
         self.ranker.sort(batch, temporary_deprioritized)
 
     def _compute_prefix_matches(
         self,
         waiting_queue: List[Req],
-        leader_key: Optional[Callable[[Req], float]] = None,
+        leader_key: Optional[Callable[[Req], Any]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self._in_batch_prefix_tree.reset()
@@ -467,7 +467,9 @@ class SchedulePlanner:
                     self._match_for_ranking(r)
             rank(waiting_queue, set())
         window = waiting_queue[: plan.window]
-        temporary_deprioritized = self._compute_prefix_matches(window, plan.leader_key)
+        temporary_deprioritized = self._compute_prefix_matches(
+            window, ranker.match_leader_key(processed_tokens)
+        )
         rank(window, temporary_deprioritized)
         # As in LPM and shortest-prefill-first, a request sharing a leader's
         # uncached prefix waits at the end of the queue until the leader has
