@@ -379,6 +379,8 @@ class TestBreakableGraphLeavesLongMhaPrefillsEager(_PatchedRuntime):
                 return_logprob=False,
                 batch_size=lambda: len(prefix_lens),
                 seq_lens_cpu=None,
+                reqs=[],
+                has_bidir_reqs=False,
             )
             return dp_attn._local_prefill_cuda_graph_vote(
                 local_batch=batch,
