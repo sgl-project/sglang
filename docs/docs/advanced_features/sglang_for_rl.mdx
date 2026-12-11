@@ -347,6 +347,8 @@ for bucket in buckets:
 engine.end_weight_update()
 ```
 
+**MXFP8 MoE experts:** a server started with `--quantization mxfp8` on a high-precision checkpoint quantizes the routed experts in place at load, so an update has to deliver them already as MXFP8: the weights as `float8_e4m3fn` under their checkpoint names, and the UE8M0 block scales as `uint8` (one per 32 elements along the input dimension) under the same name with `_scale_inv` appended, e.g. `model.language_model.layers.0.mlp.experts.gate_up_proj_scale_inv` for Qwen3.5. This is half the bytes of a BF16 update. High-precision expert weights are rejected once the experts are quantized. The update takes the same loading path as a pre-quantized MXFP8 checkpoint.
+
 ### Update Weights from Tensor
 
 **When to use:**
@@ -425,6 +427,8 @@ This strategy requires the training process and rollout engine to share access t
 **How it works:**
 
 Training workers gather weights (typically on TP rank 0), broadcast them to the rollout group, and each rollout TP shard loads the parameters it needs. This avoids disk I/O and keeps training and rollout decoupled, at the cost of managing a dedicated communication group.
+
+With PyTorch 2.15 on NVIDIA, set `TORCH_DIST_USE_NCCL2=0` before starting an external trainer to match SGLang's default. If the two sides use different NCCL process-group implementations, weight synchronization can hang.
 
 **Initialize weight update group**
 

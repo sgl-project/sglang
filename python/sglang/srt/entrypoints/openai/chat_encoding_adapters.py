@@ -36,6 +36,8 @@ class NativePrompt(msgspec.Struct, frozen=True, kw_only=True):
     namespace_names: dict[str, tuple[str, str]] = {}
     """The call name of each namespace member, mapped to its namespace and the
     name the request gives it there."""
+    resolved_search_results: dict[int, list[dict[str, Any]]] = {}
+    """Resolved Responses tool definitions by input index, for history storage."""
 
 
 class ChatOutputHooks(msgspec.Struct, frozen=True, kw_only=True):
@@ -130,7 +132,7 @@ class ChatWire(Protocol):
         ...
 
 
-class _OpenAIChatWire:
+class OpenAIChatWire:
     """OpenAI's shape; stateless, so it is also its own per-response object."""
 
     serialization_context = None
@@ -175,7 +177,7 @@ class _OpenAIChatWire:
         return None
 
 
-OPENAI_CHAT_WIRE = _OpenAIChatWire()
+OPENAI_CHAT_WIRE = OpenAIChatWire()
 
 
 def reported_prompt_tokens(meta_info: dict[str, Any], uncounted: int) -> int:
@@ -241,6 +243,7 @@ class NativeRequestEncoder(Protocol):
         thinking: bool,
         effort: Union[str, int, float, None],
         response_schema: Optional[dict[str, Any]],
+        resolved_input_prefix: int = 0,
     ) -> NativePrompt:
         """``body`` carries the request's conversation, tools and, for
         ``tool_choice="none"``, its choice; ``thinking`` and ``effort`` are the
@@ -315,6 +318,7 @@ class NativeTextParser(Protocol):
 ADAPTER_OUTPUT_PARSERS: dict[str, tuple[str, str]] = {
     "dsv4": ("deepseek-v4", "deepseekv4"),
     "dsv41": ("deepseek-v41", "deepseekv41"),
+    "ergo": ("ergo", "ergo"),
 }
 
 
@@ -415,7 +419,7 @@ class ChatEncodingAdapterContext(msgspec.Struct, frozen=True, kw_only=True):
     """Everything a builder may read; a builder takes only what its encoding needs.
 
     Consumers:
-      tokenizer: prompt encoding (Inkling, DeepSeek-V4 / V4.1, Kimi-K3).
+      tokenizer: prompt encoding (Inkling, DeepSeek-V4 / V4.1, Kimi-K3, Ergo).
       reasoning_parser, tool_call_parser, chat_hooks: adapter-owned output parsing.
       hf_config: config-dependent encoding (DeepSeek V4.1 image_token_id, Kimi-K3.1
         effort levels).
@@ -510,6 +514,19 @@ def _build_deepseek_recipe(
     )
 
 
+def _build_ergo(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdapter]:
+    if ctx.tokenizer is None:
+        return None  # --skip-tokenizer-init: the server encodes no chat prompts.
+    from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
+
+    return ErgoChatEncodingAdapter(
+        tokenizer=ctx.tokenizer,
+        reasoning_parser=ctx.reasoning_parser,
+        tool_call_parser=ctx.tool_call_parser,
+        chat_hooks=ctx.chat_hooks,
+    )
+
+
 def _build_ernie55(ctx: ChatEncodingAdapterContext) -> Optional[ChatEncodingAdapter]:
     if ctx.tokenizer is None:
         return None  # --skip-tokenizer-init: the server encodes no chat prompts.
@@ -535,6 +552,7 @@ _BUILDERS: dict[
     "ernie5_5": {"builtin": _build_ernie55},
     "dsv4": {"builtin": _build_deepseek_recipe},
     "dsv41": {"builtin": _build_deepseek_recipe},
+    "ergo": {"builtin": _build_ergo},
 }
 
 

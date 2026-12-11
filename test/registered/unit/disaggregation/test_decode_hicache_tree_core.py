@@ -14,6 +14,8 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.managers.kv_hints import KvHintAction, KvHintsEnvelope
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
 )
@@ -27,10 +29,12 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 
 _MASK = (1 << 64) - 1
@@ -96,6 +100,53 @@ def _decode_probe(page_size, kv_events, batch_exists, consumes_kv_hints=True):
 
 
 class TestDecodeHiCacheTreeCore(CustomTestCase):
+    def test_appended_image_uses_prefills_storage_pages_only_for_same_prefix(self):
+        page = 4
+
+        def request(colors, salt):
+            ids, items = array("q", [7] * page), []
+            for color in colors:
+                start = len(ids)
+                item = MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=torch.tensor([color]),
+                    offsets=[(start, start + 7)],
+                )
+                item.set_pad_value()
+                ids.extend(item.padding_sequence(8))
+                ids.extend([8] * page)
+                items.append(item)
+            req = Req("mm", None, ids, SamplingParams(), cache_salt=salt)
+            req.extend_image_inputs(MultimodalInputs(mm_items=items))
+            return req
+
+        def storage_keys(req):
+            return get_storage_hash_str(
+                RadixKey.from_req(req, req.origin_input_ids), page_size=page
+            )
+
+        source = request([1], "team-a")
+        stored = set(storage_keys(source))
+
+        def batch_exists(keys, info):
+            return next((i for i, k in enumerate(keys) if k not in stored), len(keys))
+
+        recorder = KVCacheEventRecorder(enabled=False, page_size=page)
+        cache, probe = _decode_probe(
+            page, recorder, batch_exists, consumes_kv_hints=False
+        )
+        for colors, tenant, expected in (
+            ([1, 2], "team-a", len(source.origin_input_ids) - page),
+            ([2], "team-a", 0),
+            ([1, 2], "team-b", 0),
+        ):
+            with self.subTest(colors=colors, tenant=tenant):
+                decode = request(colors, tenant)
+                # The harness already owns one local page. Seed the next lookup
+                # from the decode request, not from a saved prefill request.
+                cache.get_last_hash_value = lambda node: storage_keys(decode)[0]
+                self.assertEqual(probe(decode).l3_storage_hit_length, expected)
+
     def test_decode_probe_binds_published_ids_on_a_nonpublishing_rank(self):
         """A rank that publishes no events binds hinted keys to the published IDs."""
         page_size = 4
@@ -148,6 +199,7 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
                     origin_input_ids=tokens,
                     extra_key=extra_key,
                     cache_salt=salt,
+                    _user_cache_salt=salt,
                     kv_hints=_HINT,
                 )
                 cache.get_last_hash_value = lambda node: keys[0]
@@ -172,6 +224,7 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
             origin_input_ids=[0, 1, 2, 3, 4, 5],
             extra_key=None,
             cache_salt=None,
+            _user_cache_salt=None,
         )
         prefix_match = DecodePrefixMatch(
             prefix_indices=torch.tensor([10, 11]),
@@ -215,6 +268,7 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
             cache_request_handle=CacheRequestHandle("req-0", 0),
             origin_input_ids=[0, 1, 2, 3, 4, 5],
             last_node="prealloc",
+            load_back_refusals=0,
         )
         prefix_match = DecodePrefixMatch(
             prefix_indices=torch.tensor([10, 11]),
@@ -241,55 +295,71 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
         self.assertEqual(decode_req.hicache_restored_kv_indices.tolist(), [12, 13])
         tree_cache.lock.assert_called_once_with("restored")
 
-    def test_deferred_load_back_keeps_the_restore_pending(self):
-        rematch = SimpleNamespace(
-            device_prefix_len=2,
-            last_device_node="rematched",
-            best_match_node="anchor",
-            host_hit_length=0,
-        )
-        tree_cache = SimpleNamespace(
-            tree_core=SimpleNamespace(is_eagle=False),
-            match_prefix=Mock(return_value=rematch),
-            init_load_back=Mock(return_value=None),
-            path_device_indices=Mock(),
-            lock=Mock(),
-        )
-        harness = SimpleNamespace(tree_cache=tree_cache)
-        req = SimpleNamespace(
-            rid="req-0",
-            cache_request_handle=CacheRequestHandle("req-0", 0),
-            origin_input_ids=[0, 1, 2, 3, 4, 5],
-            last_node="prealloc",
-        )
-        prefix_match = DecodePrefixMatch(
-            prefix_indices=torch.tensor([10, 11]),
-            l2_host_hit_length=2,
-            l3_storage_hit_length=0,
-            last_device_node="prealloc",
-        )
-        decode_req = SimpleNamespace(
-            req=req,
-            prefix_match=prefix_match,
-            hicache_restore_status=HiCacheRestoreResult.PENDING,
-            hicache_restore_lock=None,
-        )
+    def test_load_back_distinguishes_refusal_from_deferral(self):
+        for prior_refusals in (0, 1):
+            for refused in (False, True):
+                with self.subTest(prior_refusals=prior_refusals, refused=refused):
+                    rematch = SimpleNamespace(
+                        device_prefix_len=2,
+                        last_device_node="rematched",
+                        best_match_node="anchor",
+                        host_hit_length=0,
+                    )
+                    req = SimpleNamespace(
+                        rid="req-0",
+                        cache_request_handle=CacheRequestHandle("req-0", 0),
+                        origin_input_ids=[0, 1, 2, 3, 4, 5],
+                        last_node="prealloc",
+                        load_back_refusals=prior_refusals,
+                    )
 
-        with patch(
-            "sglang.srt.disaggregation.decode_hicache_mixin._req_radix_key",
-            return_value="key",
-        ):
-            queued = DecodeHiCacheTransferMixin._try_hicache_queue_load_back(
-                harness, decode_req
-            )
+                    def init_load_back(params):
+                        if refused:
+                            params.req.load_back_refusals += 1
+                        return None
 
-        self.assertFalse(queued)
-        self.assertEqual(
-            decode_req.hicache_restore_status, HiCacheRestoreResult.PENDING
-        )
-        self.assertIsNone(decode_req.hicache_restore_lock)
-        self.assertEqual(req.last_node, "prealloc")
-        tree_cache.lock.assert_not_called()
+                    tree_cache = SimpleNamespace(
+                        tree_core=SimpleNamespace(is_eagle=False),
+                        match_prefix=Mock(return_value=rematch),
+                        init_load_back=Mock(side_effect=init_load_back),
+                        path_device_indices=Mock(),
+                        lock=Mock(),
+                    )
+                    harness = SimpleNamespace(tree_cache=tree_cache)
+                    prefix_match = DecodePrefixMatch(
+                        prefix_indices=torch.tensor([10, 11]),
+                        l2_host_hit_length=2,
+                        l3_storage_hit_length=0,
+                        last_device_node="prealloc",
+                    )
+                    decode_req = SimpleNamespace(
+                        req=req,
+                        prefix_match=prefix_match,
+                        hicache_restore_status=HiCacheRestoreResult.PENDING,
+                        hicache_restore_lock=None,
+                    )
+
+                    with patch(
+                        "sglang.srt.disaggregation.decode_hicache_mixin._req_radix_key",
+                        return_value="key",
+                    ):
+                        queued = (
+                            DecodeHiCacheTransferMixin._try_hicache_queue_load_back(
+                                harness, decode_req
+                            )
+                        )
+
+                    self.assertFalse(queued)
+                    self.assertEqual(
+                        decode_req.hicache_restore_status,
+                        HiCacheRestoreResult.FAILED
+                        if refused
+                        else HiCacheRestoreResult.PENDING,
+                    )
+                    self.assertIsNone(decode_req.hicache_restore_lock)
+                    self.assertEqual(req.last_node, "prealloc")
+                    tree_cache.path_device_indices.assert_not_called()
+                    tree_cache.lock.assert_not_called()
 
     def test_deferred_load_back_preserves_l3_span_until_queued(self):
         """Deferred restores must retain L3 attribution when a retry succeeds."""
@@ -317,6 +387,7 @@ class TestDecodeHiCacheTreeCore(CustomTestCase):
             cache_request_handle=CacheRequestHandle("req-0", 0),
             origin_input_ids=[0, 1, 2, 3, 4, 5],
             last_node="prealloc",
+            load_back_refusals=0,
             storage_hit_length=0,
             storage_hit_start=None,
         )
