@@ -958,6 +958,7 @@
             "icon": "book-open",
             "pages": [
               "docs/basic_usage/overview",
+              "docs/basic_usage/cli_guide",
               "docs/basic_usage/send_request",
               {
                 "group": "OpenAI-Compatible APIs",
