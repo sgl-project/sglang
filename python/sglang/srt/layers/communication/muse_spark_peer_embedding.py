@@ -2,7 +2,8 @@
 
 At load time each TP rank moves its embedding shard into symmetric memory and maps every peer's, so a lookup reads each
 token's row from the rank that owns it (``kernels/ops/communication/peer_embedding.py``) instead of all-reducing or
-reduce-scattering zero-padded local lookups.
+reduce-scattering zero-padded local lookups. The table is installed as the module's ``peer_lookup``, so every caller of
+the ``VocabParallelEmbedding`` takes it.
 """
 
 from __future__ import annotations
@@ -59,6 +60,8 @@ def make(embed) -> PeerEmbeddingTable | None:
     shard = embed.weight.shape[0]
     fits = (
         embed.weight.dtype == torch.bfloat16
+        and embed.output_dtype in (None, torch.bfloat16)
+        and not embed.use_attn_tp_group
         and idx.num_org_vocab_padding == 0
         and idx.added_vocab_end_index == idx.added_vocab_start_index
         and idx.org_vocab_start_index == group.rank_in_group * shard
@@ -74,5 +77,7 @@ def make(embed) -> PeerEmbeddingTable | None:
         )
         return None
     table = PeerEmbeddingTable(embed, group)
+    # Other callers of the module (the DFlash draft-input embedding) read the table too.
+    embed.peer_lookup = table.lookup
     torch.cuda.empty_cache()
     return table
