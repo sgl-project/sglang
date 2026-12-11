@@ -124,6 +124,11 @@ if _is_cpu and _is_cpu_amx_available:
 # (it holds resized, normalized and patchified copies, then torch.cat's them).
 # Bound each processor call by an estimated byte budget so a request with many
 # or very large images cannot spike GPU memory.
+# hf_config.model_type values that load HF's Qwen3VLProcessor.
+_QWEN3_VL_PROCESSOR_MODEL_TYPES = frozenset(
+    {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "qwen4_exp"}
+)
+
 _PREPROCESS_SOURCE_BYTES_PER_PIXEL = 18
 _PREPROCESS_TARGET_BYTES_PER_PIXEL = 24
 _PREPROCESS_GPU_BUDGET_BYTES = 512 * 1024 * 1024
@@ -333,6 +338,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         for mm_start_idx, modality in vision_start_indices:
             modality_list.append(modality)
             video_tokens = None
+            replaces_wrapper = False
             if modality == Modality.IMAGE:
                 mm_token_num = img_grid_thw[img_idx].prod() // (spatial_merge_size**2)
                 mm_token_id = img_token_id
@@ -344,7 +350,18 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     spatial_merge_size**2
                 )
                 video_tokens = []
-                _current_offset = len(input_ids) + mm_start_idx + 1 - cur_idx
+                # Every frame carries its own vision markers, so HF's Qwen3VLProcessor
+                # replaces the chat template's <|vision_start|><|video_pad|><|vision_end|>
+                # as a whole (transformers < 5.10 and >= 5.25).
+                replaces_wrapper = (
+                    self.model_type in _QWEN3_VL_PROCESSOR_MODEL_TYPES
+                    and prompt[mm_start_idx] == vision_start_token_id
+                    and mm_start_idx + 2 < len(prompt)
+                    and prompt[mm_start_idx + 2] == vision_end_token_id
+                )
+                _current_offset = (
+                    len(input_ids) + mm_start_idx + 1 - cur_idx - replaces_wrapper
+                )
                 # take single frame as one mm_item
                 for frame_idx in range(num_frames):
                     if frame_idx > 0:
@@ -379,14 +396,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 )
                 continue
             assert cur_idx <= mm_start_idx
-            input_ids.extend(prompt[cur_idx : mm_start_idx + 1])
+            input_ids.extend(prompt[cur_idx : mm_start_idx + 1 - replaces_wrapper])
             if modality == Modality.VIDEO:
                 input_ids.extend(video_tokens)
             else:
                 mm_offset_start = len(input_ids)
                 input_ids.extend([mm_token_id] * mm_token_num)
                 offsets.append((mm_offset_start, len(input_ids) - 1))
-            cur_idx = mm_start_idx + 2  # jump to vision_end_id
+            # jump to vision_end_id, or past it when the wrapper is replaced
+            cur_idx = mm_start_idx + 2 + replaces_wrapper
         else:
             input_ids.extend(prompt[cur_idx:])
 

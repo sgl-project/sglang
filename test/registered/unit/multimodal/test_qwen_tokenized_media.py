@@ -336,6 +336,7 @@ def _make_hf_processor(processor_class, patch_size, *, model_type="qwen3_vl"):
             "audio_eos_token": "<|vision_end|>",
         }.items():
             setattr(tokenizer, attr, value)
+            setattr(tokenizer, f"{attr}_id", vocab[value])
         processor_kwargs["feature_extractor"] = WhisperFeatureExtractor(
             feature_size=128
         )
@@ -707,6 +708,15 @@ class TestQwenTokenizedMedia(CustomTestCase):
                     return_tensors="pt",
                     **kwargs,
                 )
+                # The chat template wraps a video in vision_start/end; Qwen3-VL's
+                # processor replaces the wrapper with the frames, Qwen2's keeps it.
+                wrapped_reference = processor._processor(
+                    text="<|vision_start|><|video_pad|><|vision_end|><|im_end|><|video_pad|>",
+                    videos=videos,
+                    add_special_tokens=False,
+                    return_tensors="pt",
+                    **kwargs,
+                )
                 with _ban_text_processing(processor):
                     media = _process_media(
                         processor, videos=videos, video_metadata=metadata
@@ -715,7 +725,18 @@ class TestQwenTokenizedMedia(CustomTestCase):
                         [VIDEO, EOS, VIDEO],
                         _expansion_spec(processor, media),
                     )
+                    wrapped_expanded = expand_token_placeholders(
+                        [START, VIDEO, END, EOS, VIDEO],
+                        _expansion_spec(processor, media),
+                        mm_token_wrappers=processor._core.strategy.mm_token_wrappers,
+                    )
                 self.assertEqual(expanded, reference["input_ids"][0].tolist())
+                self.assertEqual(
+                    wrapped_expanded, wrapped_reference["input_ids"][0].tolist()
+                )
+                self.assertEqual(
+                    wrapped_expanded[0] == START, hf_class is not Qwen3VLProcessor
+                )
                 for key in ("pixel_values_videos", "video_grid_thw"):
                     self.assert_tensor_bytes_equal(media[key], reference[key])
                 for key in ("second_per_grid_ts", "video_second_per_grid"):
@@ -987,6 +1008,59 @@ class TestQwenTokenizedMedia(CustomTestCase):
         self.assert_tensor_bytes_equal(
             rebuilt["feature_attention_mask"], media["feature_attention_mask"]
         )
+
+    def test_precomputed_video_ids_replace_the_template_wrapper_for_qwen3_vl(self):
+        """get_mm_data's IDs for [7 S V E 8 S I E 9]: two frames of four tokens, one image token.
+
+        qwen3_vl      -> [7 | t0 S VVVV E | t1 S VVVV E | 8 S I E 9], as HF's Qwen3VLProcessor
+        cosmos3_omni  -> [7 S | t0 S VVVV E | t1 S VVVV E | E 8 S I E 9], wrapper kept
+        """
+        prompt = [7, START, VIDEO, END, 8, START, IMAGE, END, 9]
+        frames = [
+            [200, START, VIDEO, VIDEO, VIDEO, VIDEO, END],
+            [201, START, VIDEO, VIDEO, VIDEO, VIDEO, END],
+        ]
+        for model_type, expected_ids, expected_offsets in (
+            (
+                "qwen3_vl",
+                [7, *frames[0], *frames[1], 8, START, IMAGE, END, 9],
+                [(3, 6), (10, 13), (17, 17)],
+            ),
+            (
+                "cosmos3_omni",
+                [7, START, *frames[0], *frames[1], END, 8, START, IMAGE, END, 9],
+                [(4, 7), (11, 14), (19, 19)],
+            ),
+        ):
+            with self.subTest(model_type=model_type):
+                processor = object.__new__(QwenVLImageProcessor)
+                processor.model_type = model_type
+                processor.IM_TOKEN_ID = IMAGE
+                processor.VIDEO_TOKEN_ID = VIDEO
+                processor.vision_start_token_id = START
+                processor.vision_end_token_id = END
+                processor._spatial_merge_size = 2
+                processor._processor = SimpleNamespace(
+                    tokenizer=SimpleNamespace(
+                        encode=lambda text, add_special_tokens: [
+                            {"<0.5 seconds>": 200, "<1.5 seconds>": 201}[text]
+                        ]
+                    )
+                )
+                input_ids, offsets, modalities = (
+                    processor.build_input_ids_with_timestamps(
+                        prompt,
+                        None,
+                        torch.tensor([[1, 2, 2]]),
+                        torch.tensor([[2, 4, 4]]),
+                        [[0.5, 1.5]],
+                    )
+                )
+                self.assertEqual(input_ids, expected_ids)
+                self.assertEqual(offsets, expected_offsets)
+                self.assertEqual(
+                    modalities, [Modality.VIDEO, Modality.VIDEO, Modality.IMAGE]
+                )
 
     @patch("sglang.srt.multimodal.qwen_vl_media_processing.is_cpu", return_value=True)
     def test_omni_seconds_per_grid_follow_the_item_fps(self, _is_cpu):

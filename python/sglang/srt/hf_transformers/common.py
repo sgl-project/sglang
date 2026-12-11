@@ -322,15 +322,18 @@ for name, cls in _CONFIG_REGISTRY.items():
         if "already registered" not in err and "already used" not in err:
             logger.warning("Failed to register config %s: %s", name, e)
 
+# `exist_ok=True`: transformers >= 5.26 ships `qwen4` and `qwen4_moe` itself.
+# AutoConfig must keep resolving them to SGLang's aliases, which normalize the
+# checkpoint to `qwen4_exp`. Safe because they reuse the native class names.
 for _qwen4_config_cls in (Qwen4MoeConfig, Qwen4Config):
     try:
-        AutoConfig.register(_qwen4_config_cls.model_type, _qwen4_config_cls)
+        AutoConfig.register(
+            _qwen4_config_cls.model_type, _qwen4_config_cls, exist_ok=True
+        )
     except ValueError as e:
-        err = str(e).lower()
-        if "already registered" not in err and "already used" not in err:
-            logger.warning(
-                "Failed to register config %s: %s", _qwen4_config_cls.model_type, e
-            )
+        logger.warning(
+            "Failed to register config %s: %s", _qwen4_config_cls.model_type, e
+        )
 
 # Cosmos3 (understanding tower) reuses the Qwen3-VL config schema. Register it
 # with AutoConfig only (not `_CONFIG_REGISTRY`), so the nested `text_config` is

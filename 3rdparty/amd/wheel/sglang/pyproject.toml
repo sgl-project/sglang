@@ -63,7 +63,7 @@ runtime_common = [
   "tiktoken",
   "timm==1.0.16",
   "tqdm",
-  "transformers==5.19.0",
+  "transformers==5.27.0",
   "uvicorn",
   "uvloop",
   "xgrammar==0.2.9",
@@ -91,7 +91,7 @@ srt_hip = [
 diffusion_hip = [
   "PyYAML==6.0.1",
   "cloudpickle",
-  "diffusers==0.37.0",
+  "diffusers==0.42.1",
   "imageio==2.36.0",
   "imageio-ffmpeg==0.5.1",
   "moviepy>=2.0.0",
@@ -124,7 +124,7 @@ srt_musa = [
 diffusion_musa = [
   "PyYAML==6.0.1",
   "cloudpickle",
-  "diffusers==0.37.0",
+  "diffusers==0.42.1",
   "imageio==2.36.0",
   "imageio-ffmpeg==0.5.1",
   "moviepy>=2.0.0",
