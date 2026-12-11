@@ -201,14 +201,14 @@ def _flat_distribution(batch_size: int, vocab_size: int) -> torch.Tensor:
 @pytest.mark.skipif(is_hip(), reason="CUDA-only: exercises the flashinfer dispatch")
 @pytest.mark.parametrize("batch_size,vocab_size", [(256, 128256)])
 def test_top_p_renorm_probs_is_deterministic(batch_size, vocab_size):
-    """Repeated calls on the same input return bit-identical output."""
+    """Repeated calls on the same input return bit-identical output, on every
+    rank layout: top-p takes the deterministic search unconditionally."""
     probs = _flat_distribution(batch_size, vocab_size)
     top_p = torch.full((batch_size,), 0.95, device="cuda:0")
-    ref = top_p_renorm_prob(probs, top_p, deterministic=True)
+    ref = top_p_renorm_prob(probs, top_p)
     for _ in range(30):
-        out = top_p_renorm_prob(probs, top_p, deterministic=True)
+        out = top_p_renorm_prob(probs, top_p)
         assert torch.equal(out, ref), "top_p_renorm_prob output changed between calls"
-    # the default path on a multi-rank config must reach the same kernel
     with get_context().override_server_args(tp_size=2):
         assert torch.equal(top_p_renorm_prob(probs, top_p), ref)
 
