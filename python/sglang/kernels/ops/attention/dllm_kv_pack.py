@@ -30,7 +30,7 @@ def _pack_kv(
     VBH: tl.constexpr,
     TILE: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(1)
     qs = tl.load(QO + row).to(tl.int64)
     qe = tl.load(QO + row + 1).to(tl.int64)
     ps = tl.load(KI + row).to(tl.int64)
@@ -38,7 +38,7 @@ def _pack_kv(
     prefix = pe - ps
     length = prefix + qe - qs
     start = ps + qs
-    offsets = tl.program_id(1).to(tl.int64) * TILE + tl.arange(0, TILE)
+    offsets = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
     token, head, channel = offsets // (H * D), offsets // D % H, offsets % D
     slot = tl.load(IDS + ps + token, token < prefix, other=0).to(tl.int64)
     kp = tl.load(KB + slot * KBS + head * KBH + channel, token < prefix, other=0)
@@ -60,15 +60,15 @@ def _pack_kv(
     tl.store(
         VD + start * H * D + offsets, tl.where(token < prefix, vp, vc), token < length
     )
-    if tl.program_id(1) == 0:
+    if tl.program_id(0) == 0:
         tl.store(CU + row, start)
-        if row == tl.num_programs(0) - 1:
+        if row == tl.num_programs(1) - 1:
             tl.store(CU + row + 1, pe + qe)
 
 
 def pack_prefix_current(k, v, kb, vb, qo, ki, ids, kd, vd, cu, max_length):
     h, d = k.shape[1:]
-    _pack_kv[(qo.numel() - 1, triton.cdiv(max_length * h * d, 1024))](
+    _pack_kv[(triton.cdiv(max_length * h * d, 1024), qo.numel() - 1)](
         k,
         v,
         kb,
