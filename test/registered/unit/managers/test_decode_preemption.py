@@ -12,7 +12,7 @@ from sglang.srt.managers.decode_preemption import (
     plan_decode_preemption,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, preempt_decode
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
@@ -341,7 +341,9 @@ class TestPreemptDecodeRelease(CustomTestCase):
         with patch.object(
             request_retirer, "release_kv_cache", side_effect=_release
         ) as rel:
-            preempted = batch.preempt_decode((1,), retirer)
+            preempted = preempt_decode(
+                batch=batch, indices=(1,), request_retirer=retirer
+            )
         rel.assert_called_once_with(victim, tree_cache, checkpoint=True)
         self.assertEqual(preempted, [victim])
         batch.filter_batch.assert_called_once_with(keep_indices=[0])

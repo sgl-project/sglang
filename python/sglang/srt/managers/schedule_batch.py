@@ -424,6 +424,24 @@ def retract_decode(
     return retracted_reqs, new_estimate_ratio, reqs_to_abort
 
 
+def preempt_decode(
+    *, batch: ScheduleBatch, indices: Tuple[int, ...], request_retirer: RequestRetirer
+) -> List[Req]:
+    """Release the requests at ``indices`` into the radix tree so they resume
+    from their cached KV, and drop them from the batch; returns them in index
+    order."""
+    drop = set(indices)
+    preempted = [batch.reqs[i] for i in sorted(drop)]
+    for req in preempted:
+        request_retirer.retract(
+            req, evict_for_req_count=0, offload_kv=False, checkpoint=True
+        )
+    batch.filter_batch(
+        keep_indices=[i for i in range(len(batch.reqs)) if i not in drop]
+    )
+    return preempted
+
+
 def token_id_rows_for_extend(
     rows: List[List[int]],
     *,
@@ -1598,23 +1616,6 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             requests=requests,
             spec_algorithm=self.spec_algorithm,
         )
-
-    def preempt_decode(
-        self, indices: Tuple[int, ...], request_retirer: RequestRetirer
-    ) -> List[Req]:
-        """Release the requests at ``indices`` into the radix tree so they
-        resume from their cached KV, and drop them from the batch; returns them
-        in index order."""
-        drop = set(indices)
-        preempted = [self.reqs[i] for i in sorted(drop)]
-        for req in preempted:
-            request_retirer.retract(
-                req, evict_for_req_count=0, offload_kv=False, checkpoint=True
-            )
-        self.filter_batch(
-            keep_indices=[i for i in range(len(self.reqs)) if i not in drop]
-        )
-        return preempted
 
     def prepare_encoder_info_decode(self):
         # Reset the encoder cached status
