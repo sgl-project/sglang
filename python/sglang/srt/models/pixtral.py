@@ -34,6 +34,7 @@ from sglang.kernels.ops.attention.vision_rope import (
 )
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
+    FLASHINFER_WORKSPACE_SIZE_BYTES,
     VisionAttention,
     VisionAttentionMetadata,
     default_mm_attention_backend,
@@ -64,7 +65,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.models.mistral import MistralForCausalLMMistralFormat
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.models.mistral_large_4 import MistralLarge4ForCausalLM
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
 from sglang.srt.utils import get_device_capability, is_cuda, is_hip
 
 _is_cuda = is_cuda()
@@ -610,6 +611,14 @@ class VisionTransformer(nn.Module):
         return out.unsqueeze(0)
 
 
+def _allocate_vision_workspace() -> Optional[torch.Tensor]:
+    if get_mm().mm_attention_backend == "flashinfer_cudnn":
+        return torch.empty(
+            FLASHINFER_WORKSPACE_SIZE_BYTES, dtype=torch.uint8, device="cuda"
+        )
+    return None
+
+
 def _prepare_pixtral_vision_attention_metadata(
     seqlens: list[int], layers: nn.ModuleList, device: torch.device
 ):
@@ -750,6 +759,7 @@ class PixtralHFTransformerBlock(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         *,
         prefix: str = "",
+        workspace_buffer: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
 
@@ -770,6 +780,7 @@ class PixtralHFTransformerBlock(nn.Module):
         # Use SGLang's VisionAttention instead of vLLM's PixtralHFAttention
         self.attention = VisionAttention(
             embed_dim=config.hidden_size,
+            workspace_buffer=workspace_buffer,
             num_heads=num_attention_heads,
             projection_size=projection_size,
             use_qkv_parallel=True,
@@ -946,9 +957,8 @@ def _apply_pixtral_rotary_emb(
 
 
 def _native_qkv_backend() -> Optional[str]:
-    # FA3, FA4 and aiter take fp16/bf16 only, and the Triton kernel's fp32 dots run in
-    # TF32 (xf32 on gfx94x); an fp32 model keeps SDPA unless Triton's dots are fp32-exact
-    # (gfx90a has no xf32) or TF32 is allowed.
+    # FA3, FA4 and aiter require half precision. Triton uses TF32 for fp32 dots
+    # on devices that support it, including xf32 on gfx94x.
     if torch.get_default_dtype() != torch.float32:
         return None
     default = default_mm_attention_backend()
@@ -962,7 +972,11 @@ def _native_qkv_backend() -> Optional[str]:
 
 class TransformerBlock(nn.Module):
     def __init__(
-        self, args: VisionEncoderArgs, layer_id: int = 0, fuse_final_ar: bool = False
+        self,
+        args: VisionEncoderArgs,
+        layer_id: int = 0,
+        fuse_final_ar: bool = False,
+        workspace_buffer: Optional[torch.Tensor] = None,
     ):
         super().__init__()
         parallel = get_parallel()
@@ -972,6 +986,7 @@ class TransformerBlock(nn.Module):
             embed_dim=args.hidden_size,
             num_heads=args.num_attention_heads,
             qkv_backend=_native_qkv_backend(),
+            workspace_buffer=workspace_buffer,
             projection_size=args.hidden_size,
             use_qkv_parallel=True,
             dropout=0.0,
@@ -1047,11 +1062,13 @@ class Transformer(nn.Module):
     def __init__(self, args: VisionEncoderArgs, fuse_final_ar: bool = False):
         super().__init__()
         self.layers = torch.nn.ModuleList()
+        workspace_buffer = _allocate_vision_workspace()
         for layer_id in range(args.num_hidden_layers):
             self.layers.append(
                 TransformerBlock(
                     args,
                     layer_id=layer_id,
+                    workspace_buffer=workspace_buffer,
                     fuse_final_ar=(
                         fuse_final_ar and layer_id == args.num_hidden_layers - 1
                     ),
@@ -1112,11 +1129,13 @@ class PixtralHFTransformer(nn.Module):
         if num_hidden_layers_override is not None:
             num_hidden_layers = num_hidden_layers_override
 
+        workspace_buffer = _allocate_vision_workspace()
         self.layers = nn.ModuleList(
             [
                 PixtralHFTransformerBlock(
                     config=config,
                     layer_id=layer_idx,
+                    workspace_buffer=workspace_buffer,
                     quant_config=quant_config,
                     prefix=f"{prefix}.layers.{layer_idx}",
                 )
