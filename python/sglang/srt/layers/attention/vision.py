@@ -1134,6 +1134,39 @@ QKV_BACKEND_IMPL = {
 STRIDED_QKV_BACKENDS = frozenset({"fa3", "fa4", "triton_attn", "amx_attn"})
 
 
+def _apply_rotary_pos_emb_eager(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """`apply_rotary_pos_emb_native_eager`'s arithmetic, bit for bit, for the eager
+    rotary of this layer. A local copy, because the compiled rotary that text models
+    use traces the shared one."""
+    cos = cos.unsqueeze(1).float()
+    sin = sin.unsqueeze(1).float()
+    # q's float copy is freed before k's is made, so only one is alive at a time
+    return _rotate_in_float(q, cos, sin), _rotate_in_float(k, cos, sin)
+
+
+def _rotate_in_float(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    x_float = x.float()
+    # rotate_half's halves as one view op instead of two slices (head sizes are even)
+    first, second = x_float.chunk(2, dim=-1)
+    return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
+
+
+class VisionAttentionBackend(nn.Module):
+    """A caller-owned kernel passed to `VisionAttention` as `qkv_backend`.
+
+    VisionAttention calls `forward(q, k, v, cu_seqlens=, attention_mask=,
+    forward_metadata=)` with q/k/v as [tokens, head, head_size] and the caller's
+    `forward_metadata` as given; server args never replace it.
+    """
+
+    # True when forward reads q/k/v through strides, like STRIDED_QKV_BACKENDS.
+    accepts_strided_qkv: bool = False
+
+
 class VisionAttention(nn.Module):
     r"""
         Multi-headed attention without any cache, mostly used for multimodal transformers.
@@ -1144,6 +1177,9 @@ class VisionAttention(nn.Module):
         softmax_in_single_precision (bool, default to False):
             if ``True``, the softmax will be performed in single-precision
             Otherwise, it will be performed in half-precision
+        packed_input (bool, default to False): if ``True``, ``x`` is
+            ``[tokens, embed_dim]``; the projections run on it as given and
+            forward returns ``[tokens, embed_dim]``.
 
     """
 
@@ -1155,7 +1191,7 @@ class VisionAttention(nn.Module):
         use_qkv_parallel: bool,
         num_kv_heads: Optional[int] = None,
         head_dim: Optional[int] = None,
-        qkv_backend: Optional[str] = None,
+        qkv_backend: Optional[str | VisionAttentionBackend] = None,
         quant_config: Optional[QuantizationConfig] = None,
         dropout: float = 0.0,
         softmax_in_single_precision: bool = False,
@@ -1178,9 +1214,15 @@ class VisionAttention(nn.Module):
         workspace_buffer: Optional[torch.Tensor] = None,
         use_sink: bool = False,
         window_size: Tuple[int, int] = (-1, -1),
+        eager_rotary: bool = False,
+        packed_input: bool = False,
         **kwargs,
     ):
         super().__init__()
+        self.eager_rotary = eager_rotary
+        # read once, as the models that build ViT CUDA graphs read it at init
+        self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        self.packed_input = packed_input
         self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.tp_rank = 0 if use_data_parallel else get_parallel().attn_tp_rank
         self.dropout = dropout
@@ -1216,29 +1258,36 @@ class VisionAttention(nn.Module):
                 self.head_size, layer_norm_eps
             )
 
-        # Select attention backend via a unified method
-        _passed_backend = qkv_backend
-        qkv_backend = self._determine_attention_backend(_passed_backend)
-        if _passed_backend is None and get_mm().mm_attention_backend is None:
-            print_info_once(f"Multimodal attention backend not set. Use {qkv_backend}.")
-        print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
-
-        self.qkv_backend_name: str = qkv_backend
-
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
-        self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
-            head_dim=self.head_size,
-            num_heads=self.num_attention_heads_per_partition,
-            num_kv_heads=self.num_attention_kv_heads_per_partition,
-            dropout=dropout,
-            flatten_batch=flatten_batch,
-            softmax_in_single_precision=softmax_in_single_precision,
-            softmax_scale=softmax_scale,
-            use_data_parallel=use_data_parallel,
-            workspace_buffer=workspace_buffer,
-        )
+        self._caller_owned_backend = isinstance(qkv_backend, VisionAttentionBackend)
+        if self._caller_owned_backend:
+            self.qkv_backend_name: str = type(qkv_backend).__name__
+            self.qkv_backend = qkv_backend
+            backend_accepts_strided_qkv = qkv_backend.accepts_strided_qkv
+        else:
+            _passed_backend = qkv_backend
+            qkv_backend = self._determine_attention_backend(_passed_backend)
+            if _passed_backend is None and get_mm().mm_attention_backend is None:
+                print_info_once(
+                    f"Multimodal attention backend not set. Use {qkv_backend}."
+                )
+            print_info_once(f"Using {qkv_backend} as multimodal attention backend.")
+
+            self.qkv_backend_name = qkv_backend
+            backend_accepts_strided_qkv = qkv_backend in STRIDED_QKV_BACKENDS
+            self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
+                head_dim=self.head_size,
+                num_heads=self.num_attention_heads_per_partition,
+                num_kv_heads=self.num_attention_kv_heads_per_partition,
+                dropout=dropout,
+                flatten_batch=flatten_batch,
+                softmax_in_single_precision=softmax_in_single_precision,
+                softmax_scale=softmax_scale,
+                use_data_parallel=use_data_parallel,
+                workspace_buffer=workspace_buffer,
+            )
 
         self.use_qkv_parallel = use_qkv_parallel
         # `qkv_proj` writes q, k and v interleaved into a single buffer, so slicing
@@ -1250,10 +1299,13 @@ class VisionAttention(nn.Module):
         # model-supplied position embedding appliers, which reshape q/k freely.
         self.pass_strided_qkv = (
             use_qkv_parallel
-            and self.qkv_backend_name in STRIDED_QKV_BACKENDS
+            and backend_accepts_strided_qkv
             and not qk_normalization
             and customized_position_embedding_applier is None
         )
+        self._qkv_split_sizes = [self.q_size, self.kv_size, self.kv_size]
+        # q, k and v are equal thirds of the projection, so one view separates them
+        self._qkv_unbind = self.q_size == self.kv_size
         if use_qkv_parallel:
             self.qkv_proj = QKVParallelLinear(
                 hidden_size=embed_dim,
@@ -1298,6 +1350,8 @@ class VisionAttention(nn.Module):
         self.workspace_buffer = workspace_buffer
         self.aux_stream = aux_stream
         self.ln_events = [torch.cuda.Event(), torch.cuda.Event()] if aux_stream else []
+        # read once: forward runs per layer, and this setting is fixed for the server
+        self._rl_on_policy_target = self._uses_rl_on_policy_target()
 
         self.window_size = window_size
         if use_sink:
@@ -1313,6 +1367,37 @@ class VisionAttention(nn.Module):
         else:
             self.sinks = None
 
+        # Layers with nothing between the QKV-parallel projection and the backend
+        # but per-head qk-norm and rotary take `_forward_fast`: the same kernels,
+        # without `forward`'s per-call layout handling. Backends that read back to
+        # the host on every call keep main's code: sdpa (`cu_seqlens.tolist()`)
+        # and FlashInfer cuDNN (its bounds check).
+        self._fast_qkv_parallel = (
+            use_qkv_parallel
+            and not qk_normalization
+            and customized_position_embedding_applier is None
+            and self.sinks is None
+            and not self._rl_on_policy_target
+            and not isinstance(
+                self.qkv_backend, (VisionSdpaAttention, VisionFlashInferAttention)
+            )
+        )
+        assert self._fast_qkv_parallel or not (
+            packed_input or eager_rotary or self._caller_owned_backend
+        ), (
+            "packed_input, eager_rotary and a caller-owned backend need a QKV-parallel "
+            "layer without qk_normalization, a position embedding applier, sinks or "
+            "an RL on-policy target, and a backend other than sdpa or FlashInfer cuDNN"
+        )
+
+    @staticmethod
+    def _uses_rl_on_policy_target() -> bool:
+        # Diffusion also uses this layer, without publishing SRT execution settings.
+        return (
+            get_context().is_config_namespace_published("exec")
+            and get_exec().deterministic.rl_on_policy_target is not None
+        )
+
     def _init_qk_norm(
         self, norm_dim: int, eps: float, var_hidden_size: Optional[int] = None
     ):
@@ -1321,7 +1406,7 @@ class VisionAttention(nn.Module):
                 weight_dtype=torch.float32,
                 cast_x_before_out_mul=True,
             )
-            if get_exec().deterministic.rl_on_policy_target is not None
+            if self._uses_rl_on_policy_target()
             else {}
         )
         q_norm = RMSNorm(
@@ -1460,6 +1545,17 @@ class VisionAttention(nn.Module):
         Returns:
              [s, b, head * head_size]
         """
+        if self._fast_qkv_parallel:
+            return self._forward_fast(
+                x,
+                cu_seqlens,
+                position_embeddings,
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+                attention_mask,
+                forward_metadata,
+                kwargs,
+            )
         if x.dim() == 2:
             x = x.unsqueeze(0)
         assert x.dim() == 3, x.shape
@@ -1637,4 +1733,90 @@ class VisionAttention(nn.Module):
             # [s, b, h * head_size] --> [b, s, h * head_size]
             output = output.view(bsz, s, -1)
 
+        return output
+
+    def _forward_fast(
+        self,
+        x: torch.Tensor,
+        cu_seqlens: Optional[torch.Tensor],
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        rotary_pos_emb_cos: Optional[torch.Tensor],
+        rotary_pos_emb_sin: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        forward_metadata: Optional[VisionAttentionMetadata],
+        kwargs: dict,
+    ) -> torch.Tensor:
+        """`forward` for the layers `_fast_qkv_parallel` selects: the kernels
+        `forward` launches for them, without its per-call layout handling."""
+        if self.packed_input:
+            bsz, s = 1, x.shape[0]
+        else:
+            if x.dim() == 2:
+                x = x.unsqueeze(0)
+            bsz, s, _ = x.shape
+        tokens = bsz * s
+        head = self.num_attention_heads_per_partition
+        qkv, _ = self.qkv_proj(x)
+        if self._qkv_unbind:
+            # the views split_with_sizes + reshape would give, from one view op
+            q, k, v = qkv.view(tokens, 3, head, self.head_size).unbind(1)
+        else:
+            kv_head = self.num_attention_kv_heads_per_partition
+            q, k, v = qkv.split_with_sizes(self._qkv_split_sizes, dim=-1)
+            q = q.reshape(tokens, head, -1)
+            k = k.reshape(tokens, kv_head, -1)
+            v = v.reshape(tokens, kv_head, -1)
+        if not self.pass_strided_qkv:
+            q = q.contiguous()
+            k = k.contiguous()
+            v = v.contiguous()
+        if self.qk_normalization_by_head_size:
+            q, k = self._apply_qk_norm_head_size(q, k)
+
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+        else:
+            cos, sin = rotary_pos_emb_cos, rotary_pos_emb_sin
+        if cos is not None and sin is not None:
+            if cos.size(-1) * 2 == self.head_size:
+                cos = torch.cat([cos, cos], dim=-1)
+                sin = torch.cat([sin, sin], dim=-1)
+            # see forward for why ViT CUDA graphs take the eager rotary
+            rotary_fn = (
+                _apply_rotary_pos_emb_eager
+                if self._rotary_eager
+                else apply_rotary_pos_emb
+            )
+            q, k = rotary_fn(q, k, cos, sin)
+
+        if self._caller_owned_backend:
+            output = self.qkv_backend.forward(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+            )
+        else:
+            output = self.qkv_backend.forward(
+                q=q,
+                k=k,
+                v=v,
+                bsz=bsz,
+                seq_len=s,
+                cu_seqlens=cu_seqlens,
+                attention_mask=attention_mask,
+                forward_metadata=forward_metadata,
+                sequence_lengths=kwargs.get("sequence_lengths"),
+                max_seqlen=kwargs.get("max_seqlen"),
+                output_ws=kwargs.get("output_ws"),
+                softmax_scale=self.softmax_scale,
+                window_size=(-1, -1),
+                s_aux=None,
+            )
+        if self.packed_input:
+            output, _ = self.proj(output.reshape(s, -1))
+        else:
+            output, _ = self.proj(output.reshape(bsz, s, -1))
         return output
