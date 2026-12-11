@@ -1106,6 +1106,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params = set()
 
+        weights = (
+            (name, tensor)
+            for name, tensor in weights
+            if name.startswith(DeepseekV4ForCausalLMDSpark._DSPARK_WEIGHT_PREFIX)
+        )
         weights = _dequant_fp8_wo_a_streaming(weights)
         n_routed_experts = _dspark_stage_config(self.config).n_routed_experts
 
