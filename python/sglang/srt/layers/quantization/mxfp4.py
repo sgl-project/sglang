@@ -432,11 +432,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # MoE runner, so it needs the same unpadded checkpoint layout and
         # DeepGEMM scale preparation even when the runner is flashinfer_mxfp4.
         self.use_mega_moe = get_moe_a2a_backend().is_megamoe()
-        # The MXFP4 Marlin kernel sums the weighted expert outputs without
-        # routed_scaling_factor, so top-k folds it in, as in Mxfp4MarlinMoEMethod.
+        # The MXFP4 Marlin and FlashInfer runners never apply routed_scaling_factor,
+        # so top-k folds it in, as in Mxfp4MarlinMoEMethod and the FlashInfer
+        # MXFP4 methods.
         self.fuse_routed_scaling_factor_in_topk = (
-            self.use_marlin and not self.use_mega_moe
-        )
+            self.use_marlin or self.use_flashinfer
+        ) and not self.use_mega_moe
         (
             self.use_deepgemm_mxfp4_w4a16_valu,
             self.use_deepgemm_mxfp4_w4a16_mma,

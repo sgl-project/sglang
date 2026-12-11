@@ -677,8 +677,9 @@ class TestKtRoutedScaling(CustomTestCase):
                     scale = self.ROUTED_SCALING_FACTOR if apply_scale else 1.0
                     torch.testing.assert_close(output, kernel_out * scale)
 
-    def test_mxfp4_marlin_folds_the_scale_into_topk(self):
-        """The MXFP4 Marlin kernel never applies the factor, so top-k must."""
+    def test_mxfp4_marlin_and_flashinfer_fold_the_scale_into_topk(self):
+        """The MXFP4 Marlin and FlashInfer runners never apply the factor, so
+        top-k must."""
         from sglang.srt.layers.moe.fused_moe_triton.layer import (
             _fuses_routed_scaling_factor_in_topk,
         )
@@ -687,8 +688,12 @@ class TestKtRoutedScaling(CustomTestCase):
         cases = [
             (MoeRunnerBackend.MARLIN, MoeA2ABackend.NONE, True),
             (MoeRunnerBackend.MARLIN, MoeA2ABackend.MEGAMOE, False),
+            (MoeRunnerBackend.FLASHINFER_MXFP4, MoeA2ABackend.NONE, True),
+            (MoeRunnerBackend.FLASHINFER_MXFP4, MoeA2ABackend.MEGAMOE, False),
             (MoeRunnerBackend.TRITON, MoeA2ABackend.NONE, False),
         ]
+        # The FlashInfer MXFP4 method picks its kernel from the GPU at init.
+        sm100 = SimpleNamespace(is_sm100=True, is_sm120=False, is_sm90=False)
         for runner_backend, a2a_backend, expected in cases:
             with (
                 self.subTest(runner=runner_backend, a2a=a2a_backend),
@@ -697,6 +702,7 @@ class TestKtRoutedScaling(CustomTestCase):
                     mxfp4, "get_moe_runner_backend", return_value=runner_backend
                 ),
                 patch.object(mxfp4, "get_moe_a2a_backend", return_value=a2a_backend),
+                patch.object(mxfp4, "get_platform", return_value=sm100),
             ):
                 method = mxfp4.Mxfp4MoEMethod(prefix="")
                 wrapped = self._wrap(method)
