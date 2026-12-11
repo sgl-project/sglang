@@ -468,7 +468,7 @@ async def process_sample(
             session, api_url, args.model, image_b64, text_prompt, args.request_timeout
         )
 
-        if ocr_text.startswith("ERROR:"):
+        if latency < 0:
             _log_sample_error(label, ocr_text, args.debug)
             return {"error": ocr_text, "test_results": [], "passed": 0, "total": 0}
 
