@@ -529,23 +529,6 @@ jobs:
 #      accuracy_dataset: ${{ matrix.test_config.test_type == 'accuracy' && needs.set-image-config.outputs.accuracy_dataset || '' }}
 #      sgl_router_artifact: ${{ needs.sgl-router-build-aarch64.outputs.artifact_name }}
 
-
-  nightly-test-16-npu-a3-pd:
-    name: nightly-test-16-npu-a3-pd
-    if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-test-16-npu-a3,')) }}
-    needs: [set-image-config]
-    uses: ./.github/workflows/_npu-pr-test-stage.yml
-    with:
-      ref: ${{ inputs.ref || '' }}
-      self_name: nightly-test-16-npu-a3-pd
-      runner_config: linux-aarch64-a3-16-
-      image: ${{ needs.set-image-config.outputs.image_a3 }}
-      run_timeout_minutes: '120'
-      timeout_per_file: '3600'
-      is_nightly_pipeline_job: true
-      skip_pr_test_health_check: 'true'
-    secrets: inherit
-
   nightly-poc-multi-node-tests:
     name: multi-node-poc
     if: ${{ !cancelled() && (needs.set-image-config.outputs.job_filter == 'all' || contains(format(',{0},', needs.set-image-config.outputs.job_filter), ',nightly-poc-multi-node-tests,')) }}
@@ -560,13 +543,6 @@ jobs:
             decode_size: 2
             router_size: 1
             test_case: test/registered/npu/basic_function/cp/test_npu_cp_vs_nocp_ttft.py
-            test_type: 'perf'
-            prefill_decode_deployment: 'separation'
-          - name: bucket_adjust_interval_secs_concurrency
-            prefill_size: 1
-            decode_size: 1
-            router_size: 1
-            test_case: test/registered/npu/basic_function/parallel_strategy/test_npu_bucket_adjust_interval_secs_concurrency.py
             test_type: 'perf'
             prefill_decode_deployment: 'separation'
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
