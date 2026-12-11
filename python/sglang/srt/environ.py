@@ -1628,6 +1628,9 @@ class Envs:
     # ragged-aware launch). HIP only (ignored elsewhere), and used only when it
     # launches fewer tiles than the legacy grid; 0 turns it off.
     SGLANG_TRITON_COMPACT_EXTEND_ATTENTION = EnvBool(True)
+    # Triton backend on gfx942: run speculative target-verify (topk=1) through the
+    # split-KV verify kernel, as on gfx950 and CUDA, instead of extend attention.
+    SGLANG_ROCM_GFX942_SPLITKV_VERIFY = EnvBool(False)
     # Raise if Triton loads a kernel after the engine starts serving. This
     # verifies that startup warmup covers every kernel specialization used at
     # serving time.
