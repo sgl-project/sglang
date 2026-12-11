@@ -1,9 +1,14 @@
 """SGLang engine entry point with simulator-aware worker processes."""
 
+from contextlib import ExitStack
+from unittest.mock import patch
+
 from sglang_simulator.simulation.sglang.hook_bootstrap import (
     install_simulator_runtime_hooks,
+    run_simulator_data_parallel_controller_process,
     run_simulator_detokenizer_process,
     run_simulator_scheduler_process,
+    run_simulator_scheduler_with_init_pipe,
 )
 
 install_simulator_runtime_hooks()
@@ -17,6 +22,25 @@ class SGLangSimulationEngine(Engine):
 
     run_scheduler_process_func = staticmethod(run_simulator_scheduler_process)
     run_detokenizer_process_func = staticmethod(run_simulator_detokenizer_process)
+
+    @classmethod
+    def _launch_scheduler_processes(cls, *args, **kwargs):
+        from sglang.srt.entrypoints import engine
+
+        with ExitStack() as patches:
+            for name, target in (
+                (
+                    "run_data_parallel_controller_process",
+                    run_simulator_data_parallel_controller_process,
+                ),
+                (
+                    "run_scheduler_process_with_init_pipe",
+                    run_simulator_scheduler_with_init_pipe,
+                ),
+            ):
+                if hasattr(engine, name):
+                    patches.enter_context(patch.object(engine, name, target))
+            return super()._launch_scheduler_processes(*args, **kwargs)
 
     def __init__(self, **kwargs):
         from msgspec.structs import asdict
