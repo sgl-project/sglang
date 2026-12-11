@@ -890,7 +890,7 @@ export const agentx = {
        {
         "args": {
          "--hicache-size": ["160"],
-         "--dense-dwdp-size": ["8"],
+         "--kda-dwdp-size": ["8"],
          "--mamba-max-states-per-path": ["2"],
          "--shared-experts-tp-size": ["1"]
         },
@@ -904,7 +904,7 @@ export const agentx = {
        {
         "args": {
          "--hicache-size": ["160"],
-         "--dense-dwdp-size": ["8"],
+         "--kda-dwdp-size": ["8"],
          "--mamba-max-states-per-path": ["2"],
          "--shared-experts-tp-size": ["1"]
         },
@@ -1138,7 +1138,7 @@ export const agentx = {
          "--enable-dp-lm-head": [],
          "--expert-parallel-size": ["8"],
          "--hicache-size": ["150"],
-         "--dense-dwdp-size": ["4"],
+         "--kda-dwdp-size": ["4"],
          "--mamba-full-memory-ratio": ["0.86"],
          "--mem-fraction-static": ["0.875"],
          "--moe-a2a-backend": ["megamoe"],
