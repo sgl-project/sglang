@@ -335,6 +335,7 @@ class Req(ReqDllmMixin):
         stream: bool = False,
         origin_input_ids_unpadded: Optional[array[int]] = None,
         lora_id: Optional[str] = None,
+        lora_shares_kv_cache: bool = False,
         input_embeds: Optional[List[List[float]]] = None,
         positional_embed_overrides: Optional[PositionalEmbeds] = None,
         token_type_ids: List[int] = None,
@@ -470,7 +471,10 @@ class Req(ReqDllmMixin):
         )
 
         # Extra key for caller-defined request classification.
-        if lora_id is not None:
+        # Adapters that only modify `lm_head` produce identical hidden states,
+        # KV caches, and recurrent/Mamba states as the base model, so they share
+        # the base prefix namespace while keeping `self.lora_id` for output logits.
+        if lora_id is not None and not lora_shares_kv_cache:
             extra_key = (
                 extra_key or ""
             ) + lora_id  # lora_id is concatenated to the extra key
@@ -492,6 +496,7 @@ class Req(ReqDllmMixin):
         self.media_prefix_enabled = False
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
         self.lora_id = lora_id
+        self.lora_shares_kv_cache = lora_shares_kv_cache
         self.routing_key = routing_key
 
         # Lazy extra buffer + spec: False when the finishing verify wrote the

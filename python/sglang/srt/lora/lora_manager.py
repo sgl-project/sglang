@@ -315,6 +315,13 @@ class LoRAManager:
             },
         )
 
+    def is_lm_head_only_lora(self, lora_id: Optional[str]) -> bool:
+        """Fail-closed check for whether a loaded adapter only modifies `lm_head`."""
+        if lora_id is None:
+            return False
+        config = self.configs.get(lora_id)
+        return bool(config is not None and config.is_lm_head_only())
+
     def load_lora_adapter(self, lora_ref: LoRARef) -> LoRAUpdateOutput:
         logger.info(
             f"LoRA adapter loading starts: {lora_ref}. "

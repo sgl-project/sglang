@@ -3726,6 +3726,10 @@ class Scheduler(
         # The default event format namespaces only named LoRA keys, so a rank
         # that binds hinted storage keys to event IDs needs the name as well,
         # as does every shard describing pages for backend-owned events.
+        # Adapters sharing base KV/Mamba state must stay in the base event
+        # namespace rather than relabeling shared base prefixes.
+        if getattr(req, "lora_shares_kv_cache", False):
+            return
         if (
             self.kv_events_publisher.enable_kv_cache_events
             or self.kv_events_publisher.storage_publishes_kv_events
@@ -3779,10 +3783,24 @@ class Scheduler(
         mm_inputs.release_features()
         req.multimodal_inputs = None
 
+    def _lora_shares_kv_cache(self, lora_id: Optional[str]) -> bool:
+        if lora_id is None:
+            return False
+        lora_manager = getattr(
+            getattr(self.tp_worker, "model_runner", None), "lora_manager", None
+        )
+        return bool(
+            lora_manager is not None and lora_manager.is_lm_head_only_lora(lora_id)
+        )
+
     def _create_generation_req(
         self, recv_req: TokenizedGenerateReqInput, *args, **kwargs
     ) -> Req:
         """Extension point for request-local state, including session requests."""
+        kwargs.setdefault(
+            "lora_shares_kv_cache",
+            self._lora_shares_kv_cache(kwargs.get("lora_id")),
+        )
         return Req(*args, **kwargs)
 
     def handle_generate_request(
@@ -4750,6 +4768,7 @@ class Scheduler(
             dimensions=recv_req.dimensions,
             encoding_format=recv_req.encoding_format,
             lora_id=recv_req.lora_id,
+            lora_shares_kv_cache=self._lora_shares_kv_cache(recv_req.lora_id),
             http_worker_ipc=recv_req.http_worker_ipc,
             time_stats=recv_req.time_stats,
             return_pooled_hidden_states=recv_req.return_pooled_hidden_states,
