@@ -31,9 +31,6 @@ from sglang.srt.runtime_context import get_parallel, get_spec
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-    from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
-        EAGLEDraftCudaGraphRunner,
-    )
 
 # the draft model's entries
 DRAFT_ENTRIES = ("draft_loop", "draft_extend", "begin_draft_round")
@@ -66,17 +63,6 @@ class EagleDraftRuntime:
         stock: Callable[[], tuple],
     ) -> tuple:
         return stock()
-
-    def replay_draft_graph(
-        self,
-        *,
-        runner: EAGLEDraftCudaGraphRunner,
-        batch: ScheduleBatch,
-        forward_batch: ForwardBatch,
-        can_run_graph: bool,
-    ) -> Optional[torch.Tensor]:
-        """Return the fused draft token chain, or None to use native draft."""
-        return None
 
     def run_draft_extend(
         self,
@@ -164,10 +150,6 @@ def init_eagle_megakernel(*, draft_worker: Any) -> Optional[EagleMegakernel]:
 
 def init_eagle_draft_runtime(*, draft_worker: Any) -> EagleDraftRuntime:
     """Resolve draft dispatch once and always return a strategy."""
-    draft_runner = getattr(draft_worker, "draft_runner", None)
-    npu_binding = getattr(draft_runner, "npu_binding", None)
-    if npu_binding is not None and npu_binding.role == "nextn":
-        return npu_binding.draft_runtime(draft_worker)
     specialized = init_eagle_megakernel(draft_worker=draft_worker)
     return STOCK_EAGLE_DRAFT_RUNTIME if specialized is None else specialized
 

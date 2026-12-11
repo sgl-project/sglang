@@ -798,23 +798,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         )
 
         with canary_outside_ctx:
-            runner = self.cuda_graph_runner
-            chain = None
-            if _is_npu and isinstance(runner, EAGLEDraftCudaGraphRunner):
-                # Participate in TP admission even if this rank cannot use a graph.
-                chain = self.draft_runtime.replay_draft_graph(
-                    runner=runner,
-                    batch=batch,
-                    forward_batch=forward_batch,
-                    can_run_graph=can_run_decode_cuda_graph,
-                )
-            if chain is not None:
-                parent_list = self._topk1_parents_prealloc[: chain.shape[0]]
-                top_scores_index = self._topk1_score_indices_prealloc[: chain.shape[0]]
-                draft_tokens, draft_probs = chain, None
-            elif can_run_decode_cuda_graph:
+            # Run draft
+            if can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
-                    runner.execute(forward_batch)
+                    self.cuda_graph_runner.execute(forward_batch)
                 )
                 if draft_probs is not None:
                     # draft_probs is the one graph output read after the target
