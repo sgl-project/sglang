@@ -818,7 +818,7 @@ def prepare_mm_inputs(
                 language_only = get_disagg().language_only
                 stream = torch.cuda.current_stream(input_embeds.device)
                 offloaded = False
-                for mm_input_obj in mm_inputs_list:
+                for req_idx, mm_input_obj in enumerate(mm_inputs_list):
                     for mm_item in mm_input_obj.mm_items:
                         feature = mm_item.feature
                         if isinstance(feature, torch.Tensor) and feature.is_cuda:
@@ -841,6 +841,21 @@ def prepare_mm_inputs(
                                     "cpu", non_blocking=True
                                 )
                                 offloaded = True
+                    if (
+                        multimodal_model is not None
+                        and multimodal_model.__class__.__name__
+                        == "Glm5NextForConditionalGeneration"
+                    ):
+                        mm_input_obj.detach_shm_features(
+                            max_token_pos=(
+                                extend_prefix_lens[req_idx] + extend_seq_lens[req_idx]
+                                if extend_prefix_lens is not None
+                                and extend_seq_lens is not None
+                                and req_idx < len(extend_prefix_lens)
+                                and req_idx < len(extend_seq_lens)
+                                else None
+                            )
+                        )
                 if offloaded:
                     if mm_schedule.host_offload_event is None:
                         mm_schedule.host_offload_event = torch.cuda.Event()
@@ -1492,9 +1507,10 @@ class ShmPointerMMData:
                 nbytes = self.tensor.numel() * self.tensor.element_size()
                 owned = mmap.mmap(self._shm_handle._fd, nbytes, access=mmap.ACCESS_COPY)
                 try:
-                    tensor = torch.frombuffer(owned, dtype=self.dtype).reshape(
-                        self.shape
-                    )
+                    raw = torch.frombuffer(owned, dtype=self.dtype)
+                    raw._shm_mmap_backed = True
+                    tensor = raw.reshape(self.shape)
+                    tensor._shm_mmap_backed = True
                 except BaseException:
                     owned.close()
                     raise
