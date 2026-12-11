@@ -72,6 +72,7 @@ from sglang.srt.sampling.sampling_mask import SamplingMaskChunk
 from sglang.srt.sampling.sampling_params import SamplingParams, validate_n
 from sglang.srt.utils.field_validators import (
     input_embeds_union_tag,
+    validate_filename_component,
     validate_optional_list_i64_1d_2d,
 )
 from sglang.srt.utils.msgpack_utils import (
@@ -2839,6 +2840,13 @@ class ProfileReq(BaseReq, kw_only=True):
     profile_stages: Optional[List[str]] = None
     # Add iteration-level annotations (KV / request aggregates) for roofline-style analysis
     detailed_annotations: bool = False
+
+    def __post_init__(self):
+        validate_filename_component(self.profile_prefix, "profile_prefix")
+        validate_filename_component(self.profile_id, "profile_id")
+        if self.profile_stages:
+            for stage in self.profile_stages:
+                validate_filename_component(stage, "profile_stages element")
 
 
 class ProfileReqOutput(BaseReq, kw_only=True):
