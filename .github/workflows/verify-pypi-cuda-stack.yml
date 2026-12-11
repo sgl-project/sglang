@@ -1,0 +1,160 @@
+name: Verify PyPI CUDA 13.2 stack
+
+# End-to-end check of what a plain `pip install sglang` resolves: torch from PyPI
+# (its default torch 2.15 Linux build is CUDA 13.2) with the CUDA 13.2 builds of
+# the kernel packages that PyPI carries. CI otherwise tests only the CUDA 13.4
+# stack from the PyTorch cu134 index and the sglang wheel index.
+#
+# Give the run IDs of validation_only release runs to test their PyPI wheels
+# before publishing; leave them empty to test what is on PyPI now.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sglang_kernel_run_id:
+        description: "Release SGLang Kernels run ID to take sglang-kernel from (empty: PyPI)"
+        type: string
+        required: false
+      deep_gemm_run_id:
+        description: "Release sgl-deep-gemm run ID (empty: PyPI)"
+        type: string
+        required: false
+      deep_ep_run_id:
+        description: "Release sgl-deep-ep run ID (empty: PyPI)"
+        type: string
+        required: false
+      flash_mla_run_id:
+        description: "Release sgl-flash-mla run ID (empty: PyPI)"
+        type: string
+        required: false
+      fa3_run_id:
+        description: "Release sgl-fa3 run ID (empty: PyPI)"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: verify-pypi-cuda-stack-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    if: github.repository == 'sgl-project/sglang'
+    runs-on: 8-gpu-h200
+    timeout-minutes: 90
+    env:
+      CUDA_VISIBLE_DEVICES: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download sglang-kernel wheel
+        if: inputs.sglang_kernel_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.sglang_kernel_run_id }}
+          github-token: ${{ github.token }}
+          pattern: pypi-python3.11-cuda13.2
+          path: kernel-wheels/
+          merge-multiple: true
+
+      - name: Download sgl-deep-gemm wheel
+        if: inputs.deep_gemm_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.deep_gemm_run_id }}
+          github-token: ${{ github.token }}
+          pattern: deepgemm-pypi-cuda13.2-x86_64
+          path: kernel-wheels/
+          merge-multiple: true
+
+      - name: Download sgl-deep-ep wheel
+        if: inputs.deep_ep_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.deep_ep_run_id }}
+          github-token: ${{ github.token }}
+          pattern: deepep-pypi-cu132-py3.12-x86_64
+          path: kernel-wheels/
+          merge-multiple: true
+
+      - name: Download sgl-flash-mla wheel
+        if: inputs.flash_mla_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.flash_mla_run_id }}
+          github-token: ${{ github.token }}
+          pattern: flashmla-pypi-cuda13.2-x86_64
+          path: kernel-wheels/
+          merge-multiple: true
+
+      - name: Download sgl-fa3 wheel
+        if: inputs.fa3_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.fa3_run_id }}
+          github-token: ${{ github.token }}
+          pattern: fa3-pypi-cuda13.2-x86_64
+          path: kernel-wheels/
+          merge-multiple: true
+
+      # Prebuilt Rust extensions from the default branch's cache, so installing the
+      # checkout skips the cargo build; without them, build from source.
+      - name: Download prebuilt Rust extensions
+        id: rust-ext
+        uses: ./.github/actions/download-rust-ext
+
+      - name: Install Rust toolchain + protoc
+        if: steps.rust-ext.outputs.hit != 'true'
+        run: |
+          bash scripts/ci/utils/install_rust_protoc.sh
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
+
+      # Plain pip with no extra index, as a user would: pip ignores the pyproject's
+      # [tool.uv.sources], so torch and the kernel packages come from PyPI.
+      - name: Install sglang from PyPI dependencies
+        run: |
+          set -eux
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "./python[test]"
+          mkdir -p kernel-wheels
+          if ls kernel-wheels/*.whl >/dev/null 2>&1; then
+            ls -lh kernel-wheels/
+            python3 -m pip install kernel-wheels/*.whl --force-reinstall --no-deps
+          fi
+
+      - name: Check the installed stack is CUDA 13.2 throughout
+        run: |
+          LD_BIND_NOW=1 python3 - <<'PY'
+          import importlib
+          import importlib.metadata as md
+
+          import torch
+
+          print("torch:", torch.__version__, "CUDA:", torch.version.cuda)
+          assert torch.version.cuda == "13.2", torch.version.cuda
+          tagged = sorted(
+              f"{d.metadata['Name']}=={d.version}" for d in md.distributions() if "+cu" in d.version
+          )
+          assert not tagged, f"CUDA-tagged builds from a non-PyPI index: {tagged}"
+          for dist, module in [
+              ("sglang-kernel", "sgl_kernel"),
+              ("sgl-deep-gemm", "deep_gemm"),
+              ("sgl-deep-ep", "deep_ep"),
+              ("sgl-flash-mla", "flash_mla"),
+              ("sgl-fa3", "sgl_fa3"),
+          ]:
+              importlib.import_module(module)
+              print(f"{dist}=={md.version(dist)}: import ok")
+          PY
+
+      # A 1-GPU server test on the default model, with its own gsm8k threshold.
+      - name: Serve a model and check accuracy
+        timeout-minutes: 45
+        working-directory: test/registered/scheduler
+        run: python3 test_mixed_chunked_prefill.py

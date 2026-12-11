@@ -12,23 +12,40 @@ on:
         type: string
         required: false
         default: "sgl-deepep"
+      target:
+        type: choice
+        description: "Wheel flavor to build (default: all)"
+        required: false
+        default: 'all'
+        options:
+          - 'all'
+          - 'cu132'
+          - 'cu134'
+      validation_only:
+        description: "Build and test without publishing wheels"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: release-sgl-deep-ep
   cancel-in-progress: false
 
 env:
-  # The wheels are built against, and require, this torch from the PyTorch cu134 index;
-  # build_sgl_deepep.sh reads it.
+  # The wheels are built against, and require, this torch (PyPI's CUDA 13.2 build for
+  # the PyPI wheels, the PyTorch cu134 build for the sglang index); build_sgl_deepep.sh reads it.
   TORCH_VERSION: "2.15.0"
 
 jobs:
-  build-cu134-matrix:
+  # Two flavors of each version: 13.2 is published to PyPI, matching PyPI's default
+  # torch 2.15 Linux build; 13.4 (+cu134) to the sglang wheel index.
+  build-cuda-matrix:
     if: github.repository == 'sgl-project/sglang'
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
         arch: [x86_64, aarch64]
         include:
           - arch: x86_64
@@ -59,29 +76,97 @@ jobs:
         run: |
           bash scripts/build_sgl_deepep.sh \
             "${{ matrix.python-version }}" \
-            "13.4" \
+            "${{ matrix.cuda-version }}" \
             "${{ github.workspace }}/DeepEP-source" \
             "${{ matrix.arch }}"
 
       - name: Upload CUDA-tagged wheel
         uses: actions/upload-artifact@v4
         with:
-          name: deepep-wheel-cu134-py${{ matrix.python-version }}-${{ matrix.arch }}
+          name: deepep-wheel-${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}-py${{ matrix.python-version }}-${{ matrix.arch }}
           path: DeepEP-source/dist/*.whl
           if-no-files-found: error
 
       - name: Upload PyPI wheel
         uses: actions/upload-artifact@v4
         with:
-          name: deepep-pypi-cu134-py${{ matrix.python-version }}-${{ matrix.arch }}
+          name: deepep-pypi-${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}-py${{ matrix.python-version }}-${{ matrix.arch }}
           path: DeepEP-source/dist-pypi/*.whl
           if-no-files-found: error
 
+  # Each flavor is tested against the torch it is published with: cu132 against
+  # PyPI's torch, as a plain `pip install` resolves it; cu134 against the PyTorch
+  # cu134 build.
+  test-cuda-matrix:
+    needs: build-cuda-matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
+        gpu: [sm90, sm103-aarch64]
+        include:
+          - gpu: sm90
+            runner: 8-gpu-h200
+            wheel_arch: x86_64
+          - gpu: sm103-aarch64
+            runner: 4-gpu-gb300
+            wheel_arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout SGLang
+        uses: actions/checkout@v4
+
+      - name: Checkout DeepEP tests
+        uses: actions/checkout@v4
+        with:
+          repository: sgl-project/DeepEP
+          ref: ${{ inputs['deepep-ref'] || 'sgl-deepep' }}
+          path: DeepEP-source
+          sparse-checkout: tests
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+          merge-multiple: true
+          pattern: deepep-wheel-${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}-py3.12-${{ matrix.wheel_arch }}
+
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
+
+      - name: Install torch
+        uses: ./.github/actions/install-torch-for-cuda
+        with:
+          cu-tag: ${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}
+          torch-version: ${{ env.TORCH_VERSION }}
+
+      # A fresh venv, so no --force-reinstall: that would also reinstall the torch
+      # above from PyPI. The wheel's own torch pin is satisfied by it.
+      - name: Install wheel
+        run: |
+          ls -lh dist/
+          python3 -m pip install dist/*.whl
+          python3 -c "import torch; print(torch.__version__, torch.version.cuda)"
+
+      - name: Import check
+        run: |
+          cd "${RUNNER_TEMP}"
+          LD_BIND_NOW=1 python3 -c "import os, torch, deep_ep; print('deep_ep:', deep_ep.__file__, 'torch:', torch.__version__, torch.version.cuda); assert not deep_ep.__file__.startswith(os.environ['GITHUB_WORKSPACE'])"
+
+      # Single-node NVLink dispatch/combine across all 8 GPUs.
+      - name: Run intranode test
+        if: matrix.gpu == 'sm90'
+        run: |
+          cd "${RUNNER_TEMP}"
+          python3 "${GITHUB_WORKSPACE}/DeepEP-source/tests/legacy/test_intranode.py" --num-processes 8
+
   release-whl:
-    needs: build-cu134-matrix
+    needs: [build-cuda-matrix, test-cuda-matrix]
     if: |
-      github.repository == 'sgl-project/sglang' &&
-      needs.build-cu134-matrix.result == 'success'
+      github.repository == 'sgl-project/sglang' && !cancelled() && !inputs.validation_only &&
+      (inputs.target == 'all' || inputs.target == 'cu134') &&
+      needs.build-cuda-matrix.result == 'success' && needs.test-cuda-matrix.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout SGLang
@@ -92,7 +177,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-          pattern: deepep-wheel-*
+          pattern: deepep-wheel-cu134-*
 
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
@@ -129,10 +214,11 @@ jobs:
           fi
 
   release-pypi:
-    needs: build-cu134-matrix
+    needs: [build-cuda-matrix, test-cuda-matrix]
     if: |
-      github.repository == 'sgl-project/sglang' &&
-      needs.build-cu134-matrix.result == 'success'
+      github.repository == 'sgl-project/sglang' && !cancelled() && !inputs.validation_only &&
+      (inputs.target == 'all' || inputs.target == 'cu132') &&
+      needs.build-cuda-matrix.result == 'success' && needs.test-cuda-matrix.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download PyPI wheels
@@ -140,7 +226,7 @@ jobs:
         with:
           path: dist-pypi
           merge-multiple: true
-          pattern: deepep-pypi-cu134-*
+          pattern: deepep-pypi-cu132-*
 
       - name: Upload to PyPI
         env:

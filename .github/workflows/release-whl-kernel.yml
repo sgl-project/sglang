@@ -15,6 +15,7 @@ on:
         default: 'all'
         options:
           - 'all'
+          - 'cu132'
           - 'cu134'
           - 'rocm720'
           - 'rocm1000'
@@ -27,20 +28,29 @@ on:
         description: "PR number to build from (e.g. 12345)"
         type: string
         required: false
+      validation_only:
+        description: "CUDA: build and test without publishing wheels"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: release-sglang-kernels-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-cu134-matrix:
+  # CUDA wheels come in two flavors of the same version: 13.2 is published to PyPI,
+  # matching PyPI's default torch 2.15 Linux build (CUDA 13.2), and 13.4 (+cu134) to
+  # the sglang wheel index, matching torch from the PyTorch cu134 index that CI uses.
+  build-cuda-matrix:
     if: |
       github.repository == 'sgl-project/sglang' &&
-      (github.event_name == 'push' || github.event.inputs.target == 'all' || github.event.inputs.target == 'cu134')
+      (github.event_name == 'push' || github.event.inputs.target == 'all' ||
+       github.event.inputs.target == 'cu132' || github.event.inputs.target == 'cu134')
     strategy:
       matrix:
         python-version: ["3.11"]
-        cuda-version: ["13.4"]
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
         arch: [x86_64, aarch64]
         include:
           - arch: x86_64
@@ -68,7 +78,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # Builds against torch 2.15.0+cu134 (see Dockerfile).
+      # Builds against torch 2.15.0+cu132 or +cu134 (see Dockerfile).
       - name: Build wheels
         run: |
           cd python/sglang/kernels/aot
@@ -82,15 +92,18 @@ jobs:
 
       - name: Check wheel tags
         working-directory: python/sglang/kernels/aot
+        env:
+          CUDA_VERSION: ${{ matrix.cuda-version }}
         run: |
           set -eux
+          cu_tag="cu${CUDA_VERSION//./}"
           ls -lh dist/
           for w in dist/*.whl; do
-            case "$w" in *+cu134-*) ;; *) echo "::error::$w is not tagged +cu134"; exit 1 ;; esac
+            case "$w" in *+${cu_tag}-*) ;; *) echo "::error::$w is not tagged +${cu_tag}"; exit 1 ;; esac
             unzip -p "$w" '*.dist-info/METADATA' | grep -x 'Requires-Dist: torch==2.15.0'
           done
 
-      - name: Strip +cu134 local version for PyPI upload
+      - name: Strip the +cu local version for PyPI
         working-directory: python/sglang/kernels/aot
         run: |
           set -eux
@@ -115,20 +128,112 @@ jobs:
           done
           ls -lh dist-pypi/
 
-      - name: Upload to PyPI
-        working-directory: python/sglang/kernels/aot
-        run: |
-          pip install twine
-          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.PYPI_TOKEN_SGLANG_KERNEL }}
-
+      # PyPI upload happens in release-pypi, so it is gated on the GPU tests.
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: wheel-python${{ matrix.python-version }}-cuda${{ matrix.cuda-version }}${{ matrix.arch == 'aarch64' && '-aarch64' || '' }}
           path: python/sglang/kernels/aot/dist/*
 
+      - name: Upload PyPI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-python${{ matrix.python-version }}-cuda${{ matrix.cuda-version }}${{ matrix.arch == 'aarch64' && '-aarch64' || '' }}
+          path: python/sglang/kernels/aot/dist-pypi/*
+
+  # Each flavor is tested against the torch it is published with: cu132 against
+  # PyPI's torch, as a plain `pip install sglang` resolves it; cu134 against the
+  # PyTorch cu134 build. Only kernel tests that need nothing beyond torch run here.
+  test-cuda-matrix:
+    needs: build-cuda-matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
+        gpu: [sm90, sm100, sm103-aarch64]
+        include:
+          - gpu: sm90
+            runner: 8-gpu-h200
+            wheel_suffix: ''
+          - gpu: sm100
+            runner: 8-gpu-b200
+            wheel_suffix: ''
+          - gpu: sm103-aarch64
+            runner: 4-gpu-gb300
+            wheel_suffix: '-aarch64'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.pr_number && format('refs/pull/{0}/head', inputs.pr_number) || '' }}
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+          merge-multiple: true
+          pattern: wheel-python3.11-cuda${{ matrix.cuda-version }}${{ matrix.wheel_suffix }}
+
+      - name: Set up Python 3.12 venv
+        uses: ./.github/actions/setup-test-venv
+
+      - name: Install torch
+        uses: ./.github/actions/install-torch-for-cuda
+        with:
+          cu-tag: ${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}
+          torch-version: "2.15.0"
+
+      - name: Install wheel
+        run: |
+          set -eux
+          ls -lh dist/
+          # --force-reinstall: a base image may already carry this exact version.
+          python3 -m pip install dist/*.whl --force-reinstall --no-deps
+          python3 -m pip install pytest numpy
+          # LD_BIND_NOW resolves every symbol at dlopen, so a CUDA runtime API
+          # newer than the installed torch's runtime fails here, not mid-test.
+          cd "${RUNNER_TEMP}"
+          LD_BIND_NOW=1 python3 -c "import os, torch, sgl_kernel; print('sgl_kernel:', sgl_kernel.__file__, 'torch:', torch.__version__, torch.version.cuda); assert not sgl_kernel.__file__.startswith(os.environ['GITHUB_WORKSPACE'])"
+
+      # --noconftest: the suite's conftest imports sglang, which these tests do not need.
+      - name: Run kernel tests
+        working-directory: python/sglang/kernels/aot/tests
+        run: |
+          python3 -m pytest --noconftest -q \
+            test_activation.py test_apply_token_bitmask_inplace.py test_copy.py \
+            test_dsv4_norm_rope.py test_es_fp8_blockwise_moe.py test_es_mxfp8_blockscaled_moe.py \
+            test_fp8_blockwise_moe.py test_fp8_gemm.py test_infllm_v2_attention.py \
+            test_infllm_v2_max_pooling.py test_moe_topk_sigmoid.py test_moe_topk_softmax.py \
+            test_norm.py test_topk.py
+
+  release-pypi:
+    needs: [build-cuda-matrix, test-cuda-matrix]
+    if: |
+      !cancelled() && !inputs.validation_only &&
+      needs.build-cuda-matrix.result == 'success' && needs.test-cuda-matrix.result == 'success' &&
+      (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'cu132')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download PyPI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-pypi/
+          merge-multiple: true
+          pattern: pypi-*-cuda13.2*
+
+      - name: Upload to PyPI
+        run: |
+          ls -lh dist-pypi/
+          pip install twine
+          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.PYPI_TOKEN_SGLANG_KERNEL }}
+
   release-cu134:
-    needs: build-cu134-matrix
+    needs: [build-cuda-matrix, test-cuda-matrix]
+    if: |
+      !cancelled() && !inputs.validation_only &&
+      needs.build-cuda-matrix.result == 'success' && needs.test-cuda-matrix.result == 'success' &&
+      (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'cu134')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
