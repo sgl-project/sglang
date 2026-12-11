@@ -16,7 +16,12 @@ from sglang.srt.utils import is_gfx95_supported, is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 try:
+    from sglang.kernels.ops.attention.fla import (
+        fused_recurrent as fused_recurrent_module,
+    )
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
+        _gdn_packed_decode_value_tile,
+        fused_recurrent_gated_delta_rule_packed_decode,
         fused_recurrent_gated_delta_rule_update,
     )
     from sglang.kernels.ops.attention.linear import (
@@ -305,6 +310,159 @@ def test_sm90_verify_launch_is_bit_exact(
     assert _select_recurrent_launch_config(N, H, HV, K, V, False, True) == (4, 1)
     assert torch.equal(out_tuned, out_default)
     assert torch.equal(states_tuned, states_default)
+
+
+_requires_sm80 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or torch.version.hip is not None
+    or torch.cuda.get_device_capability() != (8, 0),
+    reason="requires SM80",
+)
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+def test_sm80_launch_config_selection(monkeypatch):
+    """SM80 value-tile cutoffs for GDN verify, decode, and packed decode."""
+    monkeypatch.setattr(recurrent_module, "_is_hip", False)
+    monkeypatch.setattr(recurrent_module, "_is_gfx95", False)
+    monkeypatch.setattr(recurrent_module, "_is_sm80", True)
+    monkeypatch.setattr(recurrent_module, "_is_sm90", False)
+    monkeypatch.setattr(recurrent_module, "_is_sm103", False)
+    monkeypatch.setattr(recurrent_module, "_is_sm107", False)
+
+    # target_verify: programs = n * hv <= 64 -> BV=4, <= 512 -> BV=8, > 512 -> BV=32
+    assert _select_recurrent_launch_config(1, 4, 8, 128, 128, False, True) == (4, 1)
+    assert _select_recurrent_launch_config(2, 16, 32, 128, 128, False, True) == (4, 1)
+    assert _select_recurrent_launch_config(3, 16, 32, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(16, 16, 32, 128, 128, False, True) == (8, 1)
+    assert _select_recurrent_launch_config(17, 16, 32, 128, 128, False, True) == (32, 1)
+
+    # non-packed decode: programs <= 64 -> BV=4, <= 1024 -> BV=16, > 1024 -> BV=32
+    assert _select_recurrent_launch_config(2, 16, 32, 128, 128, False, False) == (4, 1)
+    assert _select_recurrent_launch_config(4, 16, 32, 128, 128, False, False) == (16, 1)
+    assert _select_recurrent_launch_config(32, 16, 32, 128, 128, False, False) == (
+        16,
+        1,
+    )
+    assert _select_recurrent_launch_config(33, 16, 32, 128, 128, False, False) == (
+        32,
+        1,
+    )
+
+    # KDA and non-128 dims remain unchanged
+    assert _select_recurrent_launch_config(1, 16, 32, 128, 128, True, True) == (32, 1)
+    assert _select_recurrent_launch_config(1, 16, 32, 64, 64, False, True) == (32, 1)
+
+    # packed decode helper
+    monkeypatch.setattr(fused_recurrent_module, "is_cuda", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=None: (8, 0))
+    dummy_qkv = torch.empty(1, 1, dtype=torch.bfloat16)
+    dummy_fp32 = torch.empty(1, dtype=torch.float32)
+    dummy_bf16 = torch.empty(1, dtype=torch.bfloat16)
+    assert (
+        _gdn_packed_decode_value_tile(4, 32, 128, 128, 8192, dummy_qkv, dummy_fp32) == 4
+    )
+    assert (
+        _gdn_packed_decode_value_tile(8, 32, 128, 128, 8192, dummy_qkv, dummy_fp32) == 8
+    )
+    assert (
+        _gdn_packed_decode_value_tile(8, 32, 128, 128, 8192, dummy_qkv, dummy_bf16)
+        == 16
+    )
+    assert (
+        _gdn_packed_decode_value_tile(1, 32, 64, 64, 4096, dummy_qkv, dummy_fp32) == 32
+    )
+
+
+@_requires_sm80
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("N,H,HV", [(1, 4, 8), (4, 8, 16), (16, 16, 32)])
+@pytest.mark.parametrize("tree", [False, True])
+def test_sm80_verify_and_packed_decode_are_bit_exact(
+    state_dtype, N: int, H: int, HV: int, tree: bool, monkeypatch
+):
+    """Tuned SM80 GDN verify and packed decode match BV=32 bit for bit."""
+    K = V = 128
+    T = 4
+    A_log, dt_bias, a, b, q, k, v, state, indices, cu_seqlens = _make_tensors(
+        N, T, H, HV, K, V
+    )
+    state = state.to(state_dtype)
+    retrieve_parent_token = None
+    if tree:
+        steps = torch.arange(T, device="cuda")
+        retrieve_parent_token = (torch.rand(N, T, device="cuda") * steps).long()
+        retrieve_parent_token[:, 0] = -1
+
+    def run_verify(launch_config):
+        monkeypatch.setattr(
+            recurrent_module, "_select_recurrent_launch_config", launch_config
+        )
+        buffer = torch.zeros(N, T, HV, V, K, dtype=state_dtype, device="cuda")
+        out = run_fused_mtp(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            state.clone(),
+            indices,
+            cu_seqlens,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=indices,
+            cache_steps=T,
+            retrieve_parent_token=retrieve_parent_token,
+        )
+        return out, buffer
+
+    out_tuned, buf_tuned = run_verify(_select_recurrent_launch_config)
+    out_ref, buf_ref = run_verify(lambda *args, **kwargs: (32, 1))
+    assert torch.equal(out_tuned, out_ref)
+    assert torch.equal(buf_tuned, buf_ref)
+
+    if not tree:
+        qkv_dim = 2 * H * K + HV * V
+        mixed_qkv = torch.randn(N, qkv_dim, dtype=torch.bfloat16, device="cuda")
+        a_1d = torch.randn(N, HV, dtype=torch.bfloat16, device="cuda")
+        b_1d = torch.randn(N, HV, dtype=torch.bfloat16, device="cuda")
+        scale = K**-0.5
+        st_tuned = state.clone()
+        st_ref = state.clone()
+        o_tuned = torch.empty(N, 1, HV, V, dtype=torch.bfloat16, device="cuda")
+        o_ref = torch.empty_like(o_tuned)
+        fused_recurrent_gated_delta_rule_packed_decode(
+            mixed_qkv,
+            a_1d,
+            b_1d,
+            A_log,
+            dt_bias,
+            scale,
+            st_tuned,
+            o_tuned,
+            indices,
+            True,
+        )
+        with patch.object(
+            fused_recurrent_module, "_gdn_packed_decode_value_tile", return_value=32
+        ):
+            fused_recurrent_gated_delta_rule_packed_decode(
+                mixed_qkv,
+                a_1d,
+                b_1d,
+                A_log,
+                dt_bias,
+                scale,
+                st_ref,
+                o_ref,
+                indices,
+                True,
+            )
+        assert torch.equal(o_tuned, o_ref)
+        assert torch.equal(st_tuned, st_ref)
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernels not available")

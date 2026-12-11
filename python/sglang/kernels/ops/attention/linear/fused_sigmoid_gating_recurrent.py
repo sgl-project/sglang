@@ -20,6 +20,7 @@ _is_gfx95 = is_gfx95_supported()
 # The narrow-tile PTX add below has no AMDGCN form and is CUDA-only;
 # other backends (e.g. Ascend NPU) must keep the generic add.
 _PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
+_is_sm80 = is_cuda() and get_device_sm() == 80
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
@@ -86,6 +87,28 @@ def _select_recurrent_launch_config(
         # programs of BV=32 at TP4 small batch. Bit-identical across BV. Only
         # measured at 16 heads per GPU (GLM-5.3-Flash TP4).
         return (4 if n <= 2 else 8 if n <= 8 else 16), 1
+    if (
+        _is_sm80
+        and not _is_hip
+        and not is_kda
+        and n > 0
+        and k == 128
+        and v == 128
+    ):
+        # Tuned on A100-SXM4 (SM80, 108 SMs): narrower single-warp V tiles
+        # increase SM occupancy and cut register pressure while remaining
+        # bit-identical to BV=32 for both fp32 and bf16 states.
+        programs = n * hv
+        if target_verify:
+            if programs <= 64:
+                return 4, 1
+            if programs <= 512:
+                return 8, 1
+        else:
+            if programs <= 64:
+                return 4, 1
+            if programs <= 1024:
+                return 16, 1
     if (
         target_verify
         and not _is_hip
