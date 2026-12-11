@@ -6,6 +6,7 @@ import torch
 from sglang.srt.layers.attention.vision import (
     prepare_flashinfer_cudnn_vision_attention_metadata,
 )
+from sglang.srt.models import kimi_k3_vl
 from sglang.srt.models.kimi_k3_vl import (
     KimiK3VisionTower,
     sdpa_varlen_attention,
@@ -92,6 +93,22 @@ def test_kimi_k3_vision_tower_reuses_prepared_forward_metadata(monkeypatch):
 
     assert len(actual) == len(reference) == 1
     torch.testing.assert_close(actual[0], reference[0], rtol=0, atol=0, equal_nan=True)
+
+
+def test_kimi_k3_temporal_position_follows_spatial_weight_device():
+    # Selective parameter placement can leave the non-persistent time buffer
+    # on CPU. A temporal grid must still follow the spatial weight device.
+    position = kimi_k3_vl.Learnable2DInterpPosEmbDividedFixed(2, 2, 2, 8)
+    position.weight = torch.nn.Parameter(torch.empty(2, 2, 8, device="meta"))
+    assert position.time_weight.device.type == "cpu"
+
+    result = position.position_embeddings(
+        torch.tensor([[2, 2, 2]]), grid_thw_list=((2, 2, 2),)
+    )
+
+    assert result.device.type == "meta"
+    assert result.shape == (8, 8)
+    assert position.time_weight.device.type == "cpu"
 
 
 def test_flashinfer_cudnn_metadata_uses_bucketed_element_indptrs():
