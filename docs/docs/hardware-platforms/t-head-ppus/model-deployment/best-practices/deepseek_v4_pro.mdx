@@ -1,0 +1,419 @@
+---
+title: "DeepSeek-V4-Pro-0813"
+metatags:
+  description: "Best Practice for DeepSeek-V4-Pro-0813 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for DeepSeek-V4-Pro-0813 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [DeepSeek-V4-Pro-0813 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_pro).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 (2-node PP2×CP8×EP8 prefill / 4-node EP32 decode) and ZhenWu 810E (2-node INT8).
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| DeepSeek-V4-Pro-0813 INT8 | [Link](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+| DeepSeek-V4-Pro-0813 MXFP4 | [Link](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+
+## Optimal Configuration
+
+## 1. Model Weights
+
+|  | int8 | mxf4 + fp8 |
+| :---: | :---: | :---: |
+| DeepSeek-V4-Pro-0813 | [DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken-Dense-Quant-W-INT8-PerChannel-A-INT8-PerToken) | [DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4-Pro-0813-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+
+---
+
+## 2. ZhenWu M890 Runtime Environment
+
+### SGLang v0.5.23 deployment
+
+| Hardware | ZhenWu M890 ICN64 |
+| --- | --- |
+| Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+pip install '<path to the updated whl package>' --force --no-deps
+
+pip install z3-solver==4.13.0
+```
+
+### Deployment steps
+
+##### 2.1.1.1 Without P/D Disaggregation - Prefill Performance Test
+
+###### 2.1.1.1.1 Server Command
+
+```shell
+# Prefill (2 nodes, PP2 × CP8 × EP8)
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --disable-shared-experts-fusion --max-running-requests 64 \
+    --disable-overlap-schedule \
+    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
+    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
+
+# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node1
+--node-rank 1 (all other arguments are the same as Node0)
+
+```
+
+###### 2.1.1.1.2 Client Command
+
+```shell
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=16000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+
+###### 2.1.1.1.3 Reference Performance
+
+Measured on the platform (SGLang 0.5.23, MXFP4-FP8, 2 nodes × 16 cards, throughput is a per-card value):
+
+| Parallel Configuration | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| PP2 CP8 EP8 | 2-8 | 4000 / 1 | 1 | 298.98 | — | 833.02 | 0.21 |
+| PP2 CP8 EP8 | 2-8 | 16000 / 1 | 1 | 801.57 | — | 1244.08 | 0.08 |
+| PP2 CP8 EP8 | 2-8 | 64000 / 1 | 1 | 2564.53 | — | 1558.96 | 0.02 |
+| PP2 CP8 EP8 | 2-8 | 100000 / 1 | 1 | 4013.82 | — | 1556.59 | 0.02 |
+
+##### 2.1.1.2 Without P/D Disaggregation - Decode Performance Test
+
+###### 2.1.1.2.1 Server Command
+
+```shell
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+# EP test configuration
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 4 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 32 \
+    --mem-fraction-static 0.7 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
+    --stream-interval 128 --cuda-graph-max-bs-decode 64 --chunked-prefill-size 8192 \
+    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
+    --tool-call-parser deepseekv4 --moe-a2a-backend deepep --deepep-mode low_latency \
+    --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 32 \
+    --decode-log-interval 1
+
+# Decode, 4 nodes, EP32 - Node1
+--node-rank 1 (all other arguments are the same as Node0)
+
+# Decode, 4 nodes, EP32 - Node2
+--node-rank 2 (all other arguments are the same as Node0)
+
+# Decode, 4 nodes, EP32 - Node3
+--node-rank 3 (all other arguments are the same as Node0)
+
+# TP test configuration
+# TP16, 2 nodes - Node0
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 12345 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --tp-size 16 \
+    --mem-fraction-static 0.8 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --enable-deepseek-v4-fp4-indexer --page-size 64 --speculative-algorithm DSPARK \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion --log-level info --enable-metrics \
+    --stream-interval 128 --cuda-graph-max-bs-decode 512 --chunked-prefill-size 8192 \
+    --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer --reasoning-parser deepseek-v4 \
+    --tool-call-parser deepseekv4 --decode-log-interval 1
+
+# TP16, 2 nodes - Node1
+--node-rank 1 (all other arguments are the same as Node0)
+```
+###### 2.1.1.2.2 Client Command
+
+```shell
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 320 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 32 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 320 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+
+###### 2.1.1.2.3 Reference Performance
+
+Measured on the platform (SGLang 0.5.23, MXFP4-FP8, EP32 4 nodes × 32 cards / TP16 2 nodes × 16 cards, throughput is a per-card value):
+
+| Parallel Configuration | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| EP32 TP1 DP32 | 4-8 | 4000 / 1500 | 64 | 2284.01 | 42.45 | 164.96 | 44.99 |
+| EP32 TP1 DP32 | 4-8 | 16 / 1000 | 64 | 224.37 | 16.25 | 117.68 | 115.83 |
+| TP16 | 2-8 | 4000 / 1500 | 32 | 1304.92 | 18.38 | 374.43 | 102.12 |
+| TP16 | 2-8 | 16 / 1000 | 32 | 230.04 | 16.56 | 116.19 | 114.36 |
+
+<a id="deepseek-v4-pro-mxfp4-fp8-pd-disaggregation-zhenwu-m890" title="Referenced by external docs. Verify before removing."></a>
+
+##### 2.1.1.3 P/D Disaggregation - E2E Performance Test
+
+Prefill uses node0 and node1, and Decode uses node2 and node3; both sides use the same DSpark block size and KV layout. If the weights neither ship with a built-in DSpark draft nor contain an auto-discoverable draft subdirectory, specify `--speculative-draft-model-path` on both sides.
+
+###### 2.1.1.3.1 Server Command
+
+```shell
+# Prefill Node (2 nodes, PP2 × CP8 × EP8 + DSpark)
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+# Add or remove mlx5_bond entries according to the actual number of RDMA NICs on your machine
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 30000 --dist-init-addr node0:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --speculative-algorithm DSPARK --disable-shared-experts-fusion \
+    --speculative-attention-mode decode --speculative-dspark-block-size 5 --max-running-requests 64 \
+    --disable-overlap-schedule --disaggregation-mode prefill \
+    --tp-size 8 --pp-size 2 --ep-size 8 --mem-fraction-static 0.9 \
+    --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --kv-cache-dtype fp8_e4m3 --chunked-prefill-size 9984
+
+# Prefill, 2 nodes, PP2 × CP8 × EP8 - Node1
+--node-rank 1 (all other arguments are the same as Node0)
+
+# Decode, 2 nodes, TP16 - Node0
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/dpsk-v4-pro-mxfp4-fp8
+
+# Add or remove mlx5_bond entries according to the actual number of RDMA NICs on your machine
+export DG_USE_MOE_DYNAMIC_TILE=1
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+python3 -m sglang.launch_server --host 0.0.0.0 --port 40000 --dist-init-addr node2:29500 --nnodes 2 \
+    --node-rank 0 --disable-radix-cache --trust-remote-code --model-path ${MODEL} --log-level info \
+    --enable-cache-report --enable-metrics --dist-timeout 3600 --watchdog-timeout 3600 \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --enable-deepseek-v4-fp4-indexer --disable-custom-all-reduce --page-size 64 \
+    --speculative-algorithm DSPARK --speculative-attention-mode decode \
+    --speculative-dspark-block-size 5 --disable-shared-experts-fusion --disaggregation-mode decode \
+    --tp-size 16 --mem-fraction-static 0.7 --stream-interval 128 --cuda-graph-max-bs-decode 64 \
+    --chunked-prefill-size 8192 --max-running-requests 1280 --mamba-radix-cache-strategy no_buffer \
+    --reasoning-parser deepseek-v4 --tool-call-parser deepseekv4 --moe-a2a-backend deepep \
+    --deepep-mode low_latency --moe-dense-tp-size 1 --enable-dp-lm-head --attn-dp-size 16 --decode-log-interval 1
+
+# Decode, 2 nodes, TP16 - Node1
+--node-rank 1 (all other arguments are the same as Node0)
+
+ #router
+python -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 \
+--mini-lb --port 12345 --prefill http://node0:30000 --decode http://node2:40000
+```
+
+###### 2.1.1.3.2 Client Command
+
+```shell
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=8000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=64000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 0.0.0.0 --port 12345
+```
+###### 2.1.1.3.3 Reference Performance
+
+Measured on the platform (SGLang 0.5.23, MXFP4-FP8, 4 nodes × 32 cards (1P1D), throughput is a per-card value):
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| PP2 CP8 EP8 | EP16 TP1 DP16 | 4-8 | 4000 / 1500 | 64 | 1468.49 | 12.52 | 524.50 | 143.05 |
+| PP2 CP8 EP8 | EP16 TP1 DP16 | 4-8 | 8000 / 1000 | 64 | 6760.82 | 11.09 | 968.15 | 107.57 |
+| PP2 CP8 EP8 | EP16 TP1 DP16 | 4-8 | 64000 / 1500 | 64 | 125827.41 | 8.55 | 899.33 | 20.60 |
+
+#### 2.1.2 v0.5.23 Parameter Verification
+
+Verification source: `thead/sglang-for-sail`, branch `release/v0.5.23`, commit `d9e1212901dbf22f8f4a238220ab281df0b99750`; `python/pyproject.toml` declares version `0.5.23`. The following is a static verification of argument registration, values, and related compatibility logic; no runs or performance measurements were performed on M890, and the image and bundled dependencies must use the actually released PPU build.
+
+| v0.5.21 Usage | v0.5.23 Status and Handling in This Section |
+| --- | --- |
+| `--dp-size N --enable-dp-attention` | Compatible but deprecated; use `--attn-dp-size N` instead. `--dp-size` now indicates the number of model replicas. |
+| `python3 -m sglang.bench_serving` | The compatibility entry point is deprecated; use `python3 -m sglang.benchmark.serving` instead. |
+| `--disable-overlap-schedule` | Retained; with PP2 the source code automatically disables overlap, and the PP compatibility check also requires it to be disabled. |
+| `--speculative-algorithm DSPARK` | Retained; PP + DSpark is only allowed for the Prefill side of P/D disaggregation, and is not enabled for standalone Prefill. |
+| `--speculative-dspark-block-size 5` | Retained; 5 draft tokens correspond to a 6-token verify window; keep the same value on both P/D sides. |
+| `--mamba-radix-cache-strategy no_buffer` | The argument and its value still exist, and the original case setting is kept; whether it actually takes effect depends on the model cache path. |
+| Benchmark port and P/D addresses | The client uniformly targets port `12345` of the server or router; Decode uses node2 to avoid conflicting with node1 of the 2-node Prefill. |
+
+The tables below list, item by item, the arguments used in the sections above and where they are registered in the source code; paths are relative to the `sglang-for-sail` repository root.
+
+##### 2.1.2.1 Server Arguments
+
+| Argument | Status | Source Registration Location |
+| --- | --- | --- |
+| `--attn-cp-size` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:104` |
+| `--attn-dp-size` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:81` |
+| `--chunked-prefill-size` | Present | `python/sglang/srt/arg_groups/fields/schedule.py:52` |
+| `--cp-strategy` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:157` |
+| `--cuda-graph-max-bs-decode` | Present | `python/sglang/srt/arg_groups/fields/exec_.py:634` |
+| `--decode-log-interval` | Present | `python/sglang/srt/arg_groups/fields/observability.py:136` |
+| `--deepep-mode` | Present | `python/sglang/srt/arg_groups/fields/exec_.py:903` |
+| `--disable-custom-all-reduce` | Present | `python/sglang/srt/arg_groups/fields/exec_.py:730` |
+| `--disable-overlap-schedule` | Present | `python/sglang/srt/arg_groups/fields/schedule.py:193` |
+| `--disable-radix-cache` | Present | `python/sglang/srt/arg_groups/fields/memory.py:64` |
+| `--disable-shared-experts-fusion` | Present | `python/sglang/srt/arg_groups/fields/exec_.py:994` |
+| `--disaggregation-ib-device` | Present | `python/sglang/srt/arg_groups/fields/disagg.py:84` |
+| `--disaggregation-mode` | Present | `python/sglang/srt/arg_groups/fields/disagg.py:55` |
+| `--dist-init-addr` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:32` |
+| `--dist-timeout` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:29` |
+| `--enable-cache-report` | Present | `python/sglang/srt/arg_groups/fields/serving.py:196` |
+| `--enable-deepseek-v4-fp4-indexer` | Present | `python/sglang/srt/arg_groups/fields/exec_.py:439` |
+| `--enable-dp-lm-head` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:199` |
+| `--enable-metrics` | Present | `python/sglang/srt/arg_groups/fields/observability.py:70` |
+| `--enable-prefill-cp` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:153` |
+| `--ep-size` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:281` |
+| `--host` | Present | `python/sglang/srt/arg_groups/fields/serving.py:65` |
+| `--kv-cache-dtype` | Present | `python/sglang/srt/arg_groups/fields/model.py:197` |
+| `--log-level` | Present | `python/sglang/srt/arg_groups/fields/observability.py:31` |
+| `--mamba-radix-cache-strategy` | Present | `python/sglang/srt/arg_groups/fields/exec_.py:517` |
+| `--max-running-requests` | Present | `python/sglang/srt/arg_groups/fields/schedule.py:31` |
+| `--mem-fraction-static` | Present | `python/sglang/srt/arg_groups/fields/schedule.py:27` |
+| `--model-path` | Present | `python/sglang/srt/arg_groups/fields/model.py:51` |
+| `--moe-a2a-backend` | Present | `python/sglang/srt/arg_groups/fields/exec_.py:841` |
+| `--moe-dense-tp-size` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:289` |
+| `--nnodes` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:43` |
+| `--node-rank` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:44` |
+| `--page-size` | Present | `python/sglang/srt/arg_groups/fields/schedule.py:143` |
+| `--port` | Present | `python/sglang/srt/arg_groups/fields/serving.py:66` |
+| `--pp-size` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:59` |
+| `--reasoning-parser` | Present | `python/sglang/srt/server_args.py:368` |
+| `--speculative-algorithm` | Present | `python/sglang/srt/arg_groups/fields/spec.py:31` |
+| `--speculative-attention-mode` | Present | `python/sglang/srt/arg_groups/fields/spec.py:129` |
+| `--speculative-draft-model-path` | Present | `python/sglang/srt/arg_groups/fields/spec.py:36` |
+| `--speculative-dspark-block-size` | Present | `python/sglang/srt/arg_groups/fields/spec.py:78` |
+| `--stream-interval` | Present | `python/sglang/srt/arg_groups/fields/serving.py:262` |
+| `--tool-call-parser` | Present | `python/sglang/srt/server_args.py:378` |
+| `--tp-size` | Present | `python/sglang/srt/arg_groups/fields/parallel.py:45` |
+| `--trust-remote-code` | Present | `python/sglang/srt/arg_groups/fields/model.py:106` |
+| `--watchdog-timeout` | Present | `python/sglang/srt/arg_groups/fields/device.py:66` |
+
+##### 2.1.2.2 Benchmark Arguments
+
+| Argument | Status | Source Registration Location |
+| --- | --- | --- |
+| `--dataset-name` | Present | `python/sglang/benchmark/serving.py:2351` |
+| `--dataset-path` | Present | `python/sglang/benchmark/serving.py:2371` |
+| `--host` | Present | `python/sglang/benchmark/serving.py:2337` |
+| `--max-concurrency` | Present | `python/sglang/benchmark/serving.py:2501` |
+| `--num-prompts` | Present | `python/sglang/benchmark/serving.py:2417` |
+| `--port` | Present | `python/sglang/benchmark/serving.py:2340` |
+| `--random-input-len` | Present | `python/sglang/benchmark/serving.py:2435` |
+| `--random-output-len` | Present | `python/sglang/benchmark/serving.py:2441` |
+| `--random-range-ratio` | Present | `python/sglang/benchmark/serving.py:2447` |
+
+##### 2.1.2.3 Router Arguments
+
+| Argument | Status | Source Registration Location |
+| --- | --- | --- |
+| `--decode` | Present | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:395` |
+| `--host` | Present | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:262` |
+| `--mini-lb` | Present | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:372` |
+| `--pd-disaggregation` | Present | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:382` |
+| `--port` | Present | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:268` |
+| `--prefill` | Present | `sgl-model-gateway/bindings/python/src/sglang_router/router_args.py:387` |
+
+##### 2.1.2.4 Environment Variables
+
+| Environment Variable | Verification Result |
+| --- | --- |
+| `SGLANG_DG_CACHE_DIR` | Present, defined in `python/sglang/srt/environ.py`. |
+| `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` | Present, defined in `python/sglang/srt/environ.py`. |
+| `SGLANG_OPT_FLASHMLA_SPARSE_PREFILL` | Present, defined in `python/sglang/srt/environ.py`, enabled by default. |
+| `SGLANG_SAIL_DEEPEP_RECV_HOOK` | Present, defined in `python/sglang/srt/environ.py`. |
+| `SGLANG_WARMUP_TIMEOUT` | Present, defined in `python/sglang/srt/environ.py`. |
+| `DG_JIT_CACHE_DIR` | Set by `python/sglang/srt/layers/deep_gemm_wrapper/compile_utils.py` based on `SGLANG_DG_CACHE_DIR`. |
+| `DG_CACHE_DIR` | Read by `python/sglang/srt/layers/deep_gemm_tuner/utils.py`. |
+| `NCCL_CUMEM_ENABLE` | SGLang still sets this variable; the actual behavior is determined by the bundled NCCL/PPU communication library. |
+| `DG_USE_MOE_DYNAMIC_TILE` | Still used by PPU tests in this repository; no reading implementation was found in this repository, so the bundled operator library setting is retained — verify it in the PPU build. |
+| `HGGC_EMBEDDED_COPY_THRESHOLD` | No definition or reading implementation was found in this repository; the external dependency setting from the original case is retained — verify it in the PPU build. |
+
+For PP constraints, see `_pipeline_parallel_overlap_disable` in `python/sglang/srt/arg_groups/overrides.py` and `check_pipeline_parallel_compat` in `validation_hook.py`; for the legacy DP argument conversion, see `handle_deprecated_dp_attention` in `parallel_hook.py`; for DSpark's PP restrictions, draft auto-discovery, and block size conversion, see `_handle_dspark` in `speculative_hook.py`.
+

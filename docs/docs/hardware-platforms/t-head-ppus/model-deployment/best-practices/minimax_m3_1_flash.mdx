@@ -1,0 +1,454 @@
+---
+title: "MiniMax-M3.1-Flash"
+metatags:
+  description: "Best Practice for MiniMax-M3.1-Flash on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for MiniMax-M3.1-Flash on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [MiniMax-M3.1-Flash Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3_1_flash).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 (FP8) and ZhenWu 810E (INT8).
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| MiniMax-M3.1-Flash FP8 Channelwise (ZhenWu M890) | [Link](https://modelscope.cn/models/T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+| MiniMax-M3.1-Flash INT8 Channelwise (ZhenWu 810E) | [Link](https://modelscope.cn/models/T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+
+## Optimal Configuration
+
+This page covers the Prefill, Decode, and P/D disaggregation steps for running MiniMax-M3.1-Flash with SGLang v0.5.23 on ZhenWu M890 and ZhenWu 810E, with FP8 and INT8 quantization.
+
+## Model information
+
+| Attribute | Value |
+| :---: | :---: |
+| Model | MiniMax-M3.1-Flash |
+| Quantization | FP8 on ZhenWu M890; INT8 on ZhenWu 810E |
+| Framework | SGLang v0.5.23 |
+
+## ZhenWu M890
+
+### Model weights
+
+| Weights | Quantization | Download |
+| :---: | :---: | :--- |
+| MiniMax-M3.1-Flash FP8 Channelwise | FP8 | [T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+
+### SGLang v0.5.23 deployment
+
+### Environment
+
+| Item | Value |
+| :--- | :--- |
+| Hardware | ZhenWu M890, 8 cards per node |
+| Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+| Dataset | [ShareGPT_V3_unfiltered_cleaned_split.json](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
+
+```shell
+docker run --name m31-fp8 -it --network host --device=/dev/infiniband \
+    -v "$PWD:/workspace" -w /workspace --pid=host --privileged=true --ipc=host \
+    --ulimit memlock=-1 --ulimit stack=67108864 --shm-size=8g \
+    --device=/dev/alixpu --device=/dev/alixpu_ctl \
+    "$IMAGE_NAME  # set the SGLang release image name first" bash
+```
+
+### FP8 channelwise
+
+#### Prefill (TP8)
+
+###### 2.2.2.1.1 server command
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30000 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.9 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --kv-cache-dtype fp8_e4m3 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --chunked-prefill-size 32768
+```
+
+###### 2.2.2.1.2 client command
+
+```shell
+HOST=127.0.0.1
+PORT=30000
+OUTPUT_LEN=1
+MAX_CO=1
+DATASET=/workspace/datasets/ShareGPT_V3_unfiltered_cleaned_split.json
+
+for INPUT_LEN in 4000 16000 64000 100000; do
+    python3 -m sglang.benchmark.serving \
+        --max-concurrency "$MAX_CO" \
+        --dataset-name random \
+        --random-input-len "$INPUT_LEN" \
+        --random-output-len "$OUTPUT_LEN" \
+        --random-range-ratio 1 \
+        --num-prompts "$((MAX_CO * 10))" \
+        --dataset-path "$DATASET" \
+        --host "$HOST" --port "$PORT"
+done
+```
+
+###### 2.2.2.1.3 Performance results
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 | 1-8 | 4000 / 1 | 1 | 225.86 | — | 2201.48 | 0.55 |
+| TP8 | 1-8 | 16000 / 1 | 1 | 753.42 | — | 2649.94 | 0.17 |
+| TP8 | 1-8 | 64000 / 1 | 1 | 3060.86 | — | 2612.43 | 0.04 |
+| TP8 | 1-8 | 100000 / 1 | 1 | 4908.06 | — | 2546.06 | 0.03 |
+
+#### Decode - EP (DP8 + EP8 + DSPARK)
+
+###### 2.2.2.2.1 server command
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30000 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.9 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --kv-cache-dtype fp8_e4m3 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --speculative-algorithm DSPARK --speculative-use-block-verification \
+    --max-running-requests 512 --cuda-graph-max-bs-decode 64 --moe-dense-tp-size 1 \
+    --attn-dp-size 8 --enable-dp-lm-head --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto
+```
+
+###### 2.2.2.2.2 client command
+
+```shell
+HOST=127.0.0.1
+PORT=30000
+DATASET=/workspace/datasets/ShareGPT_V3_unfiltered_cleaned_split.json
+
+for CASE in "4096 1500 44"; do
+    set -- $CASE
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    MAX_CO=$3
+
+    python3 -m sglang.benchmark.serving \
+        --max-concurrency "$MAX_CO" \
+        --dataset-name random \
+        --random-input-len "$INPUT_LEN" \
+        --random-output-len "$OUTPUT_LEN" \
+        --random-range-ratio 1 \
+        --num-prompts "$((MAX_CO * 10))" \
+        --dataset-path "$DATASET" \
+        --host "$HOST" --port "$PORT"
+done
+```
+
+###### 2.2.2.2.3 Performance results
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| EP8 TP8 attn-DP8 | 1-8 | 4096 / 1500 | 44 | 1196.8 | 29.56 | 632.44 | 169.53 |
+
+#### PD disaggregation (1P1D)
+
+###### 2.2.2.3.1 server command
+
+The P and D nodes each use one 8-card node; the attention TP size must match on both sides. Set `IB_DEVICES` to the actual NICs of each node.
+
+**Prefill node**
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
+IB_DEVICES=mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30000 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.9 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --kv-cache-dtype fp8_e4m3 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --chunked-prefill-size 32768 --attn-dp-size 8 --enable-dp-lm-head \
+    --speculative-algorithm DSPARK --speculative-use-block-verification \
+    --disaggregation-mode prefill --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
+```
+
+**Decode node**
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken
+IB_DEVICES=mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30100 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.9 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --kv-cache-dtype fp8_e4m3 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --speculative-algorithm DSPARK --speculative-use-block-verification \
+    --max-running-requests 512 --cuda-graph-max-bs-decode 64 --moe-dense-tp-size 1 \
+    --attn-dp-size 8 --enable-dp-lm-head --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto \
+    --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
+```
+
+**Router** (replace the hostnames with the P and D node addresses)
+
+```shell
+NODE_PREFILL=prefill-host
+NODE_DECODE=decode-host
+python3 -m sglang_router.launch_router --pd-disaggregation \
+    --prefill "http://$NODE_PREFILL:30000" --decode "http://$NODE_DECODE:30100" \
+    --host 0.0.0.0 --port 8999
+```
+
+###### 2.2.2.3.2 client command
+
+```shell
+HOST=127.0.0.1
+PORT=8999
+DATASET=/workspace/datasets/ShareGPT_V3_unfiltered_cleaned_split.json
+
+for CASE in "4000 1500 256"; do
+    set -- $CASE
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    MAX_CO=$3
+
+    python3 -m sglang.benchmark.serving \
+        --max-concurrency "$MAX_CO" \
+        --dataset-name random \
+        --random-input-len "$INPUT_LEN" \
+        --random-output-len "$OUTPUT_LEN" \
+        --random-range-ratio 1 \
+        --num-prompts "$((MAX_CO * 10))" \
+        --dataset-path "$DATASET" \
+        --host "$HOST" --port "$PORT"
+done
+```
+
+###### 2.2.2.3.3 Performance results
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 attn-DP8 | EP8 TP8 attn-DP8 | 2-8 | 4000 / 1500 | 256 | 5536.30 | 28.93 | 1660.97 | 905.985 |
+
+## ZhenWu 810E
+
+<Note>
+The PD disaggregation transfer configuration in section 3.2.2.3 only applies to InfiniBand RDMA NICs; adjust the configuration yourself when using EIC NICs.
+
+### Model weights
+
+| Weights | Quantization | Download |
+| :---: | :---: | :--- |
+| MiniMax-M3.1-Flash INT8 Channelwise | INT8 | [T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken](https://modelscope.cn/models/T-HEAD/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+
+### SGLang v0.5.23 deployment
+
+### Environment
+
+| Item | Value |
+| :--- | :--- |
+| Hardware | ZhenWu 810E, 8 cards per node |
+| Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+| Dataset | [ShareGPT_V3_unfiltered_cleaned_split.json](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
+
+```shell
+docker run --name m31-int8 -it --network host --device=/dev/infiniband \
+    -v "$PWD:/workspace" -w /workspace --pid=host --privileged=true --ipc=host \
+    --ulimit memlock=-1 --ulimit stack=67108864 --shm-size=8g \
+    --device=/dev/alixpu --device=/dev/alixpu_ctl \
+    "$IMAGE_NAME  # set the SGLang release image name first" bash
+```
+
+### INT8 channelwise
+
+#### Prefill (TP8)
+
+###### 3.2.2.1.1 server command
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+export TORCHINDUCTOR_WORKER_START=spawn
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30000 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.9 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --quantization w8a8_int8 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --chunked-prefill-size 32768
+```
+
+###### 3.2.2.1.2 client command
+
+```shell
+HOST=127.0.0.1
+PORT=30000
+OUTPUT_LEN=1
+MAX_CO=1
+DATASET=/workspace/datasets/ShareGPT_V3_unfiltered_cleaned_split.json
+
+for INPUT_LEN in 4000 64000; do
+    python3 -m sglang.bench_serving \
+        --max-concurrency "$MAX_CO" \
+        --dataset-name random \
+        --random-input-len "$INPUT_LEN" \
+        --random-output-len "$OUTPUT_LEN" \
+        --random-range-ratio 1 \
+        --num-prompts "$((MAX_CO * 10))" \
+        --dataset-path "$DATASET" \
+        --host "$HOST" --port "$PORT"
+done
+```
+
+###### 3.2.2.1.3 Performance results
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 | 1-8 | 4000 / 1 | 1 | 351.47 | — | 1413.08 | 0.353 |
+| TP8 | 1-8 | 64000 / 1 | 1 | 4952.53 | — | 1614.56 | 0.014 |
+
+#### Decode - EP (DP4 + EP8 + DSPARK)
+
+###### 3.2.2.2.1 server command
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30000 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.85 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --quantization w8a8_int8 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --speculative-algorithm DSPARK --speculative-use-block-verification \
+    --max-running-requests 256 --cuda-graph-max-bs-decode 64 --moe-dense-tp-size 1 \
+    --attn-dp-size 4 --enable-dp-lm-head --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto
+```
+
+###### 3.2.2.2.2 client command
+
+```shell
+HOST=127.0.0.1
+PORT=30000
+DATASET=/workspace/datasets/ShareGPT_V3_unfiltered_cleaned_split.json
+
+for CASE in "4000 1500 32"; do
+    set -- $CASE
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    MAX_CO=$3
+
+    python3 -m sglang.bench_serving \
+        --max-concurrency "$MAX_CO" \
+        --dataset-name random \
+        --random-input-len "$INPUT_LEN" \
+        --random-output-len "$OUTPUT_LEN" \
+        --random-range-ratio 1 \
+        --num-prompts "$((MAX_CO * 10))" \
+        --dataset-path "$DATASET" \
+        --host "$HOST" --port "$PORT"
+done
+```
+
+###### 3.2.2.2.3 Performance results
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 DP4 | 1-8 | 4000 / 1500 | 32 | 1451.31 | 27.13 | 494.771 | 134.937 |
+
+#### PD disaggregation (1P1D)
+
+###### 3.2.2.3.1 server command
+
+The P and D nodes each use one 8-card node; the attention TP size must match on both sides. Set `IB_DEVICES` to the actual NICs of each node.
+
+**Prefill node**
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
+IB_DEVICES=mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30000 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.9 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --quantization w8a8_int8 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --chunked-prefill-size 32768 --attn-dp-size 4 --enable-dp-lm-head \
+    --speculative-algorithm DSPARK --speculative-use-block-verification \
+    --disaggregation-mode prefill --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
+```
+
+**Decode node**
+
+```shell
+MODEL=/workspace/models/MiniMax-M3.1-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken
+IB_DEVICES=mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export SYNC_TOKEN_IDS_ACROSS_TP=1
+python3 -m sglang.launch_server --model-path "$MODEL" --host 0.0.0.0 --port 30100 \
+    --trust-remote-code --dtype bfloat16 --tp-size 8 --mem-fraction-static 0.85 \
+    --attention-backend fa3 --moe-runner-backend deep_gemm --page-size 128 --quantization w8a8_int8 \
+    --watchdog-timeout 3600 --dist-timeout 3600 --cuda-graph-backend-prefill=disabled --disable-radix-cache \
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3 --tokenizer-worker-num 8 \
+    --speculative-algorithm DSPARK --speculative-use-block-verification \
+    --max-running-requests 256 --cuda-graph-max-bs-decode 64 --moe-dense-tp-size 1 \
+    --attn-dp-size 4 --enable-dp-lm-head --ep-size 8 --moe-a2a-backend deepep --deepep-mode auto \
+    --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disaggregation-ib-device "$IB_DEVICES"
+```
+
+**Router** (replace the hostnames with the P and D node addresses)
+
+```shell
+NODE_PREFILL=prefill-host
+NODE_DECODE=decode-host
+python3 -m sglang_router.launch_router --pd-disaggregation \
+    --prefill "http://$NODE_PREFILL:30000" --decode "http://$NODE_DECODE:30100" \
+    --host 0.0.0.0 --port 8999
+```
+
+###### 3.2.2.3.2 client command
+
+```shell
+HOST=127.0.0.1  # Router address
+PORT=8999
+INPUT_LEN=4096
+OUTPUT_LEN=1500
+MAX_CO=104
+DATASET=/workspace/datasets/ShareGPT_V3_unfiltered_cleaned_split.json
+
+python3 -m sglang.bench_serving \
+    --max-concurrency "$MAX_CO" \
+    --dataset-name random \
+    --random-input-len "$INPUT_LEN" \
+    --random-output-len "$OUTPUT_LEN" \
+    --random-range-ratio 1 \
+    --num-prompts "$((MAX_CO * 10))" \
+    --dataset-path "$DATASET" \
+    --host "$HOST" --port "$PORT"
+```
+
+###### 3.2.2.3.3 Performance results
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 attn-DP4 | EP8 TP8 attn-DP4 | 2-8 | 4096 / 1500 | 104 | 4931 | 28.52 | 689.88 | 369.84 |
+</Note>

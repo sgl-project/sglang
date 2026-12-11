@@ -1,0 +1,175 @@
+---
+title: "Quickstart"
+metatags:
+  description: "Quickstart for running SGLang on T-Head PPUs with the official container image, including server launch and test request examples."
+---
+
+<Note>
+This page covers only the simplest deployment flow using the official container image. For the complete installation guide
+across all scenarios (source install, Docker build, system settings, version mapping, etc.),
+see [SGLang installation with PPU support](/docs/hardware-platforms/t-head-ppus/getting-started/installation).
+</Note>
+
+## Prerequisites
+
+### Supported Devices
+
+- **ZhenWu 810E** — run `ppu-smi`; the device name column reports `PPU-ZW810E`. BF16 / INT8 / INT4 execution paths.
+- **ZhenWu M890** — run `ppu-smi`; the device name column reports the M890 device name. FP8 / native MXFP4 execution paths, plus the PPU MegaMoE and MegaAttention paths.
+
+For hardware details, see the [T-Head PPU Reference](/docs/hardware-platforms/t-head-ppus/reference/glossary).
+
+<Tip>
+If `ppu-smi` is reported as `command not found`, the PPU kernel driver is not installed on the host. Start from
+[installing the PPU kernel driver](https://www.flytiger-eco.com/download?businessType=KMD) (see the
+[driver installation guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=2&chapterId=84)).
+</Tip>
+
+### Docker
+
+Ensure Docker is installed and the Docker daemon is running on your host machine. Verify with:
+
+```shell Command
+docker --version && docker info
+```
+
+If Docker is not installed, follow the [official Docker installation guide](https://docs.docker.com/engine/install/) for
+your operating system.
+
+## Setup environment using container
+
+<Warning>
+Ensure sufficient disk space before proceeding. Run `df -h` to check the available disk space. The Docker image requires
+at least **30GB** of free space. If you need to download model weights, check the model size at
+[ModelScope](https://www.modelscope.cn/models) to reserve enough space.
+</Warning>
+
+<Tip>
+We publish **release images** for each validated SGLang-for-SAIL version. Release images carry a versioned tag
+(e.g., `sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`) and are the recommended choice. If you need
+a different SGLang version, SAIL SDK, PyTorch, or CUDA combination, browse all published images in the
+[SAIL Docker download center](https://www.flytiger-eco.com/download?businessType=DOCKER) and pick the matching tag.
+</Tip>
+
+Downloading model weights in advance is optional — SGLang downloads them automatically when the server starts. If the
+weights are already available at a local path (e.g., `/path/to/model`), mount that path into the container by adding
+`--volume /path/to/model:/path/to/model` to the `docker run` command below.
+
+The container command passes the PPU device nodes (`/dev/alixpu`, `/dev/alixpu_ctl`) directly; select specific PPU cards
+inside the container with `CUDA_VISIBLE_DEVICES` (the `PPU_VISIBLE_DEVICES` variable is not effective on SGLang).
+
+<Tabs>
+  <Tab title="ZhenWu 810E / M890">
+
+```shell Command
+export IMAGE=pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+sudo docker run -it \
+    --name ppu_sglang_0.5.23 \
+    --privileged \
+    --network=host \
+    --ipc=host \
+    --device=/dev/alixpu_ctl \
+    --device=/dev/alixpu \
+    --ulimit memlock=-1 \
+    --ulimit stack=67108864 \
+    --init \
+    --shm-size=16g \
+    --volume /path/to/host/:/path/to/container/ \
+    ${IMAGE} bash
+```
+
+  </Tab>
+</Tabs>
+
+{/* docker run flags follow the SGLang-for-SAIL v0.5.23 user guide (SAIL SDK 2.2.1, PyTorch 2.13.0, Ubuntu 24.04, CUDA 13.0, Python 3.12); replace the mount path with your actual model/data directory; for RDMA multi-node scenarios see the per-model best-practice pages */}
+
+## Usage
+
+The SGLang server is installed in the container by default. You can use `pip show sglang` to check the version.
+
+### Start SGLang server
+
+SGLang will automatically download the model weights from Hugging Face. If the weights were pre-downloaded and mounted
+into the container as described above, pass the container-side mount path (the second field of
+`--volume <host-path>:<container-path>`) to `--model-path`, e.g., `--model-path /path/to/model`.
+
+```shell Command
+# Set HF_ENDPOINT to a mirror site if network is not available
+export HF_ENDPOINT=https://hf-mirror.com
+
+# Set your own HF_TOKEN to download restricted models
+export HF_TOKEN=<secret>
+
+# Start SGLang server
+# It may take several minutes to download the model on the first run
+sglang serve --model-path Qwen/Qwen3-8B &
+```
+
+<Note>
+On first launch, the server may perform JIT compilation for DeepGEMM and other PPU kernels and may need
+a longer startup timeout. You can pass `--watchdog-timeout 3600 --dist-timeout 3600` to tolerate the
+first-start JIT, and warm up the server before performance testing so compilation time is not counted
+as inference latency. Compiled caches are reused on subsequent launches.
+</Note>
+
+Server startup may take several minutes. Once you see output like the following, the server is running.
+
+```log Output
+INFO:     Waiting for Application startup.
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:30000 (Press CTRL+C to quit)
+The server is fired up and ready to roll!
+```
+
+### Send a test request
+
+You can do inference using the server:
+
+```shell Command
+curl -X POST http://localhost:30000/generate \
+    -H "Content-Type: application/json" \
+    -d '{
+        "text": "The capital of France is",
+        "sampling_params": {
+            "temperature": 0,
+            "max_new_tokens": 16
+        }
+    }'
+```
+
+If the "text" field in the response contains "Paris", the server is working as expected.
+
+### Stop server and exit container
+
+The SGLang server is running as a background process. You can send a `SIGINT` signal to stop it.
+
+```shell Command
+SGLANG_PID=$(pgrep -f "sglang serve")
+kill -SIGINT $SGLANG_PID
+```
+
+Wait a few seconds for the server to shut down gracefully. The output should be like the following:
+
+```log Output
+INFO:     Shutting down
+INFO:     Waiting for application shutdown.
+INFO:     Application shutdown complete.
+INFO:     Finished server process [<SGLANG_PID>]
+```
+
+The server has now stopped. You can verify it with `ps -ef | grep sglang` — the expected output is nothing (no matching process),
+then exit the container by pressing `Ctrl+D`.
+
+## Next Steps
+
+- [SGLang installation with PPU support](/docs/hardware-platforms/t-head-ppus/getting-started/installation)
+  — Complete installation guide covering source install, Docker build, version mapping, and system settings
+- [Model Tutorials](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_1_flash)
+  — Step-by-step deployment tutorials for mainstream models
+- [Best Practices](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_1_flash)
+  — Tuned, benchmark-proven launch configurations for mainstream models
+- [Parameter Tuning](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning)
+  — Performance optimization parameters for SGLang on PPUs
+- [Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models)
+  — LLM, multimodal, and embedding models supported on PPUs

@@ -1,0 +1,22 @@
+---
+title: "Disaggregation of Diffusion Pipeline"
+---
+
+## Quick Start
+
+Please follow the [PPU installation guide](../getting-started/installation) first. The Mooncake transfer engine
+required by PD disaggregation is available as a PPU-specific wheel on the T-Head PyPI source:
+
+```bash
+pip install mooncake==0.3.12.post1+v0.1.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
+```
+
+Before running the servers, ensure the mooncake `.so` files are in `LD_LIBRARY_PATH`:
+
+```bash
+export LD_LIBRARY_PATH=$(python3 -c "import mooncake, os; print(os.path.dirname(mooncake.__file__))"):$LD_LIBRARY_PATH
+```
+
+## Examples
+
+For usage examples please follow the [main disaggregation guide](/docs/sglang-diffusion/disaggregation)

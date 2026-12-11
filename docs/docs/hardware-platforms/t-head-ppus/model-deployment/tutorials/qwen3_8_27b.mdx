@@ -1,0 +1,204 @@
+---
+title: "Qwen3.8-27B"
+metatags:
+  description: "Deploy Qwen3.8-27B model with SGLang on T-Head PPUs, including single-node deployment modes."
+---
+
+## Introduction
+
+Qwen3.8-27B is a MoE model in the Qwen3.8 series developed by Alibaba, featuring 27B total parameters (3B active
+parameters per token) with a hybrid architecture combining Gated DeltaNet (linear, O(n) complexity) with full
+attention. It supports a native context length of 262,144 tokens, and includes built-in multi-token prediction (NEXTN)
+for speculative decoding. The model delivers strong performance in instruction following, reasoning, text
+comprehension, and tool usage.
+
+This document demonstrates the deployment of Qwen3.8-27B on T-Head PPUs using SGLang, including single-node PD mixed
+mode, feature configuration, and performance optimization.
+
+This document is validated and written based on **SGLang-for-SAIL v0.5.23** (SAIL SDK v2.2.1). The current model
+(Qwen3.8-27B) is fully supported in this version, including the NEXTN speculative decoding path with updated
+performance numbers (measured 2026-11-23).
+
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism            | `--tp-size 2` (BF16 on ZhenWu 810E)                                                           |
+| Quantization                  | BF16 on ZhenWu 810E; FP8 on ZhenWu M890                                                       |
+| Attention Backend             | `--attention-backend fa3`                                                                     |
+| Reasoning Parser              | `--reasoning-parser qwen3`                                                                    |
+| Speculative Decoding          | `--speculative-algorithm NEXTN \`<br/>`--speculative-num-steps 3 \`<br/>`--speculative-eagle-topk 1 \`<br/>`--speculative-num-draft-tokens 4` |
+| Mamba Radix Cache             | `--mamba-radix-cache-strategy extra_buffer`                                                   |
+| CUDA Graph (prefill)          | `--cuda-graph-backend-prefill=disabled` (recommended for this model)                          |
+| CPU Affinity                  | `export SGLANG_SET_CPU_AFFINITY=1`                                                            |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
+## Prerequisites
+
+### Environment
+
+Before following this tutorial, complete the environment setup in the documents below:
+
+- [T-Head PPU Quickstart](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start) — the fastest way to get started.
+  It walks you through launching the official container image, starting the SGLang server, and sending a test request.
+  Recommended if you are new to SGLang on PPU.
+- [SGLang Installation with PPU Support](/docs/hardware-platforms/t-head-ppus/getting-started/installation) — the full installation guide.
+  It covers the component version mapping (SAIL SDK, PyTorch-for-SAIL, Triton, kernels, etc.) and recommended system
+  settings. Use it when you need to install or customize the environment instead of using the official image.
+
+### Model weights
+
+Before downloading model weights, check the model size to reserve enough disk space.
+For multi-node deployment, download the weights to a shared directory accessible to all nodes.
+
+- [Qwen/Qwen3.8-27B](https://hf-mirror.com/Qwen/Qwen3.8-27B) (BF16, for ZhenWu 810E)
+- [Qwen/Qwen3.8-27B-FP8](https://hf-mirror.com/Qwen/Qwen3.8-27B-FP8) (FP8, for ZhenWu M890)
+- [RadixArk/Qwen3.8-27B-DSpark](https://hf-mirror.com/RadixArk/Qwen3.8-27B-DSpark) (DSpark draft weights for speculative decoding)
+- [z-lab/Qwen3.8-27B-DFlash2](https://hf-mirror.com/z-lab/Qwen3.8-27B-DFlash2) (DFlash2 draft weights for speculative decoding)
+
+<Info>
+On ZhenWu 810E (96 GB per card), run the BF16 weights with `--tp-size 2` (single node, 2 cards).
+On ZhenWu M890 (144 GB per card), run the FP8 weights with `--tp-size 1` (single node, 1 card).
+</Info>
+
+This is the minimum recommended configuration. For optimized configurations,
+see [Best practices](#best-practices), which may require additional cards or nodes.
+
+For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/hardware-platforms/t-head-ppus/reference/glossary#hardware).
+
+## Installation
+
+<Warning>
+Ensure sufficient disk space before pulling images. The Docker image requires at least **30GB** of free space.
+</Warning>
+
+The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
+
+```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
+docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker run -itd --shm-size=8g --name ${NAME} \
+    --privileged \
+    -e HOST_HOSTNAME=$(hostname) \
+    --network=host \
+    --device=/dev/alixpu_ctl \
+    --device=/dev/alixpu \
+    --ipc=host \
+    --shm-size=8g \
+    --ulimit memlock=-1 \
+    --ulimit stack=67108864 \
+    --init \
+    --pid=host \
+    --volume /path/to/models:/models \
+    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "${NAME}" bash
+```
+
+<Tip>
+- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+  container, for example: `-v /path/to/models:/models`.
+- Replace `${NAME}` with your own container name or remove `--name` to use default name.
+</Tip>
+
+## Online service deployment
+
+### Single-node online deployment
+
+Single-node deployment completes both prefill and decode within the same node (PD mixed mode), suitable for scenarios
+with limited hardware resources. This scenario is already covered in the best practice. For the complete, optimized
+deployment commands and benchmark data, see
+[Qwen3.8-27B Best Practice — PD Mixed On ZhenWu 810E](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_27b#bf16-tp2-single-node-2-cards).
+
+## Functional verification
+
+After the service is started, you can invoke the model by sending a prompt:
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   HOST: the server host address (e.g., localhost)
+#   PORT: the server port number (e.g., 30000)
+# ============================================================
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+curl http://${HOST}:${PORT}/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "messages": [
+            {"role": "user", "content": "Who are you?"}
+        ],
+        "max_completion_tokens": 200,
+        "top_k": 1
+    }'
+```
+
+Expected result: an HTTP 200 response with a normal model self-introduction.
+
+Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more
+testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+see [Testing the Service](/docs/hardware-platforms/t-head-ppus/getting-started/installation#testing-the-service).
+
+## Accuracy evaluation
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/accuracy_evaluation). GSM8K example (EvalScope):
+
+```shell
+pip install evalscope==1.5.1
+
+evalscope eval --model $MODEL \
+  --api-url http://127.0.0.1:30000/v1/chat/completions \
+  --api-key EMPTY \
+  --eval-type openai_api \
+  --datasets gsm8k \
+  --eval-batch-size 64 \
+  --generation-config '{"max_tokens": 32768, "temperature": 0.6, "top_p": 0.95, "n": 1, "top_k": 20}' \
+  --timeout 60000 \
+  --stream \
+  --work-dir outputs
+```
+
+## Performance
+
+For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing). SGLang benchmark example:
+
+```shell
+python3 -m sglang.bench_serving \
+  --backend sglang \
+  --dataset-name random \
+  --random-input-len 4096 \
+  --random-output-len 1500 \
+  --random-range-ratio 1 \
+  --num-prompts 128 \
+  --host 127.0.0.1 --port 30000 \
+  --max-concurrency 32
+```
+
+## Best practices
+
+### Best practice configuration reference
+
+For complete optimal configurations with deployment scripts and benchmark commands, see the
+[Qwen3.8-27B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen3_8_27b) page.
+
+## Performance tuning
+
+For the full list of supported features, see [Supported features](#supported-features). For detailed optimization
+guidance, see [Optimization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning).
+
+## FAQ
+
+For common environment, installation, and general parameter issues, please refer to the [T-Head PPU FAQ](/docs/hardware-platforms/t-head-ppus/faq).

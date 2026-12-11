@@ -1,0 +1,143 @@
+---
+title: "Qwen4-35B-A3B"
+metatags:
+  description: "Deploy Qwen4-35B-A3B model with SGLang on T-Head PPUs, including deployment modes and verification."
+---
+
+## Introduction
+
+Qwen4-35B-A3B is the first model of the Qwen4 generation: a hybrid GDN (Gated DeltaNet linear attention) + full-attention
+MoE model with Qwen Sparse Attention (QSA), hyper-connections, n-gram embeddings, and an in-checkpoint MTP head. It continues
+the architecture line previewed by Qwen3.8-Flash-Next. On T-Head PPUs it runs single-device serving (`--tp-size 1`) for the
+BF16 checkpoint on both ZhenWu 810E and ZhenWu M890, and for the FP8 checkpoint on ZhenWu M890.
+
+This document demonstrates the deployment of Qwen4-35B-A3B on T-Head PPUs using SGLang. The recipe is verified against
+GSM8K 5-shot accuracy on both devices; see the best practice page for details.
+
+For tuned launch commands and the verified recipe, see
+[Qwen4-35B-A3B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b).
+
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism | `--tp-size 1` (single node, 1 card, both devices) |
+| Quantization | BF16 (both devices); FP8 (ZhenWu M890 only) |
+| Attention Backend | `--attention-backend fa3` |
+| Speculative Decoding | `--speculative-algorithm NEXTN` (in-checkpoint MTP head, 3 steps / top-k 1 / 4 draft tokens) |
+| Reasoning Parser | `--reasoning-parser auto` |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
+## Prerequisites
+
+### Environment
+
+Before following this tutorial, complete the environment setup in the documents below:
+
+- [T-Head PPU Quickstart](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start) — the fastest way to get started.
+- [SGLang Installation with PPU Support](/docs/hardware-platforms/t-head-ppus/getting-started/installation) — the full installation guide.
+
+### Model weights
+
+Before downloading model weights, check the model size to reserve enough disk space.
+For multi-node deployment, download the weights to a shared directory accessible to all nodes.
+See the weights table on the [Qwen4-35B-A3B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b) page for the download links matched to each hardware/quantization combination.
+
+For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/hardware-platforms/t-head-ppus/reference/glossary#hardware).
+
+## Installation
+
+The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
+
+```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
+docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker run -itd --shm-size=8g --name ${NAME} \
+    --privileged \
+    -e HOST_HOSTNAME=$(hostname) \
+    --network=host \
+    --device=/dev/alixpu_ctl \
+    --device=/dev/alixpu \
+    --ipc=host \
+    --shm-size=8g \
+    --ulimit memlock=-1 \
+    --ulimit stack=67108864 \
+    --init \
+    --pid=host \
+    --volume /path/to/models:/models \
+    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "$NAME" bash
+```
+
+<Tip>
+- If the model weights have already been downloaded to a shared directory, mount the model path into the container, for example: `--volume /path/to/models:/models`.
+- `NAME` is the container name; change it as needed.
+</Tip>
+
+## Online service deployment
+
+For the verified single-device launch command on each hardware and quantization combination, see the
+[Qwen4-35B-A3B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b) page.
+
+## Functional verification
+
+After the service is started, you can invoke the model by sending a prompt:
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   HOST: the server host address (e.g., localhost)
+#   PORT: the server port number (e.g., 30000)
+# ============================================================
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+curl http://${HOST}:${PORT}/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "messages": [
+            {"role": "user", "content": "Who are you?"}
+        ],
+        "max_completion_tokens": 200,
+        "top_k": 1
+    }'
+```
+
+Expected result: an HTTP 200 response with a normal model self-introduction.
+
+## Accuracy evaluation
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/accuracy_evaluation).
+
+## Performance
+
+For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing) and the benchmark commands on the
+[Qwen4-35B-A3B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b) page.
+
+## Best practices
+
+### Best practice configuration reference
+
+For complete optimal configurations with deployment scripts and benchmark commands, see the
+[Qwen4-35B-A3B Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/qwen4_35b_a3b) page.
+
+## Performance tuning
+
+For detailed optimization guidance, see [Optimization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning).
+
+## FAQ
+
+For common environment, installation, and general parameter issues, please refer to the [T-Head PPU FAQ](/docs/hardware-platforms/t-head-ppus/faq).

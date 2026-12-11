@@ -1,0 +1,717 @@
+---
+title: "GLM-5.3-Flash"
+metatags:
+  description: "Best Practice for GLM-5.3-Flash on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for GLM-5.3-Flash on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [GLM-5.3-Flash Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/glm_5_3_flash).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 (FP8 / MXFP4-FP8) and ZhenWu 810E (INT8).
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| GLM-5.3-Flash FP8 Channelwise | [Link](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+| GLM-5.3-Flash MXFP4-FP8 | [Link](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+| GLM-5.3-Flash INT8 W8A8 (ZhenWu 810E) | [Link](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+
+## Optimal Configuration
+
+This page summarizes the run configuration and deployment methods for GLM-5.3-Flash on ZhenWu M890 and ZhenWu 810E.
+
+## ZhenWu M890
+
+### Model weights
+
++ FP8-Channelwise: [GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-Quant-W-FP8-PerChannel-A-FP8-PerToken)
++ MXFP4-FP8: [GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Flash-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken)
+
+### SGLang deployment
+
+### Environment
+
+| Hardware | ZhenWu M890 with ICN interconnect |
+| :---: | --- |
+| Software | SGLang 0.5.23<br/>Docker: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+
+#### 1.2.2 FP8-Channelwise
+
+##### 1.2.2.1 Prefill Only
+
+###### 1.2.2.1.1 server command
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn CP + MOE TP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --attn-cp-size 8 \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --enable-prefill-cp \
+  --cp-strategy interleave \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.9 \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --cuda-graph-max-bs-decode 16 \
+  --disable-prefill-cuda-graph \
+  --max-running-requests 16 \
+  --num-continuous-decode-steps 1 \
+  --chunked-prefill-size 32768 \
+  --disable-radix-cache \
+  --host 0.0.0.0 --port 30000
+```
+
+###### 1.2.2.1.2 client command
+
+```bash
+MODEL_PATH=<YOUR_MODEL_PATH>
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+for INPUT_LEN in 4000 16000 64000 100000; do
+  python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 30000 --model ${MODEL_PATH} \
+    --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 10 \
+    --random-input-len ${INPUT_LEN} --random-output-len 1 --random-range-ratio 1 \
+    --max-concurrency 1 --request-rate inf --tokenize-prompt
+done
+```
+
+###### 1.2.2.1.3 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, FP8-Channelwise, 1 node, 8 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 CP8 | 1-8 | 4000 / 1 | 1 | 163.00 | — | 3046.16 | 0.750 |
+| TP8 CP8 | 1-8 | 16000 / 1 | 1 | 495.59 | — | 4025.94 | 0.250 |
+| TP8 CP8 | 1-8 | 64000 / 1 | 1 | 1901.26 | — | 4204.38 | 0.125 |
+| TP8 CP8 | 1-8 | 100000 / 1 | 1 | 3052.38 | — | 4092.86 | 0.125 |
+
+##### 1.2.2.2 Decode
+
+###### 1.2.2.2.1 server command
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn DP + MoE EP + MTP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --dp 8 --enable-dp-attention --enable-dp-lm-head \
+  --ep 8 --moe-a2a-backend deepep \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.9 \
+  --max-running-requests 160 \
+  --disable-radix-cache \
+  --disable-overlap-schedule \
+  --disable-shared-experts-fusion \
+  --disable-custom-all-reduce \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --disable-prefill-cuda-graph \
+  --host 0.0.0.0 --port 30000
+```
+
+###### 1.2.2.2.2 client command
+
+```bash
+MODEL_PATH=<YOUR_MODEL_PATH>
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 30000 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 640 \
+  --random-input-len 4000 --random-output-len 1500 --random-range-ratio 1 \
+  --max-concurrency 64 --request-rate inf --tokenize-prompt
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 30000 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 640 \
+  --random-input-len 16 --random-output-len 1000 --random-range-ratio 1 \
+  --max-concurrency 64 --request-rate inf --tokenize-prompt
+```
+
+###### 1.2.2.2.3 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, FP8-Channelwise, DP+EP+MTP, 1 node, 8 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 DP8 EP8 | 1-8 | 4000 / 1500 | 64 | 1576.93 | 20.81 | 1313.04 | 358.10 |
+| TP8 DP8 EP8 | 1-8 | 16 / 1000 | 64 | 173.46 | 18.64 | 412.83 | 406.33 |
+
+##### 1.2.2.3 P/D Disaggregation Configuration
+
+###### 1.2.2.3.1 Prefill Node
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn CP + MOE TP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --attn-cp-size 8 \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --enable-prefill-cp \
+  --cp-strategy interleave \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.9 \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --cuda-graph-max-bs-decode 16 \
+  --disable-prefill-cuda-graph \
+  --max-running-requests 16 \
+  --num-continuous-decode-steps 1 \
+  --chunked-prefill-size 32768 \
+  --disable-radix-cache \
+  --host 0.0.0.0 --port 30000 \
+  --disaggregation-mode prefill \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --disaggregation-decode-extra-slots 8
+```
+
+###### 1.2.2.3.2 Decode Node
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn DP + MoE EP + MTP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --dp 8 --enable-dp-attention --enable-dp-lm-head \
+  --ep 8 --moe-a2a-backend deepep \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.8 \
+  --max-running-requests 120 \
+  --disable-radix-cache \
+  --disable-overlap-schedule \
+  --disable-shared-experts-fusion \
+  --disable-custom-all-reduce \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --host 0.0.0.0 --port 30000 \
+  --disaggregation-mode decode \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --disaggregation-decode-extra-slots 8
+```
+
+###### 1.2.2.3.3 Router (on P_node)
+
+```shell
+export PREFILL_NODE=<prefill-ip>
+export DECODE_NODE=<decode-ip>
+
+# The router runs on the same node as Prefill
+# The router service requires the service endpoints of the Prefill Node and Decode Node
+python -m sglang_router.launch_router \
+  --pd-disaggregation \
+  --host 0.0.0.0 \
+  --mini-lb \
+  --port 9001 \
+  --prefill "http://$PREFILL_NODE:30000" \
+  --decode "http://$DECODE_NODE:30000"
+```
+
+###### 1.2.2.3.4 client
+
+```bash
+MODEL_PATH=<YOUR_MODEL_PATH>
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 9001 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 320 \
+  --random-input-len 4000 --random-output-len 1500 --random-range-ratio 1 \
+  --max-concurrency 32 --request-rate inf --tokenize-prompt
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 9001 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 320 \
+  --random-input-len 8000 --random-output-len 1000 --random-range-ratio 1 \
+  --max-concurrency 32 --request-rate inf --tokenize-prompt
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 9001 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 320 \
+  --random-input-len 64000 --random-output-len 1500 --random-range-ratio 1 \
+  --max-concurrency 32 --request-rate inf --tokenize-prompt
+```
+
+###### 1.2.2.3.5 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, FP8-Channelwise, 1P1D, 2 nodes, 16 cards, both throughput columns normalized to 16 cards, throughput reported per card):
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 CP8 | TP8 DP8 EP8 | 2-8 | 4000 / 1500 | 32 | 629.83 | 9.63 | 700.82 | 191.13 |
+| TP8 CP8 | TP8 DP8 EP8 | 2-8 | 8000 / 1000 | 32 | 1379.45 | 10.30 | 1453.99 | 161.56 |
+| TP8 CP8 | TP8 DP8 EP8 | 2-8 | 64000 / 1500 | 32 | 46552.54 | 8.29 | 2120.44 | 48.56 |
+
+### MXFP4-FP8
+
+##### 1.2.3.1 Prefill Only
+
+###### 1.2.3.1.1 server command
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn CP + MOE TP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --attn-cp-size 8 \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --enable-prefill-cp \
+  --cp-strategy interleave \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.9 \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --cuda-graph-max-bs-decode 16 \
+  --disable-prefill-cuda-graph \
+  --max-running-requests 16 \
+  --num-continuous-decode-steps 1 \
+  --chunked-prefill-size 32768 \
+  --disable-radix-cache \
+  --host 0.0.0.0 --port 30000
+```
+
+###### 1.2.3.1.2 client command
+
+```bash
+MODEL_PATH=<YOUR_MODEL_PATH>
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+for INPUT_LEN in 4000 16000 64000 100000; do
+  python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 30000 --model ${MODEL_PATH} \
+    --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 10 \
+    --random-input-len ${INPUT_LEN} --random-output-len 1 --random-range-ratio 1 \
+    --max-concurrency 1 --request-rate inf --tokenize-prompt
+done
+```
+
+###### 1.2.3.1.3 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 1 node, 8 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 CP8 | 1-8 | 4000 / 1 | 1 | 143.58 | — | 3453.13 | 0.750 |
+| TP8 CP8 | 1-8 | 16000 / 1 | 1 | 433.76 | — | 4597.60 | 0.375 |
+| TP8 CP8 | 1-8 | 64000 / 1 | 1 | 1661.88 | — | 4810.20 | 0.125 |
+| TP8 CP8 | 1-8 | 100000 / 1 | 1 | 2680.97 | — | 4660.09 | 0.125 |
+
+##### 1.2.3.2 Decode
+
+###### 1.2.3.2.1 server command
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn DP + MoE EP + MTP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --dp 8 --enable-dp-attention --enable-dp-lm-head \
+  --ep 8 --moe-a2a-backend deepep \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.9 \
+  --max-running-requests 160 \
+  --disable-radix-cache \
+  --disable-overlap-schedule \
+  --disable-shared-experts-fusion \
+  --disable-custom-all-reduce \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --disable-prefill-cuda-graph \
+  --host 0.0.0.0 --port 30000
+```
+
+###### 1.2.3.2.2 client command
+
+```bash
+MODEL_PATH=<YOUR_MODEL_PATH>
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 30000 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 640 \
+  --random-input-len 4000 --random-output-len 1500 --random-range-ratio 1 \
+  --max-concurrency 64 --request-rate inf --tokenize-prompt
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 30000 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 640 \
+  --random-input-len 16 --random-output-len 1000 --random-range-ratio 1 \
+  --max-concurrency 64 --request-rate inf --tokenize-prompt
+```
+
+###### 1.2.3.2.3 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, DP+EP+MTP, 1 node, 8 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 DP8 EP8 | 1-8 | 4000 / 1500 | 64 | 1294.12 | 17.89 | 1528.96 | 416.99 |
+| TP8 DP8 EP8 | 1-8 | 16 / 1000 | 64 | 166.23 | 15.99 | 473.53 | 466.07 |
+
+##### 1.2.3.3 P/D Disaggregation Configuration
+
+###### 1.2.3.3.1 Prefill Node
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_SAIL_DEEPGEMM_MOE_TP_FUSED=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn CP + MOE TP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --attn-cp-size 8 \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --enable-prefill-cp \
+  --cp-strategy interleave \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.9 \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --cuda-graph-max-bs-decode 16 \
+  --disable-prefill-cuda-graph \
+  --max-running-requests 16 \
+  --num-continuous-decode-steps 1 \
+  --chunked-prefill-size 32768 \
+  --disable-radix-cache \
+  --host 0.0.0.0 --port 30000 \
+  --disaggregation-mode prefill \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --disaggregation-decode-extra-slots 8
+```
+
+###### 1.2.3.3.2 Decode Node
+
+```shell
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME>
+
+# Disable proxies
+unset http_proxy
+unset https_proxy
+unset HTTP_PROXY
+unset HTTPS_PROXY
+
+# Optional: set up the deepgemm cache
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+export SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_DSA_USE_DSV4_BF16_TOPK=1
+export SGLANG_SAIL_DEEPGEMM_DENSE=1
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# Attn DP + MoE EP + MTP
+sglang serve \
+  --model-path <YOUR_MODEL_PATH> \
+  --tp 8 \
+  --dp 8 --enable-dp-attention --enable-dp-lm-head \
+  --ep 8 --moe-a2a-backend deepep \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse \
+  --dsa-decode-backend flashmla_kv \
+  --kv-cache-dtype bfloat16 \
+  --mem-fraction-static 0.8 \
+  --max-running-requests 120 \
+  --disable-radix-cache \
+  --disable-overlap-schedule \
+  --disable-shared-experts-fusion \
+  --disable-custom-all-reduce \
+  --trust-remote-code \
+  --reasoning-parser glm45 \
+  --tool-call-parser glm47 \
+  --speculative-algorithm EAGLE \
+  --speculative-num-steps 5 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 6 \
+  --host 0.0.0.0 --port 30000 \
+  --disaggregation-mode decode \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --disaggregation-decode-extra-slots 8
+```
+
+###### 1.2.3.3.3 Router (on P_node)
+
+```shell
+export PREFILL_NODE=<prefill-ip>
+export DECODE_NODE=<decode-ip>
+
+# The router runs on the same node as Prefill
+# The router service requires the service endpoints of the Prefill Node and Decode Node
+python -m sglang_router.launch_router \
+  --pd-disaggregation \
+  --host 0.0.0.0 \
+  --mini-lb \
+  --port 9001 \
+  --prefill "http://$PREFILL_NODE:30000" \
+  --decode "http://$DECODE_NODE:30000"
+```
+
+###### 1.2.3.3.4 client
+
+```bash
+MODEL_PATH=<YOUR_MODEL_PATH>
+DATASET_PATH=<YOUR_LOCAL_DATASET_PATH>
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 9001 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 320 \
+  --random-input-len 4000 --random-output-len 1500 --random-range-ratio 1 \
+  --max-concurrency 32 --request-rate inf --tokenize-prompt
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 9001 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 320 \
+  --random-input-len 8000 --random-output-len 1000 --random-range-ratio 1 \
+  --max-concurrency 32 --request-rate inf --tokenize-prompt
+
+python3 -m sglang.benchmark.serving --backend sglang --host 127.0.0.1 --port 9001 --model ${MODEL_PATH} \
+  --dataset-name random --dataset-path ${DATASET_PATH} --num-prompts 320 \
+  --random-input-len 64000 --random-output-len 1500 --random-range-ratio 1 \
+  --max-concurrency 32 --request-rate inf --tokenize-prompt
+```
+
+###### 1.2.3.3.5 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 1P1D, 2 nodes, 16 cards, both throughput columns normalized to 16 cards, throughput reported per card):
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 CP8 | TP8 DP8 EP8 | 2-8 | 4000 / 1500 | 32 | 554.75 | 8.02 | 825.40 | 225.11 |
+| TP8 CP8 | TP8 DP8 EP8 | 2-8 | 8000 / 1000 | 32 | 1194.54 | 8.48 | 1757.14 | 195.24 |
+| TP8 CP8 | TP8 DP8 EP8 | 2-8 | 64000 / 1500 | 32 | 41179.31 | 6.78 | 2435.67 | 55.78 |
+

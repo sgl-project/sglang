@@ -1,0 +1,703 @@
+---
+title: "GLM-5.3"
+metatags:
+  description: "Best Practice for GLM-5.3 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for GLM-5.3 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [GLM-5.3 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/glm_5_3).
+</Note>
+
+### Recommended Server Configuration
+
+| Hardware | Quantization | Framework | Configuration |
+| --- | --- | --- | --- |
+| ZhenWu M890 (144G) | FP8-Channelwise | SGLang | TP8 (single node, 8 cards), prefill / decode |
+| ZhenWu M890 (144G) | mxfp4-fp8 | SGLang | TP4 / TP8 (single node, 4-8 cards), prefill / decode |
+| ZhenWu M890 (144G) | FP8-Channelwise / mxfp4-fp8 | SGLang | 1P1D PD disaggregation (P CP8 + D DP+EP8) |
+| ZhenWu 810E (96G) | W8A8-INT8 | SGLang | TP16 (single node, 16 cards), prefill / decode |
+| ZhenWu 810E (96G) | W8A8-INT8 | SGLang | 1P1D PD disaggregation (P CP16 + D TP16 / DP8+EP16) |
+
+## Optimal Configuration
+
+Common environment variables for single-node M890 configurations below (DeepGEMM cache, optional):
+
+```bash Command
+CACHE_DIR=/path/to/dg_cache/
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+```
+
+### ZhenWu M890
+
+#### GLM-5.3 FP8-Channelwise · Long-Sequence Prefill CP+EP (single node, 8 cards)
+
+**Model**: GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+**Hardware**: ZhenWu M890
+
+**Cards**: 8
+
+**Deploy Mode**: PD Mixed (prefill case, long sequence)
+
+**Quantization**: FP8-Channelwise
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="glm-5.3-fp8-channelwise-long-sequence-prefill-cpep-zhenwu-m890-single-node-8-cards" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+# Attn CP + MoE EP
+export SGLANG_NSA_DUAL_STREAM=0
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 --port 30001 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --ep-size 8 \
+    --mem-fraction-static 0.9 --dist-timeout 3600 --watchdog-timeout 3600 \
+    --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+    --enable-prefill-cp \
+    --cp-strategy interleave --attn-cp-size 8 \
+    --disable-custom-all-reduce --chunked-prefill-size 32768 \
+    --moe-a2a-backend deepep --deepep-mode auto \
+    --disable-overlap-schedule --disable-shared-experts-fusion \
+    --reasoning-parser glm45 --tool-call-parser glm47 \
+    --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs 16 --max-running-requests 16 \
+    --enable-metrics
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --host 127.0.0.1 --port 30001
+```
+
+Platform-measured results (SGLang 0.5.23, FP8-Channelwise, EP8 TP8 CP8 single node 8 cards; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP8 TP8 CP8 | 1-8 | 64000 / 1 | 1 | 4179.77 | — | 1913.29 | 0.03 |
+
+#### GLM-5.3 FP8-Channelwise · Short-Sequence Prefill TP (single node, 8 cards)
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+# Attn TP + MoE TP
+export SGLANG_NSA_DUAL_STREAM=0
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 --port 30001 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+    --disable-shared-experts-fusion --disable-custom-all-reduce \
+    --disable-piecewise-cuda-graph \
+    --reasoning-parser glm45 --tool-call-parser glm47 \
+    --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs 16 --max-running-requests 16 \
+    --enable-metrics
+```
+
+```bash Command
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --host 127.0.0.1 --port 30001
+```
+
+Platform-measured results (SGLang 0.5.23, FP8-Channelwise, TP8 single node 8 cards; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 | 1-8 | 4000 / 1 | 1 | 343.88 | — | 1451.39 | 0.36 |
+
+#### GLM-5.3 FP8-Channelwise · Decode TP+MTP (single node, 8 cards)
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+# Attn TP + MoE TP + MTP
+export SGLANG_NSA_DUAL_STREAM=0
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 --port 30001 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE --speculative-attention-mode decode \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+    --disable-custom-all-reduce --disable-shared-experts-fusion \
+    --disable-piecewise-cuda-graph \
+    --reasoning-parser glm45 --tool-call-parser glm47 \
+    --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs 40 --max-running-requests 128 \
+    --enable-metrics
+```
+
+```bash Command
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 14 --dataset-name random \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 --num-prompts 140 \
+    --host 127.0.0.1 --port 30001
+
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 25 --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 --num-prompts 250 \
+    --host 127.0.0.1 --port 30001
+```
+
+Platform-measured results (SGLang 0.5.23, FP8-Channelwise, EAGLE, TP8 single node 8 cards; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 | 1-8 | 16 / 1000 | 14 | 181.54 | 20.05 | 86.06 | 84.71 |
+| TP8 | 1-8 | 4096 / 1500 | 25 | 2943.98 | 23.75 | 450.03 | 120.63 |
+
+#### GLM-5.3 FP8-Channelwise · PD Disaggregation (ZhenWu M890)
+
+**Model**: GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+**Hardware**: ZhenWu M890
+
+**Deploy Mode**: PD Disaggregation (P CP8 + D TP / DP+EP8, 1P1D)
+
+**Quantization**: FP8-Channelwise
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="glm-5.3-fp8-channelwise-pd-disaggregation-zhenwu-m890" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+Common environment variables for both P and D nodes:
+
+```bash Command
+export SGLANG_DG_CACHE_DIR="/mnt/dg_cache0"
+export DG_JIT_CACHE_DIR="/mnt/dg_cache0"
+export DG_CACHE_DIR="/mnt/dg_cache0"
+export GLOO_SOCKET_IFNAME=eth0
+export NCCL_SOCKET_IFNAME=eth0
+export TP_SOCKET_IFNAME=eth0
+export DG_USE_MOE_DYNAMIC_TILE=1
+export MC_LOG_LEVEL=TRACE
+export MC_NUM_QP_PER_EP=4
+export MC_TE_METRIC=1
+export NCCL_DEBUG=INFO
+export NCCL_DEBUG_SUBSYS=INIT
+export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+```
+
+Prefill node (Attn CP + MoE EP):
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 8999 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --log-level info --enable-cache-report --enable-metrics \
+  --dist-timeout 60000 --watchdog-timeout 60000 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --tp-size 8 --page-size 64 \
+  --moe-a2a-backend deepep --deepep-mode auto \
+  --disable-piecewise-cuda-graph \
+  --disable-custom-all-reduce --disable-shared-experts-fusion \
+  --reasoning-parser glm45 --tool-call-parser glm47 \
+  --disaggregation-mode prefill --mem-fraction-static 0.85 \
+  --attention-backend dsa \
+  --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+  --enable-prefill-cp \
+  --chunked-prefill-size 32768 \
+  --disable-cuda-graph --disable-overlap-schedule \
+  --ep-size 8 \
+  --cp-strategy interleave --attn-cp-size 8 \
+  --enable-request-time-stats-logging
+```
+
+Decode node TP (context 100k, Attn TP + MoE TP):
+
+```bash Command
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 8999 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --log-level info --enable-cache-report --enable-metrics \
+  --dist-timeout 60000 --watchdog-timeout 60000 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --tp-size 8 --page-size 64 \
+  --moe-a2a-backend deepep --deepep-mode auto \
+  --disable-piecewise-cuda-graph \
+  --disable-custom-all-reduce --disable-shared-experts-fusion \
+  --reasoning-parser glm45 --tool-call-parser glm47 \
+  --disaggregation-mode decode --mem-fraction-static 0.9 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --cuda-graph-max-bs 32 \
+  --max-running-requests 1280 --enable-dp-lm-head --enable-dp-attention \
+  --stream-interval 64 --dp-size 8
+```
+
+Decode node DP+EP (context 4k, Attn DP + MoE EP):
+
+```bash Command
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 8999 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --log-level info --enable-cache-report --enable-metrics \
+  --dist-timeout 60000 --watchdog-timeout 60000 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --tp-size 8 --page-size 64 \
+  --moe-a2a-backend deepep --deepep-mode auto \
+  --disable-piecewise-cuda-graph \
+  --disable-custom-all-reduce --disable-shared-experts-fusion \
+  --reasoning-parser glm45 --tool-call-parser glm47 \
+  --disaggregation-mode decode --mem-fraction-static 0.8 \
+  --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+  --cuda-graph-max-bs 32 \
+  --chunked-prefill-size 2048 \
+  --max-running-requests 1280 --enable-dp-lm-head --enable-dp-attention \
+  --stream-interval 64 --dp-size 8
+```
+
+Router (any node that can reach both the P and D nodes):
+
+```bash Command
+python -m sglang_router.launch_router \
+  --pd-disaggregation \
+  --host 0.0.0.0 \
+  --mini-lb \
+  --port 7000 \
+  --prefill "http://<prefill_node_ip>:8999" \
+  --decode "http://<decode_node_ip>:8999"
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving --backend sglang \
+  --random-input-len 4096 --random-output-len 1500 --random-range-ratio 1 \
+  --num-prompts 80 --max-concurrency 8 \
+  --host 127.0.0.1 --port 7000
+
+python3 -m sglang.bench_serving --backend sglang \
+  --random-input-len 100000 --random-output-len 1000 --random-range-ratio 1 \
+  --num-prompts 10 --max-concurrency 1 \
+  --host 127.0.0.1 --port 7000
+```
+
+Platform-measured results (SGLang 0.5.23, FP8-Channelwise, 1P1D; throughput is per-card):
+
+| Prefill Parallel | Decode Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 TP8 EP8 | EP8 DP8 | 2-8 | 4096 / 1500 | 8 | 744.00 | 37.03 | 49.58 | 26.58 |
+| CP8 TP8 EP8 | EP8 DP8 | 2-8 | 100000 / 1000 | 1 | 9942.22 | 33.14 | 146.65 | 2.90 |
+
+#### GLM-5.3 mxfp4-fp8 · Single-Node Prefill / Decode (ZhenWu M890, 4 cards recommended)
+
+**Model**: GLM-5.3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+**Hardware**: ZhenWu M890
+
+**Cards**: 4 (recommended) or 8
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: mxfp4-fp8
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+##### Model Deployment
+
+Long-sequence prefill (Attn CP + MoE EP, `--tp-size 4` recommended; use 8 with `--attn-cp-size 8` / `--ep-size 8` on 8 cards):
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_NSA_DUAL_STREAM=0
+
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 \
+    --port 30001 \
+    --model-path ${MODEL_PATH} \
+    --tp-size 4 \
+    --disable-custom-all-reduce \
+    --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse \
+    --dsa-decode-backend flashmla_kv \
+    --mem-fraction-static 0.9 \
+    --watchdog-timeout 24000 \
+    --dist-timeout 24000 \
+    --cuda-graph-max-bs 16 \
+    --max-running-requests 16 \
+    --num-continuous-decode-steps 1 \
+    --disable-radix-cache \
+    --trust-remote-code \
+    --disable-shared-experts-fusion \
+    --enable-metrics \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --enable-prefill-cp \
+    --cp-strategy interleave \
+    --attn-cp-size 4 \
+    --disable-cuda-graph \
+    --disable-overlap-schedule \
+    --chunked-prefill-size 32768 \
+    --moe-a2a-backend deepep \
+    --deepep-mode auto \
+    --ep-size 4
+```
+
+Short-sequence prefill (Attn TP + MoE TP):
+
+```bash Command
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_NSA_DUAL_STREAM=0
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 8999 \
+    --model-path ${MODEL_PATH} \
+    --tp-size 4 --mem-fraction-static 0.9 \
+    --disable-radix-cache --trust-remote-code \
+    --max-running-requests 16 \
+    --watchdog-timeout 3600 --dist-timeout 3600 \
+    --enable-metrics \
+    --reasoning-parser glm45 --tool-call-parser glm47 \
+    --decode-attention-backend flashmla --prefill-attention-backend fa3 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs 16 \
+    --disable-custom-all-reduce --disable-piecewise-cuda-graph \
+    --num-continuous-decode-steps 1 \
+    --disable-shared-experts-fusion
+```
+
+Decode (TP8 + MTP, single node 8 cards):
+
+```bash Command
+export SGLANG_NSA_DUAL_STREAM=0
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+    --host 127.0.0.1 --port 30001 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE --speculative-attention-mode decode \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+    --disable-shared-experts-fusion --disable-custom-all-reduce \
+    --disable-piecewise-cuda-graph \
+    --reasoning-parser glm45 --tool-call-parser glm47 \
+    --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs 40 --max-running-requests 128 \
+    --enable-metrics
+```
+
+##### Benchmark
+
+```bash Command
+# Long-sequence prefill
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --host 127.0.0.1 --port 30001
+
+# Short-sequence prefill
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --host 127.0.0.1 --port 8999
+
+# Decode
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 29 --dataset-name random \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 --num-prompts 290 \
+    --host 127.0.0.1 --port 30001
+
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 36 --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 --num-prompts 360 \
+    --host 127.0.0.1 --port 30001
+```
+
+Platform-measured results (SGLang 0.5.23, mxfp4-fp8; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP4 TP4 CP4 | 1-4 | 64000 / 1 | 1 | 5930.23 | — | 2697.24 | 0.04 |
+| TP4 | 1-4 | 4000 / 1 | 1 | 395.65 | — | 2523.61 | 0.63 |
+| TP8 | 1-8 | 16 / 1000 | 29 | 178.65 | 20.16 | 176.95 | 174.16 |
+| TP8 | 1-8 | 4096 / 1500 | 36 | 3816.55 | 22.04 | 676.03 | 181.21 |
+
+#### GLM-5.3 mxfp4-fp8 · Decode Only DP+EP+MTP (4 nodes, 32 cards)
+
+<a id="glm-5.3-mxfp4-fp8-decode-only-dpep--mtp-zhenwu-m890-4-nodes-32-cards" title="Referenced by external docs. Verify before removing."></a>
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+#   <head_ip>: IP address of the head node
+#   Set a different DG cache directory per node to avoid JIT errors
+# ============================================================
+
+# All nodes
+export SGLANG_NSA_DUAL_STREAM=0
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# Node0
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 30001 \
+    --dist-init-addr <head_ip>:7678 --nnodes 4 --node-rank 0 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 32 --mem-fraction-static 0.8 \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --speculative-algorithm EAGLE --speculative-attention-mode decode \
+    --speculative-num-steps 2 --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 3 \
+    --prefill-attention-backend fa3 --decode-attention-backend flashmla \
+    --disable-custom-all-reduce --disable-shared-experts-fusion \
+    --disable-piecewise-cuda-graph \
+    --reasoning-parser glm45 --tool-call-parser glm47 \
+    --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs 640 --max-running-requests 640 \
+    --enable-metrics \
+    --moe-a2a-backend deepep --deepep-mode auto \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 32
+
+# Node1-3: same command with --node-rank 1/2/3
+```
+
+mxfp4-fp8 also supports 1P1D PD disaggregation (same topologies as FP8-Channelwise above; the D-side adds
+`--speculative-algorithm EAGLE` on both P and D nodes). Platform-measured 1P1D results (SGLang 0.5.23,
+mxfp4-fp8; throughput is per-card):
+
+| Prefill Parallel | Decode Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 TP8 EP8 | EP8 TP1 DP8 | 2-8 | 4096 / 1500 | 8 | 594.71 | 13.84 | 127.87 | 68.55 |
+| CP8 TP8 EP8 | EP8 TP1 DP8 | 2-8 | 100000 / 1000 | 1 | 6183.84 | 31.92 | 165.79 | 3.28 |
+
+### ZhenWu 810E
+
+#### GLM-5.3 W8A8-INT8 · Long-Sequence Prefill CP+TP (single node, 16 cards)
+
+**Model**: GLM-5.3-Quant-W-INT8-PerChannel-A-INT8-PerToken
+
+**Hardware**: ZhenWu 810E
+
+**Cards**: 16
+
+**Deploy Mode**: PD Mixed (prefill case)
+
+**Quantization**: W8A8-INT8
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="glm-5.3-w8a8-int8-long-sequence-prefill-cptp-zhenwu-810e-single-node-16-cards" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+# Attn CP + MoE TP
+export SGLANG_DISABLE_DSA_INDEXER_FUSION=1
+export SGLANG_NSA_DUAL_STREAM=0
+export SGLANG_NSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 30001 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 16 --mem-fraction-static 0.9 \
+    --dist-timeout 24000 --watchdog-timeout 24000 \
+    --quantization w8a8_int8 \
+    --attention-backend dsa \
+    --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv \
+    --enable-prefill-cp \
+    --cp-strategy interleave --attn-cp-size 16 \
+    --chunked-prefill-size 32768 \
+    --disable-overlap-schedule --disable-shared-experts-fusion \
+    --disable-custom-all-reduce \
+    --reasoning-parser glm45 --tool-call-parser glm47 \
+    --num-continuous-decode-steps 1 \
+    --enforce-disable-flashinfer-allreduce-fusion \
+    --cuda-graph-max-bs 16 --max-running-requests 16 \
+    --enable-metrics --disable-piecewise-cuda-graph
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --random-input-len 16000 --random-output-len 1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --host 127.0.0.1 --port 30001
+
+python3 -m sglang.bench_serving --backend sglang \
+    --max-concurrency 1 --dataset-name random \
+    --random-input-len 100000 --random-output-len 1 \
+    --random-range-ratio 1 --num-prompts 10 \
+    --host 127.0.0.1 --port 30001
+```
+
+Platform-measured results (SGLang 0.5.23, W8A8-INT8, TP16 CP16 single node 16 cards; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP16 CP16 | 1-16 | 16000 / 1 | 1 | 1211.12 | — | 824.64 | 0.05 |
+| TP16 CP16 | 1-16 | 64000 / 1 | 1 | 4784.03 | — | 835.61 | 0.01 |
+| TP16 CP16 | 1-16 | 100000 / 1 | 1 | 7775.51 | — | 803.39 | 0.01 |
+
+Short-sequence prefill TP (same topology): TP16 4000/1, Mean TTFT 389.42 ms, per-card Total Throughput 640.80 tok/s.
+
+Decode TP+MTP (same topology, EAGLE enabled):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP16 | 1-16 | 4096 / 1500 | 30 | 3960.42 | 24.75 | 253.54 | 67.96 |
+| TP16 | 1-16 | 16 / 1000 | 26 | 341.25 | 23.07 | 68.95 | 67.86 |
+
+#### GLM-5.3 W8A8-INT8 · PD Disaggregation (ZhenWu 810E)
+
+**Model**: GLM-5.3-Quant-W-INT8-PerChannel-A-INT8-PerToken
+
+**Hardware**: ZhenWu 810E
+
+**Deploy Mode**: PD Disaggregation (P CP16 + D TP16 / DP8+EP16, 1P1D & MTP)
+
+**Quantization**: W8A8-INT8
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="glm-5.3-w8a8-int8-pd-disaggregation-zhenwu-810e" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+The P/D node topology, environment variables, and launch commands are identical to the GLM-5.2 W8A8-INT8 810E
+PD disaggregation configuration above (P CP16 + mooncake transfer, D TP16 for 100k context / D DP8+EP16 for 4k
+context, router on the P node). See
+[GLM-5.3 Best Practice — PD Disaggregation On ZhenWu 810E](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3)
+for the full commands; only the `--model-path` differs.
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving --backend sglang \
+  --random-input-len 100000 --random-output-len 1000 --random-range-ratio 1 \
+  --num-prompts 10 --max-concurrency 1 \
+  --host 127.0.0.1 --port 8000
+
+python3 -m sglang.bench_serving --backend sglang \
+  --random-input-len 4096 --random-output-len 1500 --random-range-ratio 1 \
+  --num-prompts 80 --max-concurrency 8 \
+  --host 127.0.0.1 --port 8000
+
+python3 -m sglang.bench_serving --backend sglang \
+  --random-input-len 4096 --random-output-len 1500 --random-range-ratio 1 \
+  --num-prompts 940 --max-concurrency 94 \
+  --host 127.0.0.1 --port 8000
+```
+
+Platform-measured results (SGLang 0.5.23, W8A8-INT8, 1P1D & MTP; throughput is per-card):
+
+| Prefill Parallel | Decode Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP16 TP16 | TP16 | 2-16 | 100000 / 1000 | 1 | 9834.69 | 7.69 | 180.18 | 3.57 |
+| CP16 TP16 | EP16 TP16 DP8 | 2-16 | 4096 / 1500 | 8 | 656.60 | 15.31 | 56.73 | 30.41 |
+| CP16 TP16 | EP16 TP16 DP8 | 2-16 | 4096 / 1500 | 94 | 1354.25 | 30.28 | 317.64 | 170.28 |
+
+<Note>
+Known issues for GLM-5.3 on T-Head PPU (same as GLM-5.2):
+
+- LongBench v2 shows a score drop (about 5%) relative to the reference run, under investigation.
+- When the launch command includes `--prefill-attention-backend fa3`:
+  - **Do not** add `--disable-chunked-prefix-cache`.
+  - With MTP enabled, `--speculative-attention-mode decode` **must** be added.
+  - `--disable-piecewise-cuda-graph` **must** be set.
+</Note>
+
+<Warning>
+All benchmark data above is measured by the T-Head platform and is for reference only. Actual performance depends on
+your specific environment, model version, and workload. Always run benchmarks on your own hardware.
+</Warning>
+
+## Functional verification
+
+```bash Command
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+PORT=30001
+curl -X POST http://localhost:${PORT}/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {"role": "user", "content": "Introduce yourself in a few sentences."}
+    ],
+    "max_completion_tokens": 1500,
+    "top_k": 1
+  }'
+```

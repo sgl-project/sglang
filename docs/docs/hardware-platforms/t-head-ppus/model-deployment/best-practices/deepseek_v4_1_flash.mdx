@@ -1,0 +1,414 @@
+---
+title: "DeepSeek-V4.1-Flash-1017"
+metatags:
+  description: "Best Practice for DeepSeek-V4.1-Flash-1017 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for DeepSeek-V4.1-Flash-1017 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [DeepSeek-V4.1-Flash-1017 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_1_flash).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 (CP8/EP8 prefill, DP16/EP16 decode, P/D disaggregation). Requires HugePage for engram lookup tables.
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| DeepSeek-V4.1-Flash-1017 MXFP4 | [Link](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+| DeepSeek-V4.1-Flash-1017 INT8 | [Link](https://www.modelscope.cn/models/T-HEAD/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+
+## Optimal Configuration
+
+## 1. Model Weights
+
+| Quantization | Weights |
+| --- | --- |
+| MXFP4 | [DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+| INT8 | [DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken](https://modelscope.cn/models/T-HEAD/DeepSeek-V4.1-Flash-1017-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+
+---
+
+## HugePage configuration (required for engram lookup)
+
+The DeepSeek-V4.1-Flash engram hash table resides in host memory (`SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1`), and every lookup randomly accesses one of its rows. If this memory is not backed by 2MB huge pages (THP), each lookup incurs a TLB miss, degrading lookup performance by roughly 10x. After the server finishes loading, it prints a self-check log line:
+
+```text
+engram host table layer 14: layout=shared, 96684 MiB resident, 0 MiB in huge pages (0%). No huge pages: expect ~10x slower lookups (one TLB miss per row); transparent_hugepage/shmem_enabled is 'never'
+```
+
+If you see `0 MiB in huge pages`, huge pages are not in effect; configure them on the **host machine** as described below.
+
+<Note>
+For the Prefill branches below (both non-disaggregated and P/D-disaggregated), engram uses `LAYOUT=shared`; the Decode side of P/D disaggregation uses `LAYOUT=per_rank`. The non-disaggregated Decode branch does not set the engram variables. Both layouts share the same host configuration from the "How to set" section below.
+
+### How to check
+
+```shell
+cat /sys/kernel/mm/transparent_hugepage/enabled         # must be [always] or [madvise]
+cat /sys/kernel/mm/transparent_hugepage/shmem_enabled   # must be [advise]
+cat /sys/kernel/mm/transparent_hugepage/defrag          # [madvise] or more aggressive is recommended
+```
+
+The value inside `[]` is the currently effective setting; if it differs from the expected value above, set it as described below.
+
+### How to set
+
+The engram host table has two layouts, `shared` and `per_rank`, but both can share the same configuration: run the three commands below once as root on the **host machine** (sysfs settings are global switches and are usually read-only inside a container, so they must be applied on the host).
+
+```shell
+echo advise > /sys/kernel/mm/transparent_hugepage/shmem_enabled
+echo madvise > /sys/kernel/mm/transparent_hugepage/enabled
+echo defer+madvise > /sys/kernel/mm/transparent_hugepage/defrag
+```
+</Note>
+
+<Note>
+- This only affects memory allocated afterwards, so you **must restart the server** after configuring it; starting the service right after the machine boots, while memory is still clean, yields a higher huge-page hit rate.
+    - Do not set `shmem_enabled` to `force`; that forces all shmem in the system to use huge pages and may significantly increase memory usage.
+    - If a write fails, check whether `/proc/cmdline` contains `transparent_hugepage=never` and whether `tuned-adm active` has locked the value.
+
+sysfs settings do not survive a reboot; to make them take effect automatically at boot, create `/etc/tmpfiles.d/thp.conf`:
+
+```text
+w /sys/kernel/mm/transparent_hugepage/enabled        - - - - madvise
+w /sys/kernel/mm/transparent_hugepage/shmem_enabled  - - - - advise
+w /sys/kernel/mm/transparent_hugepage/defrag         - - - - defer+madvise
+```
+
+</Note>
+
+### How to verify
+
+After restarting the server, the self-check log line should show a non-zero huge-page percentage:
+
+```text
+engram host table layer 14: layout=shared, 96684 MiB resident, 96684 MiB in huge pages (100%)
+```
+
+You can further confirm this on the host machine:
+
+```shell
+awk '/AnonHugePages|ShmemPmdMapped/' /proc/meminfo
+grep -E 'thp_file_alloc|thp_file_fallback|thp_fault_alloc|thp_fault_fallback' /proc/vmstat
+```
+
+For the `shared` layout, watch `ShmemPmdMapped` / `thp_file_*`; for `per_rank`, watch `AnonHugePages` / `thp_fault_*`. Steadily growing `*_fallback` values indicate a shortage of contiguous memory; use `cat /proc/buddyinfo` to inspect fragmentation, and start the service as soon after boot as possible.
+
+---
+
+## ZhenWu M890
+
+### SGLang v0.5.23 deployment
+
+#### 3.1.1 Runtime Environment
+
+| Item | Configuration |
+| --- | --- |
+| Hardware | ZhenWu M890 ICN64, 8 cards per node |
+| SGLang | ZhenWu-adapted v0.5.23 |
+| Image | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+| Weights | MXFP4/FP8 weights from section 1 |
+
+Configure HugePage as described in the HugePage configuration section first, then create the container with the following image. All nodes use the same image and model weights.
+
+```shell
+# Host machine: create the container
+PPU_IMAGE=pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+WORKSPACE=/path/to/workspace
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host \
+    --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=8g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host -v "${WORKSPACE}:${WORKSPACE}" -w "${WORKSPACE}" \
+    --name sglang-v0523 "${PPU_IMAGE}" bash
+```
+
+#### 3.1.2 Without P/D Disaggregation - Prefill Performance Test (cp8ep8)
+
+#### Model Deployment
+
+```shell
+# ---- Environment variables ----
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_LOG_MS=1
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_DSV4_KV_LAYOUT=auto
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1
+export SGLANG_OPT_DSV41_MEGA_MHC_DECODE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_GATE=1
+export SGLANG_OPT_DSV41_BF16_INDEX_LOGITS=1
+export SGLANG_ENABLE_JIT_DEEPGEMM=1
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=1
+export SGLANG_OPT_FUSE_MHC_POST_PRE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768
+
+# Use a separate DeepGEMM JIT cache directory per node
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/$(hostname)"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+# Prefill: single node, TP8 + CP8 (MoE EP8)
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
+    --model-path ${MODEL} --trust-remote-code \
+    --disable-radix-cache --cuda-graph-backend-prefill disabled \
+    --tp-size 8 --ep-size 8 --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --moe-a2a-backend megamoe --moe-dense-tp-size 1 \
+    --enable-deepseek-v4-fp4-indexer --enable-decoder-swa-bounded-replay --dsv4-attn-backend flashmla_mega \
+    --kv-cache-dtype fp8_e4m3 \
+    --chunked-prefill-size 19968 --max-prefill-tokens 32768 \
+    --cuda-graph-max-bs-decode 64 --mem-fraction-static 0.7 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion \
+    --enable-cache-report --enable-metrics --log-level info \
+    --reasoning-parser auto --tool-call-parser auto \
+    --dist-timeout 3600 --watchdog-timeout 3600
+```
+
+#### Benchmark
+
+```shell
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=4000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=16000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=64000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
+
+python3 -m sglang.benchmark.serving --max-concurrency 1 --dataset-name random --random-input-len=100000 --random-output-len=1 --random-range-ratio 1 --num-prompts 10 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
+```
+
+##### 3.1.2.3 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 1 node × 8 cards, throughput is a per-card value):
+
+| Parallel Configuration | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Per-card Total Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 CP8 EP8 | 1-8 | 4000 / 1 | 1 | 99.32 | 4977.14 |
+| TP8 CP8 EP8 | 1-8 | 16000 / 1 | 1 | 203.05 | 9777.17 |
+| TP8 CP8 EP8 | 1-8 | 64000 / 1 | 1 | 789.81 | 10111.65 |
+| TP8 CP8 EP8 | 1-8 | 100000 / 1 | 1 | 1229.42 | 10155.04 |
+
+##### 3.1.2.4 Accuracy Test Results
+
+To be measured.
+#### 3.1.3 Without P/D Disaggregation - Decode Performance Test (dp16ep16)
+
+#### Model Deployment
+
+```shell
+# ---- Environment variables ----
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_DSV4_KV_LAYOUT=auto
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1
+export SGLANG_OPT_DSV41_MEGA_MHC_DECODE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_GATE=1
+export SGLANG_OPT_DSV41_BF16_INDEX_LOGITS=1
+export SGLANG_ENABLE_JIT_DEEPGEMM=1
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=1
+export SGLANG_OPT_FUSE_MHC_POST_PRE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/$(hostname)"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+# Decode, 2 nodes, TP16 DP16 - Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
+    --dist-init-addr node0:7678 --nnodes 2 --node-rank 0 \
+    --model-path ${MODEL} --trust-remote-code \
+    --disable-radix-cache --cuda-graph-backend-prefill disabled \
+    --tp-size 16 --ep-size 16 --attn-dp-size 16 --enable-dp-lm-head \
+    --moe-a2a-backend megamoe --moe-dense-tp-size 1 \
+    --enable-deepseek-v4-fp4-indexer --enable-decoder-swa-bounded-replay --dsv4-attn-backend flashmla_mega \
+    --kv-cache-dtype fp8_e4m3 \
+    --speculative-algorithm DSPARK --speculative-attention-mode decode \
+    --speculative-dspark-block-size 5 \
+    --mem-fraction-static 0.7 --stream-interval 128 \
+    --cuda-graph-max-bs-decode 128 --chunked-prefill-size 4096 \
+    --max-running-requests 2048 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion \
+    --enable-cache-report --enable-metrics --decode-log-interval 1 --log-level info \
+    --reasoning-parser auto --tool-call-parser auto \
+    --dist-timeout 3600 --watchdog-timeout 3600
+
+# Decode, 2 nodes, TP16 DP16 - Node1
+# Only --node-rank 1 differs; all other arguments are the same as Node0
+```
+
+#### Benchmark
+
+```shell
+# 4000 / 1500, concurrency 64 (num-prompts = 10 × concurrency)
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
+
+# 16 / 1000, concurrency 64 (num-prompts = 10 × concurrency)
+python3 -m sglang.benchmark.serving --max-concurrency 64 --dataset-name random --random-input-len=16 --random-output-len=1000 --random-range-ratio 1 --num-prompts 640 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 8999
+```
+
+##### 3.1.3.3 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 2 nodes × 16 cards, throughput is a per-card value):
+
+| Parallel Configuration | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP16 DP16 EP16 | 2-8 | 4000 / 1500 | 64 | 1012.59 | 22.06 | 636.21 | 173.51 |
+| TP16 DP16 EP16 | 2-8 | 16 / 1000 | 64 | 127.82 | 9.69 | 388.00 | 381.89 |
+
+#### 3.1.4 P/D Disaggregation - E2E Performance Test (Prefill cp8ep8 + Decode dp16ep16)
+
+#### Model Deployment
+
+```shell
+# ============ Prefill Node (single node, TP8 + CP8, MoE EP8) ============
+# Add or remove --disaggregation-ib-device entries according to the actual number of RDMA bonds on your machine
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_LOG_MS=1
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_DSV4_KV_LAYOUT=auto
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1
+export SGLANG_OPT_DSV41_MEGA_MHC_DECODE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_GATE=1
+export SGLANG_OPT_DSV41_BF16_INDEX_LOGITS=1
+export SGLANG_ENABLE_JIT_DEEPGEMM=1
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=1
+export SGLANG_OPT_FUSE_MHC_POST_PRE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768
+# CP Prefill: explicitly require all CP ranks to participate in KV transfer
+export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/$(hostname)"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
+    --model-path ${MODEL} --trust-remote-code \
+    --disable-radix-cache --cuda-graph-backend-prefill disabled \
+    --tp-size 8 --ep-size 8 --enable-prefill-cp --cp-strategy interleave --attn-cp-size 8 \
+    --moe-a2a-backend megamoe --moe-dense-tp-size 1 \
+    --enable-deepseek-v4-fp4-indexer --enable-decoder-swa-bounded-replay --dsv4-attn-backend flashmla_mega \
+    --kv-cache-dtype fp8_e4m3 \
+    --chunked-prefill-size 19968 --max-prefill-tokens 32768 \
+    --mem-fraction-static 0.7 \
+    --speculative-algorithm DSPARK --speculative-attention-mode decode \
+    --speculative-dspark-block-size 5 \
+    --disaggregation-mode prefill --disaggregation-bootstrap-port 8998 \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion \
+    --enable-cache-report --enable-metrics --enable-request-time-stats-logging --log-level info \
+    --reasoning-parser auto --tool-call-parser auto \
+    --dist-timeout 3600 --watchdog-timeout 3600
+
+# ============ Decode Node (2 nodes, TP16 + DP16, MoE EP16) ============
+# Add or remove --disaggregation-ib-device entries according to the actual number of RDMA bonds on your machine
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export NCCL_CUMEM_ENABLE=1
+export SGLANG_WARMUP_TIMEOUT=3600
+export SGLANG_DSV4_KV_LAYOUT=auto
+export SGLANG_RAGGED_VERIFY_MODE=static
+export SGLANG_OPT_DSV41_MEGA_MHC_PREFILL=1
+export SGLANG_OPT_DSV41_MEGA_MHC_DECODE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_GATE=1
+export SGLANG_OPT_DSV41_BF16_INDEX_LOGITS=1
+export SGLANG_ENABLE_JIT_DEEPGEMM=1
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=1
+export SGLANG_OPT_FUSE_MHC_POST_PRE=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=32768
+
+export SGLANG_DG_CACHE_DIR="/path/to/dg_cache/$(hostname)"
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MODEL=/path/to/DeepSeek-V4.1-Flash-1017-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+# Decode Node0
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 \
+    --dist-init-addr node0:7678 --nnodes 2 --node-rank 0 \
+    --model-path ${MODEL} --trust-remote-code \
+    --disable-radix-cache --cuda-graph-backend-prefill disabled \
+    --tp-size 16 --ep-size 16 --attn-dp-size 16 --enable-dp-lm-head \
+    --moe-a2a-backend megamoe --moe-dense-tp-size 1 \
+    --enable-deepseek-v4-fp4-indexer --enable-decoder-swa-bounded-replay --dsv4-attn-backend flashmla_mega \
+    --kv-cache-dtype fp8_e4m3 \
+    --speculative-algorithm DSPARK --speculative-attention-mode decode \
+    --speculative-dspark-block-size 5 \
+    --mem-fraction-static 0.7 --stream-interval 128 \
+    --cuda-graph-max-bs-decode 64 --chunked-prefill-size 8192 \
+    --max-running-requests 1280 \
+    --disaggregation-mode decode \
+    --disaggregation-transfer-backend mooncake \
+    --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+    --disable-custom-all-reduce --disable-shared-experts-fusion \
+    --enable-cache-report --enable-metrics --decode-log-interval 1 --log-level info \
+    --reasoning-parser auto --tool-call-parser auto \
+    --dist-timeout 3600 --watchdog-timeout 3600
+
+# Decode Node1
+# Only --node-rank 1 differs; all other arguments are the same as Decode Node0
+
+# ============ Benchmark Router (runs inside the Prefill node container) ============
+export MC_LOG_LEVEL=TRACE
+export MC_TE_METRIC=1
+
+python3 -m sglang_router.launch_router --pd-disaggregation --host 0.0.0.0 \
+    --mini-lb --policy random --port 7000 \
+    --prefill "http://<prefill-node0>:8999" 8998 \
+    --decode "http://<decode-node0>:8999"
+```
+
+MiniLB is intended for debugging and benchmarking and only supports random routing; `8998` is the Prefill bootstrap port and must be kept accessible to the Decode nodes. For production deployment, remove `--mini-lb --policy random`, switch to the bundled Rust Router, and set `--prefill-policy cache_aware`.
+
+#### Benchmark
+
+```shell
+# 4000 / 1500, 8000 / 1000, 64000 / 1500, each with concurrency 48 (num-prompts = 10 × concurrency)
+python3 -m sglang.benchmark.serving --max-concurrency 48 --dataset-name random --random-input-len=4000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 480 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 7000
+
+python3 -m sglang.benchmark.serving --max-concurrency 48 --dataset-name random --random-input-len=8000 --random-output-len=1000 --random-range-ratio 1 --num-prompts 480 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 7000
+
+python3 -m sglang.benchmark.serving --max-concurrency 48 --dataset-name random --random-input-len=64000 --random-output-len=1500 --random-range-ratio 1 --num-prompts 480 \
+  --dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json --host 127.0.0.1 --port 7000
+```
+
+##### 3.1.4.3 Reference Performance
+
+Measured on the platform (`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, SGLang 0.5.23, MXFP4-FP8, 3 nodes × 24 cards (1P2D), throughput is a per-card value):
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TP8 CP8 EP8 | TP16 DP16 EP16 | 3-8 | 4000 / 1500 | 48 | 1614.18 | 5.69 | 960.05 | 261.83 |
+| TP8 CP8 EP8 | TP16 DP16 EP16 | 3-8 | 8000 / 1000 | 48 | 2351.09 | 5.55 | 1913.44 | 212.60 |
+| TP8 CP8 EP8 | TP16 DP16 EP16 | 3-8 | 64000 / 1500 | 48 | 24990.88 | 4.50 | 3928.74 | 89.97 |
+
+##### 3.1.4.4 Accuracy Test Results
+
+To be measured.

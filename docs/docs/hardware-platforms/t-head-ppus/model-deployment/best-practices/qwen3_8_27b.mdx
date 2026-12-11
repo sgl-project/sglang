@@ -1,0 +1,247 @@
+---
+title: "Qwen3.8-27B"
+metatags:
+  description: "Best Practice for Qwen3.8-27B on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for Qwen3.8-27B on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [Qwen3.8-27B Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_27b).
+</Note>
+
+### Recommended Server Configuration
+
+| Hardware | Quantization | Framework | Configuration |
+| --- | --- | --- | --- |
+| ZhenWu M890 (144G) | Qwen3.8-27B-FP8 | SGLang | TP1 (single node, 1 card) |
+| ZhenWu 810E (96G) | Qwen3.8-27B BF16 | SGLang | TP2 (single node, 2 cards) |
+
+## Optimal Configuration
+
+<a id="bf16-tp2-single-node-2-cards" title="Referenced by external docs. Verify before removing."></a>
+
+### Qwen3.8-27B BF16 · TP2 (ZhenWu 810E, single node, 2 cards)
+
+**Model**: Qwen3.8-27B
+
+**Hardware**: ZhenWu 810E
+
+**Cards**: 2
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: BF16
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+#### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+# Select idle PPU cards (PPU_VISIBLE_DEVICES is not effective; use CUDA_VISIBLE_DEVICES)
+export CUDA_VISIBLE_DEVICES=0,1
+export TRITON_PRINT_AUTOTUNING=1
+export SGLANG_SET_CPU_AFFINITY=1
+export SGLANG_LOG_FORWARD_ITERS=true
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+
+export TORCHINDUCTOR_CACHE_DIR=/workspace/torchinductor_root_cache
+# Replace with an actual deep_gemm cache directory (created automatically on first run)
+CACHE_DIR='/path/to/deep_gemm_cache'
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer"
+MAX_SIZE=32
+
+sglang serve \
+  --model-path /path/to/model-weights \
+  --port 30000 \
+  --host 0.0.0.0 \
+  --tp-size 2 \
+  --mem-fraction-static 0.95 \
+  --max-running-requests ${MAX_SIZE} \
+  --max-mamba-cache-size $((MAX_SIZE+4)) \
+  --page-size 64 \
+  --disable-shared-experts-fusion \
+  --attention-backend fa3 \
+  --disable-radix-cache \
+  --cuda-graph-backend-prefill=disabled \
+  --mm-feature-transport=cpu \
+  --stream-interval 128 \
+  ${MTP_ARGS} \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
+  2>&1 | tee server.log
+```
+
+<Note>
+On first launch, the server performs DeepGEMM JIT compilation, which takes 8-15 minutes. Subsequent launches reuse the
+compiled cache (`SGLANG_DG_CACHE_DIR`) and start much faster (about 1-2 minutes). Keep the cache directory on a
+persistent volume.
+</Note>
+
+With this configuration, `max_total_num_tokens` = 1,632,192 (TP2, 2 cards total).
+
+#### Benchmark
+
+```bash Command
+MAX_CONCURRENCY=32
+INPUT_LEN=4096
+OUTPUT_LEN=1500
+PORT=30000
+
+python3 -m sglang.bench_serving \
+  --backend sglang \
+  --dataset-name random \
+  --random-input ${INPUT_LEN} \
+  --random-output ${OUTPUT_LEN} \
+  --random-range-ratio 1 \
+  --num-prompts $((MAX_CONCURRENCY*4)) \
+  --host 127.0.0.1 \
+  --port ${PORT} \
+  --max-concurrency ${MAX_CONCURRENCY}
+```
+
+Platform-measured results (SGLang 0.5.23, BF16, TP2 single node 2 cards, measured 2026-11-23; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP2 | 1-2 | 16000 / 1 | 128 | 379912.12 | — | 2113.36 | 0.13 |
+| TP2 | 1-2 | 16000 / 1 | 256 | 763171.18 | — | 2111.33 | 0.13 |
+| TP2 | 1-2 | 16 / 1000 | 128 | 62991.53 | 23.38 | 671.16 | 660.59 |
+| TP2 | 1-2 | 16 / 1000 | 256 | 144132.74 | 23.22 | 689.76 | 678.90 |
+| TP2 | 1-2 | 4096 / 1500 | 128 | 165795.97 | 39.18 | 1447.46 | 387.99 |
+| TP2 | 1-2 | 4096 / 1500 | 256 | 379111.02 | 39.43 | 1461.75 | 391.82 |
+
+<Note>
+The server command sets `max-running-requests=32`; with 128/256 concurrency the excess requests queue for scheduling,
+so Mean TTFT includes queueing time and grows with concurrency. TPOT is the measured decode-phase value.
+</Note>
+
+Prefill (MAX_CONCURRENCY=1, OUTPUT_LEN=16, TP2, SGLang 0.5.23 measured 2026-11-23):
+
+| InputLen | avg TTFT (ms) | Throughput (tok/s/card) |
+| --- | --- | --- |
+| 4000 | 958.62 | 1842.13 |
+| 16000 | 3899.96 | 1992.13 |
+| 64000 | 19168.42 | 1658.95 |
+
+Decode (input=1024, output=2048, speculative decoding enabled, TP2):
+
+| Concurrency | P99 TPOT (ms) | Peak Throughput (tok/s/card) | avg TPOT (ms) | Output Throughput (tok/s/card) | Accept length |
+| --- | --- | --- | --- | --- | --- |
+| 20 | 23.71 | 629.00 | 18.35 | 494.45 | 3.20 |
+| 30 | 29.68 | 797.00 | 22.37 | 609.37 | 3.20 |
+
+### Qwen3.8-27B-FP8 · TP1 (ZhenWu M890, single node, 1 card)
+
+**Model**: Qwen3.8-27B-FP8
+
+**Hardware**: ZhenWu M890
+
+**Cards**: 1
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: FP8
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+#### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+export CUDA_VISIBLE_DEVICES=0
+export TRITON_PRINT_AUTOTUNING=1
+export SGLANG_SET_CPU_AFFINITY=1
+export SGLANG_LOG_FORWARD_ITERS=true
+export HGGC_EMBEDDED_COPY_THRESHOLD=0x10000
+export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
+
+export TORCHINDUCTOR_CACHE_DIR=/workspace/torchinductor_root_cache
+CACHE_DIR='/path/to/deep_gemm_cache'
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_DG_CACHE_DIR=${CACHE_DIR}
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+MTP_ARGS="--reasoning-parser qwen3 --speculative-algorithm NEXTN --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --mamba-radix-cache-strategy extra_buffer"
+MAX_SIZE=64
+
+sglang serve \
+  --model-path /path/to/model-weights \
+  --port 30000 \
+  --host 0.0.0.0 \
+  --tp-size 1 \
+  --mem-fraction-static 0.95 \
+  --max-running-requests ${MAX_SIZE} \
+  --max-mamba-cache-size $((MAX_SIZE+4)) \
+  --page-size 64 \
+  --disable-shared-experts-fusion \
+  --attention-backend fa3 \
+  --disable-radix-cache \
+  --cuda-graph-backend-prefill=disabled \
+  --mm-feature-transport=cpu \
+  --stream-interval 128 \
+  ${MTP_ARGS} \
+  --model-loader-extra-config '{"enable_multithread_load": true, "num_threads": 32}' \
+  2>&1 | tee server.log
+```
+
+With this configuration, `max_total_num_tokens` = 909,696.
+
+#### Benchmark
+
+Platform-measured results (SGLang 0.5.23, FP8, TP1 single node 1 card, measured 2026-11-23; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP1 | 1-1 | 16000 / 1 | 128 | 130556.42 | — | 7350.62 | 0.46 |
+| TP1 | 1-1 | 16000 / 1 | 256 | 254621.15 | — | 7344.08 | 0.46 |
+| TP1 | 1-1 | 16 / 1000 | 128 | 44411.39 | 31.22 | 1616.80 | 1591.34 |
+| TP1 | 1-1 | 16 / 1000 | 256 | 85299.84 | 31.24 | 2038.94 | 2006.83 |
+| TP1 | 1-1 | 4096 / 1500 | 128 | 86218.31 | 56.58 | 3983.67 | 1067.82 |
+| TP1 | 1-1 | 4096 / 1500 | 256 | 218545.82 | 51.55 | 4483.32 | 1201.75 |
+
+<Note>
+The server command sets `max-running-requests=64`; with 128/256 concurrency the excess requests queue for scheduling,
+so Mean TTFT includes queueing time and grows with concurrency. TPOT is the measured decode-phase value.
+</Note>
+
+Decode (MAX_CONCURRENCY=64, INPUT_LEN=4096, OUTPUT_LEN=1500):
+
+| Concurrency | P97 TPOT (ms) | Peak Throughput (tok/s/card) | avg TPOT (ms) | Output Throughput (tok/s/card) | Accept length |
+| --- | --- | --- | --- | --- | --- |
+| 64 | 71.09 | 2157.50 | 48.83 | 1161.11 | 3.24 |
+
+<Warning>
+All benchmark data above is measured by the T-Head platform and is for reference only. Actual performance depends on
+your specific environment, model version, and workload. Always run benchmarks on your own hardware.
+</Warning>
+
+## Functional verification
+
+```bash Command
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+PORT=30000
+curl -X POST http://localhost:${PORT}/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {"role": "user", "content": "Introduce yourself in a few sentences."}
+    ],
+    "max_completion_tokens": 1500,
+    "top_k": 1
+  }'
+```

@@ -1,0 +1,246 @@
+---
+title: "Environment Variables"
+metatags:
+    description: "Reference commonly used T-Head PPU environment variables for configuring SGLang runtime behavior."
+---
+SGLang supports various environment variables related to T-Head PPU that can be used to configure its runtime behavior.
+This document provides a list of commonly used environment variables and aims to stay updated over time.
+
+For the complete list of general SGLang environment variables, see the
+[SGLang official documentation](https://docs.sglang.io/docs/references/environment_variables).
+
+## SGLang-for-SAIL specific variables
+
+These variables activate PPU-specific optimizations. The table is maintained in the
+[SGLang-for-SAIL User Guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=6&chapterId=91).
+
+<table>
+  <thead>
+    <tr>
+      <th>Environment Variable</th>
+      <th>Description</th>
+      <th>Default Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>SGLANG_SAIL_USE_ACEXT_CUDA</code></td>
+      <td>Whether to use the ACEXT backend to compute GEMM and MoE (ZhenWu 810E only).</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_SAIL_NORMAL_DISPATCH_TIMEOUT</code></td>
+      <td>Dispatch timeout threshold of DeepEP <code>normal</code> mode.</td>
+      <td><code>1000</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_SAIL_FUSEDMOE_OPT</code></td>
+      <td>Whether to enable the FusedMoE optimization; affects the MoE backend selection.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_SAIL_FUSEDMOE_MAX_TOKENS</code></td>
+      <td>Token threshold for enabling the ACEXT backend when <code>SGLANG_SAIL_FUSEDMOE_OPT=1</code>.</td>
+      <td><code>32768</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_SAIL_BF16_INDEXER</code></td>
+      <td>Whether the DSA indexer uses the BF16 type.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_SAIL_PLA_CUDA</code></td>
+      <td>Whether GDN uses the PPU-optimized operator implementation; affects Qwen3.x / Qwen3-Next models.</td>
+      <td><code>true</code></td>
+    </tr>
+    <tr>
+      <td><code>SYNC_TOKEN_IDS_ACROSS_TP</code></td>
+      <td><strong>Must</strong> be set to <code>1</code> when using DeepEP within a single node.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_DG_CACHE_DIR</code></td>
+      <td>Cache directory for deep_gemm JIT compilation. Set it to a persistent path to avoid recompilation when switching containers.</td>
+      <td><code>~/.cache/deep_gemm</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_SORT_PAGE</code></td>
+      <td>Force sorting of free pages in KVPoolAllocator. Off by default.</td>
+      <td><code>false</code></td>
+    </tr>
+  </tbody>
+</table>
+
+## Directly Used in SGLang
+
+<table>
+  <thead>
+    <tr>
+      <th>Environment Variable</th>
+      <th>Description</th>
+      <th>Default Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK</code></td>
+      <td>The maximum number of dispatched tokens on each rank.</td>
+      <td><code>128</code></td>
+    </tr>
+  </tbody>
+</table>
+
+## Profiling
+
+Used by the built-in PyTorch Profiler — see
+[Performance Profiling](/docs/hardware-platforms/t-head-ppus/optimization/profiling).
+
+<table>
+  <thead>
+    <tr>
+      <th>Environment Variable</th>
+      <th>Description</th>
+      <th>Default Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>SGLANG_TORCH_PROFILER_DIR</code></td>
+      <td>Output directory for profiler trace files.</td>
+      <td><code>/tmp</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_PROFILE_WITH_STACK</code></td>
+      <td>Record Python call stacks in profiler traces. An explicit <code>false</code> here or in the API parameter disables it.</td>
+      <td><code>true</code></td>
+    </tr>
+    <tr>
+      <td><code>SGLANG_PROFILE_RECORD_SHAPES</code></td>
+      <td>Record operator input shapes in profiler traces. An explicit <code>false</code> here or in the API parameter disables it.</td>
+      <td><code>true</code></td>
+    </tr>
+  </tbody>
+</table>
+
+## Used in DeepEP T-Head
+
+<table>
+  <thead>
+    <tr>
+      <th>Environment Variable</th>
+      <th>Description</th>
+      <th>Default Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS</code></td>
+      <td>Enable long-sequence token pipelining in dispatch stage. Indicates <br/> the number of tokens transmitted per round on each rank.</td>
+      <td><code>8192</code></td>
+    </tr>
+    <tr>
+      <td><code>DEEPEP_NORMAL_LONG_SEQ_ROUND</code></td>
+      <td>Enable long-sequence token pipelining in dispatch stage. Indicates <br/> the number of rounds transmitted on each rank.</td>
+      <td><code>1</code></td>
+    </tr>
+    <tr>
+      <td><code>DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ</code></td>
+      <td>Enable long-sequence token pipelining in combine stage. <br/> The value <code>0</code> means disabled.</td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>MOE_ENABLE_TOPK_NEG_ONE</code></td>
+      <td>Needs to be enabled when the expert ID to be processed by <br/> DEEPEP contains -1.</td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>DEEP_NORMAL_MODE_USE_INT8_QUANT</code></td>
+      <td>
+        <strong>Deprecated — will be removed in a future release.</strong>
+        <br/>
+        When set to <code>1</code>, quantizes intermediate activations to INT8 in
+        <br/>the DeepEP dispatch operator during normal mode, reducing communication
+        <br/>volume for W8A8-quantized MoE models. This variable will become a no-op;
+        <br/>the quantization behavior will be inferred automatically.
+      </td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>DEEPEP_HCCL_BUFFSIZE</code></td>
+      <td>Configures the HCCL buffer size (in MB) for the process groups used by <br/> DeepEP MoE All-to-All communication (the default group and <code>moe</code>-named <br/> groups), allowing the MoE communication buffer to be tuned independently from <br/> non-MoE groups. If unset, falls back to <code>HCCL_BUFFSIZE</code>, then to <code>200</code>. <br/> A larger buffer reduces All-to-All latency at the cost of more HBM usage.</td>
+      <td><code>200</code></td>
+    </tr>
+  </tbody>
+</table>
+
+## Mooncake (PD KV cache transfer)
+
+Set these variables on each prefill and decode service when you use Mooncake for PD KV cache transfer on T-Head PPUs.
+They appear in the per-model best-practice P/D launch commands.
+
+| Environment variable | Example value | Description |
+| --- | --- | --- |
+| `MC_LOG_LEVEL` | `TRACE` | Mooncake transfer-engine log level. |
+| `MC_NUM_QP_PER_EP` | `4` | Number of RDMA queue pairs per endpoint. |
+| `MC_TE_METRIC` | `1` | Enables transfer-engine metrics collection. |
+
+For the Mooncake PPU wheel install, see [Disaggregation of Diffusion Pipeline](/docs/hardware-platforms/t-head-ppus/diffusion/disaggregation).
+
+## Others
+
+<table>
+  <thead>
+    <tr>
+      <th>Environment Variable</th>
+      <th>Description</th>
+      <th>Default Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>TASK_QUEUE_ENABLE</code></td>
+      <td>Used to control the optimization level of the dispatch queue<br/> for the task_queue operator.</td>
+      <td><code>1</code></td>
+    </tr>
+    <tr>
+      <td><code>INF_NAN_MODE_ENABLE</code></td>
+      <td>Controls whether the chip uses saturation mode or INF_NAN mode.</td>
+      <td><code>1</code></td>
+    </tr>
+    <tr>
+      <td><code>STREAMS_PER_DEVICE</code></td>
+      <td>Configures the maximum number of streams for the stream pool.</td>
+      <td><code>32</code></td>
+    </tr>
+    <tr>
+      <td><code>PYTORCH_PPU_ALLOC_CONF</code></td>
+      <td>Controls the behavior of the cache allocator. <br/>This variable changes memory usage and may cause performance fluctuations.</td>
+      <td></td>
+    </tr>
+    <tr>
+      <td><code>ALIXPU_LAUNCH_BLOCKING</code></td>
+      <td>Controls whether synchronous mode is enabled during operator execution.</td>
+      <td><code>0</code></td>
+    </tr>
+    <tr>
+      <td><code>HCCL_OP_EXPANSION_MODE</code></td>
+      <td>Configures the expansion position for communication algorithm scheduling.</td>
+      <td></td>
+    </tr>
+    <tr>
+      <td><code>HCCL_BUFFSIZE</code></td>
+      <td>Controls the size of the buffer area for shared data between two PPUs. <br/>The unit is MB, and the value must be greater than or equal to 1.</td>
+      <td><code>200</code></td>
+    </tr>
+    <tr>
+      <td><code>HCCL_SOCKET_IFNAME</code></td>
+      <td>Configures the name of the network card used by the Host <br/>during HCCL initialization.</td>
+      <td></td>
+    </tr>
+    <tr>
+      <td><code>GLOO_SOCKET_IFNAME</code></td>
+      <td>Configures the network interface name for GLOO communication.</td>
+      <td></td>
+    </tr>
+  </tbody>
+</table>

@@ -1,0 +1,576 @@
+---
+title: Installation
+description: "Complete installation guide for SGLang on T-Head PPUs, including component version mapping, environment setup, and launching inference services."
+---
+You can install SGLang using any of the methods below. Please go through [`System Settings`](#system-settings) section to ensure the clusters are operating at optimal performance. Feel free to leave an issue [here at sglang](https://github.com/sgl-project/sglang/issues) if you encounter any issues or have any problems.
+
+## Component Version Mapping For SGLang
+
+Each SAIL SDK version requires its own matched set of component versions — do not mix versions across sets.
+
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "34%"}} />
+    <col style={{width: "33%"}} />
+    <col style={{width: "33%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Component</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Version</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Obtain Method</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>PPU Kernel Driver (KMD)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2.1.2 or later</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://www.flytiger-eco.com/download?businessType=KMD">KMD download center</a></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>SAIL SDK</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>v2.2.1</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://www.flytiger-eco.com/download?businessType=CUDA_SDK">SDK download center</a></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>PyTorch-for-SAIL (torch)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>2.13.0</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Preinstalled in the SAIL base image; keep the image's Torch and do not install the community CUDA build</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>SGLang-for-SAIL</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>0.5.23+v0.1.0.ppu2.2.1</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install sglang==0.5.23+v0.1.0.ppu2.2.1 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple`</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>sglang-kernel</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>0.4.10+v0.1.0.ppu2.2.1</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`pip install sglang_kernel==0.4.10+v0.1.0.ppu2.2.1 -i ...` (same index)</td>
+    </tr>
+  </tbody>
+</table>
+
+
+{/* Version basis: SGLang-for-SAIL v0.5.23 user guide (SAIL SDK 2.2.1, PyTorch 2.13.0, Ubuntu 24.04, CUDA 13.0, Python 3.12) — the PPU_PACKAGES wheel set from the PyPI install section. Note: some packages use the .ppu2.2.1 suffix while others still use .ppu2.2.0; this mix is fixed by the release Dockerfile and must not be unified by hand. */}
+
+<Note>
+The table lists the core components only. The full PPU wheel set (FlashInfer, DeepEP, DeepGEMM, Triton, acext,
+sglang-router, and others) is pinned by the release image and the [PyPI index install](#method-1-installing-from-source-with-prerequisites);
+the recommended way to get the matched set is the Docker image.
+</Note>
+
+Supported operating systems (from the SAIL download center matrix): Ubuntu 24.04 (recommended), Ubuntu 22.04, Alibaba Cloud Linux 3/4, AliOS 7u2; CUDA Wrapper 13.0 (recommended), 12.8, 12.9.
+
+## Preparing the Running Environment
+
+Pick one of the two methods below based on your situation:
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "38%"}} />
+    <col style={{width: "62%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Method</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Recommended scenarios</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><a href="#method-2-using-docker-image">Using Docker Image</a></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>New to SGLang on PPU, or deploying a serving environment</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><a href="#method-1-installing-from-source-with-prerequisites">Installing from source with prerequisites</a></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Developing or debugging SGLang, or pinning/customizing component versions</td>
+    </tr>
+  </tbody>
+</table>
+
+**For most users, the Docker image is the recommended path.** It is the most convenient option: the matched component
+set from the [version mapping table](#component-version-mapping-for-sglang) comes pre-installed, and validated image
+builds are tested as a whole. Installing from source is the more flexible option: you choose every component version
+and control the build yourself, with no prebuilt binaries you cannot inspect. Whichever path you take, strictly follow
+the version mapping table and do not mix versions across SAIL SDK sets.
+
+### Method 1: Installing from source with prerequisites
+
+The steps in this method install the component set from the [version mapping table](#component-version-mapping-for-sglang).
+
+#### Python Version
+
+The SAIL SDK v2.2.1 set requires `python==3.12`. If you don't want to break
+system pre-installed python, try installing with [conda](https://github.com/conda/conda).
+
+```bash Command
+conda create --name sglang_ppu python=3.12
+conda activate sglang_ppu
+```
+
+**Note on Anaconda repository restrictions**
+
+If you encounter an error like "Terms of Service have not been accepted" during the conda create step, the default
+Anaconda repository is blocking package downloads. To resolve this, configure a mirror (e.g., Tsinghua Open Source Mirror):
+
+```bash Command
+# Add Tsinghua mirrors
+conda config --add channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main/
+conda config --add channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge/
+conda config --set show_channel_urls yes
+conda config --remove channels defaults
+```
+
+Edit the system-level conda config to remove any hardcoded defaults, e.g., `vi ~/miniconda3/.condarc`.
+Then remove the failed environment and recreate it:
+
+```bash Command
+conda clean -i
+conda env remove -n sglang_ppu
+conda create --name sglang_ppu python=3.12
+conda activate sglang_ppu
+```
+
+#### PPU Kernel Driver and SAIL SDK
+
+Prior to starting work with SGLang on T-Head PPU, you need to install the PPU kernel driver and the SAIL SDK:
+
+1. Install the kernel driver from the [KMD download center](https://www.flytiger-eco.com/download?businessType=KMD) following the
+   [driver installation guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=2&chapterId=84), then verify:
+
+```bash Command
+ppu-smi
+# Expected: the PPU-SMI table listing each device as PPU-ZW810E
+ls /dev/alixpu_ppu*
+# Expected: /dev/alixpu_ppu0 ... /dev/alixpu_ppu7
+```
+
+2. Install the SAIL SDK from the [SDK download center](https://www.flytiger-eco.com/download?businessType=CUDA_SDK) following the
+   [SDK installation guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=2&chapterId=80):
+
+```bash Command
+cd /usr/local && wget https://pkg.flytiger-eco.com/artifactory/generic-local/CUDA_SDK/v2.2.1/PPU_SDK_cuda-13.0.0-ubuntu2404-2.2.1-184ee6.tar.gz
+tar xvf PPU_SDK_cuda-13.0.0-ubuntu2404-2.2.1-184ee6.tar.gz
+source PPU_SDK/envsetup.sh ppu
+```
+
+The Triton SAIL backend requires the `PPU_SDK` environment variable pointing at the SDK installation
+(e.g., `/usr/local/PPU_SDK`) when compiling kernels at runtime.
+
+#### PyTorch-for-SAIL and Other Dependencies
+
+Install the framework stack from the SAIL PyPI index:
+
+```bash Command
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+# PPU wheel set for SGLang-for-SAIL v0.5.23 (SAIL SDK 2.2.1).
+# Note: the .ppu2.2.1 / .ppu2.2.0 suffix mix is fixed by the release Dockerfile — do not unify the suffixes.
+pip install sglang==0.5.23+v0.1.0.ppu2.2.1 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install sglang_kernel==0.4.10+v0.1.0.ppu2.2.1 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install deep_ep==2.2.1+v0.1.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install deep_gemm==1.1.0+v1.1.0.ppu2.2.1 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install flashinfer_python==0.6.18+v0.2.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install triton==3.7.1+v0.1.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install acext==1.1.0+v0.2.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+```
+
+After the installation, verify that PyTorch can compute on the PPU — it should print the device name, then a small
+tensor computed on the device:
+
+```bash Command
+python3 -c "import torch; print(torch.cuda.get_device_name()); x = torch.arange(1, 5, dtype=torch.float32).cuda(); print(x * x)"
+```
+
+The expected output is the device name (e.g., `ZW810E`) followed by `tensor([1., 4., 9., 16.], device='cuda:0')` —
+the squares of `1, 2, 3, 4`, computed on the device.
+
+#### Installing SGLang from PyPI Index
+
+Install SGLang-for-SAIL and its kernel packages from the same index:
+
+```bash Command
+pip install sglang==0.5.23+v0.1.0.ppu2.2.1 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install sglang_kernel==0.4.10+v0.1.0.ppu2.2.1 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple --no-deps --force-reinstall
+pip install sglang_router==0.3.2+v0.1.0.ppu2.2.0 -i https://pkg.flytiger-eco.com/artifactory/api/pypi/pypi_index/simple
+```
+
+Verify the installation:
+
+```bash Command
+python3 -c "import sglang; print(sglang.__version__)"
+```
+
+The command should print `0.5.23+v0.1.0.ppu2.2.1`.
+
+#### Installing SGLang from Source
+
+```bash Command
+# Download the SGLang-for-SAIL v0.5.23 source (release branch)
+git clone https://github.com/t-head/sglang-for-sail.git -b release/v0.5.23 --recursive
+cd sglang-for-sail
+
+# Build and install the PPU kernel package.
+# The release build converts the native SAIL setup to the CUDA-compatible PPU
+# build with the conversion script from the Flytiger packaging repository.
+source /usr/local/PPU_SDK/envsetup.sh ppu
+git clone https://github.com/flytiger-eco/sglang-for-sail.git -b ppu_cicd_workflow /tmp/flytiger-packaging
+cd python/sglang/kernels/aot
+rm -rf build dist
+pip install scikit-build-core cmake==3.31.2
+cp pyproject_sail.toml pyproject.toml
+python3 /tmp/flytiger-packaging/scripts/cudafy_sail_sglang.py --file setup_sail.py
+python3 setup_sail.py bdist_wheel
+pip install dist/*.whl --force-reinstall
+
+# Build and install sglang
+# 1. Install the Rust build environment
+pip install setuptools_rust maturin[patchelf]
+apt update && apt install -y libssl-dev protobuf-compiler
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+# 2. Build sglang with the platform pyproject
+cd ../../../..
+cp python/pyproject_other.toml python/pyproject.toml
+cp README.md LICENSE python/
+rm -rf python/build python/dist python/*.egg-info
+python3 -m pip install build wheel setuptools setuptools-scm setuptools-rust
+python3 -m build --wheel --no-isolation python
+pip install python/dist/*.whl --force-reinstall --no-deps
+```
+
+<Note>
+The full reference build (exact wheel set, suffix combination, and environment) is the PPU Dockerfile in the release
+branch: [`docker/ppu.Dockerfile`](https://github.com/flytiger-eco/sglang-for-sail/blob/release/v0.5.23/docker/ppu.Dockerfile). When building from source, follow that Dockerfile rather than picking wheel versions by hand.
+</Note>
+
+<Note>
+PPU makes no modifications to sglang-router, and compiling it requires a complex Rust environment. We recommend
+installing the prebuilt package directly from the PyPI index (`pip install sglang-router==0.3.2 -i ...`). Only build
+it from source (`sgl-model-gateway/bindings/python`, `maturin build --release --features vendored-openssl`) if you have
+special requirements.
+</Note>
+
+#### Additional dependencies
+
+```bash Command
+# libGL
+apt update
+apt install libgl1 libglib2.0-0
+
+# ensure setuptools contains pkg_resources module
+pip install "setuptools<80"
+```
+
+### Method 2: Using Docker Image
+
+#### Obtain Image
+
+You can download the SGLang-for-SAIL image from the [SAIL Docker download center](https://www.flytiger-eco.com/download?businessType=DOCKER).
+
+<Warning>
+Ensure sufficient disk space before pulling images. Each Docker image requires at least **30GB** of free space. If you need to download model weights, check the model size at [ModelScope](https://www.modelscope.cn/models) to reserve enough space.
+</Warning>
+
+```bash Command
+docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+```
+
+If the exact combination you need is not published, pull a SAIL base image (search `ppu` or `pytorch` images with the matching `ppu_sdk_version` in the [SAIL Docker download center](https://www.flytiger-eco.com/download?businessType=DOCKER)) and install the required
+pip packages inside it — see [PyPI source usage guide](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=2&chapterId=78). Keep the base image's Torch/torchvision and do not install the community CUDA Torch.
+
+#### Create Docker Container
+
+**Notice:** `--privileged` and `--network=host` are required by RDMA, which is typically needed by PPU clusters.
+
+Model weights: set `HF_TOKEN` to download automatically, or replace the model ID in `--model-path` with a local
+weights path — see [How do I provide model weights?](#how-do-i-provide-model-weights) in the FAQ.
+
+```bash Command
+# Create a shortcut 'drun' to launch a privileged Docker container
+alias drun='docker run -it --rm --privileged --network=host --ipc=host --shm-size=16g \
+    --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --ulimit memlock=-1 --ulimit stack=67108864 --init \
+    --volume ~/.cache/:/root/.cache/'
+
+# The container runs with the '--rm' flag, so it will be automatically removed after the command finishes (including Ctrl+C)
+drun --env "HF_TOKEN=<secret>" \
+    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 \
+    python3 -m sglang.launch_server --model-path Qwen/Qwen3.8-27B
+```
+
+<Tip>
+SGLang will serve on `http://127.0.0.1:30000` by default. You can change the host and port by `--host` and `--port` parameters.
+</Tip>
+
+## System Settings
+
+### CPU performance power scheme
+
+The default power scheme could affect performance, changing it to `performance` is recommended.
+
+```bash Command
+echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+
+# Make sure changes are applied successfully
+cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor # shows performance
+```
+
+### Disable NUMA balancing
+
+The kernel's background NUMA page migration adds memory-bandwidth overhead and latency jitter to SGLang's large resident
+working set (weights and KV cache); disabling it keeps serving latency stable.
+
+```bash Command
+sudo sysctl -w kernel.numa_balancing=0
+# Check
+cat /proc/sys/kernel/numa_balancing # shows 0
+```
+
+### Prevent swapping out system memory
+
+```bash Command
+sudo sysctl -w vm.swappiness=10
+
+# Check
+cat /proc/sys/vm/swappiness # shows 10
+```
+
+### Enable CPU affinity for serving (PPU-specific)
+
+```bash Command
+export SGLANG_SET_CPU_AFFINITY=1
+```
+
+## Running SGLang Service
+
+### Running Service For Large Language Models
+
+Pick a deployment mode based on your workload:
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "18%"}} />
+    <col style={{width: "50%"}} />
+    <col style={{width: "32%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Mode</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Characteristics</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Recommended scenarios</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>PD mixed</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Prefill and decode in one server: single process, no router, requests go straight to the server; heavy prefill batches share hardware with decode and can raise inter-token latency</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Getting started, small to medium scale, no strict inter-token-latency requirement</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>PD disaggregation</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Dedicated prefill and decode pools behind a router, KV cache transferred over the network; each phase scales and tunes independently, at the cost of more components and nodes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Large scale, long prompts, high concurrency, where stable inter-token latency matters</td>
+    </tr>
+  </tbody>
+</table>
+
+#### PD Mixed Scene
+
+Model weights: set `HF_TOKEN` to download automatically, or replace the model ID in `--model-path` with a local
+weights path — see [How do I provide model weights?](#how-do-i-provide-model-weights) in the FAQ.
+
+The example below runs Qwen3.8-27B (BF16) with tensor parallelism across 2 PPU devices on ZhenWu 810E, following the
+[T-Head Qwen3.8-27B best practice](https://www.flytiger-eco.com/docs_center/doc_detail/index.html?projectId=7&chapterId=191):
+
+```bash Command
+# Select idle PPU cards (PPU_VISIBLE_DEVICES is not effective; use CUDA_VISIBLE_DEVICES)
+export CUDA_VISIBLE_DEVICES=0,1
+export SGLANG_SET_CPU_AFFINITY=1
+
+# Point the DeepGEMM JIT cache to a persistent directory to avoid recompilation across container restarts
+export SGLANG_DG_CACHE_DIR=/path/to/deep_gemm_cache
+export DG_JIT_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+export DG_CACHE_DIR=${SGLANG_DG_CACHE_DIR}
+
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen3.8-27B \
+  --attention-backend fa3 \
+  --host 127.0.0.1 \
+  --port 30000 \
+  --tp-size 2 \
+  --mem-fraction-static 0.9
+```
+
+<Note>
+On first launch, the server performs DeepGEMM JIT compilation (8-15 minutes). Keep `SGLANG_DG_CACHE_DIR` on a
+persistent volume so subsequent launches reuse the cache. For T-Head pre-quantized INT8 models (recommended), add
+`--quantization w8a8_int8`; see [Quantization on PPU](/docs/hardware-platforms/t-head-ppus/optimization/quantization).
+</Note>
+
+The example above uses `Qwen/Qwen3.8-27B`. To run another model, change the `--model-path` value and
+make sure it is listed in [Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models).
+
+#### PD Disaggregation Scene
+
+PD disaggregation requires a prefill server, a decode server, and a router. On T-Head PPUs the KV cache transfer
+backend is `mooncake`. The example below runs all three on a single machine, each using its own port and PPU
+(via `CUDA_VISIBLE_DEVICES`); the same steps apply to a multi-node cluster.
+
+1. Launch Prefill Server
+
+```bash Command
+export CUDA_VISIBLE_DEVICES=0
+export SGLANG_SET_CPU_AFFINITY=1
+python3 -m sglang.launch_server   --model-path Qwen/Qwen3.8-27B   --disaggregation-mode prefill   --disaggregation-transfer-backend mooncake   --disaggregation-bootstrap-port 8995   --attention-backend fa3   --host 127.0.0.1   --port 30001   --tp-size 1
+```
+
+2. Launch Decode Server
+
+```bash Command
+export CUDA_VISIBLE_DEVICES=1
+export SGLANG_SET_CPU_AFFINITY=1
+python3 -m sglang.launch_server   --model-path Qwen/Qwen3.8-27B   --disaggregation-mode decode   --disaggregation-transfer-backend mooncake   --attention-backend fa3   --host 127.0.0.1   --port 30002   --tp-size 1
+```
+
+3. Launch Router
+
+The router is available as the `sglang-router` package (pre-installed in the Docker image; otherwise
+`pip install sglang-router`):
+
+```bash Command
+python3 -m sglang_router.launch_router   --pd-disaggregation   --prefill http://127.0.0.1:30001   --decode http://127.0.0.1:30002   --host 127.0.0.1   --port 30000
+```
+
+<Note>
+The `--disaggregation-bootstrap-port` value (8995 above) must match the value the prefill server was started with.
+Wait for `curl http://127.0.0.1:30000/health` to return HTTP 200 before sending traffic. For tuned per-model P/D
+configurations on ZhenWu M890 and 810E, see the per-model best-practice pages.
+</Note>
+
+### Running Service For Multimodal Language Models
+
+Qwen3.8-27B is a dense hybrid GDN **vision-language** model served through the Qwen3-VL path, with the vision tower
+live on the launch command. Model weights: set `HF_TOKEN` to download automatically, or replace the model ID in
+`--model-path` with a local weights path — see [How do I provide model weights?](#how-do-i-provide-model-weights)
+in the FAQ.
+
+```bash Command
+# Select idle PPU cards (PPU_VISIBLE_DEVICES is not effective; use CUDA_VISIBLE_DEVICES)
+export CUDA_VISIBLE_DEVICES=0,1
+export SGLANG_SET_CPU_AFFINITY=1
+python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen3.8-27B \
+  --host 127.0.0.1 \
+  --port 30000 \
+  --tp-size 2 \
+  --mem-fraction-static 0.9 \
+  --attention-backend fa3 \
+  --mm-feature-transport cpu \
+  --enable-multimodal
+```
+
+<Note>
+`--mm-feature-transport cpu` moves multimodal feature tensors through host memory, which is the setting used in the
+validated Qwen3.8-27B best-practice configuration on ZhenWu 810E. Other multimodal models are not yet validated on
+T-Head PPUs; see [Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models) for the validated
+model list.
+</Note>
+
+## Testing the Service
+
+Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests.
+
+### Which port to send requests to
+
+The port you use depends on your deployment mode:
+
+| Scenario | Where to send requests |
+|---|---|
+| Non-PD (single server) | The server's `--port` (e.g., `30000` in the examples above) |
+| Non-PD (multi-node) | The primary node's (`--node-rank 0`) `--port`; do **not** send requests to worker nodes |
+
+<Tip>
+SGLang defaults to port `30000` when `--port` is not specified. The examples in this guide use explicit ports for clarity.
+</Tip>
+
+### Health Check
+
+```bash Command
+curl http://127.0.0.1:30000/health
+```
+
+A successful response returns HTTP 200 with an empty body.
+
+### Generate (Native Endpoint)
+
+```bash Command
+curl http://127.0.0.1:30000/generate \
+  -H "Content-Type: application/json" \
+  -d '{
+    "text": "What is the capital of France?",
+    "sampling_params": {"temperature": 0, "max_new_tokens": 128}
+  }'
+```
+
+The expected output should contain "Paris".
+
+### Chat Completions (OpenAI-Compatible)
+
+```bash Command
+curl http://127.0.0.1:30000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3.8-27B",
+    "messages": [{"role": "user", "content": "What is the capital of France?"}]
+  }'
+```
+
+The expected output should contain "Paris".
+
+### Multimodal Chat Completions
+
+<Note>
+The image URL in the example below references an external resource (`raw.githubusercontent.com`). Make sure the server has internet access so the image can be downloaded at inference time. Alternatively, you can use a locally accessible URL or base64-encoded image data.
+</Note>
+
+```bash Command
+curl http://127.0.0.1:30000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3.8-27B",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "image_url", "image_url": {"url": "https://raw.githubusercontent.com/sgl-project/sglang/main/examples/assets/example_image.png"}},
+        {"type": "text", "text": "Describe this image."}
+      ]
+    }]
+  }'
+```
+
+Models other than Qwen3.8-27B are not yet validated for multimodal serving on T-Head PPUs — see
+[Supported Models](/docs/hardware-platforms/t-head-ppus/reference/support_models) for the validated model list.
+
+## FAQ
+
+### How do I provide model weights?
+
+The launch commands in this guide pass a Hugging Face model ID (e.g., `Qwen/Qwen3.8-27B`) to
+`--model-path`. Pick one way to provide the weights:
+
+- **Automatic download**: export `HF_TOKEN` (required for gated models) and let SGLang download the
+  weights from Hugging Face on first launch; they are cached under `~/.cache/huggingface` and reused afterwards.
+- **Pre-downloaded weights**: download the weights to the machine yourself, then replace the model ID in the commands
+  with the local weights path, e.g., `--model-path /path/to/Qwen3.8-27B`. T-Head also publishes pre-quantized
+  INT8/W4A8 weights on [ModelScope (T-HEAD org)](https://modelscope.cn/organization/T-HEAD).
+
+When running in Docker, the `drun` alias mounts `~/.cache/` from the host, so weights already in the host's Hugging
+Face cache are visible inside the container.
+
+## Next Steps
+
+For mainstream models, we provide step-by-step deployment tutorials and tuned, best-practice launch scripts — see
+[Model Tutorials](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_1_flash) and
+[Best Practices](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_1_flash).

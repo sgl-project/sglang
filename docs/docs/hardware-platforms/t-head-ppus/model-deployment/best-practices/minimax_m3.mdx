@@ -1,0 +1,685 @@
+---
+title: "MiniMax-M3"
+metatags:
+  description: "Best Practice for MiniMax-M3 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for MiniMax-M3 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [MiniMax-M3 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3).
+</Note>
+
+### Recommended Server Configuration
+
+| Hardware | Quantization | Framework | Configuration |
+| --- | --- | --- | --- |
+| ZhenWu M890 (144G) | BF16 | SGLang | TP8 / DP8+EP8 (single node, 8 cards), prefill / decode |
+| ZhenWu M890 (144G) | mxfp4-fp8 | SGLang | TP8 / DP8+EP8 (single node, 8 cards), prefill / decode |
+| ZhenWu M890 (144G) | FP8-Channelwise | SGLang | TP8 / DP8+EP8 (single node, 8 cards), prefill / decode |
+| ZhenWu M890 (144G) | mxfp4-fp8 / FP8-Channelwise | SGLang | 1P1D PD disaggregation (P TP8+DP8+EP8 + D TP8+DP8+EP8) |
+| ZhenWu 810E (96G) | BF16 | SGLang | TP16 / DP16+EP16 (single node, 16 cards) |
+| ZhenWu 810E (96G) | INT8 | SGLang | TP16 / DP16+EP16 (single node, 16 cards) |
+
+## Optimal Configuration
+
+### ZhenWu M890
+
+#### MiniMax-M3 BF16 · Prefill / Decode (single node, 8 cards)
+
+**Model**: MiniMax/MiniMax-M3
+
+**Hardware**: ZhenWu M890
+
+**Cards**: 8
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: BF16
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+##### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 7200 --watchdog-timeout 7200 \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --tool-call-parser auto --reasoning-parser auto
+```
+
+Decode with DP8+EP8 (same node topology):
+
+```bash Command
+sglang serve \
+  --host 0.0.0.0 --port 9985 \
+  --model-path ${MODEL_PATH} \
+  --tp-size 8 --ep-size 8 \
+  --attention-backend fa3 \
+  --mem-fraction-static 0.9 \
+  --disable-radix-cache \
+  --enable-dp-attention --dp-size 8 \
+  --trust-remote-code \
+  --dist-timeout 7200 --watchdog-timeout 7200 \
+  --reasoning-parser auto --tool-call-parser auto \
+  --moe-runner-backend deep_gemm
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+
+# Decode DP8+EP8
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+```
+
+Platform-measured results (SGLang 0.5.23, BF16; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 | 1-8 | 4000 / 1 | 1 | 513.34 | — | 973.19 | 0.24 |
+| TP8 | 1-8 | 64000 / 1 | 1 | 9266.63 | — | 863.19 | 0.01 |
+| EP8 TP8 DP8 | 1-8 | 4096 / 1500 | 1 | 1494.65 | 36.51 | 12.44 | 3.34 |
+
+#### MiniMax-M3 MXFP4-FP8 · Prefill · TP8 (single node, 8 cards)
+
+**Model**: MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+**Hardware**: ZhenWu M890
+
+**Cards**: 8
+
+**Deploy Mode**: PD Mixed (prefill case)
+
+**Quantization**: mxfp4-fp8
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="minimax-m3-mxfp4-fp8-prefill-tp8-zhenwu-m890-single-node-8-cards" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --cuda-graph-backend-prefill disabled \
+    --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 7200 --watchdog-timeout 7200 \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --tool-call-parser auto --reasoning-parser auto
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 64000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+```
+
+Platform-measured results (SGLang 0.5.23, mxfp4-fp8, TP8 single node 8 cards; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 | 1-8 | 4000 / 1 | 1 | 332.55 | — | 1501.06 | 0.38 |
+| TP8 | 1-8 | 64000 / 1 | 1 | 6584.19 | — | 1214.76 | 0.02 |
+
+#### MiniMax-M3 MXFP4-FP8 · Decode TP / EP (single node, 8 cards)
+
+Decode TP (TP8):
+
+```bash Command
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --cuda-graph-backend-prefill disabled \
+    --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --mem-fraction-static 0.9 \
+    --dist-timeout 7200 --watchdog-timeout 7200 \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --tool-call-parser auto --reasoning-parser auto
+```
+
+Decode EP (DP8+EP8; mxfp4 does not yet support enabling DeepEP here):
+
+```bash Command
+# mxfp4: DeepEP not yet supported on DP8+EP8
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --cuda-graph-backend-prefill disabled \
+    --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --ep-size 8 \
+    --mem-fraction-static 0.9 \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --tool-call-parser auto --reasoning-parser auto \
+    --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 8
+```
+
+Benchmark:
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --max-concurrency 16 \
+    --dataset-name random \
+    --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 \
+    --num-prompts 480 \
+    --host 127.0.0.1 --port 9985
+
+python3 -m sglang.bench_serving \
+    --max-concurrency 16 \
+    --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 480 \
+    --host 127.0.0.1 --port 9985
+
+# Decode EP
+python3 -m sglang.bench_serving \
+    --max-concurrency 16 \
+    --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 160 \
+    --host 127.0.0.1 --port 9985
+```
+
+Platform-measured results (SGLang 0.5.23, mxfp4-fp8; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 | 1-8 | 16 / 1000 | 16 | 179.29 | 20.83 | 96.76 | 95.24 |
+| TP8 | 1-8 | 4096 / 1500 | 16 | 2873.67 | 22.12 | 310.58 | 83.25 |
+| EP8 TP8 DP8 | 1-8 | 4096 / 1500 | 16 | 2883.12 | 27.07 | 257.50 | 69.02 |
+
+#### MiniMax-M3 MXFP4-FP8 · PD Disaggregation (ZhenWu M890)
+
+**Model**: MiniMax-M3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken
+
+**Hardware**: ZhenWu M890
+
+**Deploy Mode**: PD Disaggregation (1P1D: P TP8+DP8+EP8 + D TP8+DP8+EP8)
+
+**Quantization**: mxfp4-fp8
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<a id="minimax-m3-mxfp4-fp8-pd-disaggregation-zhenwu-m890" title="Referenced by external docs. Verify before removing."></a>
+
+##### Model Deployment
+
+Prefill node:
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+export DG_CACHE_DIR=your_dg_cache
+# mxfp4: DeepEP not yet supported here
+export DG_USE_MOE_DYNAMIC_TILE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_MINIMAX_M3_MSA=1
+export SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND=1
+export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8=1
+export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 8999 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --log-level info --enable-cache-report --enable-metrics \
+  --dist-timeout 7200 --watchdog-timeout 7200 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --tp-size 8 --ep-size 8 \
+  --page-size 128 --moe-dense-tp-size 1 \
+  --enable-dp-lm-head --enable-dp-attention --dp-size 8 \
+  --reasoning-parser minimax-m3 \
+  --disable-shared-experts-fusion \
+  --cuda-graph-backend-prefill disabled \
+  --disaggregation-mode prefill \
+  --mem-fraction-static 0.92 \
+  --schedule-policy lpm --disable-piecewise-cuda-graph \
+  --chunked-prefill-size 16384
+```
+
+Decode node:
+
+```bash Command
+export DG_CACHE_DIR=your_dg_cache
+export DG_USE_MOE_DYNAMIC_TILE=1
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_MINIMAX_M3_MSA=1
+export SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND=1
+export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8=1
+export SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16=1
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+
+python3 -m sglang.launch_server \
+  --host 0.0.0.0 --port 12345 \
+  --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL_PATH} \
+  --log-level info --enable-cache-report --enable-metrics \
+  --dist-timeout 7200 --watchdog-timeout 7200 \
+  --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3 \
+  --tp-size 8 --ep-size 8 \
+  --page-size 128 --moe-dense-tp-size 1 \
+  --enable-dp-lm-head --enable-dp-attention --dp-size 8 \
+  --reasoning-parser minimax-m3 \
+  --disable-shared-experts-fusion \
+  --disaggregation-mode decode \
+  --mem-fraction-static 0.93 \
+  --attention-backend fa3 \
+  --moe-runner-backend deep_gemm \
+  --tool-call-parser minimax-m3 \
+  --cuda-graph-max-bs-decode 32 \
+  --disaggregation-decode-enable-radix-cache
+```
+
+Router (on the prefill node):
+
+```bash Command
+export PREFILL=your_prefill_node
+export DECODE=your_decode_node
+
+python -m sglang_router.launch_router --pd-disaggregation \
+    --host 0.0.0.0 --mini-lb --port 7000 \
+    --prefill "http://$PREFILL:8999" \
+    --decode "http://$DECODE:12345"
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --max-concurrency 8 \
+    --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 80 \
+    --host 127.0.0.1 --port 7000
+```
+
+Platform-measured results (SGLang 0.5.23, mxfp4-fp8, 1P1D; throughput is per-card):
+
+| Prefill Parallel | Decode Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 DP8 EP8 | EP8 TP8 DP8 | 2-8 | 4096 / 1500 | 8 | 1697.99 | 23.83 | 73.75 | 39.54 |
+| TP8 DP8 EP8 | EP8 TP8 DP8 | 2-8 | 100000 / 1000 | 1 | 38563.78 | 26.32 | 97.33 | 1.93 |
+
+#### MiniMax-M3 FP8-Channelwise (ZhenWu M890)
+
+The FP8-Channelwise weights use the same single-node topologies as mxfp4-fp8 above (TP8 prefill / decode,
+DP8+EP8 decode — with DeepEP enabled), plus a 1P1D PD disaggregation variant.
+
+```bash Command
+# Prefill / Decode TP8
+export SGLANG_WARMUP_TIMEOUT=3600
+export TORCHINDUCTOR_WORKER_START=spawn
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 \
+    --mem-fraction-static 0.9 \
+    --dist-timeout 7200 --watchdog-timeout 7200 \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --tool-call-parser auto --reasoning-parser auto
+```
+
+```bash Command
+# Decode EP (DP8 + EP8, DeepEP enabled)
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=512
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+export SGLANG_WARMUP_TIMEOUT=3600
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion \
+    --model-path ${MODEL_PATH} \
+    --tp-size 8 --ep-size 8 \
+    --mem-fraction-static 0.9 \
+    --dist-timeout 3600 --watchdog-timeout 3600 \
+    --moe-a2a-backend deepep --deepep-mode auto \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --tool-call-parser auto --reasoning-parser auto \
+    --moe-dense-tp-size 1 \
+    --enable-dp-lm-head --enable-dp-attention --dp-size 8
+```
+
+Platform-measured results (SGLang 0.5.23, FP8-Channelwise; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 | 1-8 | 4000 / 1 | 1 | 368.57 | — | 1354.14 | 0.34 |
+| TP8 | 1-8 | 64000 / 1 | 1 | 6880.86 | — | 1162.43 | 0.02 |
+| EP8 TP8 DP8 | 1-8 | 4096 / 1500 | 24 | 4382.97 | 34.85 | 296.47 | 79.47 |
+
+FP8-Channelwise 1P1D PD disaggregation (same P/D structure as mxfp4 above, with `--moe-a2a-backend deepep
+--deepep-mode auto` on both sides):
+
+| Prefill Parallel | Decode Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| TP8 DP8 EP8 | EP8 TP8 DP8 | 2-8 | 4096 / 1500 | 8 | 2026.98 | 26.28 | 66.49 | 35.65 |
+| TP8 DP8 EP8 | EP8 TP8 DP8 | 2-8 | 100000 / 1000 | 1 | 40614.86 | 23.49 | 98.51 | 1.95 |
+
+### ZhenWu 810E
+
+#### MiniMax-M3 BF16 · Prefill / Decode (single node, 16 cards)
+
+**Model**: MiniMax/MiniMax-M3
+
+**Hardware**: ZhenWu 810E (single node, 16 cards)
+
+**Cards**: 16
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: BF16
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+<Note>
+On ZhenWu 810E, BF16 requires 16 cards; a single node with 8 cards does not have enough device memory.
+</Note>
+
+##### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL_PATH: path to the model weights directory
+# ============================================================
+
+python3 -m sglang.launch_server \
+    --model-path ${MODEL_PATH} \
+    --trust-remote-code \
+    --tp 16 \
+    --mem-fraction-static 0.9 \
+    --disable-radix-cache \
+    --host 0.0.0.0 --port 9985 \
+    --reasoning-parser auto \
+    --tool-call-parser auto \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm
+```
+
+Decode with DP16+EP16:
+
+```bash Command
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --model-path ${MODEL_PATH} \
+    --tp-size 16 --ep-size 16 --dp-size 16 \
+    --enable-dp-attention \
+    --mem-fraction-static 0.9 \
+    --reasoning-parser auto --tool-call-parser auto \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --moe-a2a-backend deepep --deepep-mode auto \
+    --moe-dense-tp-size 1 --enable-dp-lm-head \
+    --cuda-graph-max-bs-decode 16
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 100000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+
+# Decode
+python3 -m sglang.bench_serving \
+    --max-concurrency 12 \
+    --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 120 \
+    --host 127.0.0.1 --port 9985
+```
+
+Platform-measured results (SGLang 0.5.23, BF16; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP16 | 1-16 | 4000 / 1 | 1 | 565.84 | — | 441.27 | 0.11 |
+| TP16 | 1-16 | 16000 / 1 | 1 | 2428.77 | — | 411.54 | 0.03 |
+| TP16 | 1-16 | 64000 / 1 | 1 | 10943.75 | — | 365.41 | 0.01 |
+| TP16 | 1-16 | 100000 / 1 | 1 | 18539.99 | — | 337.04 | 0.00 |
+| TP16 | 1-16 | 16 / 1000 | 16 | 123.72 | 27.83 | 36.40 | 35.83 |
+| TP16 | 1-16 | 4096 / 1500 | 12 | 3749.75 | 28.78 | 89.51 | 23.99 |
+| EP16 TP16 DP16 | 1-16 | 16 / 1000 | 12 | 528.71 | 36.01 | 20.86 | 20.54 |
+
+#### MiniMax-M3 INT8 · Prefill / Decode (single node, 16 cards)
+
+<a id="minimax-m3-int8-prefill-tp16-zhenwu-810e-single-node-16-cards" title="Referenced by external docs. Verify before removing."></a>
+
+**Model**: MiniMax-M3-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken
+
+**Hardware**: ZhenWu 810E
+
+**Cards**: 16
+
+**Deploy Mode**: PD Mixed
+
+**Quantization**: W8A8-INT8
+
+**Image**: `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+
+##### Model Deployment
+
+```bash Command
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --cuda-graph-max-bs-decode 16 \
+    --disable-shared-experts-fusion \
+    --model-path ${MODEL_PATH} \
+    --tp-size 16 \
+    --mem-fraction-static 0.9 \
+    --reasoning-parser auto --tool-call-parser auto \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --quantization w8a8_int8
+```
+
+Decode with DP16+EP16:
+
+```bash Command
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=256
+export SGLANG_SAIL_DEEPEP_RECV_HOOK=0
+
+python3 -m sglang.launch_server \
+    --host 0.0.0.0 --port 9985 \
+    --disable-radix-cache --trust-remote-code \
+    --disable-shared-experts-fusion \
+    --model-path ${MODEL_PATH} \
+    --tp-size 16 --ep-size 16 --dp-size 16 \
+    --enable-dp-attention \
+    --mem-fraction-static 0.9 \
+    --reasoning-parser auto --tool-call-parser auto \
+    --attention-backend fa3 \
+    --moe-runner-backend deep_gemm \
+    --moe-a2a-backend deepep --deepep-mode auto \
+    --moe-dense-tp-size 1 --enable-dp-lm-head \
+    --cuda-graph-max-bs-decode 16 \
+    --quantization w8a8_int8
+```
+
+##### Benchmark
+
+```bash Command
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 4000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+
+python3 -m sglang.bench_serving \
+    --max-concurrency 1 \
+    --dataset-name random \
+    --random-input-len 100000 --random-output-len 1 \
+    --random-range-ratio 1 \
+    --num-prompts 10 \
+    --host 127.0.0.1 --port 9985
+
+# Decode
+python3 -m sglang.bench_serving \
+    --max-concurrency 16 \
+    --dataset-name random \
+    --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 \
+    --num-prompts 160 \
+    --host 127.0.0.1 --port 9985
+```
+
+Platform-measured results (SGLang 0.5.23, W8A8-INT8; throughput is per-card):
+
+| Parallel | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Total Throughput (tok/s/card) | Output Throughput (tok/s/card) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| TP16 | 1-16 | 4000 / 1 | 1 | 481.43 | — | 518.61 | 0.13 |
+| TP16 | 1-16 | 16000 / 1 | 1 | 2102.53 | — | 475.34 | 0.03 |
+| TP16 | 1-16 | 64000 / 1 | 1 | 9647.22 | — | 414.51 | 0.01 |
+| TP16 | 1-16 | 100000 / 1 | 1 | 16522.13 | — | 378.18 | 0.00 |
+| TP16 | 1-16 | 16 / 1000 | 16 | 136.48 | 17.44 | 57.85 | 56.94 |
+| TP16 | 1-16 | 4096 / 1500 | 16 | 4090.20 | 21.59 | 153.52 | 41.15 |
+| EP16 TP16 DP16 | 1-16 | 16 / 1000 | 16 | 444.72 | 24.88 | 40.15 | 39.52 |
+| EP16 TP16 DP16 | 1-16 | 4096 / 1500 | 16 | 4058.38 | 25.37 | 132.93 | 35.63 |
+
+<Note>
+Known issues for MiniMax-M3 on T-Head PPU:
+
+- M3 uses MSA (MiniMax Sparse Attention); the PPU implementation currently uses Triton and its performance is
+  pending optimization.
+- On ZhenWu 810E, BF16 requires 16 cards — a single node with 8 cards does not have enough device memory.
+- SGLang has no official guide for enabling MTP on MiniMax-M3; MTP is off by default.
+- On ZhenWu M890, running MXFP4-FP8 weights with SGLang DP8+EP8 (Decode-EP / PD disaggregation) does not yet
+  support `--moe-a2a-backend deepep`; the related commands in this document omit it until support lands.
+- Run benchmarks at least twice to avoid warmup-induced performance distortion.
+</Note>
+
+<Warning>
+All benchmark data above is measured by the T-Head platform and is for reference only. Actual performance depends on
+your specific environment, model version, and workload. Always run benchmarks on your own hardware.
+</Warning>
+
+## Functional verification
+
+```bash Command
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+PORT=9985
+curl -X POST http://localhost:${PORT}/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "messages": [
+      {"role": "user", "content": "Introduce yourself in a few sentences."}
+    ],
+    "max_completion_tokens": 1500,
+    "top_k": 1
+  }'
+```

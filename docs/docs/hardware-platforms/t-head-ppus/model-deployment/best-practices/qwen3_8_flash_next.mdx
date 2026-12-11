@@ -1,0 +1,141 @@
+---
+title: "Qwen3.8-Flash-Next"
+metatags:
+  description: "Best Practice for Qwen3.8-Flash-Next on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for Qwen3.8-Flash-Next on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [Qwen3.8-Flash-Next Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_flash_next).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 (FP8/MXFP4, 4-card prefill / 8-card decode) and ZhenWu 810E (INT8).
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| Qwen3.8-Flash-Next FP8 Channelwise | [Link](https://modelscope.cn/models/T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+| Qwen3.8-Flash-Next MXFP4-FP8 | [Link](https://modelscope.cn/models/T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) |
+| Qwen3.8-Flash-Next BF16 | [Link](https://modelscope.cn/models/Qwen/Qwen3.8-Flash-Next) |
+| Qwen3.8-Flash-Next INT8 (ZhenWu 810E) | [Link](https://modelscope.cn/models/T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-INT8-PerChannel-A-INT8-PerToken) |
+
+## Optimal Configuration
+
+This page provides best practices for running Qwen3.8-Flash-Next on ZhenWu M890 and ZhenWu 810E.
+
+## ZhenWu M890
+
+### Model weights
+
+- [Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/Qwen3.8-Flash-Next-Quant-W-FP8-PerChannel-A-FP8-PerToken)
+- [Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/Qwen3.8-Flash-Next-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken)
+- [Qwen3.8-Flash-Next-BF16](https://modelscope.cn/models/Qwen/Qwen3.8-Flash-Next)
+
+### SGLang deployment
+
+### Environment
+
+| Item | Value |
+| :---: | :---: |
+| Hardware | ZhenWu M890 |
+| Framework | SGLang-for-SAIL 0.5.23 |
+| Dataset | [ShareGPT dataset](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/main/ShareGPT_V3_unfiltered_cleaned_split.json) |
+| Image | pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34 |
+
+```bash
+# Start a container (example)
+sudo docker run --privileged -it -e HOST_HOSTNAME=$(hostname) \
+    --network=host --device=/dev/infiniband --ipc=host --device=/dev/alixpu_ctl --device=/dev/alixpu \
+    --shm-size=16g --ulimit memlock=-1 --ulimit stack=67108864 \
+    --init --pid=host \
+    -v <path to your workspace> \
+    -w <path to your workspace> \
+    --name <your docker_name> \
+    <PPU DOCKER NAME> bash
+```
+
+#### 1.2.2 Single-node configuration
+
+#### Model Deployment
+
+```bash
+# 4-card prefill only
+export MODEL=<PATH/TO/Qwen3.8-Flash-Next-FP8/MXFP4FP8>
+# For better performance, try enabling the following environment variables
+# export SGLANG_SAIL_QSA_FA3_SPARSE_ATTN=1
+# export SGLANG_SAIL_QSA_INDEXER_FP8_AVG_LOGITS=1
+export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8999 --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL} --tp-size 4 --mem-fraction-static 0.9 --chunked-prefill-size 8192 \
+  --linear-attn-prefill-backend triton --linear-attn-decode-backend triton \
+  --linear-attn-verify-backend triton --mamba-ssm-dtype bfloat16 --max-running-requests 16 \
+  --reasoning-parser auto --ple-offload-embedding
+
+# 8-card decode only
+export MODEL=<PATH/TO/Qwen3.8-Flash-Next-FP8/MXFP4FP8>
+export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
+python3 -m sglang.launch_server --host 0.0.0.0 --port 8990 --disable-radix-cache --trust-remote-code \
+  --model-path ${MODEL} --tp-size 8 --mem-fraction-static 0.9 --chunked-prefill-size 8192 \
+  --linear-attn-prefill-backend triton --linear-attn-decode-backend triton \
+  --linear-attn-verify-backend triton --mamba-ssm-dtype bfloat16 --max-running-requests 256 \
+  --reasoning-parser auto --moe-a2a-backend deepep --dp-size 8 --enable-dp-attention \
+  --enable-dp-lm-head --moe-dense-tp-size 1 --ple-offload-embedding --speculative-algorithm NEXTN \
+  --speculative-num-steps 2 --speculative-eagle-topk 1 --speculative-num-draft-tokens 3
+```
+
+#### Benchmark
+
+The following commands correspond one-to-one to the measured workloads in the reference performance of section 1.2.2.3. The fp8-channel and mxfp4-fp8 precisions use the same benchmark commands; simply point `--model` / `--tokenizer` to the weights directory of the corresponding precision.
+
+```bash
+# ---- Prefill-only scenario ----
+# Adjust the input length according to the measured workloads: 4000 / 16000 / 64000 / 100000
+export INPUT_LEN=4000
+export MODEL=<PATH/TO/Qwen3.8-Flash-Next-FP8/MXFP4FP8> 
+python3 -m sglang.bench_serving \
+    --model ${MODEL} --tokenizer ${MODEL} \
+    --dataset-name random --random-input-len ${INPUT_LEN} --random-output-len 1 \
+    --random-range-ratio 1 --num-prompts 10 --max-concurrency 1 \
+    --host 0.0.0.0 --port 8999 \
+    --dataset-path <Path/to/ShareGPT_V3_unfiltered_cleaned_split.json>
+
+# ---- Decode-only scenario ----
+python3 -m sglang.bench_serving \
+    --model ${MODEL} --tokenizer ${MODEL} \
+    --dataset-name random --random-input-len 16 --random-output-len 1000 \
+    --random-range-ratio 1 --num-prompts 280 --max-concurrency 56 \
+    --host 0.0.0.0 --port 8990 \
+    --dataset-path <Path/to/ShareGPT_V3_unfiltered_cleaned_split.json>
+
+python3 -m sglang.bench_serving \
+    --model ${MODEL} --tokenizer ${MODEL} \
+    --dataset-name random --random-input-len 4096 --random-output-len 1500 \
+    --random-range-ratio 1 --num-prompts 200 --max-concurrency 40 \
+    --host 0.0.0.0 --port 8990 \
+    --dataset-path <Path/to/ShareGPT_V3_unfiltered_cleaned_split.json>
+```
+
+##### 1.2.2.3 Reference performance
+
+| Precision | Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| fp8-channel | TP4 | 1-4 | 4000 / 1 | 1 | 262.81 | — | 3789.8 | 0.95 |
+| fp8-channel | TP4 | 1-4 | 16000 / 1 | 1 | 912.53 | — | 3934.74 | 0.25 |
+| fp8-channel | TP4 | 1-4 | 64000 / 1 | 1 | 4320.82 | — | 3701.93 | 0.06 |
+| fp8-channel | TP4 | 1-4 | 100000 / 1 | 1 | 6394.74 | — | 3522.06 | 0.04 |
+| mxfp4-fp8 | TP4 | 1-4 | 4000 / 1 | 1 | 256.85 | — | 3876.53 | 0.97 |
+| mxfp4-fp8 | TP4 | 1-4 | 16000 / 1 | 1 | 897.40 | — | 4014.05 | 0.25 |
+| mxfp4-fp8 | TP4 | 1-4 | 64000 / 1 | 1 | 3823.15 | — | 3768.12 | 0.06 |
+| mxfp4-fp8 | TP4 | 1-4 | 100000 / 1 | 1 | 6964.03 | — | 3589.2 | 0.04 |
+
+| Precision | Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| fp8-channel | TP8-DP8-EP-MTP | 1-8 | 16 / 1000 | 56 | 131.7 | 14.63 | 463.33 | 456.03 |
+| fp8-channel | TP8-DP8-EP-MTP | 1-8 | 4096 / 1500 | 40 | 883.03 | 23.05 | 763.46 | 204.64 |
+| mxfp4-fp8 | TP8-DP8-EP-MTP | 1-8 | 16 / 1000 | 56 | 131.17 | 13.82 | 489.28 | 481.58 |
+| mxfp4-fp8 | TP8-DP8-EP-MTP | 1-8 | 4096 / 1500 | 40 | 940.20 | 23.05 | 766.43 | 205.44 |
+

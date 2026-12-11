@@ -1,0 +1,138 @@
+---
+title: "DeepSeek-V4-Pro-0813"
+metatags:
+  description: "Deploy DeepSeek-V4-Pro-0813 model with SGLang on T-Head PPUs, including deployment modes and verification."
+---
+
+## Introduction
+
+DeepSeek-V4-Pro-0813 is the 0813 revision of the DeepSeek-V4-Pro MoE model. On T-Head PPUs it supports large-scale prefill (2-node PP2 × CP8 × EP8) and decode (4-node EP32) configurations, plus DSpark speculative decoding on the prefill nodes.
+
+This document demonstrates the deployment of DeepSeek-V4-Pro-0813 on T-Head PPUs using SGLang. Validated on SGLang-for-SAIL v0.5.23 (SAIL SDK v2.2.1) on ZhenWu M890 and ZhenWu 810E.
+
+For tuned launch commands and platform-measured performance, see
+[DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro).
+
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Pipeline Parallelism | `--pp-size 2` (2-node prefill, PP2 × CP8 × EP8) |
+| Expert Parallelism | `--ep-size 32` (4-node decode) / EP8 (prefill) |
+| Context Parallelism | `--enable-prefill-cp --attn-cp-size 8` |
+| Quantization | MXFP4 (ZhenWu M890); W8A8-INT8 (ZhenWu 810E) |
+| Speculative Decoding | `--speculative-algorithm DSPARK` (prefill nodes) |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
+## Prerequisites
+
+### Environment
+
+Before following this tutorial, complete the environment setup in the documents below:
+
+- [T-Head PPU Quickstart](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start) — the fastest way to get started.
+- [SGLang Installation with PPU Support](/docs/hardware-platforms/t-head-ppus/getting-started/installation) — the full installation guide.
+
+### Model weights
+
+Before downloading model weights, check the model size to reserve enough disk space.
+For multi-node deployment, download the weights to a shared directory accessible to all nodes.
+See the weights table on the [DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro) page for the download links matched to each hardware/quantization combination.
+
+For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/hardware-platforms/t-head-ppus/reference/glossary#hardware).
+
+## Installation
+
+The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
+
+```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
+docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker run -itd --shm-size=8g --name ${NAME} \
+    --privileged \
+    -e HOST_HOSTNAME=$(hostname) \
+    --network=host \
+    --device=/dev/alixpu_ctl \
+    --device=/dev/alixpu \
+    --ipc=host \
+    --shm-size=8g \
+    --ulimit memlock=-1 \
+    --ulimit stack=67108864 \
+    --init \
+    --pid=host \
+    --volume /path/to/models:/models \
+    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "${NAME}" bash
+```
+
+<Tip>
+- If the model weights have already been downloaded to a shared directory, mount the model path into the container, for example: `--volume /path/to/models:/models`.
+</Tip>
+
+## Online service deployment
+
+For the optimized deployment commands for each hardware and parallelism combination, see the
+[DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro) page — it covers prefill, decode, and P/D disaggregation configurations with platform-measured performance tables.
+
+## Functional verification
+
+After the service is started, you can invoke the model by sending a prompt:
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   HOST: the server host address (e.g., localhost)
+#   PORT: the server port number (e.g., 30000)
+# ============================================================
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+curl http://${HOST}:${PORT}/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "messages": [
+            {"role": "user", "content": "Who are you?"}
+        ],
+        "max_completion_tokens": 200,
+        "top_k": 1
+    }'
+```
+
+Expected result: an HTTP 200 response with a normal model self-introduction.
+
+## Accuracy evaluation
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/accuracy_evaluation).
+
+## Performance
+
+For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing) and the benchmark commands on the
+[DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro) page.
+
+## Best practices
+
+### Best practice configuration reference
+
+For complete optimal configurations with deployment scripts and benchmark commands, see the
+[DeepSeek-V4-Pro-0813 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/deepseek_v4_pro) page.
+
+## Performance tuning
+
+For detailed optimization guidance, see [Optimization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning).
+
+## FAQ
+
+For common environment, installation, and general parameter issues, please refer to the [T-Head PPU FAQ](/docs/hardware-platforms/t-head-ppus/faq).

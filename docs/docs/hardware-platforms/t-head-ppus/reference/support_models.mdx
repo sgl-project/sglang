@@ -1,0 +1,158 @@
+---
+title: "Supported Models"
+metatags:
+  description: "Documentation for Support Models on T-Head PPU"
+---
+This section describes the models supported on the T-Head PPU. Models in the table below have validated
+deployment configurations with benchmark data on the T-Head PPU — see the linked tutorial and best practice
+page for each model. Mainstream Qwen/DeepSeek/GLM/Kimi/MiniMax series are included.
+
+<Note>
+All validated configurations are based on SGLang-for-SAIL v0.5.23 (SAIL SDK v2.2.1) and the official Docker
+image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
+(platform measurements from 2026-11-23). For hardware specifications (ZhenWu 810E vs ZhenWu M890), see
+[T-Head PPU Reference — Hardware](/docs/hardware-platforms/t-head-ppus/reference/glossary#hardware).
+</Note>
+
+## Large Language Models
+
+<table>
+  <thead>
+    <tr>
+      <th>Models</th>
+      <th>Model Family</th>
+      <th>Quantization (ZhenWu 810E)</th>
+      <th>Quantization (ZhenWu M890)</th>
+      <th>Guide</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Qwen/Qwen3.8-2.4T-A95B</td>
+      <td>Qwen3.8</td>
+      <td>—</td>
+      <td>MXFP4-FP8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_flash_next)</td>
+    </tr>
+    <tr>
+      <td>Qwen/Qwen3.8-27B</td>
+      <td>Qwen3.8</td>
+      <td>BF16</td>
+      <td>FP8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_27b)</td>
+    </tr>
+    <tr>
+      <td>Qwen/Qwen3.8-Flash-Next</td>
+      <td>Qwen3.8</td>
+      <td>W8A8-INT8</td>
+      <td>FP8-Channelwise / mxfp4-fp8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_flash_next)</td>
+    </tr>
+    <tr>
+      <td>Qwen/Qwen4-35B-A3B</td>
+      <td>Qwen4</td>
+      <td>BF16</td>
+      <td>BF16 / FP8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b)</td>
+    </tr>
+    <tr>
+      <td>T-HEAD/DeepSeek-V4-Pro-0813</td>
+      <td>DeepSeek</td>
+      <td>W8A8-INT8</td>
+      <td>mxfp4-fp8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_pro)</td>
+    </tr>
+    <tr>
+      <td>T-HEAD/DeepSeek-V4.1-Flash-1017</td>
+      <td>DeepSeek</td>
+      <td>W8A8-INT8</td>
+      <td>MXFP4</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/deepseek_v4_1_flash)</td>
+    </tr>
+    <tr>
+      <td>ZhipuAI/GLM-5.3</td>
+      <td>GLM</td>
+      <td>W8A8-INT8</td>
+      <td>FP8-Channelwise / mxfp4-fp8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/glm_5_3)</td>
+    </tr>
+    <tr>
+      <td>ZhipuAI/GLM-5.3-Flash</td>
+      <td>GLM</td>
+      <td>W8A8-INT8</td>
+      <td>FP8-Channelwise / mxfp4-fp8</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/glm_5_3_flash)</td>
+    </tr>
+    <tr>
+      <td>MoonshotAI/Kimi-K3</td>
+      <td>Kimi</td>
+      <td>INT4-W4A16</td>
+      <td>MXFP4-W4A4 / MXFP4-W4A16</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k3)</td>
+    </tr>
+    <tr>
+      <td>MoonshotAI/Kimi-K3.1</td>
+      <td>Kimi</td>
+      <td>—</td>
+      <td>MXFP4-W4A4 / W4A8 / W4A16</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k3_1)</td>
+    </tr>
+    <tr>
+      <td>MiniMax/MiniMax-M3</td>
+      <td>MiniMax</td>
+      <td>BF16 / INT8</td>
+      <td>BF16 / mxfp4-fp8 / FP8-Channelwise</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3)</td>
+    </tr>
+    <tr>
+      <td>T-HEAD/MiniMax-M3.1-Flash</td>
+      <td>MiniMax</td>
+      <td>W8A8-INT8</td>
+      <td>FP8-Channelwise</td>
+      <td>[Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3_1_flash)</td>
+    </tr>
+  </tbody>
+</table>
+
+<Note>
+Some models require an additional speculative-decoding draft model or special paths:
+
+- Kimi-K3: Kimi-K3-DSpark draft weights (see the tutorial).
+- Kimi-K3.1: Kimi-K3.1-Dflash2-Preview (RadixArk) draft weights; DFlash/KDA verification and MegaMoE paths
+  require ZhenWu M890.
+- Qwen3.8-27B: NEXTN speculative decoding is built into the weights; DSpark/DFlash2 draft weights are also
+  available (RadixArk/Qwen3.8-27B-DSpark, z-lab/Qwen3.8-27B-DFlash2).
+- DeepSeek-V4-Pro-0813 / DeepSeek-V4.1-Flash-1017: DSpark speculative decoding on the prefill nodes; the V4.1
+  path requires HugePage configuration for the engram lookup tables (see the best practice page).
+</Note>
+
+## Weight sources
+
+- T-Head quantized weights (W8A8-INT8 / W4A8-INT8 / FP8-Channelwise / mxfp4-fp8): [ModelScope T-HEAD
+  organization](https://modelscope.cn/organization/T-HEAD)
+- Official model weights (BF16 / INT4-W4A16 / MXFP4): the corresponding model organization on ModelScope
+- Model weight mirror: [hf-mirror](https://hf-mirror.com)
+
+## Other models
+
+Models not listed above are not validated on the T-Head PPU. For community-supported models, refer to
+[Model Deployment](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen3_8_27b) for the
+general deployment flow; for quantization options, see
+[Quantization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/quantization). The
+[SGLang cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) also carries Zhenwu PPU recipes for selected models
+(Qwen4-35B-A3B, Kimi-K3.1-Pro).
+
+<Warning>
+Known limitations (from SGLang-for-SAIL v0.5.23 release notes):
+
+- PPU MegaMoE and FlashMLA MegaAttention require ZhenWu M890; they are not available on ZhenWu 810E.
+- MegaMoE cannot be combined with two-batch overlap or single-batch overlap. MegaMoE per-rank token capacity
+  must cover the largest valid prefill, decode, and speculative-verification forward; some model paths have no
+  oversized-batch fallback.
+- Kimi-K3.1 adaptation does not include prefill BCG and CP16; do not infer these combinations from CP8 / PP2 /
+  PD support.
+- MiniMax-M3.1-Flash with FP8 index-K cache runs prefill in eager mode (no prefill CUDA Graph capture).
+- Old models that upstream SGLang no longer supports fail on PPU SGLang as expected (e.g., the LongCat series).
+- AWQ (w4a16) and GPTQ (w4a16, w8a16) are not optimized with the Marlin kernel on PPU yet and may have
+  functional issues with poor performance — prefer the T-Head INT8 quantization schemes.
+</Warning>

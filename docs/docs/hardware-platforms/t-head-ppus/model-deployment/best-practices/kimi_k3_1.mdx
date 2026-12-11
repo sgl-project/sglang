@@ -1,0 +1,988 @@
+---
+title: "Kimi-K3.1"
+metatags:
+  description: "Best Practice for Kimi-K3.1 on T-Head PPU"
+---
+
+<Note>
+This page focuses on optimal configuration and benchmark results for Kimi-K3.1 on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [Kimi-K3.1 Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/kimi_k3_1).
+
+All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 only. MXFP4 W4A4/W4A8/W4A16 layouts; MegaMoE paths require ZhenWu M890.
+</Note>
+
+### Recommended Server Configuration
+
+See the hardware and parallelism combinations in each section below — they differ per model.
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| Kimi-K3.1-Pro (MXFP4 W4A4/W4A8/W4A16) | [Link](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview (RadixArk draft weights) | [Link](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+
+## Optimal Configuration
+
+This page provides the optimal configuration and instructions for running Kimi-K3.1 on ZhenWu M890 and ZhenWu 810E.
+
+## ZhenWu M890
+
+### Model weights
+
+| Weights | Description | Download |
+| --- | --- | --- |
+| Kimi-K3.1-Pro | Official weights (used for the MXFP4-W4A4 / MXFP4-W4A8 / MXFP4-W4A16 configurations) | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview | RadixArk weights | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+
+### SGLang v0.5.23 deployment
+
+### Environment
+
+| Item | Value |
+| --- | --- |
+| Hardware | ZhenWu M890 |
+| Framework | SGLang-for-SAIL 0.5.23 |
+| Image | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+
+#### Prefill (non-PD)
+
+##### 1.2.2.1 CP8-EP8-PP2 Deployment Steps
+
+###### 1.2.2.1.1 server command
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_PP_LAYER_PARTITION=47,46
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --ep-size 8 --moe-a2a-backend megamoe \
+  --pp-size 2 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
+```
+
+###### 1.2.2.1.2 client command
+
+```shell
+#!/bin/bash
+# Long-input prefill benchmark (short sequences): input 4k / 16k, output 1, concurrency 1; the 32k tier was not tested
+set -euo pipefail
+
+PORT=30000
+CONCURRENCY=1
+OUTPUT_LEN=1
+NUM_PROMPTS=10          # 10 prompts per round at concurrency 1; adjust as needed
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Concurrency: ${CONCURRENCY}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for INPUT_LEN in 4000 16000 64000 100000; do
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.2.1.3 Performance Results
+
+Measured on the platform (SGLang 0.5.23, MXFP4-W4A8, 2 nodes, 16 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 EP8 PP2 | 2-8 | 4000 / 1 | 1 | 647.37 | — | 385.33 | — |
+| CP8 EP8 PP2 | 2-8 | 16000 / 1 | 1 | 1634.58 | — | 610.97 | — |
+| CP8 EP8 PP2 | 2-8 | 64000 / 1 | 1 | 5075.24 | — | 787.84 | — |
+| CP8 EP8 PP2 | 2-8 | 100000 / 1 | 1 | 7819.85 | — | 799.04 | — |
+
+#### Decode (non-PD)
+
+##### 1.2.3.1 TP32-DP4-EP32 Deployment Steps
+
+###### 1.2.3.1.1 server command
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1
+```
+
+###### 1.2.3.1.2 client command
+
+```shell
+#!/bin/bash
+# Decode benchmark (2 rows of the performance table): 16/1000 conc64, 4000/1500 conc64
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# Each line = one row of the performance table: input output concurrency
+for CASE in "16 1000 64" "4000 1500 64"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.3.1.3 Performance Results
+
+Measured on the platform (SGLang 0.5.23, MXFP4, 4 nodes, 32 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 DP4 | 4-8 | 16 / 1000 | 64 | 1113.02 | 67.88 | 29.48 | 29.01 |
+| EP32 TP32 DP4 | 4-8 | 4000 / 1500 | 64 | 8730.61 | 76.91 | 88.69 | 24.19 |
+
+##### 1.2.3.2 TP32-DP4-EP32 + DFLASH Deployment Steps
+
+###### 1.2.3.2.1 server command
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+DFLASH_PATH=<path-to-DFLASH>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
+```
+
+###### 1.2.3.2.2 client command
+
+```shell
+#!/bin/bash
+# Decode benchmark (2 rows of the performance table): 16/1000 conc64, 4000/1500 conc64
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# Each line = one row of the performance table: input output concurrency
+for CASE in "16 1000 64" "4000 1500 64"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.3.2.3 Performance Results
+
+Measured on the platform (SGLang 0.5.23, MXFP4, DFLASH, 4 nodes, 32 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 DP4 | 4-8 | 16 / 1000 | 64 | 937.60 | 36.95 | 49.78 | 48.99 |
+| EP32 TP32 DP4 | 4-8 | 4000 / 1500 | 64 | 3897.33 | 40.16 | 167.77 | 45.75 |
+
+#### P/D disaggregation (E2E)
+
+##### 1.2.4.1 1P1D Deployment Steps
+
+###### 1.2.4.1.1 server command
+
+**Prefill node (CP8-EP8-PP2)**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_PP_LAYER_PARTITION=47,46
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --ep-size 8 --moe-a2a-backend megamoe \
+  --pp-size 2 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Decode node (TP32-DP4-EP32)**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1,2,3
+
+# mxfp4-w4a4 / mxfp4-w4a8 / mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_K3_FUSED_FRONT=0
+
+# w4a8
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8=1
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=2048
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 --moe-a2a-backend megamoe \
+  --nnodes 4 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --enable-shared-experts-attn-tp \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --disaggregation-mode decode --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Router**
+
+```shell
+# The router runs on the Prefill Node0 node
+PREFILL_NODE=<prefill node0 ip>
+PREFILL_PORT=<prefill node0 port> # service port set on the P node, e.g. 30000
+DECODE_NODE=<decode node0 ip>
+DECODE_PORT=<decode node0 port> # service port set on the D node, e.g. 30000
+PORT=7000 # router service port
+
+# Starting the router service requires specifying the service endpoints of the Prefill Node and Decode Node
+python -m sglang_router.launch_router --pd-disaggregation \
+  --host 0.0.0.0 --mini-lb \
+  --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
+  --decode "http://$DECODE_NODE:$DECODE_PORT"
+```
+
+###### 1.2.4.1.2 client command
+
+```shell
+#!/bin/bash
+# P/D E2E benchmark (3 rows of the performance table): 4000/1500, 8000/1000, 64000/1500, concurrency 48
+set -euo pipefail
+
+PORT=7000 # points to the router service port (in a P/D deployment the client targets the router, not the Prefill/Decode service ports)
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for CASE in "4000 1500 48" "8000 1000 48" "64000 1500 48"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 1.2.4.1.3 Performance Results
+
+Measured on the platform (SGLang 0.5.23, MXFP4-W4A8, 6 nodes, 48 cards, throughput reported per card; both throughput columns are normalized to 48 cards):
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 4000 / 1500 | 48 | 34844.80 | 66.49 | 40.04 | 10.92 |
+| CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 8000 / 1000 | 48 | 6249.73 | 64.81 | 123.38 | 13.71 |
+| CP8 EP8 PP2 | EP32 TP32 DP4 | 6-8 | 64000 / 1500 | 48 | 159726.93 | 56.78 | 255.34 | 5.85 |
+
+## ZhenWu 810E
+
+<Note>
+The P/D disaggregation transfer configuration in Section 2.2.4 only applies to InfiniBand RDMA NICs; adjust the configuration accordingly if you use EIC NICs.
+
+### Model weights
+
+| Weights | Description | Download |
+| --- | --- | --- |
+| Kimi-K3.1-Pro | Official weights (used for the MXFP4-W4A16 configuration) | [modelscope](https://www.modelscope.cn/models/moonshotai/Kimi-K3.1-Pro) |
+| Kimi-K3.1-Dflash2-Preview | RadixArk weights | [modelscope](https://modelscope.cn/models/RadixArk/Kimi-K3.1-Dflash2-Preview) |
+
+### SGLang v0.5.23 deployment
+
+### Environment
+
+| Item | Value |
+| --- | --- |
+| Hardware | ZhenWu 810E |
+| Framework | SGLang-for-SAIL 0.5.23 |
+| Image | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+
+#### 2.2.2 Non-P/D Disaggregation Prefill Case
+
+##### 2.2.2.1 CP8-PP4 Deployment Steps
+
+###### 2.2.2.1.1 server command
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_PP_LAYER_PARTITION=24,23,23,23
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 \
+  --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --pp-size 4 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm
+```
+
+###### 2.2.2.1.2 client command
+
+```shell
+#!/bin/bash
+# Long-input prefill benchmark (short sequences): input 4k / 16k, output 1, concurrency 1; the 32k tier was not tested
+set -euo pipefail
+
+PORT=30000
+CONCURRENCY=1
+OUTPUT_LEN=1
+NUM_PROMPTS=10          # 10 prompts per round at concurrency 1; adjust as needed
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Concurrency: ${CONCURRENCY}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for INPUT_LEN in 4000 16000 64000 100000; do
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.2.1.3 Performance Results
+
+Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 PP4 | 2-16 | 4000 / 1 | 1 | 1997.3 | — | 62.506 | 0.015 |
+| CP8 PP4 | 2-16 | 16000 / 1 | 1 | 4314.27 | — | 115.835 | 0.007 |
+| CP8 PP4 | 2-16 | 64000 / 1 | 1 | 9649.6 | — | 207.21 | 0.003 |
+| CP8 PP4 | 2-16 | 100000 / 1 | 1 | 13734.46 | — | 227.494 | 0.002 |
+
+#### 2.2.3 Non-P/D Disaggregation Decode Case
+
+##### 2.2.3.1 TP32-EP32 Deployment Steps
+
+###### 2.2.3.1.1 server command
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.9 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm
+```
+
+###### 2.2.3.1.2 client command
+
+```shell
+#!/bin/bash
+# Decode benchmark (2 rows of the performance table): 16/1000 conc1, 4096/1500 conc1
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# Each line = one row of the performance table: input output concurrency
+for CASE in "16 1000 32"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.3.1.3 Performance Results
+
+Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 | 2-16 | 16 / 1000 | 32 | 697.4 | 111.27 | 9.082 | 8.939 |
+
+##### 2.2.3.2 TP32-EP32 + DFLASH Deployment Steps
+
+###### 2.2.3.2.1 server command
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+DFLASH_PATH=<path-to-DFLASH>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 128 --mem-fraction-static 0.7 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm \
+  --speculative-algorithm DFLASH --speculative-draft-model-path ${DFLASH_PATH} --speculative-draft-attention-backend flashmla --speculative-num-draft-tokens 6 --enable-linear-replayssm-spec
+```
+
+###### 2.2.3.2.2 client command
+
+```shell
+#!/bin/bash
+# Decode benchmark (2 rows of the performance table): 16/1000 conc1, 4096/1500 conc1
+set -euo pipefail
+
+PORT=30000
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+# Each line = one row of the performance table: input output concurrency
+for CASE in "4000 1500 8"; do
+    set -- ${CASE}
+    INPUT_LEN=$1
+    OUTPUT_LEN=$2
+    CONCURRENCY=$3
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.3.2.3 Performance Results
+
+Measured on the platform (MXFP4-W4A16, 2 nodes, 32 cards, throughput reported per card):
+
+| Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EP32 TP32 | 2-16 | 4000 / 1500 | 8 | 4030.35 | 26.59 | 30.502 | 8.318 |
+
+#### 2.2.4 P/D Disaggregation E2E Case
+
+##### 2.2.4.1 1P1D Deployment Steps
+
+###### 2.2.4.1.1 server command
+
+**Prefill node (CP8-PP4)**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_PP_LAYER_PARTITION=24,23,23,23
+export SGLANG_PP_LAST_STAGE_STREAM_ORDERING=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max_total_num_tokens, max batch size, and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 8 \
+  --attn-cp-size 8 --enable-prefill-cp --cp-strategy interleave \
+  --pp-size 4 --pp-async-batch-depth 1 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-total-tokens 101024 --max-running-requests 96 --mem-fraction-static 0.98 \
+  --disable-radix-cache \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm \
+  --disaggregation-mode prefill --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Decode node (TP32-EP32)**
+
+```shell
+HEAD_ADDR=100.81.2.14:20000
+PORT=30000
+NODE_ID=0 # corresponds to different node ranks: 0,1
+
+# mxfp4-w4a16
+MODEL_PATH=<path-to-Kimi-K3.1-Pro>
+
+# Optional; set to the actual NIC if needed
+export NCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME=eth0
+
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+
+# w4a16
+export SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16=1
+
+export SGLANG_WARMUP_TIMEOUT=3600
+
+# max batch size and memory utilization can be adjusted as needed
+sglang serve --model-path ${MODEL_PATH} --trust-remote-code \
+  --tp-size 32 \
+  --dp-size 4 --enable-dp-attention --enable-dp-lm-head \
+  --ep-size 32 \
+  --nnodes 2 --node-rank ${NODE_ID} \
+  --dist-init-addr ${HEAD_ADDR} --host 0.0.0.0 --port ${PORT} \
+  --max-running-requests 32 --mem-fraction-static 0.9 \
+  --disable-radix-cache --cuda-graph-backend-prefill disabled \
+  --attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv --linear-attn-backend flashkda \
+  --watchdog-timeout 3600 --served-model-name Kimi-K3.1 \
+  --moe-runner-backend deep_gemm \
+  --disaggregation-mode decode --disaggregation-ib-device mlx5_bond_0,mlx5_bond_1,mlx5_bond_2,mlx5_bond_3
+```
+
+**Router**
+
+```shell
+# The router runs on the Prefill Node0 node
+PREFILL_NODE=<prefill node0 ip>
+PREFILL_PORT=<prefill node0 port> # service port set on the P node, e.g. 30000
+DECODE_NODE=<decode node0 ip>
+DECODE_PORT=<decode node0 port> # service port set on the D node, e.g. 30000
+PORT=7000 # router service port
+
+# Starting the router service requires specifying the service endpoints of the Prefill Node and Decode Node
+python -m sglang_router.launch_router --pd-disaggregation \
+  --host 0.0.0.0 --mini-lb \
+  --port ${PORT} --prefill "http://$PREFILL_NODE:$PREFILL_PORT" \
+  --decode "http://$DECODE_NODE:$DECODE_PORT"
+```
+
+###### 2.2.4.1.2 client command
+
+```shell
+#!/bin/bash
+# Decode benchmark: input 16, output 1000, concurrency 32/64/128
+set -euo pipefail
+
+PORT=7000 # points to the router service port (in a P/D deployment the client targets the router, not the Prefill/Decode service ports)
+INPUT_LEN=4000
+OUTPUT_LEN=1500
+RESULT_DIR="./bench_results"
+
+MODEL=$(curl -s http://0.0.0.0:$PORT/v1/models | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])")
+echo "Model: ${MODEL}, Port: ${PORT}"
+
+mkdir -p "${RESULT_DIR}"
+
+for CONCURRENCY in 32 64 128; do
+    echo "=================================================="
+    echo "Input: ${INPUT_LEN}, Output: ${OUTPUT_LEN}, Concurrency: ${CONCURRENCY}"
+    echo "=================================================="
+    NUM_PROMPTS=$((CONCURRENCY * 10))
+
+    python3 -m sglang.benchmark.serving \
+        --backend sglang \
+        --host 127.0.0.1 \
+        --port ${PORT} \
+        --model "$MODEL" \
+        --trust-remote-code \
+        --dataset-name random-ids \
+        --random-input-len ${INPUT_LEN} \
+        --random-output-len ${OUTPUT_LEN} \
+        --num-prompts ${NUM_PROMPTS} \
+        --max-concurrency ${CONCURRENCY} \
+        --random-range-ratio 1 \
+        --request-rate inf \
+        --warmup-requests 1 \
+        --flush-cache \
+        --tokenize-prompt \
+        --output-file result.jsonl
+
+    echo "Result saved to result.jsonl"
+done
+
+echo "All benchmarks done."
+
+```
+
+###### 2.2.4.1.3 Performance Results
+
+Measured on the platform (SGLang 0.5.23, MXFP4-W4A16, 4 nodes, 64 cards, throughput reported per card):
+
+| Prefill Parallelism | Decode Parallelism | Nodes-Cards | In / Out | Concurrency | Mean TTFT (ms) | Mean TPOT (ms) | Per-card Total Throughput (tok/s) | Per-card Output Throughput (tok/s) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| CP8 PP4 | EP32 TP32 | 4-16 | 4000 / 1500 | 32 | 7922.96 | 116.99 | 14.85 | 8.10 |
+</Note>

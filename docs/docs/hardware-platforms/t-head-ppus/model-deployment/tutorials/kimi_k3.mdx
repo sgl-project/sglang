@@ -1,0 +1,214 @@
+---
+title: "Kimi-K3"
+metatags:
+  description: "Deploy Kimi-K3 model with SGLang on T-Head PPUs, including multi-node and PD disaggregation modes."
+---
+
+## Introduction
+
+Kimi-K3 is a large-scale Mixture-of-Experts (MoE) language model developed by Moonshot AI. It employs a hybrid
+linear-attention architecture (FlashKDA linear attention combined with full attention), MoE with official
+MXFP4-W4A4 / MXFP4-W4A16 weights, and the DSpark speculative-decoding draft model. It delivers strong
+performance in reasoning, coding, and agentic tool usage.
+
+This document demonstrates the deployment of Kimi-K3 on T-Head PPUs using SGLang, including multi-node PD mixed
+mode (TP+EP / TP+PP), DSpark speculative decoding, PD disaggregation, feature configuration, and performance
+optimization.
+
+This document is validated and written based on **SGLang-for-SAIL v0.5.23** (SAIL SDK v2.2.0, the latest 2v2
+v0.5.23 release image). The current model (Kimi-K3) is fully supported in this version. To use the latest features
+(e.g., DSpark speculative decoding, PD disaggregation), it is recommended to use v0.5.23 or a later version.
+
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism            | `--tp-size 16` (M890 prefill); `--tp-size 8` (810E)                                            |
+| Pipeline Parallelism          | `--pp-size 4 \`<br/>`--pp-async-batch-depth 1 \`<br/>`--chunked-prefill-size 4096`            |
+| Data Parallelism              | `--dp-size 4 --enable-dp-attention`                                                           |
+| Expert Parallelism            | `--ep-size 16/32 \`<br/>`--moe-a2a-backend deepep \`<br/>`--deepep-mode auto`                  |
+| Attention Backend             | `--prefill-attention-backend fa3 --decode-attention-backend flashmla --linear-attn-backend flashkda` |
+| Quantization                  | MXFP4-W4A4 / MXFP4-W4A16 (official M890 weights); INT4-W4A16 (810E)                            |
+| Speculative Decoding          | `--speculative-algorithm DSPARK \`<br/>`--speculative-draft-model-path ${DSPARK_PATH} \`<br/>`--speculative-draft-attention-backend fa3 \`<br/>`--speculative-dspark-block-size 7 \`<br/>`--enable-linear-replayssm-spec` (decode side only) |
+| MoE Runner                    | `--moe-runner-backend deep_gemm`                                                              |
+| PD Disaggregation             | `--disaggregation-mode prefill / decode \`<br/>`--disaggregation-ib-device mlx5_bond_0,...`   |
+| DP LM Head                    | `--enable-dp-lm-head`                                                                         |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
+## Prerequisites
+
+### Environment
+
+Before following this tutorial, complete the environment setup in the documents below:
+
+- [T-Head PPU Quickstart](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start) — the fastest way to get started.
+  It walks you through launching the official container image, starting the SGLang server, and sending a test request.
+  Recommended if you are new to SGLang on PPU.
+- [SGLang Installation with PPU Support](/docs/hardware-platforms/t-head-ppus/getting-started/installation) — the full installation guide.
+  It covers the component version mapping (SAIL SDK, PyTorch-for-SAIL, Triton, kernels, etc.) and recommended system
+  settings. Use it when you need to install or customize the environment instead of using the official image.
+
+### Model weights
+
+Before downloading model weights, check the model size to reserve enough disk space.
+For multi-node deployment, download the weights to a shared directory accessible to all nodes.
+
+- [moonshotai/Kimi-K3](https://www.modelscope.cn/models/moonshotai/Kimi-K3/files) (official weights; used for MXFP4-W4A4 / MXFP4-W4A16 on ZhenWu M890 and INT4-W4A16 on ZhenWu 810E)
+- Kimi-K3-DSpark (DSpark speculative-decoding draft model, required for MTP; download from the same model repository)
+
+<Info>
+On ZhenWu M890 (144 GB per card), the validated prefill topologies are TP16-EP16 (2 nodes) for short sequences and
+TP4-PP4 (2 nodes) for long sequences; decode uses TP32-DP4-EP32 (4 nodes), optionally with DSpark.
+On ZhenWu 810E, the validated topology is TP8-PP4 (2 nodes, 16 cards per node), INT4-W4A16.
+</Info>
+
+This is the minimum recommended configuration. For optimized configurations,
+see [Best practices](#best-practices), which may require additional cards or nodes.
+
+For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/hardware-platforms/t-head-ppus/reference/glossary#hardware).
+
+## Installation
+
+<Warning>
+Ensure sufficient disk space before pulling images. The Docker image requires at least **30GB** of free space.
+</Warning>
+
+The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
+
+```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
+docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker run -itd --shm-size=8g --name ${NAME} \
+    --privileged \
+    -e HOST_HOSTNAME=$(hostname) \
+    --network=host \
+    --device=/dev/alixpu_ctl \
+    --device=/dev/alixpu \
+    --ipc=host \
+    --shm-size=8g \
+    --ulimit memlock=-1 \
+    --ulimit stack=67108864 \
+    --init \
+    --pid=host \
+    --volume /path/to/models:/models \
+    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "${NAME}" bash
+```
+
+<Tip>
+- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+  container, for example: `-v /path/to/models:/models`.
+- Replace `${NAME}` with your own container name or remove `--name` to use default name.
+</Tip>
+
+## Online service deployment
+
+### Multi-node online deployment
+
+Multi-node deployment distributes the model across multiple nodes with TP+EP (short-sequence prefill), TP+PP
+(long-sequence prefill), or TP32-DP4-EP32 (decode, optionally with DSpark), keeping prefill and decode on the same
+nodes. For the complete, optimized deployment commands and benchmark data, see
+[Kimi-K3 Best Practice — Prefill On ZhenWu M890](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3#kimi-k3-mxfp4-prefill-tp16ep16-zhenwu-m890-2-nodes-16-cards)
+and
+[Kimi-K3 Best Practice — W8A8-INT8 On ZhenWu 810E](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3#kimi-k3-int4-prefill-tp8pp4-zhenwu-810e-2-nodes-16-cards).
+
+### Multi-node PD disaggregation deployment
+
+PD disaggregation splits the prefill and decode stages onto separate nodes, reducing interference and improving
+throughput for high-concurrency scenarios. This scenario is already covered in the best practice. For the complete,
+optimized deployment commands and benchmark data, see
+[Kimi-K3 Best Practice — PD Disaggregation](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3#kimi-k3-mxfp4-pd-disaggregation-1p1d-zhenwu-m890).
+
+## Functional verification
+
+After the service is started, you can invoke the model by sending a prompt:
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   HOST: the server host address (e.g., localhost)
+#   PORT: the server port number (e.g., 30000)
+# ============================================================
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+curl http://${HOST}:${PORT}/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "messages": [
+            {"role": "user", "content": "Who are you?"}
+        ],
+        "max_completion_tokens": 200,
+        "top_k": 1
+    }'
+```
+
+Expected result: an HTTP 200 response with a normal model self-introduction.
+
+Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more
+testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+see [Testing the Service](/docs/hardware-platforms/t-head-ppus/getting-started/installation#testing-the-service).
+
+## Accuracy evaluation
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/accuracy_evaluation). GSM8K example (EvalScope):
+
+```shell
+pip install evalscope==1.5.1
+
+evalscope eval --model $MODEL \
+  --api-url http://127.0.0.1:30000/v1/chat/completions \
+  --api-key EMPTY \
+  --eval-type openai_api \
+  --datasets gsm8k \
+  --eval-batch-size 64 \
+  --generation-config '{"max_tokens": 32768, "temperature": 0.6, "top_p": 0.95, "n": 1, "top_k": 20}' \
+  --timeout 60000 \
+  --stream \
+  --work-dir outputs
+```
+
+## Performance
+
+For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing). SGLang benchmark example:
+
+```shell
+python3 -m sglang.bench_serving \
+  --backend sglang \
+  --dataset-name random \
+  --random-input-len 4096 \
+  --random-output-len 1500 \
+  --random-range-ratio 1 \
+  --num-prompts 128 \
+  --host 127.0.0.1 --port 30000 \
+  --max-concurrency 32
+```
+
+## Best practices
+
+### Best practice configuration reference
+
+For complete optimal configurations with deployment scripts and benchmark commands, see the
+[Kimi-K3 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/kimi_k3) page.
+
+## Performance tuning
+
+For the full list of supported features, see [Supported features](#supported-features). For detailed optimization
+guidance, see [Optimization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning).
+
+## FAQ
+
+For common environment, installation, and general parameter issues, please refer to the [T-Head PPU FAQ](/docs/hardware-platforms/t-head-ppus/faq).

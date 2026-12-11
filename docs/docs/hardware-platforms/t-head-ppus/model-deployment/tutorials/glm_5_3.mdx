@@ -1,0 +1,220 @@
+---
+title: "GLM-5.3"
+metatags:
+  description: "Deploy GLM-5.3 model with SGLang on T-Head PPUs, including single-node, multi-node, and PD disaggregation modes."
+---
+
+## Introduction
+
+GLM-5.3 is a Mixture-of-Experts (MoE) large language model developed by Zhipu AI (Z.ai). It employs sparse
+attention (NSA/DSA) with FlashMLA kernels, DeepSeekMoE-style MoE architecture, and MLA attention, supporting
+long-context scenarios. It includes a bundled multi-token prediction (MTP) draft head for speculative decoding,
+and delivers strong performance in reasoning, coding, and agentic tool usage.
+
+This document demonstrates the deployment of GLM-5.3 on T-Head PPUs using SGLang, including single-node and
+multi-node PD mixed mode, PD disaggregation, feature configuration, and performance optimization.
+
+This document is validated and written based on **SGLang-for-SAIL v0.5.23** (SAIL SDK v2.2.1). The current
+model (GLM-5.3) is fully supported in this version. To use the latest features (e.g., speculative decoding,
+PD disaggregation), it is recommended to use v0.5.23 or a later version.
+
+## Supported features
+
+| Feature                       | Example usage                                                                                 |
+|-------------------------------|-----------------------------------------------------------------------------------------------|
+| Tensor Parallelism            | `--tp-size 8` (M890); `--tp-size 16` (810E, single node 16 cards)                              |
+| Data Parallelism              | `--dp-size 32 --enable-dp-attention`                                                          |
+| Expert Parallelism            | `--ep-size 8 \`<br/>`--moe-a2a-backend deepep \`<br/>`--deepep-mode auto`                      |
+| Prefill Context Parallel      | `--enable-prefill-cp \`<br/>`--cp-strategy interleave \`<br/>`--attn-cp-size 8` |
+| Attention Backend             | `--attention-backend dsa --dsa-prefill-backend flashmla_sparse --dsa-decode-backend flashmla_kv` (long sequence); `--prefill-attention-backend fa3 --decode-attention-backend flashmla` (short sequence) |
+| Quantization                  | `--quantization w8a8_int8` (ZhenWu 810E); FP8-Channelwise / mxfp4-fp8 weights (ZhenWu M890)    |
+| Speculative Decoding          | `--speculative-algorithm EAGLE \`<br/>`--speculative-num-steps 2 \`<br/>`--speculative-eagle-topk 1 \`<br/>`--speculative-num-draft-tokens 3` |
+| PD Disaggregation             | `--disaggregation-mode prefill / decode \`<br/>`--disaggregation-transfer-backend mooncake`    |
+| DP LM Head                    | `--enable-dp-lm-head`                                                                         |
+
+<Note>
+The values in the **Example usage** column are for illustration only. Adjust them according to your hardware, deployment
+mode, and workload. For parameter details, see
+[Feature descriptions](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning#feature-descriptions); for
+recommended configurations for each deployment scenario, see [Best practices](#best-practices).
+</Note>
+
+## Prerequisites
+
+### Environment
+
+Before following this tutorial, complete the environment setup in the documents below:
+
+- [T-Head PPU Quickstart](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start) — the fastest way to get started.
+  It walks you through launching the official container image, starting the SGLang server, and sending a test request.
+  Recommended if you are new to SGLang on PPU.
+- [SGLang Installation with PPU Support](/docs/hardware-platforms/t-head-ppus/getting-started/installation) — the full installation guide.
+  It covers the component version mapping (SAIL SDK, PyTorch-for-SAIL, Triton, kernels, etc.) and recommended system
+  settings. Use it when you need to install or customize the environment instead of using the official image.
+
+### Model weights
+
+Before downloading model weights, check the model size to reserve enough disk space.
+For multi-node deployment, download the weights to a shared directory accessible to all nodes.
+
+- [T-HEAD/GLM-5.3-Quant-W-INT8-PerChannel-A-INT8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Quant-W-INT8-PerChannel-A-INT8-PerToken) (W8A8-INT8, for ZhenWu 810E)
+- [T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-Quant-W-FP8-PerChannel-A-FP8-PerToken) (FP8-Channelwise, for ZhenWu M890)
+- [T-HEAD/GLM-5.3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken](https://modelscope.cn/models/T-HEAD/GLM-5.3-MoE-Quant-W-MXFP4-A-MXFP4-Dense-Quant-W-FP8-PerChannel-A-FP8-PerToken) (mxfp4-fp8, for ZhenWu M890)
+
+<Info>
+On ZhenWu M890 (144 GB per card), run the FP8-Channelwise or mxfp4-fp8 weights with `--tp-size 8` (single node, 8 cards).
+On ZhenWu 810E, run the W8A8-INT8 weights with `--tp-size 16` (single node, 16 cards).
+</Info>
+
+This is the minimum recommended configuration. For optimized configurations,
+see [Best practices](#best-practices), which may require additional cards or nodes.
+
+For the hardware specifications, see [T-Head PPU Reference — Hardware](/docs/hardware-platforms/t-head-ppus/reference/glossary#hardware).
+
+## Installation
+
+<Warning>
+Ensure sufficient disk space before pulling images. The Docker image requires at least **30GB** of free space.
+</Warning>
+
+The dependencies required for the PPU runtime environment have been integrated into the SGLang-for-SAIL Docker image:
+
+```bash Command
+# Before running, update the following variables or use default values:
+#   NAME: container name
+
+NAME=sglang-ppu
+
+# pull image
+docker pull pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker run -itd --shm-size=8g --name ${NAME} \
+    --privileged \
+    -e HOST_HOSTNAME=$(hostname) \
+    --network=host \
+    --device=/dev/alixpu_ctl \
+    --device=/dev/alixpu \
+    --ipc=host \
+    --shm-size=8g \
+    --ulimit memlock=-1 \
+    --ulimit stack=67108864 \
+    --init \
+    --pid=host \
+    --volume /path/to/models:/models \
+    pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34
+
+docker exec -it "${NAME}" bash
+```
+
+<Tip>
+- If the model weights have already been downloaded to a shared directory, use `-v` to mount the model path into the
+  container, for example: `-v /path/to/models:/models`.
+- Replace `${NAME}` with your own container name or remove `--name` to use default name.
+</Tip>
+
+## Online service deployment
+
+### Single-node online deployment
+
+Single-node deployment completes both prefill and decode within the same node (PD mixed mode), suitable for scenarios
+with limited hardware resources. This scenario is already covered in the best practice. For the complete, optimized
+deployment commands and benchmark data, see
+[GLM-5.3 Best Practice — FP8-Channelwise On ZhenWu M890](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3#glm-5.3-fp8-channelwise-long-sequence-prefill-cpep-zhenwu-m890-single-node-8-cards)
+and
+[GLM-5.3 Best Practice — W8A8-INT8 On ZhenWu 810E](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3#glm-5.3-w8a8-int8-long-sequence-prefill-cptp-zhenwu-810e-single-node-16-cards).
+
+### Multi-node online deployment
+
+Multi-node deployment distributes the model across multiple nodes with DP + EP attention (decode), keeping prefill
+and decode on the same nodes. For the complete, optimized deployment commands and benchmark data, see
+[GLM-5.3 Best Practice — Decode Only Multi-Node](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3#glm-5.3-mxfp4-fp8-decode-only-dpep--mtp-zhenwu-m890-4-nodes-32-cards).
+
+### Multi-node PD disaggregation deployment
+
+PD disaggregation splits the prefill and decode stages onto separate nodes, reducing interference and improving
+throughput for high-concurrency scenarios. This scenario is already covered in the best practice. For the complete,
+optimized deployment commands and benchmark data, see
+[GLM-5.3 Best Practice — PD Disaggregation On ZhenWu M890](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3#glm-5.3-fp8-channelwise-pd-disaggregation-zhenwu-m890)
+and
+[GLM-5.3 Best Practice — PD Disaggregation On ZhenWu 810E](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3#glm-5.3-w8a8-int8-pd-disaggregation-zhenwu-810e).
+
+## Functional verification
+
+After the service is started, you can invoke the model by sending a prompt:
+
+```shell
+# ============================================================
+# Before running, update the following variables:
+#   HOST: the server host address (e.g., localhost)
+#   PORT: the server port number (e.g., 30001)
+# ============================================================
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+
+curl http://${HOST}:${PORT}/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "messages": [
+            {"role": "user", "content": "Who are you?"}
+        ],
+        "max_completion_tokens": 200,
+        "top_k": 1
+    }'
+```
+
+Expected result: an HTTP 200 response with a normal model self-introduction.
+
+Once the server prints `The server is fired up and ready to roll!` in the logs, it is ready to accept requests. For more
+testing examples (Health Check, Generate, Chat Completions, and port usage guidance),
+see [Testing the Service](/docs/hardware-platforms/t-head-ppus/getting-started/installation#testing-the-service).
+
+## Accuracy evaluation
+
+For accuracy evaluation methods and datasets, see [Accuracy Evaluation on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/accuracy_evaluation). GSM8K example (EvalScope):
+
+```shell
+pip install evalscope==1.5.1
+
+evalscope eval --model $MODEL \
+  --api-url http://127.0.0.1:30000/v1/chat/completions \
+  --api-key EMPTY \
+  --eval-type openai_api \
+  --datasets gsm8k \
+  --eval-batch-size 64 \
+  --generation-config '{"max_tokens": 32768, "temperature": 0.6, "top_p": 0.95, "n": 1, "top_k": 20}' \
+  --timeout 60000 \
+  --stream \
+  --work-dir outputs
+```
+
+## Performance
+
+For performance data and benchmark commands, see [Performance Testing on T-Head PPU](/docs/hardware-platforms/t-head-ppus/evaluation/performance_testing). SGLang benchmark example:
+
+```shell
+python3 -m sglang.bench_serving \
+  --backend sglang \
+  --dataset-name random \
+  --random-input-len 4096 \
+  --random-output-len 1500 \
+  --random-range-ratio 1 \
+  --num-prompts 128 \
+  --host 127.0.0.1 --port 30001 \
+  --max-concurrency 32
+```
+
+## Best practices
+
+### Best practice configuration reference
+
+For complete optimal configurations with deployment scripts and benchmark commands, see the
+[GLM-5.3 Best Practice](/docs/hardware-platforms/t-head-ppus/model-deployment/best-practices/glm_5_3) page.
+
+## Performance tuning
+
+For the full list of supported features, see [Supported features](#supported-features). For detailed optimization
+guidance, see [Optimization on T-Head PPU](/docs/hardware-platforms/t-head-ppus/optimization/parameter_tuning).
+
+## FAQ
+
+For common environment, installation, and general parameter issues, please refer to the [T-Head PPU FAQ](/docs/hardware-platforms/t-head-ppus/faq).

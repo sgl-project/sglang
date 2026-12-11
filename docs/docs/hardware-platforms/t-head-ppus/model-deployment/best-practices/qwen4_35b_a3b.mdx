@@ -1,0 +1,104 @@
+---
+title: "Qwen4-35B-A3B"
+metatags:
+  description: "Best Practice for Qwen4-35B-A3B on T-Head PPU"
+---
+
+<Note>
+This page focuses on the verified configuration for Qwen4-35B-A3B on the T-Head PPU. For environment setup, model weight
+download, feature configuration, and deployment instructions, see the
+[Qwen4-35B-A3B Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b).
+
+This recipe is contributed to the [SGLang cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) (Zhenwu PPU section) and
+follows the same SGLang-for-SAIL v0.5.23 release image
+(`pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`) as the other
+best-practice pages.
+</Note>
+
+### Recommended Server Configuration
+
+| Hardware | Quantization | Framework | Configuration |
+| --- | --- | --- | --- |
+| ZhenWu M890 (144G) | Qwen4-35B-A3B-FP8 | SGLang | TP1 (single node, 1 card) |
+| ZhenWu M890 (144G) | Qwen4-35B-A3B BF16 | SGLang | TP1 (single node, 1 card) |
+| ZhenWu 810E (96G) | Qwen4-35B-A3B BF16 | SGLang | TP1 (single node, 1 card) |
+
+### Model weights
+
+| Weights | Link |
+| --- | --- |
+| Qwen4-35B-A3B (BF16) | [Link](https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B) |
+| Qwen4-35B-A3B-FP8 | [Link](https://www.modelscope.cn/models/Qwen/Qwen4-35B-A3B-FP8) |
+
+<Note>
+On PPU, FP8 is available on ZhenWu M890 only. The 810E FP8 option is disabled pending verification. NVFP4 checkpoints are
+not supported on T-Head PPUs.
+</Note>
+
+## Optimal Configuration
+
+This page provides the verified recipe for running Qwen4-35B-A3B on ZhenWu 810E and ZhenWu M890 with single-device
+serving (`--tp-size 1`).
+
+### Environment
+
+| Item | Value |
+| :---: | :---: |
+| Hardware | ZhenWu 810E / ZhenWu M890 |
+| Framework | SGLang-for-SAIL 0.5.23 |
+| Image | `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34` |
+
+### Model Deployment
+
+```bash Command
+# ============================================================
+# Before running, update the following variables:
+#   MODEL: local path of the checkpoint
+#     ZhenWu M890:  Qwen/Qwen4-35B-A3B (BF16) or Qwen/Qwen4-35B-A3B-FP8 (FP8)
+#     ZhenWu 810E:  Qwen/Qwen4-35B-A3B (BF16)
+# ============================================================
+
+export MODEL=<PATH/TO/Qwen4-35B-A3B>
+
+# SAIL runtime configuration
+export SGLANG_JIT_DEEPGEMM_PRECOMPILE=0
+export SGLANG_SAIL_PLA_CUDA=1
+
+python3 -m sglang.launch_server \
+  --model-path ${MODEL} \
+  --trust-remote-code \
+  --tp-size 1 \
+  --attention-backend fa3 \
+  --reasoning-parser auto \
+  --speculative-algorithm NEXTN \
+  --speculative-num-steps 3 \
+  --speculative-eagle-topk 1 \
+  --speculative-num-draft-tokens 4 \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+<Note>
+- The launch command runs inside the SAIL container started in the
+  [tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b). The multi-platform recipe —
+  including the day-0 PPU container `egslingjun-registry.cn-wulanchabu.cr.aliyuncs.com/egslingjun-tmp/sglang:sail-qwen4-35b-a3b-ppu2.2.1`
+  — lives in the [SGLang cookbook](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B#24-zhenwu-ppu-m890--810e).
+- Speculative decoding uses the **MTP** strategy only, via the in-checkpoint MTP head through
+  `--speculative-algorithm NEXTN` (3 steps / top-k 1 / 4 draft tokens).
+- Context length is up to 1,048,576 tokens natively; set `--context-length` lower to cap it when your workload does not
+  need the full window.
+</Note>
+
+## Accuracy
+
+Verified on `Qwen/Qwen4-35B-A3B` (BF16) with GSM8K 5-shot at temperature 0: **96.51%** on both ZhenWu M890 and ZhenWu 810E.
+
+<Note>
+The M890 FP8 recipe is verified. The 810E FP8 option is disabled pending verification.
+</Note>
+
+## See Also
+
+- [Qwen4-35B-A3B Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/qwen4_35b_a3b)
+- [SGLang Cookbook — Qwen4-35B-A3B](/cookbook/autoregressive/Qwen/Qwen4-35B-A3B) — the multi-platform recipe this page's PPU section mirrors
+- [SGLang Cookbook — Kimi-K3.1-Pro](/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro) — another cookbook page with a Zhenwu PPU recipe
