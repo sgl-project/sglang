@@ -257,7 +257,7 @@ class LogitsProcessorOutput:
     next_token_logits: Optional[torch.Tensor]
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
-    hidden_states: Optional[torch.Tensor] = None
+    hidden_states: Optional[AuxHiddenStates] = None
 
     # Original flattened token indices when only a subset of hidden rows is captured.
     hidden_states_token_indices: Optional[torch.Tensor] = None

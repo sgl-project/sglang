@@ -55,6 +55,10 @@ from sglang.srt.environ import envs
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
     compute_req_all_ids_info,
 )
+from sglang.srt.layers.aux_hidden_states import (
+    aux_hidden_states_num_rows,
+    map_aux_hidden_states,
+)
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_slot_in,
@@ -2292,8 +2296,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     spec_info.topk_index, bs
                 )
             if spec_info.hidden_states is not None:
-                spec_info.hidden_states = self._pad_tensor_to_size(
-                    spec_info.hidden_states, num_tokens
+                spec_info.hidden_states = map_aux_hidden_states(
+                    spec_info.hidden_states,
+                    lambda capture: self._pad_tensor_to_size(capture, num_tokens),
                 )
             spec_info.pad_batch(self._pad_tensor_to_size, bs)
 
@@ -2347,7 +2352,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         if self.spec_info is not None:
             if self.forward_mode.is_decode():  # draft
-                num_tokens = self.hidden_states_backup.shape[0]
+                # Drafts without hidden input use the original token metadata.
+                num_tokens = (
+                    aux_hidden_states_num_rows(self.hidden_states_backup)
+                    if self.hidden_states_backup is not None
+                    else (
+                        self._original_num_tokens
+                        if self._original_num_tokens is not None
+                        else self.positions.shape[0]
+                    )
+                )
                 self.positions = self.positions[:num_tokens]
                 self.seq_lens = self.seq_lens[:bs]
                 self.req_pool_indices = self.req_pool_indices[:bs]
@@ -2359,7 +2373,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :num_tokens
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
+                logits_output.hidden_states = map_aux_hidden_states(
+                    logits_output.hidden_states, lambda capture: capture[:num_tokens]
+                )
             elif self.forward_mode.is_target_verify():  # verify
                 num_tokens = bs * self.spec_info.num_tokens_per_req
                 if logits_output.next_token_logits is not None:
@@ -2367,9 +2383,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                         :num_tokens
                     ]
                 if logits_output.hidden_states is not None:
-                    logits_output.hidden_states = logits_output.hidden_states[
-                        :num_tokens
-                    ]
+                    logits_output.hidden_states = map_aux_hidden_states(
+                        logits_output.hidden_states,
+                        lambda capture: capture[:num_tokens],
+                    )
             elif (
                 self.spec_info.spec_input_type == SpecInputType.EAGLE_DRAFT_EXTEND
                 and not self.forward_mode.is_draft_extend_v2()
@@ -2389,14 +2406,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                         :bs
                     ]
                 if logits_output.hidden_states is not None:
-                    logits_output.hidden_states = logits_output.hidden_states[:bs]
+                    logits_output.hidden_states = map_aux_hidden_states(
+                        logits_output.hidden_states, lambda capture: capture[:bs]
+                    )
             elif self.forward_mode.is_draft_extend_v2():  # draft extend_v2
                 bs = bs * self.spec_info.num_tokens_per_req
                 if logits_output.next_token_logits is not None:
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                logits_output.hidden_states = map_aux_hidden_states(
+                    logits_output.hidden_states, lambda capture: capture[:bs]
+                )
             elif self.forward_mode.is_extend() or self.forward_mode.is_idle():
                 if self.forward_mode.is_idle():
                     self.positions = self.positions[:bs]
@@ -2408,7 +2429,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     logits_output.next_token_logits = logits_output.next_token_logits[
                         :bs
                     ]
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                logits_output.hidden_states = map_aux_hidden_states(
+                    logits_output.hidden_states, lambda capture: capture[:bs]
+                )
 
             if hasattr(self, "hidden_states_backup"):
                 self.spec_info.hidden_states = self.hidden_states_backup
@@ -2418,7 +2441,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         elif self.forward_mode.is_decode() or self.forward_mode.is_idle():
             logits_output.next_token_logits = logits_output.next_token_logits[:bs]
             if logits_output.hidden_states is not None:
-                logits_output.hidden_states = logits_output.hidden_states[:bs]
+                logits_output.hidden_states = map_aux_hidden_states(
+                    logits_output.hidden_states, lambda capture: capture[:bs]
+                )
         elif self.forward_mode.is_extend():
             # Drop the MLP-sync pad rows: a spec draft re-pads the hidden states to
             # its own bucket. seq_lens_sum also counts the cached prefix.
@@ -2431,7 +2456,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 :num_tokens
             ]
             if logits_output.hidden_states is not None:
-                logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
+                logits_output.hidden_states = map_aux_hidden_states(
+                    logits_output.hidden_states, lambda capture: capture[:num_tokens]
+                )
             if logits_output.mm_input_embeds is not None:
                 logits_output.mm_input_embeds = logits_output.mm_input_embeds[
                     :num_tokens
@@ -2443,7 +2470,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             and logits_output.last_hidden_states is not None
         ):
             logits_output.last_hidden_states = logits_output.last_hidden_states[
-                : logits_output.hidden_states.shape[0]
+                : aux_hidden_states_num_rows(logits_output.hidden_states)
             ]
 
     @property
