@@ -324,7 +324,7 @@ class AscendAttnMaskBuilder:
         b = seq_lens.size(0)
         device = seq_lens.device
         indices = torch.arange(s2, device=device).unsqueeze(0).expand(b, -1)
-        start_indices = torch.clamp(seq_lens - left_context, min=0)
+        start_indices = torch.clamp(seq_lens - 1 - left_context, min=0)
         mask = (indices < start_indices) | (indices >= seq_lens)
         return mask.unsqueeze(1).to(self.device, non_blocking=True)
 
@@ -570,7 +570,7 @@ class AscendAttnBackend(AttentionBackend):
             self.full_to_swa_index_mapping = (
                 model_runner.token_to_kv_pool.full_to_swa_index_mapping
             )
-            self.sliding_window_size = model_runner.sliding_window_size
+        self.sliding_window_size = model_runner.sliding_window_size
         self.use_sliding_window_kv_pool = (
             isinstance(self.token_to_kv_pool, SWAKVPool)
             and self.token_to_kv_pool.swa_layer_nums > 0
@@ -1300,6 +1300,12 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
+        # Logical windowing is independent of the KV pool layout. Full-pool
+        # models need a replay mask only if a query can outgrow its window.
+        window = getattr(self, "sliding_window_size", None)
+        if self.is_hybrid_swa or (
+            window is not None and 0 <= window < self.max_kv_len - 1
+        ):
             # SWA mask: True = masked out (don't attend), False = attend.
             # Pre-allocated at max size, sliced per batch size during capture,
             # content updated via copy_() during replay.
@@ -1371,6 +1377,7 @@ class AscendAttnBackend(AttentionBackend):
             ]
         if self.is_hybrid_swa:
             metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs, :]
+        if "swa_mask" in self.graph_metadata:
             metadata.swa_mask = self.graph_metadata["swa_mask"][:bs, :, :]
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
@@ -1498,7 +1505,7 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.block_tables_swa[:bs, max_seq_pages:].fill_(0)
                 metadata.block_tables_swa[bs:, :].fill_(0)
 
-                # Update SWA mask: True = masked out (don't attend), False = attend.
+            if "swa_mask" in self.graph_metadata:
                 # DFlash verify seq_lens is prefix-only, so use seq_lens_cpu
                 # (= prefix + block_size) to keep draft KV inside the mask window.
                 if (
@@ -1510,7 +1517,7 @@ class AscendAttnBackend(AttentionBackend):
                     seq_lens_int = seq_lens_cpu[:bs].int().to(self.device)
                 else:
                     seq_lens_int = seq_lens[:bs].int()
-                starts = torch.clamp(seq_lens_int - self.sliding_window_size, min=0)
+                starts = torch.clamp(seq_lens_int - 1 - self.sliding_window_size, min=0)
                 indices = self.graph_metadata["swa_indices"]
                 start_exp = starts.unsqueeze(1)
                 seq_exp = seq_lens_int.unsqueeze(1)
@@ -3062,6 +3069,17 @@ class AscendAttnBackend(AttentionBackend):
                     and forward_batch.encoder_lens is None
                     and layer.logit_cap == 0
                     and not getattr(self, "use_native_sdpa", False)
+                    and layer.sliding_window_size == -1
+                    # Keep partial-page prefixes on the native path: qlens
+                    # can return without writing its output for these inputs.
+                    # ALiBi uses a separate implementation below.
+                    and (
+                        self.use_alibi
+                        or all(
+                            prefix_len % self.page_size == 0
+                            for prefix_len in forward_batch.extend_prefix_lens_cpu
+                        )
+                    )
                 ):
                     if not self.use_alibi:
                         query = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
@@ -4227,7 +4245,7 @@ class AscendAttnBackend(AttentionBackend):
             attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
             return attn_output
 
-        if sinks is not None or self.is_hybrid_swa:
+        if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
             # Use SWA block tables if hybrid SWA is enabled for this layer
             if self._is_swa_layer(layer):
                 block_tables = self.forward_metadata.block_tables_swa
@@ -4322,10 +4340,13 @@ class AscendAttnBackend(AttentionBackend):
                 # Avoid dynamic window block-table construction during capture,
                 # because it can create a zero-width block table and break tiling.
                 block_tables = self.forward_metadata.block_tables_swa
-                attn_mask = self.forward_metadata.swa_mask
             else:
                 block_tables = self.forward_metadata.block_tables
-                attn_mask = None
+            attn_mask = (
+                self.forward_metadata.swa_mask
+                if layer.sliding_window_size != -1 and "swa_mask" in self.graph_metadata
+                else None
+            )
             k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id).view(
                 -1, self.page_size, layer.tp_k_head_num * layer.qk_head_dim
             )
@@ -4783,7 +4804,11 @@ class AscendAttnBackend(AttentionBackend):
                 )
             # there are some accuracy issues in cross attention scene to use torch_npu._npu_flash_attention_qlens
             # forward_batch.encoder_lens is not None in cross attention scend, we add native attn to solve accuracy issues
-            elif forward_batch.encoder_lens is None and layer.logit_cap == 0:
+            elif (
+                forward_batch.encoder_lens is None
+                and layer.logit_cap == 0
+                and layer.sliding_window_size == -1
+            ):
                 query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                 num_tokens = query.shape[0]
                 if not self.use_alibi:
