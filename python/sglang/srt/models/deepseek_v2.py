@@ -1693,7 +1693,8 @@ class DeepseekV2MoE(nn.Module):
             and self._can_overlap_deferred_shared(hidden_states)
         )
         if overlap_deferred_shared:
-            self._fork_alt_stream(hidden_states, pre_quant_input)
+            capturing = torch.cuda.is_current_stream_capturing()
+            self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
 
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
@@ -1717,7 +1718,10 @@ class DeepseekV2MoE(nn.Module):
 
         if overlap_deferred_shared:
             shared_output = self._forward_shared_experts_on_alt_stream(
-                hidden_states, gemm_output_zero_allocator, pre_quant_input
+                hidden_states,
+                gemm_output_zero_allocator,
+                pre_quant_input,
+                capturing=capturing,
             )
         elif (
             defer_shared
@@ -1764,9 +1768,11 @@ class DeepseekV2MoE(nn.Module):
         self,
         hidden_states: torch.Tensor,
         pre_quant_input: Optional[tuple[torch.Tensor, ...]],
+        *,
+        capturing: bool,
     ) -> None:
         self.alt_stream.wait_stream(torch.cuda.current_stream())
-        if not torch.cuda.is_current_stream_capturing():
+        if not capturing:
             hidden_states.record_stream(self.alt_stream)
             if pre_quant_input is not None:
                 for t in pre_quant_input:
@@ -1777,6 +1783,8 @@ class DeepseekV2MoE(nn.Module):
         hidden_states: torch.Tensor,
         gemm_output_zero_allocator: BumpAllocator,
         pre_quant_input: Optional[tuple[torch.Tensor, ...]],
+        *,
+        capturing: bool,
     ) -> Optional[torch.Tensor]:
         current_stream = torch.cuda.current_stream()
         with torch.cuda.stream(self.alt_stream):
@@ -1785,7 +1793,7 @@ class DeepseekV2MoE(nn.Module):
                 gemm_output_zero_allocator,
                 pre_quant_input=pre_quant_input,
             )
-        if shared_output is not None and not torch.cuda.is_current_stream_capturing():
+        if shared_output is not None and not capturing:
             shared_output.record_stream(current_stream)
         current_stream.wait_stream(self.alt_stream)
         return shared_output
