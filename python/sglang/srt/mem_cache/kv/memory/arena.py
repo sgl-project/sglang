@@ -75,6 +75,11 @@ def plan_bands(plan: KVStoragePlan) -> Tuple[ArenaBand, ...]:
     )
 
 
+def poison(raw: torch.Tensor) -> None:
+    """Fill bytes with the SGLANG_DEBUG_POISON_POOL pattern (bf16 NaNs)."""
+    raw.view(torch.int16).fill_(0x7FC1)
+
+
 class KVArena:
     """The device bytes of the unified placement, as bands of entries."""
 
@@ -205,7 +210,7 @@ class KVArena:
         if envs.SGLANG_DEBUG_POISON_POOL.get():
             # Debug: bf16-NaN-fill so NaN-unsafe reads of never-written bytes
             # fail deterministically.
-            raw.view(torch.int16).fill_(0x7FC1)
+            poison(raw)
             raw[: self._sink].zero_()
             logger.warning(
                 "[unified-memory-pool] POISONED: backed arena bytes filled with "

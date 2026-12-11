@@ -19,6 +19,7 @@ are skipped: their scratch is read across rounds, not rewritten per step.
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, List
 
 import torch
@@ -27,6 +28,9 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.verify_scratch_writers import (
     linear_attn_backends,
 )
+from sglang.srt.mem_cache.kv.memory.arena import poison
+
+logger = logging.getLogger(__name__)
 
 
 def _scratch_parts(state_pool) -> List[torch.Tensor]:
@@ -39,23 +43,28 @@ def _scratch_parts(state_pool) -> List[torch.Tensor]:
 
 
 def _entries(part: torch.Tensor) -> torch.Tensor:
-    """The request entries ``part`` lives in, as ``[units, entry_bytes]`` bytes
-    from the storage's first byte."""
+    """The arena entries ``part`` (``[L, entry, ...]``) lives in, as
+    ``[entries, entry_bytes]`` bytes from the arena's first byte, where every
+    band's entry ``i`` starts at ``i`` entry sizes."""
     entry_bytes = part.stride(1) * part.element_size()
     raw = torch.empty(0, dtype=torch.uint8, device=part.device).set_(
         part.untyped_storage()
     )
-    units = part.shape[1]
-    return raw.as_strided((units, entry_bytes), (entry_bytes, 1), 0)
+    count = raw.numel() // entry_bytes
+    return raw.as_strided((count, entry_bytes), (entry_bytes, 1), 0)
 
 
-def _bytes(t: torch.Tensor) -> torch.Tensor:
-    return t.contiguous().view(torch.uint8)
+def _sums(t: torch.Tensor, by: int) -> torch.Tensor:
+    """Per-index checksums of ``t``'s bytes along dim ``by``: equal bytes give
+    equal sums, and a write almost surely changes them."""
+    t = t.movedim(by, 0).contiguous()
+    return t.view(torch.uint8).view(t.shape[0], -1).to(torch.int64).sum(dim=1)
 
 
-def _per_request(t: torch.Tensor, bs: int) -> torch.Tensor:
-    """``[L, bs, ...]`` bytes as ``[L, bs, n]``."""
-    return t.reshape(t.shape[0], bs, -1)
+def _written(t: torch.Tensor) -> torch.Tensor:
+    """Per index of dim 1: whether any of its words differs from the poison."""
+    t = t.movedim(1, 0).contiguous()
+    return (t.view(torch.int16).view(t.shape[0], -1) != 0x7FC1).any(dim=1)
 
 
 def audit_request_scratch(
@@ -64,17 +73,28 @@ def audit_request_scratch(
     """Run ``run_once`` over two disjoint unit maps of ``bs`` requests and check
     the verify scratch writes (see the module docstring).
 
-    ``backends`` are the linear backends whose static per-bs request units and
-    verify scratch rows the step reads. The audited units sit mid-band between
-    two guard runs of ``bs`` units each; a write past either map lands in a
-    guard. Every byte the audit touches is restored afterwards."""
+    ``backends`` are the linear backends whose static per-bs request units,
+    verify scratch rows and state slots the step reads. A captured batch's
+    requests all share the sink slot, whose committed conv window verify rolls
+    in place; the audit gives them their own zeroed slots instead, so each run
+    is deterministic. The audited units sit mid-band between two guard runs of
+    ``bs`` units each; a write past either map lands in a guard. The audited
+    units and slots, unowned during warmup, are poisoned again afterwards."""
     parts = _scratch_parts(state_pool)
+    cache = state_pool.mamba_cache
+    committed = [cache.temporal, *cache.conv]
     entries = _entries(parts[0])
-    units = entries.shape[0]
-    first = -(-sink_bytes // entries.shape[1])
-    lo = max(first, units // 2 - 2 * bs)
-    if lo + 4 * bs > units:
-        return
+    slot_entries = _entries(cache.temporal)
+    units, unit_bytes = entries.shape
+    slot_bytes = slot_entries.shape[1]
+    lo = max(-(-sink_bytes // unit_bytes), units // 2 - 2 * bs)
+    first_slot = -(-sink_bytes // slot_bytes)
+    if (
+        lo + 4 * bs > units
+        or first_slot + bs > min(t.shape[1] for t in committed)
+        or (first_slot + bs) * slot_bytes > lo * unit_bytes
+    ):
+        return  # too small to place the audit apart from the sink
     device = entries.device
     maps = (
         torch.arange(lo + bs, lo + 2 * bs, dtype=torch.int32, device=device),
@@ -85,86 +105,72 @@ def audit_request_scratch(
     guards = torch.cat(
         [torch.arange(lo, lo + bs), torch.arange(lo + 3 * bs, lo + 4 * bs)]
     ).to(device)
-    block = slice(lo, lo + 4 * bs)
+    slots = slice(first_slot, first_slot + bs)
     graph_rows = [
-        (b.request_units_list[bs - 1], b.verify_scratch_rows_list[bs - 1])
+        (
+            b.request_units_list[bs - 1],
+            b.verify_scratch_rows_list[bs - 1],
+            b.forward_metadata.mamba_cache_indices[:bs],
+        )
         for b in backends
     ]
-    saved_rows = [(u.clone(), s.clone()) for u, s in graph_rows]
-    saved_block = entries[block].clone()
-    cache = state_pool.mamba_cache
-    committed = [cache.temporal, *cache.conv]
+    saved_rows = [tuple(t.clone() for t in rows) for rows in graph_rows]
 
     def run(unit_map):
-        for u, s in graph_rows:
-            u.copy_(unit_map)
-            s.copy_(unit_map)
+        for units_, scratch_rows, state_slots in graph_rows:
+            units_.copy_(unit_map)
+            scratch_rows.copy_(unit_map)
+            state_slots.copy_(torch.arange(slots.start, slots.stop, device=device))
+        for t in committed:
+            t[:, slots].zero_()
+        guard_sums = _sums(entries[guards], 0)
         run_once()
         if device.type == "cuda":
             torch.cuda.synchronize(device)
+        at_units = [p[:, unit_map.long()] for p in parts]
+        return (
+            [_sums(p, 1) for p in at_units],
+            [_written(p) for p in at_units],
+            _sums(entries[guards], 0) != guard_sums,
+        )
 
     try:
-        # Prime: in-graph metadata prep fills the forward's slots during the
-        # step. Verify then rolls the committed conv window at those slots in
-        # place (the commit restores it), so both audited runs start from the
-        # committed state the priming run left.
-        run(maps[0])
-        slots = (
-            torch.cat([b.forward_metadata.mamba_cache_indices[:bs] for b in backends])
-            .clamp(min=0)
-            .unique()
-            .long()
-        )
-        saved_committed = [t[:, slots].clone() for t in committed]
-        entries[block].copy_(saved_block)
-        written = []
-        for unit_map in maps:
-            for t, kept in zip(committed, saved_committed):
-                t.index_copy_(1, slots, kept)
-            before = [_bytes(p[:, unit_map.long()]) for p in parts]
-            guards_before = entries[guards].clone()
-            run(unit_map)
-            after = [_bytes(p[:, unit_map.long()]) for p in parts]
-            written.append((before, after, entries[guards] != guards_before))
-        for t, kept in zip(committed, saved_committed):
-            t.index_copy_(1, slots, kept)
+        poison(entries[lo : lo + 4 * bs])
+        runs = [run(unit_map) for unit_map in maps]
     finally:
-        for (u, s), (u0, s0) in zip(graph_rows, saved_rows):
-            u.copy_(u0)
-            s.copy_(s0)
-        entries[block].copy_(saved_block)
+        for rows, saved in zip(graph_rows, saved_rows):
+            for t, kept in zip(rows, saved):
+                t.copy_(kept)
+        poison(entries[lo : lo + 4 * bs])
+        poison(slot_entries[slots])
 
     problems = []
-    for name, (_, _, guard_changed) in zip(("first", "second"), written):
-        hit = guard_changed.any(dim=1)
-        if bool(hit.any()):
+    for name, (_, _, guard_changed) in zip(("first", "second"), runs):
+        if bool(guard_changed.any()):
             problems.append(
                 f"the {name} map's run wrote guard units "
-                f"{guards[hit].tolist()} next to its units"
+                f"{guards[guard_changed].tolist()} next to its units"
             )
-    (before, first_out, _), (_, second_out, _) = written
+    (first_sums, first_written, _), (second_sums, second_written, _) = runs
     for i, part in enumerate(parts):
         shape = tuple(part.shape)
-        a, b, old = (_per_request(x[i], bs) for x in (first_out, second_out, before))
-        unwritten = ~(a != old).any(dim=2).any(dim=0)
+        unwritten = ~(first_written[i] & second_written[i])
         if bool(unwritten.any()):
             problems.append(
                 f"scratch part {i} {shape} was not written for requests "
                 f"{unwritten.nonzero().flatten().tolist()}"
             )
-        differs = (a != b).any(dim=2)
+        differs = first_sums[i] != second_sums[i]
         if bool(differs.any()):
-            values = part[:, maps[0].long()]
             problems.append(
                 f"scratch part {i} {shape} differs between the two unit maps "
-                f"at layers {differs.any(dim=1).nonzero().flatten().tolist()}, "
-                f"requests {differs.any(dim=0).nonzero().flatten().tolist()} "
-                f"(NaN fraction {float(values.float().isnan().float().mean()):.3f})"
+                f"for requests {differs.nonzero().flatten().tolist()}"
             )
     if problems:
         raise RuntimeError(
             f"verify scratch audit failed at bs={bs}: " + "; ".join(problems)
         )
+    logger.info("Verify scratch audit passed at bs=%d", bs)
 
 
 def audit_verify_scratch_writers(attn_backend, bs: int, run_once) -> None:
