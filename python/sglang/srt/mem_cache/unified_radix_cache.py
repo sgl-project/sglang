@@ -264,6 +264,7 @@ class UnifiedRadixCache(BasePrefixCache):
     _storage_event_groups: Optional[list] = None
     # Set by the scheduler: whether a retraction backup returns before its copies end.
     nonblocking_retraction_backup: bool = False
+    linker: Optional[UnifiedCacheLinkerWrapper] = None
 
     def __init__(
         self,
@@ -5621,17 +5622,15 @@ class UnifiedRadixCache(BasePrefixCache):
     @property
     def has_pinned_device_slots(self) -> bool:
         """Whether an attached external linker may pin resident device slots."""
-        linker = getattr(self, "linker", None)
-        cache_linker = getattr(linker, "cache_linker", None)
-        return getattr(cache_linker, "publishes_inserted_kv", False) is True
+        return (
+            self.linker is not None
+            and self.linker.cache_linker.publishes_inserted_kv is True
+        )
 
     def mamba_evictable_size(self, include_pinned: bool = True) -> int:
         evictable = self.tree_core.mamba_evictable_size()
-        if not include_pinned:
-            linker = getattr(self, "linker", None)
-            cache_linker = getattr(linker, "cache_linker", None)
-            if cache_linker is not None:
-                evictable -= cache_linker.pinned_slots(PoolName.MAMBA)
+        if not include_pinned and self.linker is not None:
+            evictable -= self.linker.cache_linker.pinned_slots(PoolName.MAMBA)
         return max(0, evictable)
 
     def window_protected_size(self, sub_pool: str) -> int:
