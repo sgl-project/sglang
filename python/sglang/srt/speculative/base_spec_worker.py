@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.mem_cache.hicache_draft_mode import resolve_hicache_draft_mode
+
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -47,7 +50,7 @@ class HiCacheDraftPlan:
     device_pools: tuple[object, ...] = ()
 
 
-def _can_pack_hicache_mtp(
+def _is_packable_hicache_mtp(
     spec_algorithm: SpeculativeAlgorithm,
     draft_runners: tuple[ModelRunner, ...],
     *,
@@ -104,6 +107,20 @@ def _packed_swa_rows_match_target(target_pool, draft_pools) -> bool:
         if draft_swa.paged_buffer_info().page_bytes != target_row_bytes:
             return False
     return True
+
+
+def _can_pack_hicache_mtp(
+    spec_algorithm: SpeculativeAlgorithm,
+    draft_runners: tuple[ModelRunner, ...],
+) -> bool:
+    return (
+        resolve_hicache_draft_mode(
+            mode=envs.SGLANG_HICACHE_DRAFT_MODE.get(),
+            packable=_is_packable_hicache_mtp(spec_algorithm, draft_runners),
+            disable_packed_mtp=envs.SGLANG_HICACHE_DISABLE_PACKED_MTP.get(),
+        )
+        == "packed"
+    )
 
 
 def _check_hicache_draft_dcp_layout(
