@@ -3,7 +3,7 @@
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -16,11 +16,12 @@ from sglang.srt.managers.decode_preemption import (
     plan_decode_preemption,
 )
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, preempt_decode
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import request_retirer
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
+    PrefillAdder,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -30,11 +31,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.session.session_controller import Session
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -455,7 +458,9 @@ class TestPreemptDecodeRelease(CustomTestCase):
         with patch.object(
             request_retirer, "release_kv_cache", side_effect=_release
         ) as rel:
-            preempted = batch.preempt_decode((1,), retirer)
+            preempted = preempt_decode(
+                batch=batch, indices=(1,), request_retirer=retirer
+            )
         rel.assert_called_once_with(victim, tree_cache, checkpoint=True)
         self.assertEqual(preempted, [victim])
         batch.filter_batch.assert_called_once_with(keep_indices=[0])
@@ -487,22 +492,99 @@ class TestSchedulerPreemptGlue(CustomTestCase):
         sched._add_request_to_queue = lambda req, is_retracted=False: requeued.append(
             (req, is_retracted)
         )
-        batch = SimpleNamespace(
-            reqs=[victim],
-            preempt_decode=Mock(side_effect=lambda idx, retirer: [victim]),
+        batch = SimpleNamespace(reqs=[victim])
+        release = patch(
+            "sglang.srt.managers.scheduler.preempt_decode", return_value=[victim]
         )
-        with patch("time.perf_counter", return_value=100.0):
+        with release as preempt, patch("time.perf_counter", return_value=100.0):
             sched.max_queued_requests = 1
             sched._preempt_for_starving_waiters(batch)
-            batch.preempt_decode.assert_not_called()
+            preempt.assert_not_called()
             self.assertEqual(requeued, [])
 
         # The rejected attempt starts the cooldown like any other.
-        with patch("time.perf_counter", return_value=100.0 + PREEMPT_COOLDOWN_S):
+        with (
+            release as preempt,
+            patch("time.perf_counter", return_value=100.0 + PREEMPT_COOLDOWN_S),
+        ):
             sched.max_queued_requests = 2
             sched._preempt_for_starving_waiters(batch)
-        batch.preempt_decode.assert_called_once_with((0,), sched.request_retirer)
+        preempt.assert_called_once_with(
+            batch=batch, indices=(0,), request_retirer=sched.request_retirer
+        )
         self.assertEqual(requeued, [(victim, True)])
+
+
+class TestPlannerMatchesAdmission(CustomTestCase):
+    # The planner copies PrefillAdder's charge and PrefillBudget's strict
+    # check; this runs the real adder so the two cannot drift apart.
+    def setUp(self):
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+
+    @staticmethod
+    def _allocator(free, page_size):
+        allocator = MagicMock()
+        allocator.pools_share_memory = False
+        allocator.has_window_pool = False
+        allocator.full_available_size.return_value = free
+        allocator.available_size.return_value = free
+        allocator.swa_available_size.return_value = 0
+        allocator.size_swa = 1_000_000
+        allocator.swa_req_ring = False
+        allocator.request_slot_reserve.return_value = 0
+        allocator.page_size = page_size
+        allocator.create_prefill_budget.side_effect = lambda tree_cache, **kw: (
+            PrefillBudget(allocator, tree_cache, **kw)
+        )
+        return allocator
+
+    def _outcomes(self, free, *, page_size, mixed):
+        running = [_running("v", input_len=PAGE * 64, output_len=4_096)]
+        mixed_tokens = len(running) if mixed else 0
+        tree = RadixCache.create_simulated(page_size=page_size)
+        waiter = _req("w", input_len=PAGE * 40 + 5, queued_at=1.0)
+        plan = _plan(
+            [waiter],
+            running,
+            have=free,
+            page_size=page_size,
+            tree_cache=tree,
+            num_mixed_decode_tokens=mixed_tokens,
+        )
+        batch = MagicMock()
+        batch.reqs = running
+        adder = PrefillAdder(
+            page_size=page_size,
+            tree_cache=tree,
+            token_to_kv_pool_allocator=self._allocator(free, page_size),
+            running_batch=batch,
+            new_token_ratio=0.5,
+            rem_input_tokens=10**7,
+            rem_chunk_tokens=None,
+            num_mixed_decode_tokens=mixed_tokens,
+        )
+        waiter = _req("w", input_len=PAGE * 40 + 5, queued_at=1.0)
+        waiter.init_next_round_input(tree, cow_mamba=False)
+        adder.add_one_req(waiter, has_chunked_req=False, truncation_align_size=None)
+        return plan is None, adder.can_run_list == [waiter]
+
+    def test_plan_is_none_exactly_when_admission_admits(self):
+        for page_size in (1, PAGE):
+            for mixed in (False, True):
+                lo, hi = 0, 10**7
+                while lo < hi:  # smallest free count admission admits
+                    mid = (lo + hi) // 2
+                    if self._outcomes(mid, page_size=page_size, mixed=mixed)[1]:
+                        hi = mid
+                    else:
+                        lo = mid + 1
+                for free in range(lo - 2, lo + 3):
+                    with self.subTest(page_size=page_size, mixed=mixed, free=free):
+                        no_plan, admitted = self._outcomes(
+                            free, page_size=page_size, mixed=mixed
+                        )
+                        self.assertEqual(admitted, free >= lo)
+                        self.assertEqual(no_plan, admitted)
 
 
 if __name__ == "__main__":

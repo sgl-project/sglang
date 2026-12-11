@@ -271,6 +271,7 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
     ScheduleBatch,
+    preempt_decode,
     retract_all,
     retract_decode,
     schedule_batch_field_names,
@@ -5937,7 +5938,11 @@ class Scheduler(
         if self.decode_offload_manager is not None:
             # Pending offload copies may still read the device KV being released.
             self.decode_offload_manager.drain_before_retraction()
-        preempted = batch.preempt_decode(plan.victim_indices, self.request_retirer)
+        preempted = preempt_decode(
+            batch=batch,
+            indices=plan.victim_indices,
+            request_retirer=self.request_retirer,
+        )
         self.decode_preemptor.on_preempted(plan, preempted, now_s)
         for req in preempted:
             self._add_request_to_queue(req, is_retracted=True)
