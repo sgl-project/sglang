@@ -304,10 +304,11 @@ _NAMED_MOE_LAYER = re.compile(
     r"((?:.+\.)?layers\.\d+)\.mlp\.(?:experts|shared_experts?)(?:\..+)?"
 )
 
-# Model types the online shared-expert MXFP4 conversion is offered on. Qwen3.5
-# and Qwen3.8 share this architecture and the mlp.shared_expert.* -> fused-slot
-# remap the loader hook depends on; text checkpoints report the "_text"
-# spelling, multimodal ones the bare one.
+# Model types the online shared-expert MXFP4 conversion is offered on. Qwen3.5,
+# Qwen3.8 and Qwen4 share the MoE block and the mlp.shared_expert.* -> fused-slot
+# remap the loader hook depends on; Qwen3.5 text checkpoints report the "_text"
+# spelling, multimodal ones the bare one. A Qwen4 checkpoint declares qwen4_moe
+# but loads as Qwen4ExpConfig, so it reaches this list as qwen4_exp.
 #
 # The restriction is deliberate, and it carries more weight now that the opt-in
 # is --enforce-shared-experts-fusion: the DeepSeek-V4 recipes pass that flag as a
@@ -320,6 +321,7 @@ _NAMED_MOE_LAYER = re.compile(
 _ONLINE_SHARED_EXPERT_MXFP4_MODEL_TYPES: tuple[str, ...] = (
     "qwen3_5_moe",
     "qwen3_5_moe_text",
+    "qwen4_exp",
 )
 
 
@@ -1272,7 +1274,7 @@ class QuarkConfig(QuantizationConfig):
     def shared_expert_needs_online_mxfp4(self) -> bool:
         """Whether the fused shared slot has to be quantized while loading.
 
-        Quark MXFP4 checkpoints (Qwen3.5, Qwen3.8) ship a BF16 shared expert
+        Quark MXFP4 checkpoints (Qwen3.5, Qwen3.8, Qwen4) ship a BF16 shared expert
         alongside MXFP4 routed experts, and copying those BF16 weights into the
         packed FP4 expert buffers unchanged produces garbage.
         """

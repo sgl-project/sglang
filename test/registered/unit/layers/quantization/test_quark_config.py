@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.qwen4_exp import normalize_qwen4_config_dict
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.quark import quark as quark_config_mod
 from sglang.srt.layers.quantization.quark.quark import (
@@ -501,6 +502,22 @@ class TestSharedExpertOnlineMxfp4Gate(CustomTestCase):
                 self.assertTrue(config.shared_expert_excluded_from_quant())
 
     # ---- when the conversion is actually available -------------------------
+
+    def test_conversion_is_offered_on_the_listed_model_types_only(self):
+        # The gate sees the type a checkpoint loads as, not the one it declares.
+        qwen4 = normalize_qwen4_config_dict({"model_type": "qwen4_moe"})["model_type"]
+        for model_type, offered in (
+            ("qwen3_5_moe_text", True),
+            (qwen4, True),
+            ("deepseek_v3", False),
+        ):
+            with self.subTest(model_type=model_type):
+                config = self._config(
+                    exclude_layers=["model.layers.0.mlp.shared_expert.gate_proj"],
+                    model_type=model_type,
+                )
+                with self._online_quant_available():
+                    self.assertEqual(config.can_fuse_shared_expert(), offered)
 
     # ---- how the two combine into the fusion decision ----------------------
 

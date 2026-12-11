@@ -1117,7 +1117,7 @@ class FusedMoE(torch.nn.Module):
             # would hand the unquantized tensor to the normal loader, which
             # copies it into the packed FP4 buffer and serves garbage with
             # nothing raised, so refuse loudly instead.  Unreachable from the
-            # Qwen3.5/Qwen3.8 checkpoints the gate admits today, which use the
+            # Qwen3.5/Qwen3.8/Qwen4 checkpoints the gate admits today, which use the
             # unfused mapping; it is here for the next model that does not.
             raise ValueError(
                 f"Quantizing the shared expert at load time supports the w1, w2 "
