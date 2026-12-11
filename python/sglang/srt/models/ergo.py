@@ -14,6 +14,11 @@ from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_n
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.eplb.expert_location import (
+    ModelConfigForExpertLocation,
+    get_global_expert_location_metadata,
+)
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -23,14 +28,18 @@ from sglang.srt.layers.moe.token_dispatcher import base as _td
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    filter_moe_weight_param_global_expert,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils import LazyValue
 
 
 class ErgoModel(nn.Module):
@@ -56,8 +65,12 @@ class ErgoModel(nn.Module):
         hidden = self.layers[0].attention_norm(res).to(self.compute_dtype)
         next_norms = [layer.attention_norm for layer in self.layers[1:]] + [self.norm]
         aux = []
+        recorder = get_global_expert_distribution_recorder()
         for lid, layer in enumerate(self.layers):
-            res, hidden = layer(res, hidden, next_norms[lid], positions, forward_batch)
+            with recorder.with_current_layer(lid):
+                res, hidden = layer(
+                    res, hidden, next_norms[lid], positions, forward_batch
+                )
             if lid in self.aux_capture_layer_ids:
                 aux.append(res.to(self.compute_dtype))
         return hidden, aux or None
@@ -71,6 +84,27 @@ class ErgoForCausalLM(nn.Module):
         o_kw = {"prefix": pfx, "use_attn_tp_group": dp_lm}
         self.output = _vpe.ParallelLMHead(config.vocab_size, config.hidden_size, **o_kw)
         self.logits_processor, self._weights_loaded = LogitsProcessor(config), False
+        self._routed_experts_weights_of_layer = LazyValue(
+            lambda: {
+                lid: layer.feed_forward.get_moe_weights()
+                for lid, layer in enumerate(self.model.layers)
+                if isinstance(layer.feed_forward, ErgoMoEFeedForward)
+            }
+        )
+
+    @property
+    def routed_experts_weights_of_layer(self):
+        return self._routed_experts_weights_of_layer.value
+
+    @classmethod
+    def get_model_config_for_expert_location(cls, config: ErgoConfig):
+        if not config.num_experts:
+            return None
+        return ModelConfigForExpertLocation(
+            num_layers=config.num_hidden_layers,
+            num_logical_experts=config.num_experts,
+            num_groups=None,
+        )
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -90,24 +124,47 @@ class ErgoForCausalLM(nn.Module):
             mod_name, _, leaf = name.rpartition(".")
             mod = self.get_submodule(mod_name)
             is_ex = isinstance(mod, ErgoMoEFeedForward)
+            parent_name, _, sub_leaf = mod_name.rpartition(".")
+            ex_norm_parent = (
+                self.get_submodule(parent_name)
+                if isinstance(mod, ErgoNormScale)
+                and sub_leaf == "expert_output_norm"
+                and leaf == "scale"
+                and parent_name
+                else None
+            )
             if is_ex and leaf in _expert_stack_params(mod):
-                seen = local_ex.setdefault(name, set())
                 nw = weight.shape[0] if weight.ndim else 0
-                lo = max(first_id, mod.first_local_expert_id)
-                hi = min(first_id + nw, mod.end_local_expert_id)
-                dup = () if self._weights_loaded else seen.intersection(range(lo, hi))
+                matches = _match_local_experts(mod, first_id, nw)
+                seen, _ = local_ex.setdefault(
+                    name, (set(), mod.experts.num_local_experts)
+                )
+                slots = [slot for slot, _ in matches]
+                dup = () if self._weights_loaded else seen.intersection(slots)
                 if dup:
                     raise ValueError(
                         f"Duplicate Ergo experts {name}: {sorted(dup)[:8]}"
                     )
-                seen.update(_load_experts(mod, leaf, weight, first_id))
+                seen.update(_load_experts(mod, leaf, weight, matches))
+            elif isinstance(ex_norm_parent, ErgoMoEFeedForward):
+                nw = weight.shape[0] if weight.ndim else 0
+                matches = _match_local_experts(ex_norm_parent, first_id, nw)
+                seen, _ = local_ex.setdefault(
+                    name, (set(), ex_norm_parent.experts.num_local_experts)
+                )
+                slots = [slot for slot, _ in matches]
+                dup = () if self._weights_loaded else seen.intersection(slots)
+                if dup:
+                    raise ValueError(
+                        f"Duplicate Ergo experts {name}: {sorted(dup)[:8]}"
+                    )
+                seen.update(_load_expert_output_norm(mod, leaf, weight, matches))
             else:
                 _load_checkpoint_weight(mod, leaf, weight)
                 loaded.add(name)
         if not self._weights_loaded:
-            for name, cov in local_ex.items():
-                mod_e = self.get_submodule(name.rpartition(".")[0]).experts
-                if len(cov) != (n_loc := mod_e.num_local_experts):
+            for name, (cov, n_loc) in local_ex.items():
+                if len(cov) != n_loc:
                     msg = f"Ergo {name}: {len(cov)}/{n_loc} (ep={p.moe_ep_rank})"
                     raise ValueError(msg)
                 loaded.add(name)
@@ -228,8 +285,15 @@ class ErgoMoEFeedForward(nn.Module):
         if p.moe_tp_size != 1:
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
+        self.layer_id = lid
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
-        n_loc = ne // p.moe_ep_size
+        num_physical_experts = ne + get_exec().moe.ep_num_redundant_experts
+        if num_physical_experts % p.moe_ep_size != 0:
+            raise ValueError(
+                f"Ergo physical experts ({num_physical_experts}) must be divisible "
+                f"by --ep-size ({p.moe_ep_size})"
+            )
+        n_loc = num_physical_experts // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
@@ -247,12 +311,18 @@ class ErgoMoEFeedForward(nn.Module):
         if q_on_load:
             ex_qcfg.is_checkpoint_fp8_serialized = True
         pf = lambda n: add_prefix(n, prefix)
-        ex = {"num_experts": ne, "top_k": c.num_experts_per_tok, "hidden_size": h}
+        ex = {
+            "num_experts": num_physical_experts,
+            "top_k": c.num_experts_per_tok,
+            "hidden_size": h,
+        }
         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
         self.experts = FusedMoE(**ex, no_combine=True)
-        self.expert_output_norm = ErgoNormScale((ne, h))
+        # Indexed by local physical expert slot so EPLB placement & live
+        # rebalancing stay aligned with self.experts without runtime indirection.
+        self.expert_output_norm = ErgoNormScale((n_loc, h))
         sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
@@ -294,9 +364,18 @@ class ErgoMoEFeedForward(nn.Module):
         routes = self.experts.run_moe_core(dispatch_output=d_out)
         return disp.combine(combine_input=self._finalize_routes(d_out, routes))
 
+    def get_moe_weights(self) -> list[torch.Tensor]:
+        return [
+            x.data
+            for name, x in self.experts.named_parameters()
+            if name not in ["correction_bias"]
+            and filter_moe_weight_param_global_expert(
+                name, x, self.experts.num_local_experts
+            )
+        ] + [self.expert_output_norm.scale.data]
+
     def _finalize_routes(self, d_out: _td.DispatchOutput, routes: _td.CombineInput):
-        lo, hi = self.first_local_expert_id, self.end_local_expert_id
-        sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
+        sc, hs = self.expert_output_norm.scale, routes.hidden_states
         eps = self.rms_norm_eps
         is_std = isinstance(routes, StandardCombineInput)
         if is_std or routes.routewise_layout == _td.RoutewiseLayout.TOKEN_TOPK:
@@ -429,7 +508,83 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
         param.data.copy_(weight)
 
 
-def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
+def _local_physical_to_logical(mod: ErgoMoEFeedForward) -> list[int]:
+    meta = get_global_expert_location_metadata()
+    if meta is not None and hasattr(mod, "layer_id"):
+        return meta.physical_to_logical_map_cpu[
+            mod.layer_id, mod.first_local_expert_id : mod.end_local_expert_id
+        ].tolist()
+    return list(range(mod.first_local_expert_id, mod.end_local_expert_id))
+
+
+def _match_local_experts(
+    mod: ErgoMoEFeedForward, first_id: int, num_weights: int
+) -> list[tuple[int, int]]:
+    end_id = first_id + num_weights
+    return [
+        (slot, lid - first_id)
+        for slot, lid in enumerate(_local_physical_to_logical(mod))
+        if first_id <= lid < end_id
+    ]
+
+
+def _is_contiguous_range(indices: list[int]) -> bool:
+    return (
+        bool(indices)
+        and indices[-1] - indices[0] + 1 == len(indices)
+        and all(b == a + 1 for a, b in zip(indices, indices[1:]))
+    )
+
+
+def _gather_rows(tensor: torch.Tensor, src_ids: list[int]) -> torch.Tensor:
+    if _is_contiguous_range(src_ids):
+        return tensor[src_ids[0] : src_ids[-1] + 1]
+    if tensor.element_size() == 1:
+        # PyTorch lacks CPU fancy indexing (index_cpu) for 1-byte FP8/UE8M0 dtypes.
+        return torch.stack([tensor[i].view(torch.uint8) for i in src_ids], dim=0).view(
+            tensor.dtype
+        )
+    return tensor[src_ids]
+
+
+def _copy_slots(dst: torch.Tensor, dst_slots: list[int], src: torch.Tensor) -> None:
+    if _is_contiguous_range(dst_slots):
+        dst[dst_slots[0] : dst_slots[-1] + 1].copy_(src)
+    else:
+        for i, slot in enumerate(dst_slots):
+            dst[slot].copy_(src[i])
+
+
+def _load_expert_output_norm(
+    mod: ErgoNormScale,
+    leaf_name: str,
+    weight: torch.Tensor,
+    matches: list[tuple[int, int]],
+) -> list[int]:
+    if weight.ndim != 2 or weight.shape[1] != mod.scale.shape[1]:
+        raise ValueError(
+            f"Ergo {leaf_name}: {tuple(weight.shape)} != (*, {mod.scale.shape[1]})"
+        )
+    if not matches:
+        return []
+    dst_slots = [slot for slot, _ in matches]
+    src_ids = [src_i for _, src_i in matches]
+    if _is_contiguous_range(dst_slots) and _is_contiguous_range(src_ids):
+        mod.scale.data[dst_slots[0] : dst_slots[-1] + 1].copy_(
+            weight[src_ids[0] : src_ids[-1] + 1]
+        )
+    else:
+        for slot, src_i in matches:
+            mod.scale.data[slot].copy_(weight[src_i])
+    return dst_slots
+
+
+def _load_experts(
+    mod,
+    leaf_name: str,
+    experts: torch.Tensor,
+    matches: list[tuple[int, int]],
+) -> list[int]:
     ex = mod.experts
     qm, param = ex.quant_method, _expert_stack_params(mod)[leaf_name]
     is_mxfp4_online = isinstance(qm, Mxfp4OnlineMoEMethod)
@@ -441,26 +596,45 @@ def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
         if experts.dtype != param.dtype:
             msg = f"Ergo expert {leaf_name}: {experts.dtype} != {param.dtype}"
             raise ValueError(msg)
-    lo0 = mod.first_local_expert_id
-    lo, hi = max(first_id, lo0), min(first_id + len(experts), mod.end_local_expert_id)
-    if lo >= hi:
-        return range(0)
-    loc_sl, loc = slice(lo - lo0, hi - lo0), experts[lo - first_id : hi - first_id]
+    if not matches:
+        return []
+    dst_slots = [slot for slot, _ in matches]
+    src_ids = [src_i for _, src_i in matches]
     # Packed weights and UE8M0 scales already store the input dim last.
-    if mod.quantize_experts_on_load or is_mxfp4_online or param.element_size() != 1:
-        loc = loc.transpose(1, 2)
+    needs_t = (
+        mod.quantize_experts_on_load or is_mxfp4_online or param.element_size() != 1
+    )
     up = leaf_name == "up_proj"
+    if not (is_mxfp4_online or mod.quantize_experts_on_load):
+        if _is_contiguous_range(dst_slots) and _is_contiguous_range(src_ids):
+            loc = experts[src_ids[0] : src_ids[-1] + 1]
+            param.data[dst_slots[0] : dst_slots[-1] + 1].copy_(
+                loc.transpose(1, 2) if needs_t else loc
+            )
+        else:
+            for slot, src_i in matches:
+                row = experts[src_i]
+                param.data[slot].copy_(row.transpose(0, 1) if needs_t else row)
+        return dst_slots
+    loc = _gather_rows(experts, src_ids)
+    if needs_t:
+        loc = loc.transpose(1, 2)
     if is_mxfp4_online:
-        qm.load_online_slab(ex, "w13_weight" if up else "w2_weight", loc_sl, loc)
-    elif not mod.quantize_experts_on_load:
-        param.data[loc_sl].copy_(loc)
+        pn = "w13_weight" if up else "w2_weight"
+        if _is_contiguous_range(dst_slots):
+            qm.load_online_slab(ex, pn, slice(dst_slots[0], dst_slots[-1] + 1), loc)
+        else:
+            for i, slot in enumerate(dst_slots):
+                qm.load_online_slab(ex, pn, slice(slot, slot + 1), loc[i : i + 1])
     else:
         scale = ex.w13_weight_scale_inv if up else ex.w2_weight_scale_inv
         loc = loc.to(param.device, ex.params_dtype).contiguous()
         qw, su8 = mxfp8_group_quantize(loc.view(-1, loc.shape[-1]))
-        param.data[loc_sl].copy_(qw.view(loc.shape))
-        scale.data[loc_sl].copy_(su8.view(scale.data[loc_sl].shape))
-    return range(lo, hi)
+        _copy_slots(param.data, dst_slots, qw.view(loc.shape))
+        _copy_slots(
+            scale.data, dst_slots, su8.view((len(dst_slots), *scale.data.shape[1:]))
+        )
+    return dst_slots
 
 
 EntryClass = ErgoForCausalLM
