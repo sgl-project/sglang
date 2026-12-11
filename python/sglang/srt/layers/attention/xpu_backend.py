@@ -943,7 +943,6 @@ class XPUAttentionBackend(AttentionBackend):
             cache_seqlens = swa_spec_metadata.cache_seqlens_int32
             max_seqlen_q = swa_spec_metadata.max_seq_len_q
             max_seqlen_k = int(getattr(swa_spec_metadata, "max_seq_len_k", 0) or 0)
-            cu_seqlens_k = swa_spec_metadata.cu_seqlens_k
         else:
             page_table = metadata.page_table
             if is_hybrid_swa and self.use_sliding_window_kv_pool:
@@ -957,7 +956,6 @@ class XPUAttentionBackend(AttentionBackend):
             cache_seqlens = metadata.cache_seqlens_int32
             max_seqlen_q = metadata.max_seq_len_q
             max_seqlen_k = int(getattr(metadata, "max_seq_len_k", 0) or 0)
-            cu_seqlens_k = metadata.cu_seqlens_k
 
         # Use Flash Attention for prefill
         if not self.use_mla:
@@ -993,7 +991,6 @@ class XPUAttentionBackend(AttentionBackend):
             if layer.is_cross_attention:
                 page_table = metadata.encoder_page_table
                 cache_seqlens = metadata.encoder_lens_int32
-                cu_seqlens_k = metadata.encoder_cu_seqlens_k
                 max_seqlen_k = int(getattr(metadata, "encoder_max_seq_len_k", 0) or 0)
                 window_size = (-1, -1)
 
@@ -1685,7 +1682,6 @@ class XPUAttentionBackend(AttentionBackend):
                         ).to(torch.int32)
 
                 cache_seqlens = metadata.cache_seqlens_int32
-                cu_seqlens_k = metadata.cu_seqlens_k
                 max_seqlen_q = metadata.max_seq_len_q
                 q_reshaped = q.contiguous().view(
                     -1, layer.tp_q_head_num, layer.head_dim

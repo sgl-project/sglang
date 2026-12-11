@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 import msgspec
 
@@ -31,24 +31,74 @@ from sglang.srt.disaggregation.kv_events import (
     BlockRemoved,
     BlockStored,
     StorageMedium,
+    _is_bidir_extra_key,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
+from sglang.srt.mem_cache.storage_key_binding import verified_storage_span
 from sglang.srt.mem_cache.utils import (
     compute_node_event_hash_values,
     compute_node_hash_values,
+    get_event_hash_str,
     hash_str_to_int64,
 )
 
 if TYPE_CHECKING:
     from sglang.srt.lora.lora_registry import LoRARef
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
 
 logger = logging.getLogger(__name__)
 
 # Length of LoRARef.lora_id, a uuid4 or uuid5 hex string. Req adds the id to the
 # end of extra_key, so the last 32 characters of extra_key are the id.
 _LORA_ID_LEN = 32
+
+
+def _normalize_lora_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if not _is_bidir_extra_key(extra_key):
+        return extra_key
+    parts = extra_key.split("|", 2)
+    return parts[2] if len(parts) == 3 and parts[1].isdigit() else extra_key
+
+
+class _StorageEventSpan(msgspec.Struct):
+    """A detached stand-in for a tree node: what record_store reads of one."""
+
+    key: RadixKey
+    parent: Optional[_StorageEventSpan] = None
+    hash_value: Optional[list[str]] = None
+    event_hash_value: Optional[list[str]] = None
+
+
+def _continuing_span(
+    key: RadixKey,
+    *,
+    hash_value: list[str],
+    event_hash_value: Optional[list[str]] = None,
+    parent_hash: Optional[str] = None,
+    parent_event_hash: Optional[str] = None,
+) -> _StorageEventSpan:
+    """A detached span whose first page links to the given parent page hashes.
+
+    _parent_block_hash treats a parent whose own parent is None as the root, so
+    an empty placeholder grandparent makes the anchor count as a real page.
+    """
+    parent = None
+    if parent_hash is not None or parent_event_hash is not None:
+        empty = key[:0]
+        parent = _StorageEventSpan(
+            empty,
+            parent=_StorageEventSpan(empty),
+            hash_value=None if parent_hash is None else [parent_hash],
+            event_hash_value=(
+                None if parent_event_hash is None else [parent_event_hash]
+            ),
+        )
+    return _StorageEventSpan(
+        key, parent=parent, hash_value=hash_value, event_hash_value=event_hash_value
+    )
 
 
 class LoRANameTable:
@@ -110,17 +160,17 @@ class KvEventLoraNames(LoRANameTable):
         lora_name = lora_name or self._adapter_names.get(req.lora_id)
         if not lora_name:
             return
-        self._names[req.extra_key] = lora_name
+        self._names[_normalize_lora_extra_key(req.extra_key)] = lora_name
 
     def get(self, extra_key: Optional[str]) -> Optional[str]:
-        return self._names.get(extra_key)
+        return self._names.get(_normalize_lora_extra_key(extra_key))
 
     def resolve(self, extra_key: Optional[str]) -> Optional[str]:
         if not extra_key:
             return None
-        return self._names.get(extra_key) or self._adapter_names.get(
-            extra_key[-_LORA_ID_LEN:]
-        )
+        return self._names.get(
+            _normalize_lora_extra_key(extra_key)
+        ) or self._adapter_names.get(extra_key[-_LORA_ID_LEN:])
 
 
 class MmRoutingLabels:
@@ -264,7 +314,11 @@ def event_namespace_seed(
     if dynamo_format:
         return kv_event_namespace_seed(extra_key=extra_key, cache_salt=cache_salt)
     return kv_event_namespace_seed(
-        extra_key=extra_key if lora_names.get(extra_key) is not None else None,
+        extra_key=(
+            extra_key
+            if lora_names.get(extra_key) is not None or _is_bidir_extra_key(extra_key)
+            else None
+        ),
         cache_salt=None,
     )
 
@@ -303,13 +357,14 @@ class KVCacheEventRecorder:
             tail = self._queue[-1]
 
             if isinstance(tail, BlockRemoved) and isinstance(event, BlockRemoved):
-                if tail.medium == event.medium:
+                if tail.medium == event.medium and tail.ownership == event.ownership:
                     tail.block_hashes.extend(event.block_hashes)
                     return
 
             elif isinstance(tail, BlockStored) and isinstance(event, BlockStored):
                 if (
                     tail.medium == event.medium
+                    and tail.ownership == event.ownership
                     and tail.lora_id == event.lora_id
                     and tail.block_size == event.block_size
                     and tail.cache_salt == event.cache_salt
@@ -373,14 +428,27 @@ class KVCacheEventRecorder:
     def record_store(
         self, node: Any, medium=None, *, session_id: Optional[str] = None
     ) -> None:
-        # One BlockStored per ``page_size`` chunk.
         # ``medium`` defaults to StorageMedium.GPU but callers may override
         # for lower-tier insertions (e.g. StorageMedium.CPU for host/L2 cache).
         if not self.enabled:
             return
-        if medium is None:
-            medium = StorageMedium.GPU
+        for event in self._page_stores(
+            node,
+            medium=StorageMedium.GPU if medium is None else medium,
+            session_id=session_id,
+            routing_spans=self.dynamo_format,
+        ):
+            self.enqueue(event)
 
+    def _page_stores(
+        self,
+        node: Any,
+        *,
+        medium: StorageMedium,
+        session_id: Optional[str],
+        routing_spans: bool,
+    ) -> Iterator[BlockStored]:
+        """One parent-linked BlockStored per ``page_size`` chunk of ``node``."""
         event_hash_values = self._node_event_hash_values(node)
         namespace_seed = self._namespace_seed(node)
         parent_block_hash = self._parent_block_hash(node)
@@ -418,24 +486,22 @@ class KVCacheEventRecorder:
                 namespace_seed=namespace_seed,
             )
 
-            self.enqueue(
-                BlockStored(
-                    block_hashes=[block_hash],
-                    parent_block_hash=parent_block_hash,
-                    token_ids=page_tokens,
-                    block_size=len(page_tokens),
-                    lora_id=None,
-                    medium=medium,
-                    cache_salt=node.key.cache_salt,
-                    request_cache_salt=request_cache_salt,
-                    session_id=session_id,
-                    lora_name=lora_name,
-                    mm_routing_spans=(
-                        mm_routing_spans(page_tokens, len(page_tokens), 1)
-                        if self.dynamo_format and not is_bigram
-                        else None
-                    ),
-                )
+            yield BlockStored(
+                block_hashes=[block_hash],
+                parent_block_hash=parent_block_hash,
+                token_ids=page_tokens,
+                block_size=len(page_tokens),
+                lora_id=None,
+                medium=medium,
+                cache_salt=node.key.cache_salt,
+                request_cache_salt=request_cache_salt,
+                session_id=session_id,
+                lora_name=lora_name,
+                mm_routing_spans=(
+                    mm_routing_spans(page_tokens, len(page_tokens), 1)
+                    if routing_spans and not is_bigram
+                    else None
+                ),
             )
 
             parent_block_hash = block_hash
@@ -472,6 +538,73 @@ class KVCacheEventRecorder:
 
         if block_hashes:
             self.enqueue(BlockRemoved(block_hashes=block_hashes, medium=medium))
+
+    def storage_metadata(self, node: Any) -> dict:
+        """Map each storage page of ``node`` to the BlockStored it publishes as.
+
+        Snapshots the exact wire identity without publishing anything. It
+        works with events disabled, because every attention shard, not only
+        the publishing rank, describes the pages it hands its backend.
+        """
+        pages = list(
+            self._page_stores(
+                node, medium=StorageMedium.CPU, session_id=None, routing_spans=False
+            )
+        )
+        # Read only after the build: _page_stores fills node.hash_value if unset.
+        return dict(zip(node.hash_value, pages, strict=True))
+
+    def prefetch_storage_metadata(
+        self,
+        key: RadixKey,
+        matched_prefix_tokens: Optional[list[int]],
+        last_hash: Optional[str],
+        *,
+        storage_keys: list[str],
+        media_identity: MediaPrefixIdentity | None = None,
+    ) -> dict:
+        """Describe the pages a prefetch of ``key`` may read.
+
+        Un-namespaced spans extend ``last_hash`` directly, as the controller
+        keys its reads, with ``storage_keys`` (the hit query's keys for
+        ``key``) as their page keys. Namespaced spans derive their own keys:
+        they replay and verify the prefix, ignore ``storage_keys``, and are
+        empty when the prefix does not reproduce ``last_hash``. Either way
+        only the span's own pages are built. The backend still proves actual
+        residency before it publishes a page.
+        """
+        if key.extra_key is None and key.cache_salt is None:
+            # Un-namespaced event IDs are the storage chain itself, so a page's
+            # identity follows from last_hash and its own tokens alone.
+            prefix = matched_prefix_tokens or ()
+            if len(prefix) % self.page_size or (last_hash is None) != (not prefix):
+                return {}
+            return self.storage_metadata(
+                _continuing_span(key, hash_value=storage_keys, parent_hash=last_hash)
+            )
+        span = verified_storage_span(
+            key,
+            self.page_size,
+            matched_prefix_tokens,
+            last_hash,
+            media_identity=media_identity,
+        )
+        if span is None:
+            return {}
+        full_key, storage_hashes, prefix_pages = span
+        # The namespaced event chain starts at the root, so it is replayed in
+        # full, but only the span's pages become events.
+        event_hashes = get_event_hash_str(full_key, page_size=self.page_size)
+        return self.storage_metadata(
+            _continuing_span(
+                key,
+                hash_value=storage_hashes[prefix_pages:],
+                event_hash_value=event_hashes[prefix_pages:],
+                parent_event_hash=(
+                    event_hashes[prefix_pages - 1] if prefix_pages else None
+                ),
+            )
+        )
 
     def record_all_cleared(self) -> None:
         if not self.enabled:
