@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
+import msgspec
 import torch
 
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
@@ -1186,113 +1187,178 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         return self.runner.run(dispatch_output, quant_info)
 
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
-        from triton_kernels.matmul import FlexCtx, PrecisionConfig
-
         assert (
             self.is_checkpoint_mxfp4_serialized and self.dequantization_config is None
         ), "The W4A16 triton path only supports serialized MXFP4 checkpoints."
-        assert self.moe_runner_config.activation == "silu", (
-            f"The W4A16 triton path only supports silu, got {self.moe_runner_config.activation}"
-        )
-        # silu_and_mul below is plain SwiGLU on split gate/up halves; the clamped /
-        # alpha-scaled variants (e.g. gpt-oss, DeepSeek-V4) would be silently wrong.
-        cfg = self.moe_runner_config
-        unsupported = {
-            name: value
-            for name, value in (
-                ("gemm1_alpha", cfg.gemm1_alpha),
-                ("gemm1_beta", cfg.gemm1_beta),
-                ("gemm1_clamp_limit", cfg.gemm1_clamp_limit),
-                ("swiglu_limit", cfg.swiglu_limit or None),
-            )
-            if value is not None
-        }
-        if unsupported:
-            raise NotImplementedError(
-                f"The W4A16 triton path does not support SwiGLU variants: {unsupported}"
-            )
+        _check_triton_w4a16_activation(self.moe_runner_config)
         logger.info_once(
             "Quark MXFP4 MoE on consumer RDNA: no FP4 hardware, running the W4A4 MXFP4 "
             "checkpoint as W4A16 (bf16 activations, MXFP4 weights upcast in "
             "triton_kernels)."
         )
-        self.num_experts = layer.w13_weight.shape[0]
-        self.intermediate_size = layer.w13_weight.shape[1] // 2
-        precision_configs = []
-        for name in ("w13", "w2"):
-            weight, flex, scale = _swizzle_mxfp4(
-                getattr(layer, f"{name}_weight").data,
-                getattr(layer, f"{name}_weight_scale").data,
-                _TRITON_W4A16_NUM_WARPS,
-            )
-            setattr(self, f"{name}_triton_weight", weight)
-            precision_configs.append(
-                PrecisionConfig(
-                    b_mx_scale=scale,
-                    b_microblock_size=OCP_MX_BLOCK_SIZE,
-                    flex_ctx=FlexCtx(rhs_data=flex),
-                    # w2's scattered rows are summed over top_k below; keep them
-                    # in fp32 until then.
-                    out_dtype=torch.float32 if name == "w2" else None,
-                )
-            )
-        self.w13_precision_config, self.w2_precision_config = precision_configs
-        # The swizzled copies above own the data now; drop the loaded tensors.
-        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
-            delattr(layer, name)
-        torch.cuda.empty_cache()
+        self.triton_w4a16_experts = prepare_triton_w4a16_experts(
+            layer, scale_suffix="weight_scale"
+        )
 
     def _apply_triton_w4a16(
         self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
+        return apply_triton_w4a16_experts(
+            self.triton_w4a16_experts,
+            dispatch_output=dispatch_output,
+            swiglu_limit=self.moe_runner_config.swiglu_limit,
+        )
+
+
+class TritonW4A16Experts(msgspec.Struct, frozen=True):
+    """MXFP4 experts swizzled for triton_kernels' matmul (W4A16 on consumer RDNA)."""
+
+    w13_weight: Any
+    w2_weight: Any
+    w13_precision_config: Any
+    w2_precision_config: Any
+    num_experts: int
+    intermediate_size: int
+
+
+def _check_triton_w4a16_activation(cfg: MoeRunnerConfig) -> None:
+    assert cfg.activation == "silu", (
+        f"The W4A16 triton path only supports silu, got {cfg.activation}"
+    )
+    # The activation is silu(g) * u, or silu(min(g, limit)) * clamp(u, -limit, limit)
+    # with swiglu_limit; the gemm1_* variants (gpt-oss) are a different formula.
+    unsupported = {
+        name: value
+        for name, value in (
+            ("gemm1_alpha", cfg.gemm1_alpha),
+            ("gemm1_beta", cfg.gemm1_beta),
+            ("gemm1_clamp_limit", cfg.gemm1_clamp_limit),
+        )
+        if value is not None
+    }
+    if unsupported:
+        raise NotImplementedError(
+            f"The W4A16 triton path does not support SwiGLU variants: {unsupported}"
+        )
+
+
+def prepare_triton_w4a16_experts(
+    layer: torch.nn.Module, *, scale_suffix: str
+) -> TritonW4A16Experts:
+    """Swizzle the layer's packed MXFP4 experts (``w13_weight``/``w2_weight``, E8M0
+    scales in ``w13_<scale_suffix>``/``w2_<scale_suffix>``) for triton_kernels and
+    drop the loaded tensors."""
+    from triton_kernels.matmul import FlexCtx, PrecisionConfig
+
+    num_experts = layer.w13_weight.shape[0]
+    intermediate_size = layer.w13_weight.shape[1] // 2
+    swizzled = {}
+    for name in ("w13", "w2"):
+        weight = getattr(layer, f"{name}_weight").data.view(torch.uint8)
+        scale = getattr(layer, f"{name}_{scale_suffix}").data
+        if scale.dtype != torch.uint8:
+            # The same E8M0 exponents stored as float8_e8m0fnu or float32 powers of
+            # two; the conversion is exact.
+            scale = scale.to(torch.float8_e8m0fnu).view(torch.uint8)
+        weight, flex, scale = _swizzle_mxfp4(weight, scale, _TRITON_W4A16_NUM_WARPS)
+        swizzled[f"{name}_weight"] = weight
+        swizzled[f"{name}_precision_config"] = PrecisionConfig(
+            b_mx_scale=scale,
+            b_microblock_size=OCP_MX_BLOCK_SIZE,
+            flex_ctx=FlexCtx(rhs_data=flex),
+        )
+    # The swizzled copies own the data now; drop the loaded tensors.
+    for name in ("w13_weight", "w2_weight", f"w13_{scale_suffix}", f"w2_{scale_suffix}"):
+        delattr(layer, name)
+    torch.cuda.empty_cache()
+    return TritonW4A16Experts(
+        num_experts=num_experts, intermediate_size=intermediate_size, **swizzled
+    )
+
+
+def apply_triton_w4a16_experts(
+    experts: TritonW4A16Experts,
+    *,
+    dispatch_output: StandardDispatchOutput,
+    swiglu_limit: Optional[float],
+) -> CombineInput:
+    from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
+
+    topk_weights, topk_ids, _ = dispatch_output.topk_output
+    out = _triton_w4a16_forward(
+        experts,
+        x=dispatch_output.hidden_states,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        swiglu_limit=swiglu_limit,
+    )
+    return StandardCombineInput(hidden_states=out)
+
+
+def _triton_w4a16_forward(
+    experts: TritonW4A16Experts,
+    *,
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    swiglu_limit: Optional[float],
+) -> torch.Tensor:
+    from triton_kernels.matmul import matmul
+    from triton_kernels.reduce import reduce
+    from triton_kernels.tensor import make_ragged_tensor_metadata
+
+    num_tokens, top_k = topk_ids.shape
+    num_experts, intermediate_size = experts.num_experts, experts.intermediate_size
+
+    # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
+    # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
+    # stays on device (no bincount) so this is CUDA-graph capturable.
+    # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
+    # gets no GEMM rows, and is zeroed before the top_k reduction.
+    flat_ids = topk_ids.reshape(-1).to(torch.int64)
+    valid = flat_ids >= 0
+    flat_ids = torch.where(valid, flat_ids, num_experts)
+    combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+    gather = torch.div(combine, top_k, rounding_mode="trunc")
+    counts = torch.zeros(num_experts + 1, dtype=torch.int32, device=x.device)
+    counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+    ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
+    gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
+
+    gate_up = matmul(
+        x,
+        experts.w13_weight,
+        None,
+        a_ragged_metadata=ragged,
+        gather_indx=gather,
+        precision_config=experts.w13_precision_config,
+    ).view(-1, 2 * intermediate_size)
+    if swiglu_limit:
+        from sglang.kernels.ops.activation.silu_and_mul_clamp_hip import (
+            silu_and_mul_clamp_triton,
+        )
+
+        act = silu_and_mul_clamp_triton(gate_up, swiglu_limit)
+    else:
         from sgl_kernel import silu_and_mul
-        from triton_kernels.matmul import matmul
-        from triton_kernels.tensor import make_ragged_tensor_metadata
 
-        from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
-
-        x = dispatch_output.hidden_states
-        topk_weights, topk_ids, _ = dispatch_output.topk_output
-        num_tokens, top_k = topk_ids.shape
-
-        # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
-        # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
-        # stays on device (no bincount) so this is CUDA-graph capturable.
-        # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
-        # gets no GEMM rows, and is zeroed before the top_k reduction.
-        flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        valid = flat_ids >= 0
-        flat_ids = torch.where(valid, flat_ids, self.num_experts)
-        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-        gather = torch.div(combine, top_k, rounding_mode="trunc")
-        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
-        ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
-        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
-
-        gate_up = matmul(
-            x,
-            self.w13_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            gather_indx=gather,
-            precision_config=self.w13_precision_config,
-        )
         act = torch.empty(
-            (gate_up.shape[0], self.intermediate_size), dtype=x.dtype, device=x.device
+            (gate_up.shape[0], intermediate_size), dtype=x.dtype, device=x.device
         )
-        silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        out = matmul(
-            act,
-            self.w2_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            scatter_indx=combine,
-            gammas=gammas,
-            precision_config=self.w2_precision_config,
-        )
-        # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
-        # rows) without reducing over top_k, so do the reduction here.
-        out = out.view(num_tokens, top_k, -1)
-        out = out.masked_fill(~valid.view(num_tokens, top_k, 1), 0).sum(dim=1)
-        return StandardCombineInput(hidden_states=out.to(x.dtype))
+        silu_and_mul(gate_up, act)
+    out = matmul(
+        act,
+        experts.w2_weight,
+        None,
+        a_ragged_metadata=ragged,
+        scatter_indx=combine,
+        gammas=gammas,
+        precision_config=experts.w2_precision_config,
+    )
+    # The scatter writes row i to flat slot combine[i] (num_tokens * top_k rows)
+    # without reducing over top_k. reduce() sums the top_k rows of each token in
+    # fp32 and skips the -1 slots through the mask (broadcast over hidden).
+    out = out.view(num_tokens, top_k, -1)
+    mask = valid.view(num_tokens, top_k, 1).to(torch.int32).expand_as(out)
+    out, _ = reduce(out, dim=1, mask=mask)
+    return out
