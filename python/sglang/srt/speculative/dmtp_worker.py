@@ -221,7 +221,11 @@ class DMTPWorkerV2(DFlashWorkerV2):
             for key, value in expected.items()
             if dflash_config.get(key) != value
         }
-        if mismatched or dflash_config.get("mtp_drop_anchor", False):
+        if (
+            mismatched
+            or dflash_config.get("mtp_drop_anchor", False)
+            or self.draft_model.shift_label
+        ):
             raise ValueError(
                 f"DMTP needs the dual-anchor [A, T1, MASK x {self.block_size - 2}] "
                 f"layout with --speculative-num-draft-tokens {self.block_size}; the "
@@ -275,13 +279,20 @@ class DMTPWorkerV2(DFlashWorkerV2):
         memory_pool_config=None,
         req_to_token_pool=None,
         token_to_kv_pool_allocator=None,
+        sampling_params_pool=None,
     ):
         super().alloc_memory_pool(
-            memory_pool_config, req_to_token_pool, token_to_kv_pool_allocator
+            memory_pool_config,
+            req_to_token_pool,
+            token_to_kv_pool_allocator,
+            sampling_params_pool,
         )
         with get_spec().override(**self._mtp_spec):
             self._mtp.alloc_memory_pool(
-                memory_pool_config, req_to_token_pool, token_to_kv_pool_allocator
+                memory_pool_config,
+                req_to_token_pool,
+                token_to_kv_pool_allocator,
+                sampling_params_pool,
             )
         rows = req_to_token_pool.req_to_token.shape[0]
         k = self._t1_top_k
