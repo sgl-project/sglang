@@ -70,6 +70,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
     get_memory,
+    get_observability,
     get_parallel,
     get_schedule,
 )
@@ -324,6 +325,8 @@ def resolve_decode_retraction_backup(*, tp_worker: BaseTpWorker) -> str:
             and not disagg.disaggregation_decode_enable_offload_kvcache
             and not priority_preemption
             and supports_host_pool
+            # The KV canary's labels ride the CPU copy, not the host pool.
+            and get_observability().kv_canary == "none"
             else "cpu_tensor"
         )
         fields["disaggregation_decode_retraction_backup"] = backend
