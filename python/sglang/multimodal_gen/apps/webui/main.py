@@ -14,8 +14,23 @@ from sglang.multimodal_gen.runtime.scheduler_client import sync_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.environ import envs
+from sglang.srt.utils.json_response import orjson_import_is_safe
 
 logger = init_logger(__name__)
+
+
+def require_gradio_json_redirect() -> None:
+    """Refuse to serve the WebUI when Gradio would render with the real orjson.
+
+    Gradio imports orjson itself, so SGLang's own switch to meteorjson does not
+    cover it; the ``meteorjson[orjson]`` extra redirects that import.
+    """
+    if not orjson_import_is_safe():
+        raise RuntimeError(
+            "--webui needs the meteorjson[orjson] extra: Gradio renders every "
+            "response with orjson, which has unpatched code-execution bugs. Run "
+            "pip install 'meteorjson[orjson]>=3.13.0,<4' and start the server again."
+        )
 
 
 def run_sgl_diffusion_webui(server_args: ServerArgs):

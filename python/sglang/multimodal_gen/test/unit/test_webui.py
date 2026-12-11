@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import importlib.util
+import json
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -221,3 +226,87 @@ def test_h3_generation_cleans_up_after_scheduler_error():
         _generate_minimax_h3(server_args, {"prompt": "test"})
 
     sampling_params.cleanup_video_request.assert_called_once_with(request)
+
+
+def test_webui_refuses_to_start_when_gradio_would_get_the_real_orjson():
+    from sglang.multimodal_gen.apps.webui import main as webui_main
+
+    with (
+        patch.object(webui_main, "orjson_import_is_safe", return_value=False),
+        pytest.raises(RuntimeError, match=r"meteorjson\[orjson\]"),
+    ):
+        webui_main.require_gradio_json_redirect()
+
+    with patch.object(webui_main, "orjson_import_is_safe", return_value=True):
+        webui_main.require_gradio_json_redirect()
+
+
+def test_serve_checks_the_gradio_json_redirect_before_launching():
+    from sglang.multimodal_gen.runtime.entrypoints.cli import serve
+
+    with (
+        patch.object(
+            serve.ServerArgs,
+            "from_cli_args",
+            return_value=SimpleNamespace(webui=True),
+        ),
+        patch.object(
+            serve,
+            "require_gradio_json_redirect",
+            side_effect=RuntimeError("real orjson"),
+        ),
+        patch.object(serve, "dispatch_launch") as launch,
+        patch.object(serve, "run_sgl_diffusion_webui") as run_webui,
+        pytest.raises(RuntimeError, match="real orjson"),
+    ):
+        serve.execute_serve_cmd(SimpleNamespace(), [])
+
+    launch.assert_not_called()
+    run_webui.assert_not_called()
+
+
+# Serves Gradio's /config and counts which module's `dumps` rendered it.
+_GRADIO_PROBE = """
+import json, sys
+from sglang.srt.utils.json_response import orjson_import_is_safe
+safe = orjson_import_is_safe()
+import gradio as gr
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+calls = {}
+modules = (sys.modules.get("orjson"), sys.modules.get("meteorjson"))
+for module in {id(m): m for m in modules if m is not None}.values():
+    def counted(*args, _dumps=module.dumps, _name=module.__name__, **kwargs):
+        calls[_name] = calls.get(_name, 0) + 1
+        return _dumps(*args, **kwargs)
+    module.dumps = counted
+with gr.Blocks() as demo:
+    gr.Textbox(label="prompt")
+app = gr.mount_gradio_app(FastAPI(), demo, path="/")
+status = TestClient(app).get("/config").status_code
+print(json.dumps({"safe": safe, "status": status, "calls": calls}))
+"""
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("gradio") is None, reason="gradio is not installed"
+)
+def test_gradio_renders_with_the_module_the_webui_check_reports():
+    """In a fresh interpreter, where the meteorjson[orjson] startup hook decides
+    what Gradio's ``import orjson`` returns."""
+    result = subprocess.run(
+        [sys.executable, "-c", _GRADIO_PROBE],
+        capture_output=True,
+        text=True,
+        timeout=300,
+        env={**os.environ, "GRADIO_ANALYTICS_ENABLED": "False"},
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    probe = json.loads(result.stdout.strip().splitlines()[-1])
+
+    assert probe["status"] == 200
+    if probe["safe"]:
+        assert probe["calls"].get("orjson", 0) == 0
+        assert probe["calls"].get("meteorjson", 0) > 0
+    else:
+        assert probe["calls"].get("orjson", 0) > 0

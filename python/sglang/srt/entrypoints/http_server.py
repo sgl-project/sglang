@@ -498,7 +498,8 @@ async def lifespan(fast_api_app: FastAPI):
 class ORJSONRequest(Request):
     """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
     bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and >64-bit ints: those now 400 instead of parsing.
+    on bare NaN/Infinity and on numbers past the float64 range: those now 400
+    instead of parsing. Integers past 64 bits decode as floats, not ints.
     """
 
     async def json(self) -> Any:

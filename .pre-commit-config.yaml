@@ -82,14 +82,9 @@ repos:
         language: fail
         files: ^docs_new/
       - id: forbid-orjson
-        name: forbid orjson (use meteorjson)
-        # orjson up to at least 3.13.0 has unpatched code-execution bugs
-        # (CVE-2026-111182 and others). Import meteorjson, its API-compatible
-        # fork, and take ORJSONResponse from sglang.srt.utils.json_response:
-        # FastAPI's renders with orjson.
-        entry: '^[ \t]*(?:import|from)[ \t]+orjson\b|\bfastapi\.responses[ \t]+import[ \t]+(?:\([^)]*|[^\n#]*)\bORJSONResponse\b'
-        language: pygrep
-        args: [--multiline]
+        name: reject orjson and FastAPI's ORJSONResponse (use meteorjson)
+        entry: python3 scripts/lint/check_no_orjson.py
+        language: system
         types: [python]
       - id: check-chinese-characters
         name: check chinese characters in multimodal_gen

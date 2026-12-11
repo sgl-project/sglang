@@ -1,3 +1,5 @@
+import sys
+import types
 import unittest
 from unittest import mock
 
@@ -22,6 +24,7 @@ from sglang.srt.utils.json_response import (
     SGLangORJSONResponse,
     dumps_json,
     model_json_response,
+    orjson_import_is_safe,
     orjson_response,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -81,6 +84,22 @@ class TestJSONResponseUtils(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.media_type, "application/json")
         self.assertEqual(meteorjson.loads(response.body), {"1": 1.5, "value": None})
+
+
+class TestOrjsonImportIsSafe(unittest.TestCase):
+    """What another library's ``import orjson`` would get in this process."""
+
+    def test_safe_when_orjson_is_not_installed(self):
+        with mock.patch.dict(sys.modules, {"orjson": None}):
+            self.assertTrue(orjson_import_is_safe())
+
+    def test_safe_when_the_extra_redirects_it_to_meteorjson(self):
+        with mock.patch.dict(sys.modules, {"orjson": meteorjson}):
+            self.assertTrue(orjson_import_is_safe())
+
+    def test_unsafe_when_it_loads_the_real_orjson(self):
+        with mock.patch.dict(sys.modules, {"orjson": types.ModuleType("orjson")}):
+            self.assertFalse(orjson_import_is_safe())
 
 
 def _chat_response_with_top_logprobs(logprob: float) -> ChatCompletionResponse:
