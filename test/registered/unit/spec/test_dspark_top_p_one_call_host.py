@@ -1,5 +1,7 @@
 """Host side of the DSpark one-call top-p accept: the kernel's scratch buffer, the
-NVIDIA gate, the switches read once and shared with the simulated-acceptance bonus. No kernel runs: the JIT module is a stub."""
+structural gate (NVIDIA platform, top-p-only rows, FP32 contiguous logits) resolved
+once and shared with the simulated-acceptance bonus. No kernel runs: the JIT module is
+a stub."""
 
 import unittest
 from types import SimpleNamespace
@@ -96,64 +98,103 @@ class TestCanTopPProbs(CustomTestCase):
                 self.assertFalse(top_p_probs.can_top_p_probs(self._logits(**bad)), bad)
 
 
-class TestSwitchesReadOnce(CustomTestCase):
+class TestOneCallPlatformGate(CustomTestCase):
     def setUp(self):
-        for helper in (
-            dspark_accept._top_p_fused_softmax,
-            dspark_accept._top_p_one_call,
-        ):
-            helper.cache_clear()
-            self.addCleanup(helper.cache_clear)
+        dspark_accept.top_p_one_call.cache_clear()
+        self.addCleanup(dspark_accept.top_p_one_call.cache_clear)
 
-    def _envs(self, *, fused, one_call):
-        return SimpleNamespace(
-            SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX=SimpleNamespace(
-                get=mock.Mock(return_value=fused)
-            ),
-            SGLANG_DSPARK_TOP_P_ONE_CALL=SimpleNamespace(
-                get=mock.Mock(return_value=one_call)
-            ),
-        )
-
-    def test_each_switch_is_read_once(self):
-        envs = self._envs(fused=True, one_call=True)
-        with (
-            mock.patch.object(dspark_accept, "envs", envs),
-            mock.patch.object(dspark_accept, "is_cuda", return_value=True),
-        ):
+    def test_on_for_nvidia_resolved_once(self):
+        with mock.patch.object(dspark_accept, "is_cuda", return_value=True) as nv:
             for _ in range(5):
-                self.assertTrue(dspark_accept._top_p_fused_softmax())
-                self.assertTrue(dspark_accept._top_p_one_call())
-        envs.SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX.get.assert_called_once_with()
-        envs.SGLANG_DSPARK_TOP_P_ONE_CALL.get.assert_called_once_with()
+                self.assertTrue(dspark_accept.top_p_one_call())
+        nv.assert_called_once_with()
 
-    def test_off_is_read_once(self):
-        envs = self._envs(fused=False, one_call=False)
-        with mock.patch.object(dspark_accept, "envs", envs):
-            for _ in range(5):
-                self.assertFalse(dspark_accept._top_p_fused_softmax())
-                self.assertFalse(dspark_accept._top_p_one_call())
-        envs.SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX.get.assert_called_once_with()
-        envs.SGLANG_DSPARK_TOP_P_ONE_CALL.get.assert_called_once_with()
-
-    def test_one_call_is_off_away_from_nvidia(self):
-        envs = self._envs(fused=False, one_call=True)
+    def test_off_elsewhere_without_a_warning(self):
         with (
-            mock.patch.object(dspark_accept, "envs", envs),
             mock.patch.object(dspark_accept, "is_cuda", return_value=False) as nv,
-            self.assertLogs(dspark_accept.logger, "WARNING") as logs,
+            self.assertNoLogs(dspark_accept.logger, "WARNING"),
         ):
             for _ in range(3):
-                self.assertFalse(dspark_accept._top_p_one_call())
+                self.assertFalse(dspark_accept.top_p_one_call())
         nv.assert_called_once_with()
-        self.assertEqual(len(logs.records), 1)
+
+
+class TestOneCallShapeGate(CustomTestCase):
+    """``build_speculative_verify_target_probs(one_call_top_p=True)`` takes the one-call
+    kernel only for top-p-only rows on logits the kernel accepts; every other batch takes
+    the separate softmax and renorm, without a warning."""
+
+    BS, ROWS, VOCAB = 2, 3, 5
+
+    def _build(self, *, can_run=True, one_call=True, **facts):
+        from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+        from sglang.srt.speculative import dflash_utils
+
+        bs, rows, vocab = self.BS, self.ROWS, self.VOCAB
+        info = SimpleNamespace(
+            temperatures=torch.ones(bs, 1),
+            top_ps=torch.full((bs,), 0.9),
+            top_ks=torch.full((bs,), 2, dtype=torch.int32),
+            min_ps=torch.full((bs,), 0.1),
+            sampling_seeds=None,
+            facts=SamplingFacts(**facts),
+        )
+        kernel_out = torch.full((bs * rows, vocab), 7.0)
+        identity = lambda probs, _values: probs  # noqa: E731
+        with (
+            mock.patch.object(top_p_probs, "can_top_p_probs", return_value=can_run),
+            mock.patch.object(
+                top_p_probs, "top_p_probs", return_value=kernel_out
+            ) as kernel,
+            mock.patch.object(dflash_utils, "_dflash_top_p_renorm_prob", identity),
+            mock.patch.object(dflash_utils, "_dflash_top_k_renorm_prob", identity),
+            mock.patch.object(dflash_utils, "min_p_renorm_prob", identity),
+            self.assertNoLogs(level="WARNING"),
+        ):
+            out = dflash_utils.build_speculative_verify_target_probs(
+                next_token_logits=torch.zeros(bs * rows, vocab),
+                sampling_info=info,
+                draft_token_num=rows,
+                bs=bs,
+                use_sparse_topk=False,
+                one_call_top_p=one_call,
+            )
+        self.assertEqual(tuple(out.shape), (bs, rows, vocab))
+        return kernel, out
+
+    def test_top_p_only_rows_take_the_kernel(self):
+        kernel, out = self._build(need_top_p=True)
+        kernel.assert_called_once()
+        self.assertEqual(kernel.call_args.kwargs["rows_per_request"], self.ROWS)
+        self.assertTrue(bool((out == 7.0).all()))
+
+    def test_other_batches_take_the_stock_path(self):
+        for case in (
+            dict(need_top_p=True, one_call=False),
+            dict(need_top_p=True, can_run=False),
+            dict(need_top_p=True, need_top_k=True),
+            dict(need_top_p=True, need_min_p=True),
+            dict(need_top_k=True),
+            dict(need_min_p=True),
+        ):
+            kernel, out = self._build(**case)
+            kernel.assert_not_called()
+            # The stock softmax of all-zero logits: uniform rows.
+            self.assertTrue(
+                torch.allclose(out, torch.full_like(out, 1 / self.VOCAB)), case
+            )
 
 
 class TestSimulatedBonusSharesTheAcceptOptions(CustomTestCase):
     """SGLANG_SIMULATE_ACC_LEN with top-p: the bonus row's target distribution is
-    formed with the accept's options, so it is drawn from the kept set the accept used."""
+    formed with the accept's one-call choice, so it is drawn from the kept set the
+    accept used."""
 
-    def test_bonus_takes_the_accept_options(self):
+    def setUp(self):
+        dspark_accept.top_p_one_call.cache_clear()
+        self.addCleanup(dspark_accept.top_p_one_call.cache_clear)
+
+    def test_bonus_takes_the_accept_choice(self):
         from sglang.srt.sampling.sampling_batch_info import SamplingFacts
         from sglang.srt.speculative.dspark_components import dspark_verify
 
@@ -166,15 +207,11 @@ class TestSimulatedBonusSharesTheAcceptOptions(CustomTestCase):
             probs[:, 4] = 1.0
             return probs
 
-        for fused, one_call in ((False, False), (True, False), (False, True)):
+        for nvidia in (False, True):
             seen.clear()
+            dspark_accept.top_p_one_call.cache_clear()
             with (
-                mock.patch.object(
-                    dspark_accept, "_top_p_fused_softmax", return_value=fused
-                ),
-                mock.patch.object(
-                    dspark_accept, "_top_p_one_call", return_value=one_call
-                ),
+                mock.patch.object(dspark_accept, "is_cuda", return_value=nvidia),
                 mock.patch.object(
                     dspark_verify,
                     "build_speculative_verify_target_probs",
@@ -194,11 +231,11 @@ class TestSimulatedBonusSharesTheAcceptOptions(CustomTestCase):
                     verify_num_draft_tokens=rows,
                     seed=0,
                 )
-                accept_options = dspark_accept.top_p_target_probs_options()
+                accept_choice = dspark_accept.top_p_one_call()
             self.assertEqual(len(seen), 1)
-            self.assertEqual(seen[0]["fused_softmax"], fused)
-            self.assertEqual(seen[0]["one_call_top_p"], one_call)
-            self.assertEqual({k: seen[0][k] for k in accept_options}, accept_options)
+            self.assertIs(seen[0]["one_call_top_p"], nvidia)
+            self.assertIs(seen[0]["one_call_top_p"], accept_choice)
+            self.assertNotIn("fused_softmax", seen[0])
             self.assertTrue(torch.equal(bonus, torch.full((bs,), 4)))
 
 

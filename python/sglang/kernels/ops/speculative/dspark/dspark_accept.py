@@ -113,53 +113,21 @@ class AcceptSampling:
 logger = logging.getLogger(__name__)
 
 
-# Both switches are read once per process (the first truncating verify step) and the
-# answer kept: the verify path does not look them up again.
 @cache
-def _top_p_fused_softmax() -> bool:
-    """SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX: the top-p accept's temperature softmax on
-    the tie-preserving row kernel instead of torch's softmax."""
-    if not envs.SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX.get():
-        return False
-    logger.info(
-        "DSpark top-p accept: temperature softmax on the tie-preserving row "
-        "kernel (SGLANG_DSPARK_TOP_P_FUSED_SOFTMAX=1)."
-    )
-    return True
-
-
-@cache
-def _top_p_one_call() -> bool:
-    """SGLANG_DSPARK_TOP_P_ONE_CALL: the top-p accept's softmax, threshold and renorm
-    as one kernel call. NVIDIA only: elsewhere the switch reads as off."""
-    if not envs.SGLANG_DSPARK_TOP_P_ONE_CALL.get():
-        return False
-    if not is_cuda():
-        logger.warning(
-            "DSpark top-p accept: SGLANG_DSPARK_TOP_P_ONE_CALL=1 needs an NVIDIA GPU; "
-            "using the separate softmax and renorm."
-        )
-        return False
-    logger.info(
-        "DSpark top-p accept: softmax, threshold and renorm in one kernel call "
-        "(SGLANG_DSPARK_TOP_P_ONE_CALL=1)."
-    )
-    return True
-
-
-def top_p_target_probs_options() -> dict[str, bool]:
-    """The top-p accept's target-probability options, as keyword arguments of
-    ``build_speculative_verify_target_probs``. The accept and the simulated-acceptance
-    bonus both take them from here, so a row's bonus is drawn from the kept set the
-    accept used."""
-    return dict(fused_softmax=_top_p_fused_softmax(), one_call_top_p=_top_p_one_call())
+def top_p_one_call() -> bool:
+    """Whether a top-p accept row takes softmax, threshold and renorm from the one-call
+    kernel (``build_speculative_verify_target_probs(one_call_top_p=...)``). The kernel
+    is built against FlashInfer's CUDA sources, so this is the NVIDIA platform; the
+    per-batch checks (top-p only rows, FP32 contiguous logits) stay with the caller.
+    Resolved once per process. The accept and the simulated-acceptance bonus both take
+    it from here, so a row's bonus is drawn from the kept set the accept used."""
+    return is_cuda()
 
 
 def prewarm_top_p_accept() -> None:
     """At startup: build or load the kernel module the top-p accept would otherwise
-    build at its first step. Nothing to do unless the one-call accept is on (the
-    SGLANG_DSPARK_TOP_P_ONE_CALL switch, on NVIDIA)."""
-    if not _top_p_one_call():
+    build at its first step. Nothing to do where the one-call accept never runs."""
+    if not top_p_one_call():
         return
     from sglang.kernels.ops.speculative.dspark.top_p_probs import prewarm_top_p_probs
 
@@ -243,7 +211,7 @@ def _accept_sampling_core(
             bs=bs,
             max_top_k=draft_input.max_top_k,
             uniform_top_k_value=draft_input.uniform_top_k_value,
-            **top_p_target_probs_options(),
+            one_call_top_p=top_p_one_call(),
         )
     (
         retrieve_index,

@@ -18,7 +18,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
     FinalizeAcceptLens,
     SelectMixedAccept,
     SoftmaxTemp,
-    top_p_target_probs_options,
+    top_p_one_call,
 )
 from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     BuildCommitInjectLayout,
@@ -1244,7 +1244,7 @@ def sample_simulated_bonus(
             sampling_info=sampling_info,
             draft_token_num=1,
             bs=bs,
-            **top_p_target_probs_options(),
+            one_call_top_p=top_p_one_call(),
         ).view(bs, -1)
         bonus = torch.multinomial(probs, num_samples=1)
     else:

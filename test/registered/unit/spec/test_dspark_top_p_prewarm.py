@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 from sglang.kernels.ops.speculative.dspark import dspark_accept, top_p_probs
-from sglang.srt.environ import envs
 from sglang.srt.speculative.dspark_components import dspark_worker_v2
 from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -14,27 +13,23 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 class TestTopPAcceptPrewarm(CustomTestCase):
     def setUp(self):
-        # The switch is read once per process; each case sets its own.
-        dspark_accept._top_p_one_call.cache_clear()
-        self.addCleanup(dspark_accept._top_p_one_call.cache_clear)
+        # The platform gate is resolved once per process; each case sets its own.
+        dspark_accept.top_p_one_call.cache_clear()
+        self.addCleanup(dspark_accept.top_p_one_call.cache_clear)
 
-    def _prewarm(self, *, switch: bool, nvidia: bool = True):
+    def _prewarm(self, *, nvidia: bool):
         with (
-            envs.SGLANG_DSPARK_TOP_P_ONE_CALL.override(switch),
             mock.patch.object(dspark_accept, "is_cuda", return_value=nvidia),
             mock.patch.object(top_p_probs, "_jit_module") as load,
         ):
             dspark_accept.prewarm_top_p_accept()
         return load
 
-    def test_switch_off_loads_nothing(self):
-        self._prewarm(switch=False).assert_not_called()
+    def test_nvidia_loads_the_module_once(self):
+        self._prewarm(nvidia=True).assert_called_once_with()
 
-    def test_switch_on_loads_the_module_once(self):
-        self._prewarm(switch=True).assert_called_once_with()
-
-    def test_switch_on_away_from_nvidia_loads_nothing(self):
-        self._prewarm(switch=True, nvidia=False).assert_not_called()
+    def test_away_from_nvidia_loads_nothing(self):
+        self._prewarm(nvidia=False).assert_not_called()
 
 
 class TestWorkerPrewarmSampling(CustomTestCase):
