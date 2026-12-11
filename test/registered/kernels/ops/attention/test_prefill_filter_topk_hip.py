@@ -256,7 +256,8 @@ def test_workspace_bytes_per_row_is_what_a_call_allocates(monkeypatch):
 
 def test_mixed_batch_gate_and_chunk_rows():
     """The gate takes a batch whose rows see >= 16K keys on average, even with a
-    short request in it, if the rank's rows score >= 20M (row, key) pairs; the
+    short request in it, if the rank's rows score >= 26M (row, key) pairs (20M from
+    1024 rows); the
     filter's chunks are sized by its own workspace, not by a [rows, keys] logits row
     it never allocates."""
     from sglang.srt.layers.attention.dsa import dsa_indexer_hip
@@ -283,6 +284,8 @@ def test_mixed_batch_gate_and_chunk_rows():
     # an extend onto 16K cached keys: dense for 1088 new rows, the filter for 4096
     assert not usable([16_384 + 1_088], [1_088])
     assert usable([16_384 + 4_096], [4_096])
+    # 1088 new rows over 20K cached keys keep the filter (1.07x) under the 512-row cutoff
+    assert usable([20_480 + 1_088], [1_088])
     # 512 new rows: dense at 49K cached keys (0.95x), the filter at 64K
     assert not usable([49_152 + 512], [512])
     assert usable([65_536 + 512], [512])

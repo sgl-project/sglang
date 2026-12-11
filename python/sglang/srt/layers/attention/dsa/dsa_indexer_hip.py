@@ -600,8 +600,10 @@ def ragged_mqa_logits(
 # Prefill extends whose rows see this many keys on average take the filter top-k,
 _FILTER_TOPK_MIN_KEYS = 16384
 # when a rank's rows also score this many (row, key) pairs: the filter's fixed launches
-# lose to FlyDSL logits + v2 top-k below it (gfx950: 512 rows win from ~64K keys, not 49K)
+# lose to FlyDSL logits + v2 top-k below it, later at fewer rows (gfx950: 512 rows win
+# from ~64K keys, not 49K; 1088 rows from ~20K)
 _FILTER_TOPK_MIN_SCORES = 26 << 20
+_FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS = 20 << 20
 
 
 def _filter_topk_supported(indexer) -> bool:
@@ -648,10 +650,14 @@ def filter_topk_usable(indexer, metadata, forward_batch, rows: int, n_kv: int) -
     ):
         batch_rows += extend_len
         batch_keys += extend_len * (seq_len - extend_len // 2)
+    if rows >= 1024:
+        min_scores = _FILTER_TOPK_MIN_SCORES_FROM_1K_ROWS
+    else:
+        min_scores = _FILTER_TOPK_MIN_SCORES
     return (
         batch_rows > 0
         and batch_keys >= batch_rows * _FILTER_TOPK_MIN_KEYS
-        and rows * batch_keys >= batch_rows * _FILTER_TOPK_MIN_SCORES
+        and rows * batch_keys >= batch_rows * min_scores
     )
 
 
