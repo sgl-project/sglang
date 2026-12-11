@@ -677,7 +677,9 @@ class TestWriterScratchSource(CustomTestCase):
     def test_writer_and_commit_rows_agree(self):
         positions = torch.arange(3, dtype=torch.int32)
         for pool in ("static", "unified"):
-            for by_request_unit in (False, True) if pool == "unified" else (False,):
+            # A unified pool with verify scratch keeps it per request unit; a
+            # static pool keeps batch positions.
+            for by_request_unit in (pool == "unified",):
                 for graph in (False, True):
                     for stable_rows in (False, True):
                         with self.subTest(

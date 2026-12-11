@@ -1053,7 +1053,8 @@ def commit_mamba_states_after_verify(
         request_rows=batch.req_pool_indices,
         num_requests=bs,
     )
-    # PLE side states keep fixed scratch.
+    # PLE side states keep their own static scratch (refused under unified
+    # memory).
     ple_src_indices_raw = verify_scratch_source_rows(
         by_request_unit=False,
         state_slots=state_slots,
