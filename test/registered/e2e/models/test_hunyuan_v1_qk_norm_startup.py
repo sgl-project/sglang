@@ -22,7 +22,7 @@ from sglang.test.test_utils import (
     terminate_and_kill_process_tree,
 )
 
-register_cuda_ci(est_time=180, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=180, stage="nightly", runner_config="1-gpu-large")
 
 _MODEL_PATH = "tencent/Hy-MT2-1.8B"
 
