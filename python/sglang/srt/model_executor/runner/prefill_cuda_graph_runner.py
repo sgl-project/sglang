@@ -178,8 +178,10 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_forward,
     get_memory,
+    get_model,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
 from sglang.srt.utils import (
@@ -528,6 +530,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             and is_eagle
             and model_runner.is_draft_worker
         )
+        is_standalone_dfly = (
+            model_runner.spec_algorithm.is_dfly()
+            and get_spec().speculative_draft_model_path
+            not in (None, get_model().model_path)
+        )
         # A multimodal target prepares the EAGLE3 draft inputs as a merged
         # embedding sequence, so capture that path instead of baking
         # embed_tokens(input_ids). EAGLE(MTP) drafts are excluded since
@@ -536,7 +543,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._use_draft_input_embeds = (
             is_breakable_eagle_draft and model_runner.spec_algorithm.is_eagle3()
         )
-        if is_breakable_eagle_draft:
+        if is_breakable_eagle_draft or is_standalone_dfly:
             self.capture_hidden_mode = CaptureHiddenMode.LAST
         elif (is_eagle and not model_runner.is_draft_worker) or (
             model_runner.spec_algorithm.is_dflash_family()

@@ -497,6 +497,16 @@ DEFAULT_DFLY_BLOCK_SIZE = 6
 def _dfly_block_size_from_checkpoint(cfg) -> Optional[int]:
     from sglang.srt.hf_transformers import get_config
 
+    if cfg.speculative_draft_model_path not in (None, cfg.model_path):
+        hf_config = _load_draft_hf_config(cfg)
+        draft = getattr(hf_config, "dflash_config", None)
+        if not isinstance(draft, dict) or draft.get("block_size") is None:
+            raise ValueError(
+                "GLM-5.3-Flash DFly2 requires dflash_config.block_size in the "
+                "draft checkpoint."
+            )
+        return int(draft["block_size"])
+
     hf_config = get_config(
         cfg.model_path,
         trust_remote_code=cfg.trust_remote_code,
@@ -522,7 +532,9 @@ def _handle_dfly(server_args: ServerArgs) -> None:
     if cfg.enable_lora:
         raise ValueError("DFLY does not support LoRA.")
     if cfg.speculative_draft_model_path not in (None, cfg.model_path):
-        raise ValueError("DFLY drafts live in the target checkpoint.")
+        target_archs = model_config_of(server_args).hf_config.architectures or ()
+        if "Glm5NextForConditionalGeneration" not in target_archs:
+            raise ValueError("An external DFLY draft requires a GLM-5.3-Flash target.")
     if cfg.speculative_draft_attention_backend is not None:
         raise ValueError("DFLY drafts run on the target attention backend.")
     for name in ("speculative_num_steps", "speculative_eagle_topk"):
