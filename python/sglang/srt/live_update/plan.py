@@ -1381,7 +1381,10 @@ def plan(
         # specifically linked to ``kqual`` (via intra-file callers or importing callers),
         # and NO weight-production path, before permitting MODEL_FORWARD.
         file_has_wt_obs = any(
-            fk.startswith(f"{p}::") and Stage.WEIGHTS in smap
+            fk.startswith(f"{p}::")
+            and fk != f"{p}::<module>"
+            and fk.split("::", 1)[1] not in class_quals
+            and Stage.WEIGHTS in smap
             for r in (*rank_recs, *wd_recs)
             for fk, smap in r.functions.items()
         )
@@ -1442,8 +1445,8 @@ def plan(
                     bound_mod_aliases: set[str] = set()
                     for imp_n in ast.walk(c_tree):
                         if isinstance(imp_n, ast.ImportFrom):
-                            resolved = _resolve_relative_module(
-                                c, imp_n.module, imp_n.level
+                            resolved = _resolve_import_from(
+                                c, imp_n.level, imp_n.module
                             )
                             if resolved == p_mod:
                                 for al in imp_n.names:
@@ -1546,6 +1549,7 @@ def plan(
                 level = _max_level(level, Level.WARM_RESTART)
 
         # Classify each changed & added swappable function via Observed ∪ Static Consumer Union
+        added_by_qual = {a.qualname: a for a in fdiff.added}
         eval_quals = list(fdiff.changed) + [a.qualname for a in fdiff.added]
         for q in eval_quals:
             fk = f"{p}::{q}"
@@ -1558,6 +1562,18 @@ def plan(
                 continue
 
             obs = _observed_stages(rank_recs, p, q)
+            if not obs and q in added_by_qual:
+                a_info = added_by_qual[q]
+                if not a_info.has_unknown_callers and a_info.callers:
+                    caller_obs_list = [
+                        _observed_stages(rank_recs, p, c_q)
+                        for c_q in a_info.callers
+                    ]
+                    if all(caller_obs_list):
+                        merged_obs: dict[Stage, tuple[Any, ...]] = {}
+                        for co in caller_obs_list:
+                            merged_obs.update(co)
+                        obs = merged_obs
             leaf = q.rsplit(".", 1)[-1]
             ext_callers = _transitive_ext_callers(q)
 
