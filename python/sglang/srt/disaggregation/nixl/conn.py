@@ -15,22 +15,30 @@ import torch
 
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
+from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
     CommonKVSender,
 )
+from sglang.srt.disaggregation.common.header import has_wire_header
 from sglang.srt.disaggregation.common.legacy import ABORT_TAG
 from sglang.srt.disaggregation.common.messages import (
     AbortAck,
     AbortNotification,
     ChunkReady,
+    Inbound,
     KvStatus,
     StagingReq,
     StagingRsp,
     Watermark,
+    WireRegister,
+    WireStagingRsp,
+    WireTransfer,
+    WireWatermark,
 )
+from sglang.srt.disaggregation.common.negotiation import LEGACY_WIRE, WireVersion
 from sglang.srt.disaggregation.common.staging_handler import (
     STAGING_COPY_BUFFERS_ALIGNED_16_KEY,
     STAGING_WATERMARK_WAIT_S,
@@ -69,6 +77,7 @@ from sglang.srt.disaggregation.nixl.transport import (
     StridedRun,
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.disaggregation.nixl.wire import v1 as nixl_v1
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -447,6 +456,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     enable_unified_memory: bool = False
+    supported_versions = {0: (0, 0), 1: (1, 1)}
+    wire_bodies = nixl_v1.BODIES
 
     def __init__(
         self,
@@ -479,6 +490,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         # Prefill only: decode peers by agent name.
         self._peers: Dict[str, PeerBuffers] = {}
+        # Prefill only: the agent name each decode rank (host, port) registered
+        # in hv1, whose messages name the rank by that address.
+        self._peer_agents: Dict[Tuple[str, int], str] = {}
 
         self.register_buffer_to_engine()
 
@@ -963,6 +977,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx.prefetch_requested,
             self._staging_ctx.prefetch_sockets,
             upto_tokens=upto_tokens,
+            encode_request=self.encode_to_decode,
         )
         if upto_tokens is None:
             self._staging_ctx.prefetched_rooms.add(room)
@@ -3568,8 +3583,45 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self, msg: List[bytes]
     ) -> Optional[nixl_legacy.PrefillInbound]:
         """A message to this prefill rank, as the handlers take it; None or
-        ValueError when it is to be dropped."""
-        return nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
+        ValueError when it is to be dropped. Notes the version the sending
+        decode rank speaks, which replies to it use."""
+        if not has_wire_header(msg[0]):
+            body = nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
+            self._note_sender_wire_version(body, LEGACY_WIRE)
+            return body
+        inbound = self.wire_codec.decode(msg)
+        self._note_sender_wire_version(inbound.body, inbound.version)
+        return self._from_versioned_to_prefill(inbound)
+
+    def _note_sender_wire_version(self, body, version: WireVersion) -> None:
+        if isinstance(body, (WireRegister, WireTransfer)):
+            self.note_peer_wire_version(body.host, body.port, version)
+        elif isinstance(body, (KVArgsRegisterInfo, TransferInfo)):
+            self.note_peer_wire_version(body.endpoint, body.dst_port, version)
+        elif isinstance(body, AbortNotification):
+            # An ABORT can precede the decode rank's REGISTER.
+            if body.decode_ip is not None and body.decode_port is not None:
+                self.note_peer_wire_version(body.decode_ip, body.decode_port, version)
+
+    def _from_versioned_to_prefill(
+        self, inbound: Inbound
+    ) -> Optional[nixl_legacy.PrefillInbound]:
+        """An hv1 message to this prefill rank as its legacy parse would give
+        it; a decode rank's address stands in for its agent name."""
+        body = inbound.body
+        if isinstance(body, WireRegister):
+            info = nixl_v1.parse_register(inbound)
+            self._peer_agents[(body.host, body.port)] = info.agent_name
+            return info
+        if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
+            agent_name = self._peer_agents.get((body.host, body.port))
+            if agent_name is None:
+                self.drop_from_unregistered(body)
+                return None
+            if isinstance(body, WireTransfer):
+                return nixl_v1.parse_transfer(inbound, agent_name=agent_name)
+            return common_v1.staging_to_prefill(body, peer_key=agent_name)
+        return body
 
     def _on_prefill_inbound(self, body: nixl_legacy.PrefillInbound) -> None:
         if isinstance(body, Watermark):
@@ -3608,6 +3660,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     ) -> Optional[nixl_legacy.DecodeInbound]:
         """A message to this decode rank, as the handlers take it; None or
         ValueError when it is to be dropped."""
+        if has_wire_header(msg[0]):
+            return common_v1.staging_to_decode(self.wire_codec.decode(msg).body)
         return nixl_legacy.parse_to_decode(
             msg,
             accept_staging=self.enable_staging,
@@ -3702,6 +3756,30 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         return nixl_legacy.encode_register(
             self._registration(), has_staging=self._has_staging_allocator()
         )
+
+    def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
+        if version.header_ver == 0:
+            return self.build_receiver_registration_message()
+        body, blobs = nixl_v1.encode_register(self._registration())
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
+
+    def build_transfer_frames(
+        self,
+        *,
+        version: WireVersion,
+        bootstrap_room: int,
+        device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
+        **fields,
+    ) -> List[bytes]:
+        # NIXL prefill never reads device KV indices, so neither format sends them.
+        if version.header_ver == 0:
+            return self.build_receiver_metadata_message(
+                bootstrap_room=bootstrap_room, **fields
+            )
+        body, blobs = common_v1.encode_transfer(
+            room=bootstrap_room, host=self.local_ip, port=self.rank_port, **fields
+        )
+        return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_receiver_metadata_message(
         self,
