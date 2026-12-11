@@ -301,7 +301,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -324,9 +323,7 @@ class TestDeclaredParts(CustomTestCase):
                             store_dtype=torch.bfloat16,
                         )
                     },
-                    new_bands={
-                        "draft_swa": DraftBand(kind="window", window=draft_window)
-                    },
+                    lifetimes={"draft_swa": WindowLifetime(window=draft_window)},
                 )
                 storage, _, _ = _build(
                     fused_draft=placement, full_tokens=128, window_tokens=32
@@ -422,7 +419,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
@@ -451,9 +447,7 @@ class TestDeclaredParts(CustomTestCase):
                                 store_dtype=torch.bfloat16,
                             )
                         },
-                        new_bands={
-                            "draft_swa": DraftBand(kind="window", window=draft_window)
-                        },
+                        lifetimes={"draft_swa": WindowLifetime(window=draft_window)},
                     )
                     storage, _, _ = _build(fused_draft=placement)
                     a = storage.allocator
@@ -532,7 +526,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -554,7 +547,7 @@ class TestDeclaredParts(CustomTestCase):
                             store_dtype=torch.bfloat16,
                         )
                     },
-                    new_bands={"draft_swa": DraftBand(kind="window", window=8)},
+                    lifetimes={"draft_swa": WindowLifetime(window=8)},
                 )
                 storage, _, _ = _build(fused_draft=placement)
                 a = storage.allocator
@@ -1065,7 +1058,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1079,7 +1071,7 @@ class TestDeclaredParts(CustomTestCase):
                     lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=256)},
+            lifetimes={"draft_swa": WindowLifetime(window=256)},
         )
         for lazy in (True,):
             with self.subTest(lazy=lazy):
@@ -1205,7 +1197,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1219,7 +1210,7 @@ class TestDeclaredParts(CustomTestCase):
                     lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         for lazy, demand in ((lazy, n) for lazy in (True,) for n in (4, 16, 32)):
             with self.subTest(lazy=lazy, demand=demand):
@@ -1758,7 +1749,7 @@ class TestDeclaredParts(CustomTestCase):
                         store_dtype=torch.bfloat16,
                     ).placement
                     band = f"window_{draft_window}"
-                    self.assertEqual(set(placement.new_bands), {band})
+                    self.assertEqual(placement.hosts(), (band,))
                     storage, plan, _ = _build(
                         state=target_state,
                         window_with_state=True,
@@ -1799,7 +1790,6 @@ class TestDeclaredParts(CustomTestCase):
         """Returning owner ids must not strand a longer window's physical pages."""
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
@@ -1814,7 +1804,7 @@ class TestDeclaredParts(CustomTestCase):
                         store_dtype=torch.bfloat16,
                     )
                 },
-                new_bands={"draft_swa": DraftBand(kind="window", window=window)},
+                lifetimes={"draft_swa": WindowLifetime(window=window)},
             )
             for grouped in (False, True):
                 for direct in (False, True):
@@ -1859,7 +1849,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -1879,7 +1868,7 @@ class TestDeclaredParts(CustomTestCase):
                     store_dtype=torch.bfloat16,
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         plan = plan_kv_storage(
             kv_layer_decls(
@@ -1978,7 +1967,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -1996,7 +1984,7 @@ class TestDeclaredParts(CustomTestCase):
                             store_dtype=torch.bfloat16,
                         )
                     },
-                    new_bands={"draft_swa": DraftBand(kind="window", window=160)},
+                    lifetimes={"draft_swa": WindowLifetime(window=160)},
                 )
                 storage, _, _ = _build(
                     fused_draft=placement,
@@ -2147,7 +2135,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -2162,7 +2149,7 @@ class TestDeclaredParts(CustomTestCase):
                     store_dtype=torch.bfloat16,
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=8)},
+            lifetimes={"draft_swa": WindowLifetime(window=8)},
         )
         for lazy in (True,):
             with self.subTest(lazy=lazy):
@@ -2281,7 +2268,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.base_prefix_cache import EvictResult
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
@@ -2295,7 +2281,7 @@ class TestDeclaredParts(CustomTestCase):
                     store_dtype=torch.bfloat16,
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, _, _ = _build(fused_draft=placement, full_tokens=64, window_tokens=32)
         a = storage.allocator
@@ -2400,7 +2386,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2416,7 +2401,7 @@ class TestDeclaredParts(CustomTestCase):
                     store_dtype=torch.bfloat16,
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, _, _ = _build(fused_draft=placement)
         a = storage.allocator
@@ -2560,7 +2545,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2573,7 +2557,7 @@ class TestDeclaredParts(CustomTestCase):
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
             regions={"draft_swa": region},
-            new_bands={"draft_swa": DraftBand(kind="window", window=4)},
+            lifetimes={"draft_swa": WindowLifetime(window=4)},
         )
         storage, _, _ = _build(
             fused_draft=placement,
@@ -2731,7 +2715,6 @@ class TestDeclaredParts(CustomTestCase):
     def test_memory_only_draft_state_cannot_advertise_prefix_checkpoints(self):
         """Storage can represent state without claiming an execution checkpoint policy."""
         from sglang.srt.mem_cache.layout.fused_draft import (
-            DraftBand,
             DraftStateGeometry,
             DraftStateRegion,
             FusedDraftPlacement,
@@ -2750,7 +2733,7 @@ class TestDeclaredParts(CustomTestCase):
                     ),
                 )
             },
-            new_bands={"mamba": DraftBand(kind="state")},
+            lifetimes={"mamba": StateLifetime()},
         )
         storage, plan, _ = _build(fused_draft=placement)
         self.assertIsNone(plan.sub_pool("mamba").lifetime.checkpoint_interval)
@@ -2790,7 +2773,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -2803,7 +2785,7 @@ class TestDeclaredParts(CustomTestCase):
                     lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, _, _ = _build(fused_draft=placement)
         alloc = storage.allocator
@@ -2846,7 +2828,6 @@ class TestDeclaredParts(CustomTestCase):
     def test_each_window_prices_its_own_minimum_retention(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
@@ -2858,7 +2839,7 @@ class TestDeclaredParts(CustomTestCase):
                         lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
                     )
                 },
-                new_bands={"draft_swa": DraftBand(kind="window", window=window)},
+                lifetimes={"draft_swa": WindowLifetime(window=window)},
             )
             _, plan, _ = _build(fused_draft=placement)
             sized = size_plan(
@@ -2927,7 +2908,6 @@ class TestDeclaredParts(CustomTestCase):
             counts={"full": [1], "window_16": [1]},
             regions={"full": region, "window_16": region},
             # The target's window sub-pool hosts as a window.
-            hosted={"window_16": "window"},
         )
         storage, _, _ = _build(fused_draft=placement)
         with TemporaryDirectory() as directory:
@@ -3282,7 +3262,6 @@ class TestDeclaredParts(CustomTestCase):
         from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
@@ -3292,7 +3271,7 @@ class TestDeclaredParts(CustomTestCase):
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [2], "draft_swa": [2]},
             regions={"full": region, "draft_swa": region},
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         storage, plan, _ = _build(fused_draft=placement)
         allocator = storage.allocator
@@ -3394,7 +3373,6 @@ class TestDeclaredParts(CustomTestCase):
     def test_dcp_window_policy_separates_logical_and_host_capacities(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
 
@@ -3418,9 +3396,7 @@ class TestDeclaredParts(CustomTestCase):
                                         token_replicas=factor,
                                     )
                                 },
-                                new_bands={
-                                    "draft_swa": DraftBand(kind="window", window=32)
-                                },
+                                lifetimes={"draft_swa": WindowLifetime(window=32)},
                             )
                         )
                         storage, _, sized = _build(

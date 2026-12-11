@@ -31,12 +31,11 @@ from unittest.mock import patch
 import msgspec
 import torch
 
-from sglang.srt.mem_cache.kv.decl import FullLifetime, StateLifetime
+from sglang.srt.mem_cache.kv.decl import FullLifetime, StateLifetime, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView
 from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
@@ -305,7 +304,7 @@ def _draft_mla_reference(reader, table, query, cache, factor, rank):
 class TestUnifiedPostCaptureSizing(CustomTestCase):
     def test_mla_window_context_writes_use_the_window_physical_rows(self):
         """Full and window MLA lanes use independent physical locations on replay."""
-        from sglang.srt.mem_cache.layout.fused_draft import DraftBand, MLADraftRegion
+        from sglang.srt.mem_cache.layout.fused_draft import MLADraftRegion
         from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
         from sglang.srt.models.dflash import DFlashMLAAttention
 
@@ -318,7 +317,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
             fused_draft=FusedDraftPlacement.from_counts(
                 counts={"full": [1], "draft_swa": [1]},
                 regions={"full": region, "draft_swa": region},
-                new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+                lifetimes={"draft_swa": WindowLifetime(window=32)},
             ),
         )
         a = bundle.token_to_kv_pool_allocator
@@ -614,8 +613,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                         )
                         for name in draft_windows
                     },
-                    new_bands={
-                        name: DraftBand(kind="window", window=window)
+                    lifetimes={
+                        name: WindowLifetime(window=window)
                         for name, window in draft_windows.items()
                     },
                 )
@@ -718,8 +717,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         placement = FusedDraftPlacement.from_counts(
             counts={name: [1] for name in draft_windows},
             regions={name: region for name in draft_windows},
-            new_bands={
-                name: DraftBand(kind="window", window=window)
+            lifetimes={
+                name: WindowLifetime(window=window)
                 for name, window in draft_windows.items()
             },
         )
@@ -1608,7 +1607,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 placement = FusedDraftPlacement.from_counts(
                     counts={"full": [1], "swa": [1]},
                     regions={"full": region, "swa": region},
-                    new_bands={"swa": DraftBand(kind="window", window=32)},
+                    lifetimes={"swa": WindowLifetime(window=32)},
                 )
                 bundle = _bundle(
                     total_bytes=1 << 20,
@@ -1664,7 +1663,7 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
         placement = FusedDraftPlacement.from_counts(
             counts={"draft_swa": [1]},
             regions={"draft_swa": region},
-            new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+            lifetimes={"draft_swa": WindowLifetime(window=32)},
         )
         captured = _bundle(
             total_bytes=_RESERVED_BYTES,

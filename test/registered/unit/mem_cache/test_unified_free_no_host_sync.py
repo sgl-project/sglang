@@ -34,6 +34,7 @@ from sglang.srt.environ import InvariantCheckLevel, envs
 from sglang.srt.mem_cache.allocator.base import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc import band as mea
 from sglang.srt.mem_cache.kv.alloc import chain
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -219,7 +220,6 @@ class TestIndependentWindowFree(unittest.TestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -238,7 +238,7 @@ class TestIndependentWindowFree(unittest.TestCase):
                                 store_dtype=torch.bfloat16,
                             )
                         },
-                        new_bands={"draft_swa": DraftBand(kind="window", window=8)},
+                        lifetimes={"draft_swa": WindowLifetime(window=8)},
                     )
                     storage, _, _ = _build(fused_draft=placement, lazy_compaction=True)
                     a = storage.allocator
@@ -290,7 +290,6 @@ class TestIndependentWindowFree(unittest.TestCase):
         from sglang.srt.mem_cache.cache_init_params import CacheInitParams
         from sglang.srt.mem_cache.layout.fused_draft import (
             DenseDraftRegion,
-            DraftBand,
             FusedDraftPlacement,
         )
         from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -310,7 +309,7 @@ class TestIndependentWindowFree(unittest.TestCase):
                     lane_num=1, head_num=1, head_dim=8, store_dtype=torch.bfloat16
                 )
             },
-            new_bands={"draft_swa": DraftBand(kind="window", window=8)},
+            lifetimes={"draft_swa": WindowLifetime(window=8)},
         )
         storage, _, _ = _build(fused_draft=placement, lazy_compaction=True)
         a = storage.allocator

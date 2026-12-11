@@ -193,7 +193,7 @@ class TestPlaceFusedDraft(CustomTestCase):
             fused_draft=placement,
         )
         self.assertEqual(placement.hosts(), ("full",))
-        self.assertEqual(placement.new_bands, {})
+        self.assertEqual(plan.draft_only_names(), frozenset())
         self.assertEqual({s.name for s in plan.sub_pools}, {"full", "window_128"})
 
     def test_unmatched_windows_get_independent_bands(self):
@@ -213,7 +213,7 @@ class TestPlaceFusedDraft(CustomTestCase):
             placement = decision.placement
             self.assertIsNotNone(placement, decision.declined)
             self.assertIsNone(placement.region("full"))
-            self.assertEqual(placement.new_bands[name].window, window)
+            self.assertEqual(placement.parts[name].lifetime.window, window)
             self.assertEqual(placement.region(name).lane_num, 2)
             self.assertEqual(placement.lanes_for(1, name), range(1, 2))
 
@@ -330,7 +330,7 @@ class TestLifetimeSharing(CustomTestCase):
             store_dtype=_DTYPE,
         ).placement
         self.assertEqual(placement.hosts(), ("full", "mamba"))
-        self.assertEqual(placement.new_bands, {})
+        self.assertEqual(placement.own_bands((FullLifetime(), target)), ())
 
     def test_a_draft_window_needs_a_positive_length(self):
         for window in (None, 0):
@@ -358,15 +358,14 @@ class TestLifetimeSharing(CustomTestCase):
             store_dtype=_DTYPE,
         ).placement
         self.assertEqual(placement.hosts(), ("full", "window_64"))
-        self.assertIn("window_64", placement.new_bands)
+        self.assertEqual(placement.own_bands(target_lifetimes(decls)), ("window_64",))
         plan_kv_storage(decls, page_size=4, fused_draft=placement)
-        # A window host the target does not have, as a hand-built placement
-        # could name it.
+        # A part the target's window retains, under a name the target's
+        # sub-pool does not have, as a hand-built placement could name it.
         unknown = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_64": [1], "window_32": [1]},
             regions={**placement.regions, "window_32": placement.region("full")},
-            new_bands=placement.new_bands,
-            hosted={"window_32": "window"},
+            lifetimes={"window_32": WindowLifetime(window=16)},
         )
         with self.assertRaisesRegex(ValueError, "window_32"):
             plan_kv_storage(decls, page_size=4, fused_draft=unknown)
@@ -604,7 +603,6 @@ class TestUnifiedSWAHeadGeometry(CustomTestCase):
         placement = FusedDraftPlacement.from_counts(
             counts={"window_128": [1]},
             regions={"window_128": region},
-            hosted={"window_128": "window"},
         )
         with get_parallel().override(attn_tp_size=1, attn_dcp_size=1):
             spec, entry_bytes = _fused_plan(
@@ -824,11 +822,10 @@ class TestFusedDraftDecision(CustomTestCase):
                 self.assertIsNotNone(placement, decision.declined)
                 if host is not None:
                     self.assertEqual(placement.hosts(), (host,))
-                    self.assertEqual(placement.new_bands, {})
                 else:
-                    self.assertEqual(set(placement.new_bands), {band})
+                    self.assertEqual(placement.hosts(), (band,))
                     self.assertEqual(
-                        placement.new_bands[band].window, int(band.split("_")[1])
+                        placement.parts[band].lifetime.window, int(band.split("_")[1])
                     )
 
     def _all_window_dflash_decision(
@@ -857,9 +854,8 @@ class TestFusedDraftDecision(CustomTestCase):
             with self.subTest(draft_backend):
                 placement = self._all_window_dflash(draft_backend=draft_backend)
                 self.assertEqual(placement.hosts(), ("window_127",))
-                self.assertEqual(placement.new_bands, {})
         placement = self._all_window_dflash(sliding_window=65)
-        self.assertEqual(set(placement.new_bands), {"window_64"})
+        self.assertEqual(placement.hosts(), ("window_64",))
 
     def test_an_all_window_dflash_draft_stays_full_unless_eligible(self):
         """A one-token window resolves to zero and cannot use a window band."""
@@ -917,7 +913,6 @@ class TestFusedDraftDecision(CustomTestCase):
                 placement = self._all_window_dflash(**kwargs)
                 self.assertIsNotNone(placement)
                 self.assertEqual(placement.hosts(), ("full",))
-                self.assertEqual(placement.new_bands, {})
                 declined = self._all_window_dflash_decision(
                     disaggregation_mode="prefill", **kwargs
                 ).declined

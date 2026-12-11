@@ -635,15 +635,18 @@ def plan_kv_storage(
         raise ValueError("unified storage needs a FULL virtual-id owner")
     names_by_key = {key: sub_pool_name(key[0]) for key in groups}
     if fused_draft is not None:
-        for name in fused_draft.new_bands:
+        # A draft part whose lifetime the target does not retain alike is
+        # stored in a band of its own; the rest ride in target sub-pools.
+        for name in fused_draft.own_bands([lifetime for lifetime, _ in groups]):
             part = fused_draft.parts[name]
-            lifetime, geometry = part.lifetime, part.geometry
-            key = (lifetime, _unit(lifetime, page_size))
-            if key in groups:
-                raise ValueError(f"draft band {name!r} duplicates a target lifetime")
+            key = (part.lifetime, _unit(part.lifetime, page_size))
+            if key in names_by_key:
+                raise ValueError(
+                    f"draft band {name!r} duplicates {names_by_key[key]!r}'s lifetime"
+                )
             if name in names_by_key.values():
                 raise ValueError(f"draft band {name!r} takes a target sub-pool's name")
-            groups[key] = [(geometry, [])]
+            groups[key] = [(part.geometry, [])]
             names_by_key[key] = name
         unknown = sorted(set(fused_draft.regions) - set(names_by_key.values()))
         if unknown:

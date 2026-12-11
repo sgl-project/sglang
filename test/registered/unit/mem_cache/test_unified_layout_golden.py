@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.kv.decl import (
     MLARowFormat,
     StateGeometry,
     WindowLayers,
+    WindowLifetime,
     kv_layer_decls,
     target_lifetimes,
     with_state_ple,
@@ -84,7 +85,6 @@ def _draft(*hosts: str) -> FusedDraftPlacement:
         counts={h: [1] for h in hosts},
         regions=regions,
         # The target's window sub-pool hosts as a window.
-        hosted={h: "window" for h in hosts if h.startswith("window_")},
     )
 
 
@@ -772,10 +772,11 @@ class TestUnifiedLayoutGolden(CustomTestCase):
                 continue
             with self.subTest(case=name):
                 placement = _place(target, draft)
-                for band_name, band in placement.new_bands.items():
-                    self.assertEqual(band.kind, LAYER_WINDOW, band_name)
+                for band_name in placement.own_bands(target_lifetimes(target.decls())):
+                    lifetime = placement.parts[band_name].lifetime
+                    self.assertIsInstance(lifetime, WindowLifetime, band_name)
                     self.assertTrue(band_name.startswith("window_"), band_name)
-                    self.assertNotIn(band.window, target.windows())
+                    self.assertNotIn(lifetime.window, target.windows())
 
     def test_draft_ids_follow_the_sub_pool_storing_them(self):
         """A fused draft runner writes each sub-pool's rows at the physical

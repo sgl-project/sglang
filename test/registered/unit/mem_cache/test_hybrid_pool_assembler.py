@@ -34,10 +34,10 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
     build_unified_host_stack,
     validate_fused_hicache_draft,
 )
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHAHostLayout
 from sglang.srt.mem_cache.layout.fused_draft import (
     DenseDraftRegion,
-    DraftBand,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.memory_pool import (
@@ -660,7 +660,6 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
                 placement = FusedDraftPlacement.from_counts(
                     counts={host: [1]},
                     regions={host: region},
-                    hosted=None,
                 )
                 bundle = _build_unified_swa_pool(fused_draft=placement)
                 draft = DraftMHAView(
@@ -687,7 +686,7 @@ class TestFusedDraftHiCacheValidation(CustomTestCase):
         placement = FusedDraftPlacement.from_counts(
             counts={"full": [1], "window_64": [1]},
             regions={"full": region, "window_64": region},
-            new_bands={"window_64": DraftBand(kind="window", window=64)},
+            lifetimes={"window_64": WindowLifetime(window=64)},
         )
         storage = _build_unified_swa_pool(fused_draft=placement).storage
         hosting = storage.draft_hosting_sub_pools()
