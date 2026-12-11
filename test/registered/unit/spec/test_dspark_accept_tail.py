@@ -4,6 +4,8 @@ from types import SimpleNamespace
 import msgspec
 import torch
 
+from sglang.srt.eplb.expert_distribution import ExpertDistributionMetrics
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
@@ -141,6 +143,47 @@ class TestAcceptTailParity(CustomTestCase):
 class _NoSiteTpSync(_RecordingTpSync):
     def enabled(self, site):
         return False
+
+
+class TestTargetVerifyMetrics(CustomTestCase):
+    def test_target_verify_preserves_expert_metrics(self):
+        """DSpark verification must retain the target's expert balancedness sample."""
+        metrics = ExpertDistributionMetrics(
+            forward_pass_id=7,
+            eplb_balancedness=torch.tensor(1.25),
+            gpu_physical_count_sum=torch.tensor(12),
+            reset_server_log_history=False,
+        )
+        target_out = GenerationBatchResult(expert_distribution_metrics=metrics)
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+                )
+            ),
+            forward_batch_generation=lambda **kwargs: target_out,
+        )
+        executor = TargetVerifyExecutor(
+            target_worker=target_worker,
+            gamma=STRIDE - 1,
+            verify_num_draft_tokens=STRIDE,
+            model_runner=None,
+            tp_sync=_NoSiteTpSync(),
+        )
+        forward_batch = SimpleNamespace(mark_forward_metadata_ready=lambda: None)
+        verify_input = SimpleNamespace(
+            live_seq_lens_cpu=torch.tensor([10]),
+            prepare_for_verify=lambda batch, worker: (forward_batch, None),
+        )
+
+        result = executor._forward_prepared_verify(
+            batch=SimpleNamespace(),
+            verify_input=verify_input,
+            seq_lens_cpu_backup=verify_input.live_seq_lens_cpu,
+            seq_lens_sum_backup=10,
+        )
+
+        self.assertIs(result.expert_distribution_metrics, metrics)
 
 
 def _verify_out(logits):
