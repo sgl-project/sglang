@@ -468,6 +468,8 @@ class DecodeRequest:
     is_rebootstrap: bool = False
     # Its receiver waits for the prefill DP rank to resolve before init.
     awaiting_prefill_dp_rank: bool = False
+    # Failed prefill parallel-info attempts while it waited.
+    prefill_info_attempts: int = 0
     host_staged: bool = False
     # Queued for transfer but its destination not yet sent to any prefill rank.
     awaiting_publish: bool = False
@@ -608,8 +610,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._prefill_dp_rank_queries: Dict[
             str, Tuple[Tuple[int, ...], Future[Dict[str, int]]]
         ] = {}
-        self._ensure_retry_count: Dict[str, int] = {}
-        self._max_ensure_retries: int = 15  # scheduling cycles
+        self._max_ensure_retries: int = 15  # attempts per request
         self._ensure_last_attempt_time: Dict[str, float] = {}
         self._ensure_retry_interval: float = 1.0  # seconds
         # Retracted requests staged for rebootstrap while generation is paused.
@@ -1576,33 +1577,38 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         now = time.monotonic()
         for bootstrap_addr, reqs in addr_to_reqs.items():
             last_attempt = self._ensure_last_attempt_time.get(bootstrap_addr)
-            if last_attempt is not None and (
-                now - last_attempt < self._ensure_retry_interval
+            if (
+                last_attempt is not None
+                and now - last_attempt < self._ensure_retry_interval
+                and not self.kv_manager.has_parallel_info(bootstrap_addr)
             ):
                 continue
 
             self._ensure_last_attempt_time[bootstrap_addr] = now
 
             if self.kv_manager.try_ensure_parallel_info(bootstrap_addr):
-                if bootstrap_addr in self._ensure_retry_count:
-                    del self._ensure_retry_count[bootstrap_addr]
                 if bootstrap_addr in self._ensure_last_attempt_time:
                     del self._ensure_last_attempt_time[bootstrap_addr]
                 ready[bootstrap_addr] = reqs
                 continue
 
-            count = self._ensure_retry_count.get(bootstrap_addr, 0) + 1
-            self._ensure_retry_count[bootstrap_addr] = count
-
-            if count >= self._max_ensure_retries:
-                error_msg = f"Could not fetch prefill parallel info from {bootstrap_addr} after {count} attempts"
+            # Each request gets its own attempts: one that arrives later does not
+            # inherit those of requests that waited and left.
+            expired = []
+            for decode_req in reqs:
+                decode_req.prefill_info_attempts += 1
+                if decode_req.prefill_info_attempts >= self._max_ensure_retries:
+                    expired.append(decode_req)
+            if expired:
+                error_msg = f"Could not fetch prefill parallel info from {bootstrap_addr} after {self._max_ensure_retries} attempts"
                 logger.error(error_msg)
-                for decode_req in reqs:
+                for decode_req in expired:
                     # Its receiver fails, and the request leaves the queue.
                     decode_req.awaiting_prefill_dp_rank = False
                     decode_req.kv_receiver.abort()
-                del self._ensure_retry_count[bootstrap_addr]
-                del self._ensure_last_attempt_time[bootstrap_addr]
+                if len(expired) == len(reqs):
+                    # No request waits on the address any more.
+                    del self._ensure_last_attempt_time[bootstrap_addr]
 
         return ready
 
