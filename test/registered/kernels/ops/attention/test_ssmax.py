@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from sglang.kernels.ops.attention.ssmax import ssmax_scale_head_gates, ssmax_scale_q
+from sglang.kernels.ops.attention.ssmax import ssmax_scale_q
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import assert_max_ulp
 from sglang.test.test_utils import CustomTestCase
@@ -82,40 +82,6 @@ class TestSSMax(CustomTestCase):
         self.assertEqual(out.data_ptr(), q.data_ptr())
         assert_max_ulp(out, ref, max_ulp=2)
         self.assertTrue(torch.equal(buf[:, heads * head_dim :], tail_before))
-
-    def test_ssmax_scale_head_gates_bf16_strided_and_fp32(self):
-        n_heads, head_dim = 32, 128
-        for tokens in (0, 1, 7, 3001, 8192):
-            # Fused indexer: strided bf16 gate slice of merged [wk | weights_proj].
-            kw = (
-                torch.randn(
-                    tokens, head_dim + n_heads, device=DEV, dtype=torch.bfloat16
-                )
-                * 2
-            )
-            weights_raw = kw[:, head_dim:]
-            key_before = kw[:, :head_dim].clone()
-            positions = _positions(tokens)
-            s, b = _ssmax_params(n_heads)
-            log1p_pos = torch.log1p(positions.to(torch.float32))
-            factor = log1p_pos.unsqueeze(-1) * s + b
-            ref = (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
-
-            out = ssmax_scale_head_gates(weights_raw, log1p_pos, s, b, inplace=True)
-            if tokens > 0:
-                self.assertEqual(out.data_ptr(), weights_raw.data_ptr())
-            assert_max_ulp(out, ref, max_ulp=1)
-            self.assertTrue(torch.equal(kw[:, :head_dim], key_before))
-
-            # Unfused indexer: contiguous fp32 head gates, out-of-place.
-            w32 = torch.randn(tokens, n_heads, device=DEV, dtype=torch.float32) * 2
-            w32_in = w32.clone()
-            ref32 = w32 * factor
-            out32 = ssmax_scale_head_gates(w32_in, log1p_pos, s, b)
-            if tokens > 0:
-                self.assertNotEqual(out32.data_ptr(), w32_in.data_ptr())
-            assert_max_ulp(out32, ref32, max_ulp=2)
-            self.assertTrue(torch.equal(w32_in, w32))
 
 
 if __name__ == "__main__":

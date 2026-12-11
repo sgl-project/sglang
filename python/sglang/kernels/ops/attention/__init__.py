@@ -908,7 +908,7 @@ for _op, _module in (
     )
 del _op, _module
 
-for _fn in ("ssmax_scale_q", "ssmax_scale_head_gates"):
+for _fn in ("ssmax_scale_q",):
     register_kernel(
         KernelSpec(
             op=f"attention.{_fn}",
