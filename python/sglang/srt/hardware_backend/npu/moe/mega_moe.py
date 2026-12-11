@@ -117,8 +117,10 @@ def prepare_mega_moe_arch22_weights(
     previous = getattr(layer, name, None)
     experts = []
     for expert in weight.unbind(0):
+        # On an unbind view, npu_format_cast allocates the NZ output with the
+        # *storage* size of the input (num_local_experts x larger) and OOMs.
         expert = format_cast(
-            expert.contiguous(), int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
+            expert.contiguous().clone(), int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
         )
         if packed_int4:
             expert = expert.view(torch.int32)
@@ -149,6 +151,14 @@ def _arch22_expert_args(layer, prefix, int4, quantized):
     bias = getattr(layer, f"{prefix}_scale_bias", None)
     if bias is None:
         bias = getattr(layer, f"{prefix}_weight_bias", None)
+
+    # Static between weight reloads; keyed on tensor identity so a reload
+    # that rebinds the scale/bias tensors invalidates the memoized lists.
+    sig = (id(weights), id(scale), id(bias), int4, quantized)
+    cache = getattr(layer, f"_mega_moe_{prefix}_args", None)
+    if cache is not None and cache[0] == sig:
+        return cache[1]
+
     scales = None
     if quantized:
         if scale is None:
@@ -171,7 +181,9 @@ def _arch22_expert_args(layer, prefix, int4, quantized):
     biases = None
     if bias is not None:
         biases = list(bias.float().flatten(1).contiguous().unbind(0))
-    return weights, scales, biases
+    args = (weights, scales, biases)
+    setattr(layer, f"_mega_moe_{prefix}_args", (sig, args))
+    return args
 
 
 def _arch35_expert_args(layer, prefix):
@@ -220,14 +232,13 @@ def _activation_args(config):
     return {"activation": "swiglu"}
 
 
-def _prepare_inputs(x, ids, weights, capacity, is_arch35):
+def _prepare_inputs(x, ids, weights, capacity, is_arch35, dummy_ids):
     rows, topk = ids.shape
     ids = ids.to(torch.int32).contiguous()
     weights = weights.float().contiguous()
     active = (ids >= 0).all(dim=-1) & (weights != 0).any(dim=-1)
     # Graph padding can use -1 or repeated expert IDs. The provider requires
     # valid, distinct IDs even for rows with zero routing weights.
-    dummy_ids = torch.arange(topk, device=ids.device, dtype=torch.int32)
     ids = torch.where(active[:, None], ids, dummy_ids)
     weights = torch.where(active[:, None], weights, 0)
     if is_arch35:
@@ -289,12 +300,20 @@ def run_mega_moe(
             f"on {'arch35' if is_arch35 else 'arch22'}"
         )
 
+    # topk varies between draft/verify phases; rebuild only when it changes.
+    topk = state.topk_ids.shape[1]
+    dummy_ids = getattr(layer, "_mega_moe_dummy_ids", None)
+    if dummy_ids is None or dummy_ids.shape[0] != topk:
+        dummy_ids = torch.arange(topk, device=x.device, dtype=torch.int32)
+        setattr(layer, "_mega_moe_dummy_ids", dummy_ids)
+
     x, ids, weights, mask = _prepare_inputs(
         x,
         state.topk_ids,
         state.topk_weights,
         state.buffer_capacity,
         is_arch35,
+        dummy_ids,
     )
     output, _ = mega_moe(
         x=x,

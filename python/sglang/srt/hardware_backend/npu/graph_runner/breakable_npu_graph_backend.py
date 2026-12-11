@@ -59,15 +59,14 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
             "breakable NPU prefill graph does not support torch.compile; "
             "disable --enable-torch-compile or prefill graph"
         )
-        # AllToAllV sizes its buffers from live per-expert counts read on the
-        # host, which a captured segment cannot do.  Reject at construction so
-        # the failure lands at startup, before any capture.
+        # alltoallv/MC2 read live expert counts on the host, which a captured
+        # segment cannot do; allgather and fused_op keep splits on device.
         if (
             get_moe_a2a_backend().is_ascend_ops()
-            and get_moe_ascend_ops_config().prefill != "allgather"
+            and get_moe_ascend_ops_config().prefill not in ("allgather", "fused_op")
         ):
             raise ValueError(
-                "breakable NPU prefill graph requires ascend_ops prefill=allgather; "
-                "alltoallv reads live expert counts from the host, which capture "
-                "cannot do"
+                "breakable NPU prefill graph requires ascend_ops prefill=allgather "
+                "or fused_op; alltoallv/mc2 read live expert counts from the host, "
+                "which capture cannot do"
             )
