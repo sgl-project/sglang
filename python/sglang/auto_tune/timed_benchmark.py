@@ -9,24 +9,36 @@ every iteration.
 ``--mode eager`` times each call as it is launched from Python. ``--mode graph`` captures ``--ingraph-calls`` calls
 into a CUDA graph inside the backend's capture context and times each replay.
 
-``bench_impl`` returns the ``iterations`` frame, ``it | rank | size | t0 | t1 | calls | rel_l2 | max_abs`` (the
-writer adds a ``timestamp`` column; see
-``raw_results``), one row per timed iteration and rank. Nothing is averaged here. ``rel_l2`` and ``max_abs`` say how far
-the backend's output is from a float32 ``dist.all_reduce`` of the same input, so lossy codecs can be told apart. Rank 0 gathers the frames of all ranks and writes them to
-``<raw results dir>/<backend>_<mode>/<backend>_<timestamp>.csv``; ``summarize_allreduce`` reads those files.
+``bench_impl`` returns the ``iterations`` frame, one row per timed iteration and rank (the writer adds a
+``timestamp`` column; see ``raw_results``). Nothing is averaged here. Rank 0 gathers the frames of all ranks and
+writes them to ``<raw results dir>/<backend>_<mode>/<backend>_<timestamp>.csv``, which ``summarize_allreduce`` reads.
 
-``t0`` and ``t1`` are host ``time.perf_counter()`` seconds with the device synchronized at both points, so ``t1 - t0``
-holds the Python call, the launch, the kernel (including the wait for the slowest peer) and the synchronize.
+Every size is timed twice, because neither pass alone measures a call well:
+
+- the host pass fills ``t0`` and ``t1``, ``time.perf_counter()`` seconds with the device synchronized at both, so
+  ``t1 - t0`` holds the Python call, the launch, the kernel with its wait for the slowest peer, and the
+  synchronize. That last part does not shrink with the message, so a short call is reported as the cost of a
+  synchronize, for every backend alike.
+- the device pass fills ``dev_us`` from CUDA events, with a spin kernel keeping the GPU busy while the host queues
+  a whole burst of calls. No launch gap and no synchronize falls inside those spans, so they resolve the small
+  sizes the host pass flattens. The first call of each burst has no entry: the ranks leave the barrier apart and
+  it absorbs the difference. ``--no-device-time`` turns the pass off.
+
+The accuracy columns say how far the backend's output is from a reference, so a lossy codec can be told apart from
+an exact one: ``rel_l2`` and ``max_abs`` against a float32 ``dist.all_reduce``, and in graph mode ``graph_rel_l2``
+and ``graph_max_abs`` of a replay against the same calls launched eagerly, which is the only check that touches the
+path graph mode times.
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import math
 import os
 import sys
 import time
-from typing import List, Optional, Tuple
+from typing import IO, Callable, List, Optional, Tuple
 
 import pandas as pd
 import torch
@@ -37,17 +49,26 @@ from sglang.auto_tune.allreduce_tuner import (
     DEFAULT_NUM_WARMUP,
     MODES,
     OPEN_ERRORS,
-    _Backend,
+    BarrierFn,
+    StepFn,
     _agree,
+    _agree_max,
+    _Backend,
     _capture_graph,
     _check_backend,
     _cpu_group,
     _normalize_sizes,
     _open_scanned_backends,
+    _reason_from,
     _reclaim_size_cache,
     _replay,
     add_scan_arguments,
+    dispatch_us,
+    graph_vs_eager_error,
     scan_kwargs,
+    spin_cycles_per_us,
+    spin_us_for,
+    time_device,
 )
 from sglang.auto_tune.raw_results import COLUMNS, RawResults
 from sglang.auto_tune.run_meta import RunMeta
@@ -76,13 +97,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         nargs="+",
         type=int,
         default=get_message_sizes(),
-        help="Message sizes in bytes, each timed as a bf16 tensor. Default 32 KB to 64 MB.",
+        help="Message sizes in bytes, each timed as a bf16 tensor. Default 32 KiB to 256 MiB, doubling.",
     )
     parser.add_argument(
         "--ingraph-calls",
         type=int,
         default=10,
-        help="Graph mode: all-reduces captured back to back in one graph, so launch and synchronize costs are shared. Default 10.",
+        help="Graph mode: all-reduces captured back to back in one graph, so the launch and the synchronize of "
+        "the host pass are shared by all of them. Default 10.",
     )
     parser.add_argument(
         "--warmup",
@@ -121,9 +143,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         type=float,
         default=_STACK_PERIOD_S,
         help=(
-            "Seconds of no progress before every rank's stack is dumped, repeating. "
-            f"Default {_STACK_PERIOD_S}. 0 turns the dumps off."
+            "Seconds the worker may make no progress before every rank writes its stack to "
+            f"{_STACK_DIR}/rank<n>.txt and rank 0 prints the tails. Default {_STACK_PERIOD_S}. 0 turns it off."
         ),
+    )
+    parser.add_argument(
+        "--no-device-time",
+        dest="device_time",
+        action="store_false",
+        help="Skip the second, queue-filled pass that measures the device time of each call. The dev_us column is "
+        "then empty and the summary falls back to the host times, which cannot resolve a call shorter than a "
+        "synchronize.",
     )
     parser.add_argument(
         "--verbose",
@@ -154,46 +184,95 @@ def get_env_rank_world() -> Tuple[int, int, int]:
     return rank, world_size, local_rank
 
 
-def _enable_stack_dumps(rank: int, period_s: float = _STACK_PERIOD_S) -> None:
-    """Print every rank's stack into this terminal while the run is hung.
+class StackWatchdog:
+    """Where every rank stands when the run stops making progress.
 
-    A rank inside torch.cuda.synchronize is waiting on a kernel. A rank inside
-    broadcast_object_list or barrier is waiting on a peer. ``period_s`` is how
-    long a rank may make no progress before it dumps; 0 turns the dumps off.
+    Process-wide, because ``faulthandler`` is. ``arm`` starts it, the worker calls ``beat`` whenever it passes a
+    point it should reach again soon, and ``close`` stops it. A pending dump that nothing cancelled fires after
+    ``period_s``, so a dump means that no beat arrived for that long, not that the run is slow. A rank caught
+    inside ``torch.cuda.synchronize`` is waiting on a kernel, one inside ``barrier`` or ``broadcast_object_list``
+    is waiting on a peer, and reading the eight ranks together says which of the two happened.
     """
-    import faulthandler
-    import threading
 
-    if period_s <= 0:
-        return
+    _stream: Optional[IO[str]] = None
+    _period_s: float = 0.0
 
-    os.makedirs(_STACK_DIR, exist_ok=True)
-    stream = open(os.path.join(_STACK_DIR, f"rank{rank}.txt"), "w")
-    faulthandler.enable(file=stream, all_threads=True)
-    faulthandler.dump_traceback_later(period_s, repeat=True, file=stream)
-    if rank != 0:
-        return
+    @classmethod
+    def arm(cls, rank: int, period_s: float = _STACK_PERIOD_S) -> None:
+        """Dump this rank into ``_STACK_DIR`` after ``period_s`` without a beat. ``period_s`` 0 arms nothing."""
+        import faulthandler
 
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        if period_s <= 0:
+            return
+        os.makedirs(_STACK_DIR, exist_ok=True)
+        # Open for as long as the dumps are armed; ``close`` is what closes it.
+        cls._stream = open(os.path.join(_STACK_DIR, f"rank{rank}.txt"), "w")
+        cls._period_s = period_s
+        faulthandler.enable(file=cls._stream, all_threads=True)
+        faulthandler.dump_traceback_later(period_s, file=cls._stream)
+        if rank == 0:
+            cls._start_reporter()
 
-    def _report() -> None:
-        import time
+    @classmethod
+    def beat(cls) -> None:
+        """The worker is still moving: drop the pending dump and wait another ``period_s``.
 
-        time.sleep(period_s + 5)
-        while True:
-            parts = ["\n===== where each rank is ====="]
-            for other in range(world_size):
-                try:
-                    with open(os.path.join(_STACK_DIR, f"rank{other}.txt")) as fh:
-                        lines = fh.readlines()
-                except OSError:
-                    lines = []
-                tail = "".join(lines[-8:]).rstrip() or "(no dump yet)"
-                parts.append(f"--- rank {other} ---\n{tail}")
-            print("\n".join(parts), file=sys.stderr, flush=True)
-            time.sleep(period_s)
+        Each call starts a timer thread, so the worker beats where it meets the other ranks, not on every call.
+        """
+        import faulthandler
 
-    threading.Thread(target=_report, name="stack-report", daemon=True).start()
+        if cls._stream is None:
+            return
+        faulthandler.cancel_dump_traceback_later()
+        faulthandler.dump_traceback_later(cls._period_s, file=cls._stream)
+
+    @classmethod
+    def close(cls) -> None:
+        """Stop the dumps and close the file, so a finished worker leaves nothing armed."""
+        import faulthandler
+
+        if cls._stream is None:
+            return
+        faulthandler.cancel_dump_traceback_later()
+        cls._stream.close()
+        cls._stream = None
+
+    @classmethod
+    def _start_reporter(cls) -> None:
+        """Rank 0: print the tail of every rank's dump to this terminal, while there are new dumps."""
+        import threading
+
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        paths = [
+            os.path.join(_STACK_DIR, f"rank{other}.txt") for other in range(world_size)
+        ]
+        period_s = cls._period_s
+
+        def report() -> None:
+            seen = [-1] * world_size
+            while True:
+                time.sleep(period_s)
+                sizes = [
+                    os.path.getsize(path) if os.path.exists(path) else -1
+                    for path in paths
+                ]
+                if (
+                    sizes == seen
+                ):  # nobody dumped since the last look: the run is moving
+                    continue
+                seen = sizes
+                parts = ["\n===== where each rank is ====="]
+                for other, path in enumerate(paths):
+                    try:
+                        with open(path) as handle:
+                            lines = handle.readlines()
+                    except OSError:
+                        lines = []
+                    tail = "".join(lines[-8:]).rstrip() or "(no dump yet)"
+                    parts.append(f"--- rank {other} ---\n{tail}")
+                print("\n".join(parts), file=sys.stderr, flush=True)
+
+        threading.Thread(target=report, name="stack-report", daemon=True).start()
 
 
 def init_dist(stack_period_s: float = _STACK_PERIOD_S) -> None:
@@ -206,7 +285,7 @@ def init_dist(stack_period_s: float = _STACK_PERIOD_S) -> None:
         )
     rank, world_size, local_rank = get_env_rank_world()
     torch.cuda.set_device(local_rank)
-    _enable_stack_dumps(rank, stack_period_s)
+    StackWatchdog.arm(rank, stack_period_s)
     if not dist.is_initialized():
         dist.init_process_group(
             backend="nccl",
@@ -231,6 +310,12 @@ def human_size(num_bytes: int) -> str:
 
 
 def get_message_sizes() -> List[int]:
+    """The sizes timed when ``--sizes`` is not given: 32 KiB to 256 MiB, doubling.
+
+    The top is above what a decode step sends, on purpose. A prefill of a large model at TP8 reaches tens of MiB,
+    and the sizes past that are where a backend's registered buffer or its max-size cap ends: a backend that
+    declines one is skipped there, which is the answer the champion table needs.
+    """
     return [
         32 * 1024,
         64 * 1024,
@@ -244,11 +329,15 @@ def get_message_sizes() -> List[int]:
         16 * 1024 * 1024,
         32 * 1024 * 1024,
         64 * 1024 * 1024,
+        128 * 1024 * 1024,
+        256 * 1024 * 1024,
     ]
 
 
 @torch.inference_mode()
-def measure_accuracy(name: str, backend: _Backend, inp: torch.Tensor) -> Tuple[float, float]:
+def measure_accuracy(
+    name: str, backend: _Backend, inp: torch.Tensor
+) -> Tuple[float, float]:
     """(rel_l2, max_abs) of one call of ``backend`` against a float32 ``dist.all_reduce`` of the same input.
 
     A collective: every rank calls it for the same sizes. The call gets a copy, because some backends reduce in
@@ -267,6 +356,124 @@ def measure_accuracy(name: str, backend: _Backend, inp: torch.Tensor) -> Tuple[f
     return rel_l2, max_abs
 
 
+@dataclasses.dataclass
+class SizeTiming:
+    """Times one opened backend at one message size, in the mode the run was started with.
+
+    Built once per ``bench_impl`` and called for every size. ``run`` returns the rows of that size: the host pass,
+    the device pass and the accuracy checks. Every method of it is a collective, so every rank must call it for the
+    same sizes.
+    """
+
+    name: str
+    backend: _Backend
+    mode: str
+    ingraph_calls: int
+    warmup: int
+    device_time: bool
+    barrier: BarrierFn
+    cpu_group: Optional[dist.ProcessGroup]
+
+    def run(self, inp: torch.Tensor, size_bytes: int, num_iters: int) -> pd.DataFrame:
+        """``num_iters`` rows timing ``inp``: warm up, check the accuracy of the timed path, then time it twice."""
+        step = self.step_for(inp, size_bytes)
+        rel_l2, max_abs = measure_accuracy(self.name, self.backend, inp)
+        graph_rel_l2 = graph_max_abs = float("nan")
+        if self.mode == "graph":
+            graph, captured = _capture_graph(
+                step,
+                self.backend.capture,
+                self.ingraph_calls,
+                self.barrier,
+                self.warmup,
+            )
+            _replay(graph, self.warmup, self.barrier, _SYNC_EVERY)
+            graph_rel_l2, graph_max_abs = graph_vs_eager_error(
+                step, graph, captured, inp, self.ingraph_calls, self.barrier
+            )
+            run: Callable[[], object] = graph.replay
+        else:
+            for _ in range(self.warmup):
+                torch.cuda.synchronize()
+                step()
+                torch.cuda.synchronize()
+            self.barrier()
+            run = step
+
+        t0, t1 = self.host_times(run, num_iters)
+        dev_us = self.device_times(run, num_iters)
+        return pd.DataFrame(
+            {
+                "it": range(num_iters),
+                "rank": dist.get_rank(),
+                "size": size_bytes,
+                "t0": t0,
+                "t1": t1,
+                "calls": self.ingraph_calls if self.mode == "graph" else 1,
+                "dev_us": pd.Series(dev_us, dtype="float64"),
+                "rel_l2": rel_l2,
+                "max_abs": max_abs,
+                "graph_rel_l2": graph_rel_l2,
+                "graph_max_abs": graph_max_abs,
+            }
+        )
+
+    def step_for(self, inp: torch.Tensor, size_bytes: int) -> StepFn:
+        """One timed call on ``inp``."""
+
+        def step() -> torch.Tensor:
+            out = self.backend.call(inp)
+            if out is None:
+                raise RuntimeError(
+                    f"[{self.name}] {human_size(size_bytes)}: the call returned None after its check passed"
+                )
+            return out
+
+        return step
+
+    def host_times(
+        self, run: Callable[[], object], num_iters: int
+    ) -> Tuple[List[float], List[float]]:
+        """``(t0, t1)``: perf_counter seconds around each call, the device synchronized and the ranks met at both.
+
+        This holds everything a step of the server pays for the all-reduce, the launch and the wait for the slowest
+        peer included, but it cannot be smaller than a synchronize, so for a short call it is a floor rather than a
+        measurement. ``device_times`` is what resolves those.
+        """
+        t0, t1 = [], []
+        for _ in range(num_iters):
+            dist.barrier(group=self.cpu_group)
+            torch.cuda.synchronize()
+            started = time.perf_counter()
+            run()
+            torch.cuda.synchronize()
+            t1.append(time.perf_counter())
+            t0.append(started)
+            dist.barrier(group=self.cpu_group)
+        return t0, t1
+
+    def device_times(
+        self, run: Callable[[], object], num_iters: int
+    ) -> List[Optional[float]]:
+        """Device microseconds of each call, from a pass that keeps the launch queue ahead of the GPU.
+
+        No synchronize and no launch gap falls inside these spans, so they resolve a call that is shorter than a
+        synchronize, which the host pass cannot. All None when the pass is off: the first call of each burst is
+        dropped, see ``time_device`` in the tuner.
+        """
+        if not self.device_time:
+            return [None] * num_iters
+        # The dispatch of the slowest rank, so every rank spins the same and the bursts start together.
+        dispatch = _agree_max(dispatch_us(run), self.cpu_group)
+        return time_device(
+            run,
+            num_iters,
+            self.barrier,
+            spin_us_for(dispatch, _SYNC_EVERY),
+            spin_cycles_per_us(),
+        )
+
+
 @torch.inference_mode()
 def bench_impl(
     name: str,
@@ -279,14 +486,15 @@ def bench_impl(
     mode: str = "eager",
     ingraph_calls: int = 10,
     cpu_group: Optional[dist.ProcessGroup] = None,
+    device_time: bool = True,
 ) -> pd.DataFrame:
     """Time ``backend`` at every size and return this rank's ``iterations`` frame.
 
-    One row per timed iteration: ``it``, ``rank``, ``size`` (bytes), ``t0`` and ``t1`` (``time.perf_counter()``
-    seconds before and after the call, the device synchronized at both), ``calls`` (all-reduces between them: 1
-    eager, ``ingraph_calls`` for a graph replay) and ``rel_l2`` and ``max_abs`` (``measure_accuracy``, one value per
-    size). Nothing is averaged. A size the backend declines on any rank is
-    skipped on every rank and has no rows.
+    One row per timed iteration: ``it``, ``rank``, ``size`` (bytes), ``t0`` and ``t1`` (the host pass),
+    ``calls`` (all-reduces between them: 1 eager, ``ingraph_calls`` for a graph replay), ``dev_us`` (the device
+    pass) and the accuracy columns, which hold one value per size. Nothing is averaged. A size the backend
+    declines on any rank, or that raises on any rank outside a collective, is dropped on every rank and has no
+    rows.
     """
     rank = dist.get_rank()
     frames = []
@@ -294,7 +502,19 @@ def bench_impl(
     def barrier() -> None:
         torch.cuda.synchronize()
         dist.barrier(group=cpu_group)
+        # Leaving a barrier is the worker's proof of progress: every rank was here.
+        StackWatchdog.beat()
 
+    timing = SizeTiming(
+        name=name,
+        backend=backend,
+        mode=mode,
+        ingraph_calls=ingraph_calls,
+        warmup=warmup,
+        device_time=device_time,
+        barrier=barrier,
+        cpu_group=cpu_group,
+    )
     for size_bytes in sizes:
         inp = torch.randn(size_bytes // 2, dtype=torch.bfloat16, device=device)
         barrier()
@@ -308,61 +528,36 @@ def bench_impl(
                 )
             continue
 
-        def step() -> torch.Tensor:
-            out = backend.call(inp)
-            if out is None:
-                raise RuntimeError(f"[{name}] {human_size(size_bytes)}: the call returned None after its check passed")
-            return out
-
         num_iters = iters_small if size_bytes <= (1 * 1024 * 1024) else iters_large
-        calls = ingraph_calls if mode == "graph" else 1
-        rel_l2, max_abs = measure_accuracy(name, backend, inp)
-        iterations = pd.DataFrame(
-            {
-                "it": range(num_iters),
-                "rank": rank,
-                "size": size_bytes,
-                "t0": 0.0,
-                "t1": 0.0,
-                "calls": calls,
-                "rel_l2": rel_l2,
-                "max_abs": max_abs,
-            }
-        )
-        if mode == "graph":
-            graph = _capture_graph(step, backend.capture, ingraph_calls, barrier, warmup)
-            _replay(graph, warmup, barrier, _SYNC_EVERY)
-            run = graph.replay
-        else:
-            for _ in range(warmup):
-                torch.cuda.synchronize()
-                step()
-                torch.cuda.synchronize()
-            barrier()
-            run = step
-
-        for it in range(num_iters):
-            dist.barrier(group=cpu_group)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            run()
-            torch.cuda.synchronize()
-            t1 = time.perf_counter()
-            dist.barrier(group=cpu_group)
-            iterations.at[it, "t0"] = t0
-            iterations.at[it, "t1"] = t1
-
-        frames.append(iterations)
-        if mode == "graph":
-            del graph
+        iterations: Optional[pd.DataFrame]
+        try:
+            iterations, failure = timing.run(inp, size_bytes, num_iters), None
+        except Exception as error:
+            iterations, failure = None, _reason_from(error, "timing")
+        # A rank that gave up here while the others go on to the next size would leave
+        # them waiting, so the size is dropped on every rank. A rank that raised inside
+        # a collective is past saving here; that is what the launcher's --run-timeout is for.
+        if _agree(failure is None, cpu_group):
+            frames.append(iterations)
+        elif rank == 0:
+            print(
+                f"[{name}] {human_size(size_bytes)}: dropped, {failure or 'another rank failed while timing'}",
+                flush=True,
+            )
         del inp
         _reclaim_size_cache()
         barrier()
 
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=list(COLUMNS))
+    return (
+        pd.concat(frames, ignore_index=True)
+        if frames
+        else pd.DataFrame(columns=list(COLUMNS))
+    )
 
 
-def gather_iterations(local: pd.DataFrame, cpu_group: Optional[dist.ProcessGroup]) -> Optional[pd.DataFrame]:
+def gather_iterations(
+    local: pd.DataFrame, cpu_group: Optional[dist.ProcessGroup]
+) -> Optional[pd.DataFrame]:
     """Every rank's frame as one frame on rank 0, None on the other ranks."""
     frames = [None] * dist.get_world_size(group=cpu_group)
     dist.all_gather_object(frames, local, group=cpu_group)
@@ -376,7 +571,7 @@ class TimedBenchmark:
     def run_rounds(
         args: argparse.Namespace,
         backend: _Backend,
-        device: "torch.device",
+        device: torch.device,
         cpu_group: dist.ProcessGroup,
         world_size: int,
     ) -> None:
@@ -401,10 +596,12 @@ class TimedBenchmark:
                     mode=args.mode,
                     ingraph_calls=args.ingraph_calls,
                     cpu_group=cpu_group,
+                    device_time=args.device_time,
                 )
                 merged = gather_iterations(iterations, cpu_group)
                 declined = [merged is None or merged.empty] if rank == 0 else [None]
-                dist.broadcast_object_list(declined, src=0, group=cpu_group)  # every rank stops together
+                # Every rank stops together.
+                dist.broadcast_object_list(declined, src=0, group=cpu_group)
                 if declined[0]:
                     break
                 if rank == 0:
@@ -414,15 +611,25 @@ class TimedBenchmark:
                 TimedBenchmark.write(args, rounds, world_size)
 
     @staticmethod
-    def write(args: argparse.Namespace, rounds: List[pd.DataFrame], world_size: int) -> None:
+    def write(
+        args: argparse.Namespace, rounds: List[pd.DataFrame], world_size: int
+    ) -> None:
         """Rank 0: write the accumulated rounds as one CSV with its meta file, or say that there is nothing."""
         if not rounds:
-            print(f"[{args.reduce_backend}] {args.mode}: skipped: it declined every size, nothing written", flush=True)
+            print(
+                f"[{args.reduce_backend}] {args.mode}: skipped: it declined every size, nothing written",
+                flush=True,
+            )
             return
         frame = pd.concat(rounds, ignore_index=True)
-        path = RawResults.write(frame, args.raw_results_dir, args.reduce_backend, args.mode)
+        path = RawResults.write(
+            frame, args.raw_results_dir, args.reduce_backend, args.mode
+        )
         RawResults.write_meta(path, RunMeta.collect(args, world_size))
-        print(f"[{args.reduce_backend}] {args.mode}: {len(rounds)} round(s) written to {path}", flush=True)
+        print(
+            f"[{args.reduce_backend}] {args.mode}: {len(rounds)} round(s) written to {path}",
+            flush=True,
+        )
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -452,8 +659,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         if backend is None:
             # A backend that cannot run in this setup is a skip, not a failed run.
             if rank == 0:
-                why = OPEN_ERRORS.get(args.reduce_backend, "the scan here did not plan it")
-                print(f"[{args.reduce_backend}] skipped: could not be opened here, {why}", flush=True)
+                why = OPEN_ERRORS.get(
+                    args.reduce_backend, "the scan here did not plan it"
+                )
+                print(
+                    f"[{args.reduce_backend}] skipped: could not be opened here, {why}",
+                    flush=True,
+                )
         else:
             if backend.prepare is not None:
                 backend.prepare(args.sizes)
@@ -466,8 +678,12 @@ def main(argv: Optional[List[str]] = None) -> None:
             try:
                 backend.close()
             except Exception as error:
-                print(f"[rank {rank}] closing {args.reduce_backend} raised {type(error).__name__}: {error}", file=sys.stderr)
+                print(
+                    f"[rank {rank}] closing {args.reduce_backend} raised {type(error).__name__}: {error}",
+                    file=sys.stderr,
+                )
         dist.destroy_process_group()
+        StackWatchdog.close()
 
 
 if __name__ == "__main__":
