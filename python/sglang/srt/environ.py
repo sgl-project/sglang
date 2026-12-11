@@ -434,6 +434,10 @@ class Envs:
     # HiCache: GPU sleep cycles before each layer's host-to-device load, so a forward
     # that skips the per-layer load wait reads unloaded layers
     SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES = EnvInt(0)
+    # HiCache, test only: before each prefill batch is formed, evict every unlocked
+    # device prefix, so later matches reload from the host tier (accuracy tests of
+    # its KV format). Never set it in a performance run.
+    SGLANG_TEST_HICACHE_EVICT_DEVICE_BEFORE_PREFILL = EnvBool(False)
 
     # ===================================================================
     # CI reporting: per-model metrics jsonl for nightly XPU dashboard
@@ -824,6 +828,9 @@ class Envs:
     # Under overlap, publish decode KV destinations one iteration later instead of
     # reading them back inline; False restores the inline publish.
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
+    # Decode preallocation may admit a later request past one whose KV does not
+    # fit yet, at most this many times per waiting request; 0 keeps strict FIFO.
+    SGLANG_DISAGG_DECODE_PREALLOC_MAX_OVERTAKES = EnvInt(0)
 
     # ===================================================================
     # Distributed and model-parallel runtime
@@ -852,6 +859,10 @@ class Envs:
     # this long, logging an error. A pause that never resumes means work the
     # resume depends on is stuck behind a parked chunk. 0 disables it.
     SGLANG_GATED_TRANSFER_WATCHDOG_MS = EnvInt(1000)
+    # reduce_scatterv with equal per-rank sizes (every MAX_LEN-padded DP decode
+    # graph) issues one NCCL ReduceScatter instead of a grouped Reduce per rank;
+    # same sum in another order, so default off.
+    SGLANG_ENABLE_REDUCE_SCATTERV_EQUAL_FAST = EnvBool(False)
 
     # ===================================================================
     # Tool calling and native web search
@@ -893,6 +904,8 @@ class Envs:
     # Buffer mode: store only the SWA window ending at each node (what a
     # prefetch ending there restores) instead of every SWA page.
     SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP = EnvBool(False)
+    # --hicache-host-kv-dtype nvfp4: also store DSA index keys as NVFP4 (0 keeps them FP8).
+    SGLANG_ENABLE_HICACHE_NVFP4_HOST_INDEXER = EnvBool(True)
     SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR = EnvStr(None)
     # Enable O_DIRECT when opening NIXL POSIX backend files (bypasses OS page cache).
     # Disable with SGLANG_HICACHE_NIXL_USE_DIRECT_IO=0 or via the
@@ -924,6 +937,13 @@ class Envs:
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
+    # With SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK (MNNVL), send every layer of a
+    # KV chunk as this many batch transfers instead of one per layer; 0 keeps
+    # one batch per layer.
+    SGLANG_MOONCAKE_NVLINK_LAYER_BATCHES = EnvInt(0)
+    # Log prefill transfer-worker timings (queue wait, send time, GB/s) every
+    # this many seconds; 0 disables.
+    SGLANG_LOG_MOONCAKE_TRANSFER_STATS_INTERVAL = EnvFloat(0.0)
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
@@ -1309,6 +1329,20 @@ class Envs:
     # traffic with a small accuracy tradeoff and require FC2 reduce outside the
     # kernel.
     SGLANG_FLASHINFER_MEGAMOE_COMBINE_DTYPE = EnvStr("bf16")
+    # Run the NVFP4 W4A4 MegaMOE on a FlashInfer SM107 kernel under expert parallelism:
+    # "inference" (generic) or "genphase" (one cross-rank token exchange per layer).
+    # Needs at most 1024 tokens per rank and the BF16 combine; empty keeps the default.
+    SGLANG_FLASHINFER_MEGAMOE_SM107_VARIANT = EnvStr("")
+    # FlashInfer knobs for that SM107 kernel: a JSON object of overrides, "cache" or
+    # "auto"; empty keeps FlashInfer's configuration defaults.
+    SGLANG_FLASHINFER_MEGAMOE_SM107_KNOBS = EnvStr("")
+    # On that SM107 kernel, write only the live rows of the top-k reduce, and at
+    # decode and verify run the shared-expert add with the next layer's residual add
+    # and input RMSNorm in one kernel. Bitwise equal.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_FUSED_EPILOGUE = EnvBool(False)
+    # End the SM107 inference kernel with one NVLink barrier instead of two
+    # (FlashInfer 0.7.3); outputs are unchanged. Every EP rank must set the same value.
+    SGLANG_OPT_FLASHINFER_MEGAMOE_SM107_SINGLE_TAIL_BARRIER = EnvBool(False)
     # Enable per-token FP32 activation scaling for serialized ModelOpt FP4 with
     # FlashInfer TRT-LLM or CuTe DSL v2 MoE.
     SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION = EnvBool(False)
@@ -1426,6 +1460,10 @@ class Envs:
     # ===================================================================
     SGLANG_ENABLE_JIT_DEEPGEMM = EnvBool(True)
     SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT = EnvBool(False)
+    # Send the BF16 GEMM shapes in unquant's _BF16_SPLITK_HEURISTIC_M_RANGES (GLM-5.2 at
+    # attention TP 1, measured on SM107) to split-K kernels; (M, N, K) in the SM107
+    # tuned-tactic table keep that route. Needs --bf16-gemm-backend cutedsl.
+    SGLANG_ENABLE_BF16_SPLITK_GEMM_HEURISTIC = EnvBool(False)
     SGLANG_DEEPGEMM_STANDARD_LAYOUT = EnvStr("auto")
     SGLANG_DEEPGEMM_MASKED_MEMORY_BUDGET_FRACTION = EnvFloat(0.25)
     # Cap the DeepGEMM masked grouped-GEMM per-expert padded capacity at
@@ -1575,6 +1613,11 @@ class Envs:
     # equal torch.topk's; the default on every platform), 2 exact with the same
     # selected set on every run.
     SGLANG_TOPK_V2_MODE = EnvInt(1)
+    # Small-batch (decode) topk_v2 kernel: rows longer than this many scores
+    # (2048..16384) take its cluster path, one share of the row per rank,
+    # instead of one CTA, which is issue-bound on its SM. 0 keeps the stock rule
+    # (cluster above 24576). Same selected set; compiled in once per process.
+    SGLANG_TOPK_V2_SB_FLOOR = EnvInt(0)
 
     # ===================================================================
     # Kernel selection and fused backends
@@ -1591,6 +1634,10 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # MLA decode, verify and draft extend: one Triton launch for the q_a and kv_a
+    # RMSNorms, which also sums fused_qkv_a's split-K partials when it splits K.
+    # Same math in another reduction order, so default off.
+    SGLANG_OPT_FUSED_MLA_QKV_A_NORM = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
@@ -1610,6 +1657,20 @@ class Envs:
     # Deterministic inference and all-reduce
     # ===================================================================
     SGLANG_ENABLE_DETERMINISTIC_INFERENCE = EnvBool(False)
+    # Deterministic top-p renorm through the multi-CTA JIT kernel
+    # (kernels/ops/sampling/air_top_p_parallel.py), bitwise equal to flashinfer's
+    # deterministic AIR kernel; off until its bitwise GPU test passes on the target.
+    SGLANG_OPT_AIR_TOP_P_PARALLEL = EnvBool(False)
+    # If set (e.g. "10.0f"), the JIT build of that kernel must target exactly this; checked before
+    # the first build, so a worker never runs a build that was not validated.
+    SGLANG_AIR_TOP_P_REQUIRED_TARGET = EnvStr("")
+    # EAGLE topk-1 chain verify at T > 0 (top-p or not): one target sample per row
+    # from a single cluster kernel (kernels/ops/speculative/verify_topp_chain.py),
+    # then the fused chain acceptance; replaces softmax + top-p renorm + tree sampling
+    # + the rank-0 broadcasts. Needs the fused chain accept (NV mega runtime umbrella).
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING = EnvBool(False)
+    # Debug: compare that path's samples across the TP group on every eager call.
+    SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING_CHECK = EnvBool(False)
     # Use 1-stage all-reduce kernel on AMD (deterministic, fixed accumulation order)
     # If not set: auto (enabled when --enable-deterministic-inference is on)
     # Set to 1: force enable (even without --enable-deterministic-inference)
@@ -1641,6 +1702,64 @@ class Envs:
     # Speculative decoding
     # ===================================================================
     SGLANG_ENABLE_OVERLAP_PLAN_STREAM = EnvBool(False)
+    # GLM-5.2 low latency (T90a): trim the eager seams between the target-verify,
+    # post-verify, draft-extend and draft-decode graphs of an EAGLE step. Umbrella,
+    # default off; each item below follows it unless set on its own.
+    SGLANG_OPT_SPEC_STEP_SEAMS = EnvBool(False)
+    # A topk=1 chain over DSA (whose target never reads spec_info.custom_mask) builds
+    # the verify tokens / positions / retrieve arrays with the one chain-tree launch
+    # into a qlen x qlen mask, instead of cat + 2 fills + build_tree_efficient over a
+    # FULL_MASK of bs x context bools.
+    SGLANG_OPT_DSA_CHAIN_VERIFY_TREE = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # SGLang's post-verify graph body (sampling, acceptance, commit outputs) launched
+    # eagerly on the round's inputs: no staging launch and no graph entry / exit gaps
+    # (the host runs a round ahead). Same kernels and values as a replay.
+    SGLANG_OPT_SPEC_EAGER_POST_VERIFY = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # eagle_prepare_for_decode stages the page-aligned KV lengths on the device only
+    # for a round that allocates (the only reader), not every decode round.
+    SGLANG_OPT_SPEC_LAZY_ALLOC_H2D = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # A spec_v2 batch whose backends need no host seq_lens gathers them from the
+    # FutureMap on the forward stream (stream-ordered after the publish, as on HIP)
+    # instead of on the schedule stream, which the forward then waits for.
+    SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # DSA graph-replay metadata plans the topk_v2 routing straight into the captured
+    # plan buffer: no temporary and no copy launch (the copy is all a small batch,
+    # whose planner writes nothing, ever launched).
+    SGLANG_OPT_DSA_TOPK_PLAN_IN_PLACE = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # The DSA draft-extend graph records its replay metadata (bounded metadata kernel,
+    # DeepGEMM schedule, top-k plan) on a branch forked at the graph head and joined by
+    # the first metadata reader, beside the draft front; the replay installs only the
+    # host state. Needs SGLANG_DSA_BOUNDED_REPLAY_METADATA.
+    SGLANG_OPT_DSA_DE_META_IN_GRAPH = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS.get)
+    # The same for the DSA target-verify graph (joined at the first metadata reader,
+    # the layer-0 indexer; scheduler-shared reads then end post-replay). Separate
+    # switch, default off: not under the umbrella until measured.
+    SGLANG_OPT_DSA_TV_META_IN_GRAPH = EnvBool(False)
+    # Largest batch (requests) the eager post-verify and the in-graph draft-extend /
+    # target-verify metadata apply to; larger batches keep the graph / eager path.
+    # 0: no limit.
+    SGLANG_OPT_SPEC_STEP_SEAMS_MAX_BS = EnvInt(0)
+    # Additional speculative step-seam optimizations (umbrella, default off; items follow it).
+    SGLANG_OPT_SPEC_STEP_SEAMS2 = EnvBool(False)
+    # An unchanged batch takes the draft extend's bonus tokens as the post-verify
+    # wrote them (int32) instead of converting them to the relay buffer's int64; the
+    # chain verify tree widens them. Needs SGLANG_OPT_DSA_CHAIN_VERIFY_TREE.
+    SGLANG_OPT_SPEC_RELAY_NATIVE_BONUS = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # The draft-decode replay copies its hidden state and DSA top-k seed in the same
+    # small-copy launch as its other inputs, instead of two more memcpy launches.
+    SGLANG_OPT_SPEC_DRAFT_PREP_ONE_COPY = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # An unchanged batch takes the last round's new seq_lens as its seq_lens instead
+    # of gathering them back from the FutureMap (the scatter still runs). Only for
+    # rounds whose post-verify ran eagerly, within SGLANG_OPT_SPEC_STEP_SEAMS_MAX_BS.
+    SGLANG_OPT_SPEC_SEQ_LENS_RELAY = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # The forked in-graph replay metadata (SGLANG_OPT_DSA_DE_META_IN_GRAPH) is forked
+    # at the graph head but enqueued at its first reader, so the graph's front nodes
+    # come first in the graph and launch first.
+    SGLANG_OPT_DSA_META_FORK_LATE = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
+    # A replicated (tp 1) unquantized embedding looks up <= 64 ids with a one-program-
+    # per-(id, column block) row gather (bit copies) instead of index_select's
+    # small-index kernel, which loads the ids one after another (~6.6 us at 8 rows).
+    SGLANG_OPT_SMALL_EMBEDDING_GATHER = EnvBool(SGLANG_OPT_SPEC_STEP_SEAMS2.get)
     # Experimental: allow pipeline parallelism x speculative decoding
     # (EAGLE/MTP). Off by default; see the PP+spec RFC for constraints
     # (non-overlap schedule, no DP attention).
@@ -1743,6 +1862,30 @@ class Envs:
     # than the graph saves (e.g. DeepEP MoE workspace captured at full dispatch
     # capacity).
     SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH = EnvBool(False)
+    # Greedy topk=1 EAGLE drafts (decode steps and draft extend) take the token
+    # from per-rank vocab-shard argmax candidates exchanged by a small all-reduce
+    # instead of all-gathering the full logits. Bit-identical tokens; falls back
+    # to the gather when the TP all-reduce would go to NCCL or the LM head layout
+    # is not plain vocab-parallel.
+    SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE = EnvBool(False)
+    # With the argmax exchange: the EAGLE top-1 draft loop hands each draft-decode forward a
+    # DraftTopk1Sink (topk_p / topk_index outputs, the positions to advance, the draft-token
+    # column to write); a draft LM-head path that fills it (e.g. a fused distributed argmax)
+    # replaces the partials finalize. Unfilled sinks keep the partials path.
+    SGLANG_SPEC_DRAFT_TOPK1_SINK = EnvBool(False)
+    # With the sink: also skip the per-step eager input copy inside the draft-decode graph
+    # (the forward reads the loop's own input tensors in place).
+    SGLANG_SPEC_DRAFT_INPUT_NO_COPY = EnvBool(False)
+    # The multimem (NVLS) logits all-gather also when the TP group spans the trays of
+    # one multi-node NVLink domain (MNNVL, e.g. GB300 / Rubin NVL72 racks): the
+    # symmetric buffer's multicast object then spans the nodes. Without it a TP group
+    # across nodes gathers on NCCL. Every rank must get a multicast pointer, else all
+    # fall back to NCCL.
+    SGLANG_OPT_MULTIMEM_AG_MNNVL = EnvBool(False)
+    # Same exchange for the replicated --enable-dp-lm-head head on a pure-DP-attention
+    # decode node: the draft's LM head runs vocab-parallel over the DP ranks (their
+    # rows all-gathered, a row slice of the full weight per rank). Target untouched.
+    SGLANG_OPT_SPEC_DRAFT_TP_LM_HEAD = EnvBool(False)
 
     # ===================================================================
     # Multimodal processing
@@ -2152,6 +2295,35 @@ class Envs:
     # DSA backend (GLM 5 and DeepSeek V3.2)
     # ===================================================================
     SGLANG_DSA_FUSE_TOPK = EnvBool(True)
+    # Bound the per-replay DSA metadata kernels (decode, target verify, draft
+    # extend) by a program budget that strides over each row's live kv blocks,
+    # instead of one program per 128 columns of the --context-length-wide table
+    # (CUDA, kpool 1, no KPool metadata fusion). Outputs are bit-identical.
+    # It also writes the MTP draft-decode metadata of every step backend in one
+    # launch (DeepseekSparseAttnMultiStepBackend).
+    SGLANG_DSA_BOUNDED_REPLAY_METADATA = EnvBool(False)
+    # Warm the out-of-graph replay prep of every captured graph shape at capture time: after
+    # each decode / target-verify / draft-decode / draft-extend graph is captured, run that
+    # shape's replay metadata prep once on the capture batch, with the device idle, so every
+    # Triton specialization it launches (e.g. the bounded DSA metadata kernels, whose batch
+    # size is a constexpr) has its module loaded before serving. A first launch while serving
+    # loads the module mid-run (cuModuleLoadData), which can block on a device whose
+    # cross-GPU spin-wait kernels wait for this rank (prevents multi-rank hangs).
+    SGLANG_WARM_REPLAY_PREP = EnvBool(True)
+    # Any Triton module that still loads after the CUDA graphs are captured synchronizes the
+    # device first (outside stream capture; a post-verify graph capture synchronizes before
+    # it begins), and is logged once per kernel name, so a missed warm-up cannot load a module
+    # while this rank's spin-wait kernels are in flight.
+    SGLANG_TRITON_LAZY_LOAD_SYNC = EnvBool(True)
+    # Server warm-up also runs the serving shapes before "ready": one sampled request, then
+    # min(max_running_requests, 8) concurrent sampled requests with staggered lengths, so the
+    # sampled post-verify graphs and every decode batch size up to that count are captured /
+    # loaded before serving (speculative decoding, non-disaggregated servers).
+    SGLANG_WARMUP_SERVING_SHAPES = EnvBool(True)
+    # Score each request's MTP draft-extend rows as one DeepGEMM paged-MQA request
+    # (q = [bs, next_n, H, D]), as target verify does, instead of one request per
+    # row, which rereads the index-K cache next_n times (SM100, DeepGEMM backend).
+    SGLANG_OPT_DSA_DRAFT_EXTEND_NATIVE_MQA_LOGITS = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC = EnvBool(False)
     SGLANG_DSA_TOPK_FLASHINFER_TIE_BREAK = EnvStr(None)
     SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD = EnvInt(2048)

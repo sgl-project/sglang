@@ -340,6 +340,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
@@ -441,6 +442,9 @@ def _prewarm_hccl_group(device, group, device_module):
 TEST_RETRACT = envs.SGLANG_TEST_RETRACT.get()
 TEST_RETRACT_INTERVAL = envs.SGLANG_TEST_RETRACT_INTERVAL.get()
 TEST_RETRACT_NO_PREFILL_BS = envs.SGLANG_TEST_RETRACT_NO_PREFILL_BS.get()
+TEST_HICACHE_EVICT_DEVICE_BEFORE_PREFILL = (
+    envs.SGLANG_TEST_HICACHE_EVICT_DEVICE_BEFORE_PREFILL.get()
+)
 
 
 STEP_MAX_US = 2_000_000
@@ -484,6 +488,9 @@ def _accumulate_decode_moment(
 
 _is_npu = is_npu()
 _is_hip = is_hip()
+# SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS: on CUDA too, a GPU-only spec_v2 batch
+# gathers its seq_lens on the forward stream, behind the publish in stream order.
+_STREAM_ORDERED_SEQ_LENS = envs.SGLANG_OPT_SPEC_STREAM_ORDERED_SEQ_LENS.get()
 
 
 class Scheduler(
@@ -4440,6 +4447,17 @@ class Scheduler(
             running_batch.batch_is_full = True
             return None, running_batch
 
+        # Runs before any waiting request is matched, so prefixes that finished
+        # requests released are matched in the host tier rather than on device.
+        if (
+            TEST_HICACHE_EVICT_DEVICE_BEFORE_PREFILL
+            and self.tree_cache.evictable_size()
+        ):
+            evicted = self.tree_cache.evict(
+                EvictParams(num_tokens=self.tree_cache.evictable_size())
+            ).num_tokens_evicted
+            logger.info("Test eviction before prefill: %d device tokens.", evicted)
+
         # Get priority queue
         self.waiting_queue.replace(
             self.policy.calc_priority(
@@ -4802,6 +4820,9 @@ class Scheduler(
         # Read at call time: a PD role switch rebuilds the PD queues.
         if self.disagg_prefill_bootstrap_queue is not None:
             lists[ListKind.PD_BOOTSTRAP] = self.disagg_prefill_bootstrap_queue.queue
+            lists[ListKind.PD_ROOM_WAITERS] = (
+                self.disagg_prefill_bootstrap_queue.room_waiters
+            )
         lists[ListKind.PD_SENDING] = self.disagg_prefill_transfer_queue
         if self.dllm_config is not None:
             # Its staging queue is the part of this queue the current round runs.
@@ -5066,7 +5087,7 @@ class Scheduler(
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).
                 gpu_only_lens = (
-                    _is_hip
+                    (_is_hip or _STREAM_ORDERED_SEQ_LENS)
                     and self._confidence_budget_prepare is None
                     and not getattr(self.future_map, "needs_cpu_seq_lens", True)
                 )
@@ -6725,6 +6746,13 @@ def run_scheduler_process(
 
         # Send initialization info back to the parent process
         pipe_writer.send(scheduler.get_init_info())
+
+        # Graphs are captured: a Triton module load from here on syncs first (replay_prep_warmup)
+        from sglang.srt.model_executor.runner.replay_prep_warmup import (
+            arm_lazy_load_guard,
+        )
+
+        arm_lazy_load_guard()
 
         # Run the event loop (blocks until a ShutdownReq sets gracefully_exit)
         scheduler.run_event_loop()
