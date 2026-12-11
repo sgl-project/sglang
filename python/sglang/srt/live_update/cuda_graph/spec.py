@@ -99,7 +99,9 @@ class LaunchOverride(msgspec.Struct, frozen=True, kw_only=True):
             mul = self.grid_mul or (1, 1, 1)
             div = self.grid_div or (1, 1, 1)
             if any(m <= 0 for m in mul) or any(d <= 0 for d in div):
-                raise ValueError(f"grid_mul {mul} and grid_div {div} must be positive")
+                raise ValueError(
+                    f"grid_mul {mul} and grid_div {div} must be positive"
+                )
             grid = tuple(-(-g * m // d) for g, m, d in zip(grid, mul, div))
         elif self.block is not None:
             grid = tuple(-(-g * b // nb) for g, b, nb in zip(grid, block, self.block))
@@ -155,7 +157,9 @@ def infer_launch_override(
                 (m, d)
                 for m, d in _GRID_FACTORS
                 if math.gcd(m, d) == 1
-                and all(-(-lo.grid[axis] * m // d) == ln.grid[axis] for lo, ln in pairs)
+                and all(
+                    -(-lo.grid[axis] * m // d) == ln.grid[axis] for lo, ln in pairs
+                )
             ),
             None,
         )
@@ -199,6 +203,26 @@ class KernelSwap(msgspec.Struct, frozen=True, kw_only=True):
     covered_functions: tuple[str, ...] = ()
 
 
+class OpSwap(msgspec.Struct, frozen=True, kw_only=True):
+    """Replace every captured node recorded under ``op`` by re-running the new host launcher on each site's
+    recorded call arguments (tensor pointers, shapes, strides, scalars).
+
+    Unlike ``KernelSwap``, this builds fresh ``CUDA_KERNEL_NODE_PARAMS`` per site, so changes to parameter
+    struct layout (ABI), argument count (e.g. a new static lookup table pointer), grid, block, or dynamic
+    shared memory all apply without recapturing the full model graph — as long as the op's Python call
+    signature stays compatible and the new launcher allocates no temporary CUDA memory during capture.
+    """
+
+    op: str
+    # ``new`` waits for its producer (griddepcontrol.wait), so programmatic (PDL) in-edges stay valid.
+    pdl_safe: bool = False
+    # Canary (probe.verify_op_swap): sample labels at which re-launching the new host launcher differed.
+    mismatches: tuple[str, ...] = ()
+    canary_verified: bool = False
+    # Thin Python wrapper functions owned by this op; exempted from Stage.GRAPHS RECAPTURE when verified.
+    covered_functions: tuple[str, ...] = ()
+
+
 class EditKind(str, enum.Enum):
     # Turn the programmatic (PDL) in-edges of the kernel's nodes into full dependencies.
     SERIALIZE_INPUTS = "serialize_inputs"
@@ -221,6 +245,10 @@ class GraphInventory(msgspec.Struct, frozen=True, kw_only=True):
     kernel_nodes: dict[str, int] = {}
     # Kernel name -> programmatic (PDL) in-edges of those nodes.
     pdl_in_edges: dict[str, int] = {}
+    # Recorded op id -> sites across all registered graphs, for the ops asked about.
+    op_sites: dict[str, int] = {}
+    # Recorded op id -> programmatic (PDL) in-edges of those sites.
+    op_pdl_in_edges: dict[str, int] = {}
     # Why the template copies cannot stand for the executables; any reason forces RECAPTURE.
     unpatchable: tuple[str, ...] = ()
 
@@ -229,6 +257,7 @@ class GraphPlan(msgspec.Struct, frozen=True, kw_only=True):
     action: GraphAction
     reasons: tuple[str, ...] = ()
     swaps: tuple[KernelSwap, ...] = ()
+    op_swaps: tuple[OpSwap, ...] = ()
     edits: tuple[TopologyEdit, ...] = ()
     # Instantiate patched graphs again, which removes the per-node cost of in-place updates.
     compact: bool = False

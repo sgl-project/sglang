@@ -15,15 +15,17 @@ import logging
 import time
 import weakref
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 import torch
 
 from sglang.srt.live_update.cuda_graph import driver
 from sglang.srt.live_update.cuda_graph.planner import plan_graph_update
+from sglang.srt.live_update.cuda_graph.probe import capture_op_params
 from sglang.srt.live_update.cuda_graph.registry import (
     GraphEntry,
     GraphRegistry,
+    OpSite,
     get_registry,
 )
 from sglang.srt.live_update.cuda_graph.spec import (
@@ -34,6 +36,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphUpdateRefused,
     KernelRef,
     KernelSwap,
+    OpSwap,
     TopologyEdit,
 )
 from sglang.srt.live_update.plan import Plan
@@ -48,6 +51,9 @@ _RANDOM_KERNELS = ("philox", "curand", "distribution_elementwise", "fused_dropou
 class _Patched:
     entry: GraphEntry
     undo: list  # (node, CUDA_KERNEL_NODE_PARAMS before the edit)
+    # Cloned template snapshot kept only when OpSwap modified node launch attributes, so undo restores them.
+    attr_backup: object = None
+    attr_undo: list = field(default_factory=list)  # (dst_node, orig_node_in_attr_backup)
 
 
 @dataclass
@@ -59,6 +65,7 @@ class _Installed:
     # Displacing torch's executable with one made from the live template (compaction): a copy of what torch's
     # executable was made from, since later in-place patches of the live template do not reach it.
     torch_copy: object = None
+    old_sites: list = field(default_factory=list)
 
 
 @dataclass
@@ -109,10 +116,14 @@ class CudaGraphUpdater:
         self._retired_args: list = []
 
     def inventory(
-        self, swaps: Sequence[KernelSwap] = (), edits: Sequence[TopologyEdit] = ()
+        self,
+        swaps: Sequence[KernelSwap] = (),
+        op_swaps: Sequence[OpSwap] = (),
+        edits: Sequence[TopologyEdit] = (),
     ) -> GraphInventory:
         return self.registry.inventory(
-            {s.old.name for s in swaps} | {e.kernel.name for e in edits}
+            {s.old.name for s in swaps} | {e.kernel.name for e in edits},
+            ops={s.op for s in op_swaps},
         )
 
     def plan(
@@ -120,59 +131,159 @@ class CudaGraphUpdater:
         *,
         plan: Plan,
         swaps: Optional[Sequence[KernelSwap]] = None,
+        op_swaps: Sequence[OpSwap] = (),
         edits: Sequence[TopologyEdit] = (),
         compact: bool = False,
     ) -> GraphPlan:
         return plan_graph_update(
             plan=plan,
-            inventory=self.inventory(swaps or (), edits),
+            inventory=self.inventory(swaps or (), op_swaps, edits),
             swaps=swaps,
+            op_swaps=op_swaps,
             edits=edits,
             compact=compact,
         )
 
-    def apply(self, gp: GraphPlan) -> GraphReceipt:
+    def _relaunch_ops(
+        self,
+        gp: GraphPlan,
+        entries: Sequence[GraphEntry],
+        op_impls: Optional[Mapping[str, Callable]],
+    ) -> tuple[
+        list,
+        dict[int, list[tuple[OpSite, driver.OwnedArgs, object, object, bool]]],
+    ]:
+        """Re-run each ``OpSwap``'s new host launcher across all recorded sites in one throwaway capture per op."""
+        if not gp.op_swaps:
+            return [], {}
+        impls = op_impls or {}
+        keep_graphs: list = []
+        per_entry: dict[
+            int, list[tuple[OpSite, driver.OwnedArgs, object, object, bool]]
+        ] = {}
+        for op_swap in gp.op_swaps:
+            if op_swap.op not in impls:
+                raise GraphUpdateRefused(
+                    f"op {op_swap.op}: missing callable in op_impls"
+                )
+            pairs = [
+                (e, s)
+                for e in entries
+                for s in e.sites
+                if s.op == op_swap.op
+            ]
+            if not pairs:
+                continue
+            tmp_g, captured = capture_op_params(
+                impls[op_swap.op], [s for _, s in pairs]
+            )
+            if tmp_g is not None:
+                keep_graphs.append(tmp_g)
+            for (e, site), (args_buf, params, src_node, _, _) in zip(
+                pairs, captured, strict=True
+            ):
+                per_entry.setdefault(id(e), []).append(
+                    (site, args_buf, params, src_node, op_swap.pdl_safe)
+                )
+        return keep_graphs, per_entry
+
+    def apply(
+        self,
+        gp: GraphPlan,
+        *,
+        op_impls: Optional[Mapping[str, Callable]] = None,
+    ) -> GraphReceipt:
         """Apply a KEEP, PATCH or REINSTANTIATE plan; RECAPTURE belongs to stages.rebuild."""
         receipt = GraphReceipt(action=gp.action)
         if gp.action in (GraphAction.KEEP, GraphAction.RECAPTURE):
             return receipt
         torch.cuda.synchronize()
         t0 = time.perf_counter()
+        entries = self.registry.entries()
+        tmp_graphs, relaunch = self._relaunch_ops(gp, entries, op_impls)
         hits = [
             (e, ks)
-            for e in self.registry.entries()
-            if (ks := self._targets(e.template, gp))
+            for e in entries
+            if (ks := self._targets(e.template, gp)) or id(e) in relaunch
         ]
         self._gate(gp, hits)
         receipt.scan_ms = (time.perf_counter() - t0) * 1e3
         t1 = time.perf_counter()
         try:
             for e, _ in hits:
+                op_edits = relaunch.get(id(e), ())
                 if gp.action is GraphAction.PATCH:
                     undo: list = []
+                    attr_backup = driver.clone(e.template) if op_edits else None
+                    attr_undo: list = []
                     receipt.nodes += self._edit(e.template, gp, undo, receipt._keep)
+                    for site, args_buf, new_params, src_node, _ in op_edits:
+                        old_k = driver.kernel_node_at(site.node)
+                        old_args = driver.OwnedArgs(old_k)
+                        receipt._keep.append(old_args)
+                        undo.append((site.node, driver.node_params(old_k, old_args)))
+                        attr_undo.append(
+                            (site.node, driver.find_in_clone(site.node, attr_backup))
+                        )
+                        receipt._keep.append(args_buf)
+                        driver.set_params(site.node, new_params)
+                        driver.copy_node_attributes(site.node, src_node)
+                        receipt.nodes += 1
                     ok, why = driver.exec_update(e.exec(), e.template)
                     if not ok:
-                        for node, params in undo:
-                            driver.set_params(node, params)
-                        raise GraphUpdateRefused(f"{e.tag}: cuGraphExecUpdate {why}")
-                    receipt._patched.append(_Patched(e, undo))
-                    if gp.compact:
-                        self._install(e, e.template, receipt)
+                        if op_edits:
+                            # cuGraphExecUpdate refused an ABI/smem/attribute change from OpSwap: install
+                            # a fresh executable from the edited template while restoring e.template for undo.
+                            work = driver.clone(e.template)
+                            for node, params in undo:
+                                driver.set_params(node, params)
+                            for dst_node, orig_node in attr_undo:
+                                driver.copy_node_attributes(dst_node, orig_node)
+                            if attr_backup is not None:
+                                driver.destroy_graph(attr_backup)
+                            try:
+                                self._install(e, work, receipt)
+                            except Exception:
+                                driver.destroy_graph(work)
+                                raise
+                        else:
+                            for node, params in undo:
+                                driver.set_params(node, params)
+                            raise GraphUpdateRefused(
+                                f"{e.tag}: cuGraphExecUpdate {why}"
+                            )
                     else:
-                        self._updated.add(e)
+                        receipt._patched.append(
+                            _Patched(e, undo, attr_backup, attr_undo)
+                        )
+                        if gp.compact:
+                            self._install(e, e.template, receipt)
+                        else:
+                            self._updated.add(e)
                 else:
                     work = driver.clone(e.template)
                     try:
                         receipt.nodes += self._edit(work, gp, None, receipt._keep)
+                        for site, args_buf, new_params, src_node, pdl_safe in op_edits:
+                            node = driver.find_in_clone(site.node, work)
+                            receipt._keep.append(args_buf)
+                            driver.set_params(node, new_params)
+                            driver.copy_node_attributes(node, src_node)
+                            receipt.nodes += 1
+                            if not pdl_safe:
+                                receipt.nodes += (
+                                    driver.serialize_inputs(work, node) > 0
+                                )
                     except Exception:
                         driver.destroy_graph(work)
                         raise
                     self._install(e, work, receipt)
                 receipt.graphs += 1
+            tmp_graphs.clear()
             receipt.apply_ms = (time.perf_counter() - t1) * 1e3
             self.verify(gp)
         except Exception:
+            tmp_graphs.clear()
             self.undo(receipt)
             raise
         logger.info("live update CUDA graphs: %s", receipt.summary())
@@ -213,13 +324,22 @@ class CudaGraphUpdater:
             if e.template is not rec.old_template:
                 driver.destroy_graph(e.template)
                 e.template = rec.old_template
+                e.sites = rec.old_sites
         failed = []
         for rec in reversed(receipt._patched):
             e = rec.entry
             if e.graph() is None:
+                if rec.attr_backup is not None:
+                    driver.destroy_graph(rec.attr_backup)
+                    rec.attr_backup = None
                 continue
             for node, params in rec.undo:
                 driver.set_params(node, params)
+            for dst_node, orig_node in rec.attr_undo:
+                driver.copy_node_attributes(dst_node, orig_node)
+            if rec.attr_backup is not None:
+                driver.destroy_graph(rec.attr_backup)
+                rec.attr_backup = None
             ok, why = driver.exec_update(e.exec(), e.template)
             if not ok:
                 # The template is restored but the executable still runs the patch: nothing can vouch for it.
@@ -259,6 +379,10 @@ class CudaGraphUpdater:
                     driver.destroy_graph(t)
         for rec in receipt._patched:
             rec.undo.clear()
+            rec.attr_undo.clear()
+            if rec.attr_backup is not None:
+                driver.destroy_graph(rec.attr_backup)
+                rec.attr_backup = None
         self._retired_args += receipt._keep
         receipt._installs.clear()
         receipt._patched.clear()
@@ -404,8 +528,19 @@ class CudaGraphUpdater:
             else None
         )
         previous = self.registry.install(e, new_exec)
+        old_sites = list(e.sites)
         receipt._installs.append(
-            _Installed(e, e.template, previous, new_exec, torch_copy)
+            _Installed(e, e.template, previous, new_exec, torch_copy, old_sites)
         )
+        if template is not e.template and e.sites:
+            e.sites = [
+                OpSite(
+                    op=s.op,
+                    node=driver.find_in_clone(s.node, template),
+                    args=s.args,
+                    kwargs=s.kwargs,
+                )
+                for s in e.sites
+            ]
         e.template = template
         receipt.installed += 1

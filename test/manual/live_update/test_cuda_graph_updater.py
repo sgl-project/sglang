@@ -19,6 +19,7 @@ from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     canary,
     probe,
     swap_from_probes,
+    verify_op_swap,
     verify_swap,
 )
 from sglang.srt.live_update.cuda_graph.registry import get_registry  # noqa: E402
@@ -28,6 +29,7 @@ from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphUpdateRefused,
     KernelSwap,
     LaunchOverride,
+    OpSwap,
     TopologyEdit,
 )
 from sglang.srt.live_update.cuda_graph.updater import CudaGraphUpdater  # noqa: E402
@@ -338,6 +340,142 @@ class TestCudaGraphUpdater(unittest.TestCase):
         finally:
             self.upd.undo(receipt)
         self.assertTrue(torch.equal(self._run(), self.base))
+
+    def test_op_relaunch_patch_undo_and_alloc_guard(self):
+        reg = get_registry()
+        upd = CudaGraphUpdater(reg)
+        x = torch.randn(8, 256, device="cuda", dtype=torch.bfloat16)
+        out1 = torch.empty(8, 128, device="cuda", dtype=torch.bfloat16)
+        out2 = torch.empty(8, 128, device="cuda", dtype=torch.bfloat16)
+        # Warm up both ops outside capture.
+        silu_and_mul(x, out1)
+        gelu_tanh_and_mul(x, out2)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        try:
+            with reg.scope("decode"), torch.cuda.graph(g):
+                reg.record_op("act", silu_and_mul, x, out1)
+                reg.record_op("act", silu_and_mul, x, out2)
+            torch.cuda.synchronize()
+
+            def want(fn):
+                w = torch.empty_like(out1)
+                fn(x, w)
+                torch.cuda.synchronize()
+                return w
+
+            want_silu = want(silu_and_mul)
+            want_gelu = want(gelu_tanh_and_mul)
+
+            # Verify canary + plan + apply + undo via OpSwap.
+            op_swap = verify_op_swap(
+                OpSwap(
+                    op="act",
+                    pdl_safe=True,
+                    covered_functions=("python/sglang/jit_kernel/activation.py:silu",),
+                ),
+                silu_and_mul,
+                gelu_tanh_and_mul,
+                [((x, out1), {}, lambda a, kw, r: a[1])],
+                labels=("8x256",),
+            )
+            self.assertTrue(op_swap.canary_verified)
+            self.assertEqual(op_swap.mismatches, ())
+            gp = upd.plan(
+                plan=Plan(
+                    level=Level.MODEL_FORWARD,
+                    rerun=(Stage.GRAPHS,),
+                    kernel_paths=("activation.cuh",),
+                    functions=(
+                        FunctionPlan(
+                            function="python/sglang/jit_kernel/activation.py:silu",
+                            level=Level.MODEL_FORWARD,
+                            stages=(Stage.GRAPHS,),
+                        ),
+                    ),
+                ),
+                op_swaps=[op_swap],
+            )
+            self.assertIs(gp.action, GraphAction.PATCH)
+            receipt = upd.apply(gp, op_impls={"act": gelu_tanh_and_mul})
+            try:
+                self.assertEqual(receipt.graphs, 1)
+                self.assertEqual(receipt.nodes, 2)
+                self.assertEqual(receipt.installed, 0)
+                out1.zero_()
+                out2.zero_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(out1, want_gelu))
+                self.assertTrue(torch.equal(out2, want_gelu))
+            finally:
+                upd.undo(receipt)
+            out1.zero_()
+            out2.zero_()
+            g.replay()
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(out1, want_silu))
+            self.assertTrue(torch.equal(out2, want_silu))
+
+            # A launcher that allocates temporary CUDA memory during capture is refused cleanly.
+            def alloc_op(inp, dst):
+                tmp = torch.empty_like(inp)
+                gelu_tanh_and_mul(tmp, dst)
+
+            with self.assertRaises(GraphUpdateRefused):
+                upd.apply(gp, op_impls={"act": alloc_op})
+        finally:
+            g.reset()
+            reg.entries()
+
+        # Verify cuGraphKernelNodeCopyAttributes copies launch attributes (e.g. stream priority) from
+        # the relaunched node, falls back to installing a fresh executable if cuGraphExecUpdate refuses
+        # the attribute change, and restores the original attributes on undo.
+        _, high_prio = torch.cuda.Stream.priority_range()
+        if high_prio != 0:
+            cu = driver.cu
+            attr_id = (
+                getattr(cu.CUkernelNodeAttrID, "CU_KERNEL_NODE_ATTRIBUTE_PRIORITY", None)
+                or cu.CUlaunchAttributeID.CU_LAUNCH_ATTRIBUTE_PRIORITY
+            )
+            hi_stream = torch.cuda.Stream(priority=high_prio)
+            g_hi = torch.cuda.CUDAGraph()
+            try:
+                with reg.scope("decode"), torch.cuda.graph(g_hi, stream=hi_stream):
+                    reg.record_op("act", silu_and_mul, x, out1)
+                torch.cuda.synchronize()
+                entry = [e for e in reg.entries() if e.sites][0]
+                before_attr = driver.ok(
+                    cu.cuGraphKernelNodeGetAttribute(entry.sites[0].node, attr_id),
+                    "cuGraphKernelNodeGetAttribute",
+                )
+                self.assertEqual(before_attr.priority, high_prio)
+                gp_hi = upd.plan(plan=PLAN, op_swaps=[op_swap])
+                receipt_hi = upd.apply(gp_hi, op_impls={"act": gelu_tanh_and_mul})
+                try:
+                    after_attr = driver.ok(
+                        cu.cuGraphKernelNodeGetAttribute(entry.sites[0].node, attr_id),
+                        "cuGraphKernelNodeGetAttribute",
+                    )
+                    self.assertEqual(after_attr.priority, 0)
+                    out1.zero_()
+                    g_hi.replay()
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(out1, want_gelu))
+                finally:
+                    upd.undo(receipt_hi)
+                restored_attr = driver.ok(
+                    cu.cuGraphKernelNodeGetAttribute(entry.sites[0].node, attr_id),
+                    "cuGraphKernelNodeGetAttribute",
+                )
+                self.assertEqual(restored_attr.priority, high_prio)
+                out1.zero_()
+                g_hi.replay()
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(out1, want_silu))
+            finally:
+                g_hi.reset()
+                reg.entries()
 
 
 if __name__ == "__main__":

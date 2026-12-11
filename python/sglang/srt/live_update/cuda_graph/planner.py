@@ -22,6 +22,7 @@ from sglang.srt.live_update.cuda_graph.spec import (
     GraphInventory,
     GraphPlan,
     KernelSwap,
+    OpSwap,
     TopologyEdit,
     is_collective,
 )
@@ -34,6 +35,7 @@ def plan_graph_update(
     plan: Plan,
     inventory: GraphInventory,
     swaps: Optional[Sequence[KernelSwap]] = None,
+    op_swaps: Sequence[OpSwap] = (),
     edits: Sequence[TopologyEdit] = (),
     compact: bool = False,
 ) -> GraphPlan:
@@ -54,6 +56,7 @@ def plan_graph_update(
         )
 
     kept_swaps: list[KernelSwap] = []
+    kept_op_swaps: list[OpSwap] = []
     kept_edits: list[TopologyEdit] = []
     verified_covered: set[str] = set()
     for edit in edits:
@@ -73,7 +76,7 @@ def plan_graph_update(
             votes.append(
                 (GraphAction.REINSTANTIATE, f"{edit.kind.value} on {n} nodes of {name}")
             )
-    if plan.kernel_paths and swaps is None:
+    if plan.kernel_paths and swaps is None and not op_swaps:
         votes.append(
             (
                 GraphAction.RECAPTURE,
@@ -134,12 +137,39 @@ def plan_graph_update(
                         f"{n} nodes of {swap.old.name} -> {swap.new.name}",
                     )
                 )
+    for op_swap in op_swaps:
+        n = inventory.op_sites.get(op_swap.op, 0)
+        if n == 0:
+            votes.append((GraphAction.KEEP, f"no graph recorded op {op_swap.op}"))
+            continue
+        if op_swap.mismatches:
+            votes.append(
+                (
+                    GraphAction.RECAPTURE,
+                    f"op {op_swap.op}: relaunched nodes compute differently at "
+                    + ", ".join(op_swap.mismatches),
+                )
+            )
+            continue
+        kept_op_swaps.append(op_swap)
+        if op_swap.canary_verified:
+            verified_covered.update(op_swap.covered_functions)
+        if not op_swap.pdl_safe and inventory.op_pdl_in_edges.get(op_swap.op, 0):
+            votes.append(
+                (
+                    GraphAction.REINSTANTIATE,
+                    f"op {op_swap.op} is not PDL-safe; {inventory.op_pdl_in_edges[op_swap.op]} "
+                    "programmatic in-edges become full dependencies",
+                )
+            )
+        else:
+            votes.append((GraphAction.PATCH, f"{n} recorded sites of op {op_swap.op}"))
     for fn in plan.functions:
         if Stage.GRAPHS in fn.stages and fn.function not in verified_covered:
             votes.append(
                 (GraphAction.RECAPTURE, f"{fn.function} ran while graphs were captured")
             )
-    if (kept_swaps or kept_edits) and inventory.unpatchable:
+    if (kept_swaps or kept_op_swaps or kept_edits) and inventory.unpatchable:
         votes += [(GraphAction.RECAPTURE, r) for r in inventory.unpatchable]
     if not votes:
         votes.append((GraphAction.KEEP, "no changed code ran in a captured graph"))
@@ -152,6 +182,7 @@ def plan_graph_update(
         action=action,
         reasons=reasons,
         swaps=tuple(kept_swaps),
+        op_swaps=tuple(kept_op_swaps),
         edits=tuple(kept_edits),
         compact=compact and action is GraphAction.PATCH,
     )
