@@ -38,9 +38,8 @@ from sglang.srt.mem_cache.kv.alloc.chain import (
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.pricing import FLUSH_ENDS, plan
+from sglang.srt.mem_cache.kv.decl import StateGeometry
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DraftStateGeometry,
-    DraftStateRegion,
     FusedDraftPlacement,
 )
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
@@ -1183,17 +1182,14 @@ class TestTriFactorySizing(_PoolTestCase):
         self.assertEqual(outcomes[True], outcomes[False])
 
     def _state_placement(self):
-        region = DraftStateRegion(
-            lane_num=2,
-            state=DraftStateGeometry(
-                conv_state_shapes=((3, 8),),
-                conv_dtype=torch.bfloat16,
-                temporal_state_shape=(0, 0, 0),
-                temporal_dtype=torch.float32,
-            ),
+        state = StateGeometry(
+            conv_state_shapes=((3, 8),),
+            conv_dtype=torch.bfloat16,
+            temporal_state_shape=(0, 0, 0),
+            temporal_dtype=torch.float32,
         )
         return FusedDraftPlacement.from_counts(
-            counts={"mamba": [1, 1]}, regions={"mamba": region}
+            counts={"mamba": [1, 1]}, geometries={"mamba": state}
         )
 
     def test_bs1_floor_fails_loud_before_construction(self):

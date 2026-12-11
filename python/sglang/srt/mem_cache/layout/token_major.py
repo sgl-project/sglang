@@ -18,6 +18,8 @@ from typing import List, Optional, Sequence, Tuple
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv.decl import DraftPartDecl, MLAGeometry
+
 ENTRY_ALIGN_BYTES = 32
 ROW_ALIGN_BYTES = 16
 
@@ -287,13 +289,58 @@ def build_mamba_entry_views(
     return conv_views, temporal_view
 
 
-def replicated_token_layout(parts, region):
+def _draft_row_strides(part: DraftPartDecl) -> Tuple[int, ...]:
+    """The aligned bytes of each row a fused draft lane keeps per token: its
+    latent row (MLA geometry), else its K and V rows."""
+    g = part.geometry
+    itemsize = store_dtype_for(g.kv_cache_dtype).itemsize
+    if isinstance(g, MLAGeometry):
+        return (align_part_offset((g.kv_lora_rank + g.qk_rope_head_dim) * itemsize),)
+    return (
+        align_part_offset(g.head_num * g.head_dim * itemsize),
+        align_part_offset(g.head_num * g.v_head_dim * itemsize),
+    )
+
+
+def draft_rows_bytes(part: DraftPartDecl) -> int:
+    """A fused draft part's bytes per token, before the host entry's alignment."""
+    return part.lane_num * sum(_draft_row_strides(part))
+
+
+def draft_rows(part: DraftPartDecl, offset_bytes: int) -> Tuple[DensePart, ...]:
+    """A fused draft part's rows, laid out from ``offset_bytes`` inside the
+    host entry: one latent row per lane (``draft_kv``) for an MLA geometry,
+    else a K and a V row per lane (``draft_k``, ``draft_v``)."""
+    g = part.geometry
+    store_dtype = store_dtype_for(g.kv_cache_dtype)
+    strides = _draft_row_strides(part)
+    if isinstance(g, MLAGeometry):
+        shapes = {"draft_kv": (1, g.kv_lora_rank + g.qk_rope_head_dim)}
+    else:
+        shapes = {
+            "draft_k": (g.head_num, g.head_dim),
+            "draft_v": (g.head_num, g.v_head_dim),
+        }
+    return tuple(
+        DensePart(
+            name=name,
+            offset_bytes=offset_bytes + sum(strides[:i]),
+            layer_stride_bytes=sum(strides),
+            layer_num=part.lane_num,
+            row_shape=shape,
+            dtype=store_dtype,
+        )
+        for i, (name, shape) in enumerate(shapes.items())
+    )
+
+
+def replicated_token_layout(parts, draft: DraftPartDecl):
     """Keep target rows intact across equal-width replicated draft entries.
 
     Target rows are greedily balanced across the replicas' padding prefixes.
     A target token strides over every replica; draft tokens stride over one.
     """
-    replicas = region.token_replicas
+    replicas = draft.token_replicas
     used = [0] * replicas
     offsets = {p.name: [None] * p.layer_num for p in parts}
     rows = sorted(
@@ -309,7 +356,7 @@ def replicated_token_layout(parts, region):
         offsets[name][layer] = (bucket, used[bucket])
         used[bucket] += align_part_offset(nbytes)
     prefix = max(used)
-    stride = align_entry_bytes(prefix + region.entry_bytes())
+    stride = align_entry_bytes(prefix + draft_rows_bytes(draft))
     target = tuple(
         msgspec.structs.replace(
             p,
@@ -319,15 +366,15 @@ def replicated_token_layout(parts, region):
         )
         for p in parts
     )
-    draft = region.parts(prefix)
+    draft_parts = draft_rows(draft, prefix)
     all_draft = tuple(
         msgspec.structs.replace(
             p, name=f"{p.name}.{r}", offset_bytes=p.offset_bytes + r * stride
         )
         for r in range(replicas)
-        for p in draft
+        for p in draft_parts
     )
     return (
         DenseEntryLayout(entry_bytes=stride * replicas, parts=target + all_draft),
-        DenseEntryLayout(entry_bytes=stride, parts=draft),
+        DenseEntryLayout(entry_bytes=stride, parts=draft_parts),
     )
