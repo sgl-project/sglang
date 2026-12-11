@@ -832,7 +832,7 @@ def eagle_sample(
         return_logprob=batch.return_logprob,
         has_local_keys=local_keys is not None,
     ):
-        logits = logits_output.gather_vocab_shard()
+        logits = logits_output.resolve_next_token_logits()
         vocab_shard = None
 
     return _tree_accept(
@@ -915,7 +915,7 @@ def _tree_accept(
             # A local policy declines before consuming RNG. Rebuild the exact stock
             # logits, publish that mutation, and let the stock sampler consume RNG
             # in its original order.
-            next_token_logits = logits_output.gather_vocab_shard()
+            next_token_logits = logits_output.resolve_next_token_logits()
             vocab_shard = None
     # The generic fused chain acceptance writes every verify output itself.
     chain = _chain_accept_applies(
@@ -1183,7 +1183,7 @@ def _tree_accept(
                         local_keys=local_keys,
                     )
                     if bonus_predict is None:
-                        next_token_logits = logits_output.gather_vocab_shard()
+                        next_token_logits = logits_output.resolve_next_token_logits()
                         vocab_shard = None
                 if bonus_predict is None:
                     bonus_predict = sampling_argmax(next_token_logits)

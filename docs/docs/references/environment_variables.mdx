@@ -1990,6 +1990,11 @@ SGLang supports various environment variables that can be used to configure its 
   </thead>
   <tbody>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_ENABLE_SHARDED_GREEDY_DECODE</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>HIP-only candidate reduction for eligible greedy decode; configure models, samplers and observers before startup.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>false</code></td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_USE_AITER_AG</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use the custom all-gather of the ROCm custom all-reduce communicator: AITER's, or carv2's on gfx1250 SPX TP2/TP4. Set to <code>false</code> to send all-gathers to RCCL.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
@@ -2086,6 +2091,22 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
   </tbody>
 </table>
+
+### Sharded greedy decode
+
+`SGLANG_ENABLE_SHARDED_GREEDY_DECODE` is a HIP-only opt-in (default `false`). It reduces each vocabulary shard to a candidate token and exchanges those candidates instead of gathering all decode logits. The top-level model must explicitly declare `supports_deferred_decode_logits`; subclasses and wrappers must declare it again. Currently only `GptOssForCausalLM` declares this contract. Other models retain full logits, including models that suppress global token IDs after their forward pass.
+
+Set the option on every TP rank before starting your server:
+
+```bash
+SGLANG_ENABLE_SHARDED_GREEDY_DECODE=1 python3 -m sglang.launch_server --model-path openai/gpt-oss-120b --tp-size 2
+```
+
+To roll back, restart with `SGLANG_ENABLE_SHARDED_GREEDY_DECODE=0`. CUDA, CPU and TP1 retain the baseline. Eligible HIP configurations require TP greater than one, contiguous vocabulary ranges without added-vocabulary interleaving, ordinary generation without speculative decoding or DP-attention logits exchange, and the built-in sampler with Torch's greedy first-index/first-NaN contract. An active AITER greedy sampler with a different contract uses full logits; `SGLANG_DISABLE_AITER_GREEDY_SAMPLE=1` selects the Torch contract before startup.
+
+After plugin initialization and before graph capture, all TP ranks agree once on eligibility. Any installed sampling or forward observer, including an inactive observer, selects full logits for that configuration. Watermarks, custom samplers, UOCR graph-token sampling, NaN checks, sanitization, asynchronous assertions and logits tracing also select full logits. Register observers before startup; later registration is refused when deferred decode is active. With deferral disabled, observer registration remains available.
+
+Each batch uses candidates only for greedy sampling without logprobs, penalties, grammar, logit bias, custom logit processing or sampling masks. Consumers that need full logits resolve the shard on every TP rank; rank-local debug dumps label the shard with its vocabulary layout. Softcap tests assert exact token IDs, but softcap models have not been validated end to end. Historical performance evidence is limited to the gpt-oss-120b workload on gfx1250 with TP2; TP4 and TP8 are pending validation.
 
 ## NPU (Ascend)
 

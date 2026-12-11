@@ -1766,7 +1766,7 @@ class _SGLangPlugin(_FrameworkPlugin):
             return None
 
         if isinstance(value, self.LogitsProcessorOutput):
-            return {"next_token_logits": value.next_token_logits}
+            return value.logits_for_dump()
         if isinstance(value, self.ForwardBatch):
             if skip_forward_batch:
                 return {}

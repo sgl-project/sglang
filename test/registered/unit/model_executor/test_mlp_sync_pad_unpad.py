@@ -17,7 +17,11 @@ import torch
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from sglang.srt.managers.scheduler_components.dp_attn import MLPSyncBatchInfo
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -46,8 +50,8 @@ def _mock_model_runner(seq_len_fill_value: int = 1) -> MagicMock:
     return runner
 
 
-def _logits_output(num_rows: int) -> SimpleNamespace:
-    return SimpleNamespace(
+def _logits_output(num_rows: int) -> LogitsProcessorOutput:
+    return LogitsProcessorOutput(
         next_token_logits=torch.randn(num_rows, 16),
         hidden_states=None,
         mm_input_embeds=None,

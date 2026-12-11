@@ -727,6 +727,8 @@ class GptOssModel(nn.Module):
 
 
 class GptOssForCausalLM(nn.Module):
+    # The top-level forward returns logits without applying global-token mutators.
+    supports_deferred_decode_logits = True
     fall_back_to_pt_during_load = False
 
     _lora_pattern_moe = re.compile(

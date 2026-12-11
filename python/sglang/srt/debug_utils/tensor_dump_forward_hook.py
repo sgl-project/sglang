@@ -56,7 +56,18 @@ class TensorDumper:
         elif isinstance(tensor_item, torch.Tensor):
             self._current_tensors[name] = tensor_item.cpu()
         elif isinstance(tensor_item, LogitsProcessorOutput):
-            self._current_tensors[name] = tensor_item.next_token_logits.cpu()
+            values = tensor_item.logits_for_dump()
+            if tensor_item.next_token_logits_shard is None:
+                logits = values["next_token_logits"]
+                self._current_tensors[name] = (
+                    logits.cpu() if logits is not None else None
+                )
+            else:
+                for key, value in values.items():
+                    if key != "next_token_logits":
+                        self._current_tensors[name + "." + key] = (
+                            value.cpu() if isinstance(value, torch.Tensor) else value
+                        )
         elif isinstance(tensor_item, ForwardBatch):
             self._current_tensors[name + ".forward_batch_info.input_ids"] = (
                 tensor_item.input_ids.cpu()

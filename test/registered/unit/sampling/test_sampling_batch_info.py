@@ -231,7 +231,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
         ):
             verify_logits, _ = step.adjust(
                 SimpleNamespace(
-                    next_token_logits=logits, gather_vocab_shard=lambda: logits
+                    next_token_logits=logits, resolve_next_token_logits=lambda: logits
                 ),
                 host_tree=SimpleNamespace(
                     uncommitted_output_ids=lambda pending: uncommitted_output_ids

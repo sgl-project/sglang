@@ -76,6 +76,7 @@ _Accept = TypeVar("_Accept", bound=VerifyAccept)
 class SamplingPipeline(msgspec.Struct, frozen=True):
     sampler: Sampler
     watermark: Optional[WatermarkEngine]
+    sharded_greedy_allowed: bool = False
 
     def sample(
         self,
@@ -95,9 +96,31 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         append, read by the custom logit processors.
         """
         sampling_info = forward_batch.sampling_info
-        maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         if observer is not None and not observer.is_active(sampling_info):
             observer = None
+        deferred = logits_output.next_token_logits_deferred_processor
+        if deferred is not None:
+            facts = sampling_info.facts
+            eligible = (
+                self.sharded_greedy_allowed
+                and facts.all_greedy
+                # No stage edits the logits, so the sharded argmax sees what the
+                # sampler would (the sanitize stage is part of `edits_logits`).
+                and not facts.edits_logits
+                and not forward_batch.return_logprob
+                and sampling_info.sampling_mask_batch_indices is None
+            )
+            if eligible:
+                next_token_ids = deferred.deferred_argmax(
+                    logits_output.next_token_logits_shard, torch_compatible=True
+                )
+                self.sampler._sync_token_ids_across_tp(next_token_ids, sampling_info)
+                logits_output.next_token_logits_deferred_processor = None
+                logits_output.next_token_logits = None
+                logits_output.next_token_logits_shard = None
+                return next_token_ids
+            logits_output.resolve_next_token_logits()
+        maybe_detect_nan(logits_output.next_token_logits, "sampler: model logits")
         observer_state = _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=observer
         )
@@ -168,6 +191,7 @@ class SamplingPipeline(msgspec.Struct, frozen=True):
         """The requested tokens' logprobs, without sampling or the watermark."""
         if not forward_batch.token_ids_logprobs:
             return
+        logits_output.resolve_next_token_logits()
         sampling_info = forward_batch.sampling_info
         _adjust_before_watermark(
             logits_output.next_token_logits, sampling_info, observer=None
@@ -238,7 +262,7 @@ class VerifyStep(msgspec.Struct, frozen=True):
         logits, sampling_info = logits_output.next_token_logits, batch.sampling_info
         if facts.edits_logits and not batch.forward_mode.is_idle():
             logits, sampling_info = self._run_stages(
-                logits_output.gather_vocab_shard(),
+                logits_output.resolve_next_token_logits(),
                 grammar_mask=grammar_mask,
                 uncommitted_output_ids=uncommitted_output_ids,
             )

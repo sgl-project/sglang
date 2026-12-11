@@ -147,6 +147,41 @@ def _runtime_optimized_vocab_shards_enabled() -> bool:
     return envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
 
 
+def configure_deferred_decode_logits(model: nn.Module, *, enabled: bool = True) -> bool:
+    """Bind the explicit top-level output contract; subclasses must opt in again."""
+    capable = type(model).__dict__.get("supports_deferred_decode_logits", False) is True
+    any_enabled = False
+    for module in model.modules():
+        if isinstance(module, LogitsProcessor):
+            module.defer_decode_gather = (
+                capable and enabled and module.defer_decode_gather_available
+            )
+            any_enabled |= module.defer_decode_gather
+    return any_enabled
+
+
+def initialize_deferred_decode_logits(model: nn.Module, *, local_allowed: bool) -> bool:
+    """Agree once before graph capture; only broadcast batch facts vary per step."""
+    locally_enabled = (
+        configure_deferred_decode_logits(model) if local_allowed else False
+    )
+    allowed = locally_enabled
+    parallel = get_parallel()
+    # Run on every HIP TP rank even if its local option/model is ineligible.
+    # A local option or installed plugin must never select a different collective.
+    if is_hip() and parallel.tp_size > 1:
+        agreement = torch.tensor([allowed], dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(
+            agreement,
+            op=torch.distributed.ReduceOp.MIN,
+            group=parallel.tp_group.cpu_group,
+        )
+        allowed = bool(agreement.item())
+    if locally_enabled and not allowed:
+        configure_deferred_decode_logits(model, enabled=False)
+    return allowed
+
+
 # Target-verify logits formats a graph runner captures for a sharded-verify processor.
 VERIFY_VOCAB_SHARDS = "vocab_shards"
 VERIFY_FULL_LOGITS = "full_logits"
@@ -253,8 +288,12 @@ class RequestCustomizedInfo(_TypedCustomizedInfo):
 class LogitsProcessorOutput:
     ## Part 1: This part will be assigned in python/sglang/srt/layers/logits_processor.py::LogitsProcessor
     # The logits of the next tokens.       shape: [#seq, vocab_size]
-    # Can be None for certain prefill-only requests (e.g., multi-item scoring) that don't need next token generation
+    # None for prefill-only requests, while deferred, or after deferred sampling.
     next_token_logits: Optional[torch.Tensor]
+    # Deferred decode vocabulary storage; ordinary logits stay None until resolved.
+    next_token_logits_shard: Optional[torch.Tensor] = dataclasses.field(
+        default=None, kw_only=True
+    )
     # Used by speculative decoding (EAGLE)
     # The last hidden layers
     hidden_states: Optional[torch.Tensor] = None
@@ -264,6 +303,8 @@ class LogitsProcessorOutput:
     # When set, next_token_logits is this rank's [#seq, V / tp] vocabulary shard,
     # laid out as this VocabShard describes.
     next_token_logits_vocab_shard: Optional[Any] = None
+    # Decode graph output stays local until SamplingPipeline reduces or gathers it.
+    next_token_logits_deferred_processor: Optional["LogitsProcessor"] = None
 
     # Post-norm last-layer hidden states of every token, kept under full capture
     # when `hidden_states` holds the aux hidden states
@@ -357,9 +398,15 @@ class LogitsProcessorOutput:
             ready.record()
         self.customized_info = owned
 
-    def gather_vocab_shard(self) -> torch.Tensor:
-        """Replace a vocabulary shard of `next_token_logits` with the full FP32
-        logits, gathered over the TP group; returns `next_token_logits`."""
+    def resolve_next_token_logits(self) -> Optional[torch.Tensor]:
+        """Resolve full logits. Collective callers must run on every TP rank."""
+        deferred = self.next_token_logits_deferred_processor
+        if deferred is not None:
+            self.next_token_logits = deferred.finish_deferred_gather(
+                self.next_token_logits_shard
+            )
+            self.next_token_logits_shard = None
+            self.next_token_logits_deferred_processor = None
         shard = self.next_token_logits_vocab_shard
         if shard is not None:
             from sglang.srt.speculative.sharded_verify import gather_full_logits
@@ -369,6 +416,32 @@ class LogitsProcessorOutput:
             )
             self.next_token_logits_vocab_shard = None
         return self.next_token_logits
+
+    def gather_vocab_shard(self) -> Optional[torch.Tensor]:
+        """Compatibility alias; new consumers use resolve_next_token_logits."""
+        return self.resolve_next_token_logits()
+
+    def logits_for_dump(self) -> dict:
+        """Describe local storage without initiating a rank-local collective."""
+        result = {"next_token_logits": self.next_token_logits}
+        if self.next_token_logits_shard is not None:
+            group = get_parallel().tp_group
+            width = self.next_token_logits_shard.shape[1]
+            result["next_token_logits_shard"] = self.next_token_logits_shard
+            # Contiguous padded ranges: only clamp(vocab_size - offset, 0, width)
+            # columns are real vocabulary; remaining columns are padding.
+            offset = group.rank_in_group * width
+            vocab = self.next_token_logits_deferred_processor.vocab_size
+            result["next_token_logits_shard_layout"] = {
+                "valid_width": max(0, min(width, vocab - offset)),
+                "tp_rank": group.rank_in_group,
+                "tp_size": group.world_size,
+                "column_offset": offset,
+                "padded_width": width,
+                "vocab_size": self.next_token_logits_deferred_processor.vocab_size,
+                "logit_softcap": self.next_token_logits_deferred_processor.final_logit_softcapping,
+            }
+        return result
 
     def finalize_input_logprobs(
         self, keep_top_logprob_spans: Optional[Sequence[bool]] = None
@@ -473,6 +546,7 @@ class LogitsMetadata:
 
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
+    decode_deferred_gather: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -689,6 +763,19 @@ class LogitsProcessor(nn.Module):
             self.final_logit_softcapping = None
 
         self.return_full_logits = return_full_logits
+        self.defer_decode_gather_available = (
+            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
+            # The consuming sampler's numerical contract is agreed at startup.
+            and is_hip()
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_tp_lm_head_all_to_all
+            and not return_full_logits
+            and get_spec().speculative_algorithm is None
+        )
+        # Bind authorization from the top-level producing model before graph init.
+        self.defer_decode_gather = False
         features = get_exec().features
         self.keep_last_hidden_states = features.aux_hidden_state_capture is not None
         # Capture-only mode: how many layers the model must capture, when
@@ -942,7 +1029,15 @@ class LogitsProcessor(nn.Module):
 
             # Decode mode or extend mode without return_logprob.
             return LogitsProcessorOutput(
-                next_token_logits=sampled_logits,
+                next_token_logits=None
+                if logits_metadata.decode_deferred_gather
+                else sampled_logits,
+                next_token_logits_shard=sampled_logits
+                if logits_metadata.decode_deferred_gather
+                else None,
+                next_token_logits_deferred_processor=(
+                    self if logits_metadata.decode_deferred_gather else None
+                ),
                 hidden_states=hidden_states_to_store,
                 last_hidden_states=last_hidden_states_to_store,
                 mm_input_embeds=logits_metadata.mm_input_embeds,
@@ -1504,6 +1599,10 @@ class LogitsProcessor(nn.Module):
 
         apply_logit_scale(logits, self.logit_scale)
 
+        if self._can_defer_decode_gather(logits, lm_head, logits_metadata):
+            logits_metadata.decode_deferred_gather = True
+            return logits
+
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -1586,6 +1685,30 @@ class LogitsProcessor(nn.Module):
 
         return logits
 
+    def _can_defer_decode_gather(
+        self,
+        logits: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> bool:
+        # Added-vocabulary layouts interleave original and added ranges across
+        # ranks. The candidate helper requires one contiguous range per rank.
+        # Candidate indices travel as fp32, including the empty-shard sentinel.
+        return (
+            self.defer_decode_gather
+            and logits_metadata.forward_mode.is_decode()
+            and self.beam_trie_output_head is None
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+            and logits.is_cuda
+            and not (_is_npu or _is_cpu)
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and logits.ndim == 2
+            and logits.stride(1) == 1
+            and 0 < self.vocab_size < 2**24
+            and lm_head.num_embeddings_padded < 2**24
+        )
+
     def _can_gather_softcap_fused(
         self,
         logits: torch.Tensor,
@@ -1641,12 +1764,14 @@ class LogitsProcessor(nn.Module):
         # full-width call (the prefill logits).
         return self._logits_gatherer(logits)[:, : self.vocab_size].float()
 
-    def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
+    def deferred_argmax(
+        self, logits: torch.Tensor, *, torch_compatible: bool = False
+    ) -> torch.Tensor:
+        """Full-logits ``argmax`` from a deferred vocab shard; ties resolve to
         the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
         group = get_parallel().tp_group
         num_tokens = logits.shape[0]
-        local = self.deferred_local_argmax(logits)
+        local = self.deferred_local_argmax(logits, torch_compatible=torch_compatible)
         if self.use_row_gather and num_tokens % 2 == 0 and local.is_contiguous():
             gathered = (
                 row_gather(group)
@@ -1661,11 +1786,13 @@ class LogitsProcessor(nn.Module):
             )
             group.all_gather_into_tensor(gathered.view(-1, 2), local)
         if is_hip():
-            return merge_row_argmax_shards(gathered)
+            return merge_row_argmax_shards(gathered, torch_compatible=torch_compatible)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
 
-    def deferred_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+    def deferred_local_argmax(
+        self, logits: torch.Tensor, *, torch_compatible: bool = False
+    ) -> torch.Tensor:
         """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]
         (the (softcapped) max, its global vocab index)."""
         group = get_parallel().tp_group
@@ -1673,7 +1800,11 @@ class LogitsProcessor(nn.Module):
         col_offset = group.rank_in_group * shard_width
         valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
         return softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
+            logits,
+            self.final_logit_softcapping,
+            valid_width,
+            col_offset,
+            torch_compatible=torch_compatible,
         )
 
     def _gather_softcap_fused(
