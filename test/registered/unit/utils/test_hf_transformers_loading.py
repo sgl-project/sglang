@@ -17,7 +17,12 @@ from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
-from transformers import CLIPImageProcessor, LlavaProcessor, PreTrainedTokenizerFast
+from transformers import (
+    CLIPImageProcessor,
+    LlavaProcessor,
+    PreTrainedTokenizerFast,
+    WhisperFeatureExtractor,
+)
 
 from sglang.srt.hf_transformers import (
     get_config,
@@ -202,6 +207,26 @@ class TestHFTransformersLoading(unittest.TestCase):
                 return_dict=False,
             ),
             [5, 2],
+        )
+
+    def test_qwen3_asr_loads_the_processor_chat_template(self):
+        self.write_config({"model_type": "qwen3_asr"})
+        tokenizer = self.make_tokenizer()
+        template = tokenizer.chat_template
+        tokenizer.chat_template = None
+        tokenizer.save_pretrained(self.model_path)
+        WhisperFeatureExtractor().save_pretrained(self.model_path)
+        Path(self.model_path, "chat_template.json").write_text(
+            json.dumps({"chat_template": template})
+        )
+
+        processor = get_processor(self.model_path, local_files_only=True)
+        self.assertEqual(processor.chat_template, template)
+        self.assertEqual(
+            processor.apply_chat_template(
+                [{"role": "user", "content": "hello world"}], tokenize=False
+            ),
+            "hello world<eos>",
         )
 
     def test_processor_loading_preserves_image_tokens_and_backend(self):
