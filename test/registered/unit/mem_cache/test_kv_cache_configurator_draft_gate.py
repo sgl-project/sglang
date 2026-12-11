@@ -47,13 +47,11 @@ from sglang.srt.mem_cache.base_prefix_cache import DecLockRefParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
-from sglang.srt.mem_cache.kv.decl import WindowLifetime
+from sglang.srt.mem_cache.kv.decl import MHAGeometry, MLAGeometry, WindowLifetime
 from sglang.srt.mem_cache.kv.layout.mha import DraftMHAView, MHASubPoolSpec
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.layout.fused_draft import (
-    DenseDraftRegion,
     FusedDraftPlacement,
-    MLADraftRegion,
 )
 from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -161,26 +159,30 @@ class TestDraftBindingDispatch(CustomTestCase):
     def _swa_allocator(
         self,
         *,
-        with_draft_region: bool,
+        with_draft_part: bool,
         n_full=32,
         n_swa=16,
         kv_dtype=torch.bfloat16,
         window_draft=False,
     ):
         store_dtype = store_dtype_for(kv_dtype)
-        region = (
-            DenseDraftRegion(
-                lane_num=1,
-                head_num=1,
-                head_dim=16,
-                store_dtype=store_dtype,
-                kv_dtype=kv_dtype,
+        # A window draft's part rides in the swa sub-pool instead.
+        host = "swa" if window_draft else "full"
+        placement = (
+            FusedDraftPlacement.from_counts(
+                counts={host: [1]},
+                geometries={
+                    host: MHAGeometry(
+                        head_num=1, head_dim=16, v_head_dim=16, kv_cache_dtype=kv_dtype
+                    )
+                },
+                # These pools name their window sub-pool `swa`.
+                lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
             )
-            if with_draft_region
+            if with_draft_part
             else None
         )
-        # A window draft's region rides in the swa sub-pool instead.
-        host = "swa" if window_draft else "full"
+        part = None if placement is None else placement.parts[host]
         full_spec = MHASubPoolSpec(
             name="full",
             layer_num=2,
@@ -188,7 +190,7 @@ class TestDraftBindingDispatch(CustomTestCase):
             head_dim=8,
             store_dtype=store_dtype,
             grow_direction="down",
-            draft_region=region if host == "full" else None,
+            draft_part=part if host == "full" else None,
         )
         swa_spec = MHASubPoolSpec(
             name="swa",
@@ -197,19 +199,9 @@ class TestDraftBindingDispatch(CustomTestCase):
             head_dim=8,
             store_dtype=store_dtype,
             grow_direction="up",
-            draft_region=region if host == "swa" else None,
+            draft_part=part if host == "swa" else None,
         )
         total = n_full * full_spec.entry_bytes() + n_swa * swa_spec.entry_bytes()
-        placement = (
-            FusedDraftPlacement.from_counts(
-                counts={host: [1]},
-                regions={host: region},
-                # These pools name their window sub-pool `swa`.
-                lifetimes={"swa": WindowLifetime(window=_SWA_WINDOW)},
-            )
-            if region is not None
-            else None
-        )
         pool = arena_of(
             total_bytes=total,
             sub_pool_specs=[full_spec, swa_spec],
@@ -327,7 +319,7 @@ class TestDraftBindingDispatch(CustomTestCase):
             SpeculativeAlgorithm.DSPARK,
         ):
             with self.subTest(algorithm=algorithm.name):
-                alloc = self._swa_allocator(with_draft_region=False)
+                alloc = self._swa_allocator(with_draft_part=False)
                 with self.assertRaisesRegex(
                     ValueError, "must declare the draft payload"
                 ):
@@ -339,7 +331,7 @@ class TestDraftBindingDispatch(CustomTestCase):
 
     def test_a_draft_with_a_region_binds_the_fused_pool(self):
         """Supported draft algorithms bind the placement priced by the target."""
-        alloc = self._swa_allocator(with_draft_region=True)
+        alloc = self._swa_allocator(with_draft_part=True)
         for algorithm in (SpeculativeAlgorithm.EAGLE3, SpeculativeAlgorithm.DSPARK):
             pools = self._run(
                 algorithm=algorithm,
@@ -354,7 +346,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         a draft resolving the target's fp8 binds a pool that casts to it, and
         one resolving another dtype refuses instead of reading the rows as
         that dtype."""
-        bf16 = self._swa_allocator(with_draft_region=True)
+        bf16 = self._swa_allocator(with_draft_part=True)
         with self.assertRaisesRegex(ValueError, "speculative-draft-kv-cache-dtype"):
             self._run(
                 algorithm=SpeculativeAlgorithm.EAGLE3,
@@ -363,7 +355,7 @@ class TestDraftBindingDispatch(CustomTestCase):
                 kv_dtype=torch.float8_e4m3fn,
             )
         alloc = self._swa_allocator(
-            with_draft_region=True, kv_dtype=torch.float8_e4m3fn
+            with_draft_part=True, kv_dtype=torch.float8_e4m3fn
         )
         pools = self._run(
             algorithm=SpeculativeAlgorithm.EAGLE3,
@@ -384,15 +376,11 @@ class TestDraftBindingDispatch(CustomTestCase):
     def test_a_draft_kv_dtype_unlike_its_latent_part_refuses_to_bind(self):
         """A latent part is checked like a dense one: binding compares the
         draft's resolved KV dtype with the dtype the part declares."""
-        region = MLADraftRegion(
-            lane_num=1,
-            kv_lora_rank=16,
-            qk_rope_head_dim=8,
-            store_dtype=torch.uint8,
-            kv_dtype=torch.float8_e4m3fn,
+        latent = MLAGeometry(
+            kv_lora_rank=16, qk_rope_head_dim=8, kv_cache_dtype=torch.float8_e4m3fn
         )
         placement = FusedDraftPlacement.from_counts(
-            counts={"full": [1]}, regions={"full": region}
+            counts={"full": [1]}, geometries={"full": latent}
         )
         alloc = SimpleNamespace(plan=SimpleNamespace(fused_draft=placement))
         cfg = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
@@ -408,7 +396,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         private table narrowing WHICH pages the draft reads) while the KV
         itself stays fused: the fused arm must build that table instead of
         refusing the None."""
-        alloc = self._swa_allocator(with_draft_region=True)
+        alloc = self._swa_allocator(with_draft_part=True)
         pools = self._run(
             algorithm=SpeculativeAlgorithm.DFLASH,
             alloc=alloc,
@@ -423,7 +411,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         the swa sub-pool, so its pool routes that layer to the swa sub-pool's
         view (the backends read the window through the router), with no full
         side at all."""
-        alloc = self._swa_allocator(with_draft_region=True, window_draft=True)
+        alloc = self._swa_allocator(with_draft_part=True, window_draft=True)
         with patch.object(unified_draft_pool, "draft_swa_layer_ids", return_value=(0,)):
             pools = self._run(
                 algorithm=SpeculativeAlgorithm.EAGLE3,
@@ -442,7 +430,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         re-deriving the kind from the clipped config bound the wrong side and
         died on the lane-count assert (an Inkling MTP head, depth 2).
         A runner holding only swa lanes binds swa, whatever the config says."""
-        alloc = self._swa_allocator(with_draft_region=True, window_draft=True)
+        alloc = self._swa_allocator(with_draft_part=True, window_draft=True)
         # The clipped config: this runner's layer is NOT listed as a window layer.
         with patch.object(unified_draft_pool, "draft_swa_layer_ids", return_value=()):
             pools = self._run(
@@ -460,7 +448,7 @@ class TestDraftBindingDispatch(CustomTestCase):
         self.assertTrue(pool.requires_physical_write_loc)
 
     def _bound_draft_pool(self, *, window_draft: bool):
-        alloc = self._swa_allocator(with_draft_region=True, window_draft=window_draft)
+        alloc = self._swa_allocator(with_draft_part=True, window_draft=window_draft)
         window_ids = (0,) if window_draft else ()
         with patch.object(
             unified_draft_pool, "draft_swa_layer_ids", return_value=window_ids
