@@ -139,7 +139,10 @@ from sglang.srt.model_executor.runner_utils.forked_metadata_prep import (
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
-from sglang.srt.model_executor.runner_utils.shared_read_event import make_external_event
+from sglang.srt.model_executor.runner_utils.shared_read_event import (
+    kv_canary_reads_shared_tables_late,
+    make_external_event,
+)
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.utils import empty_context, get_available_gpu_memory
@@ -803,6 +806,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _publish_read_done(self, in_graph: bool):
         """Hand the scheduler's WAR barrier the event marking this phase's
         shared-buffer reads as done."""
+        if kv_canary_reads_shared_tables_late():
+            self.model_runner.shared_read_done_event = None
+            return
         if in_graph:
             # Reads end at the in-graph marker: wire it through, don't re-record.
             self.model_runner.shared_read_done_event = self.in_graph_metadata_prep_done

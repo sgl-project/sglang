@@ -23,7 +23,7 @@ import torch
 
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_observability, publish, reset_context
 from sglang.srt.sampling import sampling_params_pool as sp_pool
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import eagle_draft_cuda_graph_runner as draft_graph
@@ -311,6 +311,31 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
                     self.assertEqual(order, ["replay", "event"])
                 else:
                     self.assertEqual(order, ["replay"])
+
+    def test_kv_canary_withholds_every_shared_read_end(self):
+        """The KV canary reads the request table inside the forward, after any
+        declared read end, so draft extend must leave the coarse barrier."""
+        for declared in (SharedReadEnds.PRE_REPLAY, SharedReadEnds.IN_REPLAY):
+            with (
+                self.subTest(declared=declared),
+                get_observability().override(kv_canary="log"),
+            ):
+                runner, forward_batch, select_index = _extend_runner(1)
+                runner._runtime_optimization = True
+                runner._pd_reuse_needs_full_replay = False
+                runner.in_graph_metadata_prep_done = object()
+                runner.draft_extend_attn_backend.shared_read_ends = lambda fm: declared
+                runner.device_module = SimpleNamespace(
+                    Event=lambda: SimpleNamespace(record=lambda: None)
+                )
+                runner.kv_reuse_guard = None
+                out = SimpleNamespace(
+                    next_token_logits=torch.zeros((2, 4)),
+                    hidden_states=torch.zeros((2, 2)),
+                )
+                runner._replay_graph = lambda key, fb: out
+                runner.execute(forward_batch, select_index)
+                self.assertIsNone(runner.model_runner.shared_read_done_event)
 
     def test_padded_replay_keeps_seq_lens_sum_consistent(self):
         # raw_bs=2 < CAPTURE_BS=4: the batch is padded with fake rows of length

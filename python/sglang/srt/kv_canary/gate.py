@@ -1,0 +1,196 @@
+"""Configurations the KV canary cannot check yet, refused at startup by name.
+
+The canary checks the labels its own passes and copy paths keep in step with
+the KV. A feature that writes, moves or transfers KV around them would report
+false violations or index past the label buffers, so it is refused instead.
+The first check runs when the canary is installed, the second once the
+scheduler has built the prefix cache.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Optional
+
+import msgspec
+
+from sglang.srt.environ import envs
+from sglang.srt.kv_canary.pool_patcher.api import has_pool_attacher
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_spec,
+)
+
+if TYPE_CHECKING:
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+
+# The speculative algorithms whose draft forwards run inside the canary bracket.
+_BRACKETED_SPEC_ALGORITHMS = frozenset({"EAGLE", "EAGLE3", "STANDALONE"})
+
+
+class CanaryGateConfig(msgspec.Struct, frozen=True, kw_only=True):
+    enable_unified_memory: bool = False
+    enable_hierarchical_cache: bool = False
+    dcp_size: int = 1
+    enable_kv_cache_sharding: bool = False
+    enable_nvidia_megakernel: bool = False
+    speculative_algorithm: Optional[str] = None
+    speculative_eagle_topk: Optional[int] = None
+    enable_multi_layer_eagle: bool = False
+    disaggregation_mode: str = "null"
+    decode_retraction_backup: Optional[str] = None
+    decode_host_receive_threshold: float = 1.0
+    disagg_staging_buffer: bool = False
+
+    @classmethod
+    def from_runtime(cls) -> CanaryGateConfig:
+        spec = get_spec()
+        disagg = get_disagg()
+        return cls(
+            enable_unified_memory=get_memory().enable_unified_memory,
+            enable_hierarchical_cache=get_memory().enable_hierarchical_cache,
+            dcp_size=get_parallel().dcp_size,
+            enable_kv_cache_sharding=get_parallel().enable_kv_cache_sharding,
+            enable_nvidia_megakernel=get_exec().kernel.enable_nvidia_megakernel,
+            speculative_algorithm=spec.speculative_algorithm,
+            speculative_eagle_topk=spec.speculative_eagle_topk,
+            enable_multi_layer_eagle=spec.enable_multi_layer_eagle,
+            disaggregation_mode=disagg.disaggregation_mode,
+            decode_retraction_backup=disagg.disaggregation_decode_retraction_backup,
+            decode_host_receive_threshold=disagg.disaggregation_decode_host_receive_threshold,
+            disagg_staging_buffer=envs.SGLANG_DISAGG_STAGING_BUFFER.get(),
+        )
+
+
+def refuse_unsupported_at_install(*, pool: object, config: CanaryGateConfig) -> None:
+    _raise_if_any([*_config_refusals(config), *_pool_refusals(pool, config=config)])
+
+
+def refuse_unsupported_at_serving(
+    *, tree_cache: BasePrefixCache, sweep_interval: int
+) -> None:
+    if sweep_interval > 0 and type(tree_cache) is not UnifiedRadixCache:
+        _raise_if_any(
+            [
+                f"--kv-canary-sweep-interval with the {type(tree_cache).__name__} "
+                "prefix cache: the sweep walks only the unified radix cache"
+            ]
+        )
+
+
+def _config_refusals(config: CanaryGateConfig) -> list[str]:
+    reasons = []
+    if config.enable_unified_memory:
+        reasons.append("--enable-unified-memory")
+    if config.enable_hierarchical_cache:
+        reasons.append(
+            "--enable-hierarchical-cache: HiCache copies KV without its labels"
+        )
+    if config.dcp_size > 1:
+        reasons.append("--dcp-size > 1")
+    if config.enable_kv_cache_sharding:
+        reasons.append("--enable-kv-cache-sharding")
+    if config.enable_nvidia_megakernel:
+        reasons.append("--enable-nvidia-megakernel: its kernels write KV unchecked")
+    reasons += _spec_refusals(config)
+    reasons += _pd_refusals(config)
+    return reasons
+
+
+def _spec_refusals(config: CanaryGateConfig) -> list[str]:
+    algorithm = config.speculative_algorithm
+    if algorithm is None:
+        return []
+    reasons = []
+    if algorithm not in _BRACKETED_SPEC_ALGORITHMS:
+        reasons.append(
+            f"--speculative-algorithm {algorithm}: its draft writes KV unchecked"
+        )
+    if config.enable_multi_layer_eagle:
+        reasons.append(
+            "--enable-multi-layer-eagle: its draft forwards write KV unchecked"
+        )
+    if (config.speculative_eagle_topk or 1) > 1:
+        reasons.append(
+            "--speculative-eagle-topk > 1: tree drafting moves accepted KV "
+            "without its labels"
+        )
+    if config.disaggregation_mode != "null":
+        reasons.append("speculative decoding with PD disaggregation")
+    return reasons
+
+
+def _pd_refusals(config: CanaryGateConfig) -> list[str]:
+    reasons = []
+    if config.disaggregation_mode == "null":
+        return reasons
+    if config.disagg_staging_buffer:
+        reasons.append("SGLANG_DISAGG_STAGING_BUFFER: the staging copy drops labels")
+    if config.disaggregation_mode != "decode":
+        return reasons
+    if config.decode_host_receive_threshold < 1:
+        reasons.append(
+            "--disaggregation-decode-host-receive-threshold < 1: a host receive "
+            "drops labels"
+        )
+    # Left unset, the backup is inferred as cpu_tensor while the canary is on.
+    if config.decode_retraction_backup == "host_pool":
+        reasons.append(
+            "--disaggregation-decode-retraction-backup host_pool: the host pool "
+            "restores KV without its labels; use cpu_tensor"
+        )
+    return reasons
+
+
+def _pool_refusals(pool: object, *, config: CanaryGateConfig) -> list[str]:
+    if config.enable_unified_memory:
+        return []
+    if not has_pool_attacher(pool):
+        return [f"the {type(pool).__name__} KV pool"]
+    if isinstance(pool, DeepSeekV4TokenToKVPool):
+        if (
+            config.disaggregation_mode == "decode"
+            and config.decode_retraction_backup != "none"
+        ):
+            return [
+                "DeepSeek-V4 with PD decode retraction; pass "
+                "--disaggregation-decode-retraction-backup none"
+            ]
+        return []
+    if isinstance(pool, SWAKVPool):
+        if pool.swa_req_ring_size is not None or pool.request_window is not None:
+            return ["a per-request sliding-window ring"]
+        return [
+            *_window_sub_pool_refusals(pool.full_kv_pool),
+            *_window_sub_pool_refusals(pool.swa_kv_pool),
+        ]
+    if isinstance(pool, MHATokenToKVPool):
+        return _layout_refusals(pool)
+    return []
+
+
+def _window_sub_pool_refusals(sub_pool: object) -> list[str]:
+    if not isinstance(sub_pool, MHATokenToKVPool):
+        return [f"sliding-window attention over the {type(sub_pool).__name__} pool"]
+    return _layout_refusals(sub_pool)
+
+
+def _layout_refusals(pool: MHATokenToKVPool) -> list[str]:
+    # The labels are indexed per token slot; HND and 5-D rows are not.
+    if pool.kv_cache_layout != "nhd":
+        return [f"the {pool.kv_cache_layout} KV cache layout"]
+    return []
+
+
+def _raise_if_any(reasons: list[str]) -> None:
+    if reasons:
+        raise ValueError(
+            "--kv-canary cannot check this configuration yet; run without "
+            "--kv-canary, or without: " + "; ".join(reasons)
+        )

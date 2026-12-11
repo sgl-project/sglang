@@ -6,7 +6,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-from sglang.srt.runtime_context import get_memory
+from sglang.srt.runtime_context import get_memory, get_observability
 from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
@@ -22,11 +22,19 @@ def make_external_event(device_module) -> Optional[torch.cuda.Event]:
         return None
 
 
+def kv_canary_reads_shared_tables_late() -> bool:
+    # The KV canary reads the request table inside the forward, after every read
+    # end a backend declares, so a runner publishes none and the barrier is coarse.
+    return get_observability().kv_canary != "none"
+
+
 def maybe_publish_prefill_shared_read_done(
     model_runner, shared_read_ends: SharedReadEnds, device_module
 ) -> None:
     """Publish prefill read-done at the resolved pre-replay boundary."""
     if shared_read_ends is not SharedReadEnds.PRE_REPLAY:
+        return
+    if kv_canary_reads_shared_tables_late():
         return
     if not model_runner.spec_algorithm.supports_prefill_shared_read_done():
         return
