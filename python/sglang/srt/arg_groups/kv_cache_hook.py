@@ -706,9 +706,17 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             "pipeline parallelism (whole-envelope transfer has no per-layer "
             "entries to subset)."
         )
-        assert cfg.speculative_algorithm is None, (
-            "--enable-unified-memory with PD disaggregation does not support "
-            "speculative decoding."
+        assert cfg.speculative_algorithm is None or (
+            cfg.disaggregation_transfer_backend == "mooncake"
+            and get_platform().is_cuda
+            and cfg.speculative_algorithm == "DFLASH"
+            and cfg.speculative_draft_attention_backend in ("trtllm_mha", "fa4")
+        ), (
+            "--enable-unified-memory with PD disaggregation supports speculative "
+            "decoding only for DFLASH on CUDA with the Mooncake transfer backend "
+            "and --speculative-draft-attention-backend trtllm_mha or fa4; every "
+            "draft layer must also share the target's sliding-window sub-pools, "
+            "which KV pool planning checks."
         )
         # This flag also selects decode's non-blocking metadata readback, which
         # records a receive as in flight before its destination is published.
@@ -1059,8 +1067,8 @@ def handle_page_major_kv_layout(server_args: Any):
     # runner is configured (`draft_rows_refusal`), not here.
     # The Mamba/KDA state is stored in envelope-strided views; only
     # stride-audited kernels may read it (Stage 4 audit, per slot):
-    # - decode: triton; flashinfer (recurrent_kda compiles the state slot
-    #   stride as a free int64); helion (specializes KDA state strides 0-3
+    # - decode: triton; flashinfer (KDA's recurrent_kda uses 32-bit slot
+    #   offsets, so KDAAttnBackend rejects a pool past 2**31 elements); helion (specializes KDA state strides 0-3
     #   and rejects a non-unit innermost stride); cutedsl (KDA fused sigmoid-
     #   gating update is stride-safe) on KDA-hybrid models only.
     # - prefill: triton; flashinfer (GDN gathers/scatters contiguous state);

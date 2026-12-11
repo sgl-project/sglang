@@ -211,6 +211,10 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
 
 
 _is_hip = is_hip()
+# Window bands discard older slots; only these backends honor window_left.
+_WINDOW_DRAFT_BACKENDS = ("trtllm_mha", "fa4")
+# Block-scaled KV dtypes stay on the full band.
+_PLAIN_KV_DTYPES = ("auto", "bf16", "bfloat16", "fp8_e4m3", "fp8_e5m2")
 
 
 def _get_dsv4_compress_state_dtypes() -> tuple[torch.dtype, torch.dtype]:
@@ -1440,28 +1444,21 @@ class KVCacheConfigurator:
             swa_v_head_dim=mc.swa_v_head_dim,
         )
 
-    def _unified_host_names(self) -> tuple:
-        """The sub-pools this runner's unified plan holds, by name, owner first."""
-        from sglang.srt.mem_cache.kv.plan import sub_pool_names
+    def _placement_context(self):
+        """What the fused-draft placement reads of this runner's unified plan:
+        the lifetimes its layers declare, which name the plan's sub-pools."""
+        from sglang.srt.mem_cache.kv.decl import target_lifetimes
+        from sglang.srt.mem_cache.layout.fused_draft import PlacementContext
 
-        return sub_pool_names(self._kv_layer_decls())
+        return PlacementContext(
+            target_lifetimes=target_lifetimes(self._kv_layer_decls()),
+            dcp_size=get_parallel().attn_dcp_size,
+        )
 
     def _unified_target_windows(self) -> tuple:
         """The windows this runner's layers declare, as the plan names its
         window sub-pools by them."""
-        from sglang.srt.mem_cache.kv.decl import WindowLifetime
-
-        return tuple(
-            sorted(
-                {
-                    part.lifetime.window
-                    for decl in self._kv_layer_decls()
-                    for part in decl.parts
-                    if isinstance(part.lifetime, WindowLifetime)
-                },
-                key=lambda window: WindowLifetime(window=window).retention(),
-            )
-        )
+        return self._placement_context().target_windows
 
     @staticmethod
     def _draft_sliding_layer_window(draft_model_config):
@@ -1479,6 +1476,120 @@ class KVCacheConfigurator:
         model_cls, _ = get_model_architecture(draft_model_config)
         return resolve_sliding_layer_window_size(model_cls, draft_model_config)
 
+    def _all_window_dflash_miss(self, draft_model_config, *, draft_backend):
+        from sglang.srt.mem_cache.layout.fused_draft import WindowMiss
+        from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
+
+        mc = draft_model_config
+        spec = get_spec()
+        parallel = get_parallel()
+        if not get_platform().is_cuda:
+            return WindowMiss(reason="window placement needs CUDA")
+        if not self.spec_algorithm.is_dflash():
+            return WindowMiss(reason="window placement needs DFLASH")
+        if not self._unified_window_and_state()[0]:
+            return WindowMiss(reason="the target has no sliding-window sub-pool")
+        if self.is_hybrid_swa_compress:
+            return WindowMiss(
+                reason="window placement does not support a compressed hybrid-SWA "
+                "target"
+            )
+        if self.use_mla_backend or mc.attention_arch == AttentionArch.MLA:
+            return WindowMiss(reason="window placement does not support MLA")
+        if mc.disable_hybrid_swa_memory:
+            return WindowMiss(reason="hybrid SWA memory is disabled")
+        if spec.speculative_draft_window_size is not None:
+            return WindowMiss(
+                reason="--speculative-draft-window-size="
+                f"{spec.speculative_draft_window_size} is set"
+            )
+        if get_model().kv_cache_dtype not in _PLAIN_KV_DTYPES:
+            return WindowMiss(
+                reason=f"--kv-cache-dtype={get_model().kv_cache_dtype} is not one "
+                f"of {list(_PLAIN_KV_DTYPES)}"
+            )
+        if spec.speculative_draft_kv_cache_dtype not in (None, *_PLAIN_KV_DTYPES):
+            return WindowMiss(
+                reason="--speculative-draft-kv-cache-dtype="
+                f"{spec.speculative_draft_kv_cache_dtype} is not one of "
+                f"{list(_PLAIN_KV_DTYPES)}"
+            )
+        if parallel.attn_dp_enabled:
+            return WindowMiss(reason="attention DP is enabled")
+        if parallel.attn_cp_size != 1:
+            return WindowMiss(reason=f"attention CP size is {parallel.attn_cp_size}")
+        if parallel.attn_dcp_size != 1:
+            return WindowMiss(reason=f"attention DCP size is {parallel.attn_dcp_size}")
+        if draft_backend not in _WINDOW_DRAFT_BACKENDS:
+            return WindowMiss(
+                reason=f"the draft attention backend {draft_backend!r} is not one "
+                f"of {list(_WINDOW_DRAFT_BACKENDS)}"
+            )
+        # DFlashAttention sizes K/V from the regular geometry; a window band
+        # sizes its rows from the swa_* one.
+        if mc.get_swa_num_kv_heads(1) != mc.get_num_kv_heads(1) or (
+            mc.swa_head_dim,
+            mc.swa_v_head_dim,
+        ) != (mc.head_dim, mc.v_head_dim):
+            return WindowMiss(
+                reason="the draft's sliding-window KV geometry differs from its "
+                "regular one"
+            )
+        layer_types = get_dflash_layer_types(mc.hf_config)
+        if layer_types is None:
+            return WindowMiss(
+                reason="the draft declares no layer_types", fixable_by_draft=True
+            )
+        if not len(layer_types) == mc.num_hidden_layers > 0:
+            return WindowMiss(
+                reason=f"the draft declares {len(layer_types)} layer types for "
+                f"{mc.num_hidden_layers} layers",
+                fixable_by_draft=True,
+            )
+        if not all(kind == "sliding_attention" for kind in layer_types):
+            return WindowMiss(
+                reason="not every draft layer declares sliding_attention",
+                fixable_by_draft=True,
+            )
+        return None
+
+    def _draft_window_layers(self, draft_model_config, *, draft_backend) -> tuple:
+        from sglang.srt.mem_cache.layout.fused_draft import (
+            WindowMiss,
+            draft_swa_layer_ids,
+        )
+
+        swa_ids = draft_swa_layer_ids(draft_model_config)
+        if swa_ids:
+            return (
+                swa_ids,
+                self._draft_sliding_layer_window(draft_model_config),
+                None,
+            )
+        miss = self._all_window_dflash_miss(
+            draft_model_config, draft_backend=draft_backend
+        )
+        if miss is not None:
+            return (), None, miss
+        from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+            resolve_sliding_layer_window_size,
+        )
+        from sglang.srt.model_loader.utils import get_model_architecture
+
+        model_cls, _ = get_model_architecture(draft_model_config)
+        window = resolve_sliding_layer_window_size(model_cls, draft_model_config)
+        # sliding_window 1 resolves to window_left 0, which no window band holds.
+        if window is None or window <= 0:
+            return (
+                (),
+                None,
+                WindowMiss(
+                    reason=f"the draft's sliding window resolves to {window}",
+                    fixable_by_draft=True,
+                ),
+            )
+        return tuple(range(draft_model_config.num_hidden_layers)), window, None
+
     def _fused_draft_decision(self):
         """Place each draft kind by lifetime and price its own row geometry.
 
@@ -1488,9 +1599,9 @@ class KVCacheConfigurator:
         from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
         from sglang.srt.mem_cache.layout.fused_draft import (
             FusedDraftDecision,
-            PlacementContext,
             draft_kv_profile,
             place_fused_draft,
+            window_sharing_refusal,
         )
 
         aux = self.spec_aux_config
@@ -1548,6 +1659,9 @@ class KVCacheConfigurator:
             return FusedDraftDecision(
                 declined="draft prefill and decode backends use different DCP widths"
             )
+        window_layer_ids, window, window_miss = self._draft_window_layers(
+            aux.draft_model_config, draft_backend=draft_backend
+        )
         profile = draft_kv_profile(
             aux.draft_model_config,
             num_layers=int(aux.draft_kv_num_layers),
@@ -1556,7 +1670,8 @@ class KVCacheConfigurator:
             # A DFLASH-family draft config inherits the target's NEXTN depth
             # count; its draft is one block, replicated per runner.
             num_depths=None if self.spec_algorithm.is_eagle() else 1,
-            window=self._draft_sliding_layer_window(aux.draft_model_config),
+            window=window,
+            window_layer_ids=window_layer_ids,
         )
         num_runners = (
             int(get_spec().speculative_num_steps)
@@ -1585,20 +1700,37 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
+        ctx = self._placement_context()
         decision = place_fused_draft(
             profile=profile,
             num_runners=num_runners,
-            ctx=PlacementContext(
-                host_names=self._unified_host_names(),
-                target_windows=self._unified_target_windows(),
-                dcp_size=get_parallel().attn_dcp_size,
-            ),
+            ctx=ctx,
             store_dtype=_store_dtype_for(region_kv_dtype),
             kv_dtype=region_kv_dtype,
         )
 
         if decision.placement is None:
             return decision
+        # PD transfer of a fused draft is validated only for drafts riding in
+        # the target's window sub-pools.
+        refusal = (
+            window_sharing_refusal(
+                placement=decision.placement,
+                profile=profile,
+                ctx=ctx,
+                window_miss=window_miss,
+            )
+            if get_disagg().disaggregation_mode != "null"
+            else None
+        )
+        if refusal is not None:
+            return FusedDraftDecision(
+                declined=(
+                    "PD disaggregation with unified memory supports a speculative "
+                    "draft only when all its layers share the target's "
+                    f"sliding-window sub-pools; {refusal}"
+                )
+            )
         draft = aux.draft_model_config
         return msgspec.structs.replace(
             decision,
@@ -1606,6 +1738,22 @@ class KVCacheConfigurator:
                 decision.placement,
                 source=(draft.model_path, draft.revision),
             ),
+        )
+
+    def _replayssm_spec_model(self) -> bool:
+        if not get_exec().mamba.enable_linear_replayssm_spec:
+            return False
+        return (
+            self.hybrid_gdn_config is not None
+            or self.hybrid_kda_config is not None
+            or self._mamba2_replayssm_spec()
+        )
+
+    def _mamba2_replayssm_spec(self) -> bool:
+        return (
+            get_exec().mamba.enable_linear_replayssm_spec
+            and self.mambaish_config is not None
+            and self.mambaish_config.mamba2_cache_params.is_mamba2_ssd
         )
 
     def fused_entry_bytes(self, sub_pool_name: str) -> Optional[int]:
@@ -1819,17 +1967,9 @@ class KVCacheConfigurator:
             **self._get_ple_req_pool_kwargs(),
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
             mamba_envelope_layout=get_memory().enable_page_major_kv_layout,
-            # ReplaySSM spec-verify is for linear-attn models (GDN fold or KDA
-            # fold); activate the pool machinery only for those, so any other
-            # mamba-ish model (Mamba2/Nemotron, lightning, ...) run with the
-            # flag set stays byte-identical to flag-off.
-            enable_linear_replayssm_spec=(
-                get_exec().mamba.enable_linear_replayssm_spec
-                and (
-                    self.hybrid_gdn_config is not None
-                    or self.hybrid_kda_config is not None
-                )
-            ),
+            # Other mamba-ish models (lightning, ...) run with the flag set
+            # stay byte-identical to flag-off.
+            enable_linear_replayssm_spec=self._replayssm_spec_model(),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
@@ -1891,17 +2031,9 @@ class KVCacheConfigurator:
             enable_linear_replayssm=get_exec().mamba.enable_linear_replayssm,
             linear_replayssm_cache_len=get_exec().mamba.linear_replayssm_cache_len,
             mamba_envelope_layout=get_memory().enable_page_major_kv_layout,
-            # ReplaySSM spec-verify is for linear-attn models (GDN fold or KDA
-            # fold); activate the pool machinery only for those, so any other
-            # mamba-ish model (Mamba2/Nemotron, lightning, ...) run with the
-            # flag set stays byte-identical to flag-off.
-            enable_linear_replayssm_spec=(
-                get_exec().mamba.enable_linear_replayssm_spec
-                and (
-                    self.hybrid_gdn_config is not None
-                    or self.hybrid_kda_config is not None
-                )
-            ),
+            # Other mamba-ish models (lightning, ...) run with the flag set
+            # stay byte-identical to flag-off.
+            enable_linear_replayssm_spec=self._replayssm_spec_model(),
             enable_linear_lossless_verify=self._linear_lossless_verify_enabled(),
             replayssm_request_ring=(
                 host_only_mamba_checkpoint() and self.hybrid_kda_config is not None
@@ -2854,7 +2986,10 @@ class KVCacheConfigurator:
         full_max_total_num_tokens: Optional[int],
         swa_max_total_num_tokens: Optional[int],
         mha_pool_class: type,
+        hybrid_pool_class: Optional[type] = None,
     ) -> KVCache:
+        """``hybrid_pool_class`` replaces ``SWAKVPool``, e.g. with a subclass
+        that picks its own full and SWA sub-pool classes."""
         kwargs = {}
         if self.is_hybrid_swa_compress:
             kwargs = {
@@ -2880,7 +3015,7 @@ class KVCacheConfigurator:
             if self.draft_swa_full_capacity
             else swa_max_total_num_tokens
         )
-        token_to_kv_pool = SWAKVPool(
+        token_to_kv_pool = (hybrid_pool_class or SWAKVPool)(
             size=full_max_total_num_tokens,
             size_swa=size_swa,
             page_size=self.pool_page_size,
@@ -3112,6 +3247,7 @@ class KVCacheConfigurator:
                 qsa_token_topk=qsa_profile.budget,
                 num_request_slots=req_to_token_pool.req_to_token.shape[0],
                 qsa_indexer_dtype=resolve_qsa_indexer_dtype(qsa_indexer_dtype),
+                qsa_max_rows_per_request=max_speculative_num_draft_tokens() or 1,
             )
         if self.modelslim_cache_layout is not None:
             full_pool_class = partial(
@@ -4016,11 +4152,19 @@ class KVCacheConfigurator:
         # The ring is not part of mamba_cache_per_req. GDN replay is fixed-size
         # request scratch. KDA replay stays on each mamba slot unless host-only
         # checkpoints are on, in which case it follows live requests too.
-        replayssm_active = get_exec().mamba.enable_linear_replayssm_spec and (
-            self.hybrid_gdn_config is not None or self.hybrid_kda_config is not None
-        )
+        replayssm_active = self._replayssm_spec_model()
+        mamba2_replay = self._mamba2_replayssm_spec()
         if replayssm_active:
-            record_len = get_exec().mamba.linear_replayssm_cache_len
+            if mamba2_replay:
+                from sglang.kernels.ops.mamba.mamba2_replayssm_spec import (
+                    mamba2_replayssm_ring_len,
+                )
+
+                record_len = mamba2_replayssm_ring_len(
+                    max_speculative_num_draft_tokens()
+                )
+            else:
+                record_len = get_exec().mamba.linear_replayssm_cache_len
             replayssm_ring_per_req = (
                 config.mamba2_cache_params.replayssm_ring_bytes_per_req(
                     record_len=record_len
@@ -4029,8 +4173,10 @@ class KVCacheConfigurator:
         else:
             replayssm_ring_per_req = 0
         replayssm_ring_per_req = int(replayssm_ring_per_req * pp_layer_scale)
-        request_scoped = replayssm_active and (
-            self.hybrid_kda_config is None or host_only_mamba_checkpoint()
+        request_scoped = (
+            replayssm_active
+            and not mamba2_replay
+            and (self.hybrid_kda_config is None or host_only_mamba_checkpoint())
         )
         disagg = get_disagg()
         is_pd_decode = (

@@ -9,12 +9,15 @@ from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import numpy as np
 import requests
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.legacy import ABORT_TAG, WATERMARK_TAG
+from sglang.srt.disaggregation.common.messages import AbortNotification
 from sglang.srt.disaggregation.common.staging_handler import PrefillStagingContext
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -23,18 +26,15 @@ from sglang.srt.disaggregation.nixl.buffers import (
     BufferKind,
     NixlBufferKey,
 )
-from sglang.srt.disaggregation.nixl.conn import (
-    _STATE_LAYOUT,
-    GUARD,
-    KVArgsRegisterInfo,
-    NixlKVManager,
-    TransferInfo,
-)
+from sglang.srt.disaggregation.nixl.conn import _STATE_LAYOUT, NixlKVManager
+from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo, TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
     NixlTransport,
     StridedRun,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
 from sglang.srt.disaggregation.transport.base import Result, Status
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -173,6 +173,9 @@ class TestNixlDraftRingTransfer(CustomTestCase):
         mgr.enable_unified_memory = False
         mgr.pp_size = 1
         mgr.attn_tp_size = 4
+        mgr.attn_tp_rank = 0
+        mgr.attn_cp_size = 1
+        mgr.attn_cp_rank = 0
         mgr.prep_handles = {}
         mgr._prepared_state_plans = {}
         mgr._state_layout_rejections = {}
@@ -243,7 +246,11 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 mgr = self._manager()
                 send_args = {"src_rows": [5, 6], "dst_rows": [9, 10]}
                 send_args.update(overrides)
-                with self.assertRaisesRegex(RuntimeError, message):
+                # A TP mismatch reads the registered TP from the published config.
+                with (
+                    get_context().override_server_args(),
+                    self.assertRaisesRegex(RuntimeError, message),
+                ):
                     self._send(mgr, **send_args)
                 self.assertEqual(mgr.agent.get_xfer_descs_calls, [])
 
@@ -844,8 +851,10 @@ class TestNixlTransferWorker(CustomTestCase):
 
     def _make_staging_manager(self, room):
         mgr = self._make_manager(room)
-        req = TransferInfo(**vars(mgr.transfer_infos[room]["agent"]))
-        req.dst_kv_indices = np.array([100, 101], dtype=np.int32)
+        req = msgspec.structs.replace(
+            mgr.transfer_infos[room]["agent"],
+            dst_kv_indices=np.array([100, 101], dtype=np.int32),
+        )
         mgr.transfer_infos[room] = {"agent": req}
         peer = SimpleNamespace(**vars(mgr.decode_kv_args_table["agent"]))
         peer.decode_tp_size = 2
@@ -1550,13 +1559,14 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr.kv_args.engine_rank = 0
         mgr.kv_args.state_layer_ids = [[], []]
         mgr.kv_args.draft_rows_dcp_collapsed = False
+        mgr.kv_args.state_dim_per_tensor = []
         self.agent.name = "decode"
         self.agent.get_agent_metadata = lambda: b"metadata"
         message = mgr.build_receiver_registration_message()[1:]
-        peer = KVArgsRegisterInfo.from_zmq(message)
+        peer = nixl_legacy.parse_register(message)
         self.assertEqual(peer.dst_unified_layout, mgr._unified_wire_layout())
         mgr._validate_unified_peer(peer)
-        legacy = KVArgsRegisterInfo.from_zmq(message[:-1])
+        legacy = nixl_legacy.parse_register(message[:-1])
         self.assertIsNone(legacy.dst_unified_layout)
         with self.assertRaisesRegex(ValueError, "layout mismatch"):
             mgr._validate_unified_peer(legacy)
@@ -1609,6 +1619,56 @@ class TestNixlUnifiedMemory(CustomTestCase):
                     self.agent.add_remote_agent.assert_not_called()
                     mgr._prepare_payload_xfer.assert_not_called()
                     mgr._prepare_state_xfer.assert_not_called()
+
+
+class _StopServing(Exception):
+    pass
+
+
+class TestNixlLegacyControlMessages(CustomTestCase):
+    def test_malformed_frames_are_dropped_and_the_listener_keeps_serving(self):
+        """A truncated or misaligned frame must be dropped, not end the
+        listener thread with IndexError or struct.error."""
+        transfer = nixl_legacy.encode_transfer(
+            room=5,
+            host="127.0.0.1",
+            port=1234,
+            agent_name="decode",
+            kv_indices=np.arange(4, dtype=np.int32),
+            aux_index=0,
+            state_indices=[[1, 2]],
+            required_dst_info_num=1,
+            decode_prefix_len=None,
+            is_dummy=False,
+        )
+        misaligned = list(transfer)
+        misaligned[8] = b"\x01"
+        inbox = iter(
+            [
+                [],
+                [GUARD, b"None", b"127.0.0.1"],
+                transfer[:4],
+                misaligned,
+                [WATERMARK_TAG],
+                [ABORT_TAG, b"7"],
+            ]
+        )
+
+        def recv():
+            msg = next(inbox, None)
+            if msg is None:
+                raise _StopServing
+            return msg
+
+        handled = []
+        mgr = object.__new__(NixlKVManager)
+        with self.assertRaises(_StopServing):
+            mgr._serve_control_messages(
+                recv,
+                lambda msg: nixl_legacy.parse_to_prefill(msg, accept_staging=True),
+                handled.append,
+            )
+        self.assertEqual(handled, [AbortNotification(room=7)])
 
 
 class TestNixlPrefillComplete(CustomTestCase):
