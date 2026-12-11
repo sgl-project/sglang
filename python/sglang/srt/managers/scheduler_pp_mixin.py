@@ -5,7 +5,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed
@@ -18,6 +18,7 @@ from sglang.srt.disaggregation.utils import (
     poll_and_all_reduce_attn_cp_tp_group,
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
+from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import P2PWork
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.distributed.utils import get_pp_indices
@@ -82,6 +83,8 @@ if TYPE_CHECKING:
 
 _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
 _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
+# Host-relayed outputs: the keys whose tensors were on the device when sent.
+_PP_HOST_DEVICE_KEYS = "pp_host_device_keys"
 
 # Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
 # on: no MLA, and no transferred state but these. Others keep the result path.
@@ -198,6 +201,8 @@ class SchedulerPPMixin:
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
     _pp_layout_launch_seq: int = 0
+    # SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY, after the PD prefill loop's vote.
+    _pp_cpu_output_relay: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -334,6 +339,19 @@ class SchedulerPPMixin:
             if server_is_idle:
                 self._sched_idled = True
                 self.on_idle()
+
+    def _pp_pd_cpu_output_relay_enabled(self: Scheduler) -> bool:
+        """SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY on a path that exchanges outputs
+        through `_pp_send_recv_and_preprocess_output_tensors`."""
+        if not envs.SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY.get():
+            return False
+        if _is_npu or self._pp_spec_relay:
+            logger.warning(
+                "SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY ignored: not supported on NPU "
+                "or with the PP+spec relay"
+            )
+            return False
+        return True
 
     def _pp_pd_early_send_enabled(self: Scheduler) -> bool:
         """SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND, where the last chunk needs nothing
@@ -515,6 +533,27 @@ class SchedulerPPMixin:
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
             )
 
+        # All stages or none: a stage left on NCCL would wait for outputs that
+        # arrive on the CPU group.
+        votes = [None] * get_parallel().pp_size
+        torch.distributed.all_gather_object(
+            votes,
+            self._pp_pd_cpu_output_relay_enabled(),
+            group=self.pp_group.cpu_group,
+        )
+        if all(votes):
+            self._pp_cpu_output_relay = True
+            self._pp_local_host_outputs = [None] * self.pp_loop_size
+            logger.info(
+                "PP PD prefill: micro-batch outputs travel as host copies on the PP "
+                "CPU group (SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY)."
+            )
+        # The relay blocks the host on a gloo receive (and on the last stage, on
+        # the forward); doing that before the launch would idle the GPU.
+        exchange_outputs_after_launch = (
+            get_parallel().pp_async_batch_depth == 0 or self._pp_cpu_output_relay
+        )
+
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -568,7 +607,7 @@ class SchedulerPPMixin:
                     server_is_idle = False
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
 
-                if get_parallel().pp_async_batch_depth > 0:
+                if not exchange_outputs_after_launch:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -592,7 +631,7 @@ class SchedulerPPMixin:
                         )
                 if early_send:
                     self._pp_pd_flush_early_sends()
-                if get_parallel().pp_async_batch_depth == 0:
+                if exchange_outputs_after_launch:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -2015,6 +2054,15 @@ class SchedulerPPMixin:
         Optional[torch.Event],
         List[P2PWork],
     ]:
+        if self._pp_cpu_output_relay:
+            return self._pp_relay_outputs_on_cpu(
+                next_first_rank_mb_id,
+                next_mb_id,
+                mbs,
+                mb_metadata,
+                last_rank_comm_queue,
+                pp_outputs,
+            )
         next_pp_outputs = None
         d2h_event = None
         batch_result = None
@@ -2080,24 +2128,9 @@ class SchedulerPPMixin:
                         )
                 tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
                 next_pp_outputs = PPProxyTensors(tensor_dict)
-            with self.copy_stream_ctx:
-                self.copy_stream.wait_stream(self.schedule_stream)
-                if output_recv_event is not None:
-                    self.copy_stream.wait_event(output_recv_event)
-                batch_result = self._pp_prep_batch_result(
-                    target, mb_metadata[next_mb_id], next_pp_outputs
-                )
-                d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
-                if (
-                    batch_result.logits_output is not None
-                    and batch_result.logits_output.sampling_mask_output is not None
-                ):
-                    # `copy_to_cpu` records it again behind its copies.
-                    batch_result.copy_done = d2h_event
-                    batch_result.copy_to_cpu(
-                        return_logprob=target.return_logprob,
-                        return_hidden_states=False,
-                    )
+            batch_result, d2h_event = self._pp_prep_received_outputs(
+                target, mb_metadata[next_mb_id], next_pp_outputs, output_recv_event
+            )
 
         if send_first:
             send_output_work = _do_send()
@@ -2107,6 +2140,158 @@ class SchedulerPPMixin:
             send_output_work = _do_send()
 
         return next_pp_outputs, batch_result, d2h_event, send_output_work
+
+    def _pp_prep_received_outputs(
+        self: Scheduler,
+        target: ScheduleBatch,
+        mb_metadata: PPBatchMetadata,
+        pp_outputs: PPProxyTensors,
+        recv_event: Optional[torch.Event],
+    ) -> Tuple[GenerationBatchResult, torch.Event]:
+        with self.copy_stream_ctx:
+            self.copy_stream.wait_stream(self.schedule_stream)
+            if recv_event is not None:
+                self.copy_stream.wait_event(recv_event)
+            batch_result = self._pp_prep_batch_result(target, mb_metadata, pp_outputs)
+            d2h_event = self._pp_result_done_event(mb_metadata)
+            if (
+                batch_result.logits_output is not None
+                and batch_result.logits_output.sampling_mask_output is not None
+            ):
+                # `copy_to_cpu` records it again behind its copies.
+                batch_result.copy_done = d2h_event
+                batch_result.copy_to_cpu(
+                    return_logprob=target.return_logprob,
+                    return_hidden_states=False,
+                )
+        return batch_result, d2h_event
+
+    def _pp_relay_outputs_on_cpu(
+        self: Scheduler,
+        next_first_rank_mb_id: int,
+        next_mb_id: int,
+        mbs: List[ScheduleBatch],
+        mb_metadata: List[PPBatchMetadata],
+        last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]],
+        pp_outputs: PPProxyTensors | None,
+    ) -> Tuple[
+        Optional[PPProxyTensors],
+        Optional[GenerationBatchResult],
+        Optional[torch.Event],
+        List[P2PWork],
+    ]:
+        """The output exchange of SGLANG_ENABLE_PP_PD_CPU_OUTPUT_RELAY: the last
+        stage sends host copies of its outputs to stage 0 and keeps them for its
+        own result; each stage relays what it received to the next, except to the
+        last stage. Sends are asynchronous gloo sends, so no send/recv order is
+        needed against deadlock."""
+        rank = self.pp_group.rank_in_group
+        last_rank = self.pp_group.world_size - 1
+        send_output_work: List[P2PWork] = []
+        if self.pp_group.is_last_rank:
+            target = mbs[next_first_rank_mb_id]
+            if target is not None:
+                q_event, pp_outputs_to_send = last_rank_comm_queue.popleft()
+                if (
+                    not target.forward_mode.is_prebuilt()
+                    and not _pp_can_skip_output_comm(target)
+                ):
+                    with torch.profiler.record_function("send_res_dict_to_next_stage"):
+                        host_outputs = self._pp_outputs_to_host(
+                            pp_outputs_to_send.tensors, q_event
+                        )
+                        self._pp_local_host_outputs[next_first_rank_mb_id] = (
+                            host_outputs
+                        )
+                        send_output_work = self.pp_group.send_object(
+                            host_outputs,
+                            dst=0,
+                            async_send=True,
+                            tag=P2PTag.PP_OUTPUT_RELAY,
+                        )
+        elif pp_outputs is not None:
+            with torch.profiler.record_function("send_res_dict_to_next_stage"):
+                send_output_work = self.pp_group.send_object(
+                    pp_outputs.tensors,
+                    dst=rank + 1,
+                    async_send=True,
+                    tag=P2PTag.PP_OUTPUT_RELAY,
+                )
+
+        target = mbs[next_mb_id]
+        if target is None or target.forward_mode.is_prebuilt():
+            return None, None, None, send_output_work
+        if _pp_can_skip_output_comm(target):
+            return (
+                *self._pp_make_skip_output_result(target, mb_metadata[next_mb_id]),
+                send_output_work,
+            )
+        if self.pp_group.is_last_rank:
+            host_outputs = self._pp_local_host_outputs[next_mb_id]
+            self._pp_local_host_outputs[next_mb_id] = None
+            assert host_outputs is not None, (
+                f"no local PP outputs for micro-batch {next_mb_id}"
+            )
+        else:
+            with torch.profiler.record_function("recv_res_dict_from_prev_stage"):
+                host_outputs = self.pp_group.recv_object(
+                    src=(rank - 1) % self.pp_group.world_size,
+                    tag=P2PTag.PP_OUTPUT_RELAY,
+                )
+        received = PPProxyTensors(self._pp_outputs_to_device(host_outputs))
+        batch_result, d2h_event = self._pp_prep_received_outputs(
+            target, mb_metadata[next_mb_id], received, None
+        )
+        next_pp_outputs = None
+        if rank + 1 < last_rank:
+            # Relay what this stage's result left, as the NCCL ring does.
+            relay = {
+                key: host_outputs[key]
+                for key in received.tensors
+                if key in host_outputs
+            }
+            relay[_PP_HOST_DEVICE_KEYS] = tuple(
+                key for key in host_outputs[_PP_HOST_DEVICE_KEYS] if key in relay
+            )
+            next_pp_outputs = PPProxyTensors(relay)
+        return next_pp_outputs, batch_result, d2h_event, send_output_work
+
+    def _pp_outputs_to_host(
+        self: Scheduler, tensors: Dict[str, Any], ready_event: torch.Event
+    ) -> Dict[str, Any]:
+        """Host copy of a last-stage output message once ``ready_event`` (its
+        forward) is done; blocks on it."""
+        pp_output_rows_to_lists(tensors, ready_event)
+        host_outputs = dict(tensors)
+        device_keys = tuple(
+            key
+            for key, value in tensors.items()
+            if torch.is_tensor(value) and value.device.type != "cpu"
+        )
+        if device_keys:
+            with self.copy_stream_ctx:
+                self.copy_stream.wait_event(ready_event)
+                for key in device_keys:
+                    host_outputs[key] = async_d2h(tensors[key])
+                copy_done = self.device_module.Event()
+                copy_done.record(self.copy_stream)
+            copy_done.synchronize()
+        host_outputs[_PP_HOST_DEVICE_KEYS] = device_keys
+        return host_outputs
+
+    def _pp_outputs_to_device(self: Scheduler, host_outputs: Dict[str, Any]):
+        """The output message as the NCCL ring delivers it: tensors that the last
+        stage had on the device go back to this stage's device."""
+        device_keys = host_outputs[_PP_HOST_DEVICE_KEYS]
+        return {
+            key: (
+                value.to(self.device, non_blocking=True)
+                if key in device_keys
+                else value
+            )
+            for key, value in host_outputs.items()
+            if key != _PP_HOST_DEVICE_KEYS
+        }
 
     def _pp2_only_send_recv_output_tensors_npu(
         self: Scheduler,
