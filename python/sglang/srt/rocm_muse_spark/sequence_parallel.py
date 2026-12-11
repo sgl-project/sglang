@@ -70,6 +70,11 @@ _comm_stream = None
 _TLX_SP = envs.SGLANG_USE_TLX_SP_COLLECTIVES.get()
 # The TP group's tlx.ops collectives workspace (SGLANG_USE_TLX_SP_COLLECTIVES), made at load by prepare_ulysses.
 _tlx_ws = None
+# The push all-gather's receive slots (SGLANG_USE_TLX_SP_PUSH_ALL_GATHER), made with _tlx_ws.
+_TLX_SP_PUSH = envs.SGLANG_USE_TLX_SP_PUSH_ALL_GATHER.get()
+_tlx_push_ws = None
+# Per-rank bytes one push launch moves (larger blocks go in pieces): one MoE input shard of FP4 rows at 2048 x 4096 B.
+_TLX_PUSH_SLOT_BYTES = 8 << 20
 _VERIFY_SP = os.environ.get("SGLANG_ROCM_MUSE_VERIFY_SP", "1") == "1"
 # From 128-row verify widths; narrower ones keep the all-reduce path.
 VERIFY_SP_MIN_ROWS = 128
@@ -149,6 +154,12 @@ def sp_gather(shard: torch.Tensor, rows: int, push: bool = False) -> torch.Tenso
 
             staged.copy_(shard)
             tlx_comm.all_gather(staged, _tlx_ws, out)
+            return out[:rows]
+    if _tlx_push_ws is not None and nbytes <= _TLX_PUSH_SLOT_BYTES:
+        from sglang.kernels.ops.communication import tlx as tlx_comm
+
+        if tlx_comm.push_all_gather_supported(shard, _tlx_push_ws, out):
+            tlx_comm.push_all_gather(shard, _tlx_push_ws, out)
             return out[:rows]
     group.all_gather_into_tensor(out, shard)
     return out[:rows]
@@ -681,7 +692,7 @@ def _pad_rows(x: torch.Tensor, rows: int) -> torch.Tensor:
 def _make_tlx_workspace() -> None:
     """Create the TP group's symmetric workspace for the tlx.ops collectives, once. Collective: at load time, never
     inside a forward or a graph capture."""
-    global _tlx_ws
+    global _tlx_ws, _tlx_push_ws
     if _TLX_SP and _tlx_ws is None and torch.version.hip:
         from sglang.kernels.ops.communication import tlx as tlx_comm
 
@@ -697,12 +708,19 @@ def _make_tlx_workspace() -> None:
             envs.SGLANG_TLX_SP_WORKSPACE_MB.get() << 19, group.device_group
         )
         group.on_destroy(_close_tlx_workspace)
+        if _TLX_SP_PUSH:
+            _tlx_push_ws = tlx_comm.make_push_all_gather_workspace(
+                _TLX_PUSH_SLOT_BYTES, group.device_group
+            )
 
 
 def _close_tlx_workspace() -> None:
-    """Release the TP group's workspace (raw HIP memory mapped into every peer). Collective, on the live group."""
-    global _tlx_ws
+    """Release the TP group's workspaces (raw HIP memory mapped into every peer). Collective, on the live group."""
+    global _tlx_ws, _tlx_push_ws
     workspace, _tlx_ws = _tlx_ws, None
+    push, _tlx_push_ws = _tlx_push_ws, None
+    if push is not None:
+        push.close()
     workspace.close()
 
 

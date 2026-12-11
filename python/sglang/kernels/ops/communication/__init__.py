@@ -101,6 +101,7 @@ for _fn in (
     "all_reduce",
     "all_gather",
     "all_gather_columns",
+    "push_all_gather",
     "reduce_scatter",
     "all_to_all",
     "mm_all_reduce_norm_residual_norm",

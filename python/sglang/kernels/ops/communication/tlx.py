@@ -9,6 +9,9 @@
   workspace.
 * ``all_gather_columns``: an all-gather along the last dimension on the same workspace and barriers
   (``tlx_all_gather_columns``), each peer's ``[rows, C]`` pulled into its column block of ``[rows, world * C]``.
+* ``push_all_gather``: an all-gather that pushes each rank's block into every rank's uncached receive slots and copies
+  them out (``tlx_push_all_gather``), on its own workspace (``make_push_all_gather_workspace``); faster than the pull
+  from 4 MB per rank.
 
 * ``mm_all_reduce_norm_residual_norm``: a row-parallel projection (this rank's ``x [T, K]`` against its ``[H, K]`` weight
   columns), its all-reduce and the residual-stream boundary of ``layernorm.tlx.norm_residual_norm`` in one persistent
@@ -209,6 +212,35 @@ def all_gather_columns(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
     )
 
     _all_gather_columns(x, workspace, out)
+
+
+def make_push_all_gather_workspace(slot_bytes: int, group):
+    """Uncached peer-mapped receive slots of ``push_all_gather``, ``slot_bytes`` per rank and launch. Collective over
+    ``group``; at load time only."""
+    from sglang.kernels.ops.communication.tlx_push_all_gather import (
+        PushGatherWorkspace,
+    )
+
+    return PushGatherWorkspace(slot_bytes, group)
+
+
+def push_all_gather_supported(x: torch.Tensor, workspace, out: torch.Tensor) -> bool:
+    """Whether ``push_all_gather`` takes ``x`` into ``out``: both contiguous and 16-byte aligned, ``x`` whole 16-byte
+    vectors, ``out`` world times its bytes."""
+    from sglang.kernels.ops.communication.tlx_push_all_gather import (
+        push_all_gather_supported as _supported,
+    )
+
+    return _supported(x, workspace, out)
+
+
+def push_all_gather(x: torch.Tensor, workspace, out: torch.Tensor) -> None:
+    """``out`` = every rank's ``x`` in rank order, pushed into the peers' receive slots (``x`` can live anywhere)."""
+    from sglang.kernels.ops.communication.tlx_push_all_gather import (
+        push_all_gather as _push_all_gather,
+    )
+
+    _push_all_gather(x, workspace, out)
 
 
 def all_to_all(x: torch.Tensor, workspace, out: torch.Tensor) -> None:

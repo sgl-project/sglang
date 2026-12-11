@@ -1232,6 +1232,10 @@ class Envs:
     SGLANG_ROCM_MUSE_PEER_EMBEDDING = EnvBool(False)
     SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
     SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
+    # With SGLANG_USE_TLX_SP_COLLECTIVES, the larger token-shard all-gathers (the MXFP4 MoE input rows) run the TLX push
+    # all-gather (kernels/ops/communication/tlx_push_all_gather.py, an 8 MB-per-rank uncached receive slot) instead of
+    # aiter's custom all-gather.
+    SGLANG_USE_TLX_SP_PUSH_ALL_GATHER = EnvBool(False)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
