@@ -515,9 +515,8 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
 def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
     """MegaMoE's per-capacity profiles, prepared on its first forward in a target pass.
 
-    Each capacity is tuned once per layer geometry, on a temporary layer. Its
-    knobs are kept with the tactics, in the managed store or the JSON cache,
-    so a restart builds no temporary layer.
+    Variant-capable kernels use FlashInfer's workspace tuner in the active
+    v2 context. The knobs-only path keeps its existing per-geometry records.
     """
     mr = model_runner
     if (

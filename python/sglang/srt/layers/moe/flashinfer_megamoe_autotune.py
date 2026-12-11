@@ -279,20 +279,28 @@ class MegaMoeTunedForward:
             raise RuntimeError("MegaMoE autotune did not return its selected knobs")
         return knobs
 
-    def _prepare_profile(self, mega, tensors, capacity: int) -> None:
+    def _profile_options(self, mega, inputs, capacity: int) -> dict:
+        if hasattr(self.backend.megakernel, "kernel_variant"):
+            tune_workspace = getattr(mega, "tune_workspace", None)
+            if tune_workspace is None:
+                raise RuntimeError(
+                    "FlashInfer MegaMoE startup tuning requires MoEEpMegaLayer.tune_workspace"
+                )
+            config = tune_workspace(inputs, capacity, kernel_variant="auto")
+            if config is None:
+                return {}
+            return {"kernel_variant": config.kernel_variant, "knobs": config.knobs}
+
         context = _active_context
         assert context is not None
         profile_key = f"{self._geometry_key}:{capacity}"
-        profile_inputs = _profile_inputs(
-            tensors, capacity, self.fleet_params.num_experts
-        )
         # Rank zero decides whether every EP rank reuses or tunes this profile.
         # The context records also deduplicate layers with the same geometry.
         knobs = self._broadcast(
             context.lookup(profile_key) if self.bootstrap.rank == 0 else None
         )
         if not _valid_knobs(knobs):
-            knobs = self._tune(profile_inputs, capacity)
+            knobs = self._tune(inputs, capacity)
             if self.bootstrap.rank == 0:
                 logger.info("MegaMoE tuned: capacity=%s, knobs=%s", capacity, knobs)
         context.publish(profile_key, knobs)
@@ -302,9 +310,26 @@ class MegaMoeTunedForward:
             key: tuple(value) if isinstance(value, list) else value
             for key, value in knobs.items()
         }
-        workspace = mega.create_workspace(capacity, knobs=knobs)
-        mega.warmup(profile_inputs, workspace=workspace)
-        self.workspaces[capacity] = workspace
+        return {"knobs": knobs}
+
+    def _prepare_profiles(self, mega, tensors, capacities: list[int]) -> None:
+        workspaces = {}
+        num_experts = self.fleet_params.num_experts
+        warmup_inputs = _profile_inputs(tensors, 1, num_experts)
+        try:
+            for capacity in capacities:
+                inputs = _profile_inputs(tensors, capacity, num_experts)
+                workspace = mega.create_workspace(
+                    capacity, **self._profile_options(mega, inputs, capacity)
+                )
+                workspaces[capacity] = workspace
+                mega.warmup(warmup_inputs, workspace=workspace)
+        except Exception:
+            for workspace in reversed(workspaces.values()):
+                workspace.destroy()
+            raise
+        self.workspaces = workspaces
+        self._profile_capacities = tuple(workspaces)
 
     def __call__(self, mega, tensors):
         context = _active_context
@@ -337,9 +362,7 @@ class MegaMoeTunedForward:
             # Keep small-N profiles bounded by decode, plus one prefill profile.
             capacities = set(_capacities(context.decode_num_tokens))
             capacities.add(context.prefill_num_tokens)
-            for capacity in sorted(capacities):
-                self._prepare_profile(mega, tensors, capacity)
-            self._profile_capacities = tuple(sorted(self.workspaces))
+            self._prepare_profiles(mega, tensors, sorted(capacities))
 
         count = self._common_tokens(tensors)
         index = bisect_left(self._profile_capacities, count)

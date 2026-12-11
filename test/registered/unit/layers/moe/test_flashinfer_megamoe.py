@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import types
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,7 @@ def _load_megamoe_module(monkeypatch):
             "sglang.srt.layers.moe.token_dispatcher"
         ),
         "sglang.srt.runtime_context": types.ModuleType("sglang.srt.runtime_context"),
+        "sglang.srt.utils.device": types.ModuleType("sglang.srt.utils.device"),
         "deep_gemm": types.ModuleType("deep_gemm"),
         "deep_gemm.utils": types.ModuleType("deep_gemm.utils"),
         "deep_gemm.utils.math": types.ModuleType("deep_gemm.utils.math"),
@@ -60,6 +62,8 @@ def _load_megamoe_module(monkeypatch):
     )
     runtime_context = fake_modules["sglang.srt.runtime_context"]
     runtime_context.cutedsl_moe_max_num_tokens = lambda: 2048
+    runtime_context.get_platform = lambda: types.SimpleNamespace(is_sm120=False)
+    fake_modules["sglang.srt.utils.device"].get_device_sm = lambda: 100
     base = fake_modules["sglang.srt.layers.moe.moe_runner.base"]
     base.MoeQuantInfo = MoeQuantInfo
     base.MoeRunnerConfig = MoeRunnerConfig
@@ -101,22 +105,22 @@ def _load_autotune_module(monkeypatch):
     return module
 
 
+def _load_weight_binding(monkeypatch, adapter):
+    spec = importlib.util.spec_from_file_location(
+        "sglang.srt.layers.utils.common",
+        Path(adapter.__file__).parents[1] / "utils/common.py",
+    )
+    common = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, common)
+    spec.loader.exec_module(common)
+
+
 def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
-    import enum
     from dataclasses import dataclass
 
     module = _load_autotune_module(monkeypatch)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    tuner = types.SimpleNamespace(
-        get_namespaced_records=lambda _: {},
-        publish_namespaced_records=lambda *_: None,
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "flashinfer.autotuner",
-        types.SimpleNamespace(AutoTuner=types.SimpleNamespace(get=lambda: tuner)),
-    )
 
     @dataclass
     class Tensors:
@@ -130,28 +134,11 @@ def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
         def num_tokens(self):
             return self.hidden_states.shape[0]
 
-    class FinalizeMode(enum.Enum):
-        AUTO = "auto"
-
-    @dataclass
-    class Config:
-        knobs: str | None = None
-        kernel_name: str = "test_backend"
-        input_norm_const: float = 1.0
-        # flashinfer's MegaMoE config carries enum fields such as finalize_mode.
-        finalize_mode: FinalizeMode = FinalizeMode.AUTO
-
     @dataclass
     class Fleet:
         max_tokens_per_rank: int = 4
         num_experts: int = 4
         token_hidden_size: int = 4
-
-    @dataclass
-    class Backend:
-        megakernel: Config
-        transformed_weights: object
-        preprocess_weights: bool = False
 
     tensors = Tensors(
         torch.ones(num_tokens, 4, dtype=torch.bfloat16),
@@ -162,7 +149,11 @@ def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
     forward = module.MegaMoeTunedForward(
         types.SimpleNamespace(world_size=world_size, rank=0, process_group=None),
         Fleet(),
-        Backend(Config(), object()),
+        types.SimpleNamespace(
+            megakernel=types.SimpleNamespace(kernel_variant="inference", knobs=None),
+            preprocess_weights=False,
+            transformed_weights=object(),
+        ),
     )
     calls = []
 
@@ -176,40 +167,124 @@ def _profile_fixture(monkeypatch, world_size=1, num_tokens=3):
     return module, forward, tensors, Mega(), calls
 
 
-@pytest.mark.parametrize("failure", ["warmup", "get_tuned_knobs"])
-def test_megamoe_tuning_failure_destroys_temporary_layer(monkeypatch, failure):
-    _, forward, tensors, _, _ = _profile_fixture(monkeypatch, num_tokens=1)
-    events = []
+def test_megamoe_binds_native_tuning_results_before_forward(monkeypatch):
+    module, forward, tensors, mega, calls = _profile_fixture(monkeypatch, num_tokens=2)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    created = {}
 
-    class Mega:
-        def __init__(self, **kwargs):
-            pass
+    def create_workspace(capacity, **kwargs):
+        workspace = object()
+        created[capacity] = (workspace, kwargs)
+        return workspace
+
+    warmed = []
+
+    def tune_workspace(inputs, capacity, *, kernel_variant):
+        assert kernel_variant == "auto"
+        assert inputs.num_tokens == capacity
+        return types.SimpleNamespace(
+            kernel_variant="genphase" if capacity <= 2 else "inference",
+            knobs={"tile_n": 128},
+        )
+
+    mega.tune_workspace = tune_workspace
+    mega.create_workspace = create_workspace
+
+    def warmup(inputs, *, workspace):
+        torch.testing.assert_close(inputs.hidden_states, tensors.hidden_states[:1])
+        torch.testing.assert_close(inputs.topk_ids, tensors.topk_ids[:1])
+        torch.testing.assert_close(inputs.topk_weights, tensors.topk_weights[:1])
+        assert inputs.fc1_alpha is tensors.fc1_alpha
+        warmed.append(workspace)
+
+    mega.warmup = warmup
+
+    with module.megamoe_autotune_context(
+        decode_num_tokens=2, prefill_num_tokens=4, managed=False
+    ):
+        forward(mega, tensors)
+
+    assert [created[capacity][1] for capacity in (1, 2, 4)] == [
+        {"kernel_variant": "genphase", "knobs": {"tile_n": 128}},
+        {"kernel_variant": "genphase", "knobs": {"tile_n": 128}},
+        {"kernel_variant": "inference", "knobs": {"tile_n": 128}},
+    ]
+    assert warmed == [created[capacity][0] for capacity in (1, 2, 4)]
+    assert calls[-1][1] is created[2][0]
+    forward(mega, tensors)
+    assert calls[-1][1] is created[2][0]
+
+
+def test_megamoe_keeps_retained_knob_tuning(monkeypatch):
+    module, forward, tensors, mega, _ = _profile_fixture(monkeypatch, num_tokens=2)
+
+    @dataclass
+    class RetainedConfig:
+        knobs: str | None = None
+
+    @dataclass
+    class Backend:
+        megakernel: RetainedConfig
+
+    forward.backend = Backend(RetainedConfig())
+    calls = []
+
+    class Temporary:
+        def __init__(self, *, bootstrap, fleet_params, weights, backend):
+            assert backend.megakernel.knobs == "auto"
+            assert weights is None
+            calls.append(("create", fleet_params.max_tokens_per_rank))
 
         def warmup(self, inputs):
-            events.append("warmup")
-            if failure == "warmup":
-                raise RuntimeError(failure)
+            calls.append(("warmup", inputs.num_tokens))
 
         def get_tuned_knobs(self):
-            events.append("get_tuned_knobs")
-            raise RuntimeError(failure)
+            return {"tile_n": 128}
 
         def destroy(self):
-            events.append("destroy")
+            calls.append(("destroy",))
 
-    fake_moe = types.ModuleType("flashinfer.moe_ep")
-    fake_moe.MoEEpMegaLayer = Mega
-    monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe)
+    moe_ep = types.ModuleType("flashinfer.moe_ep")
+    moe_ep.MoEEpMegaLayer = Temporary
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", moe_ep)
 
-    with pytest.raises(RuntimeError, match=failure):
-        forward._tune(tensors, capacity=1)
+    from flashinfer.autotuner import AutoTuner
 
-    assert events == (
-        ["warmup", "destroy"]
-        if failure == "warmup"
-        else ["warmup", "get_tuned_knobs", "destroy"]
+    namespaced_records = {}
+    tuner = types.SimpleNamespace(
+        get_namespaced_records=lambda _: {},
+        publish_namespaced_records=lambda _, records: namespaced_records.update(
+            records
+        ),
     )
+    monkeypatch.setattr(AutoTuner, "get", lambda: tuner)
+
+    with module.megamoe_autotune_context(2, 4, managed=False):
+        assert forward._profile_options(mega, tensors, 2) == {"knobs": {"tile_n": 128}}
+        assert forward._profile_options(mega, tensors, 2) == {"knobs": {"tile_n": 128}}
+    assert list(namespaced_records.values()) == [{"tile_n": 128}]
+    assert calls == [("create", 2), ("warmup", 2), ("destroy",)]
+    assert forward.backend.megakernel.knobs is None
+
+
+def test_megamoe_cleans_up_prepared_handles_on_failure(monkeypatch):
+    _, forward, tensors, mega, _ = _profile_fixture(monkeypatch, num_tokens=1)
+    destroyed = []
+    mega.tune_workspace = lambda inputs, capacity, *, kernel_variant: None
+    mega.create_workspace = lambda capacity: types.SimpleNamespace(
+        capacity=capacity, destroy=lambda: destroyed.append(capacity)
+    )
+
+    def warmup(inputs, *, workspace):
+        if workspace.capacity == 2:
+            raise RuntimeError("warmup failed")
+
+    mega.warmup = warmup
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        forward._prepare_profiles(mega, tensors, [1, 2])
+
+    assert destroyed == [2, 1]
+    assert not forward.workspaces
 
 
 def test_adapter_keeps_router_ids_int32(monkeypatch):
@@ -311,22 +386,16 @@ def test_adapter_requests_workspace_output_view(monkeypatch, supports_output_vie
 @pytest.mark.parametrize(
     "activation,situ_linear_beta", [("silu", None), ("situ", 25.0), ("situ", None)]
 )
-@pytest.mark.parametrize("use_w4a16", [False, True])
+@pytest.mark.parametrize("sm,use_w4a16", [(100, False), (100, True), (107, False)])
 def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
-    monkeypatch, activation, situ_linear_beta, use_w4a16
+    monkeypatch, activation, situ_linear_beta, sm, use_w4a16
 ):
     module = _load_megamoe_module(monkeypatch)
+    monkeypatch.setattr(module, "get_device_sm", lambda: sm)
     monkeypatch.setattr(
         module.envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16, "get", lambda: use_w4a16
     )
-    # Import the real parameter-binding helper without the full runtime.
-    spec = importlib.util.spec_from_file_location(
-        "sglang.srt.layers.utils.common",
-        Path(module.__file__).parents[1] / "utils/common.py",
-    )
-    common = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, common)
-    spec.loader.exec_module(common)
+    _load_weight_binding(monkeypatch, module)
     hidden, intermediate = (32, 64) if use_w4a16 else (128, 128)
     layer = torch.nn.Module()
     layer.hidden_size = hidden
@@ -383,7 +452,7 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
                 2, ((scale[0].numel() + 511) // 512) * 512, dtype=scale.dtype
             )
             padded[:, : scale[0].numel()].copy_(scale.flatten(1))
-            scale_dtype = torch.float8_e4m3fn if use_w4a16 else torch.uint8
+            scale_dtype = torch.float8_e4m3fn if use_w4a16 or sm == 107 else torch.uint8
             # W4A4 FC2 preprocessing returns a view of the canonical bytes.
             prepared_weight = (
                 weight if not use_w4a16 and weight is weights.w2 else weight.clone()
@@ -404,7 +473,10 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
     fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
     fake_moe_ep.MoEWeightPack = make_weight_pack
     fake_moe_ep.preprocess_bf16_nvfp4_cutedsl_mega_weights = preprocess
-    fake_moe_ep.preprocess_nvfp4_cutedsl_mega_weights = preprocess
+    if sm == 107:
+        fake_moe_ep.preprocess_sm107_nvfp4_mega_weights = preprocess
+    else:
+        fake_moe_ep.preprocess_nvfp4_cutedsl_mega_weights = preprocess
     monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
     module.prepare_nvfp4_moe_weights_for_flashinfer_megamoe(layer)
     prepared = {
@@ -450,6 +522,111 @@ def test_nvfp4_reload_preserves_layer_and_prepared_weight_storage(
         assert layer._flashinfer_megamoe_layer is mega
         assert layer._flashinfer_megamoe_forward is forward
         assert layer._flashinfer_megamoe_input_norm_const == 1.0
+
+
+@pytest.mark.parametrize("weight_format", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float32])
+def test_rubin_mx_uses_sm107_kernel_and_preserves_encoded_weights(
+    monkeypatch, weight_format, scale_dtype
+):
+    adapter = _load_megamoe_module(monkeypatch)
+    monkeypatch.setattr(adapter, "get_device_sm", lambda: 107)
+    packed_fp4 = weight_format == "mxfp4"
+    scale_byte = torch.full((1, 128, 4), 124, dtype=torch.uint8)
+    scale = (
+        scale_byte
+        if scale_dtype == torch.uint8
+        else scale_byte.new_full(scale_byte.shape, 0.125, dtype=torch.float32)
+    )
+    weight = torch.full((1, 128, 64 if packed_fp4 else 128), -97, dtype=torch.int8)
+    if not packed_fp4:
+        weight = weight.view(torch.float8_e4m3fn)
+    layer = types.SimpleNamespace(
+        moe_runner_config=types.SimpleNamespace(
+            is_gated=True, activation="silu", swiglu_limit=10.0
+        ),
+        num_experts=1,
+        moe_ep_size=1,
+        intermediate_size_per_partition=128,
+        hidden_size=128,
+        top_k=1,
+        w13_weight=weight,
+        w2_weight=weight,
+        w13_weight_scale_inv=scale,
+        w2_weight_scale_inv=scale,
+    )
+
+    def preprocess(weights, *, intermediate_size, hidden_size):
+        assert (intermediate_size, hidden_size) == (128, 128)
+        for data, sf in (
+            (weights.w13, weights.w13_scale),
+            (weights.w2, weights.w2_scale),
+        ):
+            assert data.dtype == (torch.uint8 if packed_fp4 else torch.float8_e4m3fn)
+            assert data.data_ptr() == weight.data_ptr()
+            assert sf.dtype == torch.float8_e8m0fnu
+            assert torch.equal(sf.view(torch.uint8), scale_byte)
+        return weights
+
+    fake_moe_ep = types.ModuleType("flashinfer.moe_ep")
+    fake_moe_ep.MoEWeightPack = types.SimpleNamespace
+    fake_moe_ep.preprocess_sm107_mxfp4_mega_weights = preprocess
+    fake_moe_ep.preprocess_sm107_mxfp8_mega_weights = preprocess
+    config_name = (
+        "Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig"
+        if packed_fp4
+        else "Sm107_Mxfp8_Mxfp8_Bf16_Cutedsl_MegaMoeConfig"
+    )
+    setattr(fake_moe_ep, config_name, types.SimpleNamespace)
+    monkeypatch.setitem(sys.modules, "flashinfer.moe_ep", fake_moe_ep)
+    monkeypatch.setattr(adapter, "_bind_transformed_weights", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        adapter,
+        "_ensure_flashinfer_megamoe_layer",
+        lambda _, **kw: kw["megakernel_config"],
+    )
+    prepare = getattr(
+        adapter,
+        f"prepare_{'fp4' if packed_fp4 else 'mxfp8'}_moe_weights_for_flashinfer_megamoe",
+    )
+    ensure = getattr(
+        adapter,
+        f"ensure_{'fp4' if packed_fp4 else 'mxfp8'}_moe_layer_for_flashinfer_megamoe",
+    )
+    prepare(layer)
+    config = ensure(layer)
+    assert config.intermediate_size == 128 and config.top_k == 1
+    assert config.gate_up_clamp == 10.0
+
+
+def test_megamoe_binding_preserves_kernel_stride_for_square_weights(monkeypatch):
+    adapter = _load_megamoe_module(monkeypatch)
+    _load_weight_binding(monkeypatch, adapter)
+    layer = torch.nn.Module()
+    weight = torch.nn.Parameter(
+        torch.zeros(1, 32, 32, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.w13_weight = weight
+    scale = torch.empty(1, 32, dtype=torch.uint8)
+
+    def bind(prepared):
+        adapter._bind_transformed_weights(
+            layer,
+            ((prepared, scale), (prepared, scale)),
+            w13_scale_name="w13_weight_scale",
+            w2_scale_name="w2_weight_scale",
+        )
+
+    prepared = torch.empty_like(weight).transpose(1, 2)
+    bind(prepared)
+    assert layer.w13_weight is weight
+    assert weight.stride() == prepared.stride()
+    assert weight.data_ptr() == prepared.data_ptr()
+
+    reloaded = torch.full_like(prepared, 0.5)
+    bind(reloaded)
+    assert weight.data_ptr() == prepared.data_ptr()
+    assert torch.equal(weight.float(), reloaded.float())
 
 
 if __name__ == "__main__":
