@@ -348,6 +348,14 @@ def _deepep_v2_experts_are_fp8(quant_method) -> bool:
     return not isinstance(quant_method, UnquantizedFusedMoEMethod)
 
 
+def _use_flashinfer_trtllm_for_unquantized_moe(use_flashinfer_trtllm_moe: bool) -> bool:
+    """Route unquantized BF16 MoE to flashinfer_trtllm under cutedsl + flashinfer A2A."""
+    return use_flashinfer_trtllm_moe or (
+        get_moe_runner_backend().is_flashinfer_cutedsl()
+        and get_moe_a2a_backend().is_flashinfer()
+    )
+
+
 def _validate_deepep_v2_quant_method(quant_method) -> None:
     """Validate the expert formats the DeepEP v2 adapter can feed."""
     if not get_moe_a2a_backend().is_deepep_v2():
@@ -586,6 +594,11 @@ class FusedMoE(torch.nn.Module):
             if self.quant_method is None and quant_config is not None:
                 self.quant_method = quant_config.get_quant_method(self, prefix)
             if self.quant_method is None:
+                self.use_flashinfer_trtllm_moe = (
+                    _use_flashinfer_trtllm_for_unquantized_moe(
+                        self.use_flashinfer_trtllm_moe
+                    )
+                )
                 self.quant_method = UnquantizedFusedMoEMethod(
                     self.use_flashinfer_trtllm_moe,
                     self.use_deep_gemm,
