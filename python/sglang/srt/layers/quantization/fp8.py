@@ -521,6 +521,15 @@ class Fp8Config(QuantizationConfig):
     def get_scaled_act_names(self) -> List[str]:
         return []
 
+    def quantizes_vision_encoder(self) -> bool:
+        # Opt-in, and only for online per-tensor FP8: FP8-serialized checkpoints
+        # are not affected, and online MXFP8 is untested here.
+        return (
+            not self.is_checkpoint_fp8_serialized
+            and not self.use_mxfp8
+            and envs.SGLANG_FP8_QUANTIZE_VISION_ENCODER.get()
+        )
+
     def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):
         if self.ignored_layers:
             self.ignored_layers = list(
