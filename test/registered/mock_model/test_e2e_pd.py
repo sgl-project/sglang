@@ -139,8 +139,10 @@ class TestPdTransferCanaryCleanMla(TestPdTransferCanaryClean):
     extra_prefill_args: ClassVar[List[str]] = mock_model_server_args(
         "--skip-server-warmup", *MOCK_MLA_MODEL_ARGS
     )
+    # At its default memory fraction a PD decode leaves this two-layer model too
+    # little room for its own warmup, with the canary off as well.
     extra_decode_args: ClassVar[List[str]] = mock_model_server_args(
-        "--skip-server-warmup", *MOCK_MLA_MODEL_ARGS
+        "--skip-server-warmup", *MOCK_MLA_MODEL_ARGS, "--mem-fraction-static", "0.8"
     )
 
 

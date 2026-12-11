@@ -2,8 +2,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
-from sglang.srt.kv_canary.runner.canary_manager import CanaryManager
+from sglang.srt.kv_canary.capacities import (
+    pool_proportional_bytes,
+    size_pool_beside_canary,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -18,17 +20,6 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=4, stage="base-a", runner_config="cpu")
 
 _GIB = 1 << 30
-
-
-def _manager(slots, groups):
-    manager = CanaryManager.__new__(CanaryManager)
-    manager._launch_capacities = CanaryLaunchCapacities(
-        per_forward_verify_capacity=3 * slots,
-        per_forward_write_req_capacity=128,
-        per_forward_write_entry_capacity=4096,
-    )
-    manager._bands = (None,) * groups
-    return manager
 
 
 class TestCanaryHeadroom(CustomTestCase):
@@ -144,34 +135,6 @@ class TestCanaryHeadroom(CustomTestCase):
                     (20 - headroom - 1 + 2) * _GIB,
                 )
 
-    def test_workspace_is_added_to_other_headroom_at_installed_capacity(self):
-        manager = _manager(1_000_000, 3)
-        workspace = manager.per_forward_workspace_bytes()
-        for graph_borrow, eager_gap in ((False, False), (True, False), (True, True)):
-            with self.subTest(graph_borrow=graph_borrow, eager_gap=eager_gap):
-                baseline = self._resize(
-                    None, graph_borrow=graph_borrow, eager_gap=eager_gap
-                )
-                self.assertEqual(
-                    self._resize(
-                        manager, graph_borrow=graph_borrow, eager_gap=eager_gap
-                    ),
-                    baseline - workspace,
-                )
-
-    def test_sequential_target_and_drafts_reserve_largest_workspace(self):
-        small, large = _manager(1024, 1), _manager(4096, 4)
-        for target, drafts in (
-            (small, (large, None)),
-            (large, (small,)),
-            (None, (small, large)),
-        ):
-            with self.subTest(target=target, drafts=drafts):
-                self.assertEqual(
-                    self._resize(target, drafts),
-                    self._resize(None) - large.per_forward_workspace_bytes(),
-                )
-
     def test_reserved_draft_pools_are_backed_to_the_target_config(self):
         """A draft pool that reserved post-capture backing is finalized to the
         target's config and its backed bytes rejoin the budget; an eagerly
@@ -192,6 +155,47 @@ class TestCanaryHeadroom(CustomTestCase):
             pool.finalize_backing.call_args.args[0]
         )
         eager.finalize_backing.assert_not_called()
+
+
+class TestCanaryBesideAPrecapturePool(CustomTestCase):
+    def test_pool_and_canary_fill_the_budget_without_exceeding_it(self):
+        """A pool sized before capture is sized before the canary allocates its
+        labels and verify plans, which grow with it: on a model with small slots
+        they would not fit beside a pool sized from the whole budget."""
+        available = 64 * _GIB
+        # Bytes per slot of a two-layer MLA mock, a hybrid's one MHA layer, a
+        # window model; with and without a labelled draft pool.
+        for slot_bytes, window_ratio, labels_draft_pool in (
+            (2304, None, False),
+            (512, None, True),
+            (4096, 0.5, False),
+        ):
+            with self.subTest(slot_bytes=slot_bytes, window_ratio=window_ratio):
+
+                def config_from_budget(budget: int) -> MemoryPoolConfig:
+                    tokens = budget // slot_bytes
+                    return MemoryPoolConfig(
+                        max_total_num_tokens=tokens,
+                        swa_max_total_num_tokens=(
+                            int(tokens * window_ratio) if window_ratio else None
+                        ),
+                    )
+
+                config = size_pool_beside_canary(
+                    config_from_budget,
+                    available_bytes=available,
+                    labels_draft_pool=labels_draft_pool,
+                )
+                tokens = config.max_total_num_tokens
+                used = tokens * slot_bytes + pool_proportional_bytes(
+                    full_slots=tokens,
+                    window_slots=config.swa_max_total_num_tokens or 0,
+                    draft_slots=tokens if labels_draft_pool else 0,
+                )
+                self.assertLessEqual(used, available)
+                # Not a reservation at the unshrunk pool's size: on 512-byte
+                # slots that would leave a tenth of the budget idle.
+                self.assertGreater(used, 0.999 * available)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,6 @@ from sglang.kernels.ops.kv_canary.write import WritePlan
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
     populate_req_to_expected_token_ids,
 )
@@ -22,6 +21,7 @@ from sglang.srt.kv_canary.runner.kernel_launcher import (
 )
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.single_forward_manager.data import (
+    ForwardWorkspace,
     PostOpsInsideGraphOutputBuffer,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
@@ -68,9 +68,7 @@ class SingleForwardManager:
         endpoints: tuple[CanaryEndpoint, ...],
         req_to_token_pool: ReqToTokenPool,
         swa_window_size: int,
-        per_forward_verify_capacity: int,
-        per_forward_write_req_capacity: int,
-        per_forward_write_entry_capacity: int,
+        workspace: ForwardWorkspace,
         d2h_stream: torch.Stream,
         token_oracle_manager: Optional[TokenOracleManager],
         swa_divergence_report: Optional[SwaDivergenceReporter],
@@ -90,12 +88,12 @@ class SingleForwardManager:
         )
         self._is_eagle_draft_decode: bool = is_eagle_draft_decode
 
-        self._write_req_capacity = per_forward_write_req_capacity
-        self._write_entry_capacity = per_forward_write_entry_capacity
-        self._verify_capacity = per_forward_verify_capacity
+        self._workspace = workspace
+        self._write_req_capacity = int(workspace.plan_input.req_pool_indices.shape[0])
+        self._write_entry_capacity = int(workspace.expected_inputs.tokens.shape[0])
 
         self._enable_warner = CanaryEnableWarner(
-            verify_capacity=self._verify_capacity,
+            verify_capacity=int(workspace.verify_plans[0].verify_slot_indices.shape[0]),
             d2h_stream=d2h_stream,
         )
 
@@ -158,24 +156,10 @@ class SingleForwardManager:
             caller_name="SingleForwardManager.pre_ops_maybe_inside_graph",
         )
 
-        verify_plans = tuple(
-            VerifyPlan.allocate(
-                verify_capacity=self._verify_capacity, device=self._device
-            )
-            for _ in self._bands
-        )
-        write_plans = tuple(
-            WritePlan.allocate(
-                write_req_capacity=self._write_req_capacity, device=self._device
-            )
-            for _ in self._bands
-        )
-        expected_inputs = ExpectedInputs.allocate(
-            capacity=self._write_entry_capacity, device=self._device
-        )
-        plan_input = PlanInput.allocate(
-            bs_capacity=self._write_req_capacity, device=self._device
-        )
+        verify_plans = self._workspace.verify_plans
+        write_plans = self._workspace.write_plans
+        expected_inputs = self._workspace.expected_inputs
+        plan_input = self._workspace.plan_input
 
         enable_write_input_assert = self._should_enable_write_input_assert_for_launch(
             forward_batch
