@@ -580,7 +580,24 @@ fn serve_mock(mock: Mock) -> u16 {
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 tonic::transport::Server::builder()
-                    .add_service(SglangServiceServer::new(mock))
+                    .add_service(SglangServiceServer::with_interceptor(
+                        mock,
+                        |request: Request<()>| {
+                            for (name, expected) in [
+                                ("authorization", "Bearer benchmark-test-key"),
+                                ("x-benchmark-run", "grpc-header-regression"),
+                            ] {
+                                if request.metadata().get(name).and_then(|v| v.to_str().ok())
+                                    != Some(expected)
+                                {
+                                    return Err(Status::unauthenticated(
+                                        "missing benchmark headers",
+                                    ));
+                                }
+                            }
+                            Ok(request)
+                        },
+                    ))
                     .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
                     .unwrap();
@@ -593,6 +610,7 @@ fn serve_mock(mock: Mock) -> u16 {
 /// request completes, tokens are counted from the ids the frames carry, the
 /// accept length is read from the gRPC server info, and the per-run result
 /// lands in the file with the Python client's keys.
+/// Every RPC requires both authentication and custom request metadata.
 #[test]
 fn grpc_backend_runs_end_to_end_on_token_ids() {
     let id_requests = Arc::new(AtomicUsize::new(0));
@@ -607,6 +625,10 @@ fn grpc_backend_runs_end_to_end_on_token_ids() {
         "backend": "sglang",
         "protocol": "grpc",
         "base_url": format!("http://127.0.0.1:{port}"),
+        "headers": [
+            "Authorization: Bearer benchmark-test-key",
+            "X-Benchmark-Run: grpc-header-regression"
+        ],
         "dataset_name": "random-ids",
         "tokenize_prompt": true,
         "vocab_size": 1000,
