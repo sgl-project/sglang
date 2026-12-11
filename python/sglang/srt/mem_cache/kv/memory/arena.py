@@ -55,6 +55,11 @@ class ArenaBand(msgspec.Struct, frozen=True, kw_only=True):
         return self.entry_bytes * self.unit_entries
 
 
+def _whole_units(band: ArenaBand, total_bytes: int) -> int:
+    """The entries of ``band``'s whole units in ``total_bytes``."""
+    return total_bytes // band.unit_bytes * band.unit_entries
+
+
 def plan_bands(plan: KVStoragePlan) -> Tuple[ArenaBand, ...]:
     """The bands of a plan's sub-pools, in chain order."""
     return tuple(
@@ -172,7 +177,7 @@ class KVArena:
                     f"{first_entry}. Increase total_bytes."
                 )
             self._extent[band.name] = num_entries
-            self._num_entries[band.name] = num_entries
+            self._num_entries[band.name] = _whole_units(band, total_bytes)
             self._first_entry[band.name] = first_entry
 
         logger.info(
@@ -215,7 +220,9 @@ class KVArena:
         return self._by_name[name]
 
     def num_entries(self, name: str) -> int:
-        """The band's entries in the backed bytes (entry 0 included)."""
+        """The band's entries in the whole units of the backed bytes (entry 0
+        included): a trailing partial unit holds no allocatable page, so
+        neither the allocator nor any capacity counts it."""
         return self._num_entries[name]
 
     def first_entry(self, name: str) -> int:
@@ -308,5 +315,5 @@ class KVArena:
         self.total_bytes = total_bytes
         self.accessible_bytes = total_bytes
         self._num_entries = {
-            band.name: total_bytes // band.entry_bytes for band in self.bands
+            band.name: _whole_units(band, total_bytes) for band in self.bands
         }

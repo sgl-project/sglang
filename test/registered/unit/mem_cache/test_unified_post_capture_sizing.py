@@ -1367,6 +1367,38 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                             )
                         )
 
+    def test_capacities_count_whole_pages_of_the_backed_bytes(self):
+        """A trailing partial page holds nothing allocatable: neither an eager
+        pool nor a resized one counts it, so both agree on every capacity."""
+        for chain in ("full", "swa", "state"):
+            # 3 entries of the 128-byte FULL entry past a page boundary.
+            total = _FINAL_BYTES + 3 * 128
+            with self.subTest(chain=chain):
+                eager = _bundle(
+                    total_bytes=total, post_capture_active=False, chain=chain
+                )
+                for band in eager.token_to_kv_pool_allocator.members:
+                    page = band.pool_page_size
+                    entries = eager.arena.num_entries(band.sub_pool_name)
+                    self.assertEqual(entries % page, 0)
+                    self.assertEqual(band.max_slots, band.num_pages * page)
+                    self.assertEqual(band.max_slots, entries)
+                resized = _bundle(
+                    total_bytes=_RESERVED_BYTES, post_capture_active=True, chain=chain
+                )
+                config = _final_config(resized)
+                config.unified_memory_pool_bytes = eager.arena.accessible_bytes
+                resized.token_to_kv_pool.finalize_backing(config)
+                resized.token_to_kv_pool_allocator.resize(config)
+                for a, b in zip(
+                    eager.token_to_kv_pool_allocator.members,
+                    resized.token_to_kv_pool_allocator.members,
+                ):
+                    self.assertEqual(
+                        (a.sub_pool_name, a.max_slots, a.num_pages, a.size),
+                        (b.sub_pool_name, b.max_slots, b.num_pages, b.size),
+                    )
+
     def test_every_chain_retains_captured_and_fixed_addresses(self):
         for chain, dcp in (
             ("full", 1),
@@ -1444,11 +1476,8 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 )
                 self.assertEqual(allocator.verify_byte_accounting(), [])
                 for band in allocator.members:
-                    # A resize keeps whole pages of the backed entries.
-                    page = band.pool_page_size
                     self.assertEqual(
-                        band.max_slots,
-                        bundle.arena.num_entries(band.sub_pool_name) // page * page,
+                        band.max_slots, bundle.arena.num_entries(band.sub_pool_name)
                     )
                     if band.sub_pool_name not in allocator.views:
                         continue  # a request sub-pool reads through its parts
