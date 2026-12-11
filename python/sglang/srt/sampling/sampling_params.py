@@ -332,6 +332,8 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         validate_n(self.n)
         if self.beam_width is not None and self.beam_width < 1:
             raise ValueError(f"beam_width must be at least 1, got {self.beam_width}.")
+        if (self.beam_width or 1) > 1 and self.logit_bias:
+            raise ValueError("logit_bias is not supported with beam search.")
         if not math.isfinite(self.temperature) or self.temperature < 0.0:
             raise ValueError(
                 f"temperature must be a non-negative finite number, got {self.temperature}."
