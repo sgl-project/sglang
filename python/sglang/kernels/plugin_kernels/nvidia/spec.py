@@ -354,6 +354,16 @@ class SupportsDFlashRuntime(Protocol):
 
 
 @runtime_checkable
+class SupportsDSparkRuntime(Protocol):
+    """A target build naming its whole-round DSpark runtime as module:attribute.
+
+    Empty keeps stock phases; every TP rank must offer the same runtime.
+    """
+
+    dspark_runtime: str
+
+
+@runtime_checkable
 class SupportsDecodeTensorEntry(Protocol):
     """A build whose decode steps SGLang runs through a tensor entry.
 
