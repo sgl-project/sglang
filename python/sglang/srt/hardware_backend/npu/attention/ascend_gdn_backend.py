@@ -11,6 +11,9 @@ from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indic
 from sgl_kernel_npu.operators.mamba import causal_conv1d
 from sgl_kernel_npu.operators.norm import l2norm_fwd
 
+from sglang.srt.hardware_backend.npu.attention.ascend_gdn_bole import (
+    bole_gdn_spec_verify,
+)
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
@@ -193,6 +196,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         if is_target_verify:
             assert isinstance(mamba_cache_params, MambaPool.SpeculativeState)
             intermediate_state_cache = mamba_cache_params.intermediate_ssm
+            u_tuple_cache = mamba_cache_params.intermediate_ssm_u
+            k_tuple_cache = mamba_cache_params.intermediate_ssm_k
+            g_tuple_cache = mamba_cache_params.intermediate_ssm_g
             intermediate_conv_window_cache = (
                 mamba_cache_params.intermediate_conv_window[0]
             )
@@ -258,29 +264,66 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
             conv_states[:, -(kernel_size - 1) :, :] = conv_states_for_prefill
         if is_target_verify:
-            g, beta = fused_gdn_gating_without_sigmoid(layer.A_log, a, b, layer.dt_bias)
-            beta = beta.unsqueeze(0)
             num_heads, head_k_dim = layer.num_q_heads, layer.head_q_dim
             num_value_heads, head_v_dim = layer.num_v_heads, layer.head_v_dim
 
-            mixed_qkv_last_dim = mixed_qkv.shape[-1]
+            if u_tuple_cache is not None:
+                ancestor_mask = getattr(forward_batch.spec_info, "tree_anc_mask", None)
+                topk = getattr(forward_batch.spec_info, "topk", 1)
+                if ancestor_mask is not None or (topk is not None and topk > 1):
+                    raise NotImplementedError(
+                        "Ascend NPU Bole/WY GDN verify wiring currently supports "
+                        "linear draft chains only (topk == 1, tree_anc_mask is None); "
+                        "tree-aware conv1d, conv_state_rollback, and commit "
+                        "ancestor_mask plumbing are not yet wired."
+                    )
+                query, key, value = torch.split(
+                    mixed_qkv,
+                    [layer.q_dim, layer.k_dim, layer.v_dim],
+                    dim=-1,
+                )
+                query = query.view(batch_size, -1, layer.num_q_heads, layer.head_q_dim)
+                key = key.view(batch_size, -1, layer.num_k_heads, layer.head_k_dim)
+                value = value.view(batch_size, -1, num_value_heads, head_v_dim)
+                g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+                g = g.view(batch_size, -1, num_value_heads)
+                beta = beta.view(batch_size, -1, num_value_heads)
+                core_attn_out, _, _, _ = bole_gdn_spec_verify(
+                    query=query,
+                    key=key,
+                    value=value,
+                    g=g,
+                    beta=beta,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    u_cache=u_tuple_cache,
+                    k_cache=k_tuple_cache,
+                    g_cache=g_tuple_cache,
+                    ancestor_mask=None,
+                )
+            else:
+                g, beta = fused_gdn_gating_without_sigmoid(
+                    layer.A_log, a, b, layer.dt_bias
+                )
+                beta = beta.unsqueeze(0)
+                mixed_qkv_last_dim = mixed_qkv.shape[-1]
 
-            mixed_qkv = mixed_qkv.view(batch_size, -1, mixed_qkv_last_dim)
-            beta = beta.view(batch_size, -1, num_value_heads)
-            g = g.view(batch_size, -1, num_value_heads)
+                mixed_qkv = mixed_qkv.view(batch_size, -1, mixed_qkv_last_dim)
+                beta = beta.view(batch_size, -1, num_value_heads)
+                g = g.view(batch_size, -1, num_value_heads)
 
-            core_attn_out = self.fused_recurrent_gated_delta_rule_update(
-                mixed_qkv,
-                num_heads,
-                num_value_heads,
-                head_k_dim,
-                head_v_dim,
-                recurrent_state=ssm_states,
-                beta=beta,
-                g=g,
-                cache_indices=cache_indices,
-                intermediate_state=intermediate_state_cache,
-            )
+                core_attn_out = self.fused_recurrent_gated_delta_rule_update(
+                    mixed_qkv,
+                    num_heads,
+                    num_value_heads,
+                    head_k_dim,
+                    head_v_dim,
+                    recurrent_state=ssm_states,
+                    beta=beta,
+                    g=g,
+                    cache_indices=cache_indices,
+                    intermediate_state=intermediate_state_cache,
+                )
             core_attn_out = core_attn_out.view(-1, num_value_heads, head_v_dim)
             if (not self.graph_mode) and core_attn_out.shape[0] < num_token_padding:
                 core_attn_out = torch.cat(

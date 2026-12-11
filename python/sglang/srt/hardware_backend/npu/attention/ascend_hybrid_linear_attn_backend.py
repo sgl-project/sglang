@@ -8,6 +8,9 @@ from sgl_kernel_npu.operators.mamba import (
     move_intermediate_cache,
 )
 
+from sglang.srt.hardware_backend.npu.attention.ascend_gdn_bole import (
+    bole_gdn_commit_state,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -294,6 +297,7 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         conv_states = mamba_caches.conv[0]
         ssm_states = mamba_caches.temporal
         intermediate_state_cache = mamba_caches.intermediate_ssm
+        u_tuple_cache = mamba_caches.intermediate_ssm_u
         dst_indices_tensor = state_indices_tensor.to(torch.int64)  # [N]
         src_indices_tensor = torch.arange(
             dst_indices_tensor.shape[0],
@@ -302,37 +306,79 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         )
         last_steps = last_correct_step_indices.to(torch.int64)  # [N]
 
-        h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
-
-        move_intermediate_cache(
-            ssm_states,
-            intermediate_state_cache,
-            dst_indices_tensor,
-            src_indices_tensor,
-            last_steps,
-            h_block_size=h_block_size,
-        )
-
-        draft_token_num = intermediate_state_cache.shape[2]
-        if mamba_track_indices is not None:
-            assert mamba_steps_to_track is not None
-            mamba_track_indices = mamba_track_indices.to(torch.int64)
-            mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+        if u_tuple_cache is not None:
+            # The Bole commit hook is linear-only, matching causal_conv1d and
+            # conv_state_rollback.
+            k_tuple_cache = mamba_caches.intermediate_ssm_k
+            alpha_tuple_cache = mamba_caches.intermediate_ssm_g
+            draft_token_num = u_tuple_cache.shape[2]
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                mamba_track_indices = mamba_track_indices.to(torch.int64)
+                mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+                # Commit track checkpoint before in-place overwrite of dst_indices_tensor
+                # because Bole verify keeps pre-verify S_0 untouched in dst_indices_tensor.
+                bole_gdn_commit_state(
+                    ssm_states,
+                    u_tuple_cache,
+                    k_tuple_cache,
+                    alpha_tuple_cache,
+                    dst_indices_tensor,
+                    src_indices_tensor,
+                    mamba_steps_to_track,
+                    dest_indices=mamba_track_indices,
+                    ancestor_mask=None,
+                )
+            bole_gdn_commit_state(
+                ssm_states,
+                u_tuple_cache,
+                k_tuple_cache,
+                alpha_tuple_cache,
+                dst_indices_tensor,
+                src_indices_tensor,
+                last_steps,
+                ancestor_mask=None,
+            )
+            if mamba_track_indices is not None:
+                track_mask = mamba_steps_to_track >= 0
+                src_slots = torch.where(
+                    track_mask, dst_indices_tensor, mamba_track_indices
+                )
+                conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+        else:
+            h_block_size = _mamba_scatter_h_block_size(intermediate_state_cache)
 
             move_intermediate_cache(
                 ssm_states,
                 intermediate_state_cache,
-                mamba_track_indices,
+                dst_indices_tensor,
                 src_indices_tensor,
-                mamba_steps_to_track,
+                last_steps,
                 h_block_size=h_block_size,
             )
 
-            track_mask = mamba_steps_to_track >= 0
-            # Track conv state from the verify-time window before rolling back
-            # the working slot; NPU does not keep per-step conv intermediates.
-            src_slots = torch.where(track_mask, dst_indices_tensor, mamba_track_indices)
-            conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+            draft_token_num = intermediate_state_cache.shape[2]
+            if mamba_track_indices is not None:
+                assert mamba_steps_to_track is not None
+                mamba_track_indices = mamba_track_indices.to(torch.int64)
+                mamba_steps_to_track = mamba_steps_to_track.to(torch.int64)
+
+                move_intermediate_cache(
+                    ssm_states,
+                    intermediate_state_cache,
+                    mamba_track_indices,
+                    src_indices_tensor,
+                    mamba_steps_to_track,
+                    h_block_size=h_block_size,
+                )
+
+                track_mask = mamba_steps_to_track >= 0
+                # Track conv state from the verify-time window before rolling back
+                # the working slot; NPU does not keep per-step conv intermediates.
+                src_slots = torch.where(
+                    track_mask, dst_indices_tensor, mamba_track_indices
+                )
+                conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
 
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(
