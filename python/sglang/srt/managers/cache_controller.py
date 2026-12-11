@@ -691,17 +691,47 @@ class HiCacheController:
     # returns fires on_host_pools_registered() itself, once.
     _registers_host_pools_after_super_attach = False
 
-    def attach_storage_backend(
+    def _rollback_attach_partial_init(self) -> None:
+        """Best-effort cleanup for a partial attach init.
+
+        Stops any storage threads, destroys sync groups created so far, closes
+        a backend created so far, and resets the attached flags, so the
+        controller stays consistent for a future attach attempt.
+        """
+        try:
+            self._stop_storage_threads()
+        except Exception:
+            pass
+        self._destroy_sync_groups(getattr(self, "prefetch_hits_sync_groups", []))
+        self._destroy_sync_groups(getattr(self, "prefetch_completion_sync_groups", []))
+        self.prefetch_hits_sync_groups = []
+        self.prefetch_completion_sync_groups = []
+        try:
+            if hasattr(self, "storage_backend") and self.storage_backend is not None:
+                if hasattr(self.storage_backend, "close"):
+                    self.storage_backend.close()
+        except Exception:
+            pass
+        self.storage_backend = None
+        self.storage_backend_type = None
+        self.enable_storage = False
+        self.page_get_func = self._generic_page_get
+        self.page_set_func = self._generic_page_set
+
+    def _attach_storage_backend_local(
         self,
         storage_backend: str,
-        prefetch_threshold: int = 256,
-        model_name: Optional[str] = None,
-        storage_backend_extra_config: Optional[dict] = None,
-    ):
-        """Attach (enable) storage backend at runtime.
+        prefetch_threshold: int,
+        model_name: Optional[str],
+        storage_backend_extra_config: Optional[dict],
+    ) -> None:
+        """Rank-local attach init: validation, backend creation, registration.
 
-        Requirement: no in-flight requests. This call is expected to run on the scheduler
-        thread (control path), not concurrently with prefetch/backup.
+        Everything here can fail on one rank only (a local filesystem error,
+        a missing native hash extension, a stale thread). It must not raise
+        past the caller: the caller agrees across ranks first (see
+        attach_storage_backend), so a rank that fails here never leaves its
+        peers stranded inside _create_sync_groups().
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
@@ -798,33 +828,76 @@ class HiCacheController:
         # Use storage backend factory for dynamic backend creation
         from sglang.srt.mem_cache.storage import StorageBackendFactory
 
-        try:
-            self.storage_backend = StorageBackendFactory.create_backend(
-                storage_backend, self.storage_config, self.storage_host_pool
+        self.storage_backend = StorageBackendFactory.create_backend(
+            storage_backend, self.storage_config, self.storage_host_pool
+        )
+        self.storage_backend.register_mem_pool_host(self.storage_host_pool)
+        if not self._registers_host_pools_after_super_attach:
+            self.storage_backend.on_host_pools_registered()
+
+        self.enable_storage = True
+        # todo: threshold policy for prefetching
+        self.prefetch_threshold = max(prefetch_threshold, self.page_size)
+        if self.host_memory_mode == "buffer_only":
+            # The whole pool is transient staging; loads may fill it up
+            # to this fraction, and the tree's write flush gate yields
+            # to live fetch demand (the write fraction is a floor).
+            self.prefetch_capacity_limit = int(
+                HICACHE_LOAD_POOL_USAGE_FRACTION * self.mem_pool_host.size
             )
-            self.storage_backend.register_mem_pool_host(self.storage_host_pool)
-            if not self._registers_host_pools_after_super_attach:
-                self.storage_backend.on_host_pools_registered()
+        else:
+            # Leave half the pool for write-back. Prefetch occupancy counts
+            # logical tokens, not physical rows on each DCP rank.
+            self.prefetch_capacity_limit = int(0.5 * self.mem_pool_host.logical_size)
+        # tracking the number of tokens locked in prefetching, updated by the main scheduler thread
+        self.prefetch_tokens_occupied = 0
 
-            self.enable_storage = True
-            # todo: threshold policy for prefetching
-            self.prefetch_threshold = max(prefetch_threshold, self.page_size)
-            if self.host_memory_mode == "buffer_only":
-                # The whole pool is transient staging; loads may fill it up
-                # to this fraction, and the tree's write flush gate yields
-                # to live fetch demand (the write fraction is a floor).
-                self.prefetch_capacity_limit = int(
-                    HICACHE_LOAD_POOL_USAGE_FRACTION * self.mem_pool_host.size
-                )
-            else:
-                # Leave half the pool for write-back. Prefetch occupancy counts
-                # logical tokens, not physical rows on each DCP rank.
-                self.prefetch_capacity_limit = int(
-                    0.5 * self.mem_pool_host.logical_size
-                )
-            # tracking the number of tokens locked in prefetching, updated by the main scheduler thread
-            self.prefetch_tokens_occupied = 0
+    def attach_storage_backend(
+        self,
+        storage_backend: str,
+        prefetch_threshold: int = 256,
+        model_name: Optional[str] = None,
+        storage_backend_extra_config: Optional[dict] = None,
+    ):
+        """Attach (enable) storage backend at runtime.
 
+        Requirement: no in-flight requests. This call is expected to run on the scheduler
+        thread (control path), not concurrently with prefetch/backup.
+        """
+        # Rank-local init can fail on one rank only (e.g. a local filesystem
+        # error creating the backend). Agree across all ranks before anyone
+        # enters _create_sync_groups(): its create_custom_parallel_group is a
+        # world collective, so a rank that returned early would leave its
+        # healthy peers hanging inside all_gather_object indefinitely.
+        local_exc: Optional[BaseException] = None
+        try:
+            self._attach_storage_backend_local(
+                storage_backend=storage_backend,
+                prefetch_threshold=prefetch_threshold,
+                model_name=model_name,
+                storage_backend_extra_config=storage_backend_extra_config,
+            )
+        except Exception as e:
+            local_exc = e
+        from sglang.srt.distributed.communication_op import world_all_gather_object
+
+        errors = world_all_gather_object(
+            None if local_exc is None else f"{type(local_exc).__name__}: {local_exc}"
+        )
+        failures = [error for error in dict.fromkeys(errors) if error is not None]
+        if failures:
+            self._rollback_attach_partial_init()
+            if local_exc is not None:
+                # Preserve this rank's own failure (type and message), so
+                # single-rank callers and the __init__ path see the same
+                # error they saw before the agreement was added.
+                raise local_exc
+            raise RuntimeError(
+                "Cannot attach HiCache storage backend: peer rank(s) failed "
+                f"local initialization: {'; '.join(failures)}"
+            )
+
+        try:
             # Use dedicated gloo groups so storage prefetch sync is isolated
             # from other collectives and consistent across CPxTP participants.
             self.prefetch_hits_sync_groups = self._create_sync_groups()
@@ -867,29 +940,7 @@ class HiCacheController:
             self.storage_stop_event.clear()
             self._start_storage_threads()
         except Exception:
-            # Best-effort cleanup for partial init.
-            try:
-                self._stop_storage_threads()
-            except Exception:
-                pass
-            self._destroy_sync_groups(self.prefetch_hits_sync_groups)
-            self._destroy_sync_groups(self.prefetch_completion_sync_groups)
-            self.prefetch_hits_sync_groups = []
-            self.prefetch_completion_sync_groups = []
-            try:
-                if (
-                    hasattr(self, "storage_backend")
-                    and self.storage_backend is not None
-                ):
-                    if hasattr(self.storage_backend, "close"):
-                        self.storage_backend.close()
-            except Exception:
-                pass
-            self.storage_backend = None
-            self.storage_backend_type = None
-            self.enable_storage = False
-            self.page_get_func = self._generic_page_get
-            self.page_set_func = self._generic_page_set
+            self._rollback_attach_partial_init()
             raise
 
     def detach_storage_backend(self):
