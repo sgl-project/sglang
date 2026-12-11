@@ -361,9 +361,38 @@ class LogitsProcessorOutput:
             ready.record()
         self.customized_info = owned
 
+    def trim_to_batch(self, rows: int, *, is_dllm: bool) -> "LogitsProcessorOutput":
+        """Return a replay view while retaining all peer rows needed for VP exchange."""
+        next_logits = None if is_dllm else self.next_token_logits
+        stacked = (
+            self.next_token_logits_vocab_shard is not None
+            and self.vocab_shard_local_rows is not None
+        )
+        if next_logits is not None and not stacked:
+            next_logits = next_logits[:rows]
+        return dataclasses.replace(
+            self,
+            next_token_logits=next_logits,
+            full_logits=(
+                self.full_logits[:rows]
+                if is_dllm and self.full_logits is not None
+                else None
+            ),
+            vocab_shard_local_rows=(
+                rows if self.vocab_shard_local_rows is not None else None
+            ),
+            hidden_states=(
+                self.hidden_states[:rows] if self.hidden_states is not None else None
+            ),
+            last_hidden_states=(
+                self.last_hidden_states[:rows]
+                if self.last_hidden_states is not None
+                else None
+            ),
+        )
+
     def gather_vocab_shard(self) -> torch.Tensor:
-        """Replace a vocabulary shard of `next_token_logits` with the full FP32
-        logits, gathered over the TP group; returns `next_token_logits`."""
+        """Materialize full FP32 logits using the producing shard group and row layout."""
         shard = self.next_token_logits_vocab_shard
         if shard is not None:
             from sglang.srt.speculative.sharded_verify import gather_full_logits

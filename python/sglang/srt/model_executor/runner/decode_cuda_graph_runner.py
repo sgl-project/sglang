@@ -2284,50 +2284,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             output = self._process_output_after_replay(output, forward_batch)
 
         if isinstance(output, LogitsProcessorOutput):
-            if self.is_dllm:
-                next_token_logits = None
-                full_logits = (
-                    output.full_logits[: self.raw_num_token]
-                    if output.full_logits is not None
-                    else None
-                )
-            else:
-                full_logits = None
-                if (
-                    output.next_token_logits is not None
-                    and output.next_token_logits_vocab_shard is not None
-                    and output.vocab_shard_local_rows is not None
-                ):
-                    # Preserve full [vp_size * bs_g * slots, Vs] sharded logits.
-                    next_token_logits = output.next_token_logits
-                else:
-                    next_token_logits = (
-                        output.next_token_logits[: self.raw_num_token]
-                        if output.next_token_logits is not None
-                        else None
-                    )
-
-            # Preserve extension fields produced by the eager output processor.
-            return dataclasses.replace(
-                output,
-                next_token_logits=next_token_logits,
-                vocab_shard_local_rows=(
-                    self.raw_num_token
-                    if output.vocab_shard_local_rows is not None
-                    else None
-                ),
-                full_logits=full_logits,
-                hidden_states=(
-                    output.hidden_states[: self.raw_num_token]
-                    if output.hidden_states is not None
-                    else None
-                ),
-                last_hidden_states=(
-                    output.last_hidden_states[: self.raw_num_token]
-                    if output.last_hidden_states is not None
-                    else None
-                ),
-            )
+            return output.trim_to_batch(self.raw_num_token, is_dllm=self.is_dllm)
         else:
             assert isinstance(output, PPProxyTensors)
             # Slice in token rows, not request rows: under speculative verify
