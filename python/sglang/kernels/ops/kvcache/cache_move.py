@@ -40,8 +40,12 @@ def set_kv_buffer_prefix_valid_tiled(
     mask_byte = byte_off < ROW_BYTES
     tl.multiple_of(byte_off, 16)
 
-    loc = tl.load(loc_2d_ptr + bid * block_size + row)
-    src_row = bid * block_size + row
+    # int64 offsets: a per-layer pool past 2 GiB overflows int32 row offsets.
+    src_row = bid.to(tl.int64) * block_size + row
+    loc = tl.load(loc_2d_ptr + src_row).to(tl.int64)
+    # Negative locs are padding sentinels with no slot.
+    if loc < 0:
+        return
 
     src_k_ptr = tl.cast(src_k_ptr, tl.pointer_type(tl.uint8))
     src_v_ptr = tl.cast(src_v_ptr, tl.pointer_type(tl.uint8))
@@ -120,8 +124,12 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     elem_off = tid * ELEMS_PER_TILE + tl.arange(0, ELEMS_PER_TILE)
     mask_elem = elem_off < ROW_ELEMS
 
-    loc = tl.load(loc_2d_ptr + bid * block_size + row)
-    src_row = bid * block_size + row
+    # int64 offsets: a per-layer pool past 2 GiB overflows int32 row offsets.
+    src_row = bid.to(tl.int64) * block_size + row
+    loc = tl.load(loc_2d_ptr + src_row).to(tl.int64)
+    # Negative locs are padding sentinels with no slot.
+    if loc < 0:
+        return
 
     # HND pages [pages, heads, PAGE, head]; PAGE == 1 is the slot-row layout.
     dst_off = (
@@ -176,7 +184,7 @@ def copy_all_layer_kv_cache_tiled(
     bid = tl.program_id(0)
     tid = tl.program_id(1)
 
-    stride = tl.load(strides + bid)
+    stride = tl.load(strides + bid).to(tl.int64)
     base_ptr = tl.load(data_ptrs + bid)
     base_ptr = tl.cast(base_ptr, tl.pointer_type(tl.uint8))
 
@@ -187,8 +195,9 @@ def copy_all_layer_kv_cache_tiled(
     loc_idx = tl.arange(0, num_locs_upper)
     mask_loc = loc_idx < num_locs
 
-    src = tl.load(src_loc_ptr + loc_idx, mask=mask_loc, other=0)
-    tgt = tl.load(tgt_loc_ptr + loc_idx, mask=mask_loc, other=0)
+    # int64 offsets: a per-layer pool past 2 GiB overflows int32 slot offsets.
+    src = tl.load(src_loc_ptr + loc_idx, mask=mask_loc, other=0).to(tl.int64)
+    tgt = tl.load(tgt_loc_ptr + loc_idx, mask=mask_loc, other=0).to(tl.int64)
 
     src_ptr = base_ptr + src[:, None] * stride + byte_off[None, :]
     tgt_ptr = base_ptr + tgt[:, None] * stride + byte_off[None, :]
@@ -207,6 +216,8 @@ def copy_all_layer_kv_cache_func(
     num_locs_upper: int,
     kv_copy_config: dict,
 ):
+    if num_locs == 0:
+        return
     if _is_cpu:
         copy_all_layer_kv_cache_cpu(
             data_ptrs,

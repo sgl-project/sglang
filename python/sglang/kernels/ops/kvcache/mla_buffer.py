@@ -527,7 +527,7 @@ def set_mla_kv_scale_buffer_kernel(
     rope_dim: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid_loc = tl.program_id(0)
+    pid_loc = tl.program_id(0).to(tl.int64)
     pid_blk = tl.program_id(1)
 
     base = pid_blk * BLOCK
@@ -535,8 +535,8 @@ def set_mla_kv_scale_buffer_kernel(
     total_dim = nope_dim + rope_dim
     mask = offs < total_dim  # Make sure don't cross the boundary
 
-    loc = tl.load(loc_ptr + pid_loc)
-    is_valid = loc != reserved_skip_index
+    loc = tl.load(loc_ptr + pid_loc).to(tl.int64)
+    is_valid = (loc != reserved_skip_index) & (loc >= 0)
     safe_loc = tl.where(is_valid, loc, 0)
     dst_ptr = kv_buffer_ptr + safe_loc * buffer_stride + offs
 
@@ -570,6 +570,8 @@ def set_mla_kv_scale_buffer_triton(
     total_dim = nope_dim + rope_dim
     BLOCK = 128  # Keep origin, works for smaller total_dim as well.
     n_loc = loc.numel()
+    if n_loc == 0:
+        return
     grid = (n_loc, triton.cdiv(total_dim, BLOCK))
 
     set_mla_kv_scale_buffer_kernel[grid](
