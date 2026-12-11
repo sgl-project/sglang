@@ -13,41 +13,38 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-class _Mla:
-    def __init__(self):
-        self.indexer = mock.Mock()
-
-
 class TestErnieFlashIndexer(CustomTestCase):
     PREFIX = "model.layers.0."
 
-    def test_enables_stage_mla_indexers_and_loads_the_gate_tensors(self):
-        layers = [
-            SimpleNamespace(self_attn=_Mla()),  # out of this PP stage
-            SimpleNamespace(self_attn=_Mla()),
-            SimpleNamespace(self_attn=object()),  # HCA layer: no DSA indexer
-            SimpleNamespace(self_attn=_Mla()),
-        ]
+    def test_gates_the_target_layers_and_loads_the_gate_tensors(self):
         pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
+        decoder_layer = mock.Mock()
         patches = {
             "get_parallel": lambda: SimpleNamespace(pp_group=pp_group),
-            "make_pp_layers": lambda *args, **kwargs: (layers, 1, 4),
-            "Ernie5_5MlaAttention": _Mla,
+            "make_pp_layers": lambda num_layers, build, prefix: (
+                [build(idx, f"{prefix}.{idx}") for idx in range(num_layers)],
+                0,
+                num_layers,
+            ),
+            "Ernie5_5DecoderLayer": decoder_layer,
         }
         for name, value in patches.items():
             self.enterContext(mock.patch.object(ernie55, name, value))
         # The side streams need a GPU.
         self.enterContext(envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.override(False))
-        with get_context().override_server_args(enable_flashindexer=True):
-            ernie55.Ernie5_5Model(SimpleNamespace(num_hidden_layers=4), None, "model")
-        self.assertEqual(
-            [
-                layer.self_attn.indexer.enable_flashindexer.called
-                for layer in layers
-                if isinstance(layer.self_attn, _Mla)
-            ],
-            [False, True, True],
-        )
+        for enabled in (False, True):
+            decoder_layer.reset_mock()
+            with get_context().override_server_args(enable_flashindexer=enabled):
+                ernie55.Ernie5_5Model(
+                    SimpleNamespace(num_hidden_layers=2), None, "model"
+                )
+            self.assertEqual(
+                [
+                    call.kwargs["enable_flashindexer"]
+                    for call in decoder_layer.call_args_list
+                ],
+                [enabled, enabled],
+            )
 
         gate = torch.nn.Parameter(torch.zeros(4, 8), requires_grad=False)
         bias = torch.nn.Parameter(torch.zeros(4), requires_grad=False)

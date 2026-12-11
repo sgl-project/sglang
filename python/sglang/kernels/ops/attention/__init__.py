@@ -416,6 +416,18 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="attention.gdn_replayssm_verify_cuda",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.linear.gdn_replayssm_verify_cuda:gdn_replayssm_verify_cuda",
+        # tcgen05; built and checked on SM100 and SM103.
+        capabilities=frozenset(
+            CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
+            for sm in ((10, 0), (10, 3))
+        ),
+    )
+)
+register_kernel(
+    KernelSpec(
         op="attention.fast_topk",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.fast_topk:fast_topk",

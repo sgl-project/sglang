@@ -6286,6 +6286,25 @@ class TestGemma4Detector(CustomTestCase):
             json.loads("".join(call.parameters for call in streamed.calls)), expected
         )
 
+    def test_stream_end_flushes_partial_opening_marker(self):
+        """A literal suffix held as a possible marker must reach the client."""
+        parser = FunctionCallParser(self.tools, "gemma4")
+        self.assertEqual(parser.parse_stream_chunk("Hello <|tool_"), ("Hello ", []))
+
+        segments = parser.parse_stream_segments("", finished=True)
+        self.assertEqual("".join(text for text, _ in segments), "<|tool_")
+        self.assertFalse(any(calls for _, calls in segments))
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+
+    def test_stream_end_does_not_emit_truncated_tool_markup_as_text(self):
+        parser = FunctionCallParser(self.tools, "gemma4")
+        text, calls = parser.parse_stream_chunk(
+            "Hello <|tool_call>call:get_weather{location:"
+        )
+        self.assertEqual(text, "Hello ")
+        self.assertEqual([call.name for call in calls], ["get_weather"])
+        self.assertEqual(parser.parse_stream_end(), ("", []))
+
     def test_non_numeric_bare_values_stay_strings(self):
         """Words containing "e" and spellings float() accepts must not become
         numbers, and overflow must not serialize as the invalid token Infinity."""
