@@ -154,7 +154,9 @@ The ids you choose here (hardware, dims, options) and the page path are also
 the keys of the page's recipe ratings (`ratingKey` in `_deployment.jsx`). A
 migration that renames an id on a page already collecting ratings resets those
 recipes to zero, so prefer keeping the live page's ids, and list any renamed
-id in the PR body.
+id in the PR body. The same ids tag the page's community notes when it has a
+`## Community notes` section (`<CommunityNotes />`): keep that section at the
+end of the migrated page and keep the page path, or its notes are orphaned.
 
 ### 3. Generate the config (codegen, then audit)
 - For >~30 cells, port the legacy `generateCommand()` into a throwaway Node
