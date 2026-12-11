@@ -81,6 +81,8 @@ class TestNumTokenNonPaddedLayoutTable(CustomTestCase):
         # dp0/dp2 get 10 tokens, dp1/dp3 get 20; all padded to 32.
         ("DP4.EP4", 1, False, 32, [10, 20, 10, 20], [[10], [20], [10], [20]]),
         ("TP2.DP2.SP2.EP2", 2, True, 32, [10, 20], [[10, 0], [16, 4]]),
+        # An uneven eager tail: tensor_split gives the first ranks a row more.
+        ("TP4.SP4.uneven", 4, True, 10, [9], [[3, 3, 2, 1]]),
     ]
 
     def test_layouts_match_expected_per_rank(self):

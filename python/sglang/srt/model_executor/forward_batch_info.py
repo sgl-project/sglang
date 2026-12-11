@@ -308,13 +308,15 @@ def _attn_tp_local_shard_bounds(
 ) -> Tuple[int, int]:
     """(tokens_per_rank, rank_offset) of this attn-TP rank's slice of the sequence.
 
-    A replicated (non-sharded) forward keeps the full range on every rank.
+    A replicated (non-sharded) forward keeps the full range on every rank. An
+    uneven split matches torch.tensor_split: the first ranks get one extra row.
     """
     if not sharded:
         return num_tokens_per_dp, 0
     parallel = get_parallel()
-    tokens_per_rank = num_tokens_per_dp // parallel.attn_tp_size
-    return tokens_per_rank, tokens_per_rank * parallel.attn_tp_rank
+    rank = parallel.attn_tp_rank
+    width, extra = divmod(num_tokens_per_dp, parallel.attn_tp_size)
+    return width + int(rank < extra), rank * width + min(rank, extra)
 
 
 def compute_local_num_token_non_padded(
