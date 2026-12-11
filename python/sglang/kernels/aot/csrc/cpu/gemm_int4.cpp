@@ -78,6 +78,14 @@ void _dequant_and_accum(
   }
 }
 
+// Largest M handled by the VNNI small-M kernel (processed kSmallMChunk rows at a time); larger M uses AMX.
+#ifndef INT4_SMALL_M_MAX
+#define INT4_SMALL_M_MAX 16
+#endif
+constexpr int64_t kSmallMMax = INT4_SMALL_M_MAX;
+constexpr int64_t kSmallMChunk = 8;  // rows per call, bounded by the zmm register budget
+static_assert(kSmallMMax % kSmallMChunk == 0, "INT4_SMALL_M_MAX must be a multiple of kSmallMChunk");
+
 template <int64_t M, int64_t N, int64_t ldb>
 void _dequant_gemm_accum_small_M(
     float* __restrict__ C,
@@ -144,8 +152,27 @@ void _dequant_gemm_accum_small_M(
   });
 }
 
-#define CALL_DEQUANT_GEMM_ACCUM_SMALL_M(M) \
-  _dequant_gemm_accum_small_M<M, N, ldb>(C, A, scales_a, B, scales_b, qzeros_b, K, lda, ldc);
+// Runs the small-M kernel for exactly `rows` (1..MaxRows) rows.
+template <int64_t N, int64_t ldb, int64_t MaxRows>
+inline void _dequant_gemm_accum_small_M_rows(
+    int64_t rows,
+    float* C,
+    const uint8_t* A,
+    const float* scales_a,
+    const uint8_t* B,
+    const float* scales_b,
+    const int8_t* qzeros_b,
+    int64_t K,
+    int64_t lda,
+    int64_t ldc) {
+  if (rows == MaxRows) {
+    _dequant_gemm_accum_small_M<MaxRows, N, ldb>(C, A, scales_a, B, scales_b, qzeros_b, K, lda, ldc);
+  } else if constexpr (MaxRows > 1) {
+    _dequant_gemm_accum_small_M_rows<N, ldb, MaxRows - 1>(rows, C, A, scales_a, B, scales_b, qzeros_b, K, lda, ldc);
+  } else {
+    TORCH_CHECK(false, "tinygemm_kernel: unexpected M for AVX path!");
+  }
+}
 #endif
 
 template <int64_t N, int64_t ldb>
@@ -166,21 +193,19 @@ void _dequant_gemm_accum(
     bool do_dequant) {
 #if defined(CPU_CAPABILITY_AVX512)
   if (!use_brgemm) {
-    switch (M) {
-      case 1:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(1);
-        break;
-      case 2:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(2);
-        break;
-      case 3:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(3);
-        break;
-      case 4:
-        CALL_DEQUANT_GEMM_ACCUM_SMALL_M(4);
-        break;
-      default:
-        TORCH_CHECK(false, "tinygemm_kernel: unexpected M for AVX path!");
+    // The weight block stays in L1/L2, so rows beyond the register budget are processed in chunks.
+    for (int64_t m0 = 0; m0 < M; m0 += kSmallMChunk) {
+      _dequant_gemm_accum_small_M_rows<N, ldb, kSmallMChunk>(
+          std::min<int64_t>(M - m0, kSmallMChunk),
+          C + m0 * ldc,
+          A + m0 * lda,
+          scales_a + m0,
+          B,
+          scales_b,
+          qzeros_b,
+          K,
+          lda,
+          ldc);
     }
     return;
   }
@@ -232,7 +257,7 @@ void _da8w4_linear_impl(
     int64_t num_groups) {
   // weight + compensation shape = [Nc, Kc, BLOCK_N * _block_k / 2 + BLOCK_N * sizeof(int32_t)]
   // scales/qzeros shape = [Nc, G, BLOCK_N]
-  const bool use_brgemm = can_use_brgemm<int8_t>(M);
+  const bool use_brgemm = M > kSmallMMax && can_use_brgemm<int8_t>(M);
   const int64_t MB = div_up(M, BLOCK_M);
   const int64_t NB = N / BLOCK_N;
   const int64_t group_size = div_up(K, num_groups);
@@ -286,7 +311,139 @@ void _da8w4_linear_impl(
   });
 }
 
+// bf16 weight blocks kept per thread so that every M block of an N block reuses one dequantization.
+inline int64_t w4a16_cache_blocks(int64_t MB, int64_t K) {
+  return MB > 1 ? get_cache_blocks<at::BFloat16>(BLOCK_N * K) : 1;
+}
+
+#if defined(CPU_CAPABILITY_AVX512)
+// Dequantize one packed [K, BLOCK_N] int4 block (same layout as the DA8W4 path) into bf16 VNNI2
+// [K / 2, BLOCK_N, 2] with the group scale folded in, so that a single brgemm can cover the whole K.
+inline void _dequant_weight_bf16_scaled(
+    const uint8_t* __restrict__ B,
+    at::BFloat16* __restrict__ dst,
+    const int8_t* __restrict__ qzeros,
+    const float* __restrict__ scales,
+    int64_t K) {
+  static_assert(BLOCK_N == 32);
+  constexpr int64_t ldb = BLOCK_N / 2;
+  // interleave [k0 x16 | k1 x16] into (k0, k1) pairs per N lane
+  alignas(64) static const int16_t kIdx[32] = {0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23,
+                                               8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
+  const __m512i vidx = _mm512_load_si512(kIdx);
+#pragma GCC unroll 2
+  for (int n = 0; n < BLOCK_N; n += 16) {
+    const __m512i vzp = combine_m256i(load_zps_4vnni(qzeros + n));
+    const __m512 vs = _mm512_loadu_ps(scales + n);
+    for (int64_t k = 0; k < K; k += 4) {
+      __m512i q = _mm512_sub_epi8(combine_m256i(load_uint4_as_int8(B + ldb * k + n / 2 * 4)), vzp);
+      __m512 f0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(q, 24), 24)), vs);
+      __m512 f1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(q, 16), 24)), vs);
+      __m512 f2 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_slli_epi32(q, 8), 24)), vs);
+      __m512 f3 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srai_epi32(q, 24)), vs);
+      __m512i p01 = _mm512_permutexvar_epi16(vidx, (__m512i)_mm512_cvtne2ps_pbh(f1, f0));
+      __m512i p23 = _mm512_permutexvar_epi16(vidx, (__m512i)_mm512_cvtne2ps_pbh(f3, f2));
+      _mm512_storeu_si512(dst + (k / 2) * BLOCK_N * 2 + n * 2, p01);
+      _mm512_storeu_si512(dst + (k / 2 + 1) * BLOCK_N * 2 + n * 2, p23);
+    }
+  }
+}
+#endif
+
+// W4A16: dequantize int4 weights to bf16 (scale folded in, cached across M blocks) and run one bf16 AMX
+// brgemm over the whole K. No activation quantization and no per-group epilogue.
+void _w4a16_linear_impl(
+    const at::BFloat16* __restrict__ input,
+    int64_t lda,
+    const uint8_t* __restrict__ weight,
+    const float* __restrict__ weight_scales,
+    const int8_t* __restrict__ weight_qzeros,
+    const float* __restrict__ bias,
+    at::BFloat16* __restrict__ output,
+    at::BFloat16* __restrict__ buffer,
+    int64_t buffer_size_per_thread,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    int64_t num_groups) {
+#if defined(CPU_CAPABILITY_AVX512)
+  const int64_t MB = div_up(M, BLOCK_M);
+  const int64_t NB = N / BLOCK_N;
+  const int64_t group_size = div_up(K, num_groups);
+  const int64_t _block_k = get_4bit_block_k_size(group_size);
+  const int64_t Kc = K / _block_k;
+  const int64_t block_per_group = group_size / _block_k;
+  const int64_t block_stride = BLOCK_N * (_block_k / 2 + sizeof(int32_t));
+  const int64_t cache_blocks = w4a16_cache_blocks(MB, K);
+
+  parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
+    int tid = get_thread_num();
+    at::BFloat16* Btmp = buffer + tid * buffer_size_per_thread;
+    float* Ctmp = reinterpret_cast<float*>(Btmp + cache_blocks * BLOCK_N * K);
+
+    loop_2d<at::BFloat16>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
+      const int64_t m_start = mb * BLOCK_M;
+      const int64_t m_size = std::min(M - m_start, BLOCK_M);
+      at::BFloat16* Bnb = Btmp + (cache_blocks > 1 ? nb_offset : 0) * BLOCK_N * K;
+      if (mb == mb0) {
+        dequant_int4_nb_to_bf16(
+            weight + nb * Kc * block_stride,
+            weight_qzeros + nb * num_groups * BLOCK_N,
+            weight_scales + nb * num_groups * BLOCK_N,
+            Bnb,
+            Kc,
+            _block_k,
+            block_per_group);
+      }
+      at::native::cpublas::brgemm(
+          m_size,
+          BLOCK_N,
+          K,
+          lda,
+          BLOCK_N /*ldb*/,
+          BLOCK_N /*ldc*/,
+          false /* add_C */,
+          input + m_start * lda,
+          Bnb,
+          Ctmp);
+      for (int64_t m = 0; m < m_size; ++m) {
+        if (bias != nullptr) {
+          copy_add_stub<at::BFloat16>(output + (m_start + m) * N + nb * BLOCK_N, Ctmp + m * BLOCK_N, bias + nb * BLOCK_N, BLOCK_N);
+        } else {
+          copy_stub<at::BFloat16>(output + (m_start + m) * N + nb * BLOCK_N, Ctmp + m * BLOCK_N, BLOCK_N);
+        }
+      }
+    });
+    at::native::cpublas::brgemm_release();
+  });
+#else
+  TORCH_CHECK(false, "W4A16 bf16 path requires AVX512");
+#endif
+}
+
 }  // anonymous namespace
+
+// Dequantize all Kc packed blocks of one N block into bf16 VNNI2 [K / 2, BLOCK_N, 2] with scales folded in.
+// B: first K block of the N block; qzeros / scales: [G, BLOCK_N] of the N block.
+void dequant_int4_nb_to_bf16(
+    const uint8_t* B,
+    const int8_t* qzeros,
+    const float* scales,
+    at::BFloat16* dst,
+    int64_t Kc,
+    int64_t block_k,
+    int64_t block_per_group) {
+#if defined(CPU_CAPABILITY_AVX512)
+  const int64_t block_stride = BLOCK_N * (block_k / 2 + sizeof(int32_t));
+  for (int64_t kci = 0; kci < Kc; ++kci) {
+    const int64_t g = kci / block_per_group;
+    _dequant_weight_bf16_scaled(
+        B + kci * block_stride, dst + kci * block_k * BLOCK_N, qzeros + g * BLOCK_N, scales + g * BLOCK_N, block_k);
+  }
+#else
+  TORCH_CHECK(false, "W4A16 bf16 path requires AVX512");
+#endif
+}
 
 /*
 return: packed_weight, packed_scales, packed_qzeros
@@ -483,11 +640,6 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   TORCH_CHECK(
       st == at::kBFloat16 || st == at::kHalf, "int4_scaled_mm_cpu_with_quant: expect A to be bfloat16 or half.");
 
-  int64_t act_buffer_size = /* act quant */ M_a * K_a + /* act scale */ M_a * sizeof(float);
-  auto act_buffer = at::empty({act_buffer_size}, input.options().dtype(at::kByte));
-  auto Aq_data = act_buffer.data_ptr<uint8_t>();
-  auto As_data = reinterpret_cast<float*>(Aq_data + M_a * K_a);
-
   auto out_sizes = input.sizes().vec();
   int64_t N = weight_scales.size(0) * weight_scales.size(-1);
   out_sizes.back() = N;
@@ -499,12 +651,44 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   TORCH_CHECK(N == Nc * BLOCK_N, "DA8W4: weight and input shapes mismatch");
   int64_t num_groups = weight_scales.size(1);
 
+  // Fine-grained groups make the per-group int8 epilogue dominate; for them dequantizing to bf16 and running a
+  // single AMX brgemm over K is faster (and more accurate). Small M uses the VNNI path. Only bf16 in/out is
+  // supported here: fp16 inputs keep the int8-activation path.
+  constexpr int64_t kW4A16MinM = kSmallMMax + 1;
+  constexpr int64_t kW4A16MaxGroupSize = 64;
+  if (M_a >= kW4A16MinM && st == at::kBFloat16 && output_dtype == at::kBFloat16 && K_a / num_groups <= kW4A16MaxGroupSize &&
+      can_use_brgemm<at::BFloat16>(M_a)) {
+    const int64_t cache_blocks = w4a16_cache_blocks(div_up(M_a, BLOCK_M), K_a);
+    const int64_t per_thread = cache_blocks * BLOCK_N * K_a + BLOCK_M * BLOCK_N * 2;  // bf16 elements, C tile is f32
+    auto buffer = at::empty({int64_t(at::get_num_threads()) * per_thread}, input.options());
+    _w4a16_linear_impl(
+        input.data_ptr<at::BFloat16>(),
+        lda,
+        weight.data_ptr<uint8_t>(),
+        weight_scales.data_ptr<float>(),
+        weight_qzeros.data_ptr<int8_t>(),
+        bias.has_value() ? bias.value().data_ptr<float>() : nullptr,
+        output.data_ptr<at::BFloat16>(),
+        buffer.data_ptr<at::BFloat16>(),
+        per_thread,
+        M_a,
+        N,
+        K_a,
+        num_groups);
+    return output;
+  }
+
+  int64_t act_buffer_size = /* act quant */ M_a * K_a + /* act scale */ M_a * sizeof(float);
+  auto act_buffer = at::empty({act_buffer_size}, input.options().dtype(at::kByte));
+  auto Aq_data = act_buffer.data_ptr<uint8_t>();
+  auto As_data = reinterpret_cast<float*>(Aq_data + M_a * K_a);
+
   const uint8_t* b_ptr = weight.data_ptr<uint8_t>();
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
   const int8_t* b_qzeros_ptr = weight_qzeros.data_ptr<int8_t>();
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
   int num_threads = at::get_num_threads();
-  const bool use_brgemm = can_use_brgemm<int8_t>(M_a);
+  const bool use_brgemm = M_a > kSmallMMax && can_use_brgemm<int8_t>(M_a);
   const int64_t MB = div_up(M_a, BLOCK_M);
   const bool cache_dqB = use_brgemm && (MB > 1);
   const int64_t dqB_size_per_thread =
