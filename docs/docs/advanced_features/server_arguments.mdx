@@ -2177,6 +2177,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mamba-cache-size-from-max-running-requests`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Fit the static hybrid Mamba state pool to an explicit <code>--max-running-requests</code>. The solver accounts for speculative state and leaves KV capacity for one request at the configured context or the explicit KV token cap, whichever is lower. Use it with aggregated serving, the default attention KV pool, PP and attention DCP of 1, and pre-capture KV sizing. Explicit <code>--max-mamba-cache-size</code> or <code>--mamba-full-memory-ratio</code> takes precedence.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: bool</td>
+    </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mamba-ssm-dtype`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The data type of the SSM states in mamba cache. If not set: `SGLANG_MAMBA_SSM_DTYPE`, else the checkpoint config's `mamba_ssm_dtype` for models that read it (KDA and lightning linear attention do not), else `float32`. For linear attention see [Linear-attention state dtype and FlashInfer](/docs/advanced_features/attention_backend#linear-attention-state-dtype-and-flashinfer).</td>

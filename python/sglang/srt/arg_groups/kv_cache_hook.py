@@ -621,6 +621,26 @@ def handle_cache_compatibility(server_args: Any) -> None:
             is not None,
         )
 
+    if (
+        cfg.mamba_cache_size_from_max_running_requests
+        and cfg.max_mamba_cache_size is None
+        and server_args.mamba_full_memory_ratio is None
+    ):
+        requested = server_args.max_running_requests
+        if requested is None or requested <= 0:
+            raise ValueError(
+                "--mamba-cache-size-from-max-running-requests requires an explicit "
+                "positive --max-running-requests."
+            )
+        if (
+            cfg.enable_unified_memory
+            or mambaish_config(model_config_of(server_args)) is None
+        ):
+            raise ValueError(
+                "--mamba-cache-size-from-max-running-requests requires a hybrid "
+                "Mamba model using static KV and state pools."
+            )
+
     # Validate the effective ratio: model branches may declare a reset
     # (e.g. Step3p forces 1.0 under hierarchical cache) that supersedes
     # the user input before it ever takes effect.

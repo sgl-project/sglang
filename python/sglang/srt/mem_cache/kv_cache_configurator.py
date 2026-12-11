@@ -53,6 +53,8 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     resolve_kv_cache_quant,
 )
 from sglang.srt.mem_cache.allocation_sizing import (
+    fit_mamba_requests,
+    get_decode_ahead,
     get_mamba_tracking_slots,
     get_req_to_token_row_width,
 )
@@ -3662,9 +3664,12 @@ class KVCacheConfigurator:
             mm_feature_transport=get_mm().mm_feature_transport,
         )
         rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        draft_kv_ring_bytes = self._dflash_draft_kv_ring_bytes()
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
-            rest_memory = self._handle_max_mamba_cache(rest_memory)
-        draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
+            rest_memory = self._handle_max_mamba_cache(
+                rest_memory, draft_kv_ring_bytes=draft_kv_ring_bytes
+            )
+        draft_kv_ring_gb = draft_kv_ring_bytes / (1 << 30)
         rest_memory -= draft_kv_ring_gb
 
         # Loaded weights (target + draft) can exceed the static budget
@@ -4111,7 +4116,71 @@ class KVCacheConfigurator:
                 low = mid + 1
         return low * alignment
 
-    def _handle_max_mamba_cache(self, total_rest_memory):
+    def _fit_mamba_cache_requests(
+        self,
+        available_bytes: int,
+        *,
+        state_bytes_per_request: int,
+        fixed_state_bytes: int,
+    ) -> int:
+        from sglang.srt.model_executor.pool_configurator import (
+            DefaultPoolConfigurator,
+            create_memory_pool_configurator,
+        )
+
+        disagg = get_disagg()
+        if (
+            disagg.disaggregation_mode != "null"
+            or disagg.enable_pd_role_switch
+            or self.pp_size != 1
+            or get_parallel().attn_dcp_size != 1
+            or self.post_capture_kv_active
+        ):
+            raise ValueError(
+                "--mamba-cache-size-from-max-running-requests currently requires "
+                "an aggregated server with PP=1, attention DCP=1, and pre-capture KV sizing."
+            )
+
+        pool = create_memory_pool_configurator(self)
+        if not isinstance(pool, DefaultPoolConfigurator):
+            raise ValueError(
+                "--mamba-cache-size-from-max-running-requests requires the default "
+                "attention KV pool."
+            )
+
+        schedule = get_schedule()
+        requested = max(1, schedule.max_running_requests // self.attn_dp_size)
+        max_requests = requested
+        # Include the extra prefill page and speculative decode lookahead.
+        context_tokens = self.model_config.context_len + max(
+            self.page_size, get_decode_ahead()
+        )
+        if schedule.max_total_tokens is not None:
+            token_cap = schedule.max_total_tokens // self.page_size * self.page_size
+            context_tokens = min(context_tokens, token_cap)
+            max_requests = min(max_requests, token_cap // 2)
+
+        effective = fit_mamba_requests(
+            max_requests,
+            available_bytes=available_bytes,
+            context_tokens=context_tokens,
+            state_bytes_per_request=state_bytes_per_request,
+            fixed_state_bytes=fixed_state_bytes,
+            kv_bytes_for_tokens=partial(
+                pool.kv_bytes_for_tokens, page_size=self.page_size
+            ),
+        )
+        if not effective:
+            raise ValueError(
+                "The hybrid cache budget cannot hold one running request while "
+                "preserving the KV context capacity. Reduce --context-length "
+                "or increase --mem-fraction-static."
+            )
+        return effective
+
+    def _handle_max_mamba_cache(
+        self, total_rest_memory, *, draft_kv_ring_bytes: int = 0
+    ):
         config = self.mambaish_config
         assert config is not None
 
@@ -4215,17 +4284,18 @@ class KVCacheConfigurator:
         extra_per_slot = replayssm_ring_per_slot + int(
             self.extra_mamba_cache_bytes_per_req * pp_layer_scale
         )
+        extra_request_row_bytes = int(
+            self.extra_mamba_cache_bytes_per_request_row * pp_layer_scale
+        )
         fixed_state_bytes = replayssm_fixed_bytes
-        if self.extra_mamba_cache_bytes_per_request_row:
+        if extra_request_row_bytes:
             # live requests, the padding row and a PD decode's pre-allocated rows
             request_rows = (
                 max(1, get_schedule().max_running_requests // self.attn_dp_size)
                 + 1
                 + self._req_pool_pre_alloc_size()
             )
-            fixed_state_bytes += request_rows * int(
-                self.extra_mamba_cache_bytes_per_request_row * pp_layer_scale
-            )
+            fixed_state_bytes += request_rows * extra_request_row_bytes
         reserves_spec_state = (
             has_spec_dec
             and not replayssm_active
@@ -4285,6 +4355,49 @@ class KVCacheConfigurator:
                     pp_layer_scale,
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
+        elif (
+            get_schedule().mamba_cache_size_from_max_running_requests
+            and self.server_args.mamba_full_memory_ratio is None
+        ):
+            ratio = self._calculate_mamba_ratio()
+            state_bytes = stage_per_req + extra_per_slot
+            scratch_bytes = (
+                self._spec_intermediate_bytes(1, stage_per_req, pp_layer_scale)
+                if reserves_spec_state
+                else 0
+            )
+            # Request-scoped state follows the fitted req-pool size. Only
+            # the padding and pre-allocated rows are fixed in the solve.
+            request_row_bytes = extra_request_row_bytes + (
+                replayssm_ring_per_req if request_scoped else 0
+            )
+            fixed_request_rows = decode_pre_alloc_size + 1
+            effective = self._fit_mamba_cache_requests(
+                int(total_rest_memory * (1 << 30)) - draft_kv_ring_bytes,
+                state_bytes_per_request=(
+                    ratio * state_bytes + scratch_bytes + request_row_bytes
+                ),
+                fixed_state_bytes=(
+                    fixed_request_rows * request_row_bytes
+                    + state_bytes
+                    + (spec_pre_alloc_rows + 1) * scratch_bytes
+                ),
+            )
+            fixed_state_bytes = (effective + fixed_request_rows) * request_row_bytes
+            get_context().override(
+                "mamba_pool.from_request_limit",
+                max_mamba_cache_size=effective * ratio,
+            )
+            total_rest_memory -= (
+                (effective + spec_pre_alloc_rows + 1) * scratch_bytes / (1 << 30)
+            )
+            logger.info(
+                "Sized Mamba state cache to %d slots for %d requested, %d fitted "
+                "requests per DP worker, preserving KV context capacity.",
+                effective * ratio,
+                max(1, get_schedule().max_running_requests // self.attn_dp_size),
+                effective,
+            )
         elif (
             get_memory().disable_radix_cache or get_exec().mamba.decode_state_free_radix
         ) and get_schedule().max_running_requests is not None:

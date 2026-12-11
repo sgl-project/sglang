@@ -257,6 +257,10 @@ class Schedule(msgspec.Struct):
         Optional[int],
         "The maximum size of the mamba cache.",
     ] = None
+    mamba_cache_size_from_max_running_requests: A[
+        bool,
+        "Fit the static hybrid Mamba state pool to the explicitly requested concurrency, leaving KV capacity for one full-context request. Explicit Mamba cache sizing takes precedence.",
+    ] = False
     mamba_full_memory_ratio: A[
         Optional[float],
         Arg(
