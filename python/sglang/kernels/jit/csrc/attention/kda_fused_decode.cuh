@@ -100,12 +100,12 @@ cp_async_bulk_1d_load_evict_first(void* smem_dst, const void* gmem_src, uint32_t
 // wait must be a no-op skip) starts at 1. Getting this backwards deadlocks on
 // the second wait.
 static SGL_DEVICE void mbar_init(uint64_t* bar, uint32_t count) {
-  asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(to_shared(bar)), "r"(count));
+  asm volatile("mbarrier.init.shared.b64 [%0], %1;" ::"r"(to_shared(bar)), "r"(count) : "memory");
 }
 
 // Combined arrive + set tx-count, for TMA-load completion.
 static SGL_DEVICE void mbar_arrive_expect_tx(uint64_t* bar, uint32_t bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" ::"r"(to_shared(bar)), "r"(bytes));
+  asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;" ::"r"(to_shared(bar)), "r"(bytes) : "memory");
 }
 
 // Wait for phase `parity` to complete. Looped because the spec allows spurious
@@ -117,7 +117,8 @@ static SGL_DEVICE void mbar_wait_parity(uint64_t* bar, uint32_t parity) {
       "{\n\t.reg .pred p;\n\t"
       "WAIT_%=: mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n\t"
       "@!p bra WAIT_%=;\n\t}\n" ::"r"(to_shared(bar)),
-      "r"(parity));
+      "r"(parity)
+      : "memory");
 }
 
 // ---- async-proxy fence (PTX ISA §9.7.13) -----------------------------------
@@ -125,7 +126,7 @@ static SGL_DEVICE void mbar_wait_parity(uint64_t* bar, uint32_t parity) {
 // Make generic-proxy smem writes visible to the async proxy. Required before
 // any bulk store that reads smem written by regular ld/st.
 static SGL_DEVICE void fence_async_smem() {
-  asm volatile("fence.proxy.async.shared::cta;");
+  asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 }
 
 }  // namespace ptx
