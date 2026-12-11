@@ -5601,6 +5601,10 @@ class UnifiedRadixCache(BasePrefixCache):
     def evictable_size(self) -> int:
         return self.tree_core.evictable_size()
 
+    def gpu_cache_eviction_age_s(self) -> Optional[float]:
+        fn = getattr(self.tree_core, "gpu_cache_eviction_age_s", None)
+        return fn() if fn is not None else None
+
     def protected_size(self) -> int:
         return self.full_protected_size()
 
