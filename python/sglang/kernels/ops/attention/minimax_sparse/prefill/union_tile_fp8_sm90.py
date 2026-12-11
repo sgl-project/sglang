@@ -108,7 +108,7 @@ SCRATCH_DTYPES = (
     torch.int32,  # select_zero: [tiles, NB + 1] all-zero select bitmaps + counters
     torch.float16,  # dense_k: [B * nblk * 128, 128] dense widened K
     torch.float16,  # dense_v
-    torch.int32,  # tile_map: [tiles, 2] (request, tile in request) of the dense path
+    torch.int32,  # tile_map: [tiles, 2] (request, tile in request), dense, B > 1
 )
 
 
@@ -263,7 +263,7 @@ def _plan_numels(*, T, B, nblk, n_tiles, trivial, dense):
         0 if trivial else n_tiles * (max(_pow2(nblk), 16) + 1),
         dense_n,
         dense_n,
-        2 * n_tiles if dense else 0,
+        2 * n_tiles if dense and B > 1 else 0,
     )
 
 
@@ -394,17 +394,23 @@ def flash_prefill_union_tile_fp8_sm90(
     scratch: UnionTileFp8Scratch,
     # a plan the caller already fitted to this scratch (else planned and checked here)
     plan: Optional[UnionTileFp8Plan] = None,
+    return_topk_idx: bool = False,
 ) -> tuple:
     """Sparse prefill attention and its block selection over FP8 caches.
 
-    Returns ``o`` [T, 8, 128] bf16 and ``topk_idx`` [1, T, 16] int32 (selected
-    block ids ascending, -1 tail), the layout ``flash_prefill_with_topk_index``
-    returns for one index head with block_size_q 1.
+    Returns ``o`` [T, 8, 128] bf16 and, with ``return_topk_idx``, ``topk_idx``
+    [1, T, 16] int32 (selected block ids ascending, -1 tail; the layout
+    ``flash_prefill_with_topk_index`` returns for one index head with block_size_q
+    1), else None: the attention reads the tile unions, never the top-k.
     """
     _check_inputs(q, idx_q, k_cache, v_cache, idx_k_cache, cu_seqlens)
     T, H, D = q.shape
     dev = q.device
-    topk_idx = torch.empty((1, T, TOPK), dtype=torch.int32, device=dev)
+    topk_idx = (
+        torch.empty((1, T, TOPK), dtype=torch.int32, device=dev)
+        if return_topk_idx
+        else None
+    )
     o = torch.empty((T, H, D), dtype=q.dtype, device=dev)
     if T == 0:
         return o, topk_idx
@@ -470,6 +476,11 @@ def flash_prefill_union_tile_fp8_sm90(
     return o, topk_idx
 
 
+def _topk_arg(topk_idx, scratch):
+    """The kernels' top-k pointer; without WRITE_TOPK it is never dereferenced."""
+    return scratch.uid if topk_idx is None else topk_idx
+
+
 def _widen_trivial(
     *,
     plan,
@@ -483,7 +494,7 @@ def _widen_trivial(
     topk_idx,
     scratch,
 ):
-    """Dense path, trivial selection: widen K / V, write topk_idx and the unions."""
+    """Dense path, trivial selection: widen K / V, write the unions (+ topk_idx)."""
     B = cu.shape[0] - 1
     kstride = plan.nblk * BLOCK  # per-request rows of the dense K / V, whole blocks
     bt = DENSE_CFG["BT"]
@@ -502,7 +513,7 @@ def _widen_trivial(
         r2t.stride(0),
         kstride,
         k_cache.shape[0],
-        topk_idx,
+        _topk_arg(topk_idx, scratch),
         scratch.uid,
         scratch.umem,
         scratch.ucnt,
@@ -518,6 +529,7 @@ def _widen_trivial(
         G_=G,
         TOPK_=TOPK,
         UCAP_=UCAP,
+        WRITE_TOPK=topk_idx is not None,
         num_warps=DENSE_CFG["widen_warps"],
     )
 
@@ -600,7 +612,7 @@ def _score_select(
         _select_row_kernel,
         (T,),
         scratch.score,
-        topk_idx,
+        _topk_arg(topk_idx, scratch),
         scratch.select_zero,
         n_tiles * nb,
         scratch.uid,
@@ -636,6 +648,7 @@ def _score_select(
         FUSE_UNION=not long_rows,
         WIDEN=plan.dense,
         WB=16 if w_rows <= 16 else 32,
+        WRITE_TOPK=topk_idx is not None,
         PREFIX=na >= 16,
         num_warps=SEL_ROW_CFG["num_warps_long" if long_rows else "num_warps"],
         launch_pdl=pdl,
@@ -759,7 +772,8 @@ def union_tile_fp8_precompile(
 ) -> int:
     """Compile every kernel variant that calls within a scratch reservation can launch
     (extends of at most ``max_tokens`` tokens, contexts up to ``max_seqlen_k``), so
-    serving never compiles; returns the number of launches prepared.
+    serving never compiles; returns the number of launches prepared. Only the variants
+    without the top-k output are compiled: serving on these caches never asks for it.
 
     Call once per device before serving, with the server's ``req_to_token`` (its row
     stride is specialized) and the scratch the calls will use. Nothing runs on the
@@ -783,7 +797,7 @@ def union_tile_fp8_precompile(
         seq_lens=torch.zeros(1, **i32),
         prefix_lens=torch.zeros(1, **i32),
         slot_ids=torch.zeros(1, dtype=torch.int64, device=dev),
-        topk_idx=torch.zeros((1, 1, TOPK), **i32),
+        topk_idx=None,
         scratch=scratch,
     )
     kv = dict(k_cache=cache, v_cache=cache)
