@@ -193,9 +193,15 @@ class TestTRTLLMMLAGraphMetadata(unittest.TestCase):
                     torch.arange(8, dtype=torch.int32).reshape(2, 4) + 8 * index
                 )
                 lengths.copy_(torch.tensor([7 + index, 11 + index]))
-                backend._apply_cuda_graph_metadata(
-                    page_table, 2, torch.tensor([0, 1]), lengths, mode
+                batch = SimpleNamespace(
+                    forward_mode=mode,
+                    batch_size=2,
+                    iteration_ids=page_table,
+                    req_pool_indices=torch.tensor([0, 1]),
+                    seq_lens=lengths,
                 )
+                backend.init_forward_metadata_out_graph(batch)
+                backend.init_forward_metadata_in_graph(batch)
 
                 expected = lengths.to(torch.int32)
                 if mode.is_target_verify():

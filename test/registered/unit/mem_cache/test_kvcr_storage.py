@@ -679,17 +679,20 @@ class TestKVCRStorage(CustomTestCase):
         self.assertFalse(transport.storage)  # All bytes came from the other owner.
         self.assertFalse(transport.hints)  # No request authorization leaked.
 
-        # A hinted page does not prove that the peer holds the Mamba checkpoint.
+        # By default the hinted page's Mamba state is fetched from the peer too.
         hybrid = submit("hybrid", key, transfers(destination_pools)[1:])
-        self.assertEqual(c._storage_hit_query(hybrid)[1], 0)
-        self.assertEqual(
-            reader.batch_exists_v2(
-                hashes,
-                transfers(destination_pools)[1:],
-                HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata),
-            ).extra_pool_hit_pages,
-            {"kv": 4, "indexer": 4, "mamba": 0},
-        )
+        self.assertEqual(c._storage_hit_query(hybrid)[1], 8)
+        hinted = HiCacheStorageExtraInfo(extra_info=hybrid.storage_read_metadata)
+        mamba = [t for t in transfers(destination_pools) if t.name == PoolName.MAMBA]
+        got = reader.batch_get_v2(mamba, extra_info=hinted)
+        self.assertEqual(list(got.values()), [[True]])
+        for expected, actual in zip(
+            source_pools[PoolName.MAMBA].buffers,
+            destination_pools[PoolName.MAMBA].buffers,
+        ):
+            self.assertTrue(torch.equal(expected[:1], actual[:1]))
+        self.assertFalse(transport.storage)
+        self.assertFalse(transport.hints)
 
         other = RadixKey(array("q", range(8)), cache_salt="tenant-b")
         denied = submit("other", other, None)
@@ -1029,26 +1032,30 @@ class TestKVCRStorage(CustomTestCase):
                         gate._storage_read_metadata(None, salted, [], None)
                     )
 
-    def test_fetchable_trailing_state_is_not_a_resume_boundary(self):
-        """A router hint names logical pages, not the peer's Mamba checkpoints."""
-        self.backend._runner = None
-        self.backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), PoolName.MAMBA)
-        self.backend._namespace = storage_namespace(self.config, self.backend._layouts)
-        self.backend._runner = SimpleNamespace(
-            query=lambda keys, request_id=None: (
-                [(_QueryStatus.FETCHABLE, None)] * len(keys)
-            )
-        )
-        self.assertEqual(self.backend.batch_exists(self.keys), 4)
-        mamba = PoolTransfer(
-            PoolName.MAMBA,
-            keys=self.keys[-1:],
-            hit_policy=PoolHitPolicy.TRAILING_PAGES,
-        )
-        result = self.backend.batch_exists_v2(self.keys, [mamba])
-        self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": 0})
-        self.assertEqual(result.kv_hit_pages, 0)
-        self.assertFalse(result.restorable_prefix_pages)
+    def test_fetch_hinted_trailing(self):
+        """A hinted Mamba page is a resume boundary unless the option is off."""
+        for extra, pages in (({}, 4), ({"fetch_hinted_trailing": False}, 0)):
+            with self.subTest(extra=extra):
+                config = dataclasses.replace(self.config, extra_config=extra)
+                backend = KVCRStore(config, _HostPool())
+                backend.register_mem_host_pool_v2(_HostPool(sizes=(5,)), PoolName.MAMBA)
+                backend._namespace = storage_namespace(config, backend._layouts)
+                backend._runner = SimpleNamespace(
+                    query=lambda keys, request_id=None: (
+                        [(_QueryStatus.FETCHABLE, None)] * len(keys)
+                    )
+                )
+                mamba = PoolTransfer(
+                    PoolName.MAMBA,
+                    keys=self.keys[-1:],
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+                result = backend.batch_exists_v2(self.keys, [mamba])
+                self.assertEqual(result.extra_pool_hit_pages, {"kv": 4, "mamba": pages})
+                self.assertEqual(result.kv_hit_pages, pages)
+                self.assertEqual(
+                    result.restorable_prefix_pages, list(range(1, pages + 1))
+                )
 
     def test_sparse_checkpoints_intersect_prefix_sets(self):
         """KV max=4 and checkpoint max=3 do not imply that boundary 2 is valid."""
