@@ -9,12 +9,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
+import errno
 import os
 import shutil
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -771,6 +773,268 @@ class TestMLAOwnerGating(FastFileTestBase):
 
 
 class TestMetadataCacheIntegration(FastFileTestBase):
+    def test_clear_discards_delayed_positive_metadata(self):
+        for lookup_name in ("get", "exists", "batch_exists_v2"):
+            with self.subTest(lookup=lookup_name):
+                backend = self.make_backend(
+                    max_size=80,
+                    evict_high_watermark=1.0,
+                    enable_metadata_cache=True,
+                    metadata_ttl=-1.0,
+                )
+                key = backend._get_suffixed_key("page")
+                metadata = backend.metadata_cache
+                self.assertTrue(backend.set("page", _t(80, fill=3)))
+                metadata.remove(key)
+                reached_add = threading.Event()
+                resume = threading.Event()
+                add = metadata.add
+
+                def pause_add(stem, **kwargs):
+                    reached_add.set()
+                    if not resume.wait(timeout=5):
+                        raise TimeoutError("test did not resume metadata update")
+                    add(stem, **kwargs)
+
+                def lookup():
+                    if lookup_name == "get":
+                        return backend.get("page", _t(80)) is not None
+                    if lookup_name == "exists":
+                        return backend.exists("page")
+                    return backend.batch_exists_v2(["page"]).kv_hit_pages == 1
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_add),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    result = executor.submit(lookup)
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        self.assertTrue(backend.clear())
+                    finally:
+                        resume.set()
+                    self.assertTrue(result.result(timeout=5))
+
+                self.assertFalse(backend.exists("page"))
+                self.assertFalse(metadata.contains(key))
+                self.assertEqual(backend._evictor.snapshot()["total_bytes"], 0)
+
+                self.assertTrue(backend.set("page", _t(80, fill=7)))
+                metadata.remove(key)
+                self.assertTrue(lookup())
+                self.assertTrue(metadata.contains(key))
+                self.assertTrue(
+                    torch.equal(backend.get("page", _t(80)), _t(80, fill=7))
+                )
+
+    def test_corrupt_page_cleanup_fences_an_earlier_read(self):
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                backend = self.make_backend(
+                    max_size=160, enable_metadata_cache=True, metadata_ttl=-1.0
+                )
+                old_page = _t(40, fill=3)
+                new_page = _t(80, fill=9)
+                self.assertTrue(backend.set("page", old_page))
+                stem = backend._get_suffixed_key("page")
+                path = backend._page_path(stem)
+                metadata = backend.metadata_cache
+                add = metadata.add
+                remove_corrupt_page = backend._remove_corrupt_page
+                caller = threading.current_thread()
+                reached_add = threading.Event()
+                resume = threading.Event()
+
+                def pause_old_add(key, **kwargs):
+                    if threading.current_thread() is not caller:
+                        reached_add.set()
+                        if not resume.wait(timeout=5):
+                            raise TimeoutError("test did not resume the earlier read")
+                    add(key, **kwargs)
+
+                def revalidate(path_key, page_path, expected):
+                    if replace:
+                        self.assertTrue(backend.set("page", new_page))
+                    remove_corrupt_page(path_key, page_path, expected)
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_old_add),
+                    mock.patch.object(
+                        backend, "_remove_corrupt_page", side_effect=revalidate
+                    ),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    old_read = executor.submit(backend.get, "page", _t(40))
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        self.assertIsNone(backend.get("page", _t(80)))
+                        self.assertEqual(os.path.exists(path), replace)
+                        self.assertEqual(metadata.contains(stem), replace)
+                    finally:
+                        resume.set()
+                    self.assertTrue(torch.equal(old_read.result(timeout=5), old_page))
+
+                self.assertEqual(backend.batch_exists(["page"]), int(replace))
+                self.assertEqual(
+                    backend._evictor.snapshot()["total_bytes"], 80 if replace else 0
+                )
+                if replace:
+                    self.assertTrue(torch.equal(backend.get("page", _t(80)), new_page))
+
+    def test_failed_replacement_fences_delayed_positive_metadata(self):
+        for unlink in (False, True):
+            with self.subTest(unlink=unlink):
+                backend = self.make_backend(
+                    max_size=160, enable_metadata_cache=True, metadata_ttl=-1.0
+                )
+                old_page = _t(40, fill=3)
+                self.assertTrue(backend.set("page", old_page))
+                key = backend._get_suffixed_key("page")
+                path = backend._page_path(key)
+                metadata = backend.metadata_cache
+                add = metadata.add
+                reached_add = threading.Event()
+                resume = threading.Event()
+
+                def pause_add(stem, **kwargs):
+                    reached_add.set()
+                    if not resume.wait(timeout=5):
+                        raise TimeoutError("test did not resume the read")
+                    add(stem, **kwargs)
+
+                def fail_write(fd, buffers):
+                    if unlink:
+                        os.remove(path)
+                    raise OSError(errno.ENOSPC, "injected staging failure")
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_add),
+                    mock.patch.object(backend, "_writev_exact", side_effect=fail_write),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    reader = executor.submit(backend.get, "page", _t(40))
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        self.assertFalse(backend.set("page", _t(80, fill=9)))
+                        self.assertFalse(metadata.contains(key))
+                    finally:
+                        resume.set()
+                    self.assertTrue(torch.equal(reader.result(timeout=5), old_page))
+
+                self.assertEqual(backend.batch_exists(["page"]), int(not unlink))
+                self.assertEqual(metadata.contains(key), not unlink)
+                self.assertEqual(
+                    os.listdir(backend.file_path),
+                    [] if unlink else [os.path.basename(path)],
+                )
+
+    def test_refused_rewrite_fences_delayed_metadata_for_missing_page(self):
+        for unlink in (False, True):
+            with self.subTest(unlink=unlink):
+                backend = self.make_backend(
+                    max_size=128, enable_metadata_cache=True, metadata_ttl=-1.0
+                )
+                old_page = _t(64, fill=3)
+                self.assertTrue(backend.set("page", old_page))
+                key = backend._get_suffixed_key("page")
+                path = backend._page_path(key)
+                metadata = backend.metadata_cache
+                add = metadata.add
+                reached_add = threading.Event()
+                resume = threading.Event()
+
+                def pause_add(stem, **kwargs):
+                    reached_add.set()
+                    if not resume.wait(timeout=5):
+                        raise TimeoutError("test did not resume the read")
+                    add(stem, **kwargs)
+
+                with (
+                    mock.patch.object(metadata, "add", side_effect=pause_add),
+                    ThreadPoolExecutor(max_workers=1) as executor,
+                ):
+                    reader = executor.submit(backend.get, "page", _t(64))
+                    try:
+                        self.assertTrue(reached_add.wait(timeout=5))
+                        if unlink:
+                            os.remove(path)
+                        self.assertFalse(backend.set("page", _t(192)))
+                    finally:
+                        resume.set()
+                    torch.testing.assert_close(reader.result(timeout=5), old_page)
+
+                self.assertEqual(
+                    (metadata.contains(key), backend.batch_exists(["page"])),
+                    (not unlink, int(not unlink)),
+                )
+                self.assertEqual(os.path.isfile(path), not unlink)
+
+    def test_eviction_discards_only_the_evicted_pages_delayed_metadata(self):
+        for lookup_name in ("get", "exists", "batch_exists_v2"):
+            for evict_page in (True, False):
+                with self.subTest(lookup=lookup_name, evict_page=evict_page):
+                    backend = self.make_backend(
+                        max_size=80 if evict_page else 160,
+                        evict_high_watermark=1.0,
+                        enable_metadata_cache=True,
+                        metadata_ttl=-1.0,
+                    )
+                    victim = "page" if evict_page else "other"
+                    if not evict_page:
+                        self.assertTrue(backend.set("other", _t(80)))
+                    expected = _t(80, fill=3)
+                    self.assertTrue(backend.set("page", expected))
+                    page_stem = backend._get_suffixed_key("page")
+                    metadata = backend.metadata_cache
+                    metadata.remove(page_stem)
+                    reached_add = threading.Event()
+                    resume = threading.Event()
+                    add = metadata.add
+
+                    def pause_add(stem, **kwargs):
+                        if stem == page_stem:
+                            reached_add.set()
+                            if not resume.wait(timeout=5):
+                                raise TimeoutError(
+                                    "test did not resume metadata update"
+                                )
+                        add(stem, **kwargs)
+
+                    def lookup():
+                        if lookup_name == "get":
+                            output = backend.get("page", _t(80))
+                            return output is not None and torch.equal(output, expected)
+                        if lookup_name == "exists":
+                            return backend.exists("page")
+                        return backend.batch_exists_v2(["page"]).kv_hit_pages == 1
+
+                    with (
+                        mock.patch.object(metadata, "add", side_effect=pause_add),
+                        ThreadPoolExecutor(max_workers=1) as executor,
+                    ):
+                        result = executor.submit(lookup)
+                        try:
+                            self.assertTrue(reached_add.wait(timeout=5))
+                            self.assertTrue(backend.set("incoming", _t(80)))
+                            victim_stem = backend._get_suffixed_key(victim)
+                            self.assertFalse(
+                                os.path.exists(backend._page_path(victim_stem))
+                            )
+                        finally:
+                            resume.set()
+                        self.assertTrue(result.result(timeout=5))
+
+                    self.assertEqual(metadata.contains(page_stem), not evict_page)
+                    self.assertEqual(
+                        backend.batch_exists(["page"]), int(not evict_page)
+                    )
+                    self.assertTrue(backend.exists("incoming"))
+
+                    if evict_page:
+                        self.assertTrue(backend.set("page", expected))
+                        self.assertTrue(metadata.contains(page_stem))
+                        self.assertTrue(lookup())
+
     def test_external_delete_does_not_turn_a_rewrite_into_a_noop(self):
         b = self.make_backend(metadata_ttl=-1.0, enable_metadata_cache=True)
         self.assertTrue(b.set("k1", _t(50, fill=1)))

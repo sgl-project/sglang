@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
@@ -676,14 +677,27 @@ class HiCacheStorage(ABC):
 
 
 class MetadataCache:
+    _INVALIDATION_LIMIT = 512
+
     def __init__(self, ttl_seconds: float):
         self.ttl_seconds = ttl_seconds
         # key -> monotonic timestamp
         self.cache: dict[str, float] = {}
         self.lock = threading.Lock()
+        self._generation = 0
+        self._generation_floor = 0
+        self._invalidated: OrderedDict[str, int] = OrderedDict()
 
-    def add(self, key: str):
+    def generation(self) -> int:
         with self.lock:
+            return self._generation
+
+    def add(self, key: str, *, generation: Optional[int] = None):
+        with self.lock:
+            if generation is not None and generation < max(
+                self._generation_floor, self._invalidated.get(key, 0)
+            ):
+                return
             if key not in self.cache:
                 self.cache[key] = time.monotonic()
 
@@ -692,19 +706,39 @@ class MetadataCache:
             self.cache.pop(key, None)
 
     def contains(self, key: str) -> bool:
+        return self.generation_on_miss(key) is None
+
+    def invalidate(self, key: str) -> None:
+        """Discard the hint and fence observations for this key."""
         with self.lock:
-            if key not in self.cache:
-                return False
-            if self.ttl_seconds == -1.0:
-                return True
-            if time.monotonic() - self.cache[key] > self.ttl_seconds:
+            self.cache.pop(key, None)
+            self._generation += 1
+            self._invalidated[key] = self._generation
+            self._invalidated.move_to_end(key)
+            if len(self._invalidated) > self._INVALIDATION_LIMIT:
+                # Older observations may predate the invalidation we discard.
+                _, self._generation_floor = self._invalidated.popitem(last=False)
+
+    def generation_on_miss(self, key: str) -> Optional[int]:
+        """Return None for a cached hit, or the generation for a new probe."""
+        with self.lock:
+            timestamp = self.cache.get(key)
+            if timestamp is None:
+                return self._generation
+            if (
+                self.ttl_seconds != -1.0
+                and time.monotonic() - timestamp > self.ttl_seconds
+            ):
                 del self.cache[key]
-                return False
-            return True
+                return self._generation
+            return None
 
     def clear(self):
         with self.lock:
             self.cache.clear()
+            self._invalidated.clear()
+            self._generation += 1
+            self._generation_floor = self._generation
 
 
 def _maybe_wrap_hicache_storage_failure_injector(
