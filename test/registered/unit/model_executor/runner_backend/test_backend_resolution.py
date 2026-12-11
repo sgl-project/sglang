@@ -123,7 +123,7 @@ class TestResolvePrefillBackendNPU(CustomTestCase):
 
 
 class TestResolveBackendXPU(CustomTestCase):
-    def test_xpu_prefill_and_decode_route_to_xpu_backends_only(self):
+    def test_xpu_prefill_routes_and_decode_requires_full(self):
         from sglang.srt.hardware_backend.xpu.graph_runner.breakable_xpu_graph_backend import (
             BreakableXPUGraphBackend,
         )
@@ -190,15 +190,25 @@ class TestResolveBackendXPU(CustomTestCase):
                     backend_utils.resolve_prefill_backend(runner)
                 cuda_full.assert_not_called()
 
-            # 4. Decode BREAKABLE -> BreakableXPUGraphBackend
-            with mock.patch.object(
-                backend_utils,
-                "get_exec",
-                return_value=_make_exec_config(backend=Backend.BREAKABLE),
+            # 4. Decode BREAKABLE is rejected without constructing either backend.
+            with (
+                mock.patch.object(
+                    backend_utils,
+                    "get_exec",
+                    return_value=_make_exec_config(backend=Backend.BREAKABLE),
+                ),
+                mock.patch.object(backend_utils, "FullCudaGraphBackend") as cuda_full,
+                mock.patch(
+                    "sglang.srt.hardware_backend.xpu.graph_runner."
+                    "breakable_xpu_graph_backend.BreakableXPUGraphBackend"
+                ) as xpu_breakable,
             ):
-                decode_bcg = backend_utils.resolve_decode_backend(runner)
-                self.assertIsInstance(decode_bcg, BreakableXPUGraphBackend)
-                decode_bcg.cleanup()
+                with self.assertRaisesRegex(
+                    ValueError, "XPU decode graph only supports 'full'"
+                ):
+                    backend_utils.resolve_decode_backend(runner)
+                cuda_full.assert_not_called()
+                xpu_breakable.assert_not_called()
 
             # 5. Decode FULL -> FullXPUGraphBackend
             with mock.patch.object(
@@ -221,7 +231,7 @@ class TestResolveBackendXPU(CustomTestCase):
             ):
                 with self.assertRaisesRegex(
                     ValueError,
-                    "XPU only supports cuda_graph_config decode backends 'full' and 'breakable'",
+                    "XPU decode graph only supports 'full'",
                 ):
                     backend_utils.resolve_decode_backend(runner)
                 cuda_full.assert_not_called()

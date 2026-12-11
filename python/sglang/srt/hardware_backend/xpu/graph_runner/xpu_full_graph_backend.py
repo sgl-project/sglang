@@ -258,13 +258,15 @@ class FullXPUGraphBackend(BaseGraphBackend):
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
-        if self._graphs and hasattr(self._device_module, "synchronize"):
-            self._device_module.synchronize()
-        for graph in self._graphs.values():
-            graph.reset()
-        self._graphs.clear()
-        self._outputs.clear()
-        self._capture_inputs.clear()
-        self._output_buffer = None
-        self._pool = None
-        unregister_graph_scratchpad_owner(self)
+        try:
+            if self._graphs and hasattr(self._device_module, "synchronize"):
+                self._device_module.synchronize()
+            for graph in self._graphs.values():
+                graph.reset()
+            self._graphs.clear()
+            self._outputs.clear()
+            self._capture_inputs.clear()
+            self._output_buffer = None
+            self._pool = None
+        finally:
+            unregister_graph_scratchpad_owner(self)

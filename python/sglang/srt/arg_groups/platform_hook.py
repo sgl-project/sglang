@@ -259,19 +259,10 @@ def handle_xpu_backends(server_args: Any):
         elif cfg.cuda_graph_config.decode.backend not in (
             Backend.DISABLED,
             Backend.FULL,
-            Backend.BREAKABLE,
         ):
-            logger.warning(
-                "XPU platform only supports decode backends 'full' and 'breakable'; "
-                "disabling unsupported decode backend '%s'.",
-                cfg.cuda_graph_config.decode.backend,
-            )
-            declare_resolution(
-                server_args,
-                "_handle_xpu_backends",
-                cuda_graph_config=with_phase(
-                    cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
-                ),
+            raise ValueError(
+                "XPU decode graph only supports 'full', got "
+                f"'{cfg.cuda_graph_config.decode.backend}'"
             )
 
         # Prefill graph is also opt-in on XPU unless explicitly configured.

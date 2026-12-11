@@ -29,9 +29,7 @@ from sglang.srt.layers.attention.xpu_backend import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.model_executor.cuda_graph_config import (
-    Backend,
     CudaGraphConfig,
-    Phase,
     PhaseConfig,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -496,7 +494,7 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(variants_small_page.capture_labels, ("short", "long"))
         self.assertEqual(variants_small_page.graph_limits, (("short", 2048),))
 
-        # 5. MLA, encoder-decoder, breakable decode, and fixed num_splits (1 or >1) opt out of tiers.
+        # 5. MLA, encoder-decoder, and fixed num_splits (1 or >1) opt out of tiers.
         backend.use_mla = True
         backend.page_size = 128
         backend.max_kv_len = 32768
@@ -507,14 +505,6 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
 
         backend.is_encoder_decoder = False
-        with patch(
-            "sglang.srt.layers.attention.xpu_backend.check_cuda_graph_backend",
-            side_effect=lambda phase, be: (
-                phase == Phase.DECODE and be == Backend.BREAKABLE
-            ),
-        ):
-            self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
-
         backend.num_splits = 1
         self.assertIsNone(backend.get_decode_graph_variants(ForwardMode.DECODE, 1))
         backend.num_splits = 4
@@ -1366,7 +1356,6 @@ class TestXPUGraphMetadata(CustomTestCase):
         saved_pool = get_global_graph_memory_pool()
         set_global_graph_memory_pool(None)
         self.addCleanup(lambda: set_global_graph_memory_pool(saved_pool))
-        shared_logits_buf = torch.zeros((16, 16), dtype=torch.float32)
         sync_called = []
         dm = SimpleNamespace(
             graph_pool_handle=lambda: (0, 1),
@@ -1375,7 +1364,6 @@ class TestXPUGraphMetadata(CustomTestCase):
         runner = SimpleNamespace(
             model_runner=SimpleNamespace(device="xpu", token_to_kv_pool=None),
             device_module=dm,
-            buffers=SimpleNamespace(next_token_logits_buffer=shared_logits_buf),
             cuda_graph_output_rows=lambda out: None,
             cuda_graph_output_capacity_rows=lambda out: None,
         )
@@ -1452,39 +1440,6 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertEqual(sliced.shape, (10, 8))
             self.assertTrue(torch.all(sliced == 3.0).item())
 
-            # 3b. Decode BCG LogitsProcessorOutput buffer allocation, copy, and slicing
-            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-
-            out_logits = LogitsProcessorOutput(
-                next_token_logits=shared_logits_buf[:4],
-                hidden_states=torch.ones((12, 8), dtype=torch.float32),
-            )
-            self.assertEqual(bcg_backend._output_rows(out_logits, 4), 4)
-            buf_logits = bcg_backend._alloc_full_buffer(out_logits, 4)
-            self.assertIsInstance(buf_logits, LogitsProcessorOutput)
-            self.assertEqual(
-                buf_logits.next_token_logits.data_ptr(), shared_logits_buf.data_ptr()
-            )
-            self.assertEqual(buf_logits.next_token_logits.shape, (4, 16))
-            self.assertEqual(buf_logits.hidden_states.shape, (12, 8))
-            live_logits = LogitsProcessorOutput(
-                next_token_logits=shared_logits_buf[:2],
-                hidden_states=torch.full((6, 8), 7.0, dtype=torch.float32),
-            )
-            bcg_backend._copy_output_to_buffer(live_logits, buf_logits, 2)
-            sliced_logits = bcg_backend._slice_output(buf_logits, 2)
-            self.assertEqual(sliced_logits.next_token_logits.shape, (2, 16))
-            self.assertEqual(sliced_logits.hidden_states.shape, (6, 8))
-            self.assertTrue(torch.all(sliced_logits.hidden_states == 7.0).item())
-
-            # Fail-fast if tensor presence changes between capture sizes
-            mismatched_logits = LogitsProcessorOutput(
-                next_token_logits=None,
-                hidden_states=torch.ones((6, 8), dtype=torch.float32),
-            )
-            with self.assertRaisesRegex(ValueError, "changed between capture sizes"):
-                bcg_backend._copy_output_to_buffer(mismatched_logits, buf_logits, 2)
-
             # 4. Cleaning up FullXPUGraphBackend keeps scratchpads alive for BreakableXPUGraphBackend
             full_backend.cleanup()
             self.assertNotIn(id(full_backend), _ACTIVE_GRAPH_FINALIZERS)
@@ -1515,32 +1470,6 @@ class TestXPUGraphMetadata(CustomTestCase):
                 self.assertFalse(dynamo_cfg.suppress_errors)
         finally:
             dynamo_cfg.suppress_errors = saved_suppress
-
-        # 6. Breakable decode routes to BreakableXPUGraphBackend
-        from sglang.srt.model_executor.cuda_graph_config import Backend
-        from sglang.srt.model_executor.runner_backend import utils as backend_utils
-        from sglang.srt.runtime_context import get_parallel
-
-        with (
-            get_parallel().override(tp_group=SimpleNamespace(barrier=lambda: None)),
-            patch.object(
-                backend_utils,
-                "get_exec",
-                return_value=SimpleNamespace(
-                    graph=SimpleNamespace(
-                        cuda_graph_config=SimpleNamespace(
-                            decode=SimpleNamespace(backend=Backend.BREAKABLE),
-                            prefill=SimpleNamespace(backend=Backend.BREAKABLE),
-                        ),
-                        debug_cuda_graph=False,
-                    ),
-                    features=SimpleNamespace(enable_memory_saver=False),
-                ),
-            ),
-        ):
-            decode_bcg = backend_utils.resolve_decode_backend(runner)
-            self.assertIsInstance(decode_bcg, BreakableXPUGraphBackend)
-            decode_bcg.cleanup()
 
     def test_breakable_capture_exception_safety(self):
         from unittest.mock import Mock

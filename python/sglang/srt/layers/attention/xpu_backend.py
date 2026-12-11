@@ -1834,13 +1834,11 @@ class XPUAttentionBackend(AttentionBackend):
     ) -> Optional[SeqLenBucketGraphVariants]:
         """XPU context-aware decode graph variants aligned with FlashAttention split rules."""
         # MLA decode currently pins num_kv_splits=1 (matching eager),
-        # breakable decode runs attention eagerly outside captured segments,
         # encoder-decoder graphs are disabled, and non-zero num_splits bypasses
         # kernel split heuristics; in all these cases multi-tier graphs are skipped.
         if (
             capture_forward_mode != ForwardMode.DECODE
             or captured_req_width != 1
-            or check_cuda_graph_backend(Phase.DECODE, Backend.BREAKABLE)
             or getattr(self, "is_encoder_decoder", False)
             or getattr(self, "use_mla", False)
             or getattr(self, "num_splits", 0) != 0
