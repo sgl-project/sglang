@@ -260,6 +260,26 @@ class SRTPlatform(DeviceMixin):
         """Return a platform implementation for speculative KV-cache locations."""
         return None
 
+    def get_eagle_tree_build_fn(self) -> Optional[Callable[..., None]]:
+        """Return an EAGLE tree builder, or None to keep the rejection.
+
+        Consulted when the device-keyed tree-builder dispatch reaches its
+        fallback, with the twelve positional arguments of
+        ``build_tree_kernel_efficient_func``. It fills
+        ``tree_mask``, ``positions`` and the ``retrieve_*`` outputs in place.
+        Platforms must reject configurations their implementation cannot serve.
+        """
+        return None
+
+    def get_eagle_tree_verify_greedy_fn(self) -> Optional[Callable[..., Any]]:
+        """Return an EAGLE greedy verifier, or None to keep the rejection.
+
+        Consulted when the device-keyed greedy-verifier dispatch reaches its
+        fallback, with ``verify_tree_greedy_func``'s keyword arguments
+        (including ``retrieve_*``) and return value.
+        """
+        return None
+
     def get_speculative_worker_cls(self, algorithm: str) -> Optional[type]:
         """Return a worker class replacing the built-in one, or None to keep it.
 
