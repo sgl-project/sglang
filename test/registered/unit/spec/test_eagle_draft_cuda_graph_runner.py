@@ -189,6 +189,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             positions=torch.empty(CAPTURE_BS, dtype=torch.int64),
             rids_int=None,
             bootstrap_room_ids_int=None,
+            mamba_sr_keys=None,
             topk_p=torch.empty(CAPTURE_BS, 1, dtype=torch.float32),
             topk_index=torch.empty(CAPTURE_BS, 1, dtype=torch.int64),
             draft_probs=None,
@@ -232,6 +233,7 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
             req_pool_indices=torch.arange(raw_bs, dtype=torch.int32),
             rids_int=None,
             bootstrap_room_ids_int=None,
+            mamba_sr_keys=None,
             sampling_info=None,
             spec_info=SimpleNamespace(
                 topk_p=torch.ones(raw_bs, 1, dtype=torch.float32),

@@ -60,7 +60,7 @@ class TestGDNStochasticRoundingTP(CustomTestCase):
             backend = _init_sr_backend()
         layer = SimpleNamespace(layer_id=3, num_v_heads=TOTAL_V_HEADS // size)
         forward_batch = SimpleNamespace(
-            rids_int=torch.tensor([7, 9]), positions=torch.tensor([0, 1])
+            mamba_sr_keys=torch.tensor([7, 9]), positions=torch.tensor([0, 1])
         )
         kwargs = backend._sr_kwargs(forward_batch, layer)
         self.assertEqual((rank, size), (1, 2))
