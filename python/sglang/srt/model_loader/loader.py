@@ -28,6 +28,7 @@ from contextlib import contextmanager, suppress
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Generator,
     Iterable,
@@ -123,6 +124,7 @@ from sglang.srt.model_loader.weight_utils import (
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
+    filter_safetensors_files_by_weight_name,
     get_gguf_extra_tensor_names,
     get_quant_config,
     gguf_quant_weights_iterator,
@@ -514,6 +516,13 @@ class DefaultModelLoader(BaseModelLoader):
         required_weight_prefix: Optional[str] = None
         """A prefix shared by all checkpoint weights that this model loads."""
 
+        is_unused_weight: Optional[Callable[[str], bool]] = None
+        """Optional model rule over original checkpoint names, before remapping.
+
+        True must mean the weight is unused. False may conservatively retain
+        extra weights; the model's load_weights still owns mapping and loading.
+        """
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -529,6 +538,7 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
                 required_weight_prefix=getattr(model, "required_weight_prefix", None),
+                is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -703,6 +713,15 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
+    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+        # Prefixing and draft layer remapping happen after file iteration.
+        if source.prefix or self.load_config.draft_model_idx is not None:
+            return files
+        return filter_safetensors_files_by_weight_name(
+            hf_weights_files=files,
+            is_unused_weight=source.is_unused_weight,
+        )
+
     def _get_weights_iterator(
         self,
         source: Source,
@@ -729,6 +748,10 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors:
+                hf_weights_files = self._select_safetensors_files(
+                    source=source, files=hf_weights_files
                 )
         else:
             hf_folder = resolved_source.hf_folder
@@ -929,6 +952,10 @@ class DefaultModelLoader(BaseModelLoader):
                     hf_folder,
                     "model.safetensors.index.json",
                     source.model_config.hf_config,
+                )
+            if use_safetensors:
+                weight_files = self._select_safetensors_files(
+                    source=source, files=weight_files
                 )
             resolved_sources.append(
                 DefaultModelLoader.ResolvedSource(
