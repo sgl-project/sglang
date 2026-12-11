@@ -21,7 +21,6 @@ import ast
 import json
 import keyword as _python_keyword
 import logging
-import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -761,22 +760,29 @@ class Lfm2Detector(BaseFormatDetector):
         """
         One-time parsing: Detects and parses tool calls in the provided text.
         """
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
-
         if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            return StreamingParseResult(normal_text=text, calls=[])
 
-        # Find all <|tool_call_start|>...<|tool_call_end|> blocks
-        pattern = rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}"
-        match_result_list = re.findall(pattern, text, re.DOTALL)
-
+        normal_text = []
         calls = []
-        for match_result in match_result_list:
-            parsed_calls = self._parse_tool_calls_content(match_result, tools)
-            calls.extend(parsed_calls)
+        search_from = 0
+        while True:
+            start = text.find(self.bot_token, search_from)
+            if start == -1:
+                normal_text.append(text[search_from:])
+                break
+            normal_text.append(text[search_from:start])
+            content_start = start + len(self.bot_token)
+            end = text.find(self.eot_token, content_start)
+            if end == -1:
+                # An unterminated block is a truncated call, not assistant text.
+                break
+            calls.extend(self._parse_tool_calls_content(text[content_start:end], tools))
+            search_from = end + len(self.eot_token)
 
-        return StreamingParseResult(normal_text=normal_text, calls=calls)
+        return StreamingParseResult(
+            normal_text="".join(normal_text).strip(), calls=calls
+        )
 
     def _strip_special_tokens(self, text: str) -> str:
         """Remove special tokens from text."""

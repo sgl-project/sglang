@@ -4848,12 +4848,13 @@ class TestLfm2Detector(unittest.TestCase):
 
     def test_detect_and_parse_multiple_blocks(self):
         """Test parsing multiple separate tool call blocks."""
-        text = '<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|> Some text <|tool_call_start|>[search(query="food")]<|tool_call_end|>'
+        text = '<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|> Some text <|tool_call_start|>[search(query="food")]<|tool_call_end|> Done.'
         result = self.detector.detect_and_parse(text, self.tools)
 
         self.assertEqual(len(result.calls), 2)
         self.assertEqual(result.calls[0].name, "get_weather")
         self.assertEqual(result.calls[1].name, "search")
+        self.assertEqual(result.normal_text, "Some text  Done.")
 
     # ==================== Streaming tests ====================
     # The LFM2 detector buffers until it sees complete <|tool_call_start|>...<|tool_call_end|>
