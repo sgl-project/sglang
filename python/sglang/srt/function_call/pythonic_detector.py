@@ -230,6 +230,15 @@ class PythonicDetector(BaseFormatDetector):
             raise ValueError(
                 f"Constant has no JSON representation: {type(val.value).__name__}"
             )
+        elif (
+            isinstance(val, ast.UnaryOp)
+            and isinstance(val.op, (ast.USub, ast.UAdd))
+            and isinstance(val.operand, ast.Constant)
+            and type(val.operand.value) in (int, float)
+        ):
+            # Python parses -1 and +1 as a unary op over a constant.
+            value = val.operand.value
+            return -value if isinstance(val.op, ast.USub) else value
         elif isinstance(val, ast.Dict):
             return {
                 k.value: self._get_parameter_value(v)
