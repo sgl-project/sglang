@@ -9,8 +9,12 @@ This module implements a fused kernel that combines:
 Supports:
 - DSV4 (d_qk=512): 7 tiles of 64, uint8 scales
 - All configs: with/without topk_length, with/without attn_sink
+
+Indices outside a scope's token capacity are masked. Rows with no valid KV
+tokens return zero output and +inf LSE.
 """
 
+from contextlib import contextmanager
 from typing import Optional, Tuple
 
 import torch
@@ -120,6 +124,18 @@ def _decide_splitk_dual_scope(total_tokens: int, h_q: int, total_topk: int) -> i
 # Helper: Process KV block and compute QK scores + accumulator update
 # This is the core computation shared by both single and dual scope kernels
 # ============================================================================
+
+
+@triton.jit
+def _load_kv_locations(idx_row, offs_n, stride_idx_k, mask, num_blocks, block_size):
+    idx_ptrs = idx_row + offs_n.to(tl.int64) * stride_idx_k
+    indices = tl.load(idx_ptrs, mask=mask, other=-1)
+    capacity = tl.cast(num_blocks, tl.int64) * block_size
+    valid = mask & (indices >= 0) & (indices < capacity)
+    indices = tl.where(valid, indices, 0)
+    block_idx = (indices // block_size).to(tl.int64)
+    offset_in_block = (indices % block_size).to(tl.int64)
+    return valid, block_idx, offset_in_block
 
 
 @triton.jit
@@ -333,9 +349,8 @@ def _fused_gather_attn_dsv4_kernel(
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
 
-    # OPTIMIZED: Swapped grid - pid_h first for better cache locality
-    pid_h = tl.program_id(0)
-    pid_t = tl.program_id(1)
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
     pid_t_64 = pid_t.to(tl.int64)
 
     NEG_INF = float("-inf")
@@ -417,8 +432,7 @@ def _fused_gather_attn_dsv4_kernel(
     ).to(tl.bfloat16)
 
     # Early-exit: pre-load topk_len and skip invalid blocks
-    if HAS_TOPK_LENGTH:
-        topk_len = tl.load(TopkLength + batch_idx)
+    topk_len = tl.load(TopkLength + batch_idx) if HAS_TOPK_LENGTH else topk
 
     for n_start in range(0, topk, BLOCK_N):
         # Skip entire block if beyond valid topk range
@@ -427,21 +441,16 @@ def _fused_gather_attn_dsv4_kernel(
             offs_n = n_start + tl.arange(0, BLOCK_N)
             mask_n = offs_n < topk
 
-            idx_ptrs = Indices + pid_t * stride_idx_t + offs_n * stride_idx_k
-            indices = tl.load(idx_ptrs, mask=mask_n, other=-1)
-
-            is_invalid = indices == -1
             if HAS_TOPK_LENGTH:
-                is_invalid = is_invalid | (offs_n >= topk_len)
-
-            valid = mask_n & ~is_invalid
-            indices_clamped = tl.maximum(indices, 0)
-
-            block_idx = indices_clamped // block_size
-            offset_in_block = indices_clamped % block_size
-
-            block_idx_64 = block_idx.to(tl.int64)
-            offset_in_block_64 = offset_in_block.to(tl.int64)
+                mask_n = mask_n & (offs_n < topk_len)
+            valid, block_idx_64, offset_in_block_64 = _load_kv_locations(
+                Indices + pid_t_64 * stride_idx_t,
+                offs_n,
+                stride_idx_k,
+                mask_n,
+                num_blocks,
+                block_size,
+            )
 
             stride_kv_block_64 = tl.cast(stride_kv_block, tl.int64)
             kv_block_base = KV_Cache + block_idx_64 * stride_kv_block_64
@@ -567,13 +576,35 @@ def _fused_gather_attn_dsv4_kernel(
         mask=mask_h[:, None],
     )
 
-    lse_ptrs = LSE + pid_t * stride_lse_t + offs_h * stride_lse_h
+    lse_ptrs = LSE + pid_t_64 * stride_lse_t + offs_h * stride_lse_h
     tl.store(lse_ptrs, lse, mask=mask_h)
 
 
 # Threshold for disabling buffer_ops optimization
 # When KV cache size exceeds this threshold, buffer_ops may overflow
 BUFFER_OPS_DISABLE_THRESHOLD = 2 * 1024 * 1024 * 1024  # 2GB
+
+
+def _empty_attention(q: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    # Match the kernels' fully masked row convention, including with an attention sink.
+    rows = q.shape[:2]
+    return (
+        q.new_zeros((*rows, DSV4_D_V), dtype=torch.bfloat16),
+        q.new_full(rows, float("inf"), dtype=torch.float32),
+    )
+
+
+@contextmanager
+def _kv_buffer_ops_scope(cache_bytes: int):
+    # Older Triton releases have no knobs API. The workaround is HIP-specific.
+    if torch.version.hip and cache_bytes > BUFFER_OPS_DISABLE_THRESHOLD:
+        amd = getattr(getattr(triton, "knobs", None), "amd", None)
+        if amd is not None and hasattr(amd, "use_buffer_ops"):
+            with amd.scope():
+                amd.use_buffer_ops = False
+                yield
+            return
+    yield
 
 
 def fused_gather_attn_decode_dsv4(
@@ -606,13 +637,15 @@ def fused_gather_attn_decode_dsv4(
     """
     total_tokens, h_q, d_qk = q.shape
     topk = indices.shape[1]
+    if not total_tokens or not h_q or not topk or not kv_cache.shape[0]:
+        return _empty_attention(q)
     d_v = DSV4_D_V
     device = q.device
 
     kv_uint8 = kv_cache.view(torch.uint8)
     num_blocks = kv_cache.shape[0]
-    stride_kv_block = kv_uint8.stride(0)
-    kv_flat = kv_uint8.reshape(num_blocks, -1)
+    kv_flat = kv_uint8.flatten(1)
+    stride_kv_block = kv_flat.stride(0)
 
     if q.dtype != torch.bfloat16 or not q.is_contiguous():
         q = q.to(torch.bfloat16).contiguous()
@@ -621,7 +654,6 @@ def fused_gather_attn_decode_dsv4(
         indices = indices.contiguous()
 
     kv_cache_size = stride_kv_block * num_blocks
-    disable_buffer_ops = kv_cache_size > BUFFER_OPS_DISABLE_THRESHOLD
 
     # Use Split-K for large topk
     if topk >= SPLITK_TOPK_THRESHOLD:
@@ -642,14 +674,14 @@ def fused_gather_attn_decode_dsv4(
         topk_length_tensor = topk_length if topk_length is not None else lse[:1, 0]
         attn_sink_tensor = attn_sink if attn_sink is not None else lse[0, :]
 
-        # Use autotuned grid
+        # Decode grids put tokens on x since CUDA grid.y is limited to 65535.
         grid_splitk = lambda meta: (
-            triton.cdiv(h_q, meta["BLOCK_H"]),
             total_tokens,
+            triton.cdiv(h_q, meta["BLOCK_H"]),
             split_k,
         )
 
-        def run_splitk_kernel():
+        with _kv_buffer_ops_scope(kv_cache_size):
             _fused_gather_attn_dsv4_splitk_kernel[grid_splitk](
                 q,
                 kv_flat,
@@ -681,13 +713,6 @@ def fused_gather_attn_decode_dsv4(
                 partial_lse.stride(2),
                 HAS_TOPK_LENGTH=topk_length is not None,
             )
-
-        if disable_buffer_ops:
-            with triton.knobs.amd.scope():
-                triton.knobs.amd.use_buffer_ops = False
-                run_splitk_kernel()
-        else:
-            run_splitk_kernel()
 
         # Use autotuned combine kernel for split_k=8
         if split_k == 8:
@@ -771,9 +796,9 @@ def fused_gather_attn_decode_dsv4(
     topk_length_tensor = topk_length if topk_length is not None else lse[:1, 0]
     attn_sink_tensor = attn_sink if attn_sink is not None else lse[0, :]
 
-    grid = lambda meta: (triton.cdiv(h_q, meta["BLOCK_H"]), total_tokens)
+    grid = lambda meta: (total_tokens, triton.cdiv(h_q, meta["BLOCK_H"]))
 
-    def run_kernel():
+    with _kv_buffer_ops_scope(kv_cache_size):
         _fused_gather_attn_dsv4_kernel[grid](
             q,
             kv_flat,
@@ -804,13 +829,6 @@ def fused_gather_attn_decode_dsv4(
             HAS_TOPK_LENGTH=topk_length is not None,
             HAS_ATTN_SINK=attn_sink is not None,
         )
-
-    if disable_buffer_ops:
-        with triton.knobs.amd.scope():
-            triton.knobs.amd.use_buffer_ops = False
-            run_kernel()
-    else:
-        run_kernel()
 
     return output, lse
 
@@ -913,9 +931,8 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
 
-    # OPTIMIZED: Swapped grid - pid_h first for better cache locality
-    pid_h = tl.program_id(0)
-    pid_t = tl.program_id(1)
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
     pid_t_64 = pid_t.to(tl.int64)
 
     NEG_INF = float("-inf")
@@ -1002,8 +1019,9 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
     # Process MAIN scope
     # ========================================================================
     # Early-exit: pre-load topk_len and skip invalid blocks
-    if HAS_TOPK_LENGTH_MAIN:
-        topk_len = tl.load(TopkLength_Main + batch_idx)
+    topk_len = (
+        tl.load(TopkLength_Main + batch_idx) if HAS_TOPK_LENGTH_MAIN else topk_main
+    )
 
     for n_start in range(0, topk_main, BLOCK_N):
         # Skip entire block if beyond valid topk range
@@ -1012,23 +1030,16 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
             offs_n = n_start + tl.arange(0, BLOCK_N)
             mask_n = offs_n < topk_main
 
-            idx_ptrs = (
-                Indices_Main + pid_t * stride_idx_main_t + offs_n * stride_idx_main_k
-            )
-            indices = tl.load(idx_ptrs, mask=mask_n, other=-1)
-
-            is_invalid = indices == -1
             if HAS_TOPK_LENGTH_MAIN:
-                is_invalid = is_invalid | (offs_n >= topk_len)
-
-            valid = mask_n & ~is_invalid
-            indices_clamped = tl.maximum(indices, 0)
-
-            block_idx = indices_clamped // block_size_main
-            offset_in_block = indices_clamped % block_size_main
-
-            block_idx_64 = block_idx.to(tl.int64)
-            offset_in_block_64 = offset_in_block.to(tl.int64)
+                mask_n = mask_n & (offs_n < topk_len)
+            valid, block_idx_64, offset_in_block_64 = _load_kv_locations(
+                Indices_Main + pid_t_64 * stride_idx_main_t,
+                offs_n,
+                stride_idx_main_k,
+                mask_n,
+                num_blocks_main,
+                block_size_main,
+            )
 
             stride_kv_block_main_64 = tl.cast(stride_kv_block_main, tl.int64)
             kv_block_base = KV_Cache_Main + block_idx_64 * stride_kv_block_main_64
@@ -1080,8 +1091,9 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
     # Process EXTRA scope
     # ========================================================================
     # Early-exit: pre-load topk_len and skip invalid blocks
-    if HAS_TOPK_LENGTH_EXTRA:
-        topk_len = tl.load(TopkLength_Extra + batch_idx)
+    topk_len = (
+        tl.load(TopkLength_Extra + batch_idx) if HAS_TOPK_LENGTH_EXTRA else topk_extra
+    )
 
     for n_start in range(0, topk_extra, BLOCK_N):
         # Skip entire block if beyond valid topk range
@@ -1090,23 +1102,16 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
             offs_n = n_start + tl.arange(0, BLOCK_N)
             mask_n = offs_n < topk_extra
 
-            idx_ptrs = (
-                Indices_Extra + pid_t * stride_idx_extra_t + offs_n * stride_idx_extra_k
-            )
-            indices = tl.load(idx_ptrs, mask=mask_n, other=-1)
-
-            is_invalid = indices == -1
             if HAS_TOPK_LENGTH_EXTRA:
-                is_invalid = is_invalid | (offs_n >= topk_len)
-
-            valid = mask_n & ~is_invalid
-            indices_clamped = tl.maximum(indices, 0)
-
-            block_idx = indices_clamped // block_size_extra
-            offset_in_block = indices_clamped % block_size_extra
-
-            block_idx_64 = block_idx.to(tl.int64)
-            offset_in_block_64 = offset_in_block.to(tl.int64)
+                mask_n = mask_n & (offs_n < topk_len)
+            valid, block_idx_64, offset_in_block_64 = _load_kv_locations(
+                Indices_Extra + pid_t_64 * stride_idx_extra_t,
+                offs_n,
+                stride_idx_extra_k,
+                mask_n,
+                num_blocks_extra,
+                block_size_extra,
+            )
 
             stride_kv_block_extra_64 = tl.cast(stride_kv_block_extra, tl.int64)
             kv_block_base = KV_Cache_Extra + block_idx_64 * stride_kv_block_extra_64
@@ -1236,7 +1241,7 @@ def _fused_gather_attn_dsv4_dual_scope_kernel(
         mask=mask_h[:, None],
     )
 
-    lse_ptrs = LSE + pid_t * stride_lse_t + offs_h * stride_lse_h
+    lse_ptrs = LSE + pid_t_64 * stride_lse_t + offs_h * stride_lse_h
     tl.store(lse_ptrs, lse, mask=mask_h)
 
 
@@ -1313,8 +1318,8 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
 
-    pid_h = tl.program_id(0)
-    pid_t = tl.program_id(1)
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
     pid_k = tl.program_id(2)
     pid_t_64 = pid_t.to(tl.int64)
 
@@ -1397,8 +1402,9 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
     main_end = tl.minimum(k_end, topk_main)
 
     # Early-exit: pre-load topk_len and skip invalid blocks
-    if HAS_TOPK_LENGTH_MAIN:
-        topk_len = tl.load(TopkLength_Main + batch_idx)
+    topk_len = (
+        tl.load(TopkLength_Main + batch_idx) if HAS_TOPK_LENGTH_MAIN else topk_main
+    )
 
     for n_start in range(main_start, main_end, BLOCK_N):
         # Skip entire block if beyond valid topk range
@@ -1407,23 +1413,16 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
             offs_n = n_start + tl.arange(0, BLOCK_N)
             mask_n = offs_n < main_end
 
-            idx_ptrs = (
-                Indices_Main + pid_t * stride_idx_main_t + offs_n * stride_idx_main_k
-            )
-            indices = tl.load(idx_ptrs, mask=mask_n, other=-1)
-
-            is_invalid = indices == -1
             if HAS_TOPK_LENGTH_MAIN:
-                is_invalid = is_invalid | (offs_n >= topk_len)
-
-            valid = mask_n & ~is_invalid
-            indices_clamped = tl.maximum(indices, 0)
-
-            block_idx = indices_clamped // block_size_main
-            offset_in_block = indices_clamped % block_size_main
-
-            block_idx_64 = block_idx.to(tl.int64)
-            offset_in_block_64 = offset_in_block.to(tl.int64)
+                mask_n = mask_n & (offs_n < topk_len)
+            valid, block_idx_64, offset_in_block_64 = _load_kv_locations(
+                Indices_Main + pid_t_64 * stride_idx_main_t,
+                offs_n,
+                stride_idx_main_k,
+                mask_n,
+                num_blocks_main,
+                block_size_main,
+            )
 
             kv_block_base = KV_Cache_Main + block_idx_64 * stride_kv_block_main_64
             nope_rope_offset = offset_in_block_64 * BYTES_PER_TOKEN_DATA
@@ -1474,8 +1473,9 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
     extra_global_end = k_end
 
     # Early-exit: pre-load topk_len and skip invalid blocks
-    if HAS_TOPK_LENGTH_EXTRA:
-        topk_len = tl.load(TopkLength_Extra + batch_idx)
+    topk_len = (
+        tl.load(TopkLength_Extra + batch_idx) if HAS_TOPK_LENGTH_EXTRA else topk_extra
+    )
 
     for n_global in range(extra_global_start, extra_global_end, BLOCK_N):
         # Skip entire block if beyond valid topk range
@@ -1485,25 +1485,16 @@ def _fused_gather_attn_dsv4_dual_scope_splitk_kernel(
             offs_n_global = n_global + tl.arange(0, BLOCK_N)
             mask_n = offs_n_global < extra_global_end
 
-            idx_ptrs = (
-                Indices_Extra
-                + pid_t * stride_idx_extra_t
-                + offs_n_local * stride_idx_extra_k
-            )
-            indices = tl.load(idx_ptrs, mask=mask_n, other=-1)
-
-            is_invalid = indices == -1
             if HAS_TOPK_LENGTH_EXTRA:
-                is_invalid = is_invalid | (offs_n_local >= topk_len)
-
-            valid = mask_n & ~is_invalid
-            indices_clamped = tl.maximum(indices, 0)
-
-            block_idx = indices_clamped // block_size_extra
-            offset_in_block = indices_clamped % block_size_extra
-
-            block_idx_64 = block_idx.to(tl.int64)
-            offset_in_block_64 = offset_in_block.to(tl.int64)
+                mask_n = mask_n & (offs_n_local < topk_len)
+            valid, block_idx_64, offset_in_block_64 = _load_kv_locations(
+                Indices_Extra + pid_t_64 * stride_idx_extra_t,
+                offs_n_local,
+                stride_idx_extra_k,
+                mask_n,
+                num_blocks_extra,
+                block_size_extra,
+            )
 
             kv_block_base = KV_Cache_Extra + block_idx_64 * stride_kv_block_extra_64
             nope_rope_offset = offset_in_block_64 * BYTES_PER_TOKEN_DATA
@@ -1659,22 +1650,24 @@ def fused_gather_attn_decode_dsv4_dual_scope(
         lse: Log-sum-exp values [total_tokens, h_q]
     """
     total_tokens, h_q, d_qk = q.shape
-    topk_main = indices_main.shape[1]
-    topk_extra = indices_extra.shape[1]
+    topk_main = indices_main.shape[1] if kv_cache_main.shape[0] else 0
+    topk_extra = indices_extra.shape[1] if kv_cache_extra.shape[0] else 0
+    if not total_tokens or not h_q or not (topk_main or topk_extra):
+        return _empty_attention(q)
     d_v = DSV4_D_V
     device = q.device
 
     # Prepare main KV cache
     kv_uint8_main = kv_cache_main.view(torch.uint8)
     num_blocks_main = kv_cache_main.shape[0]
-    stride_kv_block_main = kv_uint8_main.stride(0)
-    kv_flat_main = kv_uint8_main.reshape(num_blocks_main, -1)
+    kv_flat_main = kv_uint8_main.flatten(1)
+    stride_kv_block_main = kv_flat_main.stride(0)
 
     # Prepare extra KV cache
     kv_uint8_extra = kv_cache_extra.view(torch.uint8)
     num_blocks_extra = kv_cache_extra.shape[0]
-    stride_kv_block_extra = kv_uint8_extra.stride(0)
-    kv_flat_extra = kv_uint8_extra.reshape(num_blocks_extra, -1)
+    kv_flat_extra = kv_uint8_extra.flatten(1)
+    stride_kv_block_extra = kv_flat_extra.stride(0)
 
     if q.dtype != torch.bfloat16 or not q.is_contiguous():
         q = q.to(torch.bfloat16).contiguous()
@@ -1686,10 +1679,6 @@ def fused_gather_attn_decode_dsv4_dual_scope(
 
     kv_cache_size_main = stride_kv_block_main * num_blocks_main
     kv_cache_size_extra = stride_kv_block_extra * num_blocks_extra
-    disable_buffer_ops = (
-        kv_cache_size_main > BUFFER_OPS_DISABLE_THRESHOLD
-        or kv_cache_size_extra > BUFFER_OPS_DISABLE_THRESHOLD
-    )
 
     output = torch.empty(total_tokens, h_q, d_v, dtype=torch.bfloat16, device=device)
     lse = torch.empty(total_tokens, h_q, dtype=torch.float32, device=device)
@@ -1702,9 +1691,9 @@ def fused_gather_attn_decode_dsv4_dual_scope(
     )
     attn_sink_tensor = attn_sink if attn_sink is not None else lse[0, :]
 
-    grid = lambda meta: (triton.cdiv(h_q, meta["BLOCK_H"]), total_tokens)
+    grid = lambda meta: (total_tokens, triton.cdiv(h_q, meta["BLOCK_H"]))
 
-    def run_kernel():
+    with _kv_buffer_ops_scope(max(kv_cache_size_main, kv_cache_size_extra)):
         _fused_gather_attn_dsv4_dual_scope_kernel[grid](
             q,
             kv_flat_main,
@@ -1745,13 +1734,6 @@ def fused_gather_attn_decode_dsv4_dual_scope(
             HAS_TOPK_LENGTH_EXTRA=topk_length_extra is not None,
             HAS_ATTN_SINK=attn_sink is not None,
         )
-
-    if disable_buffer_ops:
-        with triton.knobs.amd.scope():
-            triton.knobs.amd.use_buffer_ops = False
-            run_kernel()
-    else:
-        run_kernel()
 
     return output, lse
 
@@ -1818,8 +1800,8 @@ def _fused_gather_attn_dsv4_splitk_kernel(
     BYTES_PER_TOKEN_DATA: tl.constexpr = 576
     BYTES_PER_TOKEN_SCALE: tl.constexpr = 8
 
-    pid_h = tl.program_id(0)
-    pid_t = tl.program_id(1)
+    pid_t = tl.program_id(0)
+    pid_h = tl.program_id(1)
     pid_k = tl.program_id(2)
     pid_t_64 = pid_t.to(tl.int64)
 
@@ -1892,8 +1874,7 @@ def _fused_gather_attn_dsv4_splitk_kernel(
     stride_kv_block_64 = tl.cast(stride_kv_block, tl.int64)
 
     # Early-exit: pre-load topk_len and skip invalid blocks
-    if HAS_TOPK_LENGTH:
-        topk_len = tl.load(TopkLength + batch_idx)
+    topk_len = tl.load(TopkLength + batch_idx) if HAS_TOPK_LENGTH else topk
 
     for n_start in range(k_start, k_end, BLOCK_N):
         # Skip entire block if beyond valid topk range
@@ -1902,21 +1883,16 @@ def _fused_gather_attn_dsv4_splitk_kernel(
             offs_n = n_start + tl.arange(0, BLOCK_N)
             mask_n = offs_n < k_end
 
-            idx_ptrs = Indices + pid_t * stride_idx_t + offs_n * stride_idx_k
-            indices = tl.load(idx_ptrs, mask=mask_n, other=-1)
-
-            is_invalid = indices == -1
             if HAS_TOPK_LENGTH:
-                is_invalid = is_invalid | (offs_n >= topk_len)
-
-            valid = mask_n & ~is_invalid
-            indices_clamped = tl.maximum(indices, 0)
-
-            block_idx = indices_clamped // block_size
-            offset_in_block = indices_clamped % block_size
-
-            block_idx_64 = block_idx.to(tl.int64)
-            offset_in_block_64 = offset_in_block.to(tl.int64)
+                mask_n = mask_n & (offs_n < topk_len)
+            valid, block_idx_64, offset_in_block_64 = _load_kv_locations(
+                Indices + pid_t_64 * stride_idx_t,
+                offs_n,
+                stride_idx_k,
+                mask_n,
+                num_blocks,
+                block_size,
+            )
 
             kv_block_base = KV_Cache + block_idx_64 * stride_kv_block_64
             nope_rope_offset = offset_in_block_64 * BYTES_PER_TOKEN_DATA
@@ -2640,23 +2616,25 @@ def fused_gather_attn_decode_dsv4_dual_scope_low_overhead(
     The kernel computation is identical to the original version.
     """
     total_tokens, h_q, d_qk = q.shape
-    topk_main = indices_main.shape[1]
-    topk_extra = indices_extra.shape[1]
+    topk_main = indices_main.shape[1] if kv_cache_main.shape[0] else 0
+    topk_extra = indices_extra.shape[1] if kv_cache_extra.shape[0] else 0
     total_topk = topk_main + topk_extra
+    if not total_tokens or not h_q or not total_topk:
+        return _empty_attention(q)
     d_v = DSV4_D_V
     device = q.device
 
     # Prepare main KV cache
     kv_uint8_main = kv_cache_main.view(torch.uint8)
     num_blocks_main = kv_cache_main.shape[0]
-    stride_kv_block_main = kv_uint8_main.stride(0)
-    kv_flat_main = kv_uint8_main.reshape(num_blocks_main, -1)
+    kv_flat_main = kv_uint8_main.flatten(1)
+    stride_kv_block_main = kv_flat_main.stride(0)
 
     # Prepare extra KV cache
     kv_uint8_extra = kv_cache_extra.view(torch.uint8)
     num_blocks_extra = kv_cache_extra.shape[0]
-    stride_kv_block_extra = kv_uint8_extra.stride(0)
-    kv_flat_extra = kv_uint8_extra.reshape(num_blocks_extra, -1)
+    kv_flat_extra = kv_uint8_extra.flatten(1)
+    stride_kv_block_extra = kv_flat_extra.stride(0)
 
     if q.dtype != torch.bfloat16 or not q.is_contiguous():
         q = q.to(torch.bfloat16).contiguous()
@@ -2716,64 +2694,16 @@ def fused_gather_attn_decode_dsv4_dual_scope_low_overhead(
     # Check if buffer ops should be disabled
     kv_cache_size_main = stride_kv_block_main * num_blocks_main
     kv_cache_size_extra = stride_kv_block_extra * num_blocks_extra
-    disable_buffer_ops = (
-        kv_cache_size_main > BUFFER_OPS_DISABLE_THRESHOLD
-        or kv_cache_size_extra > BUFFER_OPS_DISABLE_THRESHOLD
-    )
 
     # Grid for splitk kernel
     grid_splitk = lambda meta: (
-        triton.cdiv(h_q, meta["BLOCK_H"]),
         total_tokens,
+        triton.cdiv(h_q, meta["BLOCK_H"]),
         split_k,
     )
 
     # Run splitk kernel
-    if disable_buffer_ops:
-        with triton.knobs.amd.scope():
-            triton.knobs.amd.use_buffer_ops = False
-            _fused_gather_attn_dsv4_dual_scope_splitk_kernel[grid_splitk](
-                q,
-                kv_flat_main,
-                indices_main,
-                topk_length_main_tensor,
-                kv_flat_extra,
-                indices_extra,
-                topk_length_extra_tensor,
-                partial_output,
-                partial_lse,
-                sm_scale,
-                total_tokens,
-                _bucket_total_tokens(total_tokens),
-                h_q,
-                topk_main,
-                num_blocks_main,
-                block_size_main,
-                topk_extra,
-                num_blocks_extra,
-                block_size_extra,
-                s_q,
-                topk_per_split,
-                stride_q[0],
-                stride_q[1],
-                stride_q[2],
-                stride_kv_block_main,
-                stride_kv_block_extra,
-                indices_main.stride(0),
-                indices_main.stride(1),
-                indices_extra.stride(0),
-                indices_extra.stride(1),
-                stride_po[0],
-                stride_po[1],
-                stride_po[2],
-                stride_po[3],
-                stride_plse[0],
-                stride_plse[1],
-                stride_plse[2],
-                HAS_TOPK_LENGTH_MAIN=topk_length_main is not None,
-                HAS_TOPK_LENGTH_EXTRA=topk_length_extra is not None,
-            )
-    else:
+    with _kv_buffer_ops_scope(max(kv_cache_size_main, kv_cache_size_extra)):
         _fused_gather_attn_dsv4_dual_scope_splitk_kernel[grid_splitk](
             q,
             kv_flat_main,
