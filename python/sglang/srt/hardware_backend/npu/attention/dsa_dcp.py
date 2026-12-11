@@ -9,6 +9,8 @@ import torch
 import torch.nn.functional as F
 from sgl_kernel_npu.operators.attention import sparse_flash_attention
 
+from sglang.srt.hardware_backend.npu.attention.mla_cache import dequantize_dsa_int8_kv
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -72,6 +74,13 @@ def forward_dcp_sparse_attention(
         actual_seq_lengths_kv=local_lens,
         block_table=block_tables,
     )
+    if k_nope.dtype == torch.int8:
+        return _forward_dcp_int8_sparse_attention(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            packed_kv=k_nope,
+            **kwargs,
+        )
     num_heads = q_nope.shape[1]
     if fp8_attention is None:
         # The BF16 kernel accepts 1–64 or 128 MLA query heads. Kimi K3.1
@@ -109,3 +118,71 @@ def forward_dcp_sparse_attention(
         attn_out = attn_out[:, :num_heads].contiguous()
         lse = lse[:, :num_heads].contiguous()
     return attn_out, lse
+
+
+def _forward_dcp_int8_sparse_attention(
+    *,
+    q_nope,
+    q_rope,
+    packed_kv,
+    sparse_indices,
+    actual_seq_lengths_query,
+    actual_seq_lengths_kv,
+    block_table,
+    scale_value,
+):
+    """Gather local INT8 top-k records, dequantize, then run BF16 attention."""
+    count = q_nope.shape[0]
+    if sparse_indices.numel() == 0:
+        return torch.zeros_like(q_nope), torch.full(
+            q_nope.shape[:2], -float("inf"), device=q_nope.device, dtype=torch.float32
+        )
+    request_ids = torch.searchsorted(
+        actual_seq_lengths_query,
+        torch.arange(count, device=q_nope.device, dtype=torch.int32),
+        right=True,
+    )
+    indices = sparse_indices.reshape(count, -1).long()
+    valid = (indices >= 0) & (indices < actual_seq_lengths_kv[request_ids, None])
+    safe_indices = torch.where(valid, indices, 0)
+    page_size = packed_kv.shape[1]
+    pages = block_table[request_ids].long().gather(1, safe_indices // page_size)
+    rows = torch.where(valid, pages * page_size + safe_indices % page_size, 0)
+    selected = packed_kv.view(-1, packed_kv.shape[-1]).index_select(0, rows.flatten())
+    key, rope = dequantize_dsa_int8_kv(
+        selected, q_nope.shape[-1], q_rope.shape[-1], dtype=q_nope.dtype
+    )
+    if q_rope.shape[-1] == 0:
+        q_rope = torch.zeros_like(q_nope[..., :64])
+        rope = torch.zeros_like(key[..., :64])
+
+    width = indices.shape[1]
+    positions = torch.arange(width, device=indices.device, dtype=torch.int32)
+    # DCP masking leaves holes; the sparse kernel stops at the first -1.
+    selected_indices = torch.where(valid, positions, width).sort(dim=-1).values
+    selected_indices = selected_indices.masked_fill(selected_indices == width, -1)
+    empty = ~valid.any(dim=-1)
+    # Keep shapes static, including empty ranks, without a device-to-host check.
+    selected_indices[:, 0] = torch.where(empty, 0, selected_indices[:, 0])
+    endpoints = torch.arange(1, count + 1, device=q_nope.device, dtype=torch.int32)
+    out, maxima, sums = sparse_flash_attention(
+        query=q_nope.contiguous(),
+        key=key,
+        value=key,
+        query_rope=q_rope.contiguous(),
+        key_rope=rope,
+        sparse_indices=selected_indices.unsqueeze(1),
+        scale_value=scale_value,
+        actual_seq_lengths_query=endpoints,
+        actual_seq_lengths_kv=endpoints * width,
+        sparse_block_size=1,
+        layout_query="TND",
+        layout_kv="TND",
+        sparse_mode=0,
+        attention_mode=2,
+        return_softmax_lse=True,
+    )
+    lse = (maxima.float() + sums.float().log()).permute(1, 0, 2).reshape(count, -1)
+    return out.masked_fill(empty[:, None, None], 0), lse.masked_fill(
+        empty[:, None], -float("inf")
+    )

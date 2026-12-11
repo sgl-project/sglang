@@ -4,6 +4,32 @@ from collections.abc import Sequence
 
 import torch
 
+from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
+
+
+def dequantize_dsa_int8_kv(
+    rows: torch.Tensor,
+    kv_lora_rank: int,
+    rope_dim: int,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    quant_block_size: int = DSA_KV_QUANT_BLOCK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode selected INT8 latent | BF16 RoPE | FP32 scale records to TND."""
+    assert rows.dtype == torch.int8
+    rows = rows.reshape(-1, rows.shape[-1])
+    count = rows.shape[0]
+    tiles = kv_lora_rank // quant_block_size
+    rope_end = kv_lora_rank + rope_dim * 2
+    assert rows.shape[-1] == rope_end + tiles * 4
+    scales = rows[:, rope_end:].view(torch.float32).reshape(count, tiles, 1)
+    latent = (
+        rows[:, :kv_lora_rank].float().reshape(count, tiles, quant_block_size) * scales
+    ).reshape(count, 1, kv_lora_rank)
+    rope = rows[:, kv_lora_rank:rope_end].view(torch.bfloat16)
+    # RoPE is a strided slice of the record; attention requires contiguous keys.
+    return latent.to(dtype), rope.reshape(count, 1, rope_dim).to(dtype).contiguous()
+
 
 def build_mla_prefix_token_indices(
     prefix_lens: Sequence[int], page_size: int, *, device: torch.device
