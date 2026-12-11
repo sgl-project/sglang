@@ -14,6 +14,7 @@ from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.environ import envs
 from sglang.srt.layers.communication import k3_ar_fusion
+from sglang.srt.layers.communication import muse_spark_decode_gathers as decode_gathers
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.quantization.unquant import (
     bf16_gemm_dispatch,
@@ -214,7 +215,14 @@ def candidate_topk(
     if merged_unary_transform is not None and not tp and not with_partition:
         multiplier, softcap = merged_unary_transform
         start = int(lm_head.shard_indices.org_vocab_start_index)
-        gathered = lm_head.tp_group.all_gather(topk_packed(logits, k, start), dim=-1)
+        # The packed candidates land in the TLX decode-gather workspace when it takes them (no staging copy, and
+        # the column gather replaces the aiter all-gather + rank-major permute); else the group's all-gather.
+        rows = logits.shape[0]
+        staged = decode_gathers.staging_view(rows, 2 * k, torch.float32)
+        packed = topk_packed(logits, k, start, out=staged)
+        gathered = decode_gathers.gather_columns(packed)
+        if gathered is None:
+            gathered = lm_head.tp_group.all_gather(packed, dim=-1)
         ids, vals = merge_candidates(
             gathered, k, multiplier=multiplier, softcap=softcap
         )
