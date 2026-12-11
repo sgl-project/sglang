@@ -14,6 +14,7 @@ import torch
 
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
+    get_token_ids_logprobs_chunk,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
@@ -136,6 +137,44 @@ class TestLogprobChunkStitching(CustomTestCase):
                 )
                 torch.testing.assert_close(ref_sampled, got_sampled, msg=label)
         self.assertGreater(tried, 100)
+
+    def test_shared_token_ids_across_chunks(self):
+        # Both chunks span two requests. The middle request straddles the
+        # boundary, and a zero-row request must still get its own entry.
+        logits = torch.arange(6 * VOCAB, dtype=torch.float32).reshape(6, VOCAB)
+        logits = logits.square() / 100
+        ids = [4, 1, 4]
+        expected = logits.log_softmax(-1)[:, ids]
+        for pinned in (False, True):
+            values, indices, split = [], [], 0
+            for chunk, lengths in ((logits[:3], [2, 0, 3]), (logits[3:], [3, 1])):
+                maximum = chunk.amax(dim=-1)
+                normalizer = (maximum, (chunk - maximum[:, None]).logsumexp(-1))
+                split = get_token_ids_logprobs_chunk(
+                    chunk,
+                    [ids.copy() for _ in lengths],
+                    lengths,
+                    values,
+                    indices,
+                    split,
+                    normalizer,
+                    copy_to_pinned_cpu=pinned,
+                )
+            self.assertEqual(split, 0)
+            self.assertEqual(indices, [[ids] * 2, [], [ids] * 3, [ids]])
+            if pinned:
+                # Spans from one transfer share a host allocation, even
+                # when they belong to different requests.
+                self.assertEqual(
+                    values[0][0].untyped_storage().data_ptr(),
+                    values[2][0].untyped_storage().data_ptr(),
+                )
+                values = [
+                    [row for span in spans for row in span.tolist()] for spans in values
+                ]
+            self.assertEqual([len(seq) for seq in values], [2, 0, 3, 1])
+            flat = torch.tensor([row for seq in values for row in seq])
+            torch.testing.assert_close(flat, expected)
 
     def test_top_logprobs_stitching(self):
         self._sweep(with_token_ids=False)
