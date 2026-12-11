@@ -61,6 +61,7 @@ from sglang.srt.utils import (
     is_npu,
     is_sail,
     is_xpu,
+    round_up,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter
@@ -1345,6 +1346,24 @@ def _fused_expert_weight_name(weight_name: str) -> Optional[str]:
         if weight_name.endswith(f".experts.{param_name}"):
             return param_name
     return None
+
+
+def aiter_moe_padded_intermediate_size(intermediate_size_per_partition: int) -> int:
+    """Intermediate size to allocate for an unquantized MoE layer.
+
+    With SGLANG_AITER_MOE_PAD_INTERMEDIATE, round up to the 128 alignment aiter CK
+    fused-MoE needs whenever the aiter runner could be selected.
+    """
+    if (
+        envs.SGLANG_AITER_MOE_PAD_INTERMEDIATE.get()
+        and _use_aiter
+        and not _skip_aiter_unquant
+        and (get_moe_runner_backend().is_auto() or get_moe_runner_backend().is_aiter())
+        and get_moe_a2a_backend().supports_aiter()
+        and intermediate_size_per_partition % 128 != 0
+    ):
+        return round_up(intermediate_size_per_partition, 128)
+    return intermediate_size_per_partition
 
 
 class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
