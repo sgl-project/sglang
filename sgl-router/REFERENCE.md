@@ -242,7 +242,14 @@ client sent. The router picks the first of these that applies:
    than current KV because KV in use lags: a rank whose requests are all
    young holds little now and the most later. Ties, and a worker without a
    fresh reading for every one of its ranks, fall back to the in-flight
-   count.
+   count. With `--dp-rank-policy shape_aware`, the rank whose heavier phase
+   stays lightest: that policy tracks, per rank, the prompt tokens and the
+   output tokens (`max_tokens`, capped at 4096 and charged 4096 when unset) of
+   this router's in-flight requests, and sends the request where
+   `max(input, output)` is smallest after it joins, so prefill-heavy and
+   decode-heavy requests are balanced separately. In PD mode the prefill rank
+   is charged the prompt and the decode rank the output; ties fall back to the
+   in-flight count.
 
 In PD mode, decode is ranked by step 3 only, under `--decode-dp-rank-policy`
 when set and `--dp-rank-policy` otherwise, so prefill and decode can balance
@@ -901,8 +908,8 @@ change for a launch that passed no `--chat-routing`:
 
 - `--policy` defaults to `power_of_two` instead of `round_robin`.
 - Flags only the previous path supports fail at startup, and the error names
-  the fix: `--policy round_robin`, `random`, `load_based`, `fused_score`,
-  `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
+  the fix: `--policy round_robin`, `random`, `load_based`, `shape_aware`,
+  `fused_score`, `score_policy` or `sticky`; `--fuse`; `--filter prefix_cache`;
   `--decode-policy legacy_host_affinity`; `--affinity-mode strict` or `soft`;
   `--stable-pair`; the `global-*` session affinity modes; `--min-load-choices`
   other than 2; the pressure-guard flags; `--worker-queue-limit`,
