@@ -187,7 +187,7 @@ impl RequestTools {
         };
         choice.validate(&tools)?;
         let strict = tools.iter().any(|tool| tool.function.strict == Some(true));
-        let constrained = choice.forces_call() || strict;
+        let constrained = choice != ToolChoice::None && (choice.forces_call() || strict);
         if !tools.iter().all(|tool| tool.reproduced(constrained)) {
             return Err(Unsupported("tool_definition"));
         }
@@ -571,5 +571,14 @@ mod tests {
             request(&[nested], json!("required")).err(),
             Some(Unsupported("tool_definition"))
         );
+    }
+
+    #[test]
+    fn strict_definitions_to_hoist_are_refused_unless_tools_are_off() {
+        let nested = json!({"function": {"name": "f", "strict": true, "parameters":
+            {"type": "object", "properties": {"x": {"$defs": {}}}}}});
+        let parse = |choice: &str| request(slice::from_ref(&nested), json!(choice));
+        assert_eq!(parse("auto").err(), Some(Unsupported("tool_definition")));
+        assert!(parse("none").unwrap().is_none());
     }
 }
