@@ -4502,7 +4502,7 @@ class DeepseekV4AscendAttnBackend(
             backend=self,
             seed=self.forward_metadata,
             num_tokens=int(forward_batch.positions.shape[0]),
-            max_context_len=forward_batch.max_seq_len_override,
+            max_context_len=getattr(forward_batch, "max_seq_len_override", None),
         ).metadata
 
     def prepare_forward_metadata_for_breakable_cuda_graph_replay(
