@@ -54,6 +54,15 @@ def check_lora_server_args(server_args: Any):
             )
 
     if cfg.enable_lora:
+        if cfg.kv_events_config:
+            from sglang.srt.disaggregation.kv_events import KVEventsConfig
+
+            kv_config = KVEventsConfig.from_cli(cfg.kv_events_config)
+            if not kv_config.include_token_ids:
+                raise ValueError(
+                    "--kv-events-config include_token_ids=false does not support LoRA"
+                )
+
         if cfg.lora_backend == "triton_v2" and not cfg.moe_runner_backend.startswith(
             "lora"
         ):
