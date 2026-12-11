@@ -1153,7 +1153,10 @@ def add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_false",
         help=(
             "Time the classes that are left out by default too: "
-            + "; ".join(f"{name} ({why})" for name, why in DEFAULT_SKIP.items())
+            + (
+                "; ".join(f"{name} ({why})" for name, why in DEFAULT_SKIP.items())
+                or "none at the moment, --skip still leaves a class out"
+            )
             + "."
         ),
     )
