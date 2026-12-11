@@ -502,15 +502,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                 or markov_head is None
                 or markov_head.vocab_shard is None
                 or self.enable_dp_spec_prefill_coordination
-                or max(get_exec().graph.cuda_graph_config.decode.bs)
-                < self.target_worker.model_runner.max_running_requests
                 or get_exec().graph.disable_cuda_graph_padding
             ):
                 raise ValueError(
                     "--lm-head-vp-size spanning DP replicas with DSpark requires "
                     "attn_tp_size == 1, an MoE draft model with vocab-sharded markov_head, "
                     "decode CUDA graphs, SGLANG_DSPARK_FOLDED_PROPOSAL=1, no online "
-                    "acceptance estimator, padded graphs covering the per-rank running limit, and no DP spec prefill coordination."
+                    "acceptance estimator, padded graphs, and no DP spec prefill coordination."
                 )
         self._sharded_accept = (
             (is_hip() or self._lm_head_vp_group is not None)
@@ -886,6 +884,15 @@ class DSparkWorkerV2(BaseSpecWorker):
     def init_cuda_graphs(self):
         if not self._hosts_draft:
             return
+        # Pool allocation determines the per-rank running limit after worker construction.
+        if self._vp_spans_dp:
+            graph_limit = max(get_exec().graph.cuda_graph_config.decode.bs)
+            running_limit = self.model_runner.max_running_requests
+            if graph_limit < running_limit:
+                raise ValueError(
+                    f"Cross-replica LM-head VP needs a draft graph covering {running_limit} "
+                    f"requests per rank, but the largest graph covers {graph_limit}."
+                )
         capture_decode_cuda_graph = self._decode_graph_allowed
         available_mem = self._tp_sync.available_memory_gb(
             SpecTpSyncSite.DSPARK_MEM,
