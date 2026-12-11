@@ -110,9 +110,9 @@ MODEL_CONFIG_NOCPNOMTP = {
         "--disaggregation-mode",
         "decode",
     ],
-    "router_args": [
-        "--mini-lb",
-    ],
+    # sgl-router has no --mini-lb equivalent (that was a legacy
+    # sgl-model-gateway / python launch_router debugging flag).
+    "router_args": [],
 }
 
 MODEL_CONFIG_CPNOMTTP = {

@@ -134,26 +134,21 @@ MODEL_CONFIG = {
         "--load-balance-method",
         ROUND_ROBIN,
     ],
-    "router_args": [
-        "--pd-disaggregation",
-        "--prefill-policy",
-        "bucket",
-        "--balance-rel-threshold",
-        1.0001,
-        "--balance-abs-threshold",
-        32,
-        "--bucket-adjust-interval-secs",
-        5,
-    ],
+    # sgl-router uses bucket (reorg) routing by default and reads each worker's
+    # PD role from its /server_info, so --pd-disaggregation and --prefill-policy
+    # bucket are gone. --bucket-adjust-interval-secs, --balance-abs-threshold and
+    # --balance-rel-threshold have no sgl-router equivalent (buckets are static,
+    # and the pressure thresholds only exist under --policy cache_aware/session_aware).
+    "router_args": [],
 }
 
 
 class TestNPUBucketAdjustIntervalSecsConcurrency(TestNpuPerfMultiNodePdSepTestCaseBase):
-    """Testcase：After configuring the --prefill-policy parameter as bucket for the PD classification scenario and
-    setting the relevant parameters, verify that the router service can stably support 2048 concurrent requests
+    """Testcase：In the PD separation scenario, verify that the sgl-router service (default bucket
+    reorg routing) can stably support 2048 concurrent requests
 
     [Test Category] Parameter
-    [Test Target] --prefill-policy; --bucket-adjust-interval-secs; --balance-abs-threshold; --balance-rel-threshold
+    [Test Target] PD separation concurrency stability (router_args left at defaults)
     """
 
     benchmark_tool = BENCHMARK_TOOL_DEFAULT
