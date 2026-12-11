@@ -872,6 +872,8 @@ class ZmqEventPublisher(EventPublisher):
     SHUTDOWN_TIMEOUT: float = 1.0
     END_SEQ = (-1).to_bytes(8, "big", signed=True)
     MAX_PENDING_REPLAYS = 16
+    # Past this many waiting replay requests, a request is dropped.
+    MAX_WAITING_REPLAYS = 16
     # The send budget and idle timeout apply to snapshot replies as well.
     REPLAY_SEND_BUDGET = 256
     REPLAY_IDLE_TIMEOUT = 30.0
@@ -906,6 +908,9 @@ class ZmqEventPublisher(EventPublisher):
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
         self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
         self._pending_replays: OrderedDict[bytes, _ReplayState] = OrderedDict()
+        # (start sequence, arrival time) of the replay requests past
+        # MAX_PENDING_REPLAYS, in arrival order.
+        self._waiting_replays: OrderedDict[bytes, tuple[int, float]] = OrderedDict()
 
         # ZMQ sockets
         self._ctx = zmq.Context.instance()
@@ -1321,10 +1326,20 @@ class ZmqEventPublisher(EventPublisher):
         """Advance bounded replay work without blocking live publication."""
         assert self._replay is not None
 
-        if len(self._pending_replays) < self.MAX_PENDING_REPLAYS and self._replay.poll(
-            0, zmq.POLLIN
-        ):
+        # Read at the pending limit too: libzmq releases a closed peer only
+        # when the socket is read, and a request past the limit waits here.
+        if self._replay.poll(0, zmq.POLLIN):
             self._receive_replay_request()
+        while (
+            self._waiting_replays
+            and len(self._pending_replays) < self.MAX_PENDING_REPLAYS
+        ):
+            client_id, (start_seq, since) = self._waiting_replays.popitem(last=False)
+            if time.monotonic() - since >= self.REPLAY_IDLE_TIMEOUT:
+                # Its reader has stopped waiting for it.
+                logger.warning("Replay request of %r expired waiting", client_id)
+                continue
+            self._start_replay(client_id, start_seq)
         self._send_pending(
             self._replay, self._pending_replays, "Replay", self._replay_frames
         )
@@ -1382,8 +1397,20 @@ class ZmqEventPublisher(EventPublisher):
             logger.warning("Invalid replay request: %s", frame)
             return
         client_id, _, start_seq_bytes = frame
-        start_seq = int.from_bytes(start_seq_bytes, "big")
+        if client_id in self._pending_replays or client_id in self._waiting_replays:
+            # One replay at a time per connection.
+            logger.debug("Ignoring a repeated replay request of %r", client_id)
+            return
+        if len(self._waiting_replays) >= self.MAX_WAITING_REPLAYS:
+            logger.warning("Dropping a replay request of %r: too many wait", client_id)
+            return
+        # Started in arrival order once a slot is free.
+        self._waiting_replays[client_id] = (
+            int.from_bytes(start_seq_bytes, "big"),
+            time.monotonic(),
+        )
 
+    def _start_replay(self, client_id: bytes, start_seq: int) -> None:
         # Pin this request's retained payloads while live events rotate the buffer.
         # Admission and idle limits bound the number and lifetime of snapshots.
         self._pending_replays[client_id] = _ReplayState(
