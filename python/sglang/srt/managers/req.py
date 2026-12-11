@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     TreeLock,
 )
 from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
+from sglang.srt.mem_cache.events import register_mm_routing_labels
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -1027,6 +1028,12 @@ class Req(ReqDllmMixin):
                 "sglang-mm-v1:"
                 + structured_digest((self._user_cache_salt, identities)).hex()
             )
+
+    def register_mm_routing_labels(self) -> None:
+        # Session history can bind an intermediate namespace before the scheduler
+        # appends this turn's media.
+        if self.multimodal_inputs is not None:
+            register_mm_routing_labels(self.multimodal_inputs.mm_items, self.cache_salt)
 
     def _extend_session_image_inputs(self, image_inputs):
         """Append media while preserving the saved session and its position history."""

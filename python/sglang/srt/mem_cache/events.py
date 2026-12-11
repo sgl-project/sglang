@@ -174,10 +174,10 @@ class KvEventLoraNames(LoRANameTable):
 
 
 class MmRoutingLabels:
-    """Pad value -> caller routing label, first label wins, LRU-bounded.
+    """Cache namespace and pad value -> first caller routing label, LRU-bounded.
 
-    Pad values derive from SGLang's own item identity, so every token of an
-    item maps to the label of the first labeled request that brought it in.
+    Pad values derive from the item's identity and can repeat in distinct
+    native cache namespaces. Each namespace records its own label for a pad.
     Entries can expire while blocks stay cached; their later events then carry
     no span and the router treats those tokens as unmapped (fail closed).
 
@@ -194,31 +194,57 @@ class MmRoutingLabels:
     Tensor-parallel ranks that do not publish events, and the default format,
     never fill it.
 
-    Memory: the default capacity of 2**20 entries uses roughly 100–150 MiB RSS
-    in CPython (key int objects + OrderedDict overhead + label strings).  With
-    Dynamo's 16-character hex labels the measured cost is ~104 MiB; with the
-    128-byte maximum it is ~180 MiB.
+    The capacity bounds the number of pads across retained items. Evict the
+    least recently registered item, including when several items share a salt.
     """
 
     def __init__(self, capacity: int = 1 << 20):
-        self._labels: OrderedDict[int, str] = OrderedDict()
+        self._namespaces: dict[Optional[str], dict[int, str]] = {}
+        self._items: OrderedDict[tuple[Optional[str], tuple[int, ...]], None] = (
+            OrderedDict()
+        )
+        # Only overlapping pad sets need a reference count beyond the first owner.
+        self._shared_pads: dict[tuple[Optional[str], int], int] = {}
+        self._size = 0
         self._capacity = capacity
         self.enabled = False
 
-    def register(self, pad_values, label: str) -> None:
-        for value in pad_values:
-            if value in self._labels:
-                self._labels.move_to_end(value)
-                continue
-            self._labels[value] = label
-            if len(self._labels) > self._capacity:
-                self._labels.popitem(last=False)
+    def register(
+        self, pad_values, label: str, cache_salt: Optional[str] = None
+    ) -> None:
+        pads = tuple(dict.fromkeys(pad_values or ()))
+        if not pads or len(pads) > self._capacity:
+            return
+        item = (cache_salt, pads)
+        if item in self._items:
+            self._items.move_to_end(item)
+            return
 
-    def get(self, value: int) -> Optional[str]:
-        return self._labels.get(value)
+        self._items[item] = None
+        labels = self._namespaces.setdefault(cache_salt, {})
+        for value in pads:
+            if value in labels:
+                key = (cache_salt, value)
+                self._shared_pads[key] = self._shared_pads.get(key, 0) + 1
+            else:
+                labels[value] = label
+        self._size += len(pads)
+        while self._size > self._capacity:
+            (salt, oldest), _ = self._items.popitem(last=False)
+            remaining = self._namespaces[salt]
+            for value in oldest:
+                key = (salt, value)
+                extra = self._shared_pads.pop(key, 0)
+                if extra > 1:
+                    self._shared_pads[key] = extra - 1
+                elif not extra:
+                    del remaining[value]
+            if not remaining:
+                del self._namespaces[salt]
+            self._size -= len(oldest)
 
-    def __bool__(self) -> bool:
-        return bool(self._labels)
+    def labels_for(self, cache_salt: Optional[str]) -> Optional[dict[int, str]]:
+        return self._namespaces.get(cache_salt)
 
 
 MM_ROUTING_LABELS = MmRoutingLabels()
@@ -262,18 +288,21 @@ def attach_mm_routing_labels(mm_items, labels_by_modality) -> None:
             item.routing_label = label or None
 
 
-def register_mm_routing_labels(mm_items) -> None:
+def register_mm_routing_labels(mm_items, cache_salt: Optional[str] = None) -> None:
     if not MM_ROUTING_LABELS.enabled:
         return
     for item in mm_items or ():
         label = item.routing_label
         if label:
-            MM_ROUTING_LABELS.register(item.padding_values(), label)
+            MM_ROUTING_LABELS.register(item.padding_values(), label, cache_salt)
 
 
-def mm_routing_spans(token_ids, block_size: int, num_blocks: int):
+def mm_routing_spans(
+    token_ids, block_size: int, num_blocks: int, cache_salt: Optional[str] = None
+):
     """Per-block [start, length, label] runs of labeled multimodal tokens."""
-    if not MM_ROUTING_LABELS or block_size <= 0 or not token_ids:
+    labels = MM_ROUTING_LABELS.labels_for(cache_salt)
+    if not labels or block_size <= 0 or not token_ids:
         return None
     if isinstance(token_ids[0], tuple):
         return None  # bigram (Eagle) keys are not labeled
@@ -292,9 +321,7 @@ def mm_routing_spans(token_ids, block_size: int, num_blocks: int):
             continue
         run_start, run_label = 0, None
         for position, token in enumerate(block):
-            label = (
-                MM_ROUTING_LABELS.get(token) if token >= MM_PAD_SHIFT_VALUE else None
-            )
+            label = labels.get(token) if token >= MM_PAD_SHIFT_VALUE else None
             if label != run_label:
                 if run_label is not None:
                     spans.append((run_start, position - run_start, run_label))
@@ -498,7 +525,9 @@ class KVCacheEventRecorder:
                 session_id=session_id,
                 lora_name=lora_name,
                 mm_routing_spans=(
-                    mm_routing_spans(page_tokens, len(page_tokens), 1)
+                    mm_routing_spans(
+                        page_tokens, len(page_tokens), 1, node.key.cache_salt
+                    )
                     if routing_spans and not is_bigram
                     else None
                 ),
