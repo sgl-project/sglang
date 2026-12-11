@@ -436,6 +436,12 @@ class Gemma4Detector(BaseFormatDetector):
         normal_text = "".join(normal_text_chunks) if normal_text_chunks else ""
         return StreamingParseResult(calls=calls, normal_text=normal_text)
 
+    def finish(self, tools: List[Tool]) -> StreamingParseResult:
+        """Release text held while waiting for a possible opening marker."""
+        text = "" if self.is_inside_tool_call else self._buffer
+        self._buffer = ""
+        return StreamingParseResult(normal_text=text)
+
     def supports_structural_tag(self) -> bool:
         return False
 

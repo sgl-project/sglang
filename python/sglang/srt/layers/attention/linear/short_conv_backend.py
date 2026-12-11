@@ -48,6 +48,9 @@ import torch
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     MambaAttnBackendBase,
 )
+from sglang.srt.layers.attention.linear.utils import (
+    select_verify_intermediate_state_indices,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 if TYPE_CHECKING:
@@ -75,6 +78,9 @@ class ShortConvMetadata(NamedTuple):
     slot_ids_cpu: Optional[List[int]] = None
     # Host mirror of has_initial_state for extend host loops. None on decode.
     has_prefix_cpu: Optional[List[bool]] = None
+    # Verify scratch rows (int32) when they are pinned to request-table rows;
+    # None means the conv writes its scratch at batch positions.
+    verify_scratch_rows: Optional[torch.Tensor] = None
 
 
 class ShortConvAttnBackend(MambaAttnBackendBase):
@@ -196,11 +202,22 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
 
         The per-step fields are already resolved on ``self.forward_metadata`` /
         ``self._*`` (in ``init_forward_metadata`` / ``_out_graph``);
-        ``forward_batch`` is accepted for interface parity with the unit-test
-        mock and is not otherwise required here.
+        ``forward_batch`` supplies the request rows that verify scratch rows
+        come from.
         """
         layer_cache = self.state_layer_cache(layer_id)
         md = self.forward_metadata
+        verify_scratch_rows = None
+        if forward_batch.forward_mode.is_target_verify():
+            # Built per layer call so a captured graph reads the replayed rows.
+            cache_indices = self._cache_indices
+            verify_scratch_rows = select_verify_intermediate_state_indices(
+                None,
+                forward_batch.req_pool_indices,
+                lambda: cache_indices >= 0,
+                self.req_to_token_pool.size,
+                md.verify_scratch_rows,
+            )
 
         # Slot indices are cached ONCE per step in init_forward_metadata /
         # init_forward_metadata_out_graph (int64). Hand back the cached view -- no
@@ -213,6 +230,7 @@ class ShortConvAttnBackend(MambaAttnBackendBase):
             has_initial_state=self._has_initial_state,
             slot_ids_cpu=self._slot_ids_cpu,
             has_prefix_cpu=self._has_prefix_cpu,
+            verify_scratch_rows=verify_scratch_rows,
         )
 
     # The short-conv layers are invoked via conv_state_metadata + the model's own

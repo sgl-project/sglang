@@ -33,12 +33,14 @@ class StateType(str, enum.Enum):
     # DFLASH draft KV ring: one item per ring row, the last window in position
     # order; row 0 marks a position a rank does not own under DCP.
     DRAFT_RING = "draft_ring"
+    CORRECTOR_RING = "corrector_ring"
     # DeepSeek-V4 request-scoped compression state; preserve the legacy wire value.
     DSV4_REQUEST_STATE = "c128_state"
     # DeepSeek-V4 compressed KV pages on NPU.
     DSV4_C128 = "dsv4_c128"
     # One item per request row (req_pool_idx), sent row to row: the DeepSeek-V4
-    # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's floor.
+    # DSpark draft's SWA valid-from, and the DFLASH draft KV ring's and
+    # corrector window's floors.
     REQUEST_ROW = "request_row"
     # A block-scaled KV dtype keeps its per-block scales in buffers parallel to
     # K/V, one component per sub-pool so each carries the index payload of the
@@ -130,8 +132,18 @@ class KVArgs:
     rust_http_port: Optional[int]
     # for pp prefill
     pp_rank: int
+    # This stage's first entry in a peer's KV list: its first layer, or where the
+    # KV list holds full-attention layers only, the count of those before it.
     prefill_start_layer: int
-    # Absolute end layer (exclusive) for this prefill PP stage. Needed to
+    # This stage's first entry in a peer's sliding-window state list, which an
+    # SWA hybrid keeps apart from its full-attention KV list.
+    prefill_swa_start_layer: int
+    # An SWA hybrid's full-attention and sliding-window layers across every PP
+    # stage: the length of the K block in each of those two lists.
+    hidden_full_kv_layers: Optional[int] = None
+    hidden_swa_kv_layers: Optional[int] = None
+    # Absolute end layer (exclusive) for this prefill PP stage, a model layer id
+    # also where prefill_start_layer is an entry offset. Needed to
     # reconstruct PP sub-ranges when kv_data_ptrs does not use a flat
     # layer-indexed layout (e.g. DeepSeek V4's buffer-type-organized flat
     # list).
@@ -143,7 +155,7 @@ class KVArgs:
     mla_compression_ratios: Optional[List[int]]
     # Only used of npu, for kv buf groups
     kv_buf_groups: int
-    # Only used of npu, for decode total kv layers
+    # Target layers of the whole model, across every PP stage
     hidden_kv_layers: int
     # Only used of npu, for decode total kv layers
     draft_kv_layers: int
@@ -170,6 +182,11 @@ class BaseKVManager(ABC):
         whose digest covers a different byte range, e.g. a TP width mismatch where
         each decode rank receives only a slice of what the sender digested."""
         return True
+
+    def has_parallel_info(self, bootstrap_addr: str) -> bool:
+        """Whether a lookup that try_ensure_parallel_info left running has landed,
+        so the next call answers at once. A backend whose call waits has none."""
+        return False
 
     @abstractmethod
     def __init__(
@@ -234,10 +251,6 @@ class BaseKVSender(ABC):
 
     def pop_decode_prefix_len(self) -> int:
         return 0
-
-    def get_max_transfer_tokens(self) -> Optional[int]:
-        """Optional page-aligned limit for one scheduler KV send."""
-        return None
 
     @abstractmethod
     def get_transfer_metric(self) -> KVTransferMetric:

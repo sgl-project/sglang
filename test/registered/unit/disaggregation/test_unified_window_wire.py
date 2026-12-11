@@ -36,7 +36,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16)
 _WINDOWS = (16, 8, 4)
@@ -206,7 +206,7 @@ class TestStateEntryAgreement(CustomTestCase):
             with self.assertRaisesRegex(
                 RuntimeError,
                 f"only the {role} server registers a DFLASH draft KV ring.*"
-                f"unset SGLANG_ENABLE_DFLASH_DRAFT_KV_RING on the {role} server",
+                f"SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=0 on the {role} server",
             ):
                 check_state_wire(prefill, decode)
         # Any other difference keeps the generic message.

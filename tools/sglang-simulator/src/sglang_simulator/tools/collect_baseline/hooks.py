@@ -107,6 +107,8 @@ def _rank_prefix() -> str:
 
     parallel = get_parallel()
     prefix = f"TP{parallel.tp_rank}"
+    if parallel.attn_dp_enabled and parallel.attn_tp_rank == parallel.attn_cp_rank == 0:
+        prefix += f"-ADP{parallel.attn_dp_rank}"
     for size_name, rank_name, label in (
         ("dp_size", "dp_rank", "DP"),
         ("pp_size", "pp_rank", "PP"),
@@ -210,6 +212,26 @@ def _batch_request_lengths(batch: Any) -> list[tuple[int, int]]:
     return lengths
 
 
+def _batch_prefill_count(batch: Any, num_reqs: int) -> int:
+    """Count prefill rows in ``batch`` using the same rule as ``C_ForwardBatchHook``."""
+    if num_reqs <= 0:
+        return 0
+    if hasattr(batch, "num_prefill_rows"):
+        return int(batch.num_prefill_rows())
+    mode = batch.forward_mode
+    if hasattr(mode, "is_mixed") and mode.is_mixed():
+        mix_running = getattr(batch, "mix_running_indices_cpu", None)
+        if mix_running is not None:
+            return max(0, num_reqs - len(mix_running))
+    if (
+        hasattr(mode, "is_extend_without_speculative")
+        and mode.is_extend_without_speculative()
+        and getattr(batch, "decoding_reqs", None) is None
+    ):
+        return num_reqs
+    return 0
+
+
 def _synchronize_device() -> None:
     # Defer SGLang imports until the class hooks are installed.
     from sglang.srt.platforms import current_platform
@@ -272,6 +294,7 @@ class SchedulerCollectionHook(BaseHook):
     @classmethod
     def hook(cls, target: Any) -> None:
         from sglang.srt.managers.utils import is_health_check_generate_req
+        from sglang.srt.runtime_context import get_parallel
 
         original_input = target.process_input_requests
         original_run = target.run_batch
@@ -315,6 +338,7 @@ class SchedulerCollectionHook(BaseHook):
             lengths = _batch_request_lengths(batch)
             row = {
                 "forward_mode": int(batch.forward_mode),
+                "prefill_count": _batch_prefill_count(batch, len(requests)),
                 "request_infos": [
                     {
                         "rid": str(req.rid),
@@ -331,6 +355,20 @@ class SchedulerCollectionHook(BaseHook):
             result = original_run(self, batch, *args, **kwargs)
             _synchronize_device()
             end = time.perf_counter()
+
+            parallel = get_parallel()
+            if parallel.attn_dp_enabled:
+                row.update(
+                    step_id=batch.forward_iter,
+                    attn_dp_rank=parallel.attn_dp_rank,
+                    attn_dp_size=parallel.attn_dp_size,
+                )
+            if parallel.pp_size > 1:
+                row.update(
+                    pp_rank=parallel.pp_rank,
+                    pp_size=parallel.pp_size,
+                )
+
             row.update(
                 start_timestamp=start, end_timestamp=end, iter_latency=end - start
             )
@@ -402,8 +440,10 @@ def validate_collection_hook(hook: type[BaseHook]) -> None:
 def run_collection_scheduler_process(*args: Any, **kwargs: Any) -> Any:
     """Install collection hooks before importing and running Scheduler."""
     install_scheduler_collection_hooks()
-    from sglang.srt.managers.scheduler import run_scheduler_process
+    from sglang.srt.managers.scheduler import Scheduler, run_scheduler_process
 
-    # TokenizerManager belongs to the API process; validate only Scheduler here.
-    validate_collection_hook(SchedulerCollectionHook)
+    # The attention-DP launcher can import Scheduler while unpickling the
+    # worker entry point, before this process installs the class-build hook.
+    if not is_class_hook_matched(SchedulerCollectionHook):
+        SchedulerCollectionHook.hook(Scheduler)
     return run_scheduler_process(*args, **kwargs)

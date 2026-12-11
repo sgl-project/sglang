@@ -33,6 +33,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var, parse_connector_type
 from sglang.srt.utils.device import is_gfx1250_supported, is_sm100_supported
 
@@ -713,7 +714,7 @@ def handle_a2a_moe(server_args: Any):
 
 
 def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
-    """Reject an explicit or inherited DeepEP v2 draft backend."""
+    """Reject DeepEP v2 drafts except Ergo's validated dense DSpark draft."""
     view = resolved_view(server_args)
     draft_backend = view.speculative_moe_a2a_backend
     if draft_backend is None and view.speculative_algorithm:
@@ -723,6 +724,22 @@ def validate_deepep_v2_speculative_draft(server_args: Any) -> None:
         if not algorithm.is_ngram():
             draft_backend = view.moe_a2a_backend
     if draft_backend == "deepep_v2":
+        arch = model_config_of(server_args).hf_config.architectures
+        if view.speculative_algorithm == "DSPARK" and arch == ["ErgoForCausalLM"]:
+            from sglang.srt.hf_transformers import get_config
+
+            d = get_config(
+                view.speculative_draft_model_path,
+                trust_remote_code=view.trust_remote_code,
+                revision=view.speculative_draft_model_revision,
+            )
+            ef = ("num_experts", "num_local_experts", "n_routed_experts")
+            if (
+                getattr(d, "architectures", None) == ["DSparkDraftModel"]
+                and getattr(d, "model_type", None) == "qwen3"
+                and not any(getattr(d, f, 0) for f in ef)
+            ):
+                return
         raise ValueError(
             "DeepEP v2 MoE is not validated as a speculative draft backend. "
             "Select another --speculative-moe-a2a-backend."
@@ -924,7 +941,7 @@ def _mori_epv2_unsupported_reason(server_args: Any) -> str | None:
     # only known once cco is up, so init_mori_epv2_op checks that EP fits in it.
     if cfg.tp_size > 8 and not is_gfx1250_supported():
         return f"ep_size={cfg.tp_size} across hosts (EPv2 is validated within one host)"
-    if not envs.SGLANG_USE_AITER.get():
+    if not use_aiter():
         return "SGLANG_USE_AITER=0 (EPv2 experts run on the aiter MoE runner)"
     if get_bool_env_var("MORI_ENABLE_SDMA", "false"):
         return "MORI_ENABLE_SDMA=1 (SDMA is EPv1-only)"
