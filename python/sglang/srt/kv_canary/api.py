@@ -8,6 +8,7 @@ import torch
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
 from sglang.srt.kv_canary.capacities import CanaryLaunchCapacities
 from sglang.srt.kv_canary.config import CanaryConfig, CanaryMode
+from sglang.srt.kv_canary.gate import CanaryGateConfig, refuse_unsupported_at_install
 from sglang.srt.kv_canary.perturb.config import PerturbConfig
 from sglang.srt.kv_canary.pool_patcher.api import attach_canary_buffers
 from sglang.srt.kv_canary.pool_patcher.utils import wrap_method
@@ -56,6 +57,9 @@ def install_canary(
     if config.mode is CanaryMode.NONE:
         return None
 
+    refuse_unsupported_at_install(
+        pool=model_runner.token_to_kv_pool, config=CanaryGateConfig.from_runtime()
+    )
     assert not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE), (
         "kv-canary: piecewise cuda graph is not supported by the current "
         "SingleForwardManager design; set --cuda-graph-backend-prefill=disabled "

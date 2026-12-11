@@ -35,6 +35,10 @@ def register_pool_attacher(pool_class: Type, attacher: PoolAttacher) -> None:
     _POOL_ATTACHERS[pool_class] = attacher
 
 
+def has_pool_attacher(pool: KVCache) -> bool:
+    return type(pool) in _POOL_ATTACHERS
+
+
 def attach_canary_buffers(
     *,
     pool: KVCache,
