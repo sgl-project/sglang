@@ -6077,8 +6077,9 @@ class DeepseekV4ForCausalLM(
             )
         }
         if unloaded_params:
-            logger.warning(
-                f"Some weights are not initialized from checkpoints: {unloaded_params}"
+            raise RuntimeError(
+                f"Some weights are not initialized from checkpoints: "
+                f"{sorted(unloaded_params)}"
             )
 
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)

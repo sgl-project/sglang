@@ -1023,16 +1023,37 @@ def filter_duplicate_safetensors_files(
 
     if "://" in hf_folder:
         missing_files = sorted(files_to_validate.difference(hf_weights_files))
+        unlisted_files: List[str] = []
     else:
-        missing_files = sorted(f for f in files_to_validate if not os.path.isfile(f))
+        listed_files = {os.path.abspath(f) for f in hf_weights_files}
+        missing_files = []
+        unlisted_files = []
+        for f in sorted(files_to_validate):
+            if not os.path.isfile(f):
+                missing_files.append(f)
+            elif os.path.abspath(f) not in listed_files:
+                unlisted_files.append(f)
     if missing_files:
         raise RuntimeError(
             f"{index_file} references {len(missing_files)} shard file(s) missing "
             f"from {hf_folder} (incomplete download?): "
             f"{[os.path.basename(f) for f in missing_files]}"
         )
+    if unlisted_files:
+        raise RuntimeError(
+            f"{index_file} references {len(unlisted_files)} shard file(s) that pass "
+            f"os.path.isfile() but are missing from the directory listing of "
+            f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
+            f"{[os.path.basename(f) for f in unlisted_files]}"
+        )
     # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    if "://" in hf_folder:
+        hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    else:
+        indexed_files = {os.path.abspath(f) for f in weight_files_in_index}
+        hf_weights_files = [
+            f for f in hf_weights_files if os.path.abspath(f) in indexed_files
+        ]
     return hf_weights_files
 
 

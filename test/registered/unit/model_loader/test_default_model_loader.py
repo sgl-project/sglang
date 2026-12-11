@@ -200,6 +200,37 @@ class TestDefaultModelLoader(CustomTestCase):
                         )
                         self.assertEqual(sorted(weight_files), expected)
 
+    def test_prepare_weights_raises_on_glob_vs_isfile_mismatch(self):
+        """DefaultModelLoader._prepare_weights must fail if glob omits a shard that passes os.path.isfile."""
+        with tempfile.TemporaryDirectory() as model_path:
+            shard1 = os.path.join(model_path, "model-00001-of-00002.safetensors")
+            shard2 = os.path.join(model_path, "model-00002-of-00002.safetensors")
+            for path in (shard1, shard2):
+                open(path, "w").close()
+            with open(
+                os.path.join(model_path, "model.safetensors.index.json"), "w"
+            ) as f:
+                json.dump(
+                    {
+                        "weight_map": {
+                            "w1": os.path.basename(shard1),
+                            "w2": os.path.basename(shard2),
+                        }
+                    },
+                    f,
+                )
+
+            loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.AUTO))
+            with (
+                patch.object(loader_mod, "get_server_args", return_value=None),
+                patch.object(loader_mod.glob, "glob", return_value=[shard1]),
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    r"directory listing.*model-00002-of-00002\.safetensors",
+                ),
+            ):
+                loader._prepare_weights(model_path, None, fall_back_to_pt=False)
+
     def test_boot_paths_preserve_load_order_and_custom_override(self):
         class CustomModelLoader(DefaultModelLoader):
             def load_weights_and_postprocess(self, model, weights, target_device):
@@ -713,6 +744,74 @@ class TestGGUFConfigIsolation(CustomTestCase):
                 names[f"blk.5.attn_{projection}.weight"],
                 f"model.layers.5.self_attn.{projection}_proj.weight",
             )
+
+
+class TestDeepseekV4StrictWeightLoading(CustomTestCase):
+    """DeepseekV4ForCausalLM.load_weights must fail loudly on uninitialized weights."""
+
+    def _make_stub_model(self, param_names, *, is_first_rank=True, is_last_rank=True):
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        class _StubModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(
+                    n_routed_experts=0,
+                    num_hidden_layers=2,
+                    num_nextn_predict_layers=1,
+                    model_type="deepseek_v41",
+                )
+                self.quant_config = None
+                self.wo_a_fp8 = False
+                self.use_npu_arch35_mxfp8_wo_a = False
+                self.num_fused_shared_experts = 0
+                self.vision = None
+                self.pp_group = SimpleNamespace(
+                    is_first_rank=is_first_rank,
+                    is_last_rank=is_last_rank,
+                )
+                self.model = SimpleNamespace(layers=[])
+                self._stub_params = {
+                    name: torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+                    for name in param_names
+                }
+
+            def named_parameters(self, *args, **kwargs):
+                return list(self._stub_params.items())
+
+            def post_load_weights(self, is_nextn=False, weight_names=None):
+                return None
+
+            def _prewarm_mhc_kernels(self):
+                return None
+
+        return DeepseekV4ForCausalLM.load_weights, _StubModel()
+
+    def test_unloaded_params_raise_runtime_error(self):
+        load_weights, model = self._make_stub_model(
+            ["model.embed_tokens.weight", "model.layers.1.engram.embed.weight"]
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"Some weights are not initialized from checkpoints.*"
+            r"model\.layers\.1\.engram\.embed\.weight",
+        ):
+            load_weights(model, [("model.embed_tokens.weight", torch.ones(2))])
+
+    def test_complete_and_skipped_params_succeed(self):
+        load_weights, model = self._make_stub_model(
+            [
+                "model.embed_tokens.weight",
+                "model.layers.0.self_attn.attn_mqa.k_scale",
+                "lm_head.weight",
+            ],
+            is_first_rank=True,
+            is_last_rank=False,
+        )
+        load_weights(model, [("model.embed_tokens.weight", torch.ones(2))])
+        torch.testing.assert_close(
+            model._stub_params["model.embed_tokens.weight"], torch.ones(2)
+        )
 
 
 if __name__ == "__main__":
