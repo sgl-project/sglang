@@ -433,9 +433,7 @@ def fused_marlin_moe(
 
     is_cuda_device = _is_cuda and hidden_states.is_cuda
     is_sm90 = is_cuda_device and get_platform().is_sm90
-    use_global_experts_for_tile = (
-        is_sm90 and is_mxfp4_marlin and expert_map is not None
-    )
+    use_global_experts_for_tile = is_sm90 and is_mxfp4_marlin and expert_map is not None
 
     # M block size selection logic: use global_num_experts under SM90 MXFP4 EP
     # so tile sizing reflects true tokens per expert rather than over-counting by EP.

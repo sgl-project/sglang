@@ -28,9 +28,7 @@ def _dequant_mxfp4_reference(
     return fp4[codes.long()] * scales.double().repeat_interleave(32, -1)
 
 
-def _make_mxfp4_marlin_weights(
-    local_e: int, k: int, n: int, device: torch.device
-):
+def _make_mxfp4_marlin_weights(local_e: int, k: int, n: int, device: torch.device):
     from sglang.srt.layers.quantization.marlin_utils_fp4 import (
         _permute_moe_fp4_scales_for_marlin,
         _repack_moe_fp4_weight_for_marlin,
@@ -124,9 +122,7 @@ class TestMarlinMoeEpOpt(unittest.TestCase):
         # Kimi K3.1 Pro TP16/EP16: 896 global experts, 56 local experts, topk=16.
         local_e, global_e, topk = 56, 896, 16
         for m in (1, 8, 16, 32, 64, 128, 256):
-            self.assertEqual(
-                _select_marlin_block_size_m(m, topk, local_e, global_e), 8
-            )
+            self.assertEqual(_select_marlin_block_size_m(m, topk, local_e, global_e), 8)
         for m, expected in (
             (512, 16),
             (1024, 32),
@@ -250,9 +246,7 @@ class TestMarlinMoeEpOpt(unittest.TestCase):
         m, local_e, global_e, topk, k, n = 0, 64, 128, 8, 256, 256
         e_map = torch.full((global_e,), -1, device=device, dtype=torch.int32)
         e_map[:local_e] = torch.arange(local_e, device=device, dtype=torch.int32)
-        w1_q, w1_s, w2_q, w2_s, *_ = _make_mxfp4_marlin_weights(
-            local_e, k, n, device
-        )
+        w1_q, w1_s, w2_q, w2_s, *_ = _make_mxfp4_marlin_weights(local_e, k, n, device)
 
         a = torch.empty((m, k), device=device, dtype=torch.bfloat16)
         score = torch.empty((m, global_e), device=device, dtype=torch.bfloat16)
@@ -266,8 +260,18 @@ class TestMarlinMoeEpOpt(unittest.TestCase):
         ):
             with self.subTest(no_combine=no_combine, inplace=inplace):
                 out = _call_mxfp4_ep_marlin(
-                    a, w1_q, w2_q, w1_s, w2_s, score, topk_w, topk_ids, global_e, e_map,
-                    no_combine=no_combine, inplace=inplace,
+                    a,
+                    w1_q,
+                    w2_q,
+                    w1_s,
+                    w2_s,
+                    score,
+                    topk_w,
+                    topk_ids,
+                    global_e,
+                    e_map,
+                    no_combine=no_combine,
+                    inplace=inplace,
                 )
                 torch.cuda.synchronize()
                 self.assertEqual(out.shape, expected_shape)
@@ -314,13 +318,31 @@ class TestMarlinMoeEpOpt(unittest.TestCase):
                         self.assertTrue((local_ids >= 0).any())
 
                     actual = _call_mxfp4_ep_marlin(
-                        a, w1_q, w2_q, w1_s, w2_s, score, topk_w, local_ids,
-                        global_e, e_map, activation=activation,
+                        a,
+                        w1_q,
+                        w2_q,
+                        w1_s,
+                        w2_s,
+                        score,
+                        topk_w,
+                        local_ids,
+                        global_e,
+                        e_map,
+                        activation=activation,
                     )
                     with unittest.mock.patch(skip_patch, return_value=False):
                         baseline = _call_mxfp4_ep_marlin(
-                            a, w1_q, w2_q, w1_s, w2_s, score, topk_w, local_ids,
-                            global_e, e_map, activation=activation,
+                            a,
+                            w1_q,
+                            w2_q,
+                            w1_s,
+                            w2_s,
+                            score,
+                            topk_w,
+                            local_ids,
+                            global_e,
+                            e_map,
+                            activation=activation,
                         )
 
                     torch.testing.assert_close(actual, baseline, atol=1e-3, rtol=1e-3)
