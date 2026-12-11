@@ -29,6 +29,11 @@ _SMALL_BATCH_PER_RANK = 16
 _MID_BATCH_PER_RANK = 32
 # The master switch: SGLANG_QWEN4_EXP_GB300_DEFAULTS=0 applies none of the defaults below.
 _MASTER_SWITCH = "SGLANG_QWEN4_EXP_GB300_DEFAULTS"
+# NVFP4 MoE tactics for the TP1 shape, applied after each autotune pass (see layers/moe/flashinfer_tactic_pins.py).
+_MOE_TACTIC_PIN_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "layers", "moe", "tactic_pins", "qwen38next_nvfp4_gb300_moe.json.py",
+)
 
 _GB300_ENV_DEFAULTS = (
     # Every layout.
@@ -178,6 +183,7 @@ _GB300_ENV_DEFAULTS = (
     # Single-GPU servers that run prefill.
     ((_TP1, _PREFILL), {
         "SGLANG_ENABLE_GDN_PREFILL_FUSED_STATE_COPY": "1",
+        "SGLANG_FLASHINFER_TACTIC_PIN_FILE": _MOE_TACTIC_PIN_FILE,
         "SGLANG_ENABLE_GDN_PREFILL_FUSED_TRACK": "1",
         "SGLANG_FUSED_QK_NORM_ROPE_ROWS": "1",
         "SGLANG_GDN_PREFILL_CONV_RETILE": "1",

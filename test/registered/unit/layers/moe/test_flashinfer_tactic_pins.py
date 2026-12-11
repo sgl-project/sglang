@@ -116,6 +116,20 @@ class TestPinFileParsing(_TuningFileCase):
                 with self.assertRaises(ValueError):
                     parse_moe_tactic_pins(document)
 
+    def test_shipped_gb300_moe_file_parses(self):
+        path = os.path.join(
+            os.path.dirname(pins_module.__file__), "tactic_pins", "qwen38next_nvfp4_gb300_moe.json.py"
+        )
+        with open(path) as f:
+            pins = parse_moe_tactic_pins(json.load(f))
+        self.assertEqual(pins.shape, SHAPE)
+        self.assertTrue(pins.prefill_unlisted_tuner)
+        self.assertEqual(pins.decode[32], (16, 92))
+        self.assertEqual(set(pins.decode), {b for b in pins.prefill if b <= 2048})
+        bad = {"_metadata": METADATA, "trtllm_fp4_block_scale_moe": dict(MOE_SECTION, prefill_unlisted="x")}
+        with self.assertRaises(ValueError):
+            parse_moe_tactic_pins(bad)
+
     def test_every_metadata_field_is_required(self):
         for field in METADATA:
             metadata = {k: v for k, v in METADATA.items() if k != field}
@@ -241,6 +255,16 @@ class TestSettlePrefillTactics(CustomTestCase):
         self.assertEqual(rows[8192][0::2], (-1, "pin_absent"))
         stored = {k.nearest_profile[4][0]: v[0] for k, v in winners.items()}
         self.assertEqual(stored, {768: list(A), 1024: -1, 2048: -1, 4096: -1, 8192: -1})
+
+    def test_prefill_unlisted_tuner_keeps_the_tuner_pick_for_unlisted_buckets(self):
+        winners = _winners((768, list(B)), (24576, list(C)))
+        pins = MoeTacticPins(
+            flashinfer_version="0.7.2", shape=SHAPE, split_k=frozenset(),
+            prefill={768: A}, prefill_unlisted_tuner=True,
+        )
+        rows, _ = self._settle(winners, pins, {768: {A}})
+        self.assertEqual(rows[768][0::2], (A, "pin"))
+        self.assertEqual(rows[24576][0::2], (C, "tuner_unlisted"))
 
     def test_split_k_is_excluded_from_tuner_picks_too(self):
         winners = _winners((768, list(SPLIT)), (1024, list(B)))

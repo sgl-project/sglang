@@ -17,7 +17,8 @@
         "top_k": 10,
         "split_k_tactics": [[4, 11], [4, 12]],
         "prefill": {"1024": [64, 7], "16384": [256, 3], "8192": -1},
-        "decode": {"4": [16, 5], "128": [64, 2]}
+        "decode": {"4": [16, 5], "128": [64, 2]},
+        "prefill_unlisted": "default"
       }
     }
 
@@ -26,7 +27,9 @@ indices hold for one software stack, device and MoE shape only, so a file applie
 only when every ``_metadata`` field equals this process's (FlashInfer's
 ``_collect_metadata()`` fields plus the device's SM) and a table only where the
 shape matches; everywhere else the tuner's behavior is kept, with a warning. Pins
-never keep a split-K tactic: those reduce in a different order.
+never keep a split-K tactic: those reduce in a different order. A prefill bucket
+the table does not list runs the default tactic, or with ``"prefill_unlisted":
+"tuner"`` keeps the tuner's pick.
 """
 
 from __future__ import annotations
@@ -69,6 +72,8 @@ class MoeTacticPins(msgspec.Struct, frozen=True):
     # Token bucket -> tactic; None when the file has no table for that phase.
     prefill: Optional[dict[int, Tactic]] = None
     decode: Optional[dict[int, Tactic]] = None
+    # A prefill bucket the table does not list keeps the tuner's pick instead of the default tactic.
+    prefill_unlisted_tuner: bool = False
 
 
 def _parse_tactic(value, where: str) -> Tactic:
@@ -148,12 +153,16 @@ def parse_moe_tactic_pins(document: dict) -> Optional[MoeTacticPins]:
                     f"{where}.decode: bucket {bucket} is not a FlashInfer MoE tuning bucket up to "
                     f"{_MAX_DECODE_BUCKET} (a power of two up to 256, then a multiple of 256)"
                 )
+    prefill_unlisted = section.get("prefill_unlisted", "default")
+    if prefill_unlisted not in ("default", "tuner"):
+        raise ValueError(f"{where}.prefill_unlisted is 'default' or 'tuner', got {prefill_unlisted!r}")
     return MoeTacticPins(
         flashinfer_version=version,
         shape=shape,
         split_k=split_k,
         prefill=None if prefill is None else _parse_table(prefill, f"{where}.prefill"),
         decode=decode,
+        prefill_unlisted_tuner=prefill_unlisted == "tuner",
     )
 
 
@@ -296,7 +305,8 @@ def settle_prefill_tactics(
 
     With a table, each such bucket takes its pinned tactic; a bucket the table does
     not list, or whose pin FlashInfer did not offer there, falls back to the default
-    tactic, which is what an untuned prefill bucket runs. Without a table the
+    tactic, which is what an untuned prefill bucket runs (an unlisted bucket keeps
+    the tuner's pick under ``prefill_unlisted_tuner``). Without a table the
     tuner's pick stands unless it is a split-K tactic. Edits ``winners`` in place
     and returns (bucket, final, tuned, source) per entry.
     """
@@ -309,7 +319,9 @@ def settle_prefill_tactics(
         pinned_shape = pins is not None and cache_key_shape(key) == pins.shape
         if pinned_shape and pins.prefill is not None:
             final, source = pins.prefill.get(bucket), "pin"
-            if final is None:
+            if final is None and pins.prefill_unlisted_tuner:
+                final, source = tuned, "tuner_unlisted"
+            elif final is None:
                 final, source = DEFAULT_TACTIC, "pin_absent"
             elif final == DEFAULT_TACTIC:
                 source = "pin_default"
