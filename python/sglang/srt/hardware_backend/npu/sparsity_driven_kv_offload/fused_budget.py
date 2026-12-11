@@ -138,7 +138,17 @@ class BudgetPlan:
                 (resident_rows, cache_tokens // page_size), metadata_dtype
             ),
         }
-        if prefill_workspace_tokens:
+        if prefill_workspace_tokens and uses_fp8_kv:
+            self.manager_buffers["prefill_packed"] = BufferSpec(
+                (
+                    ceil_div(prefill_workspace_tokens, page_size),
+                    page_size,
+                    kv_head_num,
+                    kv_bytes_per_token,
+                ),
+                FP8_KV_STORAGE_DTYPE,
+            )
+        elif prefill_workspace_tokens:
             self.manager_buffers.update(
                 prefill_nope=BufferSpec(
                     (prefill_workspace_tokens, kv_head_num, kv_lora_rank), kv_dtype
@@ -236,7 +246,7 @@ class BudgetPlan:
         result.manager_buffers = {
             name: spec
             for name, spec in self.manager_buffers.items()
-            if name not in ("prefill_nope", "prefill_rope")
+            if not name.startswith("prefill_")
         }
         result.prefill_workspace_tokens = 0
         result.prefill_workspace_bytes = 0
@@ -316,7 +326,6 @@ def resolve_sparse_kv_budget(
             or copy_sfa_query_heads not in (8, 16, 32, 64, 128)
         ):
             raise ValueError("Invalid FP8 KV geometry on arch35.")
-        prefill_workspace_tokens = 0
     elif (
         kv_dtype != torch.bfloat16
         or kv_bytes_per_token

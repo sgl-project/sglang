@@ -147,6 +147,28 @@ class TestLIMState(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "query"):
                 resolve_sparse_kv_budget(**self.options(max_query_width=width))
 
+    def test_fp8_prefill_workspace_uses_one_packed_buffer_across_layers(self):
+        options = self.options(prefill_workspace_tokens=384)
+        options.update(kv_dtype=torch.float8_e4m3fn, kv_bytes_per_token=656)
+        copy_sfa_module = (
+            "sgl_kernel_npu.operators.attention."
+            "fused_quant_scatter_copy_sparse_flash_attention_v2"
+        )
+        copy_sfa = Mock(spec=["validate_fused_fp8_kv_layout"])
+        with patch.dict(sys.modules, {copy_sfa_module: copy_sfa}):
+            plan = resolve_sparse_kv_budget(**options)
+
+        packed = plan.manager_buffers["prefill_packed"]
+        self.assertEqual(packed.shape, (3, 128, 1, 656))
+        self.assertEqual(packed.dtype, torch.int8)
+        self.assertEqual(plan.prefill_workspace_bytes, 384 * 656)
+        fallback = plan.without_prefill_workspace()
+        self.assertNotIn("prefill_packed", fallback.manager_buffers)
+        self.assertEqual(fallback.prefill_workspace_tokens, 0)
+        self.assertEqual(
+            plan.managed_hbm_bytes - fallback.managed_hbm_bytes, packed.nbytes
+        )
+
     def test_pool_sizing_reserves_token_capacity_before_workspace(self):
         from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
 

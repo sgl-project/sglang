@@ -78,6 +78,7 @@ class FP8DecodeAdapter(LIMDecodeAdapter):
 
 class FP8SparseKVCacheManager(FusedSparseKVCacheManager):
     uses_fp8_kv = True
+    prefill_packed: torch.Tensor | None = None
     _decode_adapter_cls = FP8DecodeAdapter
     _load_copy_sfa_operator = staticmethod(load_fp8_copy_sfa_operator)
 

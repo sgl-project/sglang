@@ -1216,6 +1216,7 @@ class TestEagleConfigurator(CustomTestCase):
             self.assertTrue(plan.uses_fp8_kv)
             self.assertEqual(plan.kv_cache_dim, 576)
             self.assertEqual(plan.kv_bytes_per_token, packed_row_bytes)
+            self.assertEqual(plan.prefill_workspace_bytes, 0)
             self.assertEqual(plan.copy_sfa_query_heads, 8)
             self.assertEqual(plan.request_rows, 8)
             self.assertEqual(plan.resident_rows, 5)

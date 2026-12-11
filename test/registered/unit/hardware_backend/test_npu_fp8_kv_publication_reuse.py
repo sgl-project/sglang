@@ -160,6 +160,7 @@ def fp8_prefill(monkeypatch):
     manager = SimpleNamespace(
         page_size=128,
         budget=SimpleNamespace(kv_bytes_per_token=PACKED_ROW_BYTES),
+        prefill_packed=None,
         start_layer=0,
         sparse_topk=3,
         host_kv_buffer=[layer_0, layer_1],
@@ -256,18 +257,24 @@ def test_fp8_prefill_uses_rank_local_lengths_for_token_sharded_queries(
 
 
 @pytest.mark.parametrize(
-    ("graph_mode", "mode", "reuse"),
+    ("graph_mode", "mode", "workspace_pages", "reuse"),
     [
-        (False, ForwardMode.EXTEND, True),
-        (True, ForwardMode.EXTEND, False),
-        (False, ForwardMode.MIXED, False),
+        (False, ForwardMode.EXTEND, 3, True),
+        (False, ForwardMode.EXTEND, 2, True),
+        (True, ForwardMode.EXTEND, 3, False),
+        (False, ForwardMode.MIXED, 3, False),
     ],
 )
 def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
-    fp8_prefill, graph_mode, mode, reuse
+    fp8_prefill, graph_mode, mode, workspace_pages, reuse
 ):
     module, backend, copy_fp8_kv_rows, _ = fp8_prefill
     backend.graph_mode = graph_mode
+    manager = backend.sparse_kv_manager
+    workspace = torch.full(
+        (workspace_pages, 128, 1, PACKED_ROW_BYTES), 42, dtype=torch.int8
+    )
+    manager.prefill_packed = workspace
     q = torch.zeros((2, 1, 512))
     q_rope = torch.zeros((2, 1, 64))
     indices = torch.zeros((2, 3), dtype=torch.int32)
@@ -301,6 +308,17 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
                 batch,
                 indices,
             )
+            # Check each layer before the next one can overwrite the workspace.
+            packed = backend._forward_fp8_sparse.call_args.args[2]
+            assert packed.dtype == torch.float8_e4m3fn
+            assert (packed.data_ptr() == workspace.data_ptr()) == (
+                reuse and workspace_pages >= len(expected_pages)
+            )
+            host = manager.host_kv_buffer[layer_id].view(-1, 128, PACKED_ROW_BYTES)
+            expected = torch.zeros((3, 128, PACKED_ROW_BYTES), dtype=torch.int8)
+            for page, (host_page, rows) in enumerate(expected_pages):
+                expected[page, :rows] = host[host_page, :rows]
+            torch.testing.assert_close(packed.view(torch.int8).squeeze(2), expected)
         builds_per_forward = 1 if reuse else 2
         assert (
             module._build_fp8_prefill_plan.call_count
@@ -313,16 +331,6 @@ def test_fp8_prefill_plan_lifetime_across_layers_and_forwards(
         assert (table is calls[1].kwargs["block_table"]) == reuse
         assert table.dtype == torch.int32
         assert table.tolist() == expected_table
-        for layer_id, call in enumerate(calls):
-            host = backend.sparse_kv_manager.host_kv_buffer[layer_id].view(
-                -1, 128, PACKED_ROW_BYTES
-            )
-            expected = torch.zeros((3, 128, PACKED_ROW_BYTES), dtype=torch.int8)
-            for page, (host_page, rows) in enumerate(expected_pages):
-                expected[page, :rows] = host[host_page, :rows]
-            packed_kv = call.args[2]
-            assert packed_kv.dtype == torch.float8_e4m3fn
-            torch.testing.assert_close(packed_kv.view(torch.int8).squeeze(2), expected)
 
 
 if __name__ == "__main__":

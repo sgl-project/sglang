@@ -63,22 +63,30 @@ def _build_fp8_prefill_plan(batch, host_block_table, page_size) -> _FP8PrefillPl
     )
 
 
-def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices):
+def _gather_fp8_prefill_kv(backend, batch, layer, device):
     manager = backend.sparse_kv_manager
     metadata = backend.forward_metadata
     reuse_plan = not backend.graph_mode and batch.forward_mode == ForwardMode.EXTEND
     plan = metadata.sparse_kv_fused_prefill_plan if reuse_plan else None
-    if plan is None:
+    new_plan = plan is None
+    if new_plan:
         plan = _build_fp8_prefill_plan(batch, metadata.block_tables, manager.page_size)
         if reuse_plan:
             metadata.sparse_kv_fused_prefill_plan = plan
 
     host_kv = manager.host_kv_buffer[layer.layer_id - manager.start_layer]
-    row_bytes = manager.budget.kv_bytes_per_token
-    packed = host_kv.new_zeros(
-        (max(1, plan.total_pages), manager.page_size, 1, row_bytes),
-        device=q.device,
-    )
+    workspace = manager.prefill_packed if reuse_plan else None
+    if workspace is not None and 0 < plan.total_pages <= workspace.shape[0]:
+        packed = workspace[: plan.total_pages]
+        # All layers overwrite the same valid rows. Clear page padding once per forward.
+        if new_plan:
+            packed.zero_()
+    else:
+        row_bytes = manager.budget.kv_bytes_per_token
+        packed = host_kv.new_zeros(
+            (max(1, plan.total_pages), manager.page_size, 1, row_bytes),
+            device=device,
+        )
     if plan.total_pages:
         copy_fp8_kv_rows(
             host_kv,
@@ -87,6 +95,13 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
             plan.destination,
             plan.valid,
         )
+    return packed, plan.block_table
+
+
+def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices):
+    manager = backend.sparse_kv_manager
+    metadata = backend.forward_metadata
+    packed, block_table = _gather_fp8_prefill_kv(backend, batch, layer, q.device)
     shard = get_dsa_token_shard_plan(batch)
     if shard is not None:
         # KV publication is batch-wide, but attention sees this rank's queries.
@@ -109,6 +124,6 @@ def forward_fp8_prefill_attention(backend, q, q_rope, layer, batch, topk_indices
         layer,
         ends,
         visible_lengths,
-        block_table=plan.block_table,
+        block_table=block_table,
         tile_size=DSA_KV_QUANT_BLOCK_SIZE,
     )
