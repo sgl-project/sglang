@@ -36,6 +36,7 @@ def _table_qk_norm_rope_kernel(
     KV_OUT: tl.constexpr,
     Q_OUT: tl.constexpr,
     USE_PDL: tl.constexpr = False,
+    PREFETCH_ROPE: tl.constexpr = False,
 ):
     t = tl.program_id(0).to(tl.int64)
     heads = tl.program_id(1) * HEADS_PER_PROGRAM + tl.arange(0, HEADS_PER_PROGRAM)
@@ -56,8 +57,10 @@ def _table_qk_norm_rope_kernel(
     HALF: tl.constexpr = D // 2
     half_ar = tl.arange(0, HALF)[None, :]
     d_ar = tl.arange(0, D)[None, :]
-    # Pre-wait loads: cos_sin_cache/axis_map are static; pos is written before the
-    # layer stack (>=2 kernels back, past wait-then-trigger qkv_proj).
+    if USE_PDL and not PREFETCH_ROPE:
+        tl.extra.cuda.gdc_wait()
+    # When PREFETCH_ROPE is enabled, the caller guarantees cos_sin_cache/axis_map are
+    # static and pos's producer is >=2 kernels back, past wait-then-trigger qkv_proj.
     if MROPE:
         axis = tl.load(axis_map_ptr + half_ar)
         pos = tl.load(pos_ptr + axis * pos_stride + t).to(tl.int64)
@@ -66,7 +69,7 @@ def _table_qk_norm_rope_kernel(
     cos = tl.load(cos_sin_ptr + pos * D + half_ar)
     sin = tl.load(cos_sin_ptr + pos * D + HALF + half_ar)
 
-    if USE_PDL:
+    if USE_PDL and PREFETCH_ROPE:
         tl.extra.cuda.gdc_wait()
 
     is_q = (heads < NHQ)[:, None]
@@ -138,6 +141,7 @@ def table_qk_norm_rope_(
     axis_map: Optional[torch.Tensor] = None,
     kv_out: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     q_out: Optional[torch.Tensor] = None,
+    prefetch_rope: bool = False,
 ) -> None:
     """In-place QK RMSNorm + table-lookup neox RoPE on the fused QKV tensor.
 
@@ -158,6 +162,10 @@ def table_qk_norm_rope_(
     With ``kv_out`` = (k, v), contiguous ``[T, num_k_heads * head_dim]`` each, the normed / roped K and a copy
     of V are written there instead of into ``qkv`` (not with ``match_cuda``). Likewise with ``q_out``,
     contiguous ``[T, num_q_heads * head_dim]``, for the normed / roped Q.
+
+    ``prefetch_rope`` hoists ``pos`` / ``axis_map`` / ``cos_sin_cache`` loads ahead of
+    ``gdc_wait`` under PDL; enable only when the caller guarantees those buffers are
+    not produced by the immediately preceding kernel.
     """
     if match_cuda:
         assert head_dim in (64, 128, 256)
@@ -200,7 +208,11 @@ def table_qk_norm_rope_(
     else:
         grid = (T, triton.cdiv(num_heads, heads_per_program))
     use_pdl = is_arch_support_pdl() and T <= _TABLE_QK_PDL_MAX_M
-    pdl = {"USE_PDL": True, "launch_pdl": True} if use_pdl else {}
+    pdl = (
+        {"USE_PDL": True, "PREFETCH_ROPE": prefetch_rope, "launch_pdl": True}
+        if use_pdl
+        else {}
+    )
     _table_qk_norm_rope_kernel[grid](
         qkv,
         q_weight,
