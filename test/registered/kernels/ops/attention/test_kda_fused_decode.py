@@ -22,6 +22,7 @@ from sglang.kernels.ops.attention.fla.fused_recurrent import (
     fused_recurrent_kda_packed_decode,
 )
 from sglang.kernels.ops.mamba.causal_conv1d_triton import causal_conv1d_update
+from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.models import glm5_next
 from sglang.srt.runtime_context import get_context
@@ -355,6 +356,27 @@ def test_glm5_next_weight_loading_publishes_fused_decode_inputs(
     cap = 2048 // heads if device_sm == 90 else float("inf")
     assert attn._kda_fused_decode_max_tokens == cap
     assert attn._direct_weight_update_error is not None
+
+
+@pytest.mark.parametrize(
+    ("device_name", "state_dtype", "max_blocks"),
+    [
+        ("NVIDIA H200", "float32", 2048),
+        ("NVIDIA H200", "bfloat16", 2048),
+        ("NVIDIA H100 NVL", "float32", 2048),
+        ("NVIDIA H100 NVL", "bfloat16", 640),
+    ],
+)
+def test_glm5_next_sm90_fused_decode_cap(
+    device_name: str, state_dtype: str, max_blocks: int
+):
+    """On H100 NVL the fused kernel with a bf16 state is slower than main's bf16
+    unfused chain from 768 (token, head) blocks; on H200 it wins to the fp32 cap."""
+    with (
+        patch.object(torch.cuda, "get_device_name", return_value=device_name),
+        envs.SGLANG_MAMBA_SSM_DTYPE.override(state_dtype),
+    ):
+        assert glm5_next._kda_fused_decode_max_blocks_sm90() == max_blocks
 
 
 if __name__ == "__main__":
