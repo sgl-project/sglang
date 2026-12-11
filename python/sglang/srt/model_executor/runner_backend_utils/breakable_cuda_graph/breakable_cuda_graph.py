@@ -216,7 +216,7 @@ def _weak_ref_if_tensor(x):
             weak_ref_tensors,
         )
 
-        return weak_ref_tensors(x)
+        return weak_ref_tensors(x.detach() if x.requires_grad else x)
     if isinstance(x, tuple):
         return tuple(_weak_ref_if_tensor(e) for e in x)
     if isinstance(x, list):
@@ -463,7 +463,10 @@ class BreakableCUDAGraphCapture:
 
     def __exit__(self, *args: object):
         try:
-            self._end_current_segment(exc_info=args if args[0] is not None else None)
+            if self._current_graph is not None:
+                self._end_current_segment(
+                    exc_info=args if args[0] is not None else None
+                )
         finally:
             _forked_streams_var.reset(self._forked_token)
             _current_stream_var.reset(self._stream_token)
@@ -539,28 +542,28 @@ class BreakableCUDAGraphCapture:
                 if _is_stream_capturing(side):
                     _original_wait_stream(main_stream, side)
             forked.clear()
-        if self._arc_capture_ctx is not None:
-            ctx = self._arc_capture_ctx
-            self._arc_capture_ctx = None
-            if exc_info is not None:
-                ctx.__exit__(*exc_info)
-            else:
-                ctx.__exit__(None, None, None)
         graph = self._current_graph
         assert graph is not None
-        # A segment that enqueued no kernels (back-to-back breaks, or a segment
-        # whose ops all ran eagerly) captures an empty graph, which replays as a
-        # no-op. Torch warns about it on every such capture_end; expected here.
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=r"The (CUDA|MLU) Graph is empty")
-            if self._segment_ctx is not None:
-                segment_ctx, self._segment_ctx = self._segment_ctx, None
-                segment_ctx.__exit__(None, None, None)
-            else:
-                graph.capture_end()
-        self.cuda_graph._append_segment(graph, self._current_graph_needs_instantiate)
-        self._current_graph = None
-        self._current_graph_needs_instantiate = False
+        needs_instantiate = self._current_graph_needs_instantiate
+        exc_args = exc_info if exc_info is not None else (None, None, None)
+        try:
+            if self._arc_capture_ctx is not None:
+                ctx, self._arc_capture_ctx = self._arc_capture_ctx, None
+                ctx.__exit__(*exc_args)
+        finally:
+            self._current_graph = None
+            self._current_graph_needs_instantiate = False
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message=r"The (CUDA|XPU|MLU) Graph is empty"
+                )
+                if self._segment_ctx is not None:
+                    segment_ctx, self._segment_ctx = self._segment_ctx, None
+                    segment_ctx.__exit__(*exc_args)
+                else:
+                    graph.capture_end()
+        if exc_info is None:
+            self.cuda_graph._append_segment(graph, needs_instantiate)
 
 
 @eager_on_graph
