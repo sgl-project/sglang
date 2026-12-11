@@ -8,8 +8,10 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.layers.rotary_embedding.bailing_mrope import BailingMRotaryEmbedding
+from sglang.srt.layers.rotary_embedding.bailing_mrope import (
+    BailingMRotaryEmbedding,
+    YaRNScalingBailingMRotaryEmbedding,
+)
 from sglang.srt.layers.rotary_embedding.base import (
     LinearScalingRotaryEmbedding,
     RotaryEmbedding,
@@ -29,6 +31,7 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
 )
 from sglang.srt.layers.rotary_embedding.yarn import YaRNScalingRotaryEmbedding
 from sglang.srt.utils import is_hip
+from sglang.srt.utils.aiter import use_aiter
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +72,7 @@ def _bailing_yarn_kwargs(rope_scaling: Dict[str, Any], max_position: int) -> Dic
 
 
 _is_hip = is_hip()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 if _use_aiter:
     from aiter.rotary_embedding import get_rope as aiter_get_rope
@@ -363,16 +366,36 @@ def get_rope(
                     "mscale_all_dim",
                 )
             }
-            rotary_emb = DeepseekScalingRotaryEmbedding(
-                head_size,
-                rotary_dim,
-                original_max_position,
-                base,
-                is_neox_style,
-                scaling_factor,
-                dtype,
-                **extra_kwargs,
-            )
+            # The MLA parent retags all rope dicts, including unscaled VL ones.
+            if (
+                "factor" in rope_scaling
+                and "mrope_section" in rope_scaling
+                and rope_scaling.get("video_rope", False)
+            ):
+                rotary_emb = YaRNScalingBailingMRotaryEmbedding(
+                    head_size,
+                    rotary_dim,
+                    original_max_position,
+                    base,
+                    is_neox_style,
+                    scaling_factor,
+                    dtype,
+                    mrope_section=rope_scaling["mrope_section"],
+                    video_rope=True,
+                    cache_max_position_embeddings=max_position,
+                    **extra_kwargs,
+                )
+            else:
+                rotary_emb = DeepseekScalingRotaryEmbedding(
+                    head_size,
+                    rotary_dim,
+                    original_max_position,
+                    base,
+                    is_neox_style,
+                    scaling_factor,
+                    dtype,
+                    **extra_kwargs,
+                )
         elif scaling_type == "longrope":
             short_factor = rope_scaling["short_factor"]
             long_factor = rope_scaling["long_factor"]

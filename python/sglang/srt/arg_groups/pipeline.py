@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    declare_resolution,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
@@ -49,6 +50,10 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+    if cfg.max_prefill_tokens is None:
+        declare_resolution(
+            server_args, "prefill_token_default", max_prefill_tokens=16384
+        )
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
@@ -161,6 +166,11 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_pd_disaggregation, server_args)
 
+    # LoRA v2 picks its MoE runner before any handler consumes "auto".
+    from sglang.srt.arg_groups.lora_hook import resolve_lora_moe_runner_backend
+
+    run_post_process_pass(server_args, resolve_lora_moe_runner_backend)
+
     # Resolve checkpoint/hardware defaults after explicit quantization opt-outs,
     # but before GPU memory sizing and the generic backend defaults consume them.
     from sglang.srt.arg_groups.muse_spark_hook import apply_muse_spark_env_defaults
@@ -189,6 +199,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         handle_eplb_and_dispatch,
         handle_expert_distribution_metrics,
         handle_kda_dwdp,
+        handle_lm_head_vp,
         handle_shared_experts_tp,
     )
 
@@ -332,6 +343,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     run_hook(handle_moe_kernel_config, server_args)
     run_hook(handle_a2a_moe, server_args)
     run_hook(handle_shared_experts_tp, server_args)
+    run_hook(handle_lm_head_vp, server_args)
     run_hook(handle_kda_dwdp, server_args)
     run_hook(handle_eplb_and_dispatch, server_args)
     run_hook(handle_expert_distribution_metrics, server_args)
