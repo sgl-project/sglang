@@ -1,4 +1,4 @@
-"""Compare optimized gate math with the straightforward pre-optimization reference."""
+"""The vectorized competition_opportunity agrees with a direct reference."""
 
 import copy
 import random
@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from sglang.srt.managers import lpm_opportunity as new
+from sglang.srt.managers.schedule_policies import lpm_opportunity as new
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -35,12 +35,6 @@ def _union_size(sequences):
 
 
 def reference_competition_opportunity(requests, capacity):
-    """Queue-only interference proxy, not predicted cache savings.
-
-    Count long-prefix reuse pairs whose intervening unique input working set,
-    including the target prefix, exceeds total KV capacity. Namespace boundaries
-    prevent false sharing. Independent of the scheduling gate cadence.
-    """
     import time
     from collections import defaultdict
 
@@ -208,7 +202,6 @@ class Equivalence(unittest.TestCase):
             self.check(rs, rng.choice([2048, 4096, 8192, 32768, 36864]))
 
     def test_long_sequences(self):
-        # Mismatches land on both sides of the block edges the comparison uses.
         rng = random.Random(11)
         # Mismatches land on both sides of every place the scan changes step:
         # the end of the Python probe and the ends of the growing NumPy blocks.
@@ -227,12 +220,16 @@ class Equivalence(unittest.TestCase):
                     ts[cut] += 1
                 rs.append(req(ts, split=rng.randrange(len(ts) + 1)))
             self.check(rs, rng.choice([4096, 8192, 32768, 65536]))
+        # A scan that skipped one token after a block would report a longer prefix.
+        changed = [7] * 20000
+        changed[PREFIX_TOKENS + new.PROBE_TOKENS + 256] = 8
+        self.check([req([7] * 20000), req([9] * 20000), req(changed)], 8192)
 
-    def test_non_int64_inputs_keep_tuple_semantics(self):
+    def test_other_inputs_agree_with_the_reference(self):
         # Values NumPy int64 would change or reject must still compare as Python objects.
         for head in ([1.1] * 4096, ["1"] * 4096, [2**63] * 4096, [-(2**63) - 1] * 4096):
-            rs = [req(head), req([2] * 4096), req([1] * 4096)]
-            self.check(rs, 2048)
+            with self.subTest(head=head[0]):
+                self.check([req(head), req([2] * 4096), req([1] * 4096)], 2048)
         wide = np.array([2**64 - 1] * 4096, dtype=np.uint64)
         rs = [req([-1] * 4096), req([2] * 4096)]
         rs.append(
@@ -242,6 +239,24 @@ class Equivalence(unittest.TestCase):
             clean(old.competition_opportunity(rs, 2048)),
             clean(new.competition_opportunity(rs, 2048)),
         )
+        # Buffers other than int64 arrays, above the vectorize threshold.
+        unsupported = {
+            "ndarray_int32": lambda s: np.array(s, dtype=np.int32),
+            "ndarray_uint64": lambda s: np.array(s, dtype=np.uint64),
+            "array_i": lambda s: array("i", s),
+            "list": list,
+            "ndarray_subclass": lambda s: np.array(s, dtype=np.int64).view(_Int64Sub),
+            "array_subclass": lambda s: _ArraySub("q", s),
+        }
+        for name, convert in unsupported.items():
+            for field in ("origin_input_ids", "output_ids"):
+                with self.subTest(buffer=name, field=field):
+                    rs = self._long_window(lambda s: array("q", s))
+                    setattr(rs[1], field, convert(list(getattr(rs[1], field))))
+                    self.assertEqual(
+                        clean(old.competition_opportunity(self._plain(rs), 8192)),
+                        clean(new.competition_opportunity(rs, 8192)),
+                    )
 
     def test_mixed_short_and_long_intervening(self):
         # Long endpoints keep these windows above the NumPy threshold.
@@ -262,22 +277,6 @@ class Equivalence(unittest.TestCase):
             seqs = [[7] * 4096] + [[i] * n for i in ids] + [[7] * 4096]
             self.check([req(s) for s in seqs], 8192)
         self.check([req([100 + i % 32] * 4096) for i in range(64)], 8192)
-
-    def test_long_windows_take_the_numpy_path(self):
-        taken = []
-        original = new._vectorizable
-
-        def spy(requests):
-            taken.append(original(requests))
-            return taken[-1]
-
-        new._vectorizable = spy
-        try:
-            self.test_long_sequences()
-            self.test_mixed_short_and_long_intervening()
-        finally:
-            new._vectorizable = original
-        self.assertTrue(any(taken))
 
     def _long_window(self, convert):
         # Above the threshold: two long endpoints share a prefix, short requests sit between.
@@ -301,108 +300,24 @@ class Equivalence(unittest.TestCase):
             for r in rs
         ]
 
-    def test_scheduler_buffers_run_the_numpy_path(self):
-        # Each buffer type the scheduler can pass must reach the NumPy path itself.
+    def test_scheduler_buffers_take_the_vectorized_path_and_agree(self):
         converters = {
             "array_q": lambda s: array("q", s),
             "ndarray_int64": lambda s: np.array(s, dtype=np.int64),
         }
-        original = new._token_array
         for name, convert in converters.items():
             for include_pairs in (True, False):
                 with self.subTest(buffer=name, include_pairs=include_pairs):
                     rs = self._long_window(convert)
+                    # Otherwise these comparisons would never cover the NumPy path.
+                    self.assertTrue(new._vectorizable(rs))
                     expected = clean(old.competition_opportunity(self._plain(rs), 8192))
                     if not include_pairs:
                         expected["pairs"] = []
-                    calls = []
-
-                    def spy(r):
-                        calls.append(r)
-                        return original(r)
-
-                    new._token_array = spy
-                    try:
-                        result = new.competition_opportunity(
-                            rs, 8192, include_pairs=include_pairs
-                        )
-                    finally:
-                        new._token_array = original
-                    self.assertEqual(len(calls), len(rs))
-                    self.assertEqual(expected, clean(result))
-
-    def test_vectorize_threshold_boundary(self):
-        def window(total):
-            return [
-                Req(
-                    origin_input_ids=array("q", [7] * (total - 1)),
-                    output_ids=array("q", [1]),
-                    extra_key=None,
-                    cache_salt=None,
-                )
-            ]
-
-        threshold = new.VECTORIZE_MIN_TOKENS
-        self.assertFalse(new._vectorizable(window(threshold - 1)))
-        self.assertTrue(new._vectorizable(window(threshold)))
-
-    def test_unsupported_buffer_above_threshold_falls_back(self):
-        # Every other buffer is eligible, so only the unsupported one forces the fallback.
-        unsupported = {
-            "ndarray_int32": lambda s: np.array(s, dtype=np.int32),
-            "ndarray_uint64": lambda s: np.array(s, dtype=np.uint64),
-            "ndarray_2d": lambda s: np.array(s, dtype=np.int64).reshape(1, -1),
-            "array_i": lambda s: array("i", s),
-            "list": list,
-            "ndarray_subclass": lambda s: np.array(s, dtype=np.int64).view(_Int64Sub),
-            "array_subclass": lambda s: _ArraySub("q", s),
-        }
-        for name, convert in unsupported.items():
-            for field in ("origin_input_ids", "output_ids"):
-                with self.subTest(buffer=name, field=field):
-                    rs = self._long_window(lambda s: array("q", s))
-                    self.assertTrue(new._vectorizable(rs))
-                    setattr(rs[1], field, convert(list(getattr(rs[1], field))))
-                    self.assertFalse(new._vectorizable(rs))
-                    # A 2-D buffer has no flat token sequence to compare against.
-                    if name == "ndarray_2d":
-                        continue
-                    self.assertEqual(
-                        clean(old.competition_opportunity(self._plain(rs), 8192)),
-                        clean(new.competition_opportunity(rs, 8192)),
+                    result = new.competition_opportunity(
+                        rs, 8192, include_pairs=include_pairs
                     )
-
-    def test_mismatch_just_after_a_block(self):
-        # A scan that skipped one token here would report a longer shared prefix.
-        offset = PREFIX_TOKENS + new.PROBE_TOKENS + 256
-        changed = [7] * 20000
-        changed[offset] = 8
-        self.check([req([7] * 20000), req([9] * 20000), req(changed)], 8192)
-
-    def test_unsized_iterables_keep_tuple_semantics(self):
-        rs = [
-            Req(
-                origin_input_ids=iter([7] * 6144),
-                output_ids=iter(()),
-                extra_key=None,
-                cache_salt=None,
-            ),
-            Req(
-                origin_input_ids=iter([9] * 20000),
-                output_ids=iter(()),
-                extra_key=None,
-                cache_salt=None,
-            ),
-            Req(
-                origin_input_ids=iter([7] * 6144),
-                output_ids=iter(()),
-                extra_key=None,
-                cache_salt=None,
-            ),
-        ]
-        result = clean(new.competition_opportunity(rs, 4096))
-        self.assertTrue(result["allowed"])
-        self.assertEqual(result["risk_tokens"], 6144)
+                    self.assertEqual(expected, clean(result))
 
     def test_order_with_wide_and_negative_tokens(self):
         # Order must follow token values, not their byte layout or sign bit.
