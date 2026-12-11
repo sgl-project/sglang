@@ -34,7 +34,7 @@ class PoissonOutputLength:
         self._rng = np.random.default_rng(seed)
 
     def sample(self) -> int:
-        return max(1, int(self._rng.poisson(self.mean)))
+        return self._rng.poisson(self.mean)
 
 
 class LognormalMixtureOutputLength:
@@ -66,12 +66,9 @@ class LognormalMixtureOutputLength:
         self.mu, self.sigma = mu, sigma
         self._rng = np.random.default_rng(seed)
 
-    def sample(self) -> int:
+    def sample(self) -> float:
         component = self._rng.choice(len(self.weights), p=self.weights)
-        value = float(self._rng.lognormal(self.mu[component], self.sigma[component]))
-        if not math.isfinite(value):
-            raise ValueError("lognormal_mixture sampled a non-finite output length")
-        return max(1, round(value))
+        return self._rng.lognormal(self.mu[component], self.sigma[component])
 
 
 class OutputLengthPolicy:
@@ -97,7 +94,12 @@ class OutputLengthPolicy:
             )
         self._sampler = self._DISTRIBUTIONS[self.mode](config, seed)
 
-    def sample(self) -> int | None:
+    def sample(self, *, max_length: int) -> int | None:
+        """Draw once and clip to the output tokens available for this request."""
         if self._sampler is None:
             return None
-        return self._sampler.sample()
+        value = self._sampler.sample()
+        # Clip before rounding: a lognormal tail can reach +inf.
+        if value >= max_length:
+            return max(0, max_length)
+        return max(1, round(value))

@@ -70,14 +70,7 @@ class ConfigManager:
     def get_correct_drafts_distribution(cls, seed: int):
         from sglang_simulator.simulation.draft import CorrectDraftsDistribution
 
-        config = cls._get_raw_config()
-        if "spec_correct_drafts_histogram" in config and "mtp_acceptance" in config:
-            raise ValueError(
-                "Specify only one of spec_correct_drafts_histogram and mtp_acceptance"
-            )
-        histogram = config.get(
-            "spec_correct_drafts_histogram", config.get("mtp_acceptance")
-        )
+        histogram = cls._get_raw_config().get("spec_correct_drafts_histogram")
         return CorrectDraftsDistribution(histogram, seed)
 
     @classmethod

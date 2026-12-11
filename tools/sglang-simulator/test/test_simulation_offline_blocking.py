@@ -143,7 +143,7 @@ def test_offline_idle_host_work_is_counted_once(
         def __init__(self):
             pass
 
-        def handle_generate_request(self, recv_req):
+        def _create_generation_req(self, *args, **kwargs):
             raise AssertionError("The idle clock test does not submit requests")
 
         def init_req_max_new_tokens(self, req):

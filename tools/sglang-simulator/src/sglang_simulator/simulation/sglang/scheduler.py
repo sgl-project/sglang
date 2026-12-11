@@ -355,23 +355,25 @@ class C_SchedulerHook(BaseHook):
             finally:
                 result.copy_done = timing.native_event
 
-        handle_generate = target.handle_generate_request
+        create_req = target._create_generation_req
 
-        def handle_generate_request(self, recv_req, *args, **kwargs):
-            # Beam validation consumes the user budget and replaces the leader's
-            # sampling params. Apply the override before either step.
-            params = recv_req.sampling_params
-            length = None
+        def create_generation_req(self, *args, **kwargs):
+            req = create_req(self, *args, **kwargs)
+            # Use the assembled prompt (including session history) before beam
+            # validation consumes the budget and replaces the leader's params.
+            params = req.sampling_params
             if (
                 self.disaggregation_mode != DisaggregationMode.PREFILL
                 and params.max_new_tokens != 0
             ):
-                length = self.sim_output_length.sample()
-            if length is not None:
-                params.max_new_tokens = length
-                params.min_new_tokens = min(params.min_new_tokens, length)
-                params.ignore_eos = True
-            return handle_generate(self, recv_req, *args, **kwargs)
+                length = self.sim_output_length.sample(
+                    max_length=self.max_req_len - len(req.origin_input_ids)
+                )
+                if length is not None:
+                    params.max_new_tokens = length
+                    params.min_new_tokens = min(params.min_new_tokens, length)
+                    params.ignore_eos = True
+            return req
 
         init_length = target.init_req_max_new_tokens
 
@@ -416,7 +418,7 @@ class C_SchedulerHook(BaseHook):
             return result
 
         target.run_batch = run_speculative_batch
-        target.handle_generate_request = handle_generate_request
+        target._create_generation_req = create_generation_req
         target.init_req_max_new_tokens = init_req_max_new_tokens
         target.__init__ = wrapped_init
         target.process_batch_result = process_timed_result

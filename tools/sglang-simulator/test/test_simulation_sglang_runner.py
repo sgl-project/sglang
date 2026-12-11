@@ -157,12 +157,22 @@ def test_benchmark_sglang_runs_paged_decode(
             "speculative_algorithm": "NEXTN",
             "speculative_num_steps": 3,
             "random_seed": 16494,
+            "context_length": 1028,  # Leave six output tokens after the 1022-token prompt.
         }
         if speculative_offline
         else None,
         **(
             {
-                "output_length": {"distribution": "constant", "value": 6},
+                "output_length": (
+                    {
+                        "distribution": "lognormal_mixture",
+                        "weights": [1],
+                        "mu": [1000],
+                        "sigma": [0],
+                    }
+                    if speculative_offline
+                    else {"distribution": "constant", "value": 6}
+                ),
                 "spec_correct_drafts_histogram": [0, 0.999, 0.001]
                 if speculative_offline
                 else [0, 0, 1],

@@ -320,22 +320,23 @@ Add either of these optional top-level fields to the simulator JSON:
 }
 ```
 
-`output_length` samples a generation budget once per request. The scheduler
-ignores EOS and applies its usual context and KV capacity limits. Omitting
+`output_length` samples a generation budget once per request. The policy clips the
+draw to the effective request length limit minus the prompt length. For example,
+a 4,096-token window with a 3,900-token prompt allows at most 196 output tokens.
+The scheduler ignores EOS and applies its usual KV admission limits. Omitting
 the field preserves the request budget. PD prefill keeps its handoff budget.
 Supported distributions are:
 
 | Distribution | Parameters | Output tokens |
 | --- | --- | --- |
-| `constant` | Positive integer `value` | Exactly `value` |
+| `constant` | Positive integer `value` | `value` before clipping |
 | `poisson` | Positive `mean` | Poisson draw, at least one |
 | `lognormal_mixture` | Equal-length arrays `weights`, `mu`, `sigma` | Choose a component by probability, draw in natural log space, round to at least one |
 
 In `spec_correct_drafts_histogram`, entry `k` is the weight for a verify step
 with `k` correct drafts. The simulator normalizes these weights into 1,000
 slots by largest remainder. You can use a native
-`meta_info.spec_correct_drafts_histogram` as the weights. Existing configs
-can use the legacy key `mtp_acceptance`.
+`meta_info.spec_correct_drafts_histogram` as the weights.
 Each row draws independently and emits one additional bonus token. For
 example, `[0, 0, 1]` produces three tokens per full decode round. Both
 policies use `--random-seed` when supplied and zero otherwise.
