@@ -153,7 +153,7 @@ GLM_5_3_FLASH_PD_SEP_PREFILL_ARGS = [
     "--hicache-io-backend",
     "kernel_ascend",
     "--hicache-ratio",
-    1.0,
+    1.2,
     "--hicache-write-policy",
     "write_through",
     "--hicache-mem-layout",
