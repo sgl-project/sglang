@@ -55,6 +55,31 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
 
     overrides: Dict[str, Any] = {}
     inkling2 = any(arch in INKLING2_ARCHS for arch in hf_config.architectures)
+    # ROCm uses Triton; encoder-only servers never run Inkling2 language attention.
+    requires_fa4 = inkling2 and not get_platform().is_hip and not cfg.encoder_only
+    if requires_fa4:
+        non_fa4 = [
+            f"--{name.replace('_', '-')} {value}"
+            for name in (
+                "attention_backend",
+                "prefill_attention_backend",
+                "decode_attention_backend",
+            )
+            if (value := getattr(cfg, name, None)) is not None and value != "fa4"
+        ]
+        if non_fa4:
+            raise ValueError(
+                f"Inkling2 requires FA4 attention, got {', '.join(non_fa4)}. "
+                "Use fa4 or leave the attention backends unset."
+            )
+        if cfg.attention_backend is None and (
+            cfg.prefill_attention_backend == "fa4"
+            or cfg.decode_attention_backend == "fa4"
+        ):
+            # A split override covers only one phase; the other would inherit
+            # the generic backend (fa3 on Hopper, trtllm_mha on SM100).
+            overrides["attention_backend"] = "fa4"
+
     if inkling2:
         if cfg.tool_call_parser is None:
             overrides["tool_call_parser"] = "inkling2"
@@ -148,13 +173,20 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
     # (mirrors the MiniMax-M3 SM100 fa4-default above); an explicit
     # --attention-backend / --prefill/decode-attention-backend still wins.
     if is_attention_backend_not_set(cfg):
-        # Inkling2 attention asserts fa4, which SM120 runs on its FA4 forward host.
+        # Inkling2 has a separate FA4 forward path on SM120.
         if (
             get_platform().is_sm90
             or get_platform().is_sm100
             or (inkling2 and get_platform().is_sm120)
         ):
             inkling_attn_backend = "fa4"
+        elif requires_fa4:
+            # Do not default to Triton only to hit the model's FA4 assertion.
+            raise ValueError(
+                "Inkling2 requires FA4 attention, which is unavailable on this "
+                "platform. Use a Hopper or Blackwell GPU, or run with "
+                "--encoder-only."
+            )
         else:
             inkling_attn_backend = "triton"
         overrides["attention_backend"] = inkling_attn_backend

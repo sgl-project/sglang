@@ -671,6 +671,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 ep_size=1,
                 attn_dp_size=1,
                 moe_a2a_backend="none",
+                encoder_only=False,
                 kv_cache_dtype=kv_cache_dtype,
                 page_size=page_size,
                 speculative_algorithm=spec,
@@ -683,7 +684,11 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 decode_attention_backend=None,
             )
             with override_platform(
-                is_cuda=True, device_sm=sm, is_sm90=sm == 90, is_sm120=False
+                is_cuda=True,
+                is_hip=False,
+                device_sm=sm,
+                is_sm90=sm == 90,
+                is_sm120=False,
             ):
                 return _inkling_overrides(args, hf).get("page_size", page_size)
 
@@ -698,6 +703,82 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
         ):
             page_size(spec="DSPARK")
+
+    def test_inkling2_attention_backends(self):
+        """Reject a non-FA4 CUDA backend at launch, not during graph capture,
+        without rejecting ROCm Triton or encoder-only launches."""
+        from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
+
+        hf = SimpleNamespace(architectures=["Inkling2ForConditionalGeneration"])
+
+        def run(*, sm=90, hip=False, **backends):
+            args = SimpleNamespace(
+                tool_call_parser="inkling2",
+                reasoning_parser="inkling",
+                tp_size=1,
+                moe_dp_size=1,
+                ep_size=1,
+                attn_dp_size=1,
+                moe_a2a_backend="none",
+                moe_runner_backend="auto",
+                encoder_only=False,
+                swa_full_tokens_ratio=0.1,
+                mamba_full_memory_ratio=0.1,
+                mamba_radix_cache_strategy="extra_buffer",
+                disable_radix_cache=False,
+                page_size=None,
+                kv_cache_dtype="auto",
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+            )
+            for name, value in backends.items():
+                setattr(args, name, value)
+            with override_platform(
+                is_cuda=not hip,
+                is_hip=hip,
+                is_gfx95=hip,
+                device_sm=None if hip else sm,
+                is_sm90=not hip and sm == 90,
+                is_sm100=not hip and sm == 100,
+                is_sm120=not hip and sm == 120,
+            ):
+                return _inkling_overrides(args, hf)
+
+        for sm in (90, 100, 120):
+            with self.subTest(sm=sm):
+                self.assertEqual(run(sm=sm)["attention_backend"], "fa4")
+        self.assertNotIn(
+            "attention_backend",
+            run(attention_backend="fa4", decode_attention_backend="fa4"),
+        )
+        # A split FA4 override must not leave the other phase on the generic default.
+        self.assertEqual(
+            run(prefill_attention_backend="fa4")["attention_backend"], "fa4"
+        )
+        self.assertEqual(
+            run(decode_attention_backend="fa4")["attention_backend"], "fa4"
+        )
+        for backends in (
+            {"attention_backend": "triton"},
+            {"prefill_attention_backend": "triton"},
+            {"decode_attention_backend": "triton"},
+            {"prefill_attention_backend": "fa4", "decode_attention_backend": "triton"},
+        ):
+            with (
+                self.subTest(**backends),
+                self.assertRaisesRegex(ValueError, "Inkling2 requires FA4 attention"),
+            ):
+                run(**backends)
+        with self.assertRaisesRegex(ValueError, "unavailable on this platform"):
+            run(sm=80)
+
+        self.assertNotIn(
+            "attention_backend", run(encoder_only=True, attention_backend="triton")
+        )
+        self.assertEqual(run(encoder_only=True, sm=80)["attention_backend"], "triton")
+        self.assertEqual(run(hip=True)["attention_backend"], "triton")
+        self.assertNotIn("attention_backend", run(hip=True, attention_backend="triton"))
 
     def _nemotron_h_args(self, *, quantized_layers):
         hf_config = SimpleNamespace(
