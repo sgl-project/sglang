@@ -429,22 +429,18 @@ finally:
 ```
 
 For several instances, pass a list of `ServerArgs` per role and optionally a
-`PDRouter`. The simulator-side `PyPolicy` binding calls public Rust policy APIs
-from the same checkout, without modifying `sgl-router`, joining its workspace,
-or starting a proxy. Install it first (Rust and protoc are required):
+`PDRouter`. Both roles support two built-in Python placement policies.
+`round_robin` (the Prefill default) cycles through instances in pool order,
+starting at index zero each round. `power_of_two` (the Decode default) samples
+two distinct instances and picks the one with fewer in-flight requests, choosing
+the first sample on a tie. A single-instance pool always selects index zero.
+Other policy names and policy arguments raise `ValueError`.
 
-```bash
-uv pip install ./tools/sglang-simulator/bindings/python
-```
-
-Prefill defaults to `round_robin`; it also supports `random`, `power_of_two`
-and `load_based`. Decode defaults to its native `power_of_two` proposal and
-also supports `legacy_host_affinity`. For historical placement experiments,
-Decode may explicitly use the basic `round_robin`, `random` or `load_based`
-policy; these are simulator placement choices, not native Decode configurations.
-Unsupported policies and policy arguments raise instead of silently falling back.
-The binding reuses selection algorithms, not the complete online Router's
-capacity admission, cache-event stream, session expiry or service discovery.
+The policies live in `sglang_simulator.simulation.benchmark.routing_policy`.
+Both roles use the `sgl-router`-style `Policy.select(workers, ctx)` interface.
+It returns a candidate worker, or `None` for an empty pool. Each worker exposes
+its pool index, URL and active request count. The context carries the request
+and, during Decode selection, the selected Prefill URL.
 
 ```python
 from benchmark.simulator.pd_bench_runner import PDRouter
@@ -462,19 +458,14 @@ runner = PDDisaggBenchmarkRunner(
 `{rid: {"prefill": prefill_done, "decode": decode_done}}`, which releases each
 role's load separately. Without completion times, the runner simulates the
 workload twice by default (`routing_rounds=2`) and estimates in-flight requests
-from the previous round; this is an offline iterative estimate, not live routing
-feedback. Policies use Router-local in-flight counts released by those completion
-events, not engine-reported token pressure. `routing_prefix` and
-`routing_engine_loads` are explicitly rejected rather than ignored. The native
-Random and Power-of-Two policies own their RNG. The runner's `seed` controls
-bootstrap IDs; `kv_transfer_config.seed` independently controls KV excursions.
-Neither controls the native policies' draws. Use recorded placement
-for deterministic, measurement-matched comparisons.
+from the previous round. The simulator rejects `routing_prefix` and
+`routing_engine_loads`. Power-of-two sampling uses Python's `random` module.
+The runner's `seed` controls bootstrap IDs and `kv_transfer_config.seed`
+controls KV excursions. Use recorded placement for measurement-matched runs.
 
 `RecordedPDRouter` replays a mapping from request ID to `(prefill_index,
-decode_index)` in one pass. Every input ID must have exactly one valid assignment;
-missing IDs, duplicate requests and out-of-pool indices raise. It does not require
-the binding and does not claim that recorded routes match current native policies:
+decode_index)` in one pass. Missing IDs, duplicate requests and out-of-pool
+indices raise `ValueError`.
 
 ```python
 from benchmark.simulator.pd_bench_runner import RecordedPDRouter
@@ -649,7 +640,6 @@ process-global simulator hooks and state. PD unit contracts are grouped in one
 module, with actual scheduler handoff checked separately by all five E2E cases:
 
 ```bash
-uv pip install ./tools/sglang-simulator/bindings/python
 python3 -m pytest -q tools/sglang-simulator/test/test_pd_bench_runner.py
 python3 -m pytest -v tools/sglang-simulator/test/test_simulation_pd_e2e.py
 ```
