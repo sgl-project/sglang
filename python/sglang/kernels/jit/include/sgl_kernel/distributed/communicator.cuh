@@ -22,7 +22,7 @@ namespace sglang {
 
 namespace device::distributed {
 
-inline constexpr uint32_t kMaxWorldSize = 16;
+inline constexpr uint32_t kMaxWorldSize = 32;
 
 /**
  * \brief The push plane's phase word: one u64 shared by every kernel on the plane.

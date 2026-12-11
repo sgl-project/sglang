@@ -164,7 +164,13 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
         attn_bmm_output = _apply_attention_output_gate(
             module, attn_bmm_output, attention_output_gate
         )
-    output, _ = module.o_proj(attn_bmm_output)
+    from sglang.srt.layers.layer_boundary import mla_comm_runtime as _mla_rt
+
+    _oproj_out = _mla_rt.try_oproj_push(attn_bmm_output, module.o_proj)
+    if _oproj_out is not None:
+        output = _oproj_out
+    else:
+        output, _ = module.o_proj(attn_bmm_output)
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
@@ -519,27 +525,48 @@ class DeepseekMLAForwardMixin:
         q_nope_out_alt = None
         fusion_plan: Optional[MlaBmmFusionPlan] = None
         if self.q_lora_rank is not None:
-            q, latent_cache = (
-                get_attn_tp_context()
-                .fetch_qkv_latent()
-                .split(
-                    [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                    dim=-1,
-                )
+            from sglang.srt.layers.layer_boundary import (
+                mla_comm_runtime as _mla_rt,
             )
-            k_nope = latent_cache[..., : self.kv_lora_rank]
+            from sglang.srt.models.deepseek_common.attention_forward_methods import (
+                mla_kvstore_fuse as _mla_dep_kv,
+            )
 
-            # overlap qk norm
-            if self.alt_stream is not None and get_is_capture_mode():
-                current_stream = torch.cuda.current_stream()
-                self.alt_stream.wait_stream(current_stream)
-                q = self.q_a_layernorm(q)
-                with torch.cuda.stream(self.alt_stream):
+            fused_norms = _mla_rt.consume_qa_push_norm_kvstore(
+                self, forward_batch, positions
+            )
+            if fused_norms is None:
+                fused_norms = _mla_rt.try_standalone_norm_kvstore(
+                    self, forward_batch, positions
+                )
+            if fused_norms is None:
+                fused_norms = _mla_dep_kv.try_standalone_dep_norm_kvstore(
+                    self, forward_batch, positions
+                )
+            if fused_norms is None:
+                q, latent_cache = (
+                    get_attn_tp_context()
+                    .fetch_qkv_latent()
+                    .split(
+                        [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
+                        dim=-1,
+                    )
+                )
+                k_nope = latent_cache[..., : self.kv_lora_rank]
+
+                # overlap qk norm
+                if self.alt_stream is not None and get_is_capture_mode():
+                    current_stream = torch.cuda.current_stream()
+                    self.alt_stream.wait_stream(current_stream)
+                    q = self.q_a_layernorm(q)
+                    with torch.cuda.stream(self.alt_stream):
+                        k_nope = self.kv_a_layernorm(k_nope)
+                    current_stream.wait_stream(self.alt_stream)
+                else:
+                    q = self.q_a_layernorm(q)
                     k_nope = self.kv_a_layernorm(k_nope)
-                current_stream.wait_stream(self.alt_stream)
             else:
-                q = self.q_a_layernorm(q)
-                k_nope = self.kv_a_layernorm(k_nope)
+                q, k_nope, latent_cache = fused_norms
 
             # q_lora needed by indexer
             if self.use_dsa:
@@ -584,7 +611,10 @@ class DeepseekMLAForwardMixin:
                             if q_replicate_active
                             else self.q_b_proj_forward(q)
                         )
-                        if self._decode_absorb_on_alt_stream():
+                        if (
+                            self._decode_absorb_on_alt_stream()
+                            and not self._kv_cache_saved_early
+                        ):
                             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)
                             w_kc = self.w_kc_qrep if q_replicate_active else self.w_kc
                             if uses_raw_fp8_dsa_kv_layout(
@@ -708,6 +738,40 @@ class DeepseekMLAForwardMixin:
                     prev_topk_indices=prev_topk_indices,
                 )
             )
+
+        if (
+            self._kv_cache_saved_early
+            and q_nope is None
+            and fusion_plan is None
+            and not q_replicate_active
+        ):
+            from sglang.srt.layers.layer_boundary import (
+                mla_comm_runtime as _mla_rt,
+            )
+
+            _uk_q_fp8 = _mla_rt.try_uk_qpack(
+                self, q, positions, forward_batch, llama_4_scaling
+            )
+            if _uk_q_fp8 is not None:
+                _dk = _mla_rt.dummy_fp8_k(_uk_q_fp8.shape[0], q.device)
+                _dk_rope = _mla_rt.dummy_fp8_k_rope(_uk_q_fp8.shape[0], q.device)
+                return (
+                    None,
+                    _dk_rope,
+                    _uk_q_fp8,
+                    _dk,
+                    forward_batch,
+                    zero_allocator,
+                    positions,
+                    topk_indices,
+                    llama_4_scaling,
+                    None,
+                    *(
+                        (attention_output_gate,)
+                        if hasattr(self, "prepare_attention_output_gate")
+                        else ()
+                    ),
+                )
 
         if q_nope is None:
             q_nope, q_pe, k_pe = self._split_q_nope_pe(q, latent_cache)

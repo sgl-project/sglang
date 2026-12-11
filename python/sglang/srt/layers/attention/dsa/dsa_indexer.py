@@ -864,6 +864,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self, x: Union[torch.Tensor, Tuple[torch.Tensor, ...]]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # [key | head gate] output of a merged wk / weights_proj GEMM
+        _precomputed_kw = getattr(self, "_mla_comm_precomputed_kw", None)
+        if _precomputed_kw is not None:
+            self._mla_comm_precomputed_kw = None
+            return _precomputed_kw.split([self.head_dim, self.n_heads], dim=-1)
         if self.use_dsa_indexer_fusion:
             # wk_weights_proj is a bf16 GEMM: take the bf16 passthrough of aiter's
             # (fp8, scale, bf16) activation tuple.
@@ -1762,6 +1766,89 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return self._get_topk_paged_dcp_split(
                 q_fp8, kv_cache_fp8, weights, metadata, max_seq_len, block_kv
             )
+
+        # Intra-tray 4-way TP4 CUDA-graph indexer split + 1-shot Lamport int32 TopK AG
+        _attn_meta = getattr(metadata, "attn_metadata", None)
+        if (
+            _is_cuda
+            and dcp_size == 1
+            and not use_cute_dsl
+            and _attn_meta is not None
+            and getattr(_attn_meta, "tp4_indexer_rank", None) is not None
+            and getattr(metadata, "indexer_page_table", None) is None
+            and next_n == _attn_meta.tp4_indexer_next_n
+            and B == _attn_meta.tp4_indexer_bs_local * 4
+            and q_offset == B * next_n
+            and self.index_topk == 2048
+        ):
+            from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2
+            from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+                try_lamport_4rank_topk_ag,
+            )
+
+            _b_loc = _attn_meta.tp4_indexer_bs_local
+            _m_loc = _b_loc * next_n
+            _row_s = _attn_meta.tp4_indexer_rank * _m_loc
+            _row_e = _row_s + _m_loc
+            _q_loc = q_fp8[_row_s:_row_e]
+            _w_loc = weights[_row_s:_row_e]
+            _bt_loc = _attn_meta.tp4_real_page_table
+            _ctx_loc = _attn_meta.tp4_paged_mqa_ctx_lens_2d
+            _sched_loc = _attn_meta.tp4_paged_mqa_schedule_metadata
+            _lens_loc = _attn_meta.tp4_seqlens_expanded
+            _plan_loc = _attn_meta.tp4_topk_v2_plan
+            if use_dg_native and _ctx_loc.shape == (_b_loc, next_n):
+                _logits_loc = deepgemm_paged_mqa_logits_native(
+                    _chunked_fp8_paged_mqa_logits,
+                    _q_loc,
+                    kv_cache_fp8,
+                    _w_loc,
+                    _ctx_loc,
+                    _bt_loc,
+                    _sched_loc,
+                    max_seq_len,
+                    q_offset=_m_loc,
+                    B=_b_loc,
+                    next_n=next_n,
+                )
+            else:
+                _ctx_1d = (
+                    _ctx_loc
+                    if _ctx_loc.size(1) == 1
+                    else _ctx_loc.reshape(-1, 1)
+                )
+                _logits_loc = deepgemm_paged_mqa_logits_split(
+                    _chunked_fp8_paged_mqa_logits,
+                    _q_loc,
+                    kv_cache_fp8,
+                    _w_loc,
+                    _ctx_1d,
+                    _bt_loc,
+                    _sched_loc,
+                    max_seq_len,
+                    q_offset=_m_loc,
+                )
+            self._mask_init_and_local_tokens(_logits_loc, _lens_loc)
+            _topk_loc = _logits_loc.new_empty(
+                (_m_loc, self.index_topk), dtype=torch.int32
+            )
+            topk_transform_paged_v2(
+                _logits_loc, _lens_loc, _bt_loc, _topk_loc, page_size, _plan_loc
+            )
+            _topk_full = try_lamport_4rank_topk_ag(
+                _topk_loc, next_n=next_n, strided=False
+            )
+            if _topk_full is not None:
+                if q_offset < q_fp8.shape[0]:
+                    pad_len = q_fp8.shape[0] - q_offset
+                    padding = torch.full(
+                        (pad_len, _topk_full.shape[1]),
+                        -1,
+                        dtype=_topk_full.dtype,
+                        device=_topk_full.device,
+                    )
+                    _topk_full = torch.cat([_topk_full, padding], dim=0)
+                return _topk_full
 
         # verify_shares_index_k's 64-key pages imply AITER's preshuffled layout
         if _use_aiter_gfx95 and dsa_indexer_hip.verify_shares_index_k(

@@ -982,9 +982,20 @@ def _tree_accept(
                 else get_parallel().tp_group
             )
             if tp_group.world_size > 1:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
+                from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+                    try_lamport_4rank_broadcast_3,
+                )
+
+                if not (
+                    is_dp_attention_enabled()
+                    and tp_group.world_size == 4
+                    and try_lamport_4rank_broadcast_3(
+                        predict, accept_index, num_correct_drafts
+                    )
+                ):
+                    tp_group.broadcast(predict, src=0)
+                    tp_group.broadcast(accept_index, src=0)
+                    tp_group.broadcast(num_correct_drafts, src=0)
     elif vocab_shard is not None:
         # temperature-only rows: a Gumbel-max target sample per row, then the greedy
         # check against it (exact for a topk-1 chain, whose drafts are deterministic)
@@ -1056,12 +1067,28 @@ def _tree_accept(
             else get_parallel().tp_group
         )
         if tp_group.world_size > 1:
+            from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+                try_lamport_4rank_broadcast_3,
+            )
+
             if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
+                if not (
+                    is_dp_attention_enabled()
+                    and tp_group.world_size == 4
+                    and try_lamport_4rank_broadcast_3(verify_out)
+                ):
+                    tp_group.broadcast(verify_out, src=0)
             else:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
+                if not (
+                    is_dp_attention_enabled()
+                    and tp_group.world_size == 4
+                    and try_lamport_4rank_broadcast_3(
+                        predict, accept_index, num_correct_drafts
+                    )
+                ):
+                    tp_group.broadcast(predict, src=0)
+                    tp_group.broadcast(accept_index, src=0)
+                    tp_group.broadcast(num_correct_drafts, src=0)
     else:
         if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
@@ -1148,12 +1175,28 @@ def _tree_accept(
             else get_parallel().tp_group
         )
         if tp_group.world_size > 1:
+            from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+                try_lamport_4rank_broadcast_3,
+            )
+
             if verify_out is not None:
-                tp_group.broadcast(verify_out, src=0)
+                if not (
+                    is_dp_attention_enabled()
+                    and tp_group.world_size == 4
+                    and try_lamport_4rank_broadcast_3(verify_out)
+                ):
+                    tp_group.broadcast(verify_out, src=0)
             else:
-                tp_group.broadcast(predict, src=0)
-                tp_group.broadcast(accept_index, src=0)
-                tp_group.broadcast(num_correct_drafts, src=0)
+                if not (
+                    is_dp_attention_enabled()
+                    and tp_group.world_size == 4
+                    and try_lamport_4rank_broadcast_3(
+                        predict, accept_index, num_correct_drafts
+                    )
+                ):
+                    tp_group.broadcast(predict, src=0)
+                    tp_group.broadcast(accept_index, src=0)
+                    tp_group.broadcast(num_correct_drafts, src=0)
 
     if SIMULATE_ACC_LEN > 0 and accept_lens is None:
         # Do simulation. The helper builds (and returns) a replacement

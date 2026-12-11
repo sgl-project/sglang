@@ -1556,6 +1556,40 @@ class Envs:
     SGLANG_TRTLLM_MLA_WORKSPACE_MB = EnvInt(_k31_gb_best(256, 150))
     # Use FlashInfer's fused atomic CUTLASS/CuTe DSL MoE finalize.
     SGLANG_FLASHINFER_MOE_FUSED_FINALIZE = EnvBool(False)
+    # Enable FlashInfer MoE A2A for hybrid attn_tp in (2, 4) + EP == TP topologies.
+    SGLANG_MNNVL_HYBRID_ATTN_TP_EP = EnvBool(False)
+    # Unlock world_size=32 MNNVL custom all-reduce configs on SM100/SM103.
+    SGLANG_MNNVL_TP32_UNLOCK = EnvBool(False)
+    # Route 32-rank dense MLP all-gather / reduce-scatter over MNNVL push plane.
+    SGLANG_MNNVL_DENSE_TP32_PUSH = EnvBool(False)
+    # Enable intra-tray 2-rank 1-shot Lamport P2P fused RS/AG layer-boundary collectives.
+    SGLANG_MNNVL_LAMPORT_TP2 = EnvBool(False)
+    # Enable intra-tray 4-rank 1-shot Lamport P2P fused RS/AG layer-boundary collectives.
+    SGLANG_MNNVL_LAMPORT_TP4 = EnvBool(False)
+    # Enable extended 4-rank 1-shot Lamport collectives (standalone AG/RS, logits AG, verify broadcast).
+    SGLANG_MNNVL_LAMPORT_TP4_EXT = EnvBool(False)
+    # Enable 4-way intra-tray TP4 CUDA-graph DSA indexer split + Lamport TopK all-gather.
+    SGLANG_MNNVL_LAMPORT_INDEXER_TP4_SPLIT = EnvBool(False)
+    # Drop wide page_table_1 allocation under speculative decoding when DSA decode uses real_page_table.
+    SGLANG_MNNVL_DROP_WIDE_PAGE_TABLE_SPEC = EnvBool(False)
+    # Fuse sigmoid router padded-row masking inside the CUDA route kernel.
+    SGLANG_MNNVL_FUSE_SIGMOID_ROUTE_PAD_MASK = EnvBool(False)
+    # Cache torch.clamp(lengths, max=topk) once per forward batch on target verify steps.
+    SGLANG_MLA_COMM_FUSION_CLAMP_ONCE = EnvBool(False)
+    # Fuse o_proj epilogue -> 4-rank Lamport RS push + 3-CTA-cluster PDL RS+Res+RMSNorm.
+    SGLANG_MLA_COMM_FUSION_OPROJ_PUSH = EnvBool(False)
+    # Fuse Add3+RMSNorm + Multicast QaPush (local M/4 rows) + POLL-mode MLA qkv_a RMSNorm.
+    SGLANG_MLA_COMM_FUSION_QA_PUSH = EnvBool(False)
+    # Fuse k_pe RoPE + unscaled FP8 KV cache scatter inside MLA qkv_a RMSNorm (attn_tp=4 path).
+    SGLANG_MLA_COMM_FUSION_KVSTORE = EnvBool(False)
+    # Fuse standalone MLA q_a_norm + kv_a_norm + k_pe RoPE + unscaled FP8 KV cache scatter (DEP path).
+    SGLANG_MLA_COMM_FUSION_DEP_KVSTORE = EnvBool(False)
+    # Fuse 16-head W_UK BMM + q_pe RoPE + unscaled FP8 query pack on SM100/SM103.
+    SGLANG_MLA_COMM_FUSION_UK_QPACK = EnvBool(False)
+    # Route small-M shared-expert BF16 GEMMs to CTA-capped CuTeDSL tactics.
+    SGLANG_MLA_COMM_FUSION_SHARED_CAP = EnvBool(False)
+    # Defer shared-expert residual add into next-layer fused Add3+RMSNorm when QaPush is active.
+    SGLANG_MLA_COMM_FUSION_SHARED_DEFER = EnvBool(False)
     # Experimental Nemotron small-M NVFP4 path; validated only on SM120.
     SGLANG_OPT_SM120_NVFP4_PHASE_LAYOUT = EnvBool(False)
     # Master switch for the experimental TRT-LLM LoRA fast path; when OFF (default) every

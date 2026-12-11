@@ -510,6 +510,16 @@ class DSAMetadata:
     pooled_topk_v2_plan: Optional[torch.Tensor] = None
     kpool_extend_plan: Optional[KPoolExtendPlan] = None
     kpool_write_plan: Optional[KPoolWritePlan] = None
+    # Intra-tray 4-way TP4 CUDA-graph indexer split (zero-copy contiguous views)
+    tp4_indexer_rank: Optional[int] = None
+    tp4_indexer_bs_local: Optional[int] = None
+    tp4_indexer_next_n: Optional[int] = None
+    tp4_real_page_table: Optional[torch.Tensor] = None
+    tp4_cache_seqlens_int32: Optional[torch.Tensor] = None
+    tp4_seqlens_expanded: Optional[torch.Tensor] = None
+    tp4_paged_mqa_ctx_lens_2d: Optional[torch.Tensor] = None
+    tp4_paged_mqa_schedule_metadata: Optional[torch.Tensor] = None
+    tp4_topk_v2_plan: Optional[torch.Tensor] = None
 
 
 @torch.compile
@@ -905,6 +915,7 @@ class DeepseekSparseAttnBackend(
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
         self.dsa_shards_index_k = dsa_shards_index_k()
+        self._is_draft_worker = model_runner.is_draft_worker
         if model_runner.is_draft_worker and not dsa_draft_shards_under_dcp(
             model_runner.model_config.hf_config, get_parallel().attn_dcp_size
         ):
@@ -1518,6 +1529,26 @@ class DeepseekSparseAttnBackend(
         metadata: DSAMetadata,
         seqlens_32_2d: torch.Tensor,
     ) -> None:
+        if metadata.tp4_indexer_rank is not None:
+            _r = metadata.tp4_indexer_rank
+            _b_loc = metadata.tp4_indexer_bs_local
+            _nn = metadata.tp4_indexer_next_n
+            _bs = _b_loc * 4
+            if seqlens_32_2d.shape[0] == _bs:
+                _loc_ctx = seqlens_32_2d[_r * _b_loc : (_r + 1) * _b_loc]
+            else:
+                _m_loc = _b_loc * _nn
+                _loc_ctx = seqlens_32_2d[_r * _m_loc : (_r + 1) * _m_loc]
+            _tp4_sched = resolve_paged_mqa_logits_metadata_fn()(
+                _loc_ctx, 64, resolve_num_sms()
+            )
+            metadata.tp4_paged_mqa_schedule_metadata.copy_(_tp4_sched)
+            if metadata.tp4_topk_v2_plan is not None:
+                from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
+                _loc_lens = metadata.tp4_seqlens_expanded
+                metadata.tp4_topk_v2_plan.copy_(plan_topk_v2(_loc_lens))
+            return
         new_schedule = resolve_paged_mqa_logits_metadata_fn()(
             seqlens_32_2d, 64, resolve_num_sms()
         )
@@ -1560,6 +1591,8 @@ class DeepseekSparseAttnBackend(
         # means it was not built (fold disabled / non-decode shape), and such a
         # metadata object is never dispatched to the v2 helper, so there is
         # nothing to refresh.
+        if metadata.tp4_indexer_rank is not None:
+            return
         if metadata.topk_v2_plan is None:
             return
         from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
@@ -2292,12 +2325,18 @@ class DeepseekSparseAttnBackend(
         # (needs page_size=1 loc translation), and spec decoding (MTP precompute
         # fast-path + target-verify/draft-extend still consume the wide table).
         # Computed once from stable config; the graph is captured once per process.
+        _drop_wide_pt_spec = (
+            envs.SGLANG_MNNVL_DROP_WIDE_PAGE_TABLE_SPEC.get()
+            and self.dsa_decode_impl != "flashmla_kv"
+            and self.attn_dcp_size == 1
+            and not self.dsa_shards_index_k
+        )
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
+            and (not self.speculative_num_draft_tokens or _drop_wide_pt_spec)
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
@@ -2372,6 +2411,24 @@ class DeepseekSparseAttnBackend(
         # Sized by query rows, not requests: target verify captures
         # speculative_num_draft_tokens rows per request.
         self._ensure_multi_ctas_kv_counter_capacity(max(max_bs, max_num_tokens))
+        if (
+            envs.SGLANG_MNNVL_LAMPORT_INDEXER_TP4_SPLIT.get()
+            and is_cuda()
+            and not _is_hip
+            and get_parallel().attn_tp_size == 4
+            and self.dsa_index_topk == 2048
+        ):
+            from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+                warm_lamport_4rank_topk_ag,
+            )
+
+            warm_lamport_4rank_topk_ag(self.dsa_index_topk, self.device)
+        if is_cuda() and not _is_hip:
+            from sglang.srt.layers.layer_boundary import (
+                mla_comm_runtime as _mla_rt,
+            )
+
+            _mla_rt.warm_mla_comm_states(self.device)
 
     def _multi_ctas_kv_counter_for(self, num_query_rows: int) -> Optional[torch.Tensor]:
         # A prefill batch wider than TRTLLM_MLA_MAX_BATCH_SIZE takes a temporary;
@@ -2532,6 +2589,72 @@ class DeepseekSparseAttnBackend(
                 self, forward_mode, cache_seqlens_int32, seqlens_expanded, bs
             )
 
+        tp4_indexer_kwargs = {}
+        if (
+            envs.SGLANG_MNNVL_LAMPORT_INDEXER_TP4_SPLIT.get()
+            and is_cuda()
+            and not _is_hip
+            and get_parallel().attn_tp_size == 4
+            and self.attn_dcp_size == 1
+            and not self.dsa_shards_index_k
+            and self.dsa_index_kpool <= 1
+            and self.physical_page_size == 64
+            and self.dsa_index_topk == 2048
+            and self.hisparse_coordinator is None
+            and self.use_fused_topk
+            and self.dsa_topk_backend.should_use_topk_v2()
+            and paged_mqa_ctx_lens_2d is not None
+            and bs >= 4
+            and (bs % 4) == 0
+            and (
+                forward_mode.is_target_verify()
+                or forward_mode.is_draft_extend_v2()
+                or (forward_mode.is_decode_or_idle() and not self._is_draft_worker)
+            )
+        ):
+            _tp4_next_n = (
+                self.speculative_num_draft_tokens
+                if (forward_mode.is_target_verify() or forward_mode.is_draft_extend_v2())
+                else 1
+            )
+            _tp4_bs_local = bs // 4
+            _tp4_m_local = _tp4_bs_local * _tp4_next_n
+            if _tp4_m_local <= 64 and real_page_table.shape[0] == bs * _tp4_next_n:
+                _tp4_rank = get_parallel().attn_tp_group.rank_in_group
+                _req_s = _tp4_rank * _tp4_bs_local
+                _req_e = _req_s + _tp4_bs_local
+                _row_s = _req_s * _tp4_next_n
+                _row_e = _req_e * _tp4_next_n
+                _tp4_ctx_2d = (
+                    paged_mqa_ctx_lens_2d[_req_s:_req_e]
+                    if paged_mqa_ctx_lens_2d.shape[0] == bs
+                    else paged_mqa_ctx_lens_2d[_row_s:_row_e]
+                )
+                _tp4_seqlens_exp = seqlens_expanded[_row_s:_row_e]
+                tp4_indexer_kwargs = dict(
+                    tp4_indexer_rank=_tp4_rank,
+                    tp4_indexer_bs_local=_tp4_bs_local,
+                    tp4_indexer_next_n=_tp4_next_n,
+                    tp4_real_page_table=real_page_table[_row_s:_row_e],
+                    tp4_cache_seqlens_int32=cache_seqlens_int32[_req_s:_req_e],
+                    tp4_seqlens_expanded=_tp4_seqlens_exp,
+                    tp4_paged_mqa_ctx_lens_2d=_tp4_ctx_2d,
+                    tp4_paged_mqa_schedule_metadata=resolve_paged_mqa_logits_metadata_fn()(
+                        _tp4_ctx_2d, 64, resolve_num_sms()
+                    ),
+                    tp4_topk_v2_plan=self._build_topk_v2_plan(_tp4_seqlens_exp),
+                )
+                if _tp4_rank == 0:
+                    logger.info(
+                        "mnnvl_indexer_tp4_split engaged for CUDA graph capture: "
+                        "mode=%s bs=%d (bs_local=%d, next_n=%d, m_local=%d)",
+                        forward_mode.name,
+                        bs,
+                        _tp4_bs_local,
+                        _tp4_next_n,
+                        _tp4_m_local,
+                    )
+
         metadata = DSAMetadata(
             page_size=self.physical_page_size,
             cache_seqlens_int32=cache_seqlens_int32,
@@ -2553,6 +2676,7 @@ class DeepseekSparseAttnBackend(
             dcp_topk_length=self._dcp_topk_length_buffer(
                 forward_mode, seqlens_expanded
             ),
+            **tp4_indexer_kwargs,
         )
         metadata = self._init_kpool_metadata_capture(metadata, bs, forward_mode)
         self.decode_cuda_graph_metadata[bs] = metadata
@@ -5151,13 +5275,17 @@ class DeepseekSparseAttnBackend(
         seq_lens = metadata.cache_seqlens_int32 if seq_lens is None else seq_lens
         row_plan = _plan_live_rows(q_all.shape[0], seq_lens.shape[0], forward_batch)
         if row_plan.q_pad_rows:
-            if is_prefill:
+            if is_prefill and not (
+                forward_batch.forward_mode.is_draft_extend_v2()
+                or forward_batch.forward_mode.is_target_verify()
+            ):
                 raise AssertionError(
                     f"DSA prefill q rows ({q_all.shape[0]}) exceed metadata rows "
                     f"({row_plan.live_rows})"
                 )
-            # Eager decode under DP: run on the metadata-backed rows; the
-            # output is zero-filled back to the physical batch below.
+            # Eager decode (or padded draft_extend/target_verify) under DP:
+            # run on the metadata-backed rows; the output is zero-filled back
+            # to the physical batch below.
             q_all, topk_indices = _apply_q_row_plan(row_plan, q_all, topk_indices)
 
         if self.use_fused_topk:
@@ -5168,7 +5296,7 @@ class DeepseekSparseAttnBackend(
                 topk_indices=topk_indices,
                 extend_lens_cpu=metadata.dsa_extend_seq_lens_list,
                 page_size=1,
-                output_num_tokens=q.shape[0],
+                output_num_tokens=q_all.shape[0],
                 page_table_is_expanded=(
                     forward_batch.forward_mode.is_target_verify()
                     or forward_batch.forward_mode.is_draft_extend_v2()
@@ -5232,6 +5360,7 @@ class DeepseekSparseAttnBackend(
                 and forward_batch.forward_mode.is_extend_without_speculative()
                 and not is_cp_active(forward_batch)
                 and not torch.cuda.is_current_stream_capturing(),
+                forward_batch=forward_batch,
             )
 
         multi_ctas_kv_counter_buffer = self._multi_ctas_kv_counter_for(batch_size)
@@ -5316,6 +5445,7 @@ class DeepseekSparseAttnBackend(
         clamp_lengths: bool,
         row_plan: _RowPlan,
         shard_q: bool = False,
+        forward_batch: Optional[ForwardBatch] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         assert self._prims_ts is not None
         if k_scale != 1.0:
@@ -5333,7 +5463,20 @@ class DeepseekSparseAttnBackend(
         if clamp_lengths:
             # Decode passes the full KV length; only the first top-k width
             # slots of a row hold its selected keys.
-            lengths = torch.clamp(lengths, max=page_table_1.shape[1])
+            _max_k = page_table_1.shape[1]
+            if (
+                forward_batch is not None
+                and envs.SGLANG_MLA_COMM_FUSION_CLAMP_ONCE.get()
+            ):
+                _key = (id(lengths), lengths.data_ptr(), lengths.shape, _max_k)
+                _cache = getattr(forward_batch, "_mla_comm_clamped_lengths_cache", None)
+                if _cache is not None and _cache[0] == _key:
+                    lengths = _cache[1]
+                else:
+                    lengths = torch.clamp(lengths, max=_max_k)
+                    forward_batch._mla_comm_clamped_lengths_cache = (_key, lengths)
+            else:
+                lengths = torch.clamp(lengths, max=_max_k)
         shard_q = shard_q and not partial and self._prims_ts_prefill_shard_q
         live = 0
         if shard_q:
@@ -5888,7 +6031,12 @@ class DeepseekSparseAttnMultiStepBackend:
 
         # Use multi-backend fused copy when we have 3 or more backends
         # This is 3x faster than calling the single-backend copy 3 times
-        if self.speculative_num_steps > 3:
+        if (
+            self.speculative_num_steps > 3
+            and precomputed.page_indices is not None
+            and self.attn_backends[0].decode_cuda_graph_metadata[bs].page_table_1
+            is not None
+        ):
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
                     fused_metadata_copy_multi_cuda,

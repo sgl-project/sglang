@@ -587,6 +587,12 @@ struct NVLinkComm {
     return run_push<Primitive::AG, kWorldSize>(comm->get_push_obj(), in, out, residual);
   }
 
+  template <uint32_t kWorldSize>
+  static void
+  reduce_scatter_push(CommunicatorRef comm, TensorView in, TensorView out, tvm::ffi::Optional<TensorView> residual) {
+    return run_push<Primitive::RS, kWorldSize>(comm->get_push_obj(), in, out, residual);
+  }
+
   // only compile once for each world size
   template <uint32_t kPullUnroll>
   static void all_gather_pull(

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 
 _PRIMITIVES: Final = ["all_gather", "all_reduce"]
+_PUSH_PRIMITIVES: Final = ["all_gather", "all_reduce", "reduce_scatter"]
 
 
 def get_multicast_ptr(tensor: torch.Tensor) -> int:
@@ -54,7 +55,8 @@ def _jit_push_module(dtype: torch.dtype, world_size: int) -> Module:
         f"world{world_size}",
         cuda_files=["distributed/nvlink_comm.cuh"],
         cuda_wrappers=[
-            (n, f"NVLinkComm<{args}>::{n}_push<{world_size}>") for n in _PRIMITIVES
+            (n, f"NVLinkComm<{args}>::{n}_push<{world_size}>")
+            for n in _PUSH_PRIMITIVES
         ],
     )
 
@@ -68,6 +70,17 @@ def all_gather_push(
     residual: torch.Tensor | None = None,
 ) -> None:
     _jit_push_module(input.dtype, comm.world_size).all_gather(
+        comm, input, output, residual
+    )
+
+
+def reduce_scatter_push(
+    comm: Communicator,
+    input: torch.Tensor,
+    output: torch.Tensor,
+    residual: torch.Tensor | None = None,
+) -> None:
+    _jit_push_module(input.dtype, comm.world_size).reduce_scatter(
         comm, input, output, residual
     )
 

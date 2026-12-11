@@ -1425,10 +1425,24 @@ class DeepseekV2MoE(nn.Module):
                 shared_output,
             )
         else:
+            from sglang.srt.layers.layer_boundary import (
+                mla_comm_runtime as _mla_rt,
+            )
+
+            _defer_shared = (
+                _mla_rt.MLA_COMM_SHARED_DEFER
+                and _mla_rt.MLA_COMM_QA_PUSH
+                and not self._shared_expert_tp1
+                and not self.reduce_results
+                and shared_output is not None
+                and _mla_rt.maybe_defer_shared_add(
+                    shared_output, getattr(self, "layer_id", -1)
+                )
+            )
             final_hidden_states = maybe_fuse_routed_scale_and_shared_add(
                 self.experts,
                 final_hidden_states,
-                None if self._shared_expert_tp1 else shared_output,
+                None if (self._shared_expert_tp1 or _defer_shared) else shared_output,
                 self.routed_scaling_factor,
             )
         if self.reduce_results:
@@ -1702,6 +1716,34 @@ class DeepseekV2MoE(nn.Module):
                         shared_output = self._forward_shared_experts(hidden_states)
                         shared_output.record_stream(self.alt_stream)
                         shared_event = self.alt_stream.record_event()
+                        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+                        if (
+                            _k1_a2a.overlap_fp4_quant_enabled()
+                            and hidden_states.dtype == torch.bfloat16
+                            and hasattr(self.experts, "dispatcher")
+                            and getattr(self.experts.dispatcher, "quant_config", None)
+                            and self.experts.dispatcher.quant_config.get("input_global_scale") is not None
+                        ):
+                            from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+                                FlashinferA2ADispatchType,
+                                FlashinferDispatcher,
+                                fp4_quantize,
+                            )
+
+                            _disp = self.experts.dispatcher
+                            if (
+                                isinstance(_disp, FlashinferDispatcher)
+                                and _disp._effective_dispatch_type() == FlashinferA2ADispatchType.NVFP4
+                            ):
+                                _gs = _disp.quant_config["input_global_scale"]
+                                _q, _qsf = fp4_quantize(
+                                    hidden_states, _gs, is_sf_swizzled_layout=False
+                                )
+                                _q.record_stream(self.alt_stream)
+                                _qsf.record_stream(self.alt_stream)
+                                _qev = self.alt_stream.record_event()
+                                _k1_a2a.stash_fp4_quant(hidden_states, _q, _qsf, _qev)
                     if is_in_breakable_cuda_graph():
                         # The MoE call below is an eager break, so record
                         # and wait must share one capture; joining here means
@@ -1877,10 +1919,33 @@ class DeepseekV2MoE(nn.Module):
                 self.experts.dispatcher.register_post_combine_hook(_post_combine_hook)
             )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_can_fold = (
+            _k1_a2a.fold_shared_enabled()
+            and hidden_states.shape[0] > 0
+            and not sbo_enabled_flag
+            and self.num_fused_shared_experts == 0
+            and shared_output is not None
+            and (self.routed_scaling_factor_fused_in_topk or self.routed_scaling_factor == 1.0)
+        )
+        if _k1_can_fold:
+            _k1_sh_ev = (
+                shared_event
+                if (self.alt_stream is not None and not is_in_breakable_cuda_graph())
+                else None
+            )
+            _k1_a2a.set_shared_context(shared_output, _k1_sh_ev)
+        else:
+            _k1_a2a.set_shared_context(None, None)
+
         final_hidden_states = self.experts(
             hidden_states=hidden_states,
             topk_output=topk_output,
         )
+
+        if _k1_a2a.consume_shared_folded():
+            return final_hidden_states
 
         if (
             hidden_states.shape[0] > 0
@@ -3060,28 +3125,47 @@ class DeepseekV2DecoderLayer(nn.Module):
         next_full_attention_layer_id: Optional[int] = None,
     ) -> torch.Tensor:
         hidden_states_orig = residual_access.buffer(hidden_states)
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states,
-            forward_batch,
-            capture_gathered=captured_last_layer_outputs,
-            quant_format=self._resolve_gfx95_quant_format(),
+        from sglang.srt.layers.layer_boundary import (
+            mla_comm_runtime as _mla_rt,
         )
 
-        with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
-            if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
-                assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
-                    self.attn_boundary.plan.variant_for(forward_batch)
-                    is BatchVariant.ORDINARY
-                ), "CP decode weight dispatch disagrees with the boundary sum"
-            hidden_states = self.self_attn(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-                zero_allocator=zero_allocator,
-                llama_4_scaling=llama_4_scaling,
-                input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
-                prev_topk_indices=prev_topk_indices,
+        if _mla_rt.MLA_COMM_QA_PUSH:
+            _mla_rt.prebuild_qa_idx_weights(self.self_attn)
+            if self.layer_id == 0:
+                _mla_rt.flush_deferred_shared()
+            _mla_rt.arm_qa_push(self.self_attn)
+        try:
+            hidden_states = self.attn_boundary.prepare(
+                hidden_states,
+                forward_batch,
+                capture_gathered=captured_last_layer_outputs,
+                quant_format=self._resolve_gfx95_quant_format(),
             )
+        finally:
+            if _mla_rt.MLA_COMM_QA_PUSH:
+                _mla_rt.clear_qa_push_arm()
+
+        if _mla_rt.MLA_COMM_OPROJ_PUSH:
+            _mla_rt.arm_oproj_push(self.self_attn)
+        try:
+            with self.self_attn.maybe_use_decode_attn_tp(forward_batch):
+                if getattr(self.self_attn, "defer_cp_decode_attn_tp", False):
+                    assert get_cp_decode_attn_tp_ctx().use_decode_attn_tp == (
+                        self.attn_boundary.plan.variant_for(forward_batch)
+                        is BatchVariant.ORDINARY
+                    ), "CP decode weight dispatch disagrees with the boundary sum"
+                hidden_states = self.self_attn(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                    zero_allocator=zero_allocator,
+                    llama_4_scaling=llama_4_scaling,
+                    input_on_attn_tp_slices=(self.attn_boundary.input_on_attn_tp_slices),
+                    prev_topk_indices=prev_topk_indices,
+                )
+        finally:
+            if _mla_rt.MLA_COMM_OPROJ_PUSH:
+                _mla_rt.disarm_oproj_push()
         if isinstance(hidden_states, tuple):
             hidden_states, topk_indices = hidden_states
         else:
@@ -3535,6 +3619,9 @@ class DeepseekV2Model(nn.Module):
                     residual_batch.snapshot(hidden_states, forward_batch)
                 )
 
+        from sglang.srt.layers.moe import k1_moe_a2a as _k1_a2a
+
+        _k1_a2a.join_pending()
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states.finalize()

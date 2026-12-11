@@ -58,6 +58,13 @@ def _flashinfer_a2a_topology_is_supported(
     """
     if attn_dp_enabled and attn_dp_size == tp_size:
         return True
+    if (
+        envs.SGLANG_MNNVL_HYBRID_ATTN_TP_EP.get()
+        and attn_dp_enabled
+        and ep_size == tp_size
+        and tp_size % attn_dp_size == 0
+    ):
+        return True
     return (
         architecture == "MuseSparkForConditionalGeneration"
         and enable_layernorm_sp

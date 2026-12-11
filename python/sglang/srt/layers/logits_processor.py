@@ -1859,6 +1859,14 @@ class LogitsProcessor(nn.Module):
 
     def _gather_attn_tp_logits(self, logits: torch.Tensor) -> torch.Tensor:
         if self.vocab_size % self.attn_tp_size == 0:
+            if self.attn_tp_size == 4:
+                from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+                    try_lamport_4rank_logits_ag,
+                )
+
+                _lamp_logits = try_lamport_4rank_logits_ag(logits)
+                if _lamp_logits is not None:
+                    return _lamp_logits
             global_logits = torch.empty(
                 (
                     self.attn_tp_size,

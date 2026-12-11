@@ -165,7 +165,7 @@ def _pack_heuristic(*args) -> Heuristic:
 # the 2shot_push rows (world 4 / 8) on B300.
 @cache
 def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
-    mc_blocks = {5: 64, 6: 48, 7: 48, 8: 32, 16: 32}
+    mc_blocks = {5: 64, 6: 48, 7: 48, 8: 32, 16: 32, 32: 32}
 
     def config(
         world_size: int, *, graph: tuple, eager: tuple, two_shot_push: int = 0
@@ -224,6 +224,17 @@ def _sm100_configs(num_sm: int) -> dict[int, AllReduceConfig]:
             16,
             graph=(0.250 * MB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
             eager=(0.250 * MB, 0.250 * MB, 128.0 * MB, Range(256 * KB, 128 * MB)),
+        ),
+        **(
+            {
+                32: config(
+                    32,
+                    graph=(0, 0, 128.0 * MB, Range(0, 128 * MB)),
+                    eager=(0, 0, 128.0 * MB, Range(0, 128 * MB)),
+                ),
+            }
+            if os.environ.get("SGLANG_MNNVL_TP32_UNLOCK", "0") == "1"
+            else {}
         ),
     }
 

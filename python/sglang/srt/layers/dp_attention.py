@@ -794,12 +794,21 @@ def _dp_gather_via_all_gather(
                 group=torch.distributed.group.WORLD,
             )
         else:
-            get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
+            from sglang.srt.distributed.k4_dvp_runtime import (
+                try_dense_all_gather as _k4_dense_ag,
+            )
+
+            if not _k4_dense_ag(get_parallel().tp_group, global_tokens, local_tokens):
+                get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
     if not is_partial:
         if get_parallel().attn_tp_rank != 0:
             local_tokens.fill_(0)
+    from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+        try_tp32_mnnvl_ag as _tp32_mnnvl_ag,
+    )
+
     scattered_local_tokens = local_tokens.tensor_split(get_parallel().attn_tp_size)[
         get_parallel().attn_tp_rank
     ]
@@ -811,9 +820,16 @@ def _dp_gather_via_all_gather(
             group=torch.distributed.group.WORLD,
         )
     else:
-        get_parallel().tp_group.all_gather_into_tensor(
-            global_tokens, scattered_local_tokens
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_all_gather as _k4_dense_ag,
         )
+
+        if not _tp32_mnnvl_ag(global_tokens, scattered_local_tokens) and not _k4_dense_ag(
+            get_parallel().tp_group, global_tokens, scattered_local_tokens
+        ):
+            get_parallel().tp_group.all_gather_into_tensor(
+                global_tokens, scattered_local_tokens
+            )
 
 
 # Variable-length DP-MoE gather (reference https://github.com/ROCm/ATOM/pull/930): instead of padding every
@@ -1324,12 +1340,35 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_reduce_scatter as _k4_dense_rs,
+        )
+
+        if not _k4_dense_rs(get_parallel().tp_group, output, input):
+            get_parallel().tp_group.reduce_scatter_tensor(output, input)
     else:
-        scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
-            get_parallel().tp_rank
-        ]
-        get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
+        from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+            try_tp32_mnnvl_rs as _tp32_mnnvl_rs,
+        )
+
+        if input.shape[0] % get_parallel().tp_size == 0:
+            scattered_local_tokens = torch.empty(
+                (input.shape[0] // get_parallel().tp_size, *input.shape[1:]),
+                dtype=input.dtype,
+                device=input.device,
+            )
+        else:
+            scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
+                get_parallel().tp_rank
+            ]
+        from sglang.srt.distributed.k4_dvp_runtime import (
+            try_dense_reduce_scatter as _k4_dense_rs,
+        )
+
+        if not _tp32_mnnvl_rs(scattered_local_tokens, input) and not _k4_dense_rs(
+            get_parallel().tp_group, scattered_local_tokens, input
+        ):
+            get_parallel().tp_group.reduce_scatter_tensor(scattered_local_tokens, input)
         if parallel.attn_cp_size > 1:
             # TP reduce-scatter splits each DP slot over CP x attention TP.
             # Restore both axes: decode (and warmup) holds the full DP slot on
@@ -1509,6 +1548,12 @@ def dp_reduce_scatterv_async(
 
 
 def attn_tp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
+    from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+        try_lamport_4rank_rs as _lamport_4rank_rs,
+    )
+
+    if _lamport_4rank_rs(output, input):
+        return output
     if push_reduce_scatter_tensor(output, input):
         return output
     return get_parallel().attn_tp_group.reduce_scatter_tensor(output, input)
@@ -1523,6 +1568,12 @@ def attn_tp_all_reduce(input: torch.Tensor):
 
 
 def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
+    from sglang.srt.layers.layer_boundary.lamport_tp4 import (
+        try_lamport_4rank_ag as _lamport_4rank_ag,
+    )
+
+    if _lamport_4rank_ag(output, input):
+        return output
     if push_all_gather_into_tensor(output, input):
         return output
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)

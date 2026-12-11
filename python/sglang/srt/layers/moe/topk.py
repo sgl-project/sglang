@@ -1890,9 +1890,18 @@ def is_expert_remapping_enabled() -> bool:
 
 
 def _fused_gate_masks_padded_rows(scoring_func: str) -> bool:
-    # Sigmoid is excluded: a padding count bypasses moe_fused_gate's radix fast
-    # path, and HIP fills padded ids with 0, not -1.
-    return _is_cuda and not _use_aiter and scoring_func == "sqrtsoftplus"
+    # On CUDA, moe_route_warp natively masks rows >= num_token_non_padded to
+    # id=-1, weight=0.0f in the same launch (bit-exact with mask_topk_ids_padded_region).
+    if _is_cuda and not _use_aiter and scoring_func == "sqrtsoftplus":
+        return True
+    if (
+        _is_cuda
+        and not _use_aiter
+        and scoring_func == "sigmoid"
+        and envs.SGLANG_MNNVL_FUSE_SIGMOID_ROUTE_PAD_MASK.get()
+    ):
+        return True
+    return False
 
 
 def _fused_gate_emits_packed_ids(
@@ -1902,11 +1911,12 @@ def _fused_gate_emits_packed_ids(
     routing_overridden: bool,
     enabled: bool,
 ) -> bool:
-    # The pack is taken from the router's final values, so every condition past
-    # the caller's opt-in rules out a later rewrite of ids or weights.
+    # Keep packed_ids strictly on sqrtsoftplus to preserve sigmoid ABI.
     return (
         enabled
-        and _fused_gate_masks_padded_rows(scoring_func)
+        and _is_cuda
+        and not _use_aiter
+        and scoring_func == "sqrtsoftplus"
         and expert_location_dispatch_info is None
         and num_shared_topk_slots == 0
         and not routing_overridden
