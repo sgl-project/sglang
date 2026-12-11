@@ -1,4 +1,5 @@
 import importlib.util
+from functools import cached_property
 from typing import Optional, Tuple, Union
 
 import torch
@@ -36,6 +37,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 from sglang.srt.utils.log_utils import rank0_log
@@ -79,6 +81,39 @@ def _validate_flashinfer_kda_prefill(
         raise ValueError(
             "FlashInfer KDA prefill requires eager linear attention; use disabled or breakable prefill CUDA graphs"
         )
+
+
+def _validate_flashinfer_kda_state_offsets(
+    mamba_cache: MambaPool.State, *, decode: bool, verify: bool
+) -> None:
+    """FlashInfer recurrent_kda addresses the state it reads and writes with
+    32-bit element offsets (``slot * stride(0)``), so each per-layer view must
+    span fewer than 2**31 elements. Under unified memory the slot stride of the
+    state pool is the whole multi-layer entry, so a large pool exceeds that."""
+    views = []
+    if decode:
+        views.append(("state pool", mamba_cache.temporal))
+    if (
+        verify
+        and isinstance(mamba_cache, MambaPool.SpeculativeState)
+        and mamba_cache.intermediate_ssm is not None
+    ):
+        views.append(("speculative state scratch", mamba_cache.intermediate_ssm))
+    for name, layers in views:
+        # A pipeline stage that holds no KDA layer has an empty layer axis.
+        if len(layers) == 0:
+            continue
+        view = layers[0]
+        span = 1 + sum((n - 1) * s for n, s in zip(view.shape, view.stride()))
+        if span >= 2**31:
+            raise ValueError(
+                "The FlashInfer KDA kernel addresses state with 32-bit offsets, "
+                f"but the per-layer KDA {name} spans {span} elements "
+                f"(shape {tuple(view.shape)}, strides {view.stride()}), "
+                "reaching 2**31. Choose another KDA kernel with "
+                "--linear-attn-backend (or --linear-attn-decode-backend / "
+                "--linear-attn-verify-backend), or use a smaller pool."
+            )
 
 
 def _trim_kda_token_padding(
@@ -577,6 +612,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
                 "(EAGLE tree verify / retrieve_parent_token is unsupported)."
             )
         self.kernel_dispatcher = self._create_kernel_dispatcher(backends)
+        _validate_flashinfer_kda_state_offsets(
+            self.state_pool.mamba_cache,
+            decode=decode_backend.is_flashinfer(),
+            verify=verify_backend.is_flashinfer(),
+        )
         if prefill_backend.is_flashinfer():
             _validate_flashinfer_kda_prefill(
                 chunk_size=self.mamba_chunk_size,
@@ -702,6 +742,32 @@ class KDAAttnBackend(MambaAttnBackendBase):
             metadata.fused_accept_num_accepted,
         )
 
+    @cached_property
+    def _prefill_graph_min_engine_seqs(self):
+        from sglang.srt.layers.attention.linear.kernels.kda_flashinfer_prefill import (
+            flashinfer_kda_min_engine_seqs,
+        )
+
+        if (
+            getattr(
+                self.kernel_dispatcher.extend_kernel, "prefill_graph_wrapper_cls", None
+            )
+            is None
+        ):
+            return None
+        return flashinfer_kda_min_engine_seqs(
+            self.state_pool.mamba_cache.temporal.shape[-3], self.device
+        )
+
+    def prefill_graph_replay_matches_eager(self, batch_size, num_tokens, bucket_tokens):
+        boundary = self._prefill_graph_min_engine_seqs
+        if boundary is None or num_tokens == 0:
+            return True
+        # One token per sequence uses Triton eagerly; otherwise match FlashInfer's reduction.
+        return (batch_size is None or num_tokens > batch_size) and not (
+            num_tokens < boundary <= bucket_tokens
+        )
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # warmup and capture share one metadata object; drop the previous run's
         # build so the capture records its own rather than tensors freed after
@@ -764,6 +830,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             flashinfer_wrapper_cls=getattr(
                 self.kernel_dispatcher.extend_kernel, "prefill_graph_wrapper_cls", None
             ),
+            flashinfer_num_heads=self.state_pool.mamba_cache.temporal.shape[-3],
         )
         self._fill_prefill_graph_metadata(
             meta=meta, forward_batch=forward_batch, cache_indices=cache_indices
@@ -1367,6 +1434,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
             query_start_loc_i64=self.forward_metadata.query_start_loc_i64,
+            forward_metadata=self.forward_metadata,
             A_log=layer.A_log,
             dt_bias=layer.dt_bias,
             lower_bound=layer.lower_bound,
@@ -1497,6 +1565,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             forward_batch.req_pool_indices,
             lambda: cache_indices[: query_start_loc.shape[0] - 1] >= 0,
             self.req_to_token_pool.size,
+            fm.verify_scratch_rows,
         )
 
         draft_token_num = forward_batch.spec_info.draft_token_num

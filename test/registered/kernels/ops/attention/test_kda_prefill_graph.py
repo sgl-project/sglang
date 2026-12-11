@@ -66,7 +66,10 @@ def _layer():
 def _backend(conv_pool, ssm_pool, prefill_backend=LinearAttnKernelBackend.TRITON):
     """The production backend on test pools: slot of request i is i + 1."""
     backend = KDAAttnBackend.__new__(KDAAttnBackend)
-    backend.state_pool = None
+    backend.state_pool = SimpleNamespace(
+        mamba_cache=SimpleNamespace(temporal=ssm_pool.unsqueeze(0)),
+        replayssm_request_ring=False,
+    )
     cache = SimpleNamespace(conv=[conv_pool], temporal=ssm_pool)
     backend.state_layer_cache = lambda layer_id: cache
     backend.req_to_token_pool = SimpleNamespace(
@@ -132,6 +135,7 @@ def _batch(extend_lens, prefix_lens, track=None):
     return batch
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 class TestKDAPrefillGraph(CustomTestCase):
     prefill_backend = LinearAttnKernelBackend.TRITON
 
@@ -216,7 +220,9 @@ class TestKDAPrefillGraph(CustomTestCase):
         self.ssm_pool.copy_(snapshot[1])
         return meta, graph, out
 
-    def _check_replay(self, meta, graph, out, *, lens, prefixes, track, seed):
+    def _check_replay(
+        self, meta, graph, out, *, lens, prefixes, track, seed, bitwise=False
+    ):
         batch = _batch(lens, prefixes, track=track)
         total = sum(batch.extend_seq_lens_cpu)
         g = torch.Generator(device="cuda").manual_seed(seed)
@@ -245,12 +251,25 @@ class TestKDAPrefillGraph(CustomTestCase):
             self.b[:, :total],
         )
 
-        self._fill(meta, batch)
-        graph.replay()
+        if self.backend.prefill_graph_replay_matches_eager(
+            len(lens), total, meta.num_tokens
+        ):
+            self._fill(meta, batch)
+            graph.replay()
+        else:
+            self.backend.init_forward_metadata(batch)
+            out = self.backend.forward_extend(
+                self.layer,
+                batch,
+                self.mixed[:total],
+                self._gate(total),
+                self.b[:, :total],
+            )
         torch.cuda.synchronize()
 
         different_kernel_schedule = (
-            self.prefill_backend == LinearAttnKernelBackend.FLASHINFER
+            not bitwise
+            and self.prefill_backend == LinearAttnKernelBackend.FLASHINFER
             and (max(lens) == 1 or meta.num_tokens <= meta.max_seqs)
         )
         if different_kernel_schedule:
@@ -342,8 +361,27 @@ class TestKDAPrefillGraph(CustomTestCase):
 class TestFlashInferKDAPrefillGraph(TestKDAPrefillGraph):
     prefill_backend = LinearAttnKernelBackend.FLASHINFER
 
+    def test_two_token_extend_uses_eager_output_and_recurrent_state(self):
+        with (
+            patch(f"{__name__}.HEADS", 16),
+            patch(f"{__name__}.DIM", 3 * 16 * HEAD_DIM),
+        ):
+            self.setUp()
+            meta, graph, out = self._capture(track=False, num_tokens=8, max_seqs=4)
+            self.assertFalse(self.backend.prefill_graph_replay_matches_eager(1, 2, 8))
+            self._check_replay(
+                meta,
+                graph,
+                out,
+                lens=[2],
+                prefixes=[448],
+                track=None,
+                seed=425,
+                bitwise=True,
+            )
+
     def test_small_buckets_with_padded_sequences(self):
-        for num_tokens in (1, 8, 16, 128):
+        for num_tokens in (1, 2, 8, 16, 128):
             with self.subTest(num_tokens=num_tokens):
                 meta, graph, out = self._capture(num_tokens=num_tokens, max_seqs=128)
                 for lens in ([num_tokens], [1] * min(num_tokens, MAX_SEQS)):

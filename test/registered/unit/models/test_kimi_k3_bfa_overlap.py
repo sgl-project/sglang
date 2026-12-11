@@ -1,7 +1,7 @@
 """K3 attention overlap parity under CUDA graph capture and changed-input replay."""
 
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -228,6 +228,10 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             def _front_shard(self):
                 return None
 
+            @property
+            def _eligible_for_fused_front(self):
+                return False
+
         def module(rows):
             return SimpleNamespace(
                 weight=torch.ones(rows, 16, device="cuda", dtype=torch.bfloat16)
@@ -363,6 +367,9 @@ class TestKimiK3BfaOverlap(CustomTestCase):
             attn=layer,
             local_num_heads=12,
             o_norm=SimpleNamespace(weight=ones(128), eps=1e-6),
+        )
+        owner._prepare_fused_decode_cuda = MethodType(
+            KimiK3DeltaAttention._prepare_fused_decode_cuda, owner
         )
 
         def update():

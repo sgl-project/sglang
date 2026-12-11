@@ -46,6 +46,7 @@ PLATFORM_PACKAGES = {
     "flash-attn-4",
     "flash-mla",
     "flashinfer-python",
+    "pla",
 }
 
 
