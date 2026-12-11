@@ -11,9 +11,11 @@ from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.checksum import _state_indices
 from sglang.srt.disaggregation.utils import setup_state_kv_args
 from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
-from sglang.srt.mem_cache.kv_cache_builder import _has_per_token_kv_scales
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, MHATokenToKVPoolMXFP8
-from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.static_kv_storage import (
+    StaticKVStorage,
+    has_per_token_kv_scales,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -135,8 +137,8 @@ class TestFP4KVScales(CustomTestCase):
     def test_default_retraction_backup_avoids_host_pool_for_fp4_scales(self):
         # The MHA host pool rejects per-token scales, so an FP4 pool must
         # resolve to the cpu_tensor backup.
-        self.assertTrue(_has_per_token_kv_scales(_pool()))
-        self.assertFalse(_has_per_token_kv_scales(_pool(scales=False)))
+        self.assertTrue(has_per_token_kv_scales(_pool()))
+        self.assertFalse(has_per_token_kv_scales(_pool(scales=False)))
 
 
 class TestRetractionBackupScaleCheck(CustomTestCase):
@@ -146,7 +148,7 @@ class TestRetractionBackupScaleCheck(CustomTestCase):
     def test_modelslim_mxfp8_keeps_host_pool(self):
         # The base scale buffers report TOKEN for this pool; reading them moved
         # NPU ModelSlim decode to cpu_tensor, whose copy drops the K scales.
-        self.assertFalse(_has_per_token_kv_scales(_as(_ModelSlimLikePool, _pool())))
+        self.assertFalse(has_per_token_kv_scales(_as(_ModelSlimLikePool, _pool())))
 
 
 class _WrappingRouter:

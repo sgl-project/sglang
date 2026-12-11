@@ -3251,7 +3251,7 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                 self.k_buffer[layer_id][chunk_indices] = k_chunk
                 self.v_buffer[layer_id][chunk_indices] = v_chunk
                 entry = kv_cache_cpu[layer_id][i // chunk_size]
-                if self.k_scale_buffer is not None and len(entry) == 4:
+                if self.k_scale_buffer is not None:
                     device = self.k_scale_buffer[0].device
                     self.k_scale_buffer[layer_id][chunk_indices] = entry[2].to(
                         device, non_blocking=True

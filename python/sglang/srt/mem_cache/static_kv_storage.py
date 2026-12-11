@@ -780,7 +780,6 @@ class StaticKVStorage:
         its scales. MXFP8 and ModelSlim layouts are not checked."""
         from sglang.srt.disaggregation.base.conn import StateType
         from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-        from sglang.srt.mem_cache.kv_cache_builder import _has_per_token_kv_scales
 
         def views_of(pool):
             # A plain pool is its own only view; another wraps at most one.
@@ -791,7 +790,7 @@ class StaticKVStorage:
             return [pool] if wrapped is None else [pool, wrapped]
 
         if draft_token_to_kv_pool is not None and any(
-            _has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
+            has_per_token_kv_scales(view) for view in views_of(draft_token_to_kv_pool)
         ):
             raise ValueError(
                 "PD disaggregation does not transfer the FP4 KV scales of a "
@@ -807,7 +806,7 @@ class StaticKVStorage:
         }
         pool = self._allocator.get_kvcache()
         for view in views_of(pool):
-            if _has_per_token_kv_scales(view) and not registered.issuperset(
+            if has_per_token_kv_scales(view) and not registered.issuperset(
                 view.get_kv_scale_buf_infos()[0]
             ):
                 raise ValueError(
@@ -959,6 +958,19 @@ def _is_dsv4_npu(pool) -> bool:
     )
 
     return isinstance(pool, DSV4NPUTokenToKVPool)
+
+
+def has_per_token_kv_scales(kv_cache) -> bool:
+    """Whether an MHA pool keeps its KV scales in the per token (FP4) layout."""
+    from sglang.srt.mem_cache.device_pool_info import KVScaleLayout
+    from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+    if not isinstance(kv_cache, MHATokenToKVPool):
+        return False
+    # Read the layout the host pool validates; a subclass such as the NPU
+    # ModelSlim pool reports it here, not in _mha_scale_buffers().
+    scales = kv_cache._mha_buffer_info().scales
+    return scales is not None and scales.layout == KVScaleLayout.TOKEN
 
 
 def registers_plain_block_scales(token_to_kv_pool) -> bool:
