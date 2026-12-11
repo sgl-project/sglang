@@ -60,7 +60,10 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
     buffers = get_buffer(_BUFFER_NAME, dict)
     topk = state.topk_ids.shape[1]
     capacity = state.buffer_capacity
-    buffer = buffers.get(state.group)
+    # Main (W4A8) and draft (BF16) MoE can share one EP group but need
+    # different dispatch quant modes, so the buffer identity includes both.
+    key = (state.group, quant_mode, quant_dtype)
+    buffer = buffers.get(key)
     if buffer is None:
         # The CANN provider looks up an initialized HCCL communicator.
         backend = state.group._get_backend(x.device)
@@ -78,7 +81,7 @@ def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):
             dispatch_quant_mode=quant_mode,
             dispatch_quant_out_dtype=quant_dtype,
         )
-        buffers[state.group] = buffer
+        buffers[key] = buffer
     if dispatcher is not None:
         dispatcher._mega_moe_symm_buffer = buffer
     return buffer
@@ -115,14 +118,30 @@ def prepare_mega_moe_arch22_weights(
     # entire stack to NZ. Each expert needs its own NZ storage descriptor.
     name = f"_mega_moe_{prefix}_weights"
     previous = getattr(layer, name, None)
+    device = weight.device
+    # Stage the source stack on host and release the device-side ND copy
+    # before allocating the NZ experts. Holding both the ND stack and its
+    # full NZ re-layout at once doubles the expert weight and OOMs on A3
+    # (~61 GiB). Host RAM is ~2 TB, so the staging copy is cheap.
+    cpu_weight = weight.detach().to("cpu")
+    weight.set_(torch.empty(0, dtype=weight.dtype, device=device))
+    param = getattr(layer, f"{prefix}_weight", None)
+    if param is not None:
+        param.data = torch.empty(0, dtype=param.dtype, device=param.device)
     experts = []
-    for expert in weight.unbind(0):
-        expert = format_cast(
-            expert.contiguous(), int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
-        )
-        if packed_int4:
-            expert = expert.view(torch.int32)
+    # MegaMoE expects ND for BF16 experts and NZ only for INT8/INT4.
+    # The DSPARK draft model is forced non-quant (BF16), so do not NZ-cast it.
+    is_quant = packed_int4 or weight.dtype in (torch.int8, torch.uint8)
+    for expert in cpu_weight.unbind(0):
+        expert = expert.to(device).contiguous()
+        if is_quant:
+            expert = format_cast(
+                expert, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ)
+            )
+            if packed_int4:
+                expert = expert.view(torch.int32)
         experts.append(expert)
+    del cpu_weight
     if previous is None:
         setattr(layer, name, experts)
     else:
@@ -278,8 +297,12 @@ def run_mega_moe(
     elif not is_arch35 and isinstance(
         kernel, (NPUUnquantMoEMethod, NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
     ):
-        quantized = not isinstance(kernel, NPUUnquantMoEMethod)
-        int4 = isinstance(kernel, NPUW4A8Int8MoEMethod)
+        _w13 = getattr(layer, "_mega_moe_w13_weights", None)
+        _bf16 = bool(_w13) and _w13[0].dtype == torch.bfloat16
+        # The DSPARK draft checkpoint can carry BF16 experts while the kernel
+        # class is still the target's W4A8 method; trust the actual dtype.
+        quantized = (not isinstance(kernel, NPUUnquantMoEMethod)) and not _bf16
+        int4 = isinstance(kernel, NPUW4A8Int8MoEMethod) and not _bf16
         quant_mode, quant_dtype = (2, torch.int8) if quantized else (0, None)
         w13, s13, b13 = _arch22_expert_args(layer, "w13", int4, quantized)
         w2, s2, b2 = _arch22_expert_args(layer, "w2", int4, quantized)
